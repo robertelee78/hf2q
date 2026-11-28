@@ -209,6 +209,7 @@ fn seed(
                     device,
                     registry,
                     &qwen.model.cfg,
+                    crate::inference::models::qwen35::joint_projection::JointProjectionKernel::Canonical,
                 )
             })
             .expect("MTP prompt catch-up");
@@ -505,7 +506,8 @@ fn spec_on_with_batched_drafter(
     let mut drafter = |qwen: &Qwen35LoadedModel,
                        kv: &mut HybridKvCache,
                        requests: &[Qwen35JointMtpDraftRequest<'_>]| {
-        let drafts = qwen.draft_joint_mtp(kv, requests, &supervisor)?;
+        let drafts =
+            qwen.draft_joint_mtp(kv, requests, forward.options.projection, &supervisor)?;
         log.borrow_mut().push(
             requests
                 .iter()
@@ -834,7 +836,9 @@ fn qwen38_joint_verify_diagnostic_grid() {
                     &mut state_refs,
                     forward,
                     &supervisor,
-                    &mut |qwen, kv, requests| qwen.draft_joint_mtp(kv, requests, &supervisor),
+                    &mut |qwen, kv, requests| {
+                        qwen.draft_joint_mtp(kv, requests, forward.options.projection, &supervisor)
+                    },
                     &|_| false,
                     Some(caps),
                     Some(&mut timing),

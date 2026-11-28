@@ -611,6 +611,7 @@ fn mtp_catch_up(
             device,
             registry,
             &model.cfg,
+            super::joint_projection::JointProjectionKernel::Canonical,
         )
     })
 }

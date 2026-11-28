@@ -5360,6 +5360,7 @@ impl Qwen35PrefillState {
                                     device,
                                     registry,
                                     &qwen.model.cfg,
+                                    crate::inference::models::qwen35::joint_projection::JointProjectionKernel::Canonical,
                                 )
                             });
                             catchup_owners.finish(caught_up)?;
@@ -7307,6 +7308,7 @@ impl Qwen35DecodeState {
                     device,
                     registry,
                     &qwen.model.cfg,
+                    crate::inference::models::qwen35::joint_projection::JointProjectionKernel::Canonical,
                 )
             });
             let caught_up = catchup_owners.finish(caught_up);
@@ -7704,6 +7706,7 @@ impl Qwen35DecodeState {
                 device,
                 registry,
                 &qwen.model.cfg,
+                crate::inference::models::qwen35::joint_projection::JointProjectionKernel::Canonical,
             )
         });
         let caught_up = catchup_owners.finish(caught_up);

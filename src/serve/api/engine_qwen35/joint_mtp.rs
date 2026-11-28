@@ -38,6 +38,7 @@ use crate::inference::models::qwen35::joint_decode_core::rows_view;
 use crate::inference::models::qwen35::joint_decode_routes::{
     JointDenseFfnRoute, JointRouteMode, MAX_JOINT_DECODE_ROWS, MAX_JOINT_VERIFY_ROWS,
 };
+use crate::inference::models::qwen35::joint_projection::JointProjectionKernel;
 use crate::inference::models::qwen35::joint_step_options::JointStepOptions;
 use crate::inference::models::qwen35::kv_cache::HybridKvCache;
 use crate::inference::models::qwen35::mtp::MtpDraftLane;
@@ -295,6 +296,7 @@ impl Qwen35DecodeState {
         tokens: &[u32],
         hidden_rows: &MlxBuffer,
         plan: Qwen35JointMtpPlan,
+        projection: JointProjectionKernel,
     ) -> Result<()> {
         let Qwen35JointMtpPlan { plan } = plan;
         let accepted = plan.valid_input_tokens;
@@ -339,6 +341,7 @@ impl Qwen35DecodeState {
                 device,
                 registry,
                 &qwen.model.cfg,
+                projection,
             )
         });
         let caught_up = catchup_owners.finish(caught_up);
@@ -407,6 +410,7 @@ impl Qwen35LoadedModel {
         &self,
         kv_cache: &mut HybridKvCache,
         lanes: &[Qwen35JointMtpDraftRequest<'_>],
+        projection: JointProjectionKernel,
         supervisor: &EngineSupervisor,
     ) -> Result<Vec<Vec<u32>>> {
         let max_depth = lanes.iter().map(|lane| lane.depth).max().unwrap_or(0);
@@ -450,6 +454,7 @@ impl Qwen35LoadedModel {
                     device,
                     registry,
                     &self.model.cfg,
+                    projection,
                 )?;
                 drop(rows);
                 for (&index, (token, next_hidden)) in active.iter().zip(outputs) {
@@ -801,6 +806,7 @@ pub(in crate::serve::api) fn run_joint_mtp_step(
                                     &tokens,
                                     hidden_rows,
                                     plan,
+                                    forward.options.projection,
                                 )
                                 .and_then(|()| state.joint_mtp_drain_tick(qwen));
                             #[cfg(test)]

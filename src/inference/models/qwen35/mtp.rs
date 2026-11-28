@@ -25,6 +25,7 @@ use super::gpu_full_attn::{
     apply_sdpa_with_kv_cache_decode_into, apply_sigmoid_gate_multiply, FullAttnQGateWeightsGpu,
 };
 use super::joint_decode_core::row_view;
+use super::joint_projection::{JointProjectionKernel, JointProjectionScope};
 use super::kv_cache::HybridKvCache;
 use super::Qwen35Config;
 use crate::serve::forward_mlx_shared::MlxQWeight;
@@ -347,7 +348,7 @@ impl MtpWeights {
     /// `shared_embed_rows` holds the verifier's embedding of every lane's
     /// token, `[lanes, H]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_draft_greedy_batch(
+    pub(crate) fn forward_draft_greedy_batch(
         &self,
         lanes: &[MtpDraftLane<'_>],
         shared_embed_rows: &MlxBuffer,
@@ -355,6 +356,7 @@ impl MtpWeights {
         device: &MlxDevice,
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
+        projection: JointProjectionKernel,
     ) -> Result<Vec<(u32, MlxBuffer)>> {
         ensure!(!lanes.is_empty(), "MTP batched draft needs a lane");
         let rows = lanes.len();
@@ -406,6 +408,8 @@ impl MtpWeights {
         }
         let pos_buf = upload_i32(&positions, device).context("MTP upload batched positions")?;
         let rows_u32 = u32::try_from(rows).context("MTP batched draft rows exceed u32")?;
+        // Draft rows must keep the worker's selected arithmetic as lanes leave.
+        let _projection = JointProjectionScope::enter_step(projection, rows_u32, false);
         let projected = self.project_embedding_and_hidden(
             &embed,
             &prev,
@@ -801,7 +805,7 @@ impl MtpWeights {
     /// batch. It intentionally stops after the attention K/V write: MTP FFN
     /// and vocabulary logits have no persistent state.
     #[allow(clippy::too_many_arguments)]
-    pub fn process_target_batch(
+    pub(crate) fn process_target_batch(
         &self,
         tokens: &[u32],
         pending_target_hidden: Option<&MlxBuffer>,
@@ -813,6 +817,7 @@ impl MtpWeights {
         device: &MlxDevice,
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
+        projection: JointProjectionKernel,
     ) -> Result<()> {
         let hidden_size = self.hidden_size as usize;
         super::carry_memory::commit_catchup(cfg, tokens.len(), target_nextn, pending_target_hidden)?;
@@ -917,6 +922,8 @@ impl MtpWeights {
         let seq_len_u32 = u32::try_from(seq_len).context("MTP batch seq_len exceeds u32")?;
         let pos_buf = upload_i32(position_ids, device).context("MTP upload batch positions")?;
         super::carry_memory::keep_operand(&pos_buf);
+        // Joint accepted-row widths vary with each lane's accept walk.
+        let _projection = JointProjectionScope::enter_step(projection, seq_len_u32, false);
         let projected = self.project_embedding_and_hidden(
             &embed_rows,
             &shifted,

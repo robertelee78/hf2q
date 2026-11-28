@@ -149,6 +149,28 @@ environment variables the operator has not exported. Vision is a
 separately measured candidate surface and does not inherit text-only
 performance authority.
 
+### Joint MTP cohort-invariant projection boundary (2026-11-28)
+
+The model-scoped `mul_mv_ext` policy is Class B: its width-four products
+need not equal its narrower products bitwise. A joint MTP step must not
+leave the selected column-invariant projection before its output head or
+revert to the width-sensitive policy when drafting or rebuilding accepted
+MTP cache rows. Otherwise another lane's participation can change active
+MTP norms or the complete target vocabulary row.
+
+The worker's existing `JointProjectionKernel` now covers the target head,
+each batched MTP draft and accepted-row MTP catch-up. Ordinary prompt,
+history and serial-K3 catch-up explicitly retain the existing canonical
+dispatcher. This reuses the published mlx-native 0.24.0 primitive at its
+supported row widths; no new switch, larger MMA geometry, rounded cache
+value or numerical tolerance is introduced.
+
+Focused projection-scope controls and synthetic joint-MTP generation,
+acceptance and determinism checks pass. These are not real-artifact C2,
+paired task-quality, memory or performance qualification. The complete
+source-bound numerical, multi-turn serving and release gates remain required.
+
+
 ## Acceptance evidence
 
 ### Native artifact execution invariant (2026-08-20)

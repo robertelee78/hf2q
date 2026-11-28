@@ -11,8 +11,10 @@
 //! is a different accumulation order (Q1 Class B); cohort invariance holds by
 //! construction.
 //!
-//! The kernel applies inside [`JointProjectionScope`] only: the joint layer
-//! chains open it, the output head and every serial graph run outside it.
+//! The kernel applies inside [`JointProjectionScope`] only: joint layer
+//! chains retain it through the output head. Joint MTP drafting and accepted
+//! target-row catch-up open the same selected scope at their own row widths;
+//! ordinary prompt catch-up and serial graphs keep the canonical dispatcher.
 //!
 //! [`JointRouteMode::PaddedMvExt`]: super::joint_decode_routes::JointRouteMode::PaddedMvExt
 //! [`PADDED_MV_EXT_WIDTH`]: super::joint_decode_routes::PADDED_MV_EXT_WIDTH

@@ -713,8 +713,8 @@ impl Qwen35Model {
         let mut hidden = embedded;
         let mut retained = Vec::with_capacity(n_layers);
         let mut chain: Option<CommandEncoder> = None;
-        // Layer chains only; the output head stays canonical and allocates
-        // its outputs as before.
+        // Keep the selected projection through the head as cohort widths vary.
+        // Only layer intermediates use the step's pooled-output scope.
         let projection_scope =
             JointProjectionScope::enter_step(options.projection, width_u32, packing.dflash2_verify);
         let pooled_scope = decode_pool::StepPooledOutputs::enter(options.pooled_outputs);
@@ -989,7 +989,6 @@ impl Qwen35Model {
         }
         mlx_native::command_timeline::mark("joint.layers_committed");
         drop(pooled_scope);
-        drop(projection_scope);
 
         // ---- Output head: final norm, lm_head, per-row argmax ----
         let mut enc = device
@@ -1118,6 +1117,7 @@ impl Qwen35Model {
             }
             logits
         };
+        drop(projection_scope);
         enc.memory_barrier();
         // Decision candidates of host-sampled verify rows: per window with a
         // base history, the history tokens' logits and the argmax outside

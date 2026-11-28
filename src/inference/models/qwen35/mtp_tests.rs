@@ -1,4 +1,5 @@
 use super::super::gpu_full_attn::{download_f32, upload_f32};
+use super::super::joint_projection::JointProjectionKernel;
 use super::super::kv_cache::HybridKvCache;
 use super::super::mtp::MtpFfnKind;
 use super::super::mtp_weights_load::mtp_tensor_names;
@@ -545,6 +546,7 @@ fn prompt_catchup_aligns_target_and_mtp_cursors() {
         &device,
         &mut registry,
         &cfg,
+        JointProjectionKernel::Canonical,
     )
     .expect("MTP full-prompt catch-up");
     for full in &mut kv.full_attn {
@@ -636,6 +638,7 @@ fn catchup_real_roots_pool_retention_and_every_submitted_command_are_checked() {
                     crate::serve::multi_seq_kv::SlotId(0),
                     &[0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2],
                     &device, &mut registry, &cfg,
+                    JointProjectionKernel::Canonical,
                 );
                 assert_eq!(injected.seen(), (fail < 4, 4));
                 if fail < 4 {
@@ -783,6 +786,7 @@ fn quantized_dedicated_catchup_keeps_token_ids_at_power_of_two_geometry() {
             &tokens, None, &target, &shared, &mut cache,
             crate::serve::multi_seq_kv::SlotId(0), &positions,
             &device, &mut registry, &cfg,
+            JointProjectionKernel::Canonical,
         );
         assert_eq!(checked.seen(), (false, 0),
             "joining MTP must not replace or prematurely settle shared commands");

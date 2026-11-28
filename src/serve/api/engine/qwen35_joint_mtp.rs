@@ -89,7 +89,9 @@ pub(super) fn run_qwen35_joint_mtp_group(
                 options: config.step,
             },
             supervisor,
-            &mut |qwen, kv, requests| qwen.draft_joint_mtp(kv, requests, supervisor),
+            &mut |qwen, kv, requests| {
+                qwen.draft_joint_mtp(kv, requests, config.step.projection, supervisor)
+            },
             &|error| !supervisor.is_healthy() || is_fatal_command_buffer_error(error),
             None,
             None,
