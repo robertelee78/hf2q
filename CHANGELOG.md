@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- C2 lifecycle fixtures use complete registered peer prompts and install their ready decode states before advancing the four-client cohort. This avoids premature peer completion during setup; canonical EOS handling and the three-active-peer check remain unchanged. No production default or whole-C2 qualification changes.
 - Keep Qwen joint MTP's selected cohort-invariant projection through the output head, batched drafting and accepted-row cache catch-up. Ordinary prompt and serial routes retain their existing dispatcher; cache/logit equality checks and real-model C2 qualification requirements are unchanged.
 - Keep repository-only four-agent Python regression modules out of the crate archive. Runtime/operator helpers and Rust unit-test fixtures remain included; registry source builds retain upload-size headroom as C2 tooling grows.
 - C2 cold-twin checks compare complete active cache state rather than physical ping-pong selectors deliberately reset by anchor restore. Raw selectors remain captured and validated; peer/no-mutation, own-Settlement and fresh-reset checks stay literal. No numerical tolerance or release gate changes.

@@ -363,7 +363,9 @@ fn prepare_peers(fixture: &mut Fixture, lane: &mut Lane) -> Result<()> {
     let supervisor = fixture.supervisor.clone();
     let mut states = Vec::new();
     for index in 1..4 {
-        let tokens = fixture.packet.workload.lanes[index][..128].to_vec();
+        // A truncated synthetic prefix can already predict EOS (Qwen36 lane3).
+        // Use the complete registered peer prompt; never mask terminal tokens.
+        let tokens = fixture.packet.workload.lanes[index].clone();
         lane.driver.admit(SlotId(index as u32), tokens.len(), DECODE_LIMIT)?;
         let qwen = fixture.qwen();
         let mut pending = Qwen35PrefillState::begin(tokens, SamplingParams {
@@ -381,9 +383,13 @@ fn prepare_peers(fixture: &mut Fixture, lane: &mut Lane) -> Result<()> {
             }
         }
     }
-    lane.driver.run(fixture, &mut lane.cache, states, &mut lane.store, Some(1))?;
+    // Prefill already generated each peer's first token. Install their ready
+    // states without advancing them before the fourth client joins the cohort.
+    let outcome = lane.driver.run(fixture, &mut lane.cache, states, &mut lane.store, Some(0))?;
     ensure!((1..SLOTS).all(|slot| lane.driver.active(SlotId(slot))),
-        "concurrency fixture must retain all three actually decoding peers");
+        "concurrency fixture must retain all three actually decoding peers; active={:?}; completed={:?}",
+        [lane.driver.active(SlotId(1)), lane.driver.active(SlotId(2)), lane.driver.active(SlotId(3))],
+        outcome.tokens);
     Ok(())
 }
 pub(super) fn begin_acquisition(fixture: &Fixture, lane: &Lane, prompt: &[u32],
