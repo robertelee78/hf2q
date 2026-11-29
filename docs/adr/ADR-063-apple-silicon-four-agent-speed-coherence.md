@@ -240,6 +240,8 @@ Acceptance:
 
 - C23 repair candidate (2026-11-24): source-bound saved-K1 native replay identifies raw-versus-persisted-TQ prefill attention as a representation fork, not an offset-kernel discrepancy on those captured projections. Cold and resumed TQ-only prefill are being aligned on the persisted representation, including the fused encoder, while F32-cache controls retain their representation. This changes old cold arithmetic (Class B); it does not relax the decision envelope, same-route twin, independent task-quality, fresh-Q5, fairness, performance or release gates. See [C2 design §7.2.1](../research/adr063-c2-design.md#721-c23-persisted-kv-representation-repair-candidate-2026-11-24) for measured scope and limits. The original `FAILED CLOSED4/4`, spent seven-total diagnostic budget and final thermal failure remain immutable; offline data/kernel parity supplies no acquisition, calibration, C2 or release acceptance and authorizes no further diagnostic load.
 
+- Lifecycle fixture setup consumes complete registered peer vectors and installs their real ready decode states without an extra scheduler tick before the fourth client joins. Native Qwen3.6 observations showed a truncated peer ending during prefill and complete-prompt peers ending during that premature tick. Canonical sampling/EOS handling and the requirement for all three active peers remain unchanged. A focused repaired-case pass is not fresh Q5 calibration or whole-C2 qualification; the integrated-source gates above remain mandatory.
+
 
 Repository ownership: hf2q owns Qwen model/cache integration and anchor selection; consume published mlx-native operations. Any required state-copy or storage primitive is implemented and parity-tested in mlx-native before a pinned hf2q integration.
 
