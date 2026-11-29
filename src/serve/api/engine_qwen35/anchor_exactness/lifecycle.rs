@@ -383,7 +383,9 @@ fn prepare_peers(fixture: &mut Fixture, lane: &mut Lane) -> Result<()> {
             }
         }
     }
-    let outcome = lane.driver.run(fixture, &mut lane.cache, states, &mut lane.store, Some(1))?;
+    // Prefill already generated each peer's first token. Install their ready
+    // states without advancing them before the fourth client joins the cohort.
+    let outcome = lane.driver.run(fixture, &mut lane.cache, states, &mut lane.store, Some(0))?;
     ensure!((1..SLOTS).all(|slot| lane.driver.active(SlotId(slot))),
         "concurrency fixture must retain all three actually decoding peers; active={:?}; completed={:?}",
         [lane.driver.active(SlotId(1)), lane.driver.active(SlotId(2)), lane.driver.active(SlotId(3))],
