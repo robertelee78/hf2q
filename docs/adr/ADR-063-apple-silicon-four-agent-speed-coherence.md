@@ -584,6 +584,17 @@ Validation: Independent review of the combined candidate and raw receipts, follo
 
 Predecessors: F3, Q2, Q3, Q5, Q4-QWEN38, Q4-GEMMA, Q4-GEMMA-ATTN, Q4-DS4, Q4-DS4-RACE, Q4-QWEN36.
 
+Accepted predecessor binding (2026-11-29): the existing Q4 predecessor
+`robertelee78/hf2q:ADR-063:Q4-DS4-RACE` (#667) names immutable candidate
+`3449edeaeb34350dd817e50c782e79e6a4e95c25`, production SHA256
+`1c78cce4a3728e0b1cb88a06902f886eec6e5445ec313deb49fc09c9337d7104`.
+Its six-pattern, two-artifact gate-11 equivalence links the accepted configured
+Win at `a76b83785fd1b245039431fd9f45dbba83b9d6a4` to actual release defaults;
+the source predecessor, extracted dependency and awa candidate/verdict use this
+same work key. [Independent combined acceptance](https://github.com/robertelee78/hf2q/issues/667#issuecomment-7263054516)
+does not accept the other family predecessors or close Q4.
+
+
 Priority: High. Core scope.
 
 Delivery boundary: Release v0.1.30, or the first published hf2q release containing each family's independently accepted configuration.
@@ -1056,6 +1067,41 @@ Acceptance:
 - Outcome 2026-11-11, campaign of record `q4-deepseek4-ds4file-release-gate-v4` (Q3 design, no stock arm, 20 blocks, every control complete, independently reviewed; `verdict.json`: `Win`, `Complete`, no reasons; reported in #667): candidate/peer four-agent makespan ratio on the ds4 file 0.9542 (95% CI 0.9310–0.9780, half-width 2.49 points). The vs-v0.1.29 terms come from the bound same-artifact record `q4-deepseek4-stock-release-gate-v3` on hf2q's own artifact: ratio 0.7306 (95% CI 0.7245–0.7369, 5 blocks). Campaigns v1–v3 on the ds4 file were `Failed` on a peer task failure in a control stage. The experiment arm was commit `a76b8378` with three switches set by hand through an out-of-tree case: `HF2Q_DEEPSEEK_BATCHED_ATTN_CORES=1`, `HF2Q_DEEPSEEK_ROW_EXACT_MATVEC=1` and `HF2Q_DEEPSEEK_TAIL_ROWS_STEP=1`. It is therefore a Win of that configuration, not yet of a release candidate's defaults.
 
 - Default configuration (operator decision 2026-11-12): since v0.1.30 an unset switch resolves to `1` for all three on a DeepSeek-V4 model, `0` is each one's kill switch and any other value still refuses the load. All three are bitwise equal to the routes they replace (the row-exact kernel replays the stock one-row result, a rows step equals its one-token steps, batched cores equal per-row cores), so the defaults change no output bit on hf2q's artifact or on the ds4 file and the S3 joint == serial gate is unaffected. None can refuse an artifact: a product the row-exact kernel does not reproduce keeps its stock route, rows steps run one-token steps while joint decode is unavailable for the artifact or process, and a layer with a row at position 0 keeps per-row cores. Every load logs `DeepSeek-V4 default routes resolved` with each value, its source and whether the joint routes are available, and `/hf2q/v1/runtime` publishes the three under `active_controls.default_routes`. Rows steps do not follow `HF2Q_DEEPSEEK_JOINT_DECODE=0` (which restores serial decode only); their own kill switch does. The build-time `HF2Q_DEEPSEEK_ROW_EXACT_MATVEC_DEFAULT` is removed: DeepSeek-V4 Q1 packets declare `matvec_kernels`, `tail_rows_step` and `attn_cores` (absent = the retained Stock / Off / PerRow), and the endpoint supervisor sets the three switches from the packet, which keeps the stock family reachable under supervision. The release-candidate re-run or `ExactTranscripts` equivalence on these defaults (Q4 gate 11) is still required.
+
+- Release-default equivalence evidence (2026-11-29, #667): clean candidate
+  `3449edeaeb34350dd817e50c782e79e6a4e95c25`, production SHA256
+  `1c78cce4a3728e0b1cb88a06902f886eec6e5445ec313deb49fc09c9337d7104`
+  with published, locked mlx-native 0.24, completed the original ds4-file n4, n1,
+  3+1, 2+2 and 1+3 patterns and the bound original own-artifact n4 pattern.
+  All 147 original turn positions have identical normalized request histories
+  **and** assistant outputs against fixed first measured references; the
+  conditional `ExactTranscripts` label alone was not used. All 147 prompt-token
+  and cached-token counts also match, including 126 nonzero-prefix follow-ups.
+  Each role passed a fresh Q5 calibration with the original four physical slots,
+  262144 context per slot, 8 GiB shared KV, policies and native/strict/owned-cleanup
+  guards. Every actual runtime reported `RowExact`, `On` and `Batched` with source
+  `default`; no switch was manually enabled and no historical memory cap was
+  transferred. The two original artifacts, ds4 `ca22ae2f…61c0` and own
+  `50df7e3d…aad6`, were whole-file hashed through held FDs before the runs.
+  The initial stale sandbox-capability input failure ran no coding requests;
+  its one load and five canceled grants remain preserved. The corrected native
+  DeepSeek approval passed its actual model-free consumer before six successful
+  one-shot runs. All seven loads are counted; there were no extra warmups or
+  rewritten raw qualification flags. This is Q4 gate 11 equivalence evidence for
+  the configured Win above, not a new statistical speed measurement or acceptance
+  of the other release stories.
+  [Complete source-bound evidence](https://github.com/robertelee78/hf2q/issues/667#issuecomment-7263014463);
+  component terminal SHA256 `e5332d1871279042e0bff3f49b1018cbaa58da8954ae74c16916e995b6607858`.
+  [Independent combined and three-patch acceptance](https://github.com/robertelee78/hf2q/issues/667#issuecomment-7263054516)
+  names the same candidate and accepts these 21 actual coding tasks externally;
+  raw pending/false consumer fields remain unchanged. Historical n1 regression
+  results remain disclosure-only (peer CI upper bound 0.9446729068), peer TTFT is
+  disclosed rather than gated, and peer SSE gaps remain non-comparable. The
+  separately labeled same-file native ds4 comparison remains `Unavailable`
+  after ten valid pairs and a block-11 memory-floor stop, never a second Win.
+  Historical trace/log attribution retains its stated warm/cold distortion and
+  projected costs; it is not current-default profiling.
+
 
 Repository ownership: mlx-native owns the IQ2_XXS type, grids, kernels and their parity tests through ADR-066 N-IQ2XXS; hf2q owns the loader for this file, quality checks, the harness changes, Q5 calibration and campaigns.
 
