@@ -617,6 +617,12 @@ is published; review-only resume never reruns a settled task. Q3/F2 admission
 reproduces the bound raw outcomes and review verdict. This repairs the
 consumer's unit of observation, not the policy, sampling or thresholds.
 
+The canonical quality runner enforces §8's existing 60-second inter-load
+cooldown, including on execution resume. Acceptance reconstructs the gap
+from native registration and empty/reaped cleanup clocks in the bound receipts.
+A raw task-quality `Pass` without this execution condition is retained evidence,
+not C2 acceptance; review-only resume cannot repair an under-cooled capture.
+
 - **Cancel smoke** (`scripts/four_agent/cancel_smoke.py`, `q5_cases/cancel-qwen38.json` and a Qwen3.6 derivative) with K = 4 and with K = 1. Its receipt adds, for every cancelled request whose client retries:
   - the retry's semantic TTFT;
   - the recovered depth (`restores_total{rank}` and the restored token count, or 0 for a reset);

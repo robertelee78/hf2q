@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import signal
+import time
 import q5_calibration
 import q5_policy
 import q5_runtime
@@ -225,7 +226,7 @@ def build_plan(args, environ):
             "sources": {name: sha256(HERE / name) for name in
                         ("quality_campaign.py", "quality_outcomes.py", "quality_launch.py", "q2_run_audit.py",
                          *coding_instances.MODULES, "qwen_n4_live_smoke.py")},
-            "arms": arms, "schedule": schedule(args.instances, tuple(arms))}
+            "arms": arms, "schedule": schedule(args.instances, tuple(arms)), "cooldown_seconds": 60}
     if args.negative_control_receipt is not None:
         receipt = Path(args.negative_control_receipt).resolve()
         plan["negative_control_receipt"] = {"path": str(receipt), "sha256": sha256(receipt)}
@@ -407,6 +408,7 @@ def checked_verdict(manifest):
             "quality campaign is not a complete per-agent campaign")
     require(manifest.get("plan_sha256") == plan_sha256(manifest["plan"]), "quality plan changed")
     plan = manifest["plan"]
+    require(plan.get("cooldown_seconds") == 60, "quality campaign lacks the frozen 60-second cooldown")
     arms = ("subject",) if plan["reference_kind"] is None else ("subject", "reference")
     expected = schedule(plan["instances"], arms)
     require(set(plan["arms"]) == set(arms) and plan["schedule"] == expected,
@@ -415,6 +417,7 @@ def checked_verdict(manifest):
     cases = {arm: quality_launch.bound_json(spec["case"], spec["case_sha256"])
              for arm, spec in plan["arms"].items()}
     consumed = set()
+    previous_empty_ns = None
     for run, slot in zip(manifest["runs"], expected):
         require(all(run.get(key) == value for key, value in slot.items()), "quality task slot changed")
         require(bool(run["attempts"]), "quality task has no attempt")
@@ -424,6 +427,17 @@ def checked_verdict(manifest):
             consumed.update(references)
             outcome = ("NotStarted" if receipt is None else
                        classify(receipt, summary, slot["instance"], plan["instance_table"]["sha256"])[0])
+            quality_launch.validate_runner(record, plan["supervisor_source_bindings"])
+            if receipt is not None and receipt.get("server") is not None:
+                launches = [receipt["server"]["native_launch"]]
+                if receipt.get("client_native_launch") is not None:
+                    launches.append(receipt["client_native_launch"])
+                quality_launch.validate_cleanup(receipt.get("cleanup"), launches)
+                started_ns = receipt["server"]["native_launch"]["registered_ns"]
+                empty_ns = receipt["cleanup"]["empty_ns"]
+                require(previous_empty_ns is None or started_ns - previous_empty_ns >= 60_000_000_000,
+                        "quality runtime started before the 60-second post-cleanup cooldown")
+                previous_empty_ns = empty_ns
             if index < len(run["attempts"]) - 1:
                 require(outcome == record.get("outcome") == "NotStarted",
                         "quality task was retried after it started or became invalid")
@@ -448,6 +462,7 @@ def checked_verdict(manifest):
 def run(plan, cases, out, environ, runner=subprocess_runner, resume=False, patch_review=None):
     path = out / "manifest.json"
     digest = plan_sha256(plan)
+    require(plan.get("cooldown_seconds") == 60, "quality campaign lacks the frozen 60-second cooldown")
     if resume:
         manifest = load_json(path)
         require(manifest is not None and manifest.get("plan_sha256") == digest,
@@ -475,6 +490,8 @@ def run(plan, cases, out, environ, runner=subprocess_runner, resume=False, patch
         last = entry["attempts"][-1] if entry["attempts"] else {}
         require(last.get("outcome") != "Invalid", f"run {entry['index']} is Invalid ({last.get('reason')}); "
                 "no reruns after the task started, so start a new campaign")
+        # Start even a resumed campaign cold; review-only resumes never reach this point.
+        time.sleep(plan["cooldown_seconds"])
         record = launch(entry, case, plan, out)
         manifest["status"] = "Running"
         save(path, manifest)
