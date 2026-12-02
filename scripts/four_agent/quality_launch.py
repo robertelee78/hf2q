@@ -7,6 +7,7 @@ from pathlib import Path
 import q5_calibration
 import q5_case
 import q5_runtime
+import q5_policy
 
 
 def require(condition, message):
@@ -80,13 +81,16 @@ def validate_ownership(receipt):
         require(launch["root_identity"]["pid"] == process["pid"], "Native9 process root differs")
 
 
-def validate_runner(record, bindings):
+def validate_runner(record, bindings, *, allow_memory_stop=False):
     source_population(bindings, {path.name for path in q5_calibration.source_paths()})
     reference = record.get("runner_ownership")
     require(isinstance(reference, dict), "outer Native9 evidence missing")
     proof = bound_json(reference["path"], reference["sha256"])
     launch = proof.get("launch") or {}
-    require(proof.get("argv") == record["argv"] and proof.get("stop") is None and
+    stop = proof.get("stop")
+    allowed = stop is None or (allow_memory_stop and isinstance(stop, dict) and
+                               stop.get("reason") in q5_policy.MEMORY_STOPS)
+    require(proof.get("argv") == record["argv"] and allowed and
             proof.get("source_bindings") == bindings and launch.get("exec_argv") == record["argv"],
             "outer Native9 invocation or source bindings differ")
     gate = launch.get("gate_argv") or []

@@ -56,6 +56,73 @@ An operator supervisor may preserve that rejected observation and request a fres
 reading within its existing attempt/deadline limits. It must not retry a valid
 low-memory or pressure reading, and an interrupted campaign remains incomplete.
 
+## Existing finite peer selectors: canonical strict execution
+
+`peer_selection.py` adapts an existing frozen Qwen selector, not a new search
+policy. `prepare` binds its exact plan, prepared receipt, selector source and
+per-family parent inputs into a fresh external namespace. It preserves the
+registered screen order, cases, historical incumbent score, warmup plus three
+timed positions, task-only retry limits and exact-winner-only fresh confirmation.
+It refuses prior extension spend rather than restarting its allowance.
+
+Original template, approval, executable and source hashes remain immutable.
+Only the explicitly bound client toolchain/sandbox substitutions may replace
+their original inputs. Execution exclusively claims the original registered
+runtime's `RUN-CLAIM`, not just the new preparation directory, and persists each
+immutable launched-attempt record before dispatch. A second output namespace
+cannot reset screening, retry or confirmation spend. Preparation and reduction
+never acquire that execution claim.
+
+Only the original `rank`, nested `configuration` reducer and final selection
+control flow are evaluated from the pinned selector. Old private controllers,
+guards and harnesses remain historical evidence; they are never executed.
+`run` calls canonical `q5_calibration.py` through
+`quality_campaign.subprocess_runner`. The existing canonical sampler is reused
+for the strict envelope, with normal label **and integer level 1**, exactly zero
+positive swap growth, error-free observations and checks through proven cleanup.
+The strict 360-second budget starts after the retained power-before gate and
+before strict binding/baseline; it never resets at server readiness or client
+launch. The independent 450-second owned outer budget includes power-before,
+cleanup and power-after. The current canonical release-power helper must accept
+both observations, with an unchanged allowed power mode. Expiry never bypasses
+Native9 cleanup. Each attempt reacquires the existing shared hostq measurement
+lease, with the original 65-second post-cleanup cooldown outside that lease.
+Unproven cleanup/sampler shutdown or post-run source drift retains that lease.
+Observer-helper lifetime uncertainty is retained as structured Native9 evidence
+and makes cleanup unproven, including swallowed thermal-observation errors and
+sampler-thread helpers. An ordinary policy rejection with proven helper cleanup
+does not imply a leaked process.
+The reported final thermal state is the owned power-after observation; replay
+requires exact agreement and starts no extra helper after the proof is finalized.
+
+Ordinary Q5 defaults remain critical-only pressure and the existing positive
+swap tolerance. Cases opt into strict pressure with `policy.normal_pressure_only`
+and zero swap with `policy.swap_growth_tolerance_bytes: 0`.
+Q5's optional `--deadline-seconds` charges its own main entry, identities,
+baseline and cleanup. The strict callback enforces the earlier encompassing
+360-second deadline while Q5 performs those operations.
+
+`reduce --configuration ID --attempts FILE` feeds already captured canonical
+receipts through that original configuration reducer without launching anything.
+The input is the complete ordered array of attempt records, including failures
+and retries, from `campaign.json`'s `attempts` field. It requires outer Native9
+ownership, raw strict samples, inner launch/readiness/approval evidence, actual
+four-task oracles and trained unary/SSE exercise. A configuration score is **not**
+a complete selection. Omitting `--configuration` replays the entire original
+finite selection and exact-winner confirmation; missing, extra or out-of-order
+attempts refuse a complete result. Every reduction output namespace must be new.
+Passing attempts require actual inner server/client launches and raw task/timing
+audits. Replay joins each ordinal to the original claim and immutable launched
+ledger; dropping or relabeling a failed retry cannot produce a complete result.
+Every raw sample and final observation records `monitor_ready_ns`, the predictor
+value used for that feed under the readiness/feed lock. Replay uses that captured
+boundary, not the earlier timestamp recorded before readiness checks finished.
+
+Preparation/reduction cannot establish operating readiness, Q4 acceptance or
+release qualification. The parent owns admission, host serialization, the actual
+previous owned cleanup handoff, and a fresh negative control on the final exact
+source closure. An old control's latency is never transplanted across closures.
+
 ## Owned tool observation
 
 The coding client's `qwen38_n1_process.py` requests tool RSS observations every

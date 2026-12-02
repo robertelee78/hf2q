@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -94,7 +95,8 @@ class StopRules(unittest.TestCase):
     def test_priority_names_first_rule_but_records_all(self):
         stop = self.first_stop([sample(0, host(level=4, free_cached=GIB, swap=GIB), footprint=99 * GIB)], footprint_cap_bytes=GIB)
         self.assertEqual(stop['reason'], 'pressure_critical')
-        self.assertEqual([v[0] for v in stop['all_violations']], list(p.MEMORY_STOPS))
+        self.assertEqual([v[0] for v in stop['all_violations']],
+                         ['pressure_critical', 'swap_growth', 'free_cached_floor', 'footprint_cap'])
 
     def test_consecutive_blind_samples_fail_safe(self):
         blind = lambda i: sample(i, None)
@@ -920,6 +922,63 @@ class DynamicFloor(unittest.TestCase):
         self.assertEqual(seeded.feed(sample(0, host(free_cached=12 * GIB)))['reason'], 'free_cached_floor')
         unmeasured = p.Monitor(BASELINE, policy(), None, 'unavailable', seed_rate=20 * GIB)
         self.assertEqual(unmeasured.effective_floor(), 10 * GIB)
+
+
+class SamplerReadiness(unittest.TestCase):
+    def test_rows_capture_live_feed_boundary_not_eventual_readiness(self):
+        from test_q5_native_ownership import Table
+        with mock.patch.object(q5_runtime.native_owned, 'NativeTable', Table):
+            latch = q5_runtime.StopLatch()
+        monitor = p.Monitor(BASELINE, policy(), NC_LATENCY, 'nc')
+        activate, attempted, activated = threading.Event(), threading.Event(), threading.Event()
+        original_feed = monitor.feed
+
+        def feed(observation):
+            self.assertTrue(latch.lock._is_owned())
+            if observation['index'] == 1:
+                activate.set()
+                self.assertTrue(attempted.wait(2))
+                self.assertFalse(activated.is_set())
+            return original_feed(observation)
+
+        def ready():
+            if activate.wait(2):
+                attempted.set()
+                with latch.lock:
+                    monitor.ready_ns = 0
+                activated.set()
+
+        def observe(index, *args):
+            if index == 2:
+                self.assertTrue(activated.wait(2))
+                sampler.halt.set()
+            value = {0: 60, 1: 50, 2: 49}[index] * GIB
+            observation = host(free_cached=value)
+            observation['vm'].update(file_backed_bytes=GIB, free_bytes=value - GIB, speculative_bytes=0)
+            return {**sample(index, observation), 'errors': []}
+
+        worker = threading.Thread(target=ready)
+        with tempfile.TemporaryDirectory() as directory:
+            sampler = q5_runtime.Sampler(monitor, 0, Path(directory) / 'samples.jsonl', latch)
+            with (mock.patch.object(monitor, 'feed', side_effect=feed),
+                  mock.patch.object(q5_runtime, 'take_sample', side_effect=observe)):
+                worker.start()
+                sampler.start()
+                sampler.join(5)
+                worker.join(5)
+            self.assertFalse(sampler.is_alive())
+            self.assertFalse(worker.is_alive())
+            self.assertIsNone(sampler.error)
+            rows = [json.loads(line) for line in sampler.path.read_text().splitlines()]
+        self.assertEqual([row['monitor_ready_ns'] for row in rows], [None, None, 0])
+        self.assertEqual(monitor.max_load_drop, 10 * GIB)
+        self.assertEqual(monitor.max_rate, 2 * GIB)
+        replay = p.Monitor(BASELINE, policy(), NC_LATENCY, 'nc')
+        for row in rows:
+            replay.ready_ns = row['monitor_ready_ns']
+            observation = sample(row['index'], host(free_cached=row['host']['free_plus_cached_bytes']))
+            replay.feed(observation)
+        self.assertEqual(replay.summary(), monitor.summary())
 
 
 class ArtifactIdentity(unittest.TestCase):

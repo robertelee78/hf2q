@@ -7,6 +7,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -21,6 +22,37 @@ native_owned = q5_host.native_owned
 OWNERSHIP_SCHEMA = native_owned.SCHEMA
 FOOTPRINT_SOURCE = 'proc_pid_rusage:RUSAGE_INFO_V0:ri_phys_footprint'
 _FOOTPRINT_LOCAL = threading.local()
+
+
+class CommandDeadline:
+    """One monotonic entrypoint budget; cleanup is mandatory even after expiry."""
+
+    def __init__(self, seconds, started_ns=None):
+        if seconds is not None and (type(seconds) not in (int, float) or
+                                    not math.isfinite(seconds) or seconds <= 0):
+            raise ValueError('deadline seconds must be finite and positive')
+        self.seconds = seconds
+        self.started_ns = time.monotonic_ns() if started_ns is None else started_ns
+        self.expires_ns = None if seconds is None else self.started_ns + math.ceil(seconds * 1e9)
+
+    def expired(self):
+        return self.expires_ns is not None and time.monotonic_ns() >= self.expires_ns
+
+    def stop(self):
+        return {'reason': 'command_deadline', 'detail': str(self.seconds), 'sample_index': None,
+                'sample_start_ns': time.monotonic_ns(), 'sample_end_ns': None}
+
+    def trip(self, latch):
+        if self.expired():
+            latch.trip(self.stop())
+            return True
+        return False
+
+    def record(self):
+        now = time.monotonic_ns()
+        return {'seconds': self.seconds, 'started_ns': self.started_ns, 'expires_ns': self.expires_ns,
+                'origin': 'main entry, never reset', 'elapsed_seconds': (now - self.started_ns) / 1e9,
+                'exceeded': self.expires_ns is not None and now >= self.expires_ns}
 
 
 class _RusageInfoV0(ctypes.Structure):
@@ -369,6 +401,7 @@ class StopLatch:
         self.lock, self.event = threading.RLock(), threading.Event()
         self.stop, self.signal_ns, self.groups, self.armed = None, None, [], True
         self.ownership = Ownership(self.lock)
+        self.observer_custody = q5_host.ObserverCustody()
 
     def trip(self, stop):
         with self.lock:
@@ -397,17 +430,27 @@ class Sampler(threading.Thread):
         self.monitor, self.interval, self.latch = monitor, interval, latch
         self.path, self.halt = path, threading.Event()
         self.pgid, self.roots, self.known = None, set(), latch.ownership
+        self.observer_custody = latch.observer_custody
         self.error = None
+        self.deadline = None
 
     def run(self):
+        with q5_host.observer_scope(self.observer_custody):
+            self._run()
+
+    def _run(self):
         index, target = 0, time.monotonic()
         try:
             with open(self.path, 'w', encoding='utf-8') as out:
                 while not self.halt.is_set():
+                    if self.deadline is not None:
+                        self.deadline.trip(self.latch)
                     sample = take_sample(index, self.pgid, tuple(self.roots), self.known)
-                    decision = self.monitor.feed(sample)
-                    row = {**{key: sample[key] for key in ('index', 'start_ns', 'end_ns', 'group', 'errors')},
-                           'host': compact(sample['host'])}
+                    with self.latch.lock:
+                        ready_ns = self.monitor.ready_ns
+                        decision = self.monitor.feed(sample)
+                        row = {**{key: sample[key] for key in ('index', 'start_ns', 'end_ns', 'group', 'errors')},
+                               'host': compact(sample['host']), 'monitor_ready_ns': ready_ns}
                     out.write(json.dumps(row, separators=(',', ':')) + '\n')
                     out.flush()
                     if decision is not None:

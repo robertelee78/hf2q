@@ -4,6 +4,8 @@ Every wrapper runs a fixed system binary with an argv list (never a shell) and a
 short timeout. Parsers reject output they do not fully understand instead of
 returning partial numbers; a failed observation is a blind sample, never zero.
 """
+from contextlib import contextmanager
+import copy
 import hashlib
 import os
 from pathlib import Path
@@ -139,6 +141,7 @@ def _observe_command(argv, timeout):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, pass_fds=(reader,), start_new_session=True)
         tree.child = child
+        _observer_active(tree)
         os.close(reader)
         reader = -1
         identity = native.process(child.pid)
@@ -146,6 +149,7 @@ def _observe_command(argv, timeout):
                              and identity['pgid'] == child.pid, 'observer gate identity unavailable')
         tree.known[child.pid] = identity
         tree.root_pgid = identity['pgid']
+        _observer_active(tree)
         tree.observe()
         native_owned.require(os.write(writer, b'x') == 1, 'observer gate release failed')
     except BaseException as error:
@@ -158,7 +162,15 @@ def _observe_command(argv, timeout):
             if child.pid in tree.known:
                 _finish_observer(tree)
             else:
-                child.communicate(timeout=timeout)
+                try:
+                    child.communicate(timeout=timeout)
+                except BaseException as reap_error:
+                    _observer_uncertain(tree, error=reap_error)
+                    raise
+                if child.returncode is None:
+                    _observer_uncertain(tree, error=error)
+                else:
+                    _observer_reaped(tree)
         if isinstance(error, native_owned.OwnershipError):
             raise ObservationError('native observer registration unavailable: ' + repr(error)) from error
         raise
@@ -273,6 +285,66 @@ def listeners(port):
 _LOCAL = threading.local()
 
 
+class ObserverCustody:
+    """Shared helper-lifetime uncertainty, explicitly transferred to sampler threads."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failures = []
+        self.active = {}
+
+    def observe(self, tree):
+        evidence = _observer_evidence(tree)
+        with self.lock:
+            self.active[id(tree)] = copy.deepcopy(dict(evidence, in_flight=True))
+
+    def finish(self, tree, evidence=None):
+        with self.lock:
+            self.active.pop(id(tree), None)
+            if evidence is not None:
+                self.failures.append(copy.deepcopy(evidence))
+
+    def apply(self, cleanup):
+        with self.lock:
+            failures = copy.deepcopy(self.failures + list(self.active.values()))
+        if failures:
+            cleanup = dict(cleanup or {}, proven=False, observer_cleanup_failures=failures)
+        return cleanup
+
+
+@contextmanager
+def observer_scope(custody):
+    previous = getattr(_LOCAL, 'custody', None)
+    _LOCAL.custody = custody
+    try:
+        yield custody
+    finally:
+        _LOCAL.custody = previous
+
+
+def _observer_evidence(tree, *, cleanup=None, error=None):
+    return {'known_identities': list(tree.known.values()), 'root_pgid': tree.root_pgid,
+            'child_pid': None if tree.child is None else tree.child.pid,
+            'cleanup': cleanup, 'error': None if error is None else repr(error)}
+
+
+def _observer_active(tree):
+    custody = getattr(_LOCAL, 'custody', None)
+    if custody is not None:
+        custody.observe(tree)
+
+
+def _observer_reaped(tree):
+    custody = getattr(_LOCAL, 'custody', None)
+    if custody is not None:
+        custody.finish(tree)
+
+
+def _observer_uncertain(tree, *, cleanup=None, error=None):
+    custody = getattr(_LOCAL, 'custody', None)
+    if custody is not None:
+        custody.finish(tree, _observer_evidence(tree, cleanup=cleanup, error=error))
+
+
 def digest(path):
     with open(path, 'rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -298,7 +370,13 @@ def _finish_observer(tree):
     # Reuse proven Native9 traversal, late-child adoption, audited signaling and
     # empty evidence, including for successful helpers that left descendants.
     # The observer has no TERM grace; model/client Q5 policy graces are untouched.
-    cleanup = tree.terminate(term_grace=0, kill_grace=5)
+    try:
+        cleanup = tree.terminate(term_grace=0, kill_grace=5)
+    except BaseException as error:
+        _observer_uncertain(tree, error=error)
+        raise
     if not cleanup['proven']:
+        _observer_uncertain(tree, cleanup=cleanup)
         raise ObservationError('native observer cleanup unproven: ' + repr(cleanup))
+    _observer_reaped(tree)
     return cleanup
