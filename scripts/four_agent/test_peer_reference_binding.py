@@ -64,8 +64,12 @@ class FrozenReference(unittest.TestCase):
         packet.update(template_extra or {})
         template.write_text(json.dumps(packet))
         argv = list(reference['serve_argv'] if actual_argv is None else actual_argv)
-        server = SimpleNamespace(args=argv, pid=12345)
-        actual = q5_calibration.supervised_peer_launch(server, {'binary': argv[0], 'port': '18245'})
+        server = SimpleNamespace(pid=12345, native_launch={
+            'root_identity': {'lifetime_id': 'darwin-unique:12345', 'pid_version': 1},
+            'exec_argv': argv})
+        with patch.object(q5_calibration.q5_host, 'native_table') as table:
+            table.return_value.process.return_value = {'pid_version': 2}
+            actual = q5_calibration.supervised_peer_launch(server, {'binary': argv[0], 'port': '18245'})
         q5_calibration.render_approval({'template': str(template), 'set': set_extra or {}}, {}, out, actual)
         return json.loads((out / 'client-approval.json').read_text())
 
@@ -166,6 +170,21 @@ class FrozenReference(unittest.TestCase):
         (self.root / 'unlisted.dylib').write_bytes(b'not in the frozen receipt')
         with self.assertRaisesRegex(Invalid, 'omits actual sibling'):
             self.consume(self.packet)
+
+    def test_supervisor_requires_gated_registration_and_observed_exec(self):
+        argv = self.reference['serve_argv']
+        plan = {'binary': argv[0], 'port': '18245'}
+        server = SimpleNamespace(pid=12345, args=argv)
+        with self.assertRaisesRegex(CaseError, 'no gated native registration'):
+            q5_calibration.supervised_peer_launch(server, plan)
+        server.native_launch = {
+            'root_identity': {'lifetime_id': 'darwin-unique:12345', 'pid_version': 1},
+            'exec_argv': argv}
+        for current in (None, {'pid_version': 1}):
+            with self.subTest(current=current), patch.object(q5_calibration.q5_host, 'native_table') as table:
+                table.return_value.process.return_value = current
+                with self.assertRaisesRegex(CaseError, 'exec has not been observed'):
+                    q5_calibration.supervised_peer_launch(server, plan)
 
     def test_supervisor_rejects_a_different_actual_launch_speculation(self):
         actual = list(self.reference['serve_argv'])

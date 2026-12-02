@@ -808,6 +808,17 @@ class Campaign(unittest.TestCase):
         with self.assertRaises(ValueError):
             q3.build_plan(self.args('qwen38', '--splash-case', str(HERE / 'q5_cases' / 'peer-qwen38.json')), {}, 'qwen38')
 
+    def launched_record(self, driver, case, output):
+        from test_quality_campaign import runner_proof
+        argv = ['python3', '-B', str(HERE / 'q5_calibration.py'), str(case), '--output', str(output)]
+        proof = runner_proof(argv)
+        driver.frozen['harness'] = {'supervisor_source_bindings': proof['source_bindings']}
+        logs = driver.out / 'logs'
+        logs.mkdir(exist_ok=True)
+        (logs / (output.name + '.stdout.ownership.json')).write_text(json.dumps(proof))
+        return {'name': output.name, 'output': str(output), 'case': str(case),
+                'argv': argv, 'outcome': 'Launched'}
+
     def settle_splash(self, stop, oom=False):
         """A Splash attempt that ends before the client starts, settled and judged by the real driver."""
         import q3_campaign as q3
@@ -824,7 +835,7 @@ class Campaign(unittest.TestCase):
         driver.manifest = {'unavailable': {}, 'status': 'Running'}
         driver.frozen = {'arms': {'splash': {'binary': {'sha256': 'b'}, 'artifact': None, 'peer_build_info': None}}}
         entry = {'name': 'n4-b1-splash', 'arm': 'splash', 'outcome': None, 'attempts': []}
-        record = {'name': 'n4-b1-splash-a0', 'output': str(output), 'case': str(case), 'outcome': 'Launched'}
+        record = self.launched_record(driver, case, output)
         stage = {'workload': 'n4', 'phase_plan': None, 'agents': 4, 'blocks': []}
         driver.settle(stage, entry, record, 1, None)
         self.assertEqual(entry['outcome'], 'Unavailable')
@@ -886,7 +897,7 @@ class Campaign(unittest.TestCase):
         for i in range(3):
             output = out / 'runs' / f'n4-b1-splash-a{i}'
             write_run(output, 'b' * 64, outcome='fail', artifact_sha=None)
-            record = {'name': output.name, 'output': str(output), 'case': str(case), 'outcome': 'Launched'}
+            record = self.launched_record(driver, case, output)
             entry['attempts'].append(record)
             driver.settle(stage, entry, record, 1, 0)
             proceed = driver.consequences(stage, entry, record, halt_unstarted=True)
