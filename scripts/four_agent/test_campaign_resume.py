@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import q3_campaign as q3
 import q3_report
@@ -147,6 +148,7 @@ class CrashingRuns(FakeRuns):
 
 class QualityLaunchedResume(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(qc, "time", Mock()))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)

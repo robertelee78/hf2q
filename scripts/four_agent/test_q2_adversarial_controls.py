@@ -572,6 +572,7 @@ class CampaignControls(Harness):
                 self.assertIn(reason, manifest["halted"]["reason"])
 
     def test_quality_forged_task_success_is_invalid(self):
+        self.enterContext(mock.patch.object(qc, "time", mock.Mock()))
         root = Path(self.tmp.name)
         args = qc.parse_args(["--subject-case", str(QWEN38), "--reference-case", str(QWEN38), "--reference-kind",
                               "stock-hf2q", "--instances", "24", "--negative-control-receipt", str(self.nc),

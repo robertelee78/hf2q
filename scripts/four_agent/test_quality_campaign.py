@@ -238,14 +238,15 @@ class FakeRuns:
                 value["agents"]["agent-0"]["error"] = "task failed"
                 path.write_text(json.dumps(value))
             self.bind_launch(case, argv, output, env,
-                             json.loads((output / "client/summary.json").read_bytes()))
+                             json.loads((output / "client/summary.json").read_bytes()),
+                             launch_ns=(int(output.name.split("-", 1)[0]) + 1) * 61_000_000_000)
             return 0 if kind == "pass" else 1
         (output / "client").mkdir()
         (output / "client" / "summary.json").write_text(json.dumps(summary("Failed", instance=instance)))
         return 1
 
     @staticmethod
-    def bind_launch(case, argv, output, env, summary):
+    def bind_launch(case, argv, output, env, summary, launch_ns=61_000_000_000):
         case_path = argv[3]
         q5 = qc.quality_launch.q5_calibration
         builtins = q5.builtins(output)
@@ -277,9 +278,10 @@ class FakeRuns:
                        client_native_launch={"root_identity": {"pid": 12345}},
                        inputs={spec["template"]: qc.sha256(spec["template"])})
         roots = [native_identity(summary["server_pid"]), native_identity(12345)]
-        receipt["server"]["native_launch"] = {"root_identity": roots[0], "registered_ns": 1}
-        receipt["client_native_launch"] = {"root_identity": roots[1], "registered_ns": 1}
+        receipt["server"]["native_launch"] = {"root_identity": roots[0], "registered_ns": launch_ns}
+        receipt["client_native_launch"] = {"root_identity": roots[1], "registered_ns": launch_ns + 1}
         receipt["cleanup"] = native_cleanup(roots)
+        receipt["cleanup"]["empty_ns"] = launch_ns + 1_000_000_000
         receipt["client"]["pid"] = 12345
         path.write_text(json.dumps(receipt))
 
@@ -304,6 +306,7 @@ def review_patches(out, manifest):
 
 class Campaign(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(qc, "time", Mock()))
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
@@ -391,6 +394,68 @@ class Campaign(unittest.TestCase):
             with self.subTest(key=key):
                 self.assert_admission_rejects(changed)
         path.write_bytes(original)
+
+    def test_runtime_cannot_launch_until_post_cleanup_cooldown(self):
+        self.args.instances = 1
+        plan, cases = qc.build_plan(self.args, {})
+        runs = FakeRuns(lambda i, arm: "pass")
+        now, last_empty = 0, 0
+
+        def pause(seconds):
+            nonlocal now
+            now += seconds
+
+        def runner(*args):
+            nonlocal now, last_empty
+            self.assertGreaterEqual(now - last_empty, 60)
+            code = runs(*args)
+            now += 1
+            last_empty = now
+            return code
+
+        qc.time.sleep.side_effect = pause
+        manifest = qc.run(plan, cases, self.out, {}, runner)
+        self.assertEqual(manifest["status"], "AwaitingPatchReview")
+
+    def test_quality_rejects_launch_before_previous_runtime_cooled_down(self):
+        manifest = self.completed_capture()
+        previous, current = (run["attempts"][-1] for run in manifest["runs"][:2])
+        previous_receipt = json.loads((Path(previous["output"]) / "receipt.json").read_bytes())
+        path = Path(current["output"]) / "receipt.json"
+        receipt = json.loads(path.read_bytes())
+        receipt["server"]["native_launch"]["registered_ns"] = (
+            previous_receipt["cleanup"]["empty_ns"] + 59_999_999_999)
+        path.write_text(json.dumps(receipt))
+        current["receipt_sha256"] = qc.sha256(path)
+        with self.assertRaisesRegex(qc.CampaignError, "60-second post-cleanup cooldown"):
+            qc.checked_verdict(manifest)
+
+    def test_pre_release_runtime_cannot_be_hidden_from_cooldown_history(self):
+        manifest = self.completed_capture()
+        previous = manifest["runs"][0]["attempts"][-1]
+        current = manifest["runs"][1]["attempts"][-1]
+        previous_receipt = json.loads((Path(previous["output"]) / "receipt.json").read_bytes())
+        original_receipt = json.loads((Path(current["output"]) / "receipt.json").read_bytes())
+        for gap in (59_000_000_000, 60_000_000_000):
+            with self.subTest(gap_before_pre_release_runtime=gap):
+                output = self.out / f"pre-release-{gap}"
+                output.mkdir()
+                value = json.loads(json.dumps(original_receipt))
+                launched_ns = previous_receipt["cleanup"]["empty_ns"] + gap
+                value["server"]["native_launch"]["registered_ns"] = launched_ns
+                value["client_native_launch"]["registered_ns"] = launched_ns + 1
+                value["cleanup"]["empty_ns"] = launched_ns + 1_000_000_000
+                value["verdict"]["verdict"] = "ClientFailed"
+                (output / "receipt.json").write_text(json.dumps(value))
+                (output / "summary.json").write_text(json.dumps(summary("Failed", released=False)))
+                record = {**current, "output": str(output), "outcome": "NotStarted",
+                          "receipt_sha256": qc.sha256(output / "receipt.json"),
+                          "client_summary": str(output / "summary.json"),
+                          "client_summary_sha256": qc.sha256(output / "summary.json")}
+                changed = json.loads(json.dumps(manifest))
+                changed["runs"][1]["attempts"].insert(0, record)
+                with self.assertRaisesRegex(qc.CampaignError, "60-second post-cleanup cooldown"):
+                    qc.checked_verdict(changed)
 
     def test_matching_truncated_plan_and_receipt_sources_are_not_admissible(self):
         manifest = self.completed_capture()
