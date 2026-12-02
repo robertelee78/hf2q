@@ -346,22 +346,70 @@ def settle(entry, record, case, plan, code):
         entry["outcome"] = outcome
 
 
-def subprocess_runner(argv, env, stdout, stderr):
-    """Shared campaign callback: gated Native9 launch and fail-closed lifetime cleanup."""
+def release_power(helper):
+    """Existing release power gate, not a replacement power policy."""
+    mode = q5_calibration.q5_host.run([
+        "/bin/bash", "-c",
+        'set -euo pipefail; source "$1"; qwen36_validate_release_power_policy; '
+        'printf "%s:%s" "$QWEN36_POWER_SOURCE" "$QWEN36_POWER_MODE_CODE"',
+        "canonical-peer-power", str(helper)], timeout=10).strip()
+    thermal = q5_calibration.q5_host.thermal_state()
+    require(mode in ("ac:0", "ac:2", "battery:2") and thermal in (0, 1),
+            "unknown/disallowed release power or thermal state")
+    return {"mode": mode, "thermal": thermal}
+
+
+def subprocess_runner(argv, env, stdout, stderr, *, deadline_seconds=None,
+                      strict_policy=None, strict_deadline_seconds=None, negative_control_receipt=None,
+                      power_helper=None):
+    """Shared Native9 callback; optional strict envelope reuses the canonical sampler."""
+    deadline = q5_runtime.CommandDeadline(deadline_seconds)
+    strict_deadline = q5_runtime.CommandDeadline(strict_deadline_seconds, deadline.started_ns)
     latch = q5_runtime.StopLatch()
     owner = latch.ownership
     proof_path = Path(str(stdout.name) + ".ownership.json")
     require(not proof_path.exists(), "campaign ownership evidence already exists")
-    handlers = {}
-    proc = None
-    cleanup = None
+    handlers, strict = {}, None
+    power = None
+    proc = cleanup = sampler = monitor = None
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, lambda signum, _frame: latch.trip(
                 {"reason": "campaign_signal", "signal": signum}))
-        proc = q5_runtime.launch(argv, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
-                                 stderr=stderr, cwd=HERE, latch=latch)
-        while not latch.event.is_set():
+        if power_helper is not None:
+            power = {"helper": {"path": str(power_helper), "sha256": sha256(power_helper)}, "errors": []}
+            power["before"] = release_power(power_helper)
+            # The old strict guard began after the outer power-before gate.
+            # Only the encompassing 450-second budget charges that gate.
+            strict_deadline = q5_runtime.CommandDeadline(strict_deadline_seconds)
+        if strict_policy is not None:
+            policy = q5_policy.effective_policy(strict_policy)
+            require(policy["normal_pressure_only"] and policy["swap_growth_tolerance_bytes"] == 0,
+                    "strict callback requires normal-only pressure and exactly-zero swap tolerance")
+            control = q5_calibration.load_json(negative_control_receipt)
+            require(control.get("supervisor_source_bindings") == q5_calibration.source_bindings() and
+                    control.get("supervisor_sources") == q5_calibration.supervisor_sources(),
+                    "strict callback needs a fresh source-matched negative control")
+            latency = q5_calibration.q5_admission.negative_control_latency(control)
+            strict = {"policy": policy, "floor_inputs": {"latency_ns": latency,
+                      "latency_source": str(negative_control_receipt), "seed_rate_bytes_per_s": 0},
+                      "negative_control": {"path": str(negative_control_receipt),
+                                           "sha256": sha256(negative_control_receipt)}}
+            reason = q5_calibration.preflight({"port": None}, policy, strict)
+            require(reason is None, "strict callback preflight refused: " + str(reason))
+            monitor = q5_policy.Monitor(strict["baseline"], policy, latency, str(negative_control_receipt), 0)
+            sampler = q5_runtime.Sampler(monitor, policy["interval_seconds"],
+                                         Path(str(stdout.name) + ".samples.jsonl"), latch)
+            sampler.deadline = strict_deadline
+            sampler.start()
+        if not deadline.trip(latch) and not strict_deadline.trip(latch):
+            proc = q5_runtime.launch(argv, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                                     stderr=stderr, cwd=HERE, latch=latch)
+            if sampler is not None:
+                sampler.pgid, sampler.roots = proc.pid, {proc.pid}
+        while proc is not None and not latch.event.is_set():
+            if deadline.trip(latch) or strict_deadline.trip(latch):
+                break
             with owner.lock:
                 owner.observe()
             try:
@@ -377,18 +425,49 @@ def subprocess_runner(argv, env, stdout, stderr):
                                                q5_policy.DEFAULT_POLICY["term_grace_seconds"],
                                                q5_policy.DEFAULT_POLICY["kill_grace_seconds"], latch.signal_ns)
             except BaseException as error:
-                save(proof_path, {"argv": argv, "launch": None if proc is None else proc.native_launch,
-                                  "source_bindings": q5_calibration.source_bindings(), "stop": latch.stop,
-                                  "cleanup": {**owner.evidence(), "proven": False, "error": repr(error)}})
+                cleanup = {**owner.evidence(), "proven": False, "error": repr(error)}
                 raise
-            save(proof_path, {"argv": argv, "launch": None if proc is None else proc.native_launch,
-                              "source_bindings": q5_calibration.source_bindings(),
-                              "stop": latch.stop, "cleanup": cleanup})
+            finally:
+                try:
+                    if sampler is not None:
+                        # Like the frozen guard: observe through empty/reaped cleanup,
+                        # then take the same-rule final observation after halting.
+                        time.sleep(policy["interval_seconds"] * 2)
+                        sampler.halt.set()
+                        sampler.join(10)
+                        after = q5_runtime.take_sample(-1)
+                        if not sampler.is_alive():
+                            monitor.feed(after)
+                        strict.update(samples={"file": str(sampler.path), **monitor.summary()},
+                                      sampler_alive=sampler.is_alive(), sampler_error=sampler.error,
+                                      deadline=strict_deadline.record(),
+                                      post_cleanup_observation={
+                                          **{key: after[key] for key in ("index", "start_ns", "end_ns", "group", "errors")},
+                                          "host": q5_runtime.compact(after["host"])})
+                    if power is not None:
+                        try:
+                            power["after"] = release_power(power_helper)
+                            require(power["after"]["mode"] == power["before"]["mode"], "live_power_mode_changed")
+                        except BaseException as error:
+                            power["errors"].append(repr(error))
+                            raise
+                finally:
+                    save(proof_path, {"argv": argv, "launch": None if proc is None else proc.native_launch,
+                                      "source_bindings": q5_calibration.source_bindings(), "stop": latch.stop,
+                                      "cleanup": cleanup, "deadline": deadline.record(), "strict": strict,
+                                      "runner_sha256": sha256(__file__), "power": power})
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
     require(cleanup is not None and cleanup["proven"], "campaign Native9 cleanup unproven")
     require(latch.stop is None, "campaign interrupted; retained Native9 ownership evidence")
+    require(not deadline.expired(), "campaign deadline exceeded through cleanup; retained Native9 evidence")
+    require(not (strict["deadline"]["exceeded"] if monitor is not None else strict_deadline.expired()),
+            "strict command deadline exceeded through cleanup")
+    if monitor is not None:
+        require(not sampler.is_alive() and sampler.error is None and monitor.stop is None and
+                monitor.observed > 0 and monitor.max_blind_run == 0 and monitor.sample_error_count == 0,
+                "strict callback observation/cleanup failed")
     return proc.returncode
 
 

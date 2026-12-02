@@ -18,6 +18,7 @@ DEFAULT_POLICY = {
     'interval_seconds': 0.5,
     'baseline_samples': 6,
     'swap_growth_tolerance_bytes': 512 * MIB,
+    'normal_pressure_only': False,
     'free_cached_floor_bytes': 2 * GIB,
     'footprint_cap_bytes': None,
     'max_blind_samples': 3,
@@ -25,10 +26,11 @@ DEFAULT_POLICY = {
     'kill_grace_seconds': 5.0,
 }
 # Memory stops in evaluation priority; the first violated rule names the stop.
-MEMORY_STOPS = ('pressure_critical', 'swap_growth', 'free_cached_floor', 'footprint_cap')
+MEMORY_STOPS = ('pressure_critical', 'swap_growth', 'free_cached_floor', 'footprint_cap',
+                'strict_pressure_not_normal')
 # Supervisor stops: the run ended before a calibration could be judged.
 SUPERVISOR_STOPS = ('sampler_blind', 'server_exited', 'readiness_timeout', 'readiness_mismatch',
-                    'client_timeout', 'interrupted')
+                    'client_timeout', 'interrupted', 'command_deadline', 'strict_sample_errors')
 STOP_REASONS = MEMORY_STOPS + SUPERVISOR_STOPS
 
 
@@ -49,6 +51,12 @@ def effective_policy(overrides):
     for key, value in policy.items():
         if key == 'footprint_cap_bytes' and value is None:
             continue
+        if key == 'normal_pressure_only':
+            if type(value) is not bool:
+                raise PolicyError('policy normal_pressure_only must be a boolean')
+            continue
+        if key == 'swap_growth_tolerance_bytes' and type(value) is int and value == 0:
+            continue
         if type(value) not in (int, float) or value <= 0:
             raise PolicyError(f'policy {key} must be a positive number')
     for key in ('baseline_samples', 'max_blind_samples', 'swap_growth_tolerance_bytes', 'free_cached_floor_bytes'):
@@ -68,6 +76,17 @@ def baseline_from(samples, policy):
         return None, 'baseline requires every pre-launch sample to be observed'
     if any(h['pressure_level'] >= CRITICAL_PRESSURE_LEVEL for h in hosts):
         return None, 'baseline pressure is critical'
+    if policy.get('normal_pressure_only'):
+        if any(s.get('errors') for s in samples):
+            return None, 'strict baseline contains observation errors'
+        if any(not normal_pressure(h) for h in hosts):
+            return None, 'strict baseline pressure must be normal AND integer level 1'
+    if policy['swap_growth_tolerance_bytes'] == 0:
+        swaps = [h['swap']['used_bytes'] for h in hosts]
+        if any(type(value) is not int or value < 0 for value in swaps):
+            return None, 'strict baseline swap must be observed nonnegative integer bytes'
+        if any(after > before for before, after in zip(swaps, swaps[1:])):
+            return None, 'strict baseline swap grew between samples'
     floor = policy['free_cached_floor_bytes']
     low = min(h['vm']['free_plus_cached_bytes'] for h in hosts)
     if low <= floor:
@@ -81,6 +100,10 @@ def baseline_from(samples, policy):
         'anonymous_bytes': max(h['vm']['anonymous_bytes'] for h in hosts),
         'memorystatus_level': min(h['memorystatus_level'] for h in hosts),
     }, None
+
+
+def normal_pressure(host):
+    return type(host.get('pressure_level')) is int and host['pressure_level'] == 1 and host.get('pressure') == 'normal'
 
 
 def violations(sample, baseline, policy, floor=None):
@@ -103,6 +126,9 @@ def violations(sample, baseline, policy, floor=None):
     cap, value = policy['footprint_cap_bytes'], group.get('footprint_bytes')
     if cap is not None and value is not None and value > cap:
         found.append(('footprint_cap', f'{group.get("footprint_source")} {value} B above cap {cap} B'))
+    # Preserve canonical memory-stop priority; strict restrictions only add stops.
+    if host is not None and policy.get('normal_pressure_only') and not normal_pressure(host):
+        found.append(('strict_pressure_not_normal', 'require normal label AND integer pressure level 1'))
     return found
 
 
@@ -125,6 +151,7 @@ class Monitor:
         self.max_post_drop = self.max_load_drop = 0
         self.last_observed = None
         self.count = self.observed = self.blind_run = self.max_blind_run = 0
+        self.sample_error_count = self.normal_pressure_violations = 0
         self.pressure_counts = {}
         self.min_free_cached = self.max_compressor = self.max_swap = self.max_wired = None
         self.peak_footprint = self.peak_rss = None
@@ -190,6 +217,9 @@ class Monitor:
 
     def feed(self, sample):
         self.count += 1
+        self.sample_error_count += len(sample.get('errors') or [])
+        if sample.get('host') is not None and not normal_pressure(sample['host']):
+            self.normal_pressure_violations += 1
         self._update(sample)
         self._rate(sample)
         self.blind_run = self.blind_run + 1 if self._blind(sample) else 0
@@ -199,6 +229,8 @@ class Monitor:
         found = violations(sample, self.baseline, self.policy, self.effective_floor())
         if not found and self.blind_run >= self.policy['max_blind_samples']:
             found = [('sampler_blind', f'{self.blind_run} consecutive blind samples')]
+        if not found and self.policy.get('normal_pressure_only') and sample.get('errors'):
+            found = [('strict_sample_errors', repr(sample['errors']))]
         if not found:
             return None
         self.stop = {'reason': found[0][0], 'detail': found[0][1], 'all_violations': [list(x) for x in found],
@@ -212,6 +244,8 @@ class Monitor:
         return {
             'samples': self.count, 'observed_samples': self.observed, 'max_blind_run': self.max_blind_run,
             'max_sample_gap_ns': self.max_gap_ns, 'pressure_counts': dict(self.pressure_counts),
+            'sample_error_count': self.sample_error_count,
+            'normal_pressure_violations': self.normal_pressure_violations,
             'min_free_plus_cached_bytes': self.min_free_cached, 'max_compressor_bytes': self.max_compressor,
             'max_swap_used_bytes': self.max_swap, 'max_wired_bytes': self.max_wired,
             'peak_footprint_bytes': self.peak_footprint, 'peak_rss_bytes': self.peak_rss,
@@ -259,8 +293,15 @@ def classify(stop, client, summary, cleanup_proven, policy):
         reasons.append('blind samples during run')
     if summary['pressure_counts'].get('critical') or summary['pressure_counts'].get('unknown'):
         reasons.append('pressure was critical or unrecognized')
+    if policy.get('normal_pressure_only'):
+        if summary.get('normal_pressure_violations', 0) or any(
+                name != 'normal' and count for name, count in summary['pressure_counts'].items()):
+            reasons.append('pressure was not strictly normal')
+        if summary.get('sample_error_count', 0):
+            reasons.append('strict observation errors')
     growth = summary['deltas']['swap_used_bytes']
-    if growth is None or growth >= policy['swap_growth_tolerance_bytes']:
+    tolerance = policy['swap_growth_tolerance_bytes']
+    if growth is None or (growth > 0 if tolerance == 0 else growth >= tolerance):
         reasons.append('swap growth reached the tolerance')
     low, floor = summary['min_free_plus_cached_bytes'], summary['effective_floor']
     if low is None or low < max(policy['free_cached_floor_bytes'], floor['effective_floor_bytes']):

@@ -94,7 +94,8 @@ class StopRules(unittest.TestCase):
     def test_priority_names_first_rule_but_records_all(self):
         stop = self.first_stop([sample(0, host(level=4, free_cached=GIB, swap=GIB), footprint=99 * GIB)], footprint_cap_bytes=GIB)
         self.assertEqual(stop['reason'], 'pressure_critical')
-        self.assertEqual([v[0] for v in stop['all_violations']], list(p.MEMORY_STOPS))
+        self.assertEqual([v[0] for v in stop['all_violations']],
+                         ['pressure_critical', 'swap_growth', 'free_cached_floor', 'footprint_cap'])
 
     def test_consecutive_blind_samples_fail_safe(self):
         blind = lambda i: sample(i, None)

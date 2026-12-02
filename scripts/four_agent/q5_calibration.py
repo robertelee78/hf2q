@@ -193,9 +193,11 @@ def preflight(plan, policy, receipt):
     return why
 
 
-def wait_ready(plan, server, latch, receipt):
+def wait_ready(plan, server, latch, receipt, *, deadline=None):
     spec, start = plan['readiness'], time.monotonic()
     while True:
+        if deadline is not None and deadline.trip(latch):
+            return False
         if latch.event.is_set():
             return False
         if INTERRUPTED:
@@ -272,7 +274,13 @@ def launch(argv, env, out, label, *, latch):
 def supervise(plan, values, out, receipt, negative, state):
     """Canonical supervision order; registration precedes every exec gate."""
     policy = plan['policy']
+    deadline = state.get('deadline')
+    if deadline is not None and deadline.expired():
+        receipt['verdict'] = {'verdict': 'PreflightRefused', 'reason': 'command_deadline expired before preflight'}
+        return
     reason = preflight(plan, policy, receipt)
+    if reason is None and deadline is not None and deadline.expired():
+        reason = 'command_deadline expired during preflight'
     if reason is not None:
         receipt['verdict'] = {'verdict': 'PreflightRefused', 'reason': reason}
         return
@@ -296,6 +304,7 @@ def supervise(plan, values, out, receipt, negative, state):
                                 inputs['seed_rate_bytes_per_s'])
     latch = q5_runtime.StopLatch()
     sampler = q5_runtime.Sampler(monitor, policy['interval_seconds'], out / 'samples.jsonl', latch)
+    sampler.deadline = deadline
     state['monitor'] = monitor
     server = client = None
     popens = []
@@ -307,6 +316,8 @@ def supervise(plan, values, out, receipt, negative, state):
 
     sampler.start()
     try:
+        if deadline is not None and deadline.trip(latch):
+            return
         server = launch(plan['serve']['argv'], plan['serve']['env'], out, 'server', latch=latch)
         popens.append(server)
         sampler.pgid, sampler.roots = server.pid, {server.pid}
@@ -316,7 +327,8 @@ def supervise(plan, values, out, receipt, negative, state):
         if plan['readiness'] is None:
             monitor.ready_ns = receipt['server']['launch_ns']
         else:
-            ready = wait_ready(plan, server, latch, receipt)
+            ready = (wait_ready(plan, server, latch, receipt) if deadline is None else
+                     wait_ready(plan, server, latch, receipt, deadline=deadline))
             if isinstance(ready, str):
                 stop(ready, 'before client launch')
             if receipt.get('readiness'):
@@ -336,6 +348,8 @@ def supervise(plan, values, out, receipt, negative, state):
             receipt['client_native_launch'] = client.native_launch
             sampler.roots = {server.pid, client.pid}
             while client.poll() is None and not latch.event.is_set():
+                if deadline is not None and deadline.trip(latch):
+                    break
                 if INTERRUPTED:
                     stop('interrupted', 'operator signal')
                 elif server.poll() is not None:
@@ -353,24 +367,30 @@ def supervise(plan, values, out, receipt, negative, state):
                 latch.event.wait(0.25)
     finally:
         latch.armed = False
-        cleanup = q5_runtime.terminate([proc.pid for proc in popens], sampler.known, popens,
-                                       policy['term_grace_seconds'], policy['kill_grace_seconds'], latch.signal_ns)
-        time.sleep(policy['interval_seconds'] * 2)
-        sampler.halt.set()
-        sampler.join(10)
-        if locator is not None:
-            receipt['text_only_locator']['removal'] = q5_artifacts.remove_locator(locator)
-        if server is not None:
-            receipt['server']['exit_code'] = server.returncode
-        if client is not None and 'client' not in receipt:
-            receipt['client'] = {'pid': client.pid, 'exit_code': client.returncode, 'stopped': latch.stop is not None}
-        receipt['stop'] = latch.stop
-        receipt['stop_latency'] = q5_policy.latency(latch.stop, latch.signal_ns, cleanup['empty_ns'])
-        if latch.stop is None and monitor.stop is not None:
-            receipt['post_completion_violation'] = monitor.stop
-        receipt['sampler_error'] = sampler.error
-        receipt['cleanup'] = cleanup
-        receipt['native_ownership_sources'] = q5_runtime.source_bindings()
+        try:
+            cleanup = q5_runtime.terminate([proc.pid for proc in popens], sampler.known, popens,
+                                           policy['term_grace_seconds'], policy['kill_grace_seconds'], latch.signal_ns)
+            receipt['cleanup'] = cleanup
+            receipt['stop_latency'] = q5_policy.latency(latch.stop, latch.signal_ns, cleanup['empty_ns'])
+        except BaseException as error:
+            receipt['cleanup'] = {'proven': False, 'empty_ns': None, 'errors': [repr(error)]}
+            raise
+        finally:
+            time.sleep(policy['interval_seconds'] * 2)
+            sampler.halt.set()
+            sampler.join(10)
+            receipt['sampler_alive'] = sampler.is_alive()
+            if locator is not None:
+                receipt['text_only_locator']['removal'] = q5_artifacts.remove_locator(locator)
+            if server is not None:
+                receipt['server']['exit_code'] = server.returncode
+            if client is not None and 'client' not in receipt:
+                receipt['client'] = {'pid': client.pid, 'exit_code': client.returncode, 'stopped': latch.stop is not None}
+            receipt['stop'] = latch.stop
+            if latch.stop is None and monitor.stop is not None:
+                receipt['post_completion_violation'] = monitor.stop
+            receipt['sampler_error'] = sampler.error
+            receipt['native_ownership_sources'] = q5_runtime.source_bindings()
 
 
 def finish(plan, receipt, monitor, negative):
@@ -384,6 +404,15 @@ def finish(plan, receipt, monitor, negative):
     receipt['post_cleanup_sample'] = q5_runtime.compact(after['host'])
     if monitor is None:
         return
+    if plan['policy'].get('normal_pressure_only') or plan['policy']['swap_growth_tolerance_bytes'] == 0:
+        if receipt.get('sampler_alive'):
+            receipt['supervisor_error'] = 'strict sampler did not stop'
+        else:
+            monitor.feed(after)
+        receipt['post_cleanup_errors'] = after['errors']
+        receipt['post_cleanup_observation'] = {
+            **{key: after[key] for key in ('index', 'start_ns', 'end_ns', 'group', 'errors')},
+            'host': q5_runtime.compact(after['host'])}
     summary = monitor.summary()
     receipt['samples'] = {'file': 'samples.jsonl', **summary}
     receipt['host_peak'] = {'physical_bytes': receipt['host']['physical_bytes'],
@@ -399,6 +428,8 @@ def finish(plan, receipt, monitor, negative):
         receipt['negative_control']['peak_over_cap_bytes'] = summary['peak_footprint_bytes'] - plan['policy']['footprint_cap_bytes']
     receipt['effective_floor'] = summary['effective_floor']
     proven = receipt['cleanup']['proven'] and receipt.get('listener_after_cleanup', {}).get('clear', True)
+    if plan['policy'].get('normal_pressure_only'):
+        proven = proven and not receipt.get('sampler_alive') and receipt.get('sampler_error') is None
     if receipt.get('text_only_locator'):
         proven = proven and receipt['text_only_locator'].get('removal', {}).get('directory_removed') is True
     receipt['cleanup_proven'] = proven
@@ -465,7 +496,14 @@ def parse_args(argv):
     parser.add_argument('--nc-cap-bytes', type=int, help='footprint stop for the control (default ceiling/2)')
     parser.add_argument('--nc-step-bytes', type=int, default=256 << 20)
     parser.add_argument('--nc-step-seconds', type=float, default=0.25)
+    parser.add_argument('--deadline-seconds', type=float,
+                        help='total main-entry budget including binding, baseline and cleanup; never reset')
     args = parser.parse_args(argv)
+    if args.deadline_seconds is not None:
+        try:
+            q5_runtime.CommandDeadline(args.deadline_seconds, 0)
+        except ValueError as error:
+            parser.error(str(error))
     if args.negative_control == (args.case is not None):
         parser.error('give exactly one of CASE or --negative-control')
     if args.negative_control and args.admission_receipt:
@@ -478,7 +516,9 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    started_ns = time.monotonic_ns()
     args = parse_args(argv)
+    deadline = q5_runtime.CommandDeadline(args.deadline_seconds, started_ns)
     out = (args.output or Path('/OUT-not-given-in-dry-run')).absolute()
     try:
         base = builtins(out)
@@ -489,7 +529,12 @@ def main(argv=None):
             plan = q5_case.build_plan(load_json(args.case), base, os.environ)
         latency = {'latency_ns': None, 'latency_source': 'unavailable (floor stays at its minimum until a latency is known)'}
         if args.negative_control_receipt is not None:
-            latency = {'latency_ns': q5_admission.negative_control_latency(load_json(args.negative_control_receipt)),
+            control = load_json(args.negative_control_receipt)
+            if plan['policy'].get('normal_pressure_only') or plan['policy']['swap_growth_tolerance_bytes'] == 0:
+                if (control.get('supervisor_sources') != supervisor_sources() or
+                        control.get('supervisor_source_bindings') != source_bindings()):
+                    raise q5_admission.AdmissionError('negative control source closure differs; fresh control required')
+            latency = {'latency_ns': q5_admission.negative_control_latency(control),
                        'latency_source': 'negative-control receipt ' + str(args.negative_control_receipt.resolve())}
     except (OSError, q5_case.CaseError, q5_policy.PolicyError, nc.ControlError, q5_admission.AdmissionError) as error:
         print(json.dumps({'valid': False, 'error': str(error)}, indent=2))
@@ -522,7 +567,7 @@ def main(argv=None):
                'independent_review_required': True, 'performance_claim': None, '_out': out}
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda signum, _frame: INTERRUPTED.append(signum))
-    state = {}
+    state = {'deadline': deadline}
     try:
         try:
             identities(plan, args.case.resolve() if args.case else None, receipt, args.admission_receipt)
@@ -538,6 +583,13 @@ def main(argv=None):
             finish(plan, receipt, state.get('monitor'), args.negative_control)
         except Exception as error:
             receipt['finish_error'] = repr(error)
+        receipt['deadline'] = deadline.record()
+        if receipt['deadline']['exceeded']:
+            receipt.setdefault('stop', deadline.stop())
+            if receipt.get('stop') is None:
+                receipt['stop'] = deadline.stop()
+            if receipt.get('verdict', {}).get('verdict') in PASSING:
+                receipt['verdict'] = {'verdict': 'Stopped', 'reason': receipt['stop']['reason']}
         receipt.setdefault('verdict', {'verdict': 'SupervisorError', 'reason': receipt.get('supervisor_error')})
         receipt['finished_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         receipt.pop('_out')
