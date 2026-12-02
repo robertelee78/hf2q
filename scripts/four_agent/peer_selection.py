@@ -25,7 +25,6 @@ import q3_stats
 import q5_artifacts
 import q5_calibration as q5
 import q5_case
-import q5_host
 import q5_policy
 import q5_runtime
 import quality_campaign
@@ -62,6 +61,8 @@ def save(path, value):
     with Path(path).open('x') as stream:
         json.dump(value, stream, indent=2, allow_nan=False)
         stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def fresh(path):
@@ -99,6 +100,30 @@ def registered_runtime(source_plan, source_selector, family):
             isinstance(suffix.op, ast.Div) and isinstance(suffix.left, ast.Name) and suffix.left.id == 'V0',
             'original runtime binding cannot be derived without executing private code')
     return Path(ast.literal_eval(base.args[0])) / ast.literal_eval(suffix.right)
+
+
+def bound_inputs(binding, source_case, case, effective):
+    """Keep original expectations; only the approved client toolchain/proof may move."""
+    original = binding['inputs']
+    require(isinstance(original, dict) and original, 'frozen input hash bindings missing')
+    replaced = {source_case['variables'][key] for key in ('CARGO', 'SANDBOX_PROOF')}
+    immutable = {path: expected for path, expected in original.items() if path not in replaced}
+    for path, expected in immutable.items():
+        require(digest(path) == expected, 'original immutable input changed: ' + path)
+    for key in ('CHAT_TEMPLATE', 'CLIENT_APPROVAL_TEMPLATE', 'PEER_BIN'):
+        path = source_case['variables'][key]
+        require(path in immutable and case['variables'][key] == path, 'frozen input identity missing: ' + key)
+    values = case['variables']
+    proof = checked({'path': values['SANDBOX_PROOF'], 'sha256': values['SANDBOX_PROOF_SHA256']})
+    cargo = Path(values['CARGO']).resolve(strict=True)
+    toolchain = Path(proof['toolchain_root']).resolve(strict=True)
+    require(cargo == toolchain / 'bin/cargo' and toolchain.name == values['TOOLCHAIN'] and
+            digest(cargo) == proof['cargo_sha256'], 'replacement client toolchain differs from sandbox proof')
+    current = q5_artifacts.input_hashes(effective)
+    require(all(path not in immutable or immutable[path] == expected for path, expected in current.items()),
+            'effective input rebases an immutable original hash')
+    return {**immutable, **current, values['SANDBOX_PROOF']: values['SANDBOX_PROOF_SHA256'],
+            values['CARGO']: proof['cargo_sha256']}
 
 
 def prepare(args):
@@ -164,8 +189,16 @@ def prepare(args):
         approval = load(case['variables']['CLIENT_APPROVAL_TEMPLATE'])
         require(approval.get('engine_kind') == 'peer' and approval['agent_template']['engine_kind'] == 'peer',
                 'hf2q approval cannot authorize peer execution')
-        require(approval['agent_template']['sandbox_proof_sha256'] == values['SANDBOX_PROOF_SHA256'] and
-                digest(values['SANDBOX_PROOF']) == values['SANDBOX_PROOF_SHA256'], 'family sandbox proof differs')
+        require(approval['agent_template']['sandbox_proof_sha256'] ==
+                source_case['variables']['SANDBOX_PROOF_SHA256'], 'original peer sandbox approval differs')
+        proof = checked({'path': values['SANDBOX_PROOF'], 'sha256': values['SANDBOX_PROOF_SHA256']})
+        require('agent_template' not in case['client']['approval']['set'],
+                'original peer approval already overrides agent_template')
+        # Preserve the immutable approval input; render only the sanctioned
+        # client toolchain/proof substitutions into the actual launch approval.
+        case['client']['approval']['set']['agent_template'] = {
+            **approval['agent_template'], 'sandbox_proof_sha256': values['SANDBOX_PROOF_SHA256'],
+            'cargo_sha256': proof['cargo_sha256'], 'toolchain': values['TOOLCHAIN']}
         case['policy'] = {**case.get('policy', {}), **POLICY}
         q5_case.validate(case)
         path = root / 'cases' / (name + '.json')
@@ -175,10 +208,12 @@ def prepare(args):
         require(case['serve'] == source_case['serve'] and case['workload'] == source_case['workload'] and
                 case['readiness'] == source_case['readiness'] and case['artifact'] == source_case['artifact'],
                 'frozen runtime settings changed')
-        pins.update(q5_artifacts.input_hashes(effective))
+        inputs = bound_inputs(binding, source_case, case, effective)
+        pins.update(inputs)
         pins[binding['case']] = binding['sha256']
         bindings[name] = {**binding, 'case': str(path), 'sha256': digest(path),
-                          'original_case': {'path': binding['case'], 'sha256': binding['sha256']}}
+                          'original_case': {'path': binding['case'], 'sha256': binding['sha256']},
+                          'effective_inputs': inputs}
         # Old private guards/prebindings remain in the original plan as evidence,
         # not as operating instructions in the successor binding.
         for key in ('guard', 'guard_sha256', 'prebinding'):
@@ -220,9 +255,17 @@ def frozen(path):
         for link, target in binding['symlink_components'].items():
             require(os.readlink(link) == target, 'peer dylib alias changed')
     previous = Path(plan['previous_runtime'])
-    require(not (previous / 'RUN-CLAIM').exists() and
-            (not (previous / 'campaign.json').exists() or not load(previous / 'campaign.json').get('attempts')),
-            'previous extension acquired spend; successor execution/reduction refused')
+    require(previous.resolve() == registered_runtime(Path(plan['original']['source_plan']['path']),
+            Path(plan['original']['source_selector']['path']), plan['family']).resolve(),
+            'successor runtime differs from original frozen selector identity')
+    require(not (previous / 'campaign.json').exists() or not load(previous / 'campaign.json').get('attempts'),
+            'previous extension has historical spend; importing/refunding attempts is forbidden')
+    if (previous / 'RUN-CLAIM').exists():
+        claim = load(previous / 'RUN-CLAIM')
+        require(claim.get('schema') == 'hf2q.peer-selector-claim.v1' and
+                claim.get('plan') == reference(path) and claim.get('original') == plan['original'] and
+                claim.get('previous_runtime') == str(previous.resolve()),
+                'original selector already claimed by another owner; spend must not reset')
     require(not any(name.startswith(('HF2Q_Q5_', 'LLAMA_', 'MLX_')) for name in os.environ), 'ambient overrides forbidden')
     return plan
 
@@ -259,6 +302,41 @@ def storage(root, internal, volume):
     require(record['passed'], 'original storage headroom gate refused')
 
 
+def launch_claim(plan, plan_path, output, previous, control):
+    runtime = Path(plan['previous_runtime']).resolve(strict=True)
+    require(not (runtime / 'campaign.json').exists() or not load(runtime / 'campaign.json').get('attempts'),
+            'original selector already has historical spend')
+    claim = {'schema': 'hf2q.peer-selector-claim.v1', 'plan': reference(plan_path),
+             'original': plan['original'], 'previous_runtime': str(runtime), 'output': str(output.resolve()),
+             'last_completion': previous, 'negative_control': control}
+    save(runtime / 'RUN-CLAIM', claim)  # Exclusive and permanent, including interrupted/failed launches.
+    return reference(runtime / 'RUN-CLAIM')
+
+
+def claimed_launch(plan, record):
+    """Authenticate scheduled metadata against the owner's immutable pre-launch ledger."""
+    claim_path = Path(plan['previous_runtime']).resolve() / 'RUN-CLAIM'
+    require(record.get('launch_claim') == reference(claim_path), 'attempt has no original selector spend claim')
+    claim = checked(record['launch_claim'])
+    require(claim.get('schema') == 'hf2q.peer-selector-claim.v1' and claim['original'] == plan['original'] and
+            claim['previous_runtime'] == str(Path(plan['previous_runtime']).resolve()) and
+            checked(claim['plan']) == plan, 'attempt claim owner differs')
+    unit = f"{record['phase']}-{record['case_name']}-{record['position']}-a{record['repeat']}"
+    require(record['name'] == unit and Path(record['output']) == Path(claim['output']) / unit / 'q5',
+            'attempt phase/position/retry differs from its captured unit/output')
+    ledger = record['attempt_ledger']
+    require(Path(ledger['path']) == Path(claim['output']) / 'launched' /
+            f"{record['launch_index']:06d}-{unit}.json", 'attempt ledger is outside claimed sequence')
+    scheduled = checked(ledger)
+    require(all(record.get(key) == value for key, value in scheduled.items() if key != 'outcome'),
+            'attempt differs from durable launched metadata')
+    packet = load(Path(record['output']).parent / 'execution.json')
+    require(packet['record'] == {**scheduled, 'attempt_ledger': ledger} and packet['plan'] == claim['plan'] and
+            packet['negative_control'] == claim['negative_control'],
+            'attempt packet differs from durable launched metadata')
+    return scheduled
+
+
 def replay_samples(receipt, output):
     def expanded(row):
         host = row.get('host')
@@ -274,12 +352,25 @@ def replay_samples(receipt, output):
     inputs = receipt['floor_inputs']
     monitor = q5_policy.Monitor(actual, policy, inputs['latency_ns'], inputs['latency_source'],
                                 inputs['seed_rate_bytes_per_s'])
-    monitor.ready_ns = (receipt.get('readiness') or {}).get('ready_ns')
+    declared_ready = (receipt.get('readiness') or {}).get('ready_ns')
+    allowed_ready = declared_ready if declared_ready is not None else (receipt.get('server') or {}).get('launch_ns')
+    require(allowed_ready is None or (type(allowed_ready) is int and allowed_ready >= 0),
+            'captured monitor activation clock invalid')
+    def feed(row):
+        require('monitor_ready_ns' in row, 'sample monitor_ready_ns capture missing')
+        ready = row['monitor_ready_ns']
+        require(ready is None or (type(ready) is int and ready >= 0 and ready == allowed_ready),
+                'sample monitor readiness contradicts captured activation')
+        require(monitor.ready_ns is None or ready == monitor.ready_ns, 'sample monitor readiness reset')
+        monitor.ready_ns = ready
+        monitor.feed(expanded(row))
     samples_path = Path(receipt['samples']['file'])
     with (samples_path if samples_path.is_absolute() else output / samples_path).open() as stream:
         for line in stream:
-            monitor.feed(expanded(q5_case.loads(line)))
-    monitor.feed(expanded(receipt['post_cleanup_observation']))
+            feed(q5_case.loads(line))
+    feed(receipt['post_cleanup_observation'])
+    require(declared_ready is None or monitor.ready_ns == declared_ready,
+            'final monitor readiness contradicts captured activation')
     require(monitor.summary() == {key: value for key, value in receipt['samples'].items() if key != 'file'},
             'raw strict sampler reduction differs')
     return monitor
@@ -287,6 +378,7 @@ def replay_samples(receipt, output):
 
 def settle(plan, record):
     """Canonical launch/quality/ownership replay, also used without execution."""
+    claimed_launch(plan, record)
     binding = plan['registration']['bindings'][record['case_name']]
     case = checked({'path': binding['case'], 'sha256': binding['sha256']})
     output = Path(record['output'])
@@ -339,11 +431,15 @@ def settle(plan, record):
     summary_path = output / 'client/summary.json'
     summary = q3_metrics.load_json(summary_path)
     outcome, kind, reason = q3_metrics.classify(receipt, summary, q3_metrics.has_oom_marker(output / 'server.stderr'))
-    if summary is not None and receipt.get('client_native_launch') is not None:
+    if outcome == 'Pass' or (summary is not None and receipt.get('client_native_launch') is not None):
+        require(summary is not None and receipt.get('client_native_launch') is not None and
+                (receipt.get('server') or {}).get('native_launch') is not None,
+                'quality evidence requires actual server/client Native9 launches')
         quality_launch.validate(case, {}, record, receipt, summary, summary_path, plan)
         q2_run_audit.audit_quality_agents(receipt, summary_path.parent, summary, 'peer')
     thermal = record['post_thermal']
     require(type(thermal) is int and 0 <= thermal <= 3, 'captured post-run thermal observation required')
+    require(thermal == power['after']['thermal'], 'post-run thermal differs from owned final observation')
     metrics = q3_metrics.run_metrics(output, receipt, summary, 4, thermal)
     if outcome == 'Pass':
         require(receipt['verdict']['verdict'] == 'CalibrationPass' and metrics['thermal']['valid'] is True and
@@ -391,6 +487,7 @@ def execute(args):
             (hostq.parent / 'HOST-LOCK').read_text().strip() == packet['lease_name'],
             'actual shared per-attempt hostq measurement lease required')
     record = packet['record']
+    claimed_launch(plan, record)
     binding = plan['registration']['bindings'][record['case_name']]
     require(record['case'] == binding['case'] and record['case_sha256'] == binding['sha256'],
             'queued case binding changed')
@@ -412,8 +509,8 @@ def execute(args):
     proof_path = root / 'stdout.ownership.json'
     if proof_path.exists():
         record['runner_ownership'] = reference(proof_path)
-    record['post_thermal'] = q5_host.thermal_state()
     outer = load(proof_path) if proof_path.exists() else {}
+    record['post_thermal'] = ((outer.get('power') or {}).get('after') or {}).get('thermal')
     inner = q3_metrics.load_json(root / 'q5/receipt.json') or {}
     post_source_error = None
     try:
@@ -422,7 +519,7 @@ def execute(args):
         post_source_error = repr(exception)
         record['post_source_error'] = post_source_error
     retained = (not (outer.get('cleanup') or {}).get('proven') or
-                (inner and not inner.get('cleanup_proven') and inner.get('server') is not None) or
+                (inner and not inner.get('cleanup_proven')) or
                 (outer.get('strict') or {}).get('sampler_alive') or inner.get('sampler_alive') or post_source_error)
     record['retain_lease'] = bool(retained)
     save(root / 'execution-result.json', record)
@@ -440,17 +537,29 @@ def operate(args, replay=False):
     replay_rows = checked(reference(args.attempts)) if replay else None
     if replay:
         require(isinstance(replay_rows, list), 'attempts must be the complete ordered JSON array')
+        claim = load(Path(plan['previous_runtime']) / 'RUN-CLAIM')
+        require(claim['plan'] == reference(args.plan), 'reduction must use the actual claimed plan')
+        ledger = sorted((Path(claim['output']) / 'launched').iterdir())
+        require(all(load(path)['launch_index'] == index for index, path in enumerate(ledger)),
+                'durable launched ledger has missing/reordered attempts')
+        if args.configuration is not None:
+            ledger = [path for path in ledger if
+                      (load(path)['case_name'], load(path)['phase']) == (args.configuration, args.phase)]
+        require([row.get('attempt_ledger') for row in replay_rows] == [reference(path) for path in ledger],
+                'replay must include the complete durable launched attempt sequence')
+        previous_ref = claim['last_completion']
         previous_empty = None
     else:
-        require(not (args.plan.parent / 'RUN-CLAIM').exists(), 'prepared campaign already claimed; no retry/reset')
+        require(not (Path(plan['previous_runtime']) / 'RUN-CLAIM').exists(),
+                'original selector already claimed; no retry/reset')
         previous_ref = {'path': str(args.last_completion), 'sha256': args.last_completion_sha256}
         previous_empty = completion_empty(plan, checked(previous_ref))
         control = checked(reference(args.negative_control_receipt))
         require(control.get('supervisor_sources') == plan['supervisor_sources'] and
                 control.get('supervisor_source_bindings') == plan['supervisor_source_bindings'], 'fresh source-matched NC required')
         q5.q5_admission.negative_control_latency(control)
-        save(args.plan.parent / 'RUN-CLAIM', {'pid': os.getpid(), 'plan': reference(args.plan),
-             'last_completion': reference(args.last_completion), 'negative_control': reference(args.negative_control_receipt)})
+        (output / 'launched').mkdir()
+        claim_ref = launch_claim(plan, args.plan, output, previous_ref, reference(args.negative_control_receipt))
     state = {'status': 'Running', 'attempts': [], 'release_qualified': False}
     save(output / 'plan.json', plan)
     cursor = 0
@@ -480,7 +589,11 @@ def operate(args, replay=False):
             argv = quality_campaign.q5_argv(binding['case'], root / 'q5', str(args.negative_control_receipt)) + ['--deadline-seconds', '360']
             record = {'name': unit, 'case_name': name, 'phase': phase, 'position': position, 'repeat': repeat,
                       'case': binding['case'], 'case_sha256': binding['sha256'], 'output': str(root / 'q5'),
-                      'argv': argv, 'outcome': 'Launched', 'previous_completion': previous_ref}
+                      'argv': argv, 'outcome': 'Launched', 'previous_completion': previous_ref,
+                      'launch_claim': claim_ref, 'launch_index': len(state['attempts'])}
+            ledger_path = output / 'launched' / f"{record['launch_index']:06d}-{unit}.json"
+            save(ledger_path, record)
+            record['attempt_ledger'] = reference(ledger_path)
             state['attempts'].append(record)
             persist()  # Spend is durable before the canonical owned launch.
             packet = root / 'execution.json'

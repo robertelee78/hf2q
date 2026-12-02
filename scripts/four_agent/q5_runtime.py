@@ -401,6 +401,7 @@ class StopLatch:
         self.lock, self.event = threading.RLock(), threading.Event()
         self.stop, self.signal_ns, self.groups, self.armed = None, None, [], True
         self.ownership = Ownership(self.lock)
+        self.observer_custody = q5_host.ObserverCustody()
 
     def trip(self, stop):
         with self.lock:
@@ -429,10 +430,15 @@ class Sampler(threading.Thread):
         self.monitor, self.interval, self.latch = monitor, interval, latch
         self.path, self.halt = path, threading.Event()
         self.pgid, self.roots, self.known = None, set(), latch.ownership
+        self.observer_custody = latch.observer_custody
         self.error = None
         self.deadline = None
 
     def run(self):
+        with q5_host.observer_scope(self.observer_custody):
+            self._run()
+
+    def _run(self):
         index, target = 0, time.monotonic()
         try:
             with open(self.path, 'w', encoding='utf-8') as out:
@@ -440,9 +446,11 @@ class Sampler(threading.Thread):
                     if self.deadline is not None:
                         self.deadline.trip(self.latch)
                     sample = take_sample(index, self.pgid, tuple(self.roots), self.known)
-                    decision = self.monitor.feed(sample)
-                    row = {**{key: sample[key] for key in ('index', 'start_ns', 'end_ns', 'group', 'errors')},
-                           'host': compact(sample['host'])}
+                    with self.latch.lock:
+                        ready_ns = self.monitor.ready_ns
+                        decision = self.monitor.feed(sample)
+                        row = {**{key: sample[key] for key in ('index', 'start_ns', 'end_ns', 'group', 'errors')},
+                               'host': compact(sample['host']), 'monitor_ready_ns': ready_ns}
                     out.write(json.dumps(row, separators=(',', ':')) + '\n')
                     out.flush()
                     if decision is not None:

@@ -278,7 +278,16 @@ def supervise(plan, values, out, receipt, negative, state):
     if deadline is not None and deadline.expired():
         receipt['verdict'] = {'verdict': 'PreflightRefused', 'reason': 'command_deadline expired before preflight'}
         return
-    reason = preflight(plan, policy, receipt)
+    custody = state.setdefault('observer_custody', q5_host.ObserverCustody())
+    try:
+        with q5_host.observer_scope(custody):
+            reason = preflight(plan, policy, receipt)
+    finally:
+        cleanup = custody.apply(receipt.get('cleanup'))
+        if cleanup is not None:
+            receipt['cleanup'] = cleanup
+    if reason is None and receipt.get('cleanup', {}).get('proven') is False:
+        reason = 'native observer cleanup unproven during preflight'
     if reason is None and deadline is not None and deadline.expired():
         reason = 'command_deadline expired during preflight'
     if reason is not None:
@@ -303,6 +312,7 @@ def supervise(plan, values, out, receipt, negative, state):
     monitor = q5_policy.Monitor(receipt['baseline'], policy, inputs['latency_ns'], inputs['latency_source'],
                                 inputs['seed_rate_bytes_per_s'])
     latch = q5_runtime.StopLatch()
+    latch.observer_custody = custody
     sampler = q5_runtime.Sampler(monitor, policy['interval_seconds'], out / 'samples.jsonl', latch)
     sampler.deadline = deadline
     state['monitor'] = monitor
@@ -325,14 +335,16 @@ def supervise(plan, values, out, receipt, negative, state):
         receipt['server'] = {'pid': server.pid, 'launch_ns': time.monotonic_ns(),
                              'native_launch': server.native_launch}
         if plan['readiness'] is None:
-            monitor.ready_ns = receipt['server']['launch_ns']
+            with latch.lock:
+                monitor.ready_ns = receipt['server']['launch_ns']
         else:
             ready = (wait_ready(plan, server, latch, receipt) if deadline is None else
                      wait_ready(plan, server, latch, receipt, deadline=deadline))
             if isinstance(ready, str):
                 stop(ready, 'before client launch')
             if receipt.get('readiness'):
-                monitor.ready_ns = receipt['readiness']['ready_ns']
+                with latch.lock:
+                    monitor.ready_ns = receipt['readiness']['ready_ns']
         if plan['client'] is not None and not latch.event.is_set():
             spec = plan['client']
             if spec.get('approval'):
@@ -390,10 +402,29 @@ def supervise(plan, values, out, receipt, negative, state):
             if latch.stop is None and monitor.stop is not None:
                 receipt['post_completion_violation'] = monitor.stop
             receipt['sampler_error'] = sampler.error
+            receipt['cleanup'] = custody.apply(receipt.get('cleanup'))
+            if sampler.is_alive():
+                receipt['cleanup'] = dict(receipt['cleanup'], proven=False)
             receipt['native_ownership_sources'] = q5_runtime.source_bindings()
 
 
-def finish(plan, receipt, monitor, negative):
+def finish(plan, receipt, monitor, negative, *, observer_custody=None):
+    """Observe final helper lifetimes even when preflight never launched a model."""
+    custody = observer_custody or q5_host.ObserverCustody()
+    try:
+        with q5_host.observer_scope(custody):
+            _finish(plan, receipt, monitor, negative)
+    finally:
+        cleanup = custody.apply(receipt.get('cleanup'))
+        if cleanup is not None:
+            receipt['cleanup'] = cleanup
+            if not cleanup['proven']:
+                receipt['cleanup_proven'] = False
+                if receipt.get('verdict', {}).get('verdict') in PASSING:
+                    receipt['verdict'] = {'verdict': 'CalibrationFailed', 'reason': 'cleanup not proven'}
+
+
+def _finish(plan, receipt, monitor, negative):
     if plan['port'] is not None:
         try:
             pids = q5_host.listeners(plan['port'])
@@ -408,10 +439,12 @@ def finish(plan, receipt, monitor, negative):
         if receipt.get('sampler_alive'):
             receipt['supervisor_error'] = 'strict sampler did not stop'
         else:
+            after['monitor_ready_ns'] = monitor.ready_ns
             monitor.feed(after)
         receipt['post_cleanup_errors'] = after['errors']
         receipt['post_cleanup_observation'] = {
             **{key: after[key] for key in ('index', 'start_ns', 'end_ns', 'group', 'errors')},
+            'monitor_ready_ns': after.get('monitor_ready_ns'),
             'host': q5_runtime.compact(after['host'])}
     summary = monitor.summary()
     receipt['samples'] = {'file': 'samples.jsonl', **summary}
@@ -561,16 +594,19 @@ def main(argv=None):
                'run_kind': run_kind, 'family': plan['family'], 'workload': plan['workload'], 'policy': plan['policy'],
                'run_identity': {'run_id': base['RUN_ID'], 'nonce32': base['NONCE32']},
                'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               'host': q5_host.host_identity(), 'serve_argv': plan['serve']['argv'], 'serve_env': plan['serve']['env'],
+               'host': None, 'serve_argv': plan['serve']['argv'], 'serve_env': plan['serve']['env'],
                'served_model': plan.get('served_model'),
                'floor_inputs': {**latency, 'seed_rate_bytes_per_s': 0, 'seed_source': 'none (minimum floor until measured)'},
                'independent_review_required': True, 'performance_claim': None, '_out': out}
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda signum, _frame: INTERRUPTED.append(signum))
-    state = {'deadline': deadline}
+    state = {'deadline': deadline, 'observer_custody': q5_host.ObserverCustody()}
     try:
+        with q5_host.observer_scope(state['observer_custody']):
+            receipt['host'] = q5_host.host_identity()
         try:
-            identities(plan, args.case.resolve() if args.case else None, receipt, args.admission_receipt)
+            with q5_host.observer_scope(state['observer_custody']):
+                identities(plan, args.case.resolve() if args.case else None, receipt, args.admission_receipt)
         except (q5_admission.AdmissionError, q5_artifacts.ArtifactError) as error:
             receipt['verdict'] = {'verdict': 'PreflightRefused', 'reason': str(error)}
         if 'verdict' not in receipt:
@@ -580,7 +616,8 @@ def main(argv=None):
         receipt['supervisor_error'] = repr(error)
     finally:
         try:
-            finish(plan, receipt, state.get('monitor'), args.negative_control)
+            finish(plan, receipt, state.get('monitor'), args.negative_control,
+                   observer_custody=state.get('observer_custody'))
         except Exception as error:
             receipt['finish_error'] = repr(error)
         receipt['deadline'] = deadline.record()

@@ -367,6 +367,8 @@ def subprocess_runner(argv, env, stdout, stderr, *, deadline_seconds=None,
     strict_deadline = q5_runtime.CommandDeadline(strict_deadline_seconds, deadline.started_ns)
     latch = q5_runtime.StopLatch()
     owner = latch.ownership
+    custody = q5_calibration.q5_host.ObserverCustody()
+    latch.observer_custody = custody
     proof_path = Path(str(stdout.name) + ".ownership.json")
     require(not proof_path.exists(), "campaign ownership evidence already exists")
     handlers, strict = {}, None
@@ -378,7 +380,12 @@ def subprocess_runner(argv, env, stdout, stderr, *, deadline_seconds=None,
                 {"reason": "campaign_signal", "signal": signum}))
         if power_helper is not None:
             power = {"helper": {"path": str(power_helper), "sha256": sha256(power_helper)}, "errors": []}
-            power["before"] = release_power(power_helper)
+            try:
+                with q5_calibration.q5_host.observer_scope(custody):
+                    power["before"] = release_power(power_helper)
+            except BaseException as error:
+                power["errors"].append(repr(error))
+                raise
             # The old strict guard began after the outer power-before gate.
             # Only the encompassing 450-second budget charges that gate.
             strict_deadline = q5_runtime.CommandDeadline(strict_deadline_seconds)
@@ -395,8 +402,10 @@ def subprocess_runner(argv, env, stdout, stderr, *, deadline_seconds=None,
                       "latency_source": str(negative_control_receipt), "seed_rate_bytes_per_s": 0},
                       "negative_control": {"path": str(negative_control_receipt),
                                            "sha256": sha256(negative_control_receipt)}}
-            reason = q5_calibration.preflight({"port": None}, policy, strict)
+            with q5_calibration.q5_host.observer_scope(custody):
+                reason = q5_calibration.preflight({"port": None}, policy, strict)
             require(reason is None, "strict callback preflight refused: " + str(reason))
+            require(custody.apply(None) is None, "strict callback native observer cleanup unproven")
             monitor = q5_policy.Monitor(strict["baseline"], policy, latency, str(negative_control_receipt), 0)
             sampler = q5_runtime.Sampler(monitor, policy["interval_seconds"],
                                          Path(str(stdout.name) + ".samples.jsonl"), latch)
@@ -435,23 +444,31 @@ def subprocess_runner(argv, env, stdout, stderr, *, deadline_seconds=None,
                         time.sleep(policy["interval_seconds"] * 2)
                         sampler.halt.set()
                         sampler.join(10)
-                        after = q5_runtime.take_sample(-1)
-                        if not sampler.is_alive():
-                            monitor.feed(after)
+                        with q5_calibration.q5_host.observer_scope(custody):
+                            after = q5_runtime.take_sample(-1)
+                        with latch.lock:
+                            ready_ns = monitor.ready_ns if not sampler.is_alive() else None
+                            if not sampler.is_alive():
+                                monitor.feed(after)
                         strict.update(samples={"file": str(sampler.path), **monitor.summary()},
                                       sampler_alive=sampler.is_alive(), sampler_error=sampler.error,
                                       deadline=strict_deadline.record(),
                                       post_cleanup_observation={
                                           **{key: after[key] for key in ("index", "start_ns", "end_ns", "group", "errors")},
+                                          "monitor_ready_ns": ready_ns,
                                           "host": q5_runtime.compact(after["host"])})
-                    if power is not None:
+                    if power is not None and "before" in power:
                         try:
-                            power["after"] = release_power(power_helper)
+                            with q5_calibration.q5_host.observer_scope(custody):
+                                power["after"] = release_power(power_helper)
                             require(power["after"]["mode"] == power["before"]["mode"], "live_power_mode_changed")
                         except BaseException as error:
                             power["errors"].append(repr(error))
                             raise
                 finally:
+                    cleanup = custody.apply(cleanup)
+                    if sampler is not None and sampler.is_alive():
+                        cleanup = dict(cleanup or {}, proven=False)
                     save(proof_path, {"argv": argv, "launch": None if proc is None else proc.native_launch,
                                       "source_bindings": q5_calibration.source_bindings(), "stop": latch.stop,
                                       "cleanup": cleanup, "deadline": deadline.record(), "strict": strict,

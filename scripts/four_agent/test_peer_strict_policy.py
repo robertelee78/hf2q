@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import threading
+from types import SimpleNamespace
 from unittest import mock
 
 import native_owned
@@ -13,7 +15,7 @@ import q5_policy as policy
 import q5_runtime as runtime
 import quality_campaign
 from test_q5_calibration import BASELINE, NC_LATENCY, host, sample
-from test_q5_native_ownership import Table
+from test_q5_native_ownership import Table, identity
 
 
 def observed_sample(index, level=1):
@@ -66,6 +68,7 @@ class StrictPolicy(unittest.TestCase):
         settings = self.strict()
         monitor = policy.Monitor(BASELINE, settings, NC_LATENCY)
         monitor.feed(observed_sample(0))
+        monitor.ready_ns = 123
         receipt = {'host': {'physical_bytes': 128 << 30}, 'baseline': BASELINE,
                    'cleanup': {'proven': True}, 'stop': None, 'client': {'exit_code': 0},
                    'run_kind': 'calibration', 'sampler_alive': False}
@@ -74,6 +77,170 @@ class StrictPolicy(unittest.TestCase):
         self.assertEqual(receipt['verdict']['verdict'], 'CalibrationFailed')
         self.assertEqual(receipt['samples']['normal_pressure_violations'], 1)
         self.assertEqual(receipt['post_cleanup_observation']['host']['pressure'], 'warning')
+        self.assertEqual(receipt['post_cleanup_observation']['monitor_ready_ns'], 123)
+
+
+class ObserverCustody(unittest.TestCase):
+    def helper(self):
+        root = identity(60001)
+        cleanup = {'schema': native_owned.SCHEMA, 'proven': False, 'remaining': [root],
+                   'direct_child_reaped': False, 'empty_ns': None, 'errors': ['native collection failed']}
+        tree = SimpleNamespace(known={root['pid']: root}, root_pgid=root['pgid'],
+                               child=SimpleNamespace(pid=root['pid']),
+                               terminate=mock.Mock(return_value=cleanup))
+        return tree, cleanup
+
+    def test_thermal_fallback_preserves_exact_helper_uncertainty_but_safe_rejection_does_not(self):
+        custody = q5.q5_host.ObserverCustody()
+        tree, cleanup = self.helper()
+        with q5.q5_host.observer_scope(custody):
+            with mock.patch.object(q5.q5_host, '_observe_command',
+                                   side_effect=lambda *args: q5.q5_host._finish_observer(tree)):
+                self.assertIsNone(q5.q5_host.thermal_state())
+        proof = custody.apply({'proven': True, 'root_identities': []})
+        self.assertFalse(proof['proven'])
+        self.assertEqual(proof['observer_cleanup_failures'][0]['cleanup'], cleanup)
+        self.assertEqual(proof['observer_cleanup_failures'][0]['known_identities'], list(tree.known.values()))
+        safe = q5.q5_host.ObserverCustody()
+        with q5.q5_host.observer_scope(safe):
+            with mock.patch.object(q5.q5_host, '_observe_command', return_value=SimpleNamespace(
+                    returncode=1, stdout='', stderr='power policy refused')):
+                with self.assertRaises(q5.q5_host.ObservationError):
+                    q5.q5_host.run(['/bound/helper'])
+        self.assertEqual(safe.apply({'proven': True}), {'proven': True})
+
+    def test_inflight_helper_and_cleanup_exception_cannot_prove_empty(self):
+        custody = q5.q5_host.ObserverCustody()
+        tree, _ = self.helper()
+        with q5.q5_host.observer_scope(custody):
+            q5.q5_host._observer_active(tree)
+            inflight = custody.apply({'proven': True})
+            self.assertFalse(inflight['proven'])
+            self.assertTrue(inflight['observer_cleanup_failures'][0]['in_flight'])
+            self.assertEqual(inflight['observer_cleanup_failures'][0]['known_identities'],
+                             list(tree.known.values()))
+            tree.terminate.side_effect = native_owned.OwnershipError('cleanup observation failed')
+            with self.assertRaises(native_owned.OwnershipError):
+                q5.q5_host._finish_observer(tree)
+        proof = custody.apply({'proven': True})
+        self.assertFalse(proof['proven'])
+        self.assertEqual(len(proof['observer_cleanup_failures']), 1)
+        self.assertIsNone(proof['observer_cleanup_failures'][0]['cleanup'])
+        self.assertIn('cleanup observation failed', proof['observer_cleanup_failures'][0]['error'])
+
+    def test_power_before_rejection_only_retains_ownership_for_unproven_helper_cleanup(self):
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                helper = root / 'power'
+                helper.write_text('bound power helper')
+                tree, helper_cleanup = self.helper()
+                with mock.patch.object(native_owned, 'NativeTable', Table):
+                    latch = runtime.StopLatch()
+                def power(*args):
+                    if uncertain:
+                        q5.q5_host._finish_observer(tree)
+                    raise quality_campaign.CampaignError('safe power policy rejection')
+                with ((root / 'stdout').open('wb') as stdout, (root / 'stderr').open('wb') as stderr,
+                      mock.patch.object(runtime, 'StopLatch', return_value=latch),
+                      mock.patch.object(runtime, 'launch') as launch,
+                      mock.patch.object(runtime, 'terminate', return_value={'proven': True}),
+                      mock.patch.object(quality_campaign, 'release_power', side_effect=power)):
+                    with self.assertRaises((quality_campaign.CampaignError, q5.q5_host.ObservationError)):
+                        quality_campaign.subprocess_runner(['/unused'], {}, stdout, stderr, power_helper=helper)
+                launch.assert_not_called()
+                proof = json.loads((root / 'stdout.ownership.json').read_text())
+                self.assertEqual(proof['cleanup']['proven'], not uncertain)
+                self.assertTrue(proof['power']['errors'])
+                if uncertain:
+                    self.assertEqual(proof['cleanup']['observer_cleanup_failures'][0]['cleanup'], helper_cleanup)
+
+    def test_outer_preflight_sampler_final_and_power_after_uncertainty_retain_ownership(self):
+        for stage in ('preflight', 'sampler', 'final', 'power_after'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'power').write_text('bound helper')
+                tree, helper_cleanup = self.helper()
+                with mock.patch.object(native_owned, 'NativeTable', Table):
+                    latch = runtime.StopLatch()
+                sampled = threading.Event()
+                process = mock.Mock(pid=50001, returncode=0, native_launch={})
+                process.wait.side_effect = lambda **kwargs: sampled.wait(2)
+                settings = policy.effective_policy({'normal_pressure_only': True, 'swap_growth_tolerance_bytes': 0})
+                control = {'supervisor_source_bindings': q5.source_bindings(),
+                           'supervisor_sources': q5.supervisor_sources()}
+                (root / 'control').write_text(json.dumps(control))
+                def preflight(plan, effective, receipt):
+                    if stage == 'preflight':
+                        q5.q5_host._finish_observer(tree)
+                    receipt.update(baseline=BASELINE)
+                def observe(index, *args):
+                    observation = observed_sample(index)
+                    try:
+                        if (stage == 'sampler' and index == 0) or (stage == 'final' and index == -1):
+                            q5.q5_host._finish_observer(tree)
+                    except q5.q5_host.ObservationError as error:
+                        observation['errors'].append(repr(error))
+                    finally:
+                        if index >= 0:
+                            sampled.set()
+                    return observation
+                power_calls = []
+                def power(*args):
+                    power_calls.append(True)
+                    if stage == 'power_after' and len(power_calls) == 2:
+                        q5.q5_host._finish_observer(tree)
+                    return {'mode': 'ac:0', 'thermal': 0}
+                with ((root / 'stdout').open('wb') as stdout, (root / 'stderr').open('wb') as stderr,
+                      mock.patch.object(runtime, 'StopLatch', return_value=latch),
+                      mock.patch.object(runtime, 'launch', return_value=process),
+                      mock.patch.object(latch.ownership, 'observe'),
+                      mock.patch.object(runtime, 'terminate', return_value={'proven': True}),
+                      mock.patch.object(runtime, 'take_sample', side_effect=observe),
+                      mock.patch.object(q5, 'preflight', side_effect=preflight),
+                      mock.patch.object(q5.q5_admission, 'negative_control_latency', return_value=NC_LATENCY),
+                      mock.patch.object(quality_campaign, 'release_power', side_effect=power),
+                      mock.patch.object(quality_campaign.time, 'sleep')):
+                    with self.assertRaises((quality_campaign.CampaignError, q5.q5_host.ObservationError)):
+                        quality_campaign.subprocess_runner(['/bound/command'], {}, stdout, stderr,
+                            strict_policy=settings, negative_control_receipt=root / 'control',
+                            power_helper=root / 'power', deadline_seconds=450, strict_deadline_seconds=360)
+                proof = json.loads((root / 'stdout.ownership.json').read_text())
+                self.assertFalse(proof['cleanup']['proven'])
+                failures = proof['cleanup']['observer_cleanup_failures']
+                self.assertEqual(failures[0]['cleanup'], helper_cleanup)
+                if stage != 'preflight':
+                    self.assertIsNone(proof['strict']['post_cleanup_observation']['monitor_ready_ns'])
+
+    def test_inner_preflight_exception_and_final_sample_retain_exact_custody(self):
+        custody = q5.q5_host.ObserverCustody()
+        tree, helper_cleanup = self.helper()
+        receipt = {}
+        with mock.patch.object(q5, 'preflight', side_effect=lambda *args: q5.q5_host._finish_observer(tree)):
+            with self.assertRaises(q5.q5_host.ObservationError):
+                q5.supervise({'policy': policy.effective_policy({})}, {}, Path('/unused'), receipt, False,
+                             {'observer_custody': custody})
+        self.assertFalse(receipt['cleanup']['proven'])
+        self.assertEqual(receipt['cleanup']['observer_cleanup_failures'][0]['cleanup'], helper_cleanup)
+        settings = policy.effective_policy({'normal_pressure_only': True, 'swap_growth_tolerance_bytes': 0})
+        monitor = policy.Monitor(BASELINE, settings, NC_LATENCY)
+        monitor.ready_ns = 17
+        receipt = {'host': {'physical_bytes': 128 << 30}, 'baseline': BASELINE,
+                   'cleanup': {'proven': True}, 'stop': None, 'client': {'exit_code': 0},
+                   'run_kind': 'calibration', 'sampler_alive': False}
+        def final(index):
+            observation = observed_sample(index)
+            try:
+                q5.q5_host._finish_observer(tree)
+            except q5.q5_host.ObservationError as error:
+                observation['errors'].append(repr(error))
+            return observation
+        with mock.patch.object(runtime, 'take_sample', side_effect=final):
+            q5.finish({'port': None, 'policy': settings}, receipt, monitor, False)
+        self.assertFalse(receipt['cleanup']['proven'])
+        self.assertFalse(receipt['cleanup_proven'])
+        self.assertEqual(receipt['cleanup']['observer_cleanup_failures'][0]['cleanup'], helper_cleanup)
+        self.assertEqual(receipt['post_cleanup_observation']['monitor_ready_ns'], 17)
 
 
 class Deadlines(unittest.TestCase):
