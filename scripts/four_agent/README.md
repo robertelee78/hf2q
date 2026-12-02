@@ -1151,6 +1151,8 @@ python3 scripts/four_agent/c5_frontend_summary.py "$RUN/server.stderr"
 
 There is no client approval or barrier: the client runs no tools, no cargo and no sandbox, and releases its four streams together itself. A cancel run is a calibration-kind Q5 run, so it needs `--negative-control-receipt` and no `--admission-receipt`.
 
+Qwen3.6 C2 cancellation cases replay a completed declared repair-turn workload rather than granting tools or repair cycles to the replay client. Q5 admits only the canonical `cancel_smoke.py run` invocation with the matching family/depth, recorded-client binding, predecessor warmup and control pass. Before replay, the client verifies each source agent's completed `repair_turns=1` summary and the selected request hashes; ordinary Qwen3.6 C2 coding cases still require the explicit repair-turn grant.
+
 Root commands, one family at a time, from the repository root of the binary under test (`E`, `Q5_ROOT` and `NC_RECEIPT` as in the Q5 commands):
 
 ```sh

@@ -331,6 +331,33 @@ class ArgvAndCases(unittest.TestCase):
         with self.assertRaisesRegex(q5_case.CaseError, 'declared repair-turn workload'):
             q5_case.validate(broken)
 
+    def test_qwen36_c2_cancel_replay_preserves_recorded_source_and_depth(self):
+        for depth in (1, 4):
+            with self.subTest(depth=depth):
+                case = q5_case.loads((HERE / 'q5_cases' / f'cancel-qwen36-c2-k{depth}.json').read_bytes())
+                plan = q5_case.build_plan(case, self.builtins(),
+                                          {'HF2Q_Q5_RECORDED_CLIENT': '/recorded/repair-client'})
+                self.assertTrue(plan['complete'])
+                argv = plan['client']['argv']
+                self.assertEqual(argv[argv.index('--requests') + 1], '/recorded/repair-client')
+                self.assertEqual(argv[argv.index('--c2-anchor-depth') + 1], str(depth))
+                self.assertNotIn('--repair-turns', argv)
+
+    def test_qwen36_c2_cancel_cannot_bypass_recorded_repair_admission(self):
+        original = json.loads((HERE / 'q5_cases' / 'cancel-qwen36-c2-k4.json').read_bytes())
+        for old, new in (('qwen36', 'qwen38'), ('{RECORDED_CLIENT}', '/unbound'),
+                         ('--warmup-turn', '--unrelated'), ('4', '1'),
+                         ('{REPO}/scripts/four_agent/cancel_smoke.py', '/other.py')):
+            with self.subTest(old=old):
+                case = json.loads(json.dumps(original))
+                argv = case['client']['argv']
+                argv[argv.index(old)] = new
+                with self.assertRaisesRegex(q5_case.CaseError, 'declared repair-turn workload'):
+                    q5_case.validate(case)
+        original['client']['argv'].append('--no-control')
+        with self.assertRaisesRegex(q5_case.CaseError, 'declared repair-turn workload'):
+            q5_case.validate(original)
+
     def test_duplicate_keys_and_cycles_refuse(self):
         with self.assertRaises(q5_case.CaseError):
             q5_case.loads(b'{"a": 1, "a": 2}')

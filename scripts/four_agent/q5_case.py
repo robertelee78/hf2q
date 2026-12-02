@@ -133,7 +133,8 @@ def validate(case):
         require(name in BUILTINS + RUNTIME + DERIVED or name in variables, f'undeclared placeholder {{{name}}}')
     repairs = repair_turns(case)
     if declared_anchor_fields and case['family'] == 'qwen36':
-        require(repairs == 1, 'Qwen3.6 C2 workloads use the declared repair-turn workload')
+        require(repairs == 1 or _recorded_repair_cancel(case),
+                'Qwen3.6 C2 workloads use the declared repair-turn workload')
     request_setup(case)
     return case
 
@@ -155,6 +156,20 @@ def repair_turns(case):
     require(value == '1' and granted == 1, 'client --repair-turns 1 must equal approval.set.repair_turns 1')
     require(case['family'] in REPAIR_FAMILIES, 'repair turns are granted to ' + ','.join(REPAIR_FAMILIES) + ' only')
     return 1
+
+
+def _recorded_repair_cancel(case):
+    """Cancellation replays bind completed repair-turn sources in cancel_smoke, not a tool grant."""
+    argv = case['client']['argv']
+    if argv[:6] != ['{PYTHON}', '-E', '-s', '-B',
+                    '{REPO}/scripts/four_agent/cancel_smoke.py', 'run']:
+        return False
+    expected = {'--family': 'qwen36', '--requests': '{RECORDED_CLIENT}',
+                '--c2-anchor-depth': str(case['workload']['anchors_per_slot']),
+                '--warmup-turn': '{WARMUP_TURN}'}
+    return '--no-control' not in argv and all(
+        argv.count(flag) == 1 and argv.index(flag) + 1 < len(argv)
+        and argv[argv.index(flag) + 1] == value for flag, value in expected.items())
 
 
 def request_setup(case):

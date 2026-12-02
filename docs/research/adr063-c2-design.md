@@ -630,6 +630,12 @@ not C2 acceptance; review-only resume cannot repair an under-cooled capture.
 
   These are reported beside today's behaviour (C2's parent commit) for decision D5.
 
+  Qwen3.6 cancellation replays consume a completed declared repair-turn source,
+  not a new tool/repair grant. Q5 admits the canonical recorded-client invocation
+  only with matching family and anchor depth, predecessor warmup and control pass.
+  The replay client still requires every source agent's completed `repair_turns=1`
+  summary and SHA-bound selected requests before sending the replay.
+
 ### 8.7 Independent review
 
 A reviewer distinct from the implementer reproduces the §7.2 matrix verdicts and the §8.3 paired TTFT effect from the raw receipts with the checked-in commands.
