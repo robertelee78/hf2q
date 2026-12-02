@@ -550,11 +550,13 @@ def main(argv=None):
 
 
 
-def source_bindings():
-    """True absolute sources, including transitive peer descriptors."""
-    paths = {Path(path) for path in q5_runtime.source_bindings()}
+def source_paths():
+    """Canonical source population, independently of capture-time paths and hashes."""
+    paths = {Path(q5_runtime.__file__), Path(q5_host.__file__),
+             q5_host.NATIVE9_SOURCE, q5_host.KERNEL_IDENTITY_SOURCE}
     paths.add(Path(__file__))
     paths.update(HERE / name for name in SOURCES)
+    helper_root = Path(q5_case.__file__).resolve().parent
     # Follow actual module/function/class bindings from the explicit helpers.
     # Unrelated H modules imported by a caller cannot change this roster.
     pending = [q5_admission, q5_artifacts, q5_case, nc, q5_policy, q5_preflight]
@@ -570,7 +572,7 @@ def source_bindings():
         if not isinstance(filename, str) or not filename.endswith('.py'):
             continue
         path = Path(filename).resolve()
-        if not path.is_relative_to(HERE):
+        if not path.is_relative_to(helper_root):
             continue
         paths.add(path)
         for value in vars(module).values():
@@ -580,7 +582,12 @@ def source_bindings():
                 origin = sys.modules.get(value.__module__)
                 if origin is not None:
                     pending.append(origin)
-    return {str(path.resolve(strict=True)): sha256(path) for path in sorted(paths, key=str)}
+    return sorted(paths, key=str)
+
+
+def source_bindings():
+    """True absolute sources and hashes, including transitive peer descriptors."""
+    return {str(path.resolve(strict=True)): sha256(path) for path in source_paths()}
 
 
 def supervisor_sources():

@@ -86,6 +86,22 @@ class Q3LaunchedResume(Harness):
         with self.assertRaisesRegex(q3.qc.CampaignError, "^campaign is Invalid: "):
             self.driver(win)[0].run(resume=True)
 
+    def test_outer_cleanup_failure_cannot_be_scored_or_relaunched_on_resume(self):
+        name = self.crash_at(4)
+        manifest = json.loads((self.out / "campaign.json").read_text())
+        record = self.entry(manifest, name)["attempts"][-1]
+        proof_path = self.out / "logs" / (record["name"] + ".stdout.ownership.json")
+        proof = json.loads(proof_path.read_text())
+        proof["cleanup"]["proven"] = False
+        proof["cleanup"]["remaining"] = [proof["launch"]["root_identity"]]
+        proof_path.write_text(json.dumps(proof))
+        resumed, runner = self.driver(win)
+        result = resumed.run(resume=True)
+        self.assertEqual(result["status"], "Invalid")
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(result["halted"]["resumable"])
+        self.assertEqual(self.entry(result, name)["attempts"][-1]["outcome"], "Invalid")
+
 
 class DefaultModeControlInvalid(Harness):
     def test_control_invalid_keeps_the_primary_verdict_and_states_the_campaign_status(self):

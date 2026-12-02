@@ -339,12 +339,11 @@ class SettledAuditControls(unittest.TestCase):
                 "policy": q5_policy.effective_policy({**plan["policy"],
                     "footprint_cap_bytes": admission["footprint_cap_bytes"]}),
             }
-            roots = [{"pid": 1000, "lifetime_id": "darwin-unique:1000", "pid_version": 1},
-                     {"pid": 1001, "lifetime_id": "darwin-unique:1001", "pid_version": 1}]
+            from test_quality_campaign import native_identity, native_cleanup
+            roots = [native_identity(1000), native_identity(1001)]
             receipt["server"]["native_launch"] = {"root_identity": roots[0], "registered_ns": 1}
             receipt["client_native_launch"] = {"root_identity": roots[1], "registered_ns": 1}
-            receipt["cleanup"].update(root_identities=roots, known_identities=roots, remaining=[], errors=[],
-                                      refused_pgids=[], direct_child_reaped=True, empty_ns=2)
+            receipt["cleanup"] = native_cleanup(roots)
             c2_evidence.run_identity(root, receipt, case, identity, host, {}, repo, admission_reference)
             for failure in ("verdict", "aggregate_cleanup", "owned_cleanup", "missing_cleanup"):
                 bad = copy.deepcopy(receipt)

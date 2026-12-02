@@ -101,10 +101,10 @@ class StopRules(unittest.TestCase):
         self.assertIsNone(self.first_stop([blind(0), blind(1), sample(2), blind(3), blind(4)]))
         self.assertEqual(self.first_stop([sample(0), blind(1), blind(2), blind(3)])['reason'], 'sampler_blind')
 
-    def test_enforced_cap_without_real_footprint_is_blind(self):
+    def test_incomplete_native_footprint_is_blind_with_or_without_a_cap(self):
         degraded = [sample(i, footprint=GIB, source='ps-rss-fallback') for i in range(3)]
         self.assertEqual(self.first_stop(degraded, footprint_cap_bytes=40 * GIB)['reason'], 'sampler_blind')
-        self.assertIsNone(self.first_stop(degraded))
+        self.assertEqual(self.first_stop(degraded)['reason'], 'sampler_blind')
 
     def test_one_stop_then_post_stop_peak_tracked(self):
         monitor = p.Monitor(BASELINE, policy(footprint_cap_bytes=4 * GIB))

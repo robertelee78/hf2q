@@ -9,6 +9,7 @@ import native_owned
 import q5_calibration
 import q5_host
 import q5_runtime
+import q5_policy
 
 
 def identity(pid, parent=1, pgid=None, version=1):
@@ -79,6 +80,23 @@ class NativeContracts(unittest.TestCase):
         self.assertIsNone(result['footprint_bytes'])
         self.assertIsNone(result['rss_bytes'])
         self.assertTrue(result['errors'])
+
+    def test_failed_ledger_cannot_calibrate_without_a_cap(self):
+        from test_q5_calibration import BASELINE, NC_LATENCY, host, policy
+        owner = self.owner()
+        settings = policy()
+        monitor = q5_policy.Monitor(BASELINE, settings, NC_LATENCY, 'nc')
+        with (mock.patch.object(q5_host, 'native_table', return_value=owner.native),
+              mock.patch.object(q5_host, 'host_memory', side_effect=host),
+              mock.patch.object(q5_runtime, '_native_footprint', side_effect=OSError('denied'))):
+            first = q5_runtime.take_sample(0, 50001, (50001,), owner)
+            self.assertIsNone(monitor.feed(first))
+            verdict = q5_policy.classify(None, {'exit_code': 0}, monitor.summary(), True, settings)
+            self.assertEqual(verdict['verdict'], 'CalibrationFailed')
+            self.assertIn('blind samples', verdict['reason'])
+            monitor.feed(q5_runtime.take_sample(1, 50001, (50001,), owner))
+            stop = monitor.feed(q5_runtime.take_sample(2, 50001, (50001,), owner))
+        self.assertEqual(stop['reason'], 'sampler_blind')
 
     def test_unknown_final_collection_cannot_prove_cleanup(self):
         owner = self.owner()

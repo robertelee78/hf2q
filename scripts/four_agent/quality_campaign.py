@@ -310,8 +310,6 @@ def settle(entry, record, case, plan, code):
     """Score an attempt from its Q5 receipt and client summary on disk."""
     output = Path(record["output"])
     proof = output.parents[1] / "logs" / (record["name"] + ".stdout.ownership.json")
-    if proof.exists():
-        record["runner_ownership"] = {"path": str(proof), "sha256": sha256(proof)}
     receipt = load_json(output / "receipt.json")
     summary_path = Path(q5_case.expand(case["client"]["summary"], {"OUT": str(output)}))
     summary = load_json(summary_path)
@@ -320,6 +318,13 @@ def settle(entry, record, case, plan, code):
         outcome, reason = classify(receipt, summary, entry["instance"], plan["instance_table"]["sha256"])
     else:
         outcome, reason = "NotStarted", "Q5 never created the run directory"
+    try:
+        reference = {"path": str(proof), "sha256": sha256(proof)}
+        require(record.get("runner_ownership", reference) == reference, "outer Native9 evidence changed")
+        record["runner_ownership"] = reference
+        quality_launch.validate_runner(record, plan["supervisor_source_bindings"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        outcome, reason = "Invalid", "outer Native9 ownership: " + str(error)
     if outcome in ("Pass", "Fail"):
         try:
             quality_launch.validate(derive_case(case, entry["instance"]), plan["arms"][entry["arm"]]["overrides"],

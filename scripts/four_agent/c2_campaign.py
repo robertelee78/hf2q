@@ -251,13 +251,6 @@ class Driver(adr065_campaign.Driver):
             return
         try:
             run = Path(record["output"])
-            proof = self.out / "logs" / (record["name"] + ".stdout.ownership.json")
-            require(proof.exists(), "C2 outer Native9 evidence missing")
-            record["runner_ownership"] = {"path": str(proof), "sha256": sha(proof)}
-            owned = c2_evidence.bound_json(record["runner_ownership"])
-            require(owned["argv"] == record["argv"] and owned["cleanup"].get("proven") is True and
-                    owned.get("stop") is None,
-                    "C2 outer Native9 cleanup unproven or invocation differs")
             receipt, summary = c2_evidence.load(run / "receipt.json"), c2_evidence.load(run / "client/summary.json")
             arm = entry["arm"]
             c2_evidence.run_identity(
@@ -334,12 +327,7 @@ def evaluate(path):
         references = {str(run.resolve()), record["receipt_sha256"]}
         require(not consumed.intersection(references), "C2 attempt evidence was already consumed")
         consumed.update(references)
-        require(record.get("runner_ownership") is not None, "C2 outer Native9 evidence missing")
-        owned = c2_evidence.bound_json(record["runner_ownership"])
-        require(owned["argv"] == record["argv"] and owned["cleanup"].get("proven") is True and
-                owned.get("stop") is None and
-                owned["source_bindings"] == frozen["harness"]["supervisor_source_bindings"],
-                "C2 outer Native9 ownership differs or cleanup is unproven")
+        qc.quality_launch.validate_runner(record, frozen["harness"]["supervisor_source_bindings"])
         summary = c2_evidence.load(run / "client/summary.json")
         require(q3_metrics.classify(receipt, summary, False)[0] == "Pass", "C2 raw Q5/client outcome contradicted")
         c2_evidence.run_identity(run, receipt, cases[arm], frozen["arms"][arm], frozen["host"],

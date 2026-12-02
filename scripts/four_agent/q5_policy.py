@@ -179,14 +179,14 @@ class Monitor:
             self.footprint_sources[source] = self.footprint_sources.get(source, 0) + 1
 
     def _blind(self, sample):
-        """Unobserved host memory, or an enforced cap without a footprint reading, is blind."""
+        """Unobserved host memory or an incomplete owned footprint ledger is blind."""
         if sample.get('host') is None:
             return True
         group = sample.get('group') or {}
-        return (self.policy['footprint_cap_bytes'] is not None and group.get('members')
-                and (group.get('footprint_source') != 'proc_pid_rusage:RUSAGE_INFO_V0:ri_phys_footprint'
-                     or group.get('cohort_complete') is not True
-                     or type(group.get('footprint_bytes')) is not int))
+        return bool(group.get('errors') or (group.get('members')
+                    and (group.get('footprint_source') != 'proc_pid_rusage:RUSAGE_INFO_V0:ri_phys_footprint'
+                         or group.get('cohort_complete') is not True
+                         or type(group.get('footprint_bytes')) is not int)))
 
     def feed(self, sample):
         self.count += 1
