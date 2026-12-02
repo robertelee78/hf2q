@@ -629,6 +629,16 @@ class Driver:
             outcome, kind, reason = q3_metrics.classify(receipt, summary, False)
             if outcome in ("Fail", "NotStarted"):
                 outcome, kind, reason = q3_metrics.classify(receipt, summary, q3_metrics.has_oom_marker(output / "server.stderr"))
+        proof = self.out / "logs" / (record["name"] + ".stdout.ownership.json")
+        try:
+            qc.require(proof.is_file(), "outer Native9 evidence missing")
+            reference = {"path": str(proof), "sha256": sha256(proof)}
+            qc.require(record.get("runner_ownership", reference) == reference,
+                       "outer Native9 evidence changed")
+            record["runner_ownership"] = reference
+            qc.quality_launch.validate_runner(record, self.frozen["harness"]["supervisor_source_bindings"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            outcome, kind, reason = "Invalid", None, "outer Native9 ownership: " + str(error)
         if outcome == "Pass":
             # A claimed Pass counts only after its raw client evidence re-derives it (ADR-063 Q2).
             audit, failure = q2_run_audit.check_run(receipt, summary_path.parent, summary, stage["phase_plan"],

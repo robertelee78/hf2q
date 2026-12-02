@@ -4,6 +4,18 @@ Every wrapper runs a fixed system binary with an argv list (never a shell) and a
 short timeout. Parsers reject output they do not fully understand instead of
 returning partial numbers; a failed observation is a blind sample, never zero.
 """
+import hashlib
+import os
+from pathlib import Path
+import sys
+import threading
+
+import native_owned
+
+HERE = Path(__file__).resolve().parent
+NATIVE9_SOURCE = HERE / "native_owned.py"
+KERNEL_IDENTITY_SOURCE = HERE.parent / "cache_release_orchestrator.py"
+
 import re
 import signal
 import subprocess
@@ -114,30 +126,61 @@ def parse_ps(text):
 
 
 def _observe_command(argv, timeout):
-    # A controlled group stop must not kill the in-flight observer before it
-    # records the final sample. Keep it in the owned group, still killable by
-    # SIGKILL, and restore the calling thread's mask immediately after spawn.
+    """Same command timeout/mask, with a gated Native9 observer tree."""
+    native = native_table()
+    tree = native_owned.OwnedTree(native)
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    child, reader, writer, identity = None, -1, -1, None
     try:
-        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True)
-    except BaseException:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        reader, writer = os.pipe()
+        child = subprocess.Popen(
+            [sys.executable, '-E', '-s', '-B', str(NATIVE9_SOURCE),
+             '--exec-gate', str(reader), '--', *argv],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, pass_fds=(reader,), start_new_session=True)
+        tree.child = child
+        os.close(reader)
+        reader = -1
+        identity = native.process(child.pid)
+        native_owned.require(identity is not None and identity['ppid'] == os.getpid()
+                             and identity['pgid'] == child.pid, 'observer gate identity unavailable')
+        tree.known[child.pid] = identity
+        tree.root_pgid = identity['pgid']
+        tree.observe()
+        native_owned.require(os.write(writer, b'x') == 1, 'observer gate release failed')
+    except BaseException as error:
+        # EOF on an unreleased proven gate cannot execute the command. Reap it
+        # even if registration failed; never signal an unregistered numeric PID.
+        if writer != -1:
+            os.close(writer)
+            writer = -1
+        if child is not None:
+            if child.pid in tree.known:
+                _finish_observer(tree)
+            else:
+                child.communicate(timeout=timeout)
+        if isinstance(error, native_owned.OwnershipError):
+            raise ObservationError('native observer registration unavailable: ' + repr(error)) from error
         raise
-    with child:
+    finally:
+        if reader != -1:
+            os.close(reader)
+        if writer != -1:
+            os.close(writer)
         try:
-            # Unmasking may deliver a pending signal whose handler raises.
-            # Establish ownership cleanup before allowing that delivery.
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-            stdout, stderr = child.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.communicate()
-            raise
         except BaseException:
-            child.kill()
-            child.wait()
+            if child is not None and child.pid in tree.known:
+                _finish_observer(tree)
+                child.communicate()
             raise
+    try:
+        stdout, stderr = child.communicate(timeout=timeout)
+    except BaseException:
+        _finish_observer(tree)
+        child.communicate()
+        raise
+    _finish_observer(tree)
     return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
 
 
@@ -165,7 +208,33 @@ def host_memory():
 
 
 def process_table():
-    return parse_ps(run([PS, '-axww', '-o', PS_COLUMNS]))
+    """Native identity authority, bracketed ps argv/RSS diagnostics only.
+
+    `start` is now the immutable kernel lifetime ID. The old textual date is
+    retained only as `diagnostic_lstart`; it never registers or matches ownership.
+    Failure to obtain coherent diagnostics fails preflight closed.
+    """
+    try:
+        native = native_table()
+        before = native.collect()
+        diagnostic = {row['pid']: row for row in parse_ps(run([PS, '-axww', '-o', PS_COLUMNS]))}
+        rows = []
+        for pid, identity in before.items():
+            current = native.process(pid, expected_lifetime=identity['lifetime_id'])
+            if current is None:
+                continue
+            if current['pid_version'] != identity['pid_version']:
+                raise ObservationError(f'process exec changed across diagnostic argv read: {pid}')
+            detail = diagnostic.get(pid)
+            if detail is None:
+                raise ObservationError(f'no argv diagnostics for live native identity: {pid}')
+            rows.append({**current, 'start': current['lifetime_id'],
+                         'diagnostic_lstart': detail['start'], 'rss_bytes': detail['rss_bytes'],
+                         'args': detail['args'], 'argv': detail['argv'],
+                         'identity_source': 'Darwin PROC_PIDUNIQIDENTIFIERINFO'})
+        return rows
+    except (OSError, native_owned.OwnershipError) as error:
+        raise ObservationError(f'native process table unavailable: {error!r}') from error
 
 
 def footprint(pid, timeout=1.5):
@@ -199,3 +268,37 @@ def listeners(port):
     if proc.returncode not in (0, 1):
         raise ObservationError(f'lsof exit {proc.returncode}')
     return sorted(int(x) for x in proc.stdout.split() if x.isdecimal())
+
+
+_LOCAL = threading.local()
+
+
+def digest(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def source_bindings():
+    paths = (Path(__file__), NATIVE9_SOURCE, KERNEL_IDENTITY_SOURCE)
+    return {str(path.resolve(strict=True)): digest(path) for path in paths}
+
+
+def native_table():
+    # NativeTable owns a mutable enumeration buffer; never share it between
+    # sampler, foreground cleanup and command observers without their own lock.
+    if not hasattr(_LOCAL, 'native'):
+        try:
+            _LOCAL.native = native_owned.NativeTable(KERNEL_IDENTITY_SOURCE)
+        except (OSError, native_owned.OwnershipError) as error:
+            raise ObservationError('native observer identity unavailable: ' + repr(error)) from error
+    return _LOCAL.native
+
+
+def _finish_observer(tree):
+    # Reuse proven Native9 traversal, late-child adoption, audited signaling and
+    # empty evidence, including for successful helpers that left descendants.
+    # The observer has no TERM grace; model/client Q5 policy graces are untouched.
+    cleanup = tree.terminate(term_grace=0, kill_grace=5)
+    if not cleanup['proven']:
+        raise ObservationError('native observer cleanup unproven: ' + repr(cleanup))
+    return cleanup

@@ -43,9 +43,9 @@ def host(free_cached=60 * GIB, swap=20 * MIB, level=1, compressor=GIB):
                                                  'wired_bytes': 5 * GIB, 'anonymous_bytes': 9 * GIB}}
 
 
-def sample(index, h='default', footprint=None, source='footprint'):
+def sample(index, h='default', footprint=None, source=q5_runtime.FOOTPRINT_SOURCE):
     group = None if footprint is None else {'members': [100], 'footprint_bytes': footprint,
-                                            'footprint_source': source, 'rss_bytes': footprint // 2}
+                                            'footprint_source': source, 'rss_bytes': None, 'cohort_complete': True}
     return {'index': index, 'start_ns': index * 500_000_000, 'end_ns': index * 500_000_000 + 1,
             'host': host() if h == 'default' else h, 'group': group}
 
@@ -101,10 +101,10 @@ class StopRules(unittest.TestCase):
         self.assertIsNone(self.first_stop([blind(0), blind(1), sample(2), blind(3), blind(4)]))
         self.assertEqual(self.first_stop([sample(0), blind(1), blind(2), blind(3)])['reason'], 'sampler_blind')
 
-    def test_enforced_cap_without_real_footprint_is_blind(self):
+    def test_incomplete_native_footprint_is_blind_with_or_without_a_cap(self):
         degraded = [sample(i, footprint=GIB, source='ps-rss-fallback') for i in range(3)]
         self.assertEqual(self.first_stop(degraded, footprint_cap_bytes=40 * GIB)['reason'], 'sampler_blind')
-        self.assertIsNone(self.first_stop(degraded))
+        self.assertEqual(self.first_stop(degraded)['reason'], 'sampler_blind')
 
     def test_one_stop_then_post_stop_peak_tracked(self):
         monitor = p.Monitor(BASELINE, policy(footprint_cap_bytes=4 * GIB))
@@ -740,25 +740,16 @@ class Parsers(unittest.TestCase):
 
 
 class OwnershipAndControl(unittest.TestCase):
-    def test_descendants_follow_ancestry_and_drop_reused_pids(self):
-        rows = [dict(pid=10, ppid=1, start='s10'), dict(pid=11, ppid=10, start='s11'),
-                dict(pid=12, ppid=11, start='s12'), dict(pid=30, ppid=1, start='s30')]
-        known = {}
-        self.assertEqual(q5_runtime.descendants(rows, (10,), known), {10, 11, 12})
-        reused = [dict(pid=10, ppid=1, start='s10'), dict(pid=12, ppid=1, start='other')]
-        self.assertEqual(q5_runtime.descendants(reused, (10,), known), {10})
-        self.assertNotIn(12, known)
+    def test_unregistered_numeric_roots_are_blind(self):
+        with mock.patch.object(q5_host, 'host_memory', return_value=host()):
+            result = q5_runtime.take_sample(0, 10, (10,), {})
+        self.assertIsNone(result['host'])
+        self.assertIsNone(result['group']['footprint_bytes'])
+        self.assertTrue(result['errors'])
 
-    def test_group_stats_footprint_and_fallback(self):
-        rows = [dict(pid=5, pgid=5, rss_bytes=100), dict(pid=6, pgid=5, rss_bytes=50), dict(pid=7, pgid=7, rss_bytes=1)]
-
-        def footprint(pid):
-            if pid == 6:
-                raise q5_host.ObservationError('gone')
-            return 1000
-        stats = q5_runtime.group_stats(rows, 5, footprint)
-        self.assertEqual((stats['footprint_bytes'], stats['footprint_source'], stats['rss_bytes']), (1050, 'ps-rss-fallback', 150))
-        self.assertIsNone(q5_runtime.group_stats(rows, 9, footprint)['footprint_bytes'])
+    def test_cleanup_refuses_numeric_ownership(self):
+        with self.assertRaises(q5_host.native_owned.OwnershipError):
+            q5_runtime.terminate([5], {5: 'text-start'}, [], 1, 1)
 
     def test_ceiling_respects_headroom_cap_and_hard_max(self):
         info = nc.plan_ceiling(60 * GIB, 2 * GIB, 8 * GIB, 4 * GIB)

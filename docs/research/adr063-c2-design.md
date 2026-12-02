@@ -565,6 +565,15 @@ Evidence goes under `/Users/robert/.local/state/hf2q/v0130/c2-360/`.
 
 For both `q5_cases/qwen38.json` (vanilla 27B) and `q5_cases/qwen36.json` (vanilla 35B-A3B), derive C2 cases declaring `anchors_per_slot = 4` and the per-anchor bytes from §3.2, on both the canonical and the divergent-edit workloads. Cases that run speculation `auto` also declare the K3 capture footprint (about 2.25 GiB at four slots of four rows, §3.9). Run `scripts/four_agent/q5_calibration.py`. Admission is re-established on any binary, artifact, workload or footprint change (ADR-065 execution prerequisites).
 
+Q5 and the shared campaign subprocess runner use the checked-in Native9
+ownership implementation. Workload and observer launch/cleanup authority is
+kernel-lifetime-qualified, not a numeric PID or process-group membership.
+Admission binds the complete canonical supervisor source population and native
+ownership provenance; a historical receipt is not made current by parsing its
+schema. Unknown ownership, incomplete physical-footprint observations or
+unproven cleanup fail closed. This integration changes neither the original
+workloads nor any numerical, quality, memory, fairness or statistical gate.
+
 ### 8.2 Divergent-edit workload variant (C2 authors it)
 
 The new `scripts/four_agent/coding_divergent_edit.py` follows the `coding_long_context.py` `Variant` mechanism: `select`, `derive_case`, the approval key `workload_variant = divergent-edit-v1`, and a fixture digest.

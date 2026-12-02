@@ -89,15 +89,15 @@ Every family run has a `run_kind`:
 | `q5_case.py` | Case-file schema `hf2q.q5.calibration-case.v1`, placeholders, argv rules |
 | `q5_policy.py` | Pure stop rules, dynamic Free+cached floor, sample aggregation, verdicts |
 | `q5_preflight.py` | Detects competing runtimes; checks the port |
-| `q5_host.py` | Parsers and wrappers for `vm_stat`, `sysctl`, `footprint`, `ps`, `lsof` and the thermal state |
-| `q5_runtime.py` | Sampler thread (every 500 ms), stop latch, cleanup of the owned process groups |
+| `q5_host.py` | Host observations and kernel-lifetime-owned command helpers |
+| `q5_runtime.py` | Native9 launch registration, physical-footprint ledger, 500 ms sampler, stop latch and owned cleanup |
 | `q5_negative_control.py` | Bounded synthetic memory-growth child |
 | `q5_cases/{qwen38,qwen36,gemma4,deepseek4}.json` | Example family cases |
 | `q5_cases/cancel-{deepseek4,qwen38}.json` | S3 cancel smoke: the family server with the joint-turn trace, client `cancel_smoke.py` (see "S3 cancel smoke") |
 
 ### What one run does
 
-1. **Preflight.** It reads `ps -axww` and refuses to start if any other runtime is running.
+1. **Preflight.** It reads a native process table and refuses to start if any other runtime is running.
    - It looks only at each process's executable, or at the program an interpreter or `env` runs. It never searches the rest of the command line, so an agent such as omp whose prompt mentions "hf2q" does not count.
    - Matched as runtimes:
      - `hf2q` and `hf2q-*` (including Cargo test binaries).
@@ -112,34 +112,37 @@ Every family run has a `run_kind`:
    - `vm.swapusage`.
    - `kern.memorystatus_vm_pressure_level` and `kern.memorystatus_level`.
    - `hw.memsize` and the thermal state.
-3. **Launch.** It starts the case's `serve.argv` directly, without a shell, in a new session (its own process group). The child's environment is `PATH HOME USER LOGNAME TMPDIR LANG LC_ALL LC_CTYPE SHELL TERM` plus the case's explicit `env`; nothing else passes through. A case with `artifact.text_only_locator: true` serves a hard link of the model from a private `{OUT}/text-model/` directory, which is removed after cleanup (see the case-file notes).
+3. **Launch.** It starts the case's `serve.argv` without a shell, behind an exec gate in a new session. The gate opens only after native root registration. The child's environment is `PATH HOME USER LOGNAME TMPDIR LANG LC_ALL LC_CTYPE SHELL TERM` plus the case's explicit `env`; nothing else passes through. A case with `artifact.text_only_locator: true` serves a hard link of the model from a private `{OUT}/text-model/` directory, which is removed after cleanup (see the case-file notes).
 4. **Readiness.** It polls the readiness URL, saves the `record` documents and checks each `checks` entry with strict JSON equality. A mismatch, for example a context length other than 262144, stops the run before the client starts.
 5. **Client.** It renders the client approval from the template and runs `client.argv` in its own session.
-6. **Sampling.** A separate thread samples every 500 ms. Each sample has host memory plus the phys_footprint and RSS of every member of the server's process group. Samples are written to `samples.jsonl`.
+6. **Sampling.** A separate thread samples every 500 ms. Each sample has host memory plus the native phys_footprint of the registered server root and its kernel-lifetime descendants, including descendants that escaped into another process group. Only a complete, freshly reobserved cohort contributes an aggregate. Samples are written to `samples.jsonl`.
 7. **Live stops.** Checked on every sample, in this priority:
    - `pressure_critical`: `kern.memorystatus_vm_pressure_level >= 4`. Warning pressure (level 2) is counted in `pressure_counts` but does not stop the run. On 2026-10-30, warning appeared within 17 s while the 107 GB DeepSeek-V4 artifact faulted in, and 6.6 GB was still reclaimable.
    - `swap_growth`: swap used is more than baseline + 512 MiB.
    - `free_cached_floor`: free + speculative + file-backed pages are below the run's *effective floor* (at least 2 GiB; see "Effective Free+cached floor" below).
    - `footprint_cap`: the server group's phys_footprint is above the run's growth cap. Every run has one (see "Growth cap" below).
    - `sampler_blind`: 3 consecutive blind samples.
-   The deciding thread sends SIGTERM to the server and client groups immediately. The receipt records the sample→signal→exit latency.
+   The deciding thread immediately sends kernel-qualified SIGTERM to owned server and client identities. The receipt records the sample→signal→exit latency.
 8. **Cleanup.** Every run ends the same way, whether it completed or stopped:
-   - SIGTERM to each owned group, a 10 s wait, then SIGKILL and a 5 s wait.
-   - Descendants that moved to their own group are signaled only if every member of that group is a known descendant (tracked by PID and start time).
-   - The run then verifies that the groups are empty, the children have been reaped and the port has no listener.
+   - Kernel-qualified SIGTERM to owned identities, a 10 s window, then SIGKILL within the following 5 s window.
+   - Native parent-lifetime lineage follows descendants across process-group changes. Numeric PIDs and process groups never authorize a signal; mixed groups refuse cleanup proof.
+   - The run verifies that owned identities are gone, direct children have been reaped and the port has no listener.
    - It takes one more host sample to record memory recovery.
 
-Host-observation helpers inherit a blocked SIGTERM mask so an orderly group stop
-does not destroy an in-flight `ps`, memory or listener query. The spawning thread's
-mask is restored immediately; server/client signal handling is unchanged. Helpers
-stay in the owned process group, retain their short timeouts and remain killable
-by SIGKILL. Real observation errors are still recorded and rejected; this does not
-qualify or rewrite a previously failed sample.
+Host-observation commands also run behind registration gates and retain native
+descendant ownership through timeout and cleanup. An unknown observation or
+unproven cleanup fails closed; it cannot become a successful calibration.
 
 **Footprint source.**
-- The primary source is `/usr/bin/footprint -p PID -f bytes --noCategories` (`phys_footprint`).
-- If that fails for a member, that member's `ps` RSS is used instead. The sample is then labeled `ps-rss-fallback`, and `samples.footprint_sources` counts both kinds.
-- RSS can undercount mapped model weights. So when a footprint cap is enforced, a fallback sample counts as blind.
+- Darwin `proc_pid_rusage` (`RUSAGE_INFO_V0.phys_footprint`) supplies each member's measured physical footprint.
+- Identity and complete-cohort checks bracket aggregation. A missing member measurement or incoherent cohort invalidates the aggregate; RSS is never a fallback for admission.
+
+**Source-bound admission.** `q5_calibration.source_bindings()` binds the canonical
+supervisor closure; `supervisor_sources()` exposes its logical-name receipt map.
+C2, quality and speed campaigns validate that same population and Native9
+ownership evidence through the shared `quality_campaign.subprocess_runner`.
+Historical or foreign-source receipts are not grandfathered into current
+admission. This integration is not model, C2 or release qualification.
 
 **Verdicts.**
 
@@ -807,11 +810,15 @@ applies the original 5–20-block first-stop, timing, eligibility, anchor-refusa
 and fresh-calibration footprint rules. Slots and turns are not independent samples.
 
 `c2_campaign.py plan` freezes the cases and calibration references.
-Its `Driver` requires the release controller's owned runner; this CLI does not
-launch unmanaged models. `evaluate DIRECTORY` replays retained raw observations
-and statistics. A component `Pass` is **not** C2 qualification: real-artifact
-exactness, complete transcripts, task quality, cancellation, independent review,
-and the original release gates remain separate requirements.
+`run --plan PLAN --output DIRECTORY [--resume]` executes that plan through the
+shared Native9-owned campaign runner, preserving the frozen 5–20-block design
+and zero-retry attempt budget. Each attempt retains its outer ownership proof
+beside stdout, in addition to the inner Q5 receipt. Resume requires unchanged
+identities and cannot reuse a consumed attempt.
+`evaluate DIRECTORY` replays retained raw observations and statistics.
+A component `Pass` is **not** C2 qualification: real-artifact exactness, complete
+transcripts, task quality, cancellation, independent review, and the original
+release gates remain separate requirements.
 
 ## Task-quality campaign (ADR-063 Q1 §3.5)
 

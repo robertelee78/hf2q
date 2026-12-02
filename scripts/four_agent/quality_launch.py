@@ -1,10 +1,12 @@
 """Join quality evidence to the frozen arm's actual Q5 launch."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import q5_calibration
 import q5_case
+import q5_runtime
 
 
 def require(condition, message):
@@ -18,8 +20,93 @@ def bound_json(path, digest):
     return json.loads(raw)
 
 
-def validate(case, overrides, record, receipt, summary, summary_path):
+def source_population(bindings, expected):
+    require(isinstance(bindings, dict) and bindings and
+            all(isinstance(path, str) and Path(path).is_absolute() and
+                isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                for path, digest in bindings.items()), "Native9 source bindings malformed")
+    sources = {Path(path).name: digest for path, digest in bindings.items()}
+    require(len(sources) == len(bindings) and set(sources) == expected,
+            "Native9 source population is incomplete or foreign")
+    return sources
+
+
+def validate_sources(identity):
+    bindings = identity.get("supervisor_source_bindings")
+    sources = source_population(bindings, {path.name for path in q5_calibration.source_paths()})
+    require(identity.get("supervisor_sources") == sources, "Native9 logical source map differs")
+    native_names = {Path(path).name for path in q5_runtime.source_bindings()}
+    native = identity.get("native_ownership_sources")
+    source_population(native, native_names)
+    require(native == {path: digest for path, digest in bindings.items() if Path(path).name in native_names},
+            "Native9 ownership source bindings differ")
+
+
+def validate_cleanup(cleanup, launches):
+    """Check complete empty/reaped evidence for each registered kernel root."""
+    require(isinstance(cleanup, dict) and all(isinstance(launch, dict) for launch in launches),
+            "Native9 cleanup evidence malformed")
+    roots = cleanup.get("root_identities", [])
+    require(isinstance(roots, list) and all(isinstance(root, dict) for root in roots),
+            "Native9 cleanup roots malformed")
+    require(cleanup.get("schema") == q5_runtime.OWNERSHIP_SCHEMA and
+            cleanup.get("proven") is True and cleanup.get("remaining") == [] and
+            cleanup.get("errors") == [] and cleanup.get("refused_pgids") == [] and
+            cleanup.get("direct_child_reaped") is True and
+            type(cleanup.get("empty_ns")) is int and cleanup["empty_ns"] > 0 and
+            type(cleanup.get("native_observations")) is int and cleanup["native_observations"] > 0 and
+            isinstance(cleanup.get("signal_events"), list) and len(roots) == len(launches) and
+            len({root.get("pid") for root in roots}) == len(roots),
+            "Native9 cleanup is unproven")
+    for launch in launches:
+        root = launch.get("root_identity") or {}
+        require(root in roots and root in cleanup.get("known_identities", []) and
+                type(root.get("pid")) is int and root["pid"] > 1 and root.get("pgid") == root["pid"] and
+                isinstance(root.get("lifetime_id"), str) and re.fullmatch(r"darwin-unique:[1-9][0-9]*", root["lifetime_id"]) and
+                isinstance(root.get("parent_lifetime_id"), str) and
+                re.fullmatch(r"darwin-unique:[1-9][0-9]*", root["parent_lifetime_id"]) and
+                type(root.get("pid_version")) is int and
+                type(launch.get("registered_ns")) is int and 0 < launch["registered_ns"] <= cleanup["empty_ns"],
+                "Native9 registered kernel lifetime is missing")
+
+
+def validate_ownership(receipt):
+    cleanup = receipt.get("cleanup") or {}
+    launches = [(receipt.get("server") or {}).get("native_launch") or {},
+                receipt.get("client_native_launch") or {}]
+    require(receipt.get("cleanup_proven") is True, "Native9 cleanup is unproven")
+    validate_cleanup(cleanup, launches)
+    for launch, process in zip(launches, (receipt["server"], receipt["client"])):
+        require(launch["root_identity"]["pid"] == process["pid"], "Native9 process root differs")
+
+
+def validate_runner(record, bindings):
+    source_population(bindings, {path.name for path in q5_calibration.source_paths()})
+    reference = record.get("runner_ownership")
+    require(isinstance(reference, dict), "outer Native9 evidence missing")
+    proof = bound_json(reference["path"], reference["sha256"])
+    launch = proof.get("launch") or {}
+    require(proof.get("argv") == record["argv"] and proof.get("stop") is None and
+            proof.get("source_bindings") == bindings and launch.get("exec_argv") == record["argv"],
+            "outer Native9 invocation or source bindings differ")
+    gate = launch.get("gate_argv") or []
+    native_path = next(path for path in bindings if Path(path).name == "native_owned.py")
+    require(len(gate) == len(record["argv"]) + 8 and
+            all(isinstance(arg, str) for arg in gate) and Path(gate[0]).is_absolute() and
+            gate[1:4] == ["-E", "-s", "-B"] and gate[4] == native_path and
+            gate[5] == "--exec-gate" and gate[6].isdecimal() and gate[7] == "--" and
+            gate[8:] == record["argv"], "outer Native9 registered exec gate differs")
+    validate_cleanup(proof.get("cleanup") or {}, [launch])
+
+
+def validate(case, overrides, record, receipt, summary, summary_path, source_identity):
     """Rebuild the scheduled arm, using only its launch-bound runtime identities."""
+    validate_sources(source_identity)
+    for key in ("supervisor_sources", "supervisor_source_bindings", "native_ownership_sources"):
+        require(bool(source_identity.get(key)) and receipt.get(key) == source_identity[key],
+                "quality " + key + " differs from the independently frozen sources")
+    validate_ownership(receipt)
+    validate_runner(record, source_identity["supervisor_source_bindings"])
     output = Path(record["output"]).resolve()
     case_path = Path(record["case"]).resolve()
     require(Path(receipt["case"]["path"]).resolve() == case_path and

@@ -319,10 +319,17 @@ class SettledAuditControls(unittest.TestCase):
             receipt = {
                 "artifact": artifact, "binary": identity["binary"], "host": host, "workload": case["workload"],
                 "case": bound(case_path), "inputs": identity["inputs"],
-                "supervisor_sources": {name: observation.sha(fake.HERE / name) for name in q5_calibration.SOURCES},
+                "supervisor_sources": q5_calibration.supervisor_sources(),
+                "supervisor_source_bindings": q5_calibration.source_bindings(),
+                "native_ownership_sources": c2_evidence.q5_runtime.source_bindings(),
                 "serve_argv": plan["serve"]["argv"], "serve_env": plan["serve"]["env"],
                 "run_kind": "admitted", "verdict": {"verdict": "AdmittedRunPass"},
-                "cleanup_proven": True, "cleanup": {"proven": True}, "stop": None,
+                "cleanup_proven": True, "stop": None,
+                "server": {"pid": 1000, "native_launch": {"root_identity": {"pid": 1000}}},
+                "client": {"pid": 1001, "summary_path": str(root / "client/summary.json")},
+                "client_native_launch": {"root_identity": {"pid": 1001}},
+                "cleanup": {"proven": True, "schema": "hf2q.private.native-owned-lifetime.v1",
+                            "root_identities": [{"pid": 1000}, {"pid": 1001}]},
                 "floor_inputs": floor_inputs, "baseline": prior["baseline"],
                 "admission": {**admission, "receipt": admission_reference["path"],
                     "receipt_sha256": admission_reference["sha256"],
@@ -332,6 +339,11 @@ class SettledAuditControls(unittest.TestCase):
                 "policy": q5_policy.effective_policy({**plan["policy"],
                     "footprint_cap_bytes": admission["footprint_cap_bytes"]}),
             }
+            from test_quality_campaign import native_identity, native_cleanup
+            roots = [native_identity(1000), native_identity(1001)]
+            receipt["server"]["native_launch"] = {"root_identity": roots[0], "registered_ns": 1}
+            receipt["client_native_launch"] = {"root_identity": roots[1], "registered_ns": 1}
+            receipt["cleanup"] = native_cleanup(roots)
             c2_evidence.run_identity(root, receipt, case, identity, host, {}, repo, admission_reference)
             for failure in ("verdict", "aggregate_cleanup", "owned_cleanup", "missing_cleanup"):
                 bad = copy.deepcopy(receipt)
@@ -344,6 +356,11 @@ class SettledAuditControls(unittest.TestCase):
                 else:
                     del bad["cleanup"]
                 with self.subTest(failure=failure), self.assertRaises(ValueError):
+                    c2_evidence.run_identity(root, bad, case, identity, host, {}, repo, admission_reference)
+            for key in ("supervisor_sources", "supervisor_source_bindings", "native_ownership_sources"):
+                bad = copy.deepcopy(receipt)
+                bad[key].pop(next(iter(bad[key])))
+                with self.subTest(source_population=key), self.assertRaises(ValueError):
                     c2_evidence.run_identity(root, bad, case, identity, host, {}, repo, admission_reference)
 
 

@@ -29,6 +29,7 @@ import q3_stats
 import q5_case
 import q5_calibration
 from test_native_peer_ds4_campaign import manifest as native_manifest
+from test_quality_campaign import runner_proof
 
 HERE = Path(__file__).resolve().parent
 EXP_SHA, STOCK_SHA, PEER_SHA, MODEL_SHA = "e" * 64, "5" * 64, "9" * 64, "a" * 64
@@ -271,6 +272,7 @@ class FakeRunner:
                 "phase_plan": PLANS[workload], "engine_kind": "peer" if arm.startswith("peer") else "hf2q",
                 **self.decide(arm, workload, len(self.calls))}
         write_run(out, **spec)
+        Path(str(stdout.name) + ".ownership.json").write_text(json.dumps(runner_proof(argv)))
         return 0
 
 
@@ -279,7 +281,8 @@ def fake_identities(plan, changed=None):
                           "artifact": {"path": "/m.gguf", "bytes": 10, "sha256": MODEL_SHA},
                           "peer_build_info": "b1" if arm.startswith("peer") else None, "missing_variables": [],
                           "file_checks": {}, "inputs": {}} for arm in plan["arms"]},
-           "harness": {"git_commit": "c" * 40, "git_dirty": [], "sources": {}},
+           "harness": {"git_commit": "c" * 40, "git_dirty": [], "sources": {},
+                       "supervisor_source_bindings": q5_calibration.source_bindings()},
            "python": {"path": "/usr/bin/python3", "sha256": "7" * 64}, "host": {"chip": "test"},
            "negative_control_receipt": plan.get("negative_control_receipt")}
     if changed:

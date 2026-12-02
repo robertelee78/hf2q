@@ -32,9 +32,12 @@ def harness():
              + sorted(p for p in (HERE / "fixtures").iterdir() if p.is_file())
              + sorted((REPO / "scripts").glob("serve_*.sh")))
     status = git("status", "--porcelain", "--", "scripts")
+    import q5_calibration
     return {"git_commit": (git("rev-parse", "HEAD") or "").strip() or None,
             "git_dirty": None if status is None else sorted(status.splitlines()),
-            "sources": {str(p.relative_to(REPO)): q5_artifacts.sha256(p) for p in files}}
+            "sources": {str(p.relative_to(REPO)): q5_artifacts.sha256(p) for p in files},
+            "supervisor_source_bindings": q5_calibration.source_bindings(),
+            "supervisor_sources": q5_calibration.supervisor_sources()}
 
 
 def binary(path, siblings):

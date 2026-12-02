@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+import threading
 
 import coding_instances
 import q2_fake_service as fake
@@ -14,6 +17,7 @@ import q5_calibration
 import q5_case
 import quality_campaign as qc
 from qwen_n4_live_smoke import MODULES
+from test_q5_native_ownership import identity as native_identity
 
 HERE = Path(__file__).resolve().parent
 QWEN38 = HERE / "q5_cases" / "qwen38.json"
@@ -120,6 +124,19 @@ class DerivedCase(unittest.TestCase):
         plan = q5_case.build_plan(derived, builtins, {})
         self.assertIn("--instance", plan["client"]["argv"])
 
+    def test_absolute_bound_coordinator_is_not_a_different_workload(self):
+        case = q5_case.loads(QWEN38.read_bytes())
+        actual = str(HERE / "qwen_n4_live_smoke.py")
+        case["client"]["argv"][4] = actual
+        paths = case["client"]["approval"]["set"]["sources"]["sha256_of"]
+        paths[paths.index(qc.CLIENT)] = actual
+        derived = qc.derive_case(case, 0)
+        self.assertEqual(derived["client"]["argv"][:-2], case["client"]["argv"])
+        paths.remove(actual)
+        with self.assertRaisesRegex(qc.CampaignError, "source-bound"):
+            qc.derive_case(case, 0)
+
+
     def test_refuses_pinned_or_foreign_clients(self):
         case = q5_case.loads(QWEN38.read_bytes())
         for mutate in (lambda c: c["client"]["argv"].extend(["--instance", "1"]),
@@ -169,6 +186,22 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.outcome(receipt(), started), "Invalid")
 
 
+def native_cleanup(roots):
+    return {"schema": qc.q5_runtime.OWNERSHIP_SCHEMA, "proven": True,
+            "root_identities": roots, "known_identities": roots, "remaining": [], "errors": [],
+            "refused_pgids": [], "direct_child_reaped": True, "empty_ns": 2,
+            "native_observations": 1, "signal_events": []}
+
+
+def runner_proof(argv):
+    root = native_identity(20001)
+    return {"argv": argv, "source_bindings": q5_calibration.source_bindings(), "stop": None,
+            "launch": {"root_identity": root, "registered_ns": 1, "exec_argv": argv,
+                       "gate_argv": [sys.executable, "-E", "-s", "-B", str(HERE / "native_owned.py"),
+                                     "--exec-gate", "3", "--", *argv]},
+            "cleanup": native_cleanup([root])}
+
+
 class FakeRuns:
     """Stands in for q5_calibration.py: writes the receipt and client directory a run would leave.
 
@@ -185,6 +218,7 @@ class FakeRuns:
         arm = "reference" if "-reference.json" in argv[3] else "subject"
         self.calls.append((instance, arm))
         kind = self.result(instance, arm)
+        Path(str(stdout.name) + ".ownership.json").write_text(json.dumps(runner_proof(argv)))
         if kind == "refused":
             output.mkdir()
             (output / "receipt.json").write_text(json.dumps(receipt(verdict="PreflightRefused", client=False)))
@@ -234,8 +268,19 @@ class FakeRuns:
                        plan_sha256=qc.plan_sha256(plan), serve_argv=plan["serve"]["argv"],
                        serve_env=plan["serve"]["env"], server={"pid": summary["server_pid"]},
                        client_argv=qc.q5_case.expand(plan["client"]["argv"], values),
-                       supervisor_sources={"q5_calibration.py": qc.sha256(argv[2])},
+                       supervisor_sources=q5.supervisor_sources(),
+                       supervisor_source_bindings=q5.source_bindings(),
+                       native_ownership_sources=qc.q5_runtime.source_bindings(),
+                       cleanup_proven=True,
+                       cleanup={"schema": "hf2q.private.native-owned-lifetime.v1", "proven": True,
+                                "root_identities": [{"pid": summary["server_pid"]}, {"pid": 12345}]},
+                       client_native_launch={"root_identity": {"pid": 12345}},
                        inputs={spec["template"]: qc.sha256(spec["template"])})
+        roots = [native_identity(summary["server_pid"]), native_identity(12345)]
+        receipt["server"]["native_launch"] = {"root_identity": roots[0], "registered_ns": 1}
+        receipt["client_native_launch"] = {"root_identity": roots[1], "registered_ns": 1}
+        receipt["cleanup"] = native_cleanup(roots)
+        receipt["client"]["pid"] = 12345
         path.write_text(json.dumps(receipt))
 
 
@@ -330,6 +375,70 @@ class Campaign(unittest.TestCase):
                     receipt["stop"] = {"reason": failure}
                 path.write_text(json.dumps(receipt))
                 changed["runs"][0]["attempts"][-1]["receipt_sha256"] = qc.sha256(path)
+                self.assert_admission_rejects(changed)
+        path.write_bytes(original)
+
+    def test_receipt_cannot_self_declare_a_new_source_graph_or_cleanup(self):
+        manifest = self.completed_capture()
+        path = Path(manifest["runs"][0]["attempts"][-1]["output"]) / "receipt.json"
+        original = path.read_bytes()
+        for key in ("supervisor_sources", "supervisor_source_bindings", "native_ownership_sources", "cleanup"):
+            changed = json.loads(json.dumps(manifest))
+            value = json.loads(original)
+            value[key] = {} if key != "cleanup" else {**value[key], "proven": False}
+            path.write_text(json.dumps(value))
+            changed["runs"][0]["attempts"][-1]["receipt_sha256"] = qc.sha256(path)
+            with self.subTest(key=key):
+                self.assert_admission_rejects(changed)
+        path.write_bytes(original)
+
+    def test_matching_truncated_plan_and_receipt_sources_are_not_admissible(self):
+        manifest = self.completed_capture()
+        for name in ("q5_policy.py", "native_owned.py"):
+            changed = json.loads(json.dumps(manifest))
+            for key in ("supervisor_sources", "supervisor_source_bindings", "native_ownership_sources"):
+                changed["plan"][key] = {path: digest for path, digest in changed["plan"][key].items()
+                                        if Path(path).name != name}
+            changed["plan_sha256"] = qc.plan_sha256(changed["plan"])
+            saved = []
+            try:
+                for run in changed["runs"]:
+                    record = run["attempts"][-1]
+                    path = Path(record["output"]) / "receipt.json"
+                    saved.append((path, path.read_bytes()))
+                    value = json.loads(path.read_bytes())
+                    for key in ("supervisor_sources", "supervisor_source_bindings", "native_ownership_sources"):
+                        value[key] = changed["plan"][key]
+                    path.write_text(json.dumps(value))
+                    record["receipt_sha256"] = qc.sha256(path)
+                    proof_path = Path(record["runner_ownership"]["path"])
+                    saved.append((proof_path, proof_path.read_bytes()))
+                    proof = json.loads(proof_path.read_bytes())
+                    proof["source_bindings"] = changed["plan"]["supervisor_source_bindings"]
+                    proof_path.write_text(json.dumps(proof))
+                    record["runner_ownership"]["sha256"] = qc.sha256(proof_path)
+                with self.subTest(missing=name):
+                    self.assert_admission_rejects(changed)
+            finally:
+                for path, raw in saved:
+                    path.write_bytes(raw)
+
+    def test_outer_proof_boolean_cannot_replace_registered_empty_cleanup(self):
+        manifest = self.completed_capture()
+        reference = manifest["runs"][0]["attempts"][-1]["runner_ownership"]
+        path = Path(reference["path"])
+        original = path.read_bytes()
+        for missing in ("launch", "root_identities", "known_identities", "remaining",
+                        "direct_child_reaped", "native_observations"):
+            changed = json.loads(json.dumps(manifest))
+            proof = json.loads(original)
+            if missing == "launch":
+                del proof["launch"]
+            else:
+                del proof["cleanup"][missing]
+            path.write_text(json.dumps(proof))
+            changed["runs"][0]["attempts"][-1]["runner_ownership"]["sha256"] = qc.sha256(path)
+            with self.subTest(missing=missing):
                 self.assert_admission_rejects(changed)
         path.write_bytes(original)
 
@@ -466,6 +575,40 @@ class Campaign(unittest.TestCase):
         root = Path(self.directory.name)
         return ["--subject-case", str(QWEN38), "--reference-case", str(QWEN38), "--reference-kind", "stock-hf2q",
                 "--instances", "6", "--negative-control-receipt", str(root / "nc.json"), "--output", str(out)]
+
+
+class OwnedRunner(unittest.TestCase):
+    def test_callback_preserves_exit_code_but_never_accepts_unproven_cleanup(self):
+        for proven in (True, False):
+            with self.subTest(proven=proven), tempfile.TemporaryDirectory() as directory:
+                owner = SimpleNamespace(lock=threading.RLock(), observe=Mock(),
+                                        root_identities={71: {"pid": 71}}, popens=[])
+                latch = SimpleNamespace(ownership=owner, event=threading.Event(), armed=True,
+                                        signal_ns=None, stop=None)
+                proc = SimpleNamespace(wait=Mock(return_value=7), returncode=7,
+                                       native_launch={"root_identity": {"pid": 71}})
+                owner.popens.append(proc)
+                cleanup = {"proven": proven}
+                root = Path(directory)
+                with (root / "stdout").open("wb") as stdout, (root / "stderr").open("wb") as stderr:
+                    with patch.object(qc.q5_runtime, "StopLatch", return_value=latch), \
+                         patch.object(qc.q5_runtime, "launch", return_value=proc) as launch, \
+                         patch.object(qc.q5_runtime, "terminate", return_value=cleanup) as terminate:
+                        if proven:
+                            self.assertEqual(qc.subprocess_runner(["/bound/python", "-B", "/bound/q5.py"],
+                                                                 {"PATH": "/bin"}, stdout, stderr), 7)
+                        else:
+                            with self.assertRaisesRegex(qc.CampaignError, "cleanup unproven"):
+                                qc.subprocess_runner(["/bound/python", "-B", "/bound/q5.py"],
+                                                     {"PATH": "/bin"}, stdout, stderr)
+                        self.assertEqual(launch.call_args.kwargs["env"], {"PATH": "/bin"})
+                        self.assertIs(launch.call_args.kwargs["stdout"], stdout)
+                        self.assertIs(launch.call_args.kwargs["stderr"], stderr)
+                        self.assertIs(terminate.call_args.args[1], owner)
+                        self.assertFalse(latch.armed)
+                proof = json.loads((root / "stdout.ownership.json").read_bytes())
+                self.assertEqual(proof["cleanup"], cleanup)
+                self.assertEqual(proof["launch"], proc.native_launch)
 
 
 if __name__ == "__main__":

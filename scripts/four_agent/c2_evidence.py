@@ -12,6 +12,7 @@ import q5_case
 import quality_campaign as qc
 import q5_calibration
 import q5_policy
+import q5_runtime
 import qwen_n4_live_smoke as coordinator
 
 HERE = Path(__file__).resolve().parent
@@ -44,8 +45,15 @@ def run_identity(run, receipt, case, identity, host, overrides, repo_root, admis
             receipt.get("host") == host and receipt.get("workload") == case["workload"],
             "C2 binary, complete host identity or workload differs")
     require(bound_json(receipt.get("case")) == case, "C2 recorded case differs")
-    expected = {name: observation.sha(HERE / name) for name in q5_calibration.SOURCES}
-    require(receipt.get("supervisor_sources") == expected, "C2 supervisor sources differ")
+    require(receipt.get("supervisor_sources") == q5_calibration.supervisor_sources(),
+            "C2 supervisor sources differ")
+    require(receipt.get("supervisor_source_bindings") == q5_calibration.source_bindings(),
+            "C2 supervisor source bindings differ")
+    require(receipt.get("native_ownership_sources") == q5_runtime.source_bindings(),
+            "C2 Native9 ownership sources differ")
+    qc.quality_launch.validate_ownership(receipt)
+    require(Path(receipt["client"]["summary_path"]).resolve() == run / "client/summary.json",
+            "C2 summary is not the launched client's output")
     require(receipt.get("inputs") == identity["inputs"], "C2 client/input source files differ")
 
     packet = load(run / "client-approval.json")

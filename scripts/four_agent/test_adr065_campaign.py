@@ -15,6 +15,7 @@ import adr065_stats
 import q3_campaign as q3
 import q5_artifacts
 from test_q3_campaign import write_run
+from test_quality_campaign import runner_proof
 
 HERE = Path(__file__).resolve().parent
 BIN_SHA, MODEL_SHA = "b" * 64, "a" * 64
@@ -89,7 +90,8 @@ def fake_ids(plan, binary_sha=BIN_SHA, artifact_sha=MODEL_SHA, dirty=(), inputs=
                            "peer_build_info": None, "missing_variables": [], "file_checks": {},
                            "inputs": {**bound, **(inputs or {})}}
                      for arm in plan["arms"]},
-            "harness": {"git_commit": "c" * 40, "git_dirty": list(dirty), "sources": {}},
+            "harness": {"git_commit": "c" * 40, "git_dirty": list(dirty), "sources": {},
+                        "supervisor_source_bindings": q3.qc.q5_calibration.source_bindings()},
             "python": {"path": "/usr/bin/python3", "sha256": "7" * 64}, "host": {"chip": "test"},
             "negative_control_receipt": plan["negative_control_receipt"]}
 
@@ -112,6 +114,7 @@ class FakeRunner:
         self.calls.append((workload, arm, out.name, env))
         spec = {"sha": BIN_SHA, "makespan": 100.0, "phase_plan": PLANS[workload], **self.decide(arm, workload, len(self.calls))}
         write_run(out, **spec)
+        Path(str(stdout.name) + ".ownership.json").write_text(json.dumps(runner_proof(argv)))
         return 0
 
 
