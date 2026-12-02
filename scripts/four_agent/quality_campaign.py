@@ -26,6 +26,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import signal
+import q5_calibration
+import q5_policy
+import q5_runtime
 
 import coding_instances
 import coding_long_context
@@ -34,6 +38,7 @@ import q2_run_audit
 import quality_outcomes
 import quality_launch
 import q5_case
+import qwen_n4_live_smoke as coordinator
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = "hf2q.adr063.quality-campaign.v2"
@@ -123,7 +128,7 @@ def derive_case(case, instance):
     derived = json.loads(json.dumps(case))
     client = derived["client"]
     argv = client["argv"]
-    require(CLIENT in argv and "--instance" not in argv and
+    require(len(argv) > 4 and argv[1:4] == ["-E", "-s", "-B"] and "--instance" not in argv and
             "--phase-plan" not in argv and "--benchmark-profile" not in argv,
             "case client must be the four-agent coding client without instance, phase or profile")
     workload = argv[argv.index("--workload") + 1] if "--workload" in argv[:-1] else None
@@ -145,6 +150,14 @@ def derive_case(case, instance):
     sources = approval["set"].get("sources")
     require(isinstance(sources, dict) and set(sources) == {"sha256_of"} and isinstance(sources["sha256_of"], list),
             "case approval must freeze client sources with sha256_of")
+    client_root = Path(coordinator.__file__).resolve().parents[2]
+    coordinator_path = Path(q5_case.expand(argv[4], {"REPO": str(client_root)}))
+    bound_sources = {str(Path(q5_case.expand(path, {"REPO": str(client_root)})).resolve())
+                     for path in sources["sha256_of"]}
+    require(coordinator_path.is_absolute() and coordinator_path.name == "qwen_n4_live_smoke.py" and
+            str(coordinator_path.resolve()) in bound_sources and
+            sha256(coordinator_path) == sha256(coordinator.__file__),
+            "quality coordinator must be the actual source-bound four-agent coding client")
     client["argv"] = argv + ["--instance", str(instance)]
     approval["set"]["instance"] = instance
     approval["set"]["instance_table_sha256"] = {"sha256_of": TABLE}
@@ -206,6 +219,9 @@ def build_plan(args, environ):
     plan = {"schema": SCHEMA, "policy": POLICY["schema"], "instances": args.instances,
             "reference_kind": args.reference_kind if "reference" in arms else None,
             "instance_table": {"path": str(coding_instances.TABLE), "sha256": table_sha},
+            "supervisor_source_bindings": q5_calibration.source_bindings(),
+            "supervisor_sources": q5_calibration.supervisor_sources(),
+            "native_ownership_sources": q5_runtime.source_bindings(),
             "sources": {name: sha256(HERE / name) for name in
                         ("quality_campaign.py", "quality_outcomes.py", "quality_launch.py", "q2_run_audit.py",
                          *coding_instances.MODULES, "qwen_n4_live_smoke.py")},
@@ -293,6 +309,9 @@ def launch(entry, case, plan, out):
 def settle(entry, record, case, plan, code):
     """Score an attempt from its Q5 receipt and client summary on disk."""
     output = Path(record["output"])
+    proof = output.parents[1] / "logs" / (record["name"] + ".stdout.ownership.json")
+    if proof.exists():
+        record["runner_ownership"] = {"path": str(proof), "sha256": sha256(proof)}
     receipt = load_json(output / "receipt.json")
     summary_path = Path(q5_case.expand(case["client"]["summary"], {"OUT": str(output)}))
     summary = load_json(summary_path)
@@ -304,7 +323,7 @@ def settle(entry, record, case, plan, code):
     if outcome in ("Pass", "Fail"):
         try:
             quality_launch.validate(derive_case(case, entry["instance"]), plan["arms"][entry["arm"]]["overrides"],
-                                    record, receipt, summary, summary_path)
+                                    record, receipt, summary, summary_path, plan)
             report = q2_run_audit.audit_quality_agents(
                 receipt, summary_path.parent, summary, plan["arms"][entry["arm"]]["engine_kind"])
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError) as error:
@@ -322,7 +341,49 @@ def settle(entry, record, case, plan, code):
 
 
 def subprocess_runner(argv, env, stdout, stderr):
-    return subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, cwd=HERE).returncode
+    """Shared campaign callback: gated Native9 launch and fail-closed lifetime cleanup."""
+    latch = q5_runtime.StopLatch()
+    owner = latch.ownership
+    proof_path = Path(str(stdout.name) + ".ownership.json")
+    require(not proof_path.exists(), "campaign ownership evidence already exists")
+    handlers = {}
+    proc = None
+    cleanup = None
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.signal(sig, lambda signum, _frame: latch.trip(
+                {"reason": "campaign_signal", "signal": signum}))
+        proc = q5_runtime.launch(argv, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                                 stderr=stderr, cwd=HERE, latch=latch)
+        while not latch.event.is_set():
+            with owner.lock:
+                owner.observe()
+            try:
+                proc.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        try:
+            latch.armed = False
+            try:
+                cleanup = q5_runtime.terminate(list(owner.root_identities), owner, owner.popens,
+                                               q5_policy.DEFAULT_POLICY["term_grace_seconds"],
+                                               q5_policy.DEFAULT_POLICY["kill_grace_seconds"], latch.signal_ns)
+            except BaseException as error:
+                save(proof_path, {"argv": argv, "launch": None if proc is None else proc.native_launch,
+                                  "source_bindings": q5_calibration.source_bindings(), "stop": latch.stop,
+                                  "cleanup": {**owner.evidence(), "proven": False, "error": repr(error)}})
+                raise
+            save(proof_path, {"argv": argv, "launch": None if proc is None else proc.native_launch,
+                              "source_bindings": q5_calibration.source_bindings(),
+                              "stop": latch.stop, "cleanup": cleanup})
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+    require(cleanup is not None and cleanup["proven"], "campaign Native9 cleanup unproven")
+    require(latch.stop is None, "campaign interrupted; retained Native9 ownership evidence")
+    return proc.returncode
 
 
 def load_review(path):
@@ -365,7 +426,7 @@ def checked_verdict(manifest):
             require(outcome in ("Pass", "Fail") and outcome == record.get("outcome") == run["outcome"],
                     "quality attempt is not eligible settled task evidence")
             quality_launch.validate(derive_case(cases[slot["arm"]], slot["instance"]),
-                                    plan["arms"][slot["arm"]]["overrides"], record, receipt, summary, summary_path)
+                                    plan["arms"][slot["arm"]]["overrides"], record, receipt, summary, summary_path, plan)
             actual = q2_run_audit.audit_quality_agents(
                 receipt, summary_path.parent, summary, plan["arms"][slot["arm"]]["engine_kind"])
             require(actual["agents"] == record["agents"], "quality agent outcomes changed")

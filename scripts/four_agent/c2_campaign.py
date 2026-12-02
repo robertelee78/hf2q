@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""C2 case/plan preparation and raw statistical replay.
+"""C2 case/plan preparation, Native9-owned execution and raw statistical replay.
 
 Driver reuses Q3 scheduling and the ADR-065 bounded attempt/cooldown mechanism.
-The release controller supplies its source-bound owned runner; this CLI never
-launches unmanaged models. A statistical Pass is not whole-C2 qualification.
+A statistical Pass is not whole-C2 qualification.
 """
 import argparse
 import json
@@ -25,6 +24,7 @@ import q3_stats
 import q5_admission
 import q5_case
 import q5_calibration
+import q5_host
 import quality_campaign as qc
 
 HERE = Path(__file__).resolve().parent
@@ -251,6 +251,13 @@ class Driver(adr065_campaign.Driver):
             return
         try:
             run = Path(record["output"])
+            proof = self.out / "logs" / (record["name"] + ".stdout.ownership.json")
+            require(proof.exists(), "C2 outer Native9 evidence missing")
+            record["runner_ownership"] = {"path": str(proof), "sha256": sha(proof)}
+            owned = c2_evidence.bound_json(record["runner_ownership"])
+            require(owned["argv"] == record["argv"] and owned["cleanup"].get("proven") is True and
+                    owned.get("stop") is None,
+                    "C2 outer Native9 cleanup unproven or invocation differs")
             receipt, summary = c2_evidence.load(run / "receipt.json"), c2_evidence.load(run / "client/summary.json")
             arm = entry["arm"]
             c2_evidence.run_identity(
@@ -312,6 +319,7 @@ def evaluate(path):
         validate_route(calibrations[arm], plan["c2"]["route"])
     comparable(cases)
     stage = manifest["stages"][0]
+    consumed = set()
     for entry in stage["warmups"] + [row for block in stage["blocks"] for row in block["entries"]]:
         if entry["outcome"] == "Abandoned" and not entry["attempts"]:
             continue
@@ -323,6 +331,15 @@ def evaluate(path):
         require(record["outcome"] == "Pass", "C2 attempt did not pass")
         run = Path(record["output"])
         receipt = c2_evidence.bound_json({"path": str(run / "receipt.json"), "sha256": record["receipt_sha256"]})
+        references = {str(run.resolve()), record["receipt_sha256"]}
+        require(not consumed.intersection(references), "C2 attempt evidence was already consumed")
+        consumed.update(references)
+        require(record.get("runner_ownership") is not None, "C2 outer Native9 evidence missing")
+        owned = c2_evidence.bound_json(record["runner_ownership"])
+        require(owned["argv"] == record["argv"] and owned["cleanup"].get("proven") is True and
+                owned.get("stop") is None and
+                owned["source_bindings"] == frozen["harness"]["supervisor_source_bindings"],
+                "C2 outer Native9 ownership differs or cleanup is unproven")
         summary = c2_evidence.load(run / "client/summary.json")
         require(q3_metrics.classify(receipt, summary, False)[0] == "Pass", "C2 raw Q5/client outcome contradicted")
         c2_evidence.run_identity(run, receipt, cases[arm], frozen["arms"][arm], frozen["host"],
@@ -332,6 +349,8 @@ def evaluate(path):
         validate_route(data, plan["c2"]["route"])
         data["calibration_peak_footprint_bytes"] = calibrations[arm]["peak_footprint_bytes"]
         require(data == entry["metrics"]["c2"], "C2 cached statistics differ from raw evidence")
+        require(data["observation_sha256"] not in consumed, "C2 raw observation was already consumed")
+        consumed.add(data["observation_sha256"])
     result = c2_stats.campaign(plan["c2"]["kind"], paired_blocks(stage))
     if result["status"] != "Continue":
         require(all(q3_report.block_complete(block) for block in stage["blocks"]),
@@ -356,6 +375,10 @@ def main(argv=None):
     for item in (case, plan):
         item.add_argument("--kind", choices=("append", "divergent"), required=True)
         item.add_argument("--route", choices=ROUTES, required=True)
+    execute = commands.add_parser("run", help="execute a frozen C2 plan with the shared Native9 runner")
+    execute.add_argument("--plan", type=Path, required=True)
+    execute.add_argument("--output", type=Path, required=True)
+    execute.add_argument("--resume", action="store_true")
     review = commands.add_parser("evaluate", help="recompute retained paired statistics; no model qualification")
     review.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
@@ -365,6 +388,28 @@ def main(argv=None):
             value = derive_case(base, args.depth, args.kind, args.route, args.speculation_capture_bytes)
         elif args.command == "plan":
             value, _ = build_plan(args, dict(os.environ))
+        elif args.command == "run":
+            value = c2_evidence.load(args.plan)
+            require(value.get("schema") == SCHEMA and value.get("mode") == "c2", "not a C2 plan")
+            require(value.get("design") == {
+                "min_blocks": 5, "max_blocks": 20, "half_width_pp": 2.5,
+                "order": "q3_stats.block_order: alternating A,B then B,A",
+                "warmup": "one discarded full cohort per arm per session"} and
+                value.get("budget") == {"max_attempts": 42, "retries": 0},
+                "C2 frozen sequential design or attempt budget differs")
+            require(set(value["arms"]) == set(ARMS), "C2 requires exactly K1/K4 arms")
+            cases = {arm: q5_case.validate(c2_evidence.bound_json({
+                "path": spec["case"], "sha256": spec["case_sha256"]}))
+                for arm, spec in value["arms"].items()}
+            comparable(cases)
+            environ = dict(os.environ)
+            identify = lambda: identities(value, cases, environ)
+            driver = Driver(value, cases, args.output.resolve(), environ, qc.subprocess_runner,
+                            q5_host.thermal_state, identify)
+            manifest = driver.run(resume=args.resume)
+            print(json.dumps({"campaign": str(args.output.resolve() / "campaign.json"),
+                              "status": manifest["status"], "halted": manifest.get("halted")}, indent=2))
+            return 0 if manifest["status"] == "Complete" else 3
         else:
             print(json.dumps(evaluate(args.directory), indent=2))
             return 0

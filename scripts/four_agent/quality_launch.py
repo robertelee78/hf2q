@@ -18,8 +18,41 @@ def bound_json(path, digest):
     return json.loads(raw)
 
 
-def validate(case, overrides, record, receipt, summary, summary_path):
+def validate_ownership(receipt):
+    """Require the registered kernel lifetimes and a fully proved empty cleanup."""
+    cleanup = receipt.get("cleanup") or {}
+    launches = [(receipt.get("server") or {}).get("native_launch") or {},
+                receipt.get("client_native_launch") or {}]
+    roots = cleanup.get("root_identities", [])
+    require(cleanup.get("schema") == "hf2q.private.native-owned-lifetime.v1" and
+            cleanup.get("proven") is True and receipt.get("cleanup_proven") is True and
+            cleanup.get("remaining") == [] and cleanup.get("errors") == [] and
+            cleanup.get("refused_pgids") == [] and cleanup.get("direct_child_reaped") is True and
+            type(cleanup.get("empty_ns")) is int and cleanup["empty_ns"] > 0,
+            "Native9 cleanup is unproven")
+    for launch, process in zip(launches, (receipt["server"], receipt["client"])):
+        root = launch.get("root_identity") or {}
+        require(root in roots and root in cleanup.get("known_identities", []) and
+                root.get("pid") == process["pid"] and
+                isinstance(root.get("lifetime_id"), str) and root["lifetime_id"].startswith("darwin-unique:") and
+                type(root.get("pid_version")) is int and
+                type(launch.get("registered_ns")) is int and launch["registered_ns"] > 0,
+                "Native9 registered kernel lifetime is missing")
+
+
+def validate(case, overrides, record, receipt, summary, summary_path, source_identity):
     """Rebuild the scheduled arm, using only its launch-bound runtime identities."""
+    for key in ("supervisor_sources", "supervisor_source_bindings", "native_ownership_sources"):
+        require(bool(source_identity.get(key)) and receipt.get(key) == source_identity[key],
+                "quality " + key + " differs from the independently frozen sources")
+    validate_ownership(receipt)
+    require(record.get("runner_ownership") is not None, "quality outer Native9 evidence missing")
+    reference = record["runner_ownership"]
+    proof = bound_json(reference["path"], reference["sha256"])
+    require(proof["argv"] == record["argv"] and proof["cleanup"].get("proven") is True and
+            proof.get("stop") is None and
+            proof["source_bindings"] == source_identity["supervisor_source_bindings"],
+            "quality outer Native9 ownership differs or cleanup is unproven")
     output = Path(record["output"]).resolve()
     case_path = Path(record["case"]).resolve()
     require(Path(receipt["case"]["path"]).resolve() == case_path and
