@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Four-agent Q5 and campaign supervision share checked-in Native9 lifetime ownership and source-bound receipt admission. Observer and workload descendants use kernel-qualified signaling and native physical-footprint accounting; historical or mismatched supervisor receipts remain inadmissible. This integration does not qualify C2 or the release.
+
 - C2 lifecycle fixtures use complete registered peer prompts and install their ready decode states before advancing the four-client cohort. This avoids premature peer completion during setup; canonical EOS handling and the three-active-peer check remain unchanged. No production default or whole-C2 qualification changes.
 - Keep Qwen joint MTP's selected cohort-invariant projection through the output head, batched drafting and accepted-row cache catch-up. Ordinary prompt and serial routes retain their existing dispatcher; cache/logit equality checks and real-model C2 qualification requirements are unchanged.
 - Keep repository-only four-agent Python regression modules out of the crate archive. Runtime/operator helpers and Rust unit-test fixtures remain included; registry source builds retain upload-size headroom as C2 tooling grows.

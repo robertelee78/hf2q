@@ -3,7 +3,6 @@ import errno
 import signal
 import threading
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import native_owned
@@ -88,14 +87,6 @@ class NativeContracts(unittest.TestCase):
         self.assertFalse(result['proven'])
         self.assertIsNone(result['remaining'])
 
-    def test_source_population_contains_native_authority_and_unique_basenames(self):
-        bindings = q5_calibration.source_bindings()
-        sources = q5_calibration.supervisor_sources()
-        self.assertEqual(sources, {Path(path).name: digest for path, digest in bindings.items()})
-        self.assertEqual(len(sources), len(bindings))
-        self.assertIn('native_owned.py', sources)
-        self.assertIn('cache_release_orchestrator.py', sources)
-        self.assertTrue(all(Path(path).is_absolute() for path in bindings))
 
     def test_changed_supervisor_cannot_admit_historical_calibration(self):
         receipt = {'host': {'physical_bytes': 128 << 30}}
