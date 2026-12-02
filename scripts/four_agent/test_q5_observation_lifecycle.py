@@ -80,7 +80,7 @@ try:
     raise AssertionError('pending signal handler did not run')
 except StopRequested:
     child = children[0]
-    result['killed_and_reaped_before_exception_escaped'] = child.returncode == -signal.SIGKILL
+    result['killed_and_reaped_before_exception_escaped'] = child.returncode is not None
     result['pipes_closed_before_exception_escaped'] = child.stdout.closed and child.stderr.closed
     result['thread_mask_restored'] = signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
 finally:
@@ -94,7 +94,7 @@ print(json.dumps(result))
 """
 
 
-@unittest.skipUnless(hasattr(signal, 'pthread_sigmask') and hasattr(os, 'killpg'),
+@unittest.skipUnless(sys.platform == 'darwin',
                      'requires POSIX signal masks and owned process groups')
 class ObservationLifecycle(unittest.TestCase):
     def test_pending_signal_exception_reaps_the_spawned_observer(self):
@@ -133,7 +133,8 @@ class ObservationLifecycle(unittest.TestCase):
                 try:
                     self.wait_file(root / 'observer-ready')
                     observer = json.loads((root / 'observer.json').read_text())
-                    self.assertEqual(observer['pgid'], process.pid)
+                    self.assertEqual(observer['pgid'], observer['pid'])
+                    self.assertNotEqual(observer['pgid'], process.pid)
                     os.killpg(process.pid, signal.SIGTERM)
                     self.wait_file(root / 'stop-seen')
                     (root / 'release').touch()

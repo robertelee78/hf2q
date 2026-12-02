@@ -405,9 +405,9 @@ def supervise(prepared, out, receipt, state):
 
     sampler.start()
     try:
-        server = state["server"] = q5.launch(plan["serve"]["argv"], plan["serve"]["env"], out, "server")
+        server = state["server"] = q5.launch(plan["serve"]["argv"], plan["serve"]["env"], out, "server", latch=latch)
         state["popens"].append(server)
-        latch.groups.append(server.pid)
+        receipt["server_native_launch"] = server.native_launch
         sampler.pgid, sampler.roots = server.pid, {server.pid}
         values["SERVER_PID"] = receipt["server_pid"] = server.pid
         envelope = wait_ready(plan, server, latch, stop, prepared["identity"])
@@ -426,9 +426,9 @@ def supervise(prepared, out, receipt, state):
         argv = q5_case.validate_argv(q5_case.expand(plan["client"]["argv"], values), "client")
         receipt["client_argv"] = argv
         started = time.monotonic()
-        client = state["client"] = q5.launch(argv, plan["client"]["env"], out, "client")
+        client = state["client"] = q5.launch(argv, plan["client"]["env"], out, "client", latch=latch)
         state["popens"].append(client)
-        latch.groups.append(client.pid)
+        receipt["client_native_launch"] = client.native_launch
         sampler.roots = {server.pid, client.pid}
         while client.poll() is None and not latch.event.is_set():
             if INTERRUPTED:
@@ -517,7 +517,8 @@ def main(argv=None):
                "case": {"path": str(args.case), "sha256": sha256(args.case)}, "artifact": prepared["artifact"],
                "serve_argv": prepared["plan"]["serve"]["argv"], "serve_env": prepared["plan"]["serve"]["env"],
                "policy": prepared["plan"]["policy"], "server_pid": None,
-               "supervisor_sources": {n: sha256(HERE / n) for n in ("q2_traced_run.py", *q5.SOURCES)},
+               "supervisor_sources": {**q5.supervisor_sources(), "q2_traced_run.py": sha256(__file__)},
+               "supervisor_source_bindings": {**q5.source_bindings(), str(Path(__file__).resolve()): sha256(__file__)},
                "protocol_complete": False, "final_verified": False, "cleanup_proved": False, "cleanup": [],
                "failure": None, "status": "Pending"}
     q5.save(out / "receipt.json", receipt)

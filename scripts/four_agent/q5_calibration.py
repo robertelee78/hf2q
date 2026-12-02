@@ -12,6 +12,8 @@ claims speed. See README "Q5 per-family calibration".
 import argparse
 import datetime
 import hashlib
+import importlib
+import types
 import json
 import os
 from pathlib import Path
@@ -112,14 +114,20 @@ def resolve_set(spec, values):
 
 
 def supervised_peer_launch(server, plan):
-    """Attest the actual Popen launch, never fields supplied by an approval template."""
-    argv = list(server.args)
+    """Attest requested exec and its actual registered kernel lifetime."""
+    provenance = getattr(server, 'native_launch', None)
+    if not isinstance(provenance, dict):
+        raise q5_case.CaseError('peer launch has no gated native registration')
+    root = provenance['root_identity']
+    current = q5_host.native_table().process(server.pid, expected_lifetime=root['lifetime_id'])
+    if current is None or current['pid_version'] == root['pid_version']:
+        raise q5_case.CaseError('peer exec has not been observed in its registered native lifetime')
+    argv = list(provenance['exec_argv'])
     if (not argv or argv[0] != plan['binary'] or argv.count('--host') != 1 or
             argv.count('--port') != 1 or
             any(argv.index(flag) + 1 >= len(argv) for flag in ('--host', '--port'))):
         raise q5_case.CaseError('peer reference requires a directly supervised executable/host/port')
-    host = argv[argv.index('--host') + 1]
-    port = argv[argv.index('--port') + 1]
+    host, port = argv[argv.index('--host') + 1], argv[argv.index('--port') + 1]
     if host != '127.0.0.1' or port != str(plan['port']):
         raise q5_case.CaseError('peer supervised endpoint differs from the case')
     return {'schema': 'hf2q.peer.supervised-launch.v1', 'server_pid': server.pid,
@@ -251,19 +259,18 @@ def client_outcome(plan, client, started):
     return result
 
 
-def launch(argv, env, out, label):
+def launch(argv, env, out, label, *, latch):
     files = [open(out / f'{label}.stdout', 'wb'), open(out / f'{label}.stderr', 'wb')]
     try:
-        proc = subprocess.Popen(argv, cwd=out, env=q5_case.child_env(os.environ, env), stdin=subprocess.DEVNULL,
-                                stdout=files[0], stderr=files[1], start_new_session=True)
+        return q5_runtime.launch(argv, cwd=out, env=q5_case.child_env(os.environ, env),
+                                 stdin=subprocess.DEVNULL, stdout=files[0], stderr=files[1], latch=latch)
     finally:
         for handle in files:
             handle.close()
-    return proc
 
 
 def supervise(plan, values, out, receipt, negative, state):
-    """Preflight, launch, watch and clean up; `state` carries the monitor out even when this raises."""
+    """Canonical supervision order; registration precedes every exec gate."""
     policy = plan['policy']
     reason = preflight(plan, policy, receipt)
     if reason is not None:
@@ -294,19 +301,20 @@ def supervise(plan, values, out, receipt, negative, state):
     popens = []
 
     def stop(name, detail):
-        if latch.trip({'reason': name, 'detail': detail, 'sample_index': None, 'sample_start_ns': None, 'sample_end_ns': None}):
+        if latch.trip({'reason': name, 'detail': detail, 'sample_index': None,
+                       'sample_start_ns': None, 'sample_end_ns': None}):
             monitor.stop = latch.stop
 
     sampler.start()
     try:
-        server = launch(plan['serve']['argv'], plan['serve']['env'], out, 'server')
+        server = launch(plan['serve']['argv'], plan['serve']['env'], out, 'server', latch=latch)
         popens.append(server)
-        latch.groups.append(server.pid)
         sampler.pgid, sampler.roots = server.pid, {server.pid}
         values['SERVER_PID'] = server.pid
-        receipt['server'] = {'pid': server.pid, 'launch_ns': time.monotonic_ns()}
+        receipt['server'] = {'pid': server.pid, 'launch_ns': time.monotonic_ns(),
+                             'native_launch': server.native_launch}
         if plan['readiness'] is None:
-            monitor.ready_ns = receipt['server']['launch_ns']  # the control child is "ready" at launch
+            monitor.ready_ns = receipt['server']['launch_ns']
         else:
             ready = wait_ready(plan, server, latch, receipt)
             if isinstance(ready, str):
@@ -323,9 +331,9 @@ def supervise(plan, values, out, receipt, negative, state):
             argv = q5_case.validate_argv(q5_case.expand(spec['argv'], values), 'client')
             receipt['client_argv'] = argv
             started = time.monotonic()
-            client = launch(argv, spec['env'], out, 'client')
+            client = launch(argv, spec['env'], out, 'client', latch=latch)
             popens.append(client)
-            latch.groups.append(client.pid)
+            receipt['client_native_launch'] = client.native_launch
             sampler.roots = {server.pid, client.pid}
             while client.poll() is None and not latch.event.is_set():
                 if INTERRUPTED:
@@ -344,11 +352,10 @@ def supervise(plan, values, out, receipt, negative, state):
                     stop('interrupted', 'operator signal or negative-control lifetime')
                 latch.event.wait(0.25)
     finally:
-        # A completed run is not stopped retroactively; later violations still fail the summary.
         latch.armed = False
-        cleanup = q5_runtime.terminate([p.pid for p in popens], sampler.known, popens, policy['term_grace_seconds'],
-                                       policy['kill_grace_seconds'], latch.signal_ns)
-        time.sleep(policy['interval_seconds'] * 2)  # observe memory release after exit
+        cleanup = q5_runtime.terminate([proc.pid for proc in popens], sampler.known, popens,
+                                       policy['term_grace_seconds'], policy['kill_grace_seconds'], latch.signal_ns)
+        time.sleep(policy['interval_seconds'] * 2)
         sampler.halt.set()
         sampler.join(10)
         if locator is not None:
@@ -363,6 +370,7 @@ def supervise(plan, values, out, receipt, negative, state):
             receipt['post_completion_violation'] = monitor.stop
         receipt['sampler_error'] = sampler.error
         receipt['cleanup'] = cleanup
+        receipt['native_ownership_sources'] = q5_runtime.source_bindings()
 
 
 def finish(plan, receipt, monitor, negative):
@@ -408,8 +416,11 @@ def finish(plan, receipt, monitor, negative):
 
 
 def identities(plan, case_path, receipt, admission_path):
-    """Source/binary/artifact identity, then (with --admission-receipt) the admission charge and cap."""
-    receipt['supervisor_sources'] = {name: sha256(HERE / name) for name in SOURCES}
+    bindings = source_bindings()
+    receipt['supervisor_sources'] = supervisor_sources()
+    receipt['supervisor_source_bindings'] = bindings
+    receipt['supervisor_source_paths'] = {Path(path).name: path for path in bindings}
+    receipt['native_ownership_sources'] = q5_runtime.source_bindings()
     receipt['case'] = None if case_path is None else {'path': str(case_path), 'sha256': sha256(case_path)}
     receipt['inputs'] = q5_artifacts.input_hashes(plan)
     binary = plan['binary']
@@ -420,7 +431,11 @@ def identities(plan, case_path, receipt, admission_path):
         receipt['projectors_beside_artifact'] = q5_artifacts.projector_candidates(plan['artifact']['path'])
     physical, floor = receipt['host']['physical_bytes'], plan['policy']['free_cached_floor_bytes']
     if admission_path is not None:
-        admission = q5_admission.admission_from(load_json(admission_path), {
+        calibration = load_json(admission_path)
+        if (calibration.get('supervisor_sources') != supervisor_sources()
+                or calibration.get('supervisor_source_bindings') != bindings):
+            raise q5_admission.AdmissionError('calibration supervisor sources differ; recalibration required')
+        admission = q5_admission.admission_from(calibration, {
             'family': plan['family'], 'workload': plan['workload'], 'binary_sha256': receipt['binary']['sha256'],
             'artifact': receipt['artifact'], 'physical_bytes': physical})
         receipt['admission'] = {**admission, 'receipt': str(admission_path), 'receipt_sha256': sha256(admission_path)}
@@ -533,5 +548,50 @@ def main(argv=None):
     return 0 if verdict in PASSING else 2 if verdict == 'PreflightRefused' else 1
 
 
+
+
+def source_bindings():
+    """True absolute sources, including transitive peer descriptors."""
+    paths = {Path(path) for path in q5_runtime.source_bindings()}
+    paths.add(Path(__file__))
+    paths.update(HERE / name for name in SOURCES)
+    # Follow actual module/function/class bindings from the explicit helpers.
+    # Unrelated H modules imported by a caller cannot change this roster.
+    pending = [q5_admission, q5_artifacts, q5_case, nc, q5_policy, q5_preflight]
+    registry = importlib.import_module('native_peers')
+    pending.extend(registry.adapter(kind) for kind in registry.ADAPTER_KINDS)
+    seen = set()
+    while pending:
+        module = pending.pop()
+        if module.__name__ in seen:
+            continue
+        seen.add(module.__name__)
+        filename = getattr(module, '__file__', None)
+        if not isinstance(filename, str) or not filename.endswith('.py'):
+            continue
+        path = Path(filename).resolve()
+        if not path.is_relative_to(HERE):
+            continue
+        paths.add(path)
+        for value in vars(module).values():
+            if isinstance(value, types.ModuleType):
+                pending.append(value)
+            elif isinstance(value, (types.FunctionType, type)):
+                origin = sys.modules.get(value.__module__)
+                if origin is not None:
+                    pending.append(origin)
+    return {str(path.resolve(strict=True)): sha256(path) for path in sorted(paths, key=str)}
+
+
+def supervisor_sources():
+    """Unique receipt basenames derived from the complete source closure."""
+    bindings = source_bindings()
+    result = {}
+    for path, digest in bindings.items():
+        name = Path(path).name
+        if name in result:
+            raise ValueError('supervisor source basename collision: ' + name)
+        result[name] = digest
+    return result
 if __name__ == '__main__':
     raise SystemExit(main())

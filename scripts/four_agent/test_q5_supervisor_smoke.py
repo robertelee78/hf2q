@@ -29,21 +29,26 @@ def free_port():
         return probe.getsockname()[1]
 
 
+@unittest.skipUnless(sys.platform == "darwin", "requires Darwin native ownership")
 class Supervisor(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name).resolve()
         self.children = []
+        self.latches = {}
         self.addCleanup(self.reap)
 
     def reap(self):
         live = [proc for proc in self.children if proc.poll() is None]
         if live:
-            q5_runtime.terminate([proc.pid for proc in live], {}, live, 0.5, 5)
+            for proc in live:
+                q5_runtime.terminate([proc.pid], self.latches[proc.pid].ownership, [proc], 0.5, 5)
 
     def stub(self, code, label):
-        proc = q5_calibration.launch([sys.executable, "-I", "-c", code], {}, self.out, label)
+        latch = q5_runtime.StopLatch()
+        proc = q5_calibration.launch([sys.executable, "-I", "-c", code], {}, self.out, label, latch=latch)
+        self.latches[proc.pid] = latch
         self.children.append(proc)
         return proc
 
@@ -103,8 +108,7 @@ class Supervisor(unittest.TestCase):
 
     def test_stop_latch_signals_once_and_only_while_armed(self):
         server = self.stub("import time; time.sleep(60)", "server")
-        latch = q5_runtime.StopLatch()
-        latch.groups.append(server.pid)
+        latch = self.latches[server.pid]
         self.assertIs(latch.trip({"reason": "client_timeout", "detail": "synthetic"}), True)
         self.assertEqual(server.wait(10), -15)
         self.assertIsNotNone(latch.signal_ns)
@@ -117,14 +121,14 @@ class Supervisor(unittest.TestCase):
 
     def test_terminate_kills_a_term_ignoring_group_and_proves_it_empty(self):
         polite = self.stub("import time; time.sleep(60)", "polite")
-        cleanup = q5_runtime.terminate([polite.pid], {}, [polite], 2, 5)
+        cleanup = q5_runtime.terminate([polite.pid], self.latches[polite.pid].ownership, [polite], 2, 5)
         self.assertEqual((cleanup["proven"], cleanup["kill_ns"], cleanup["remaining"], cleanup["exit_codes"]),
                          (True, None, [], [-15]))
         stubborn = self.stub(IGNORE_TERM + "import subprocess, sys, time; "
                              "child = subprocess.Popen([sys.executable, '-I', '-c', " + repr(IGNORE_TERM + "import time; time.sleep(60)")
                              + "]); open('stubborn.pid', 'w').write(str(child.pid)); time.sleep(60)", "stubborn")
         grandchild = int(self.wait_for("stubborn.pid"))
-        cleanup = q5_runtime.terminate([stubborn.pid], {}, [stubborn], 0.5, 5)
+        cleanup = q5_runtime.terminate([stubborn.pid], self.latches[stubborn.pid].ownership, [stubborn], 0.5, 5)
         self.assertIs(cleanup["proven"], True)
         self.assertIsNotNone(cleanup["kill_ns"])
         self.assertEqual((cleanup["remaining"], cleanup["exit_codes"], cleanup["errors"]), ([], [-9], []))
@@ -145,7 +149,7 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(left["listener_after_cleanup"], {"pids": [listener.pid], "clear": False})
         self.assertIs(left["cleanup_proven"], False)
         self.assertEqual(left["verdict"], {"verdict": "CalibrationFailed", "reason": "cleanup not proven"})
-        self.assertTrue(q5_runtime.terminate([listener.pid], {}, [listener], 2, 5)["proven"])
+        self.assertTrue(q5_runtime.terminate([listener.pid], self.latches[listener.pid].ownership, [listener], 2, 5)["proven"])
         clear = self.finish(port)
         self.assertEqual(clear["listener_after_cleanup"], {"pids": [], "clear": True})
         self.assertIs(clear["cleanup_proven"], True)
