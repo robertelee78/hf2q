@@ -880,6 +880,18 @@ Keep strict Q1 stores and fail closed on missing events, incorrect extents,
 owner/publication mismatches or quota exhaustion. Do not add a Native feature,
 change forward arithmetic or infer a ledger from a saved prompt.
 
+Child plans and traces use the existing 16 MiB `c2_matrix_io.META_LIMIT`.
+Reserve that persisted-document ceiling for each child plan, streamed trace
+and proportional complete-index share, rather than charging the general Q1
+128 MiB parser ceiling three times to disk for every child. The strict store
+can only tighten its metadata limit; its writer rejects an over-limit chunk
+before writing it. Plan/index serialization and complete measured file charges
+must still fit their pre-read reservations and the unchanged 16 GiB disk grant.
+Keep the prior 128 MiB-based live metadata ownership charge, cumulative readback
+bound, saved-conversion transient and every actual 2–4-call/all-slot cut.
+The former complete three/four-call reservation contradiction is removed;
+conditional source accounting is not current-image or measured physical fit.
+
 The operator launcher binds a closed owner decision and prospective one-case
 plan to exactly two roles: footprint calibration, then matched cap. An exclusive
 0600 claim is flushed and fsynced before native/host preflight; failure spends

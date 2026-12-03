@@ -14,6 +14,9 @@ mod saved;
 #[path = "controller_state_authority.rs"]
 mod authority;
 const KINDS: [&str; 8] = ["AnchorImage", "RestoreBefore", "RestoreAfter", "MixedBefore", "DecodeService", "PrefillAfter", "SettlementBefore", "SettlementAfter"];
+// Match c2_matrix_io.META_LIMIT for child plans/traces and each index share.
+// The larger general-Q1 bound remains reserved for live metadata ownership.
+const DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Limits { events: usize, readback_bytes: u64, live_bytes: u64, disk_bytes: u64 }
@@ -175,8 +178,9 @@ impl Capture {
         // Published Native as_logical_slice borrows unified-memory storage;
         // State::read allocates only captured output, not the full GPU cache.
         let overhead = (plans.len() as u64).checked_mul(crate::adr063_invariance::store::METADATA_BYTES * 3).context("metadata extent overflow")?;
+        let disk_overhead = (plans.len() as u64).checked_mul(DOCUMENT_BYTES * 3).context("disk metadata extent overflow")?;
         self.reserve(bytes, owned.checked_add(overhead).context("live extent overflow")?,
-            bytes.checked_add(overhead).context("disk extent overflow")?)?;
+            bytes.checked_add(disk_overhead).context("disk extent overflow")?)?;
         let mut children = Vec::with_capacity(count);
         for (slot,layout,expected) in plans {
             let state = trace::State::read(kv, SlotId(slot))?;
@@ -217,7 +221,7 @@ pub(in crate::serve::api) fn anchor_created(guard:&Qwen35KvGuard<'_>, slots:&[Op
         let persistent=state_owned_bytes(&plan.layout)?.checked_add(actual.len() as u64*4)
             .and_then(|n|n.checked_add(crate::adr063_invariance::store::METADATA_BYTES * 3)).context("saved ownership overflow")?;
         c.reserve(bytes,persistent.checked_add(transient).context("saved peak overflow")?,
-            bytes.checked_add(crate::adr063_invariance::store::METADATA_BYTES * 3).context("saved disk bytes")?)?;
+            bytes.checked_add(DOCUMENT_BYTES * 3).context("saved disk bytes")?)?;
         let observed=saved::read(kv,handle.slot_id,anchor,&mut plan);
         c.live=c.live.checked_sub(transient).context("saved transient release underflow")?;
         let state=observed?; plan.layout.check(&state,prefix)?;
@@ -369,8 +373,9 @@ fn measured_controller_files(root: &Path) -> Result<u64> {
 fn create_child_store(child:&Child,identity:&Identity,acquisition:&acquisition::Acquisition,disk_limit:u64)
     ->Result<(Store,acquisition::Acquisition)> {
     fs::create_dir_all(child.root.parent().context("child parent")?)?;
-    let store=Store::new(&child.root,identity.clone(),"C2-production-Mixed-controller-state-component-only".into(),
+    let mut store=Store::new(&child.root,identity.clone(),"C2-production-Mixed-controller-state-component-only".into(),
         child.expected.clone(),disk_limit,child.expected.len()).map_err(anyhow::Error::msg)?;
+    store.limit_metadata(DOCUMENT_BYTES).map_err(anyhow::Error::msg)?;
     let bound=acquisition.clone().for_store_root(&child.root)?;
     Ok((store,bound))
 }
@@ -407,7 +412,7 @@ pub(super) fn complete(run:&mut Run)->Result<()> {
                     "store_root":child.root,"layout":child.layout,"expected":child.expected,"derived_before_state_read":true,
                     "ledger_source":if child.role=="ActualCache" {"engine.retained_tokens"} else {"saved_anchor_prefix"},
                     "actual_ledger_at_capture":child.actual.as_ref().unwrap_or(&child.ledger)});
-                ensure!(serde_json::to_vec(&plan)?.len() as u64 <= crate::adr063_invariance::store::METADATA_BYTES, "controller plan metadata extent exceeded");
+                ensure!(serde_json::to_vec(&plan)?.len() as u64 <= DOCUMENT_BYTES, "controller plan metadata extent exceeded");
                 store.bind_acquisition(bound).map_err(anyhow::Error::msg)?;
                 state_layout::capture(&mut store,&child.layout,&child.state,&child.ledger,&format!("controller/slot{}",child.slot),0)?;
                 store.finish().map_err(anyhow::Error::msg)?;
@@ -426,7 +431,7 @@ pub(super) fn complete(run:&mut Run)->Result<()> {
                 "kinds":KINDS,"min_calls":2,"max_calls":4,"all_physical_slots":[0,1,2,3]},
             "complete":true,"peak_live_bytes":c.peak,"readback_bytes":c.readback,"disk_bytes":c.disk,"whole_c2_pass":false});
         let child_count = c.events.iter().map(|event| event.children.len() as u64).sum::<u64>();
-        ensure!(serde_json::to_vec(&index)?.len() as u64 <= child_count.checked_mul(crate::adr063_invariance::store::METADATA_BYTES).context("index extent overflow")?, "controller index metadata extent exceeded");
+        ensure!(serde_json::to_vec(&index)?.len() as u64 <= child_count.checked_mul(DOCUMENT_BYTES).context("index extent overflow")?, "controller index metadata extent exceeded");
         let index_path=run.packet.output.join("controller-state-index.json");
         let store_bytes=measured_controller_files(&run.packet.output.join("controller-state"))?;
         let index_bytes=u64::try_from(serde_json::to_vec(&index)?.len())?;
