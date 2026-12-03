@@ -895,6 +895,16 @@ The closed authority reader also rejects an incomplete four-lane reference
 before indexing it. A genuine Native9-owned process regression verifies the
 structured refusal without entering the driver or spending a model role.
 
+The compiled subject manifest remains CORE-only. The reviewed claim controller
+joins that manifest; the reused external Native9 outer joins both actual
+prepared `file_sha256` runtime closures instead. Its original source/proof and
+actual Native9 envelope checks still apply. The outer registry admits the
+closed optional controller field only for fresh HTTP. Replay authenticates the
+new controller owner separately from the immutable original reference owner;
+neither owner can substitute for the other or authorize reference recapture.
+Retained discovery charges every `proof-run-*` directory, including failed and
+current CPU proof trees, rather than only enumerated historical versions.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

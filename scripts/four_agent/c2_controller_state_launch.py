@@ -99,6 +99,18 @@ def native_outer_checked(manifest_ref, receipt_ref, expected_argv, native_outer_
     return manifest, receipt, expected_root
 
 
+def reviewed_launcher_sources_checked(review, prepared_pairs):
+    """Keep compiled CORE sources distinct from the complete prepared runtime."""
+    sources = authority(review["source_manifest"])
+    controller, outer = review["claim_controller"], review["native_outer"]
+    require(sources["file_sha256"].get(controller["path"]) == controller["sha256"],
+            "reviewed claim controller absent from compiled source closure")
+    for _, prepared, _, _ in prepared_pairs:
+        require(prepared["file_sha256"].get(outer["path"]) == outer["sha256"],
+                "reviewed external Native9 outer absent from complete prepared runtime closure")
+    return sources
+
+
 def launch_envelopes_checked(context, packet, decision, plan, claims, prepared_pairs):
     review = authority(context["launch_source_review"])
     closed(review, "schema source_manifest claim_controller native_outer reviewer properties verdict proof", "actual launch source review")
@@ -114,10 +126,7 @@ def launch_envelopes_checked(context, packet, decision, plan, claims, prepared_p
         "exclusive_create_fsync_before_preflight fixed_two_roles_no_retry native_outer_actual_argv_join no_namespace_reset",
         "actual launch source review properties")
     require(all(value is True for value in properties.values()), "independent launch source review incomplete")
-    sources = authority(review["source_manifest"])
-    for source in (review["claim_controller"], review["native_outer"]):
-        require(sources["file_sha256"].get(source["path"]) == source["sha256"],
-                "reviewed launcher source absent from actual complete source closure")
+    sources = reviewed_launcher_sources_checked(review, prepared_pairs)
     proof = authority(review["proof"])
     closed(proof, "schema source_manifest claim_controller native_outer native9_transition_proof cpu_proof_source cpu_outer_manifest cpu_outer_receipt cpu_invocation cases model_starts", "actual model-free launch proof")
     require(proof["schema"] == PREFIX + "launch-proof.v1"

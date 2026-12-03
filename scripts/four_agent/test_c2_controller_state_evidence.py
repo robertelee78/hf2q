@@ -16,6 +16,62 @@ from c2_controller_state_core import (ControllerStores, KINDS, PREFIX,
 from c2_matrix_plans import state
 
 
+class LauncherSourceClosure(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="hf2q-launch-source-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        compiled, runtime = self.root / "compiled", self.root / "external-runtime"
+        compiled.mkdir()
+        runtime.mkdir()
+        def source(path):
+            path.write_bytes(b"# CPU-only source closure fixture; never executed\n")
+            return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        self.controller = source(compiled / "claim.py")
+        self.outer = source(runtime / "native_outer.py")
+        self.compiled_sources = {
+            "schema": "hf2q.private.c2-diagnostic-source-manifest.v1",
+            "source_commit": "a" * 40, "root": str(compiled),
+            "file_sha256": {self.controller["path"]: self.controller["sha256"]},
+        }
+        path = self.root / "source-manifest.json"
+        path.write_text(json.dumps(self.compiled_sources))
+        self.review = {
+            "source_manifest": {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+            "claim_controller": self.controller, "native_outer": self.outer,
+        }
+        files = {self.controller["path"]: self.controller["sha256"],
+                 self.outer["path"]: self.outer["sha256"]}
+        self.prepared_pairs = [({}, {"file_sha256": dict(files)}, {}, {}) for _ in range(2)]
+
+    def test_external_outer_joins_both_prepared_closures_without_entering_compiled_manifest(self):
+        from c2_controller_state_launch import reviewed_launcher_sources_checked
+        sources = reviewed_launcher_sources_checked(self.review, self.prepared_pairs)
+        self.assertEqual(sources, self.compiled_sources)
+        self.assertNotIn(self.outer["path"], sources["file_sha256"])
+        self.assertTrue(all(Path(path).is_relative_to(sources["root"]) for path in sources["file_sha256"]))
+
+    def test_either_actual_role_missing_or_mismatching_outer_is_refused(self):
+        from c2_controller_state_launch import reviewed_launcher_sources_checked
+        for role in range(2):
+            for mismatch in (False, True):
+                with self.subTest(role=role, mismatch=mismatch):
+                    pairs = copy.deepcopy(self.prepared_pairs)
+                    if mismatch:
+                        pairs[role][1]["file_sha256"][self.outer["path"]] = "0" * 64
+                    else:
+                        del pairs[role][1]["file_sha256"][self.outer["path"]]
+                    with self.assertRaisesRegex(ValueError, "complete prepared runtime closure"):
+                        reviewed_launcher_sources_checked(self.review, pairs)
+
+    def test_prepared_runtime_cannot_replace_compiled_claim_controller(self):
+        from c2_controller_state_launch import reviewed_launcher_sources_checked
+        changed = copy.deepcopy(self.review)
+        changed["claim_controller"] = self.outer
+        with self.assertRaisesRegex(ValueError, "compiled source closure"):
+            reviewed_launcher_sources_checked(changed, self.prepared_pairs)
+
+
 class ControllerEvidenceFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="hf2q-controller-reader-")
