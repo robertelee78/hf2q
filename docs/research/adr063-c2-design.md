@@ -831,14 +831,36 @@ Rust editing and its automatic checks now require an exclusive build lease.
 
 These observations are not current numerical, paired-quality, statistical or
 whole-C2 qualification. The unchanged 148-case fixture dispatcher bypasses the
-production mixed branch: retain its original component identities and finish
-its independent raw review, without relabeling it as current-controller proof.
+production mixed branch. Its distinct-reviewer raw reproduction is now complete
+on original `3449edea`: 7,332 exact comparisons and the 16 expected divergences
+across eight intentional-negative cases, with no missing case. Preserve those
+original identities rather than relabeling them as current-controller proof.
 Current-controller composition, complete applicable native/state and D1 rows,
 actual Off/Auto/default routes, cancellation, memory, fairness and frozen
 performance gates remain required. Independently registered references may
 retain their original identities; a selected-cell replay alone cannot supply
 the complete required union. No new Native feature, numerical tolerance,
 anchor default, threshold or original finite budget is authorized here.
+
+#### 8.11.1 Actual string-argument progress, not only decode-call priority
+
+The Qwen stream emitter previously waited for a whole `</parameter>` block
+before exposing its value. For request-schema-declared raw strings, generated
+text already has an unambiguous type and can be emitted as JSON-escaped string
+fragments without guessing a closing quote or re-parsing a speculative value.
+Retain a possible closing-tag prefix and exactly one possible wrapper newline;
+preserve every other value byte. Non-string and mixed/unknown schemas keep
+their complete-value conversion. Keep the complete function name in the first
+tool delta and validate the complete call at close. An unfinished string that
+has already streamed cannot be retracted or silently made into a completed call.
+
+Component proof comprises 20 emitter tests and an additional actual Axum SSE
+body regression. The latter holds native parameter completion until the body
+consumer receives the real string prefix, then checks mixed string/boolean/string
+arguments and the final `tool_calls` finish. This proves protocol progress, not
+model inference, a speedup or whole-C2 acceptance. Function-name silence and
+decode-ready inter-service wait remain separate performance questions. Native
+arithmetic, token partitions, anchor policy and all frozen gates are unchanged.
 
 ### 8.12 Test-only production-controller state custody
 

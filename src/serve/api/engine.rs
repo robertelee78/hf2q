@@ -44,6 +44,9 @@ pub(crate) mod q1_gemma_cohort;
 #[path = "engine/q1_qwen_cancel.rs"]
 pub(crate) mod q1_qwen_cancel;
 
+#[path = "engine/qwen35_tool_string_stream.rs"]
+mod qwen35_tool_string_stream;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29407,9 +29410,9 @@ fn finalize_streaming_tool_state(
 ///          from the body prefix (`{index, id, type:"function", function:{name}}`).
 ///       2. After the first chunk fires, emits the JSON args opening `{` as the
 ///          first `arguments` delta — clients begin accumulating the JSON string.
-///       3. For each newly-closed kv pair (Gemma: top-level `,` or `}`; Qwen:
-///          `</parameter>` block boundary), emits `,"key":<jsonval>` as a fresh
-///          `arguments` delta (no leading `,` for the first kv).
+///       3. Streams schema-declared Qwen raw strings as JSON-escaped prefixes.
+///          Other values wait for their complete native/JSON boundary before
+///          typed conversion (no leading comma for the first argument).
 ///   - **`ToolCallClose`**: call `emitter.finalize(body, events, ...)` which:
 ///       - On the happy path (incremental emission started + body re-parses),
 ///         emits any tail kvs that the streaming scanner missed (last one before
@@ -29423,15 +29426,12 @@ fn finalize_streaming_tool_state(
 ///
 /// # Tail-parser design
 ///
-/// The streaming scanner walks `body[scan_cursor..]` and extracts kv pairs at
-/// JSON-syntactically-meaningful boundaries — closed string values, terminated
-/// bare numerics, closed `<parameter>` blocks. It NEVER emits mid-string or
-/// mid-key. The grammar runtime (eager from W-η for Constrained / lazy from
-/// W-B2 for AutoLazyGrammar) physically guarantees the body bytes are
-/// well-formed at every prefix the scanner inspects, so partial-prefix parse
-/// failures inside the scanner are a grammar-engine bug — surfaced by leaving
-/// `kvs_emitted` short, which forces the close-time `finalize` to fall through
-/// to the close-buffered path and trigger the existing loud-error branch.
+/// Qwen raw strings have an unambiguous request-owned type. Emit their actual
+/// bytes without speculative closing/re-parsing, retaining only a possible
+/// wrapper newline or partial closing tag. Other values still require closed
+/// native blocks or JSON-syntactically-meaningful boundaries. A malformed call
+/// cannot retract an already streamed string, so it fails rather than inventing
+/// a completed value. The complete-call parser remains authoritative at close.
 ///
 /// # Why NOT add a "speculative close + diff" approach
 ///
@@ -29486,6 +29486,8 @@ struct ToolCallStreamEmitter {
     /// for kv-emission. Bytes >= cursor are unscanned (may contain a
     /// completed-but-not-yet-emitted kv OR a partial kv in progress).
     scan_cursor: usize,
+    /// An authoritative RawString can stream before its native closing tag.
+    qwen_raw_string: Option<qwen35_tool_string_stream::RawStringProgress>,
 }
 
 impl ToolCallStreamEmitter {
@@ -29514,6 +29516,7 @@ impl ToolCallStreamEmitter {
             args_open_emitted: false,
             kvs_emitted: 0,
             scan_cursor: 0,
+            qwen_raw_string: None,
         }
     }
 
@@ -29657,15 +29660,21 @@ impl ToolCallStreamEmitter {
         Ok(())
     }
 
-    /// Scan-and-emit closed Qwen 3.5/3.6 `<parameter=KEY>VAL</parameter>`
-    /// blocks from `body[scan_cursor..]`. A block is "closed" when we observe
-    /// `</parameter>` after its opening tag. Emits one delta per closed block.
+    /// Stream schema-declared raw strings as their value grows; retain closed
+    /// `<parameter=KEY>VAL</parameter>` conversion for non-strings and ambiguous
+    /// schemas, whose type cannot be inferred safely from an unfinished value.
     fn scan_emit_qwen35_kvs(&mut self, body: &str, events: &EventSink<'_>) -> Result<(), ()> {
         use super::sse::GenerationEvent;
         if self.conversion_failed {
             return Ok(());
         }
         loop {
+            if self.qwen_raw_string.is_some() {
+                if self.emit_qwen_raw_string(body, None, events)? {
+                    continue;
+                }
+                break;
+            }
             // Locate the next `<parameter=` in body[scan_cursor..].
             let rest = &body[self.scan_cursor..];
             let Some(rel_open) = rest.find("<parameter=") else {
@@ -29678,13 +29687,7 @@ impl ToolCallStreamEmitter {
             };
             let key_end = key_start + rel_gt;
             let val_start = key_end + 1;
-            let Some(rel_close) = body[val_start..].find("</parameter>") else {
-                break;
-            };
-            let val_end = val_start + rel_close;
-            let after_close = val_end + "</parameter>".len();
             let key = body[key_start..key_end].trim();
-            let val_raw = super::registry::qwen35_parameter_value_text(&body[val_start..val_end]);
             if key.is_empty() {
                 // Malformed — leave scan_cursor where it is so finalize can
                 // exercise the close-buffered loud-error branch under
@@ -29695,6 +29698,22 @@ impl ToolCallStreamEmitter {
                 self.conversion_failed = true;
                 break;
             };
+            if self.wire_kinds.as_ref().and_then(|kinds| kinds.kind_for(function_name, key))
+                == Some(super::registry::ToolArgumentWireKind::RawString)
+            {
+                self.qwen_raw_string =
+                    Some(qwen35_tool_string_stream::RawStringProgress::new(val_start));
+                if self.emit_qwen_raw_string(body, Some(key), events)? {
+                    continue;
+                }
+                break;
+            }
+            let Some(rel_close) = body[val_start..].find("</parameter>") else {
+                break;
+            };
+            let val_end = val_start + rel_close;
+            let after_close = val_end + "</parameter>".len();
+            let val_raw = super::registry::qwen35_parameter_value_text(&body[val_start..val_end]);
             let Some(json_val) = super::registry::decode_qwen35_parameter_value(
                 function_name,
                 key,
@@ -29724,6 +29743,50 @@ impl ToolCallStreamEmitter {
             self.scan_cursor = after_close;
         }
         Ok(())
+    }
+
+    /// Emit only real, irrevocable string bytes. Keep wrapper newline and
+    /// possible closing-tag prefixes pending rather than speculating a value.
+    fn emit_qwen_raw_string(
+        &mut self,
+        body: &str,
+        key: Option<&str>,
+        events: &EventSink<'_>,
+    ) -> Result<bool, ()> {
+        use qwen35_tool_string_stream::append_json_string_fragment;
+        let delta = self.qwen_raw_string.as_mut()
+            .expect("raw string emission has an active parameter").advance(body);
+        let next = delta.next_parameter;
+        let text = &body[delta.range];
+        if key.is_none() && text.is_empty() && next.is_none() {
+            return Ok(false);
+        }
+        let mut fragment = String::with_capacity(text.len() + key.map_or(0, |key| key.len() + 5) + 1);
+        if let Some(key) = key {
+            if self.kvs_emitted > 0 {
+                fragment.push(',');
+            }
+            fragment.push('"');
+            append_json_string_fragment(&mut fragment, key);
+            fragment.push_str("\":\"");
+        }
+        append_json_string_fragment(&mut fragment, text);
+        if let Some(next) = next {
+            fragment.push('"');
+            self.scan_cursor = next;
+            self.kvs_emitted += 1;
+            self.qwen_raw_string = None;
+        }
+        if !fragment.is_empty() {
+            events.blocking_send(super::sse::GenerationEvent::ToolCallDelta {
+                index: self.index,
+                id: None,
+                call_type: None,
+                name: None,
+                arguments: Some(fragment),
+            }).map_err(|_| ())?;
+        }
+        Ok(next.is_some())
     }
 
     /// Emit the close-time tail. Two routes:
@@ -29767,6 +29830,15 @@ impl ToolCallStreamEmitter {
         events: &EventSink<'_>,
     ) -> Result<(), ()> {
         use super::sse::GenerationEvent;
+
+        // Once a string prefix is on the wire it cannot be retracted or
+        // replaced with a guessed closing quote/value, even under Auto.
+        if self.qwen_raw_string.is_some() {
+            let _ = events.blocking_send(GenerationEvent::Error(
+                "tool_call_unreachable_fallback_required".into(),
+            ));
+            return Err(());
+        }
 
         if !self.name_emitted {
             // Fallback: streaming path never fired. Use the legacy close-
@@ -44751,6 +44823,200 @@ mod tool_call_stream_emitter_tests {
         )
         .expect("canonical schema-aware parse");
         assert_eq!(args, canonical.arguments_json);
+    }
+
+    fn parameter_kinds(schema: serde_json::Value) -> Arc<super::super::registry::ToolArgumentWireKinds> {
+        let tools = vec![super::super::schema::Tool {
+            tool_type: "function".to_string(),
+            function: super::super::schema::ToolFunction {
+                name: "repo_call".to_string(),
+                description: None,
+                parameters: Some(serde_json::json!({
+                    "type": "object", "properties": {"value": schema}, "required": ["value"]
+                })),
+            },
+        }];
+        Arc::new(super::super::registry::qwen35_tool_argument_wire_kinds(&tools).unwrap())
+    }
+
+    #[tokio::test]
+    async fn qwen_string_prefix_reaches_real_sse_before_parameter_close() {
+        use axum::response::IntoResponse;
+        use futures::StreamExt;
+
+        let tools = serde_json::from_value::<Vec<super::super::schema::Tool>>(serde_json::json!([{
+            "type": "function", "function": {"name": "repo_call", "parameters": {
+                "type": "object", "properties": {
+                    "value": {"type": "string"}, "ok": {"type": "boolean"}, "tail": {"type": "string"}
+                }
+            }}
+        }])).unwrap();
+        let kinds = Arc::new(super::super::registry::qwen35_tool_argument_wire_kinds(&tools).unwrap());
+        let (tx, rx) = mpsc::channel(32);
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let producer = tokio::task::spawn_blocking(move || {
+            let mut emitter =
+                ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds));
+            let mut body = "<function=repo_call><parameter=value>\nSan Fra".to_string();
+            emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+            // The producer cannot close the native parameter until the actual
+            // serialized SSE consumer has observed the real string prefix.
+            continue_rx.recv_timeout(Duration::from_secs(30))
+                .expect("real string prefix must reach SSE before native close");
+            body.push_str(concat!(
+                "ncisco\n</parameter><parameter=ok>true</parameter>",
+                "<parameter=tail>\nline\n\"α\"\n</parameter></function>"
+            ));
+            emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+            let mut index = 0;
+            let mut saw_call = false;
+            emitter.finalize(body, Some(&super::super::registry::QWEN35),
+                ToolCallPolicy::Constrained, &mut index, &mut saw_call, &EventSink::new(&tx)).unwrap();
+            tx.blocking_send(GenerationEvent::Done {
+                finish_reason: "tool_calls", prompt_tokens: 1, completion_tokens: 1,
+                stats: super::super::sse::StreamStats::default(),
+            }).unwrap();
+        });
+        let wire = super::super::sse::generation_events_to_sse(
+            rx, "chatcmpl-string-prefix".into(), "protocol-fixture".into(), 0,
+            super::super::sse::SseStreamOptions::default(),
+        ).into_response().into_body().into_data_stream();
+        futures::pin_mut!(wire);
+        let mut continue_tx = Some(continue_tx);
+        let mut arguments = String::new();
+        let mut name = String::new();
+        let mut finish = None;
+        while let Some(chunk) = wire.next().await {
+            let chunk = chunk.unwrap();
+            for line in std::str::from_utf8(&chunk).unwrap().lines() {
+                let Some(data) = line.strip_prefix("data:") else { continue; };
+                if data.trim() == "[DONE]" {
+                    continue;
+                }
+                let data: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
+                let choice = &data["choices"][0];
+                let function = &choice["delta"]["tool_calls"][0]["function"];
+                if let Some(fragment) = function["name"].as_str() {
+                    name.push_str(fragment);
+                }
+                if let Some(fragment) = function["arguments"].as_str() {
+                    arguments.push_str(fragment);
+                }
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish = Some(reason.to_string());
+                }
+                if arguments == "{\"value\":\"San Fra" {
+                    if let Some(continue_tx) = continue_tx.take() {
+                        continue_tx.send(()).unwrap();
+                    }
+                }
+            }
+        }
+        producer.await.unwrap();
+        assert!(continue_tx.is_none(), "SSE must expose the unclosed native string");
+        assert_eq!(name, "repo_call");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+            serde_json::json!({"value": "San Francisco", "ok": true, "tail": "line\n\"α\""}));
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn qwen_declared_string_streams_real_prefix_before_parameter_close() {
+        let kinds = parameter_kinds(serde_json::json!({"type": "string"}));
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds.clone()));
+        let mut body = "<function=repo_call><parameter=value>\nSan Fra".to_string();
+        emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+        let mut events = drain(&mut rx);
+        assert_eq!(rebuild_call(&events, 0), (Some("repo_call".into()), "{\"value\":\"San Fra".into()));
+        body.push_str("ncisco\n</para");
+        emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+        events.extend(drain(&mut rx));
+        assert_eq!(rebuild_call(&events, 0).1, "{\"value\":\"San Francisco");
+        body.push_str("meter></function>");
+        emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+        let mut index = 0;
+        let mut saw_call = false;
+        emitter.finalize(body.clone(), Some(&super::super::registry::QWEN35),
+            ToolCallPolicy::Constrained, &mut index, &mut saw_call, &EventSink::new(&tx)).unwrap();
+        events.extend(drain(&mut rx));
+        let (_, args) = rebuild_call(&events, 0);
+        assert_eq!(args, "{\"value\":\"San Francisco\"}");
+        let canonical = super::super::registry::parse_tool_call_body_with_wire_kinds(
+            &super::super::registry::QWEN35, &body, Some(&kinds)).unwrap();
+        assert_eq!(args, canonical.arguments_json);
+    }
+
+    #[test]
+    fn qwen_string_stream_preserves_wrappers_escapes_and_split_delimiters() {
+        let kinds = parameter_kinds(serde_json::json!({"type": "string"}));
+        for value in ["", "\n", "  spaced\tvalue  ", "true", "{\"key\":42}", "\"\\\0\u{b}\u{c}\r\nα🦀",
+            "<", "</paramet", "x</paramX>", "file ends in newline\n"] {
+            let body = format!("<function=repo_call><parameter=value>\n{value}\n</parameter></function>");
+            let (tx, mut rx) = mpsc::channel(32);
+            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds.clone()));
+            let mut prefix = String::new();
+            let mut events = Vec::new();
+            for character in body.chars() {
+                prefix.push(character);
+                emitter.advance(&prefix, &EventSink::new(&tx)).unwrap();
+                events.extend(drain(&mut rx));
+            }
+            let mut index = 0;
+            let mut saw_call = false;
+            emitter.finalize(body.clone(), Some(&super::super::registry::QWEN35),
+                ToolCallPolicy::Constrained, &mut index, &mut saw_call, &EventSink::new(&tx)).unwrap();
+            events.extend(drain(&mut rx));
+            let (_, args) = rebuild_call(&events, 0);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&args).unwrap(),
+                serde_json::json!({"value": value}));
+            let canonical = super::super::registry::parse_tool_call_body_with_wire_kinds(
+                &super::super::registry::QWEN35, &body, Some(&kinds)).unwrap();
+            assert_eq!(args, canonical.arguments_json);
+        }
+    }
+
+    #[test]
+    fn qwen_nonstring_and_ambiguous_parameters_keep_closed_value_typing() {
+        for schema in [serde_json::json!({"type": "boolean"}),
+            serde_json::json!({"type": ["string", "boolean"]})] {
+            let kinds = parameter_kinds(schema);
+            let (tx, mut rx) = mpsc::channel(32);
+            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds));
+            let mut body = "<function=repo_call><parameter=value>true".to_string();
+            emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+            let mut events = drain(&mut rx);
+            assert_eq!(rebuild_call(&events, 0).1, "{");
+            body.push_str("</parameter></function>");
+            emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+            let mut index = 0;
+            let mut saw_call = false;
+            emitter.finalize(body, Some(&super::super::registry::QWEN35),
+                ToolCallPolicy::Constrained, &mut index, &mut saw_call, &EventSink::new(&tx)).unwrap();
+            events.extend(drain(&mut rx));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&rebuild_call(&events, 0).1).unwrap(),
+                serde_json::json!({"value": true}));
+        }
+    }
+
+    #[test]
+    fn qwen_incomplete_streamed_string_never_becomes_a_completed_call() {
+        for policy in [ToolCallPolicy::Constrained, ToolCallPolicy::Auto] {
+            let (tx, mut rx) = mpsc::channel(32);
+            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0,
+                Some(parameter_kinds(serde_json::json!({"type": "string"}))));
+            let body = "<function=repo_call><parameter=value>unfinished";
+            emitter.advance(body, &EventSink::new(&tx)).unwrap();
+            let mut index = 0;
+            let mut saw_call = false;
+            assert!(emitter.finalize(format!("{body}</function>"), Some(&super::super::registry::QWEN35),
+                policy, &mut index, &mut saw_call, &EventSink::new(&tx)).is_err());
+            let events = drain(&mut rx);
+            assert!(matches!(events.last(), Some(GenerationEvent::Error(_))));
+            assert_eq!(rebuild_call(&events, 0).1, "{\"value\":\"unfinished");
+            assert!(!saw_call);
+            assert_eq!(index, 0);
+        }
     }
 
     /// Unknown family — `advance` is a no-op (no `name_emitted`), and
