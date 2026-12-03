@@ -982,6 +982,45 @@ caps. Missing documents, hash changes and wrong root joins refuse. Historical
 oversized preparations are opaque retained blobs joined to independently
 acquired small configuration bindings, not decoded as current authority.
 
+#### Cold supervisor and immutable-envelope boundary
+
+The immutable claim controller has a separate **4 MiB outer-manifest limit**,
+checked after it creates and fsyncs the claim. Validate the actual encoded
+envelope before spending a role. Keep complete execution bindings in that
+envelope; authenticate the complete registered-input owner through its bound
+prepared document and the complete retained owner through its bound index.
+Flattening those inventories again is not required and can spend a role before
+the driver starts. Bind the actual stronger preclaim record into the envelope
+without making the record refer back to the envelope's hash.
+
+Before claiming, exercise the actual driver's complete metadata-only dispatch
+checks in a fresh interpreter with the intended clean environment and import
+context. A warmed prover process or public-reader pass does not prove that cold
+private imports work. Establish the shared sibling import path before retained
+validation, and authenticate execution sources before importing the shared
+retained reader. This does not permit model loading during preclaim.
+
+Predispatch failure publication must work before the attempt directory exists.
+Use the existing, charged prepared parent for that journal, preserve the original
+exception in stderr and durable failure/fatal records, and do not overwrite it
+with a generic retained-disposition message. Journal failure never authorizes
+lease release; independently proven Native9 cleanup remains required.
+
+Observed December3,2026: the original ordinal0 launch on compiled subject
+`5ae9c315` and observer `86618500` entered protected retention, then failed its
+450-second outer deadline. Native9 proved empty/reaped cleanup; the immutable
+claim remains spent and ordinal1 remains unclaimed. There is no completed
+numerical acquisition or borrowable footprint. The original exception was lost
+because its journal targeted an absent attempt directory. Subsequent
+metadata-only isolation raised `ModuleNotFoundError` for
+`c2_controller_state_authority`: the private path setup occurred after its first
+retained-reader import. That isolation is new evidence, not recovered original
+stderr. Outer receipt SHA256:
+`c3b2f0953f10d7cfd950266a480fb38368d131111afa6fe2ac4e1edae57e82e2`.
+Neither cleanup, CPU controls, green CI nor a corrected source grants a retry,
+relabels the failed role, or qualifies C2.
+
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |
