@@ -440,10 +440,13 @@ def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driv
     opaque = put("synthetic-opaque-metadata.json", {"synthetic_cpu_only": True, "models_authorized": 0})
     retained_payload = raw_file("synthetic-retained/data.bin", b"Retained CPU evidence, never a model.\n")
     retained_bytes = Path(retained_payload["path"]).stat().st_size
+    retained_root = put("synthetic-retained-root.json",
+        dict(schema="hf2q.private.c2-retained-root-inventory.v1", root=retained_payload["path"], bytes=retained_bytes,
+             file_sha256={retained_payload["path"]: retained_payload["sha256"]}))
     retained = put("synthetic-retained-manifest.json",
-        dict(schema="hf2q.private.c2-retained-diagnostic-outputs.v2",
-             roots={retained_payload["path"]: dict(bytes=retained_bytes,
-                    file_sha256={retained_payload["path"]: retained_payload["sha256"]})}))
+        dict(schema="hf2q.private.c2-retained-diagnostic-outputs.v3",
+             roots={retained_payload["path"]: dict(bytes=retained_bytes, inventory=retained_root)}))
+    retained_bytes += sum(Path(ref["path"]).stat().st_size for ref in (retained_root, retained))
     inputs = put("synthetic-inputs.json", dict(schema="hf2q.c2.fresh-fixed-inputs.v1",
         family="Qwen38", case=opaque, workload_kind="append", variant_fixture=None,
         lanes=[dict(lane=lane, summary=opaque, turns=[]) for lane in range(4)],

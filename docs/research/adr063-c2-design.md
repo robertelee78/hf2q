@@ -972,6 +972,16 @@ cross-owner digests refuse. Publishers must reject an encoded prepared document
 above the existing 16 MiB reader limit before writing it; neither a larger parser
 ceiling nor an omitted dependency is a transport fix.
 
+Retained inventory v3 uses a bounded index of SHA-bound per-root inventories;
+each document stays within 16 MiB and retains its complete absolute leaf map.
+Root identity and logical-byte joins must match the index. Canonical distinct
+inventory documents live outside payload and live-output roots, avoiding
+self-reference or double charging. Their actual encoded bytes, including the
+index itself, are added to the retained total before applying paired/global
+caps. Missing documents, hash changes and wrong root joins refuse. Historical
+oversized preparations are opaque retained blobs joined to independently
+acquired small configuration bindings, not decoded as current authority.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

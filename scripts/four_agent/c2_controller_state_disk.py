@@ -11,7 +11,7 @@ import plistlib
 import re
 
 from c2_controller_state_authority import authority, check_sources, closed, file_bytes
-from c2_matrix_io import integer, require, stamp
+from c2_matrix_io import META_LIMIT, integer, require, stamp
 from c2_observation import regular_evidence
 
 SCHEMA = "hf2q.private.c2-diagnostic-mounted-disk.v1"
@@ -54,14 +54,50 @@ def working_disk(prepared):
     return sum(logical_disk(root) for root in working_roots(prepared))
 
 
+def retained_inventory(reference):
+    """Read a bounded index and bounded per-root inventories, charging all bytes."""
+    metadata_files, metadata_bytes = {}, 0
+
+    def document(binding):
+        nonlocal metadata_bytes
+        closed(binding, "path sha256", "retained inventory metadata binding")
+        path = Path(binding["path"])
+        require(path.is_absolute() and path.resolve(strict=True) == path
+                and path.is_file() and str(path) not in metadata_files,
+                "distinct canonical retained inventory metadata required")
+        raw = file_bytes(binding, META_LIMIT)
+        metadata_files[str(path)] = binding["sha256"]
+        metadata_bytes += len(raw)
+        return json.loads(raw)
+
+    index = closed(document(reference), "schema roots", "retained inventory index")
+    require(index["schema"] == "hf2q.private.c2-retained-diagnostic-outputs.v3"
+            and type(index["roots"]) is dict and index["roots"], "complete bounded retained inventory index absent")
+    roots = {}
+    for name, record in index["roots"].items():
+        root = Path(name)
+        require(root.is_absolute() and str(root) == name and root.resolve(strict=True) == root
+                and (root.is_dir() or root.is_file()), "canonical retained inventory root required")
+        closed(record, "bytes inventory", "retained root index record")
+        size = integer(record["bytes"], "retained root payload bytes")
+        inventory = closed(document(record["inventory"]), "schema root bytes file_sha256", "retained root inventory")
+        require(inventory["schema"] == "hf2q.private.c2-retained-root-inventory.v1"
+                and inventory["root"] == name and integer(inventory["bytes"], "retained inventory payload bytes") == size
+                and type(inventory["file_sha256"]) is dict, "retained index/root inventory identity or byte join differs")
+        roots[name] = {"bytes": size, "file_sha256": inventory["file_sha256"]}
+    require(all(not Path(path).is_relative_to(Path(root)) for path in metadata_files for root in roots),
+            "retained inventory metadata overlaps a payload root")
+    return {"roots": roots, "bytes": sum(record["bytes"] for record in roots.values()) + metadata_bytes,
+            "metadata_files": metadata_files, "metadata_bytes": metadata_bytes}
+
+
 def retained_disk_checked(prepared):
     reference = prepared["config"]["retained_outputs"]
-    manifest = authority(reference)
-    closed(manifest, "schema roots", "complete retained logical disk inventory")
-    require(manifest["schema"] == "hf2q.private.c2-retained-diagnostic-outputs.v2"
-            and type(manifest["roots"]) is dict and manifest["roots"], "retained logical disk inventory absent")
+    manifest = retained_inventory(reference)
     roots = [Path(path) for path in manifest["roots"]]
     current = working_roots(prepared)
+    require(all(not Path(path).is_relative_to(root) for path in manifest["metadata_files"] for root in current),
+            "retained inventory metadata overlaps current working output")
     for index, root in enumerate(roots):
         require(all(root != live and not root.is_relative_to(live) and not live.is_relative_to(root)
                     for live in current)
@@ -72,7 +108,7 @@ def retained_disk_checked(prepared):
         require(actual_paths == set(record["file_sha256"]) and logical_disk(root) == record["bytes"],
                 "complete retained logical disk inventory/bytes changed")
         check_sources(record["file_sha256"])
-    total = sum(value["bytes"] for value in manifest["roots"].values())
+    total = manifest["bytes"]
     require(prepared["retained_outputs"] == {"record": reference, "bytes": total},
             "prepared complete retained output charge differs")
     policy, allocation = prepared["policy"], prepared["allocation"]

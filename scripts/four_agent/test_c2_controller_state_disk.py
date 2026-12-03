@@ -60,10 +60,13 @@ class FormalMountedAttempt(unittest.TestCase):
         allocation = dict(disk_upper_bytes=1 << 20, internal_free_floor_bytes=12 << 30,
                           output_free_floor_bytes=12 << 30, peak_known_payload_bytes=1)
         retained_ref = self.put_raw("retained/output.bin", b"retained, never refunded\n")
-        retained_size = Path(retained_ref["path"]).stat().st_size
-        retained_roots = {retained_ref["path"]: dict(bytes=retained_size,
-            file_sha256={retained_ref["path"]: retained_ref["sha256"]})}
-        retained = self.put("retained.json", dict(schema="hf2q.private.c2-retained-diagnostic-outputs.v2", roots=retained_roots))
+        payload_size = Path(retained_ref["path"]).stat().st_size
+        self.retained_root_ref = self.put("retained-root.json",
+            dict(schema="hf2q.private.c2-retained-root-inventory.v1", root=retained_ref["path"], bytes=payload_size,
+                 file_sha256={retained_ref["path"]: retained_ref["sha256"]}))
+        retained = self.put("retained.json", dict(schema="hf2q.private.c2-retained-diagnostic-outputs.v3",
+            roots={retained_ref["path"]: dict(bytes=payload_size, inventory=self.retained_root_ref)}))
+        retained_size = payload_size + sum(Path(ref["path"]).stat().st_size for ref in (self.retained_root_ref, retained))
         self.original_ref = self.put_raw("original/request.bin", b"original registered input\n")
         binding, custody = self.make_producer()
         predecessor = self.put("predecessor.json", dict(schema="hf2q.private.c2-native9-production-predecessor.v1",
@@ -297,6 +300,20 @@ class FormalMountedAttempt(unittest.TestCase):
         self.assert_accepted()
         path = self.root / "retained/output.bin"
         path.write_bytes(b"x" * path.stat().st_size)
+        with self.assertRaises(ValueError):
+            self.consume()
+
+    def test_missing_bound_root_inventory_is_refused(self):
+        self.assert_accepted()
+        Path(self.retained_root_ref["path"]).unlink()
+        with self.assertRaises((OSError, ValueError)):
+            self.consume()
+
+    def test_root_inventory_metadata_is_charged_against_the_paired_cap(self):
+        self.assert_accepted()
+        payload_only = (self.root / "retained/output.bin").stat().st_size
+        self.policy["paired_disk_working_limit_bytes"] = self.prepared["allocation"]["disk_upper_bytes"] + payload_only
+        self.publish_main()
         with self.assertRaises(ValueError):
             self.consume()
 
