@@ -790,6 +790,49 @@ bounds only. It does not prove cache/hidden-state bitwise equality, Class A,
 task quality, timing or complete C2 acceptance, and cannot qualify another
 source/image by relabeling these archived results.
 
+### 8.11 Mixed decode-service correction under qualification (2026-12-03)
+
+The original `3449edea` Qwen3.8 append campaign exhausted 20 blocks without
+proving the frozen SSE-gap bound: the paired ratio's 95% CI upper bound was
+1.035703, above 1.025. Its point estimate was below one; this is not evidence
+that K4 is slower. Preserve that failure, its precision stop and all spent
+attempts. A new source correction cannot refund or pool those observations.
+
+Retained maximum-gap frames carried short tool-argument fragments, not long
+file bodies. Two separately bounded host-scope diagnostics observed prefill
+overlapping the silent intervals; these intervals are not exclusive GPU time.
+A synthetic 2K-versus-64-row partition probe changed a logit from
+`0x3edd1570` to `0x3edd1568`. The smaller-partition hypothesis was rejected:
+the 2K non-goal and strict numerical requirements remain unchanged.
+
+Candidate `3329849f` changes only decode-first mixed service: call the existing
+decoder at most four times before the unchanged pending prefill transaction,
+checking a 250 ms budget between complete calls. One call may itself overrun
+that budget; this is not a hard latency limit. Remove fully settled empty
+lanes before reentry, retaining existing fatal checks for other invalid
+handles. Prefill-first service remains one call. Calls are not necessarily
+tokens, native forwards or speculative transactions.
+
+Observed component verification comprises 34 focused scheduler tests, a locked
+release build, and two fresh unprofiled Qwen3.8 K1/K4 calibrations with proven
+cleanup. Independent review accepted all eight tasks and 56 original request
+positions, including unary/SSE tool-result continuation. Full request/assistant
+comparisons match across these arms and the retained original diagnostic
+corpus after normalizing only tool-call identifiers. Actual mixed events
+numbered 50 and 52, each with four service calls; no prefill-first activation
+was observed. Both calibration ordinals are spent, with no retry.
+
+These observations are not current numerical, paired-quality, statistical or
+whole-C2 qualification. The unchanged 148-case fixture dispatcher bypasses the
+production mixed branch: retain its original component identities and finish
+its independent raw review, without relabeling it as current-controller proof.
+Current-controller composition, complete applicable native/state and D1 rows,
+actual Off/Auto/default routes, cancellation, memory, fairness and frozen
+performance gates remain required. Independently registered references may
+retain their original identities; a selected-cell replay alone cannot supply
+the complete required union. No new Native feature, numerical tolerance,
+anchor default, threshold or original finite budget is authorized here.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |
