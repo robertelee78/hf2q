@@ -11,7 +11,7 @@ import plistlib
 import tempfile
 import unittest
 
-from c2_controller_state_disk import SCHEMA, encoded
+from c2_controller_state_disk import SCHEMA, encoded, working_disk
 from c2_controller_state_runtime import diagnostic_attempt
 from q5_policy import effective_floor
 
@@ -72,7 +72,7 @@ class FormalMountedAttempt(unittest.TestCase):
             test_binary=proc, packet={}, env={}, allocation=allocation, observers=observers,
             production_predecessor=predecessor, retained_outputs=retained)
         self.prepared = dict(schema="hf2q.private.c2-diagnostic-prepared.v1", config=cfg,
-            config_binding=self.put("config.json", cfg), output=str(self.output), policy=self.policy,
+            config_binding=self.put("control/config.json", cfg), output=str(self.output), policy=self.policy,
             allocation=allocation, retained_outputs=dict(record=retained, roots=retained_roots, bytes=retained_size),
             file_sha256=files, diagnostic_key_sha256="a" * 64, disk_binding=binding,
             matched_cap=dict(max_drop_rate_bytes_per_second=1),
@@ -253,6 +253,36 @@ class FormalMountedAttempt(unittest.TestCase):
         self.publish_main()
         with self.assertRaisesRegex(ValueError, "disk ceiling/grant"):
             self.consume()
+
+    def test_late_control_or_outer_parent_growth_exceeds_unchanged_grant(self):
+        for name in ("control/late-claim-metadata.bin", "case/late-outer-metadata.bin"):
+            with self.subTest(name=name):
+                self.assert_accepted()
+                path = Path(self.put_raw(name, b"x" * ((1 << 20) + 1))["path"])
+                try:
+                    with self.assertRaisesRegex(ValueError, "disk ceiling/grant"):
+                        self.consume()
+                finally:
+                    path.unlink()
+
+    def test_metadata_symlink_cannot_hide_late_bytes(self):
+        self.assert_accepted()
+        (self.root / "control" / "alias").symlink_to(self.root / "retained", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink/alias"):
+            self.consume()
+
+    def test_nested_control_parent_cannot_double_count_or_hide_scope(self):
+        self.prepared["config_binding"] = self.put("case/control/config.json", self.prepared["config"])
+        self.publish_main()
+        with self.assertRaisesRegex(ValueError, "metadata roots alias or overlap"):
+            self.consume()
+
+    def test_shared_metadata_parent_is_charged_once(self):
+        self.prepared["config_binding"] = self.put("case/config.json", self.prepared["config"])
+        self.publish_main()
+        remaining = self.prepared["allocation"]["disk_upper_bytes"] - working_disk(self.prepared)
+        self.put_raw("case/full-grant-evidence.bin", b"x" * (remaining - 128))
+        self.assert_accepted()
 
 
 if __name__ == "__main__":

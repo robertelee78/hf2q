@@ -221,6 +221,13 @@ def preflight_launch(plan_ref, owner_ref, ordinal, prepared_ref):
             and cfg["mode"] == role["role"], "prospective role/attempt/packet output or mode differs")
     require(Path(prepared_ref["path"]) == Path(role["output"]).parent / "prepared.json",
             "prepared file not at actual Native9 attempt reservation")
+    claim_parent = Path(role["claim_path"]).parent
+    output_parent = Path(role["output"]).parent
+    require(Path(prepared["config_binding"]["path"]).parent == claim_parent
+            and Path(cfg["packet"]["path"]).parent == claim_parent
+            and Path(role["outer_manifest_path"]).is_relative_to(output_parent)
+            and Path(role["outer_receipt_path"]).is_relative_to(output_parent),
+            "claim/config/packet and prepared/outer metadata escape their charged parents")
     source = authority(plan["source_manifest"])
     require(source["schema"] == "hf2q.private.c2-diagnostic-source-manifest.v1"
             and source["source_commit"] == plan["source_commit"], "prospective compiled source manifest differs")

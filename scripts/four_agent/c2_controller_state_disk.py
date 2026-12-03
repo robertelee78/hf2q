@@ -18,6 +18,42 @@ SCHEMA = "hf2q.private.c2-diagnostic-mounted-disk.v1"
 GLOBAL_DISK_LIMIT = 843671408455
 
 
+def logical_disk(root):
+    root = Path(root)
+    require(root.is_absolute() and root.resolve(strict=True) == root and not root.is_symlink(),
+            "canonical logical disk root required")
+    if root.is_file():
+        return root.stat().st_size
+    require(root.is_dir(), "logical disk root absent")
+    total = 0
+    for path in root.rglob("*"):
+        require(not path.is_symlink(), "logical disk symlink/alias refused")
+        if path.is_file():
+            total += path.stat().st_size
+    return total
+
+
+def working_roots(prepared):
+    """Charge the claim/config and prepared/outer parents, not only attempt/."""
+    config = Path(prepared["config_binding"]["path"])
+    output = Path(prepared["output"])
+    require(config.is_absolute() and config.resolve(strict=True) == config
+            and output.is_absolute() and output.name == "attempt"
+            and output.resolve(strict=False) == output,
+            "canonical diagnostic working metadata/output paths required")
+    roots = tuple(sorted({config.parent, output.parent}))
+    for index, root in enumerate(roots):
+        require(root.resolve(strict=False) == root and (not root.exists() or root.is_dir())
+                and all(not root.is_relative_to(other) and not other.is_relative_to(root)
+                        for other in roots[:index]),
+                "diagnostic working metadata roots alias or overlap")
+    return roots
+
+
+def working_disk(prepared):
+    return sum(logical_disk(root) for root in working_roots(prepared))
+
+
 def encoded(row):
     return (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
@@ -154,7 +190,8 @@ def journal_checked(rows, expected, binding, custody, prepared):
     require(len(rows) == len(expected), "complete exact mounted disk sample/publication coverage required")
     snapshot = custody["snapshot"]
     output = Path(prepared["output"])
-    require(output.is_relative_to(snapshot["evidence_mount"]["mount_on"]), "diagnostic output outside recorded APFS mount")
+    require(all(root.is_relative_to(snapshot["evidence_mount"]["mount_on"]) for root in working_roots(prepared)),
+            "diagnostic working metadata/output outside recorded APFS mount")
     previous, end = None, 0
     for index, (row, (phase, sample_ns, owned)) in enumerate(zip(rows, expected)):
         closed(row, "schema index previous_sha256 phase sample_ns begin_ns end_ns snapshot_before snapshot_after output output_device owned_output_bytes pending_bytes log_bytes initial_custody binding internal_free_bytes external_free_bytes physical_backing_free_bytes", "mounted disk observation")

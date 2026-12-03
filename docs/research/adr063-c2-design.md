@@ -950,6 +950,16 @@ observations. Recompute independent filesystem floors, remaining-output reserves
 and all retained/current/pending/log byte charges; a missing matched raw log,
 missing sample or changed custody is a refusal, not a metadata-only pass.
 
+Count both complete canonical metadata parents: the immutable claim/config/packet
+directory and the prepared/outer/attempt directory. Config and packet must share
+the reserved claim parent; prepared and outer evidence remain under the reserved
+output parent. The live observer and formal reader share the same root/size
+implementation, deduplicate an identical parent, refuse nested/aliased roots and
+reject retained-root overlap with either parent. Every baseline, prelaunch,
+runtime and publication charge includes these directories; final replay also
+charges late outer or other metadata added after receipt publication. Metadata
+is not exempt from the existing grant, remaining-output reserves or paired cap.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from c2_matrix_io import acquisition, digest, integer, payload, read_json, require, resolve
 from c2_controller_state_authority import PREFIX, NATIVE9_PROOF_SHA, NATIVE9_SOURCES, ORIGINAL_INVENTORY_SHA, NATIVE_CHECKSUM, closed, tokens, authority, file_bytes, check_sources, current_identity
+from c2_controller_state_disk import logical_disk, mounted_attempt, working_disk, working_roots
 
 
 def native9_checked(context):
@@ -52,32 +53,19 @@ def diagnostic_cleanup(receipt):
             and cleanup["pgids"] == sorted({row["pgid"] for row in known}), "actual native lifetime cohort absent")
 
 
-def logical_disk(root):
-    root = Path(root)
-    require(root.is_absolute() and root.resolve(strict=True) == root and not root.is_symlink(),
-            "canonical logical disk root required")
-    if root.is_file():
-        return root.stat().st_size
-    require(root.is_dir(), "logical disk root absent")
-    total = 0
-    for path in root.rglob("*"):
-        require(not path.is_symlink(), "logical disk symlink/alias refused")
-        if path.is_file():
-            total += path.stat().st_size
-    return total
-
-
-def retained_disk_checked(prepared, current):
+def retained_disk_checked(prepared):
     reference = prepared["config"]["retained_outputs"]
     manifest = authority(reference)
     closed(manifest, "schema roots", "complete retained logical disk inventory")
     require(manifest["schema"] == "hf2q.private.c2-retained-diagnostic-outputs.v2"
             and type(manifest["roots"]) is dict and manifest["roots"], "retained logical disk inventory absent")
     roots = [Path(path) for path in manifest["roots"]]
+    current = working_roots(prepared)
     for index, root in enumerate(roots):
-        require(root != current and not root.is_relative_to(current) and not current.is_relative_to(root)
+        require(all(root != live and not root.is_relative_to(live) and not live.is_relative_to(root)
+                    for live in current)
                 and all(not root.is_relative_to(other) and not other.is_relative_to(root) for other in roots[:index]),
-                "retained logical disk roots overlap/refund current output")
+                "retained logical disk roots overlap/refund current working metadata/output")
         record = closed(manifest["roots"][str(root)], "bytes file_sha256", "retained logical disk root")
         actual_paths = {str(root)} if root.is_file() else {str(path) for path in root.rglob("*") if path.is_file()}
         require(actual_paths == set(record["file_sha256"]) and logical_disk(root) == record["bytes"],
@@ -247,12 +235,11 @@ def measured_attempt(receipt, prepared):
             and terminal["physical"]["free"] + terminal["physical"]["cached_files"] >= floor,
             "post-cleanup actual terminal observation absent/unsafe")
     disk(receipt["terminal_owned_output_bytes"])
-    measured_disk = logical_disk(root)
+    measured_disk = working_disk(prepared)
     # Postreceipt metadata is charged, never refunded or mistaken for RAM.
     disk(max(measured_disk, receipt["terminal_owned_output_bytes"]))
-    from c2_controller_state_disk import mounted_attempt
     mounted_attempt(receipt, prepared, series, measured_disk)
-    retained_disk_checked(prepared, root)
+    retained_disk_checked(prepared)
     reaction_checked(receipt, prepared, series)
     return peak, rss, charge
 
