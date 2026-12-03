@@ -64,6 +64,7 @@ class FormalMountedAttempt(unittest.TestCase):
         retained_roots = {retained_ref["path"]: dict(bytes=retained_size,
             file_sha256={retained_ref["path"]: retained_ref["sha256"]})}
         retained = self.put("retained.json", dict(schema="hf2q.private.c2-retained-diagnostic-outputs.v2", roots=retained_roots))
+        self.original_ref = self.put_raw("original/request.bin", b"original registered input\n")
         binding, custody = self.make_producer()
         predecessor = self.put("predecessor.json", dict(schema="hf2q.private.c2-native9-production-predecessor.v1",
                                                        producer_request=binding["producer_request"]))
@@ -73,10 +74,11 @@ class FormalMountedAttempt(unittest.TestCase):
             production_predecessor=predecessor, retained_outputs=retained)
         self.prepared = dict(schema="hf2q.private.c2-diagnostic-prepared.v1", config=cfg,
             config_binding=self.put("control/config.json", cfg), output=str(self.output), policy=self.policy,
-            allocation=allocation, retained_outputs=dict(record=retained, roots=retained_roots, bytes=retained_size),
+            allocation=allocation, retained_outputs=dict(record=retained, bytes=retained_size),
             file_sha256=files, diagnostic_key_sha256="a" * 64, disk_binding=binding,
             matched_cap=dict(max_drop_rate_bytes_per_second=1),
-            plan=dict(kind="fresh-http", packet_env="HF2Q_C2_FRESH_HTTP_PACKET", test="synthetic_endpoint"))
+            plan=dict(kind="fresh-http", packet_env="HF2Q_C2_FRESH_HTTP_PACKET", test="synthetic_endpoint",
+                      transitive={self.original_ref["path"]: self.original_ref["sha256"]}))
         physical = dict(free=100 << 30, cached_files=0, compressor=0)
         def sample(at):
             return dict(start_ns=at, physical=dict(physical), pressure_raw="1", swap_bytes=0)
@@ -283,6 +285,20 @@ class FormalMountedAttempt(unittest.TestCase):
         remaining = self.prepared["allocation"]["disk_upper_bytes"] - working_disk(self.prepared)
         self.put_raw("case/full-grant-evidence.bin", b"x" * (remaining - 128))
         self.assert_accepted()
+
+    def test_changed_plan_owned_input_is_refused_without_flat_source_entry(self):
+        self.assert_accepted()
+        path = Path(self.original_ref["path"])
+        path.write_bytes(b"x" * path.stat().st_size)
+        with self.assertRaises(ValueError):
+            self.consume()
+
+    def test_changed_retained_owned_input_is_refused_without_embedded_roots(self):
+        self.assert_accepted()
+        path = self.root / "retained/output.bin"
+        path.write_bytes(b"x" * path.stat().st_size)
+        with self.assertRaises(ValueError):
+            self.consume()
 
 
 if __name__ == "__main__":

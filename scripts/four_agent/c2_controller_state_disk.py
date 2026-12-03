@@ -54,6 +54,39 @@ def working_disk(prepared):
     return sum(logical_disk(root) for root in working_roots(prepared))
 
 
+def retained_disk_checked(prepared):
+    reference = prepared["config"]["retained_outputs"]
+    manifest = authority(reference)
+    closed(manifest, "schema roots", "complete retained logical disk inventory")
+    require(manifest["schema"] == "hf2q.private.c2-retained-diagnostic-outputs.v2"
+            and type(manifest["roots"]) is dict and manifest["roots"], "retained logical disk inventory absent")
+    roots = [Path(path) for path in manifest["roots"]]
+    current = working_roots(prepared)
+    for index, root in enumerate(roots):
+        require(all(root != live and not root.is_relative_to(live) and not live.is_relative_to(root)
+                    for live in current)
+                and all(not root.is_relative_to(other) and not other.is_relative_to(root) for other in roots[:index]),
+                "retained logical disk roots overlap/refund current working metadata/output")
+        record = closed(manifest["roots"][str(root)], "bytes file_sha256", "retained logical disk root")
+        actual_paths = {str(root)} if root.is_file() else {str(path) for path in root.rglob("*") if path.is_file()}
+        require(actual_paths == set(record["file_sha256"]) and logical_disk(root) == record["bytes"],
+                "complete retained logical disk inventory/bytes changed")
+        check_sources(record["file_sha256"])
+    total = sum(value["bytes"] for value in manifest["roots"].values())
+    require(prepared["retained_outputs"] == {"record": reference, "bytes": total},
+            "prepared complete retained output charge differs")
+    policy, allocation = prepared["policy"], prepared["allocation"]
+    require(total + allocation["disk_upper_bytes"] <= min(GLOBAL_DISK_LIMIT, policy["paired_disk_working_limit_bytes"]),
+            "aggregate retained+transient raw logical disk ceiling breached")
+
+
+def prepared_sources_checked(prepared):
+    """Authenticate each complete owner without flattening its bindings twice."""
+    check_sources(prepared["file_sha256"])
+    check_sources(prepared["plan"]["transitive"])
+    retained_disk_checked(prepared)
+
+
 def encoded(row):
     return (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
 

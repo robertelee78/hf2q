@@ -438,6 +438,12 @@ def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driv
     instruction = raw_file("synthetic-instruction.txt",
         b"SYNTHETIC CPU-ONLY CONTROL FIXTURE. NO MODELS OR HARDWARE CASE AUTHORIZED.\n")
     opaque = put("synthetic-opaque-metadata.json", {"synthetic_cpu_only": True, "models_authorized": 0})
+    retained_payload = raw_file("synthetic-retained/data.bin", b"Retained CPU evidence, never a model.\n")
+    retained_bytes = Path(retained_payload["path"]).stat().st_size
+    retained = put("synthetic-retained-manifest.json",
+        dict(schema="hf2q.private.c2-retained-diagnostic-outputs.v2",
+             roots={retained_payload["path"]: dict(bytes=retained_bytes,
+                    file_sha256={retained_payload["path"]: retained_payload["sha256"]})}))
     inputs = put("synthetic-inputs.json", dict(schema="hf2q.c2.fresh-fixed-inputs.v1",
         family="Qwen38", case=opaque, workload_kind="append", variant_fixture=None,
         lanes=[dict(lane=lane, summary=opaque, turns=[]) for lane in range(4)],
@@ -500,10 +506,13 @@ def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driv
             source_manifest=source_manifest, build_receipt=build, packet=packet_ref, env={},
             allocation=opaque, resource_policy=opaque, observers={}, production_predecessor=opaque,
             previous_cleanup=opaque, footprint_record=None, root_identity="synthetic-cpu-control",
-            operating_review=opaque, retained_outputs=opaque, resource_compatibility=None)
+            operating_review=opaque, retained_outputs=retained, resource_compatibility=None)
         cfg_ref = put(str((base / "config.json").relative_to(root)), cfg)
         prepared = dict(schema="hf2q.private.c2-diagnostic-prepared.v1", config=cfg, config_binding=cfg_ref,
-            file_sha256=source_files, plan=dict(test=endpoint, kind="fresh-http", packet_env="HF2Q_C2_FRESH_HTTP_PACKET"),
+            file_sha256=source_files, plan=dict(test=endpoint, kind="fresh-http", packet_env="HF2Q_C2_FRESH_HTTP_PACKET",
+                                               transitive={opaque["path"]: opaque["sha256"]}),
+            retained_outputs=dict(record=retained, bytes=retained_bytes),
+            policy=dict(paired_disk_working_limit_bytes=2_000_000), allocation=dict(disk_upper_bytes=1_000_000),
             output=role["output"], whole_C2_qualified=False, executed=False,
             synthetic_cpu_only=True, models_authorized=0)
         prepared_refs.append(put(str(Path(role["prepared_path"]).relative_to(root)), prepared))

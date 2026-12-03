@@ -960,6 +960,18 @@ runtime and publication charge includes these directories; final replay also
 charges late outer or other metadata added after receipt publication. Metadata
 is not exempt from the existing grant, remaining-output reserves or paired cap.
 
+Keep metadata ownership separate rather than flattening every retained and
+registered-input binding into the execution-source map. The complete
+`plan.transitive` map remains in the prepared plan; the complete retained-root
+inventory remains in its SHA-bound manifest, with only its reference and measured
+total in `retained_outputs`. Execution sources retain the complete current code,
+compiled manifest and direct-document closure, including shared code bindings.
+Every owner remains authenticated at preparation, preclaim, dispatch/prelaunch,
+matched replay, post-validation/publication and formal consumption. Conflicting
+cross-owner digests refuse. Publishers must reject an encoded prepared document
+above the existing 16 MiB reader limit before writing it; neither a larger parser
+ceiling nor an omitted dependency is a transport fix.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

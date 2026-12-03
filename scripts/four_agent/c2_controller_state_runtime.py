@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from c2_matrix_io import acquisition, digest, integer, payload, read_json, require, resolve
 from c2_controller_state_authority import PREFIX, NATIVE9_PROOF_SHA, NATIVE9_SOURCES, ORIGINAL_INVENTORY_SHA, NATIVE_CHECKSUM, closed, tokens, authority, file_bytes, check_sources, current_identity
-from c2_controller_state_disk import logical_disk, mounted_attempt, working_disk, working_roots
+from c2_controller_state_disk import mounted_attempt, prepared_sources_checked, retained_disk_checked, working_disk
 
 
 def native9_checked(context):
@@ -51,32 +51,6 @@ def diagnostic_cleanup(receipt):
                     and type(row["lifetime_id"]) is str and row["lifetime_id"].startswith("darwin-unique:")
                     and type(row["pid_version"]) is int and row["pid_version"] >= 0 for row in known)
             and cleanup["pgids"] == sorted({row["pgid"] for row in known}), "actual native lifetime cohort absent")
-
-
-def retained_disk_checked(prepared):
-    reference = prepared["config"]["retained_outputs"]
-    manifest = authority(reference)
-    closed(manifest, "schema roots", "complete retained logical disk inventory")
-    require(manifest["schema"] == "hf2q.private.c2-retained-diagnostic-outputs.v2"
-            and type(manifest["roots"]) is dict and manifest["roots"], "retained logical disk inventory absent")
-    roots = [Path(path) for path in manifest["roots"]]
-    current = working_roots(prepared)
-    for index, root in enumerate(roots):
-        require(all(root != live and not root.is_relative_to(live) and not live.is_relative_to(root)
-                    for live in current)
-                and all(not root.is_relative_to(other) and not other.is_relative_to(root) for other in roots[:index]),
-                "retained logical disk roots overlap/refund current working metadata/output")
-        record = closed(manifest["roots"][str(root)], "bytes file_sha256", "retained logical disk root")
-        actual_paths = {str(root)} if root.is_file() else {str(path) for path in root.rglob("*") if path.is_file()}
-        require(actual_paths == set(record["file_sha256"]) and logical_disk(root) == record["bytes"],
-                "complete retained logical disk inventory/bytes changed")
-        check_sources(record["file_sha256"])
-    total = sum(value["bytes"] for value in manifest["roots"].values())
-    require(prepared["retained_outputs"] == {"record": reference, "roots": manifest["roots"], "bytes": total},
-            "prepared complete retained output charge differs")
-    policy, allocation = prepared["policy"], prepared["allocation"]
-    require(total + allocation["disk_upper_bytes"] <= min(843671408455, policy["paired_disk_working_limit_bytes"]),
-            "aggregate retained+transient raw logical disk ceiling breached")
 
 
 def reaction_checked(receipt, prepared, series):
@@ -266,7 +240,7 @@ def diagnostic_attempt(prepared_binding, receipt_binding, expected_mode):
     require(Path(receipt_binding["path"]) == Path(prepared["output"]) / "receipt.json"
             and Path(prepared_binding["path"]) == Path(prepared["output"]).parent / "prepared.json",
             "diagnostic prepared/attempt namespace differs")
-    check_sources(prepared["file_sha256"])
+    prepared_sources_checked(prepared)
     diagnostic_cleanup(receipt)
     raw_stdout, raw_stderr = file_bytes(receipt["stdout"]), file_bytes(receipt["stderr"])
     test = prepared["plan"]["test"]

@@ -237,7 +237,8 @@ def preflight_launch(plan_ref, owner_ref, ordinal, prepared_ref):
     required.update(str(root / name) for name in ("Cargo.toml", "Cargo.lock", "build.rs") if (root / name).is_file())
     require(required and required <= source["file_sha256"].keys(), "complete prospective Rust/Cargo source closure absent")
     check_sources(source["file_sha256"])
-    check_sources(prepared["file_sha256"])
+    from c2_controller_state_disk import prepared_sources_checked
+    prepared_sources_checked(prepared)
     for key in ("test_binary", "production_binary"):
         path = resolve(Path("/"), plan[key], absolute=True)
         payload(path, plan[key]["sha256"], path.stat().st_size)
