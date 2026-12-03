@@ -845,16 +845,17 @@ anchor default, threshold or original finite budget is authorized here.
 #### 8.11.1 Actual string-argument progress, not only decode-call priority
 
 The Qwen stream emitter previously waited for a whole `</parameter>` block
-before exposing its value. For request-schema-declared raw strings, generated
-text already has an unambiguous type and can be emitted as JSON-escaped string
-fragments without guessing a closing quote or re-parsing a speculative value.
+before exposing its value. For grammar-backed calls with request-schema-declared
+raw strings, generated text has an unambiguous type and can be emitted as
+JSON-escaped fragments without guessing a closing quote or speculative parsing.
 Retain a possible closing-tag prefix and exactly one possible wrapper newline;
 preserve every other value byte. Non-string and mixed/unknown schemas keep
-their complete-value conversion. Keep the complete function name in the first
+their complete-value conversion. Unconstrained Auto retains its existing
+conversion and fallback policy. Keep the complete function name in the first
 tool delta and validate the complete call at close. An unfinished string that
 has already streamed cannot be retracted or silently made into a completed call.
 
-Component proof comprises 20 emitter tests and an additional actual Axum SSE
+Component proof comprises 22 emitter/protocol tests, including an actual Axum SSE
 body regression. The latter holds native parameter completion until the body
 consumer receives the real string prefix, then checks mixed string/boolean/string
 arguments and the final `tool_calls` finish. This proves protocol progress, not

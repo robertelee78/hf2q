@@ -6397,6 +6397,7 @@ impl SlotStreamRouter {
                         registration.map(|registration| registration.family),
                         self.tool_index,
                         self.tool_argument_wire_kinds.clone(),
+                        self.policy,
                     ));
                 }
                 super::registry::ToolCallEvent::ToolCallText(text) => {
@@ -6413,6 +6414,7 @@ impl SlotStreamRouter {
                             registration.map(|registration| registration.family),
                             self.tool_index,
                             self.tool_argument_wire_kinds.clone(),
+                            self.policy,
                         )
                     });
                     emitter.finalize(
@@ -27853,6 +27855,7 @@ fn generate_stream_gemma4_once_slot_aware(
                                         reg.map(|r| r.family),
                                         *tc_index,
                                         tool_argument_wire_kinds.clone(),
+                                        tool_call_policy,
                                     ));
                                     // Wave 2.6 W-α5 Q2: arm grammar trigger.
                                     if let Some(rt) = grammar_runtime.as_mut() {
@@ -27872,6 +27875,7 @@ fn generate_stream_gemma4_once_slot_aware(
                                             reg.map(|r| r.family),
                                             *tc_index,
                                             tool_argument_wire_kinds.clone(),
+                                            tool_call_policy,
                                         )
                                     });
                                     em.finalize(
@@ -29488,6 +29492,7 @@ struct ToolCallStreamEmitter {
     scan_cursor: usize,
     /// An authoritative RawString can stream before its native closing tag.
     qwen_raw_string: Option<qwen35_tool_string_stream::RawStringProgress>,
+    stream_raw_strings: bool,
 }
 
 impl ToolCallStreamEmitter {
@@ -29496,13 +29501,14 @@ impl ToolCallStreamEmitter {
     /// fallback path so the close-buffered shape stays aligned when the
     /// streaming converter declines.
     fn new(family: Option<&'static str>, tc_index: usize) -> Self {
-        Self::new_with_wire_kinds(family, tc_index, None)
+        Self::new_with_wire_kinds(family, tc_index, None, ToolCallPolicy::Auto)
     }
 
     fn new_with_wire_kinds(
         family: Option<&'static str>,
         tc_index: usize,
         wire_kinds: Option<Arc<super::registry::ToolArgumentWireKinds>>,
+        policy: ToolCallPolicy,
     ) -> Self {
         let id = super::tool_call_id::next_tool_call_id();
         Self {
@@ -29517,6 +29523,7 @@ impl ToolCallStreamEmitter {
             kvs_emitted: 0,
             scan_cursor: 0,
             qwen_raw_string: None,
+            stream_raw_strings: policy.enforces_body_grammar(),
         }
     }
 
@@ -29698,8 +29705,9 @@ impl ToolCallStreamEmitter {
                 self.conversion_failed = true;
                 break;
             };
-            if self.wire_kinds.as_ref().and_then(|kinds| kinds.kind_for(function_name, key))
-                == Some(super::registry::ToolArgumentWireKind::RawString)
+            if self.stream_raw_strings
+                && self.wire_kinds.as_ref().and_then(|kinds| kinds.kind_for(function_name, key))
+                    == Some(super::registry::ToolArgumentWireKind::RawString)
             {
                 self.qwen_raw_string =
                     Some(qwen35_tool_string_stream::RawStringProgress::new(val_start));
@@ -31340,6 +31348,7 @@ fn generate_stream_once(
                         reg.map(|r| r.family),
                         *tc_index,
                         tool_argument_wire_kinds.clone(),
+                        tool_call_policy,
                     ));
                     // Wave 2.6 W-α5 Q2: entering a tool-call body — flip
                     // the grammar runtime's trigger so subsequent decode
@@ -31393,6 +31402,7 @@ fn generate_stream_once(
                             reg.map(|r| r.family),
                             *tc_index,
                             tool_argument_wire_kinds.clone(),
+                            tool_call_policy,
                         )
                     });
                     em.finalize(body_dump, reg, tool_call_policy, tc_index, saw_tc, events)?;
@@ -44731,7 +44741,8 @@ mod tool_call_stream_emitter_tests {
             let body = super::super::registry::qwen35_native_write_file_body_for_test(content);
             let (tx, mut rx) = mpsc::channel::<GenerationEvent>(64);
             let mut emitter =
-                ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds.clone()));
+                ToolCallStreamEmitter::new_with_wire_kinds(
+                    Some("qwen35"), 0, Some(kinds.clone()), ToolCallPolicy::Constrained);
             let mut streamed = String::new();
             for fragment in body.as_bytes().chunks(7) {
                 streamed.push_str(std::str::from_utf8(fragment).expect("ASCII fixture"));
@@ -44794,7 +44805,8 @@ mod tool_call_stream_emitter_tests {
         );
         let (tx, mut rx) = mpsc::channel::<GenerationEvent>(16);
         let mut emitter =
-            ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds.clone()));
+            ToolCallStreamEmitter::new_with_wire_kinds(
+                Some("qwen35"), 0, Some(kinds.clone()), ToolCallPolicy::Constrained);
         emitter
             .advance(body, &EventSink::new(&tx))
             .expect("incremental emit");
@@ -44856,7 +44868,8 @@ mod tool_call_stream_emitter_tests {
         let (continue_tx, continue_rx) = std::sync::mpsc::channel();
         let producer = tokio::task::spawn_blocking(move || {
             let mut emitter =
-                ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds));
+                ToolCallStreamEmitter::new_with_wire_kinds(
+                    Some("qwen35"), 0, Some(kinds), ToolCallPolicy::Constrained);
             let mut body = "<function=repo_call><parameter=value>\nSan Fra".to_string();
             emitter.advance(&body, &EventSink::new(&tx)).unwrap();
             // The producer cannot close the native parameter until the actual
@@ -44924,7 +44937,8 @@ mod tool_call_stream_emitter_tests {
     fn qwen_declared_string_streams_real_prefix_before_parameter_close() {
         let kinds = parameter_kinds(serde_json::json!({"type": "string"}));
         let (tx, mut rx) = mpsc::channel(32);
-        let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds.clone()));
+        let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(
+            Some("qwen35"), 0, Some(kinds.clone()), ToolCallPolicy::Constrained);
         let mut body = "<function=repo_call><parameter=value>\nSan Fra".to_string();
         emitter.advance(&body, &EventSink::new(&tx)).unwrap();
         let mut events = drain(&mut rx);
@@ -44954,7 +44968,8 @@ mod tool_call_stream_emitter_tests {
             "<", "</paramet", "x</paramX>", "file ends in newline\n"] {
             let body = format!("<function=repo_call><parameter=value>\n{value}\n</parameter></function>");
             let (tx, mut rx) = mpsc::channel(32);
-            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds.clone()));
+            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(
+                Some("qwen35"), 0, Some(kinds.clone()), ToolCallPolicy::Constrained);
             let mut prefix = String::new();
             let mut events = Vec::new();
             for character in body.chars() {
@@ -44982,7 +44997,8 @@ mod tool_call_stream_emitter_tests {
             serde_json::json!({"type": ["string", "boolean"]})] {
             let kinds = parameter_kinds(schema);
             let (tx, mut rx) = mpsc::channel(32);
-            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0, Some(kinds));
+            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(
+                Some("qwen35"), 0, Some(kinds), ToolCallPolicy::Constrained);
             let mut body = "<function=repo_call><parameter=value>true".to_string();
             emitter.advance(&body, &EventSink::new(&tx)).unwrap();
             let mut events = drain(&mut rx);
@@ -45001,10 +45017,10 @@ mod tool_call_stream_emitter_tests {
 
     #[test]
     fn qwen_incomplete_streamed_string_never_becomes_a_completed_call() {
-        for policy in [ToolCallPolicy::Constrained, ToolCallPolicy::Auto] {
+        for policy in [ToolCallPolicy::Constrained, ToolCallPolicy::AutoLazyGrammar] {
             let (tx, mut rx) = mpsc::channel(32);
-            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(Some("qwen35"), 0,
-                Some(parameter_kinds(serde_json::json!({"type": "string"}))));
+            let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(
+                Some("qwen35"), 0, Some(parameter_kinds(serde_json::json!({"type": "string"}))), policy);
             let body = "<function=repo_call><parameter=value>unfinished";
             emitter.advance(body, &EventSink::new(&tx)).unwrap();
             let mut index = 0;
@@ -45017,6 +45033,27 @@ mod tool_call_stream_emitter_tests {
             assert!(!saw_call);
             assert_eq!(index, 0);
         }
+    }
+
+    #[test]
+    fn qwen_unconstrained_string_keeps_complete_value_conversion() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut emitter = ToolCallStreamEmitter::new_with_wire_kinds(
+            Some("qwen35"), 0, Some(parameter_kinds(serde_json::json!({"type": "string"}))),
+            ToolCallPolicy::Auto);
+        let mut body = "<function=repo_call><parameter=value>unfinished".to_string();
+        emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+        let mut events = drain(&mut rx);
+        assert_eq!(rebuild_call(&events, 0).1, "{");
+        body.push_str("</parameter></function>");
+        emitter.advance(&body, &EventSink::new(&tx)).unwrap();
+        let mut index = 0;
+        let mut saw_call = false;
+        emitter.finalize(body, Some(&super::super::registry::QWEN35),
+            ToolCallPolicy::Auto, &mut index, &mut saw_call, &EventSink::new(&tx)).unwrap();
+        events.extend(drain(&mut rx));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&rebuild_call(&events, 0).1).unwrap(),
+            serde_json::json!({"value": "unfinished"}));
     }
 
     /// Unknown family — `advance` is a no-op (no `name_emitted`), and
