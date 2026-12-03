@@ -348,6 +348,11 @@ pub(in crate::serve::api) struct Qwen35AnchorStore {
 }
 
 impl Qwen35AnchorStore {
+    #[cfg(test)]
+    pub(in crate::serve::api) fn test_identity(&self) -> (u64, u64) {
+        (self.origin, self.epoch)
+    }
+
     pub(crate) fn include_carry_owners(
         &self, owners: &mut crate::inference::models::qwen35::carry_memory::CarryOwners,
     ) {

@@ -19838,6 +19838,10 @@ fn run_slot_aware_qwen35(
                 // policy's single cycle so newly ready lanes are not delayed
                 // behind extra cycles of the older decode set.
                 let prefill_first = qwen_joint_prefill.is_some_and(|policy| policy.prefill_first);
+                #[cfg(test)]
+                super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::mixed_begin(
+                    &guard, &slots, &retained_tokens, prefill, &decode_handles, prefill_first,
+                );
                 for decode_phase in [!prefill_first, prefill_first] {
                     let fatal = if decode_phase {
                         let started = (!prefill_first).then(Instant::now);
@@ -19875,6 +19879,12 @@ fn run_slot_aware_qwen35(
                                 &supervisor,
                             );
                             calls += 1;
+                            #[cfg(test)]
+                            if outcome.is_none() {
+                                super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::mixed_service(
+                                    &guard, &slots, &retained_tokens, prefill, calls as u32,
+                                );
+                            }
                             if outcome.is_some() {
                                 break;
                             }
@@ -19887,9 +19897,13 @@ fn run_slot_aware_qwen35(
                             decode_service_calls = calls,
                             "Qwen mixed decode service"
                         );
+                        #[cfg(test)]
+                        super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::mixed_end(
+                            &guard, &slots, &retained_tokens, prefill, calls as u32, outcome.is_none(),
+                        );
                         outcome
                     } else {
-                        advance_qwen35_prefill_step(
+                        let outcome = advance_qwen35_prefill_step(
                             &mut guard,
                             &mut scheduler,
                             &mut slots,
@@ -19904,7 +19918,12 @@ fn run_slot_aware_qwen35(
                             qwen_joint_prefill.map(|policy| (policy.decode_rows, policy.join)),
                             kv_bytes_per_token,
                             &supervisor,
-                        )
+                        );
+                        #[cfg(test)]
+                        super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::prefill_after(
+                            &guard, &slots, &retained_tokens, prefill, outcome.is_none(),
+                        );
+                        outcome
                     };
                     if let Some(fatal) = fatal {
                         fail_qwen35_worker_after_gpu_fatal(
@@ -20204,6 +20223,14 @@ fn admit_qwen35_slot(
                 )
                 .map(|anchor| anchor.id)
                 .expect("anchor preference matched a committed Qwen prompt anchor");
+            #[cfg(test)]
+            {
+                let selected = prompt_anchors[slot_idx].anchor(anchor_id)
+                    .expect("selected prompt anchor remains present before restore");
+                super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::restore_before(
+                    guard, slots, retained_tokens, handle, &params, selected,
+                );
+            }
             let restore = super::engine_qwen35::anchor_store::restore_committed_anchor(
                 guard.kv.as_mut().expect("kv Some during loop"),
                 handle.slot_id, &mut prompt_anchors[slot_idx], anchor_id, supervisor,
@@ -20249,6 +20276,10 @@ fn admit_qwen35_slot(
             super::engine_qwen35::anchor_exactness_tests::fresh_http::anchor_restored(
                 guard.kv.as_ref().expect("kv Some after checked anchor restoration"),
                 handle.slot_id, anchor, &params,
+            );
+            #[cfg(test)]
+            super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::restore_after(
+                guard, slots, retained_tokens, handle, &params, anchor,
             );
             tracing::info!(
                 slot = handle.slot_id.0,
@@ -20972,6 +21003,10 @@ fn settle_qwen35_prefill_advance(
                     guard.kv.as_ref().expect("kv Some after checked prefill"),
                     handle.slot_id, &checkpoint.kv, &checkpoint.prompt_tokens,
                 );
+                #[cfg(test)]
+                super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::anchor_created(
+                    guard, slots, retained_tokens, handle, &checkpoint.kv, &checkpoint.prompt_tokens,
+                );
                 install_qwen35_stable_prompt_checkpoint(handle, prompt_anchors, checkpoint);
             }
             if reply.client_closed() {
@@ -21022,6 +21057,10 @@ fn settle_qwen35_prefill_advance(
                 super::engine_qwen35::anchor_exactness_tests::fresh_http::anchor_created(
                     guard.kv.as_ref().expect("kv Some after checked prefill"),
                     handle.slot_id, &checkpoint.kv, &checkpoint.prompt_tokens,
+                );
+                #[cfg(test)]
+                super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::anchor_created(
+                    guard, slots, retained_tokens, handle, &checkpoint.kv, &checkpoint.prompt_tokens,
                 );
                 install_qwen35_stable_prompt_checkpoint(handle, prompt_anchors, checkpoint);
             }
@@ -21950,6 +21989,10 @@ fn settle_qwen35_decode_lane(
         };
         #[cfg(test)]
         let c2_completed_tokens = (!client_dropped).then(|| state.c2_generated_tokens().to_vec());
+        #[cfg(test)]
+        super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::settlement_before(
+            guard, slots, retained_tokens, prompt_anchors, handle, &cache_params, !client_dropped,
+        );
         let gr = state.finish(guard.model, registration);
         if !client_dropped && gr.is_ok() {
             if let Err(error) = prompt_anchors[slot_idx].commit(qwen35_operator_request_id(handle))
@@ -21968,6 +22011,10 @@ fn settle_qwen35_decode_lane(
         } else {
             prompt_anchors[slot_idx].discard_pending(qwen35_operator_request_id(handle));
         }
+        #[cfg(test)]
+        super::engine_qwen35::anchor_exactness_tests::fresh_http::controller_state::settlement_after(
+            guard, slots, retained_tokens, prompt_anchors, handle, &cache_params, !client_dropped && gr.is_ok(),
+        );
         super::engine_supervisor::qwen_pool_request_observation(
             handle.slot_id.0 as usize,
             handle.generation,

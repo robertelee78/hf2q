@@ -246,6 +246,7 @@ Acceptance:
 
 
 - Mixed decode-service correction (2026-12-03, under qualification): decode-first Qwen mixed steps service at most four existing decode calls, with a 250 ms check between calls, before the unchanged pending prefill. Prefill-first remains one call; the 2K quantum and native arithmetic are unchanged. Actual task/calibration smokes do not qualify the changed controller's numerical/state composition or reset the failed append campaign. All acceptance gates above remain mandatory; see [C2 design §8.11](../research/adr063-c2-design.md#811-mixed-decode-service-correction-under-qualification-2026-12-03).
+- Current-controller state observations use the test-only custody bridge in [C2 design §8.12](../research/adr063-c2-design.md#812-test-only-production-controller-state-custody), not a relabeled fixture matrix. Exactly two nonretrying diagnostic roles retain their own preflight-spent claims and independent actual Native9 launch/cleanup joins. The subsequent append supervisor's editor-build contention invalidated that campaign without a statistical verdict; no issued ordinal is refunded and no original gate or threshold changes.
 
 Repository ownership: hf2q owns Qwen model/cache integration and anchor selection; consume published mlx-native operations. Any required state-copy or storage primitive is implemented and parity-tested in mlx-native before a pinned hf2q integration.
 

@@ -1314,6 +1314,26 @@ impl HybridKvSlotAnchor {
         Ok(invalid)
     }
 
+    /// CPU-only checkpoint geometry for registering observation extents before
+    /// mapping the retained image. Cursor storage is borrowed, not copied.
+    #[cfg(test)]
+    pub(crate) fn test_geometry(&self) -> (usize, u64, u32, &[u32], Option<u32>) {
+        (
+            self.prompt_len,
+            self.state_generation,
+            self.graft_len,
+            &self.full_attn_current_len,
+            self.mtp_current_len,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_image_words(&self) -> Vec<u32> {
+        self.linear_image
+            .as_ref()
+            .map_or_else(Vec::new, LaAnchorImage::words)
+    }
+
     /// Everything the checkpoint holds, for bitwise comparison in tests.
     #[cfg(test)]
     pub(crate) fn test_words(&self) -> (usize, u64, u32, Vec<u32>, Option<u32>, Vec<u32>) {
@@ -1323,9 +1343,7 @@ impl HybridKvSlotAnchor {
             self.graft_len,
             self.full_attn_current_len.clone(),
             self.mtp_current_len,
-            self.linear_image
-                .as_ref()
-                .map_or_else(Vec::new, LaAnchorImage::words),
+            self.test_image_words(),
         )
     }
 }

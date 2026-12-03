@@ -822,6 +822,13 @@ corpus after normalizing only tool-call identifiers. Actual mixed events
 numbered 50 and 52, each with four service calls; no prefill-first activation
 was observed. Both calibration ordinals are spent, with no retry.
 
+The subsequent current-source append supervisor stopped `Invalid`,
+nonresumable, at `n4-009-b04-A`: an automatic editor-triggered Cargo check
+competed with measurement. Three complete blocks did not reach the registered
+five-block minimum. Preserve every issued ordinal and the unpaired observation;
+do not resume, refund, pool or report a statistical pass or metric failure.
+Rust editing and its automatic checks now require an exclusive build lease.
+
 These observations are not current numerical, paired-quality, statistical or
 whole-C2 qualification. The unchanged 148-case fixture dispatcher bypasses the
 production mixed branch: retain its original component identities and finish
@@ -832,6 +839,45 @@ performance gates remain required. Independently registered references may
 retain their original identities; a selected-cell replay alone cannot supply
 the complete required union. No new Native feature, numerical tolerance,
 anchor default, threshold or original finite budget is authorized here.
+
+### 8.12 Test-only production-controller state custody
+
+The fixture dispatcher remains a component proof, not a substitute for observing
+the actual controller. Opt-in test-executable hooks follow real checkpoint
+creation, selected-anchor restore, each complete successful mixed decode service,
+the pending prefill and both sides of the real Settlement/publication boundary.
+Capture the actual retained-token ledger, native owners and scheduler generations;
+generation zero is a valid initial scheduler generation, not a missing owner.
+Saved checkpoint state, selected state and all peer slots retain separate roles.
+
+Derive the complete state layout and aggregate readback/live-RAM/disk charges
+before borrowed CPU mapping. Read only after the original checked Native work
+has completed: an empty newly submitted encoder cannot fence an active owner.
+Keep strict Q1 stores and fail closed on missing events, incorrect extents,
+owner/publication mismatches or quota exhaustion. Do not add a Native feature,
+change forward arithmetic or infer a ledger from a saved prompt.
+
+The operator launcher binds a closed owner decision and prospective one-case
+plan to exactly two roles: footprint calibration, then matched cap. An exclusive
+0600 claim is flushed and fsynced before native/host preflight; failure spends
+that ordinal permanently. The existing Native9 outer must independently bind
+the entire actual claim-controller argv, source closure, root and cleanup.
+Model-free process regressions prove launch-control behavior only. Actual
+current-image runtime, source-layout review, diagnostic admission and original
+reference joins remain mandatory; none is supplied by a schema or success flag.
+All original matrix, C23 and append-campaign budgets remain spent as recorded.
+
+Use the physical Python interpreter in the direct outer argv. A genuine
+model-free process control exposed macOS's launcher re-executing Python with
+another `argv[0]`; retain that failed receipt and exact source. The launcher
+now refuses an outer/actual argv mismatch after spending its claim and before
+native preflight, rather than normalizing the discrepancy.
+
+Component verification comprises an optimized locked cfg(test) build with 68
+scheduler tests, 20 strict-store corruption/custody tests, the actual CLI's
+missing-context refusal, and all four real-process claim controls beneath the
+unchanged Native9 supervisor with empty/reaped cleanup. These model-free
+results do not establish a current-image model/state or whole-C2 pass.
 
 ## 9. Risks and non-goals
 
