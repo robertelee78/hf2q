@@ -17880,6 +17880,11 @@ const QWEN35_SLOT_PREFILL_CHUNK_TOKENS: u32 = 2_048;
 /// retain the 2K fairness/safety quantum.
 const QWEN35_SINGLE_SLOT_PREFILL_CHUNK_CEILING: u32 = 4_096;
 
+// Keep prefill partitions intact while bounding their interference with decode.
+// The service budget is checked between complete transactions, not mid-GPU work.
+const QWEN35_MIXED_DECODE_MAX_CYCLES: usize = 4;
+const QWEN35_MIXED_DECODE_SERVICE_BUDGET: Duration = Duration::from_millis(250);
+
 /// The most rows one prompt-prefill transaction of a SlotAware Qwen worker
 /// carries: a pure function of the slot count (a phase-trace diagnostic may
 /// select another quantum; no served profile does). Memory admission sizes
@@ -19825,32 +19830,64 @@ fn run_slot_aware_qwen35(
             SchedulerStep::Mixed {
                 prefill,
                 n_prefill_tokens,
-                decode_handles,
+                mut decode_handles,
             } => {
-                // Without the joint prefill policy, existing streams run
-                // before one bounded cold transaction. With it
-                // (`Qwen35JointPrefillPolicy::prefill_first`) the transaction
-                // runs first: a decoding slot's cycles and the transactions
-                // alternate either way, so its largest gap between tokens
-                // is one transaction plus one cycle in both orders, and the
-                // waiting request no longer spends a decode cycle of time
-                // to first token behind streams that lose nothing by it.
+                // A semantic fragment can need several decode tokens. Service
+                // a bounded burst before the pending, unchanged prefill chunk;
+                // smaller chunks can change logit bits. Keep the prefill-first
+                // policy's single cycle so newly ready lanes are not delayed
+                // behind extra cycles of the older decode set.
                 let prefill_first = qwen_joint_prefill.is_some_and(|policy| policy.prefill_first);
                 for decode_phase in [!prefill_first, prefill_first] {
                     let fatal = if decode_phase {
-                        decode_batch_qwen35(
-                            &mut guard,
-                            &mut scheduler,
-                            &mut slots,
-                            &mut retained_tokens,
-                            &mut prompt_caches,
-                            &mut prompt_anchors,
-                            registration.as_ref(),
-                            &decode_handles,
-                            kv_bytes_per_token,
-                            qwen_joint_decode,
-                            &supervisor,
-                        )
+                        let started = (!prefill_first).then(Instant::now);
+                        let mut outcome = None;
+                        let mut calls = 0;
+                        while calls < QWEN35_MIXED_DECODE_MAX_CYCLES {
+                            if calls > 0 {
+                                let Some(started) = started else {
+                                    break;
+                                };
+                                // A successful cycle fully settles every lane:
+                                // completed/cancelled slots are now empty. Keep
+                                // other malformed states for the existing fatal
+                                // handle/phase checks, rather than hiding them.
+                                decode_handles.retain(|handle| {
+                                    !matches!(slots.get(handle.slot_id.0 as usize), Some(None))
+                                });
+                                if decode_handles.is_empty()
+                                    || started.elapsed() >= QWEN35_MIXED_DECODE_SERVICE_BUDGET
+                                {
+                                    break;
+                                }
+                            }
+                            outcome = decode_batch_qwen35(
+                                &mut guard,
+                                &mut scheduler,
+                                &mut slots,
+                                &mut retained_tokens,
+                                &mut prompt_caches,
+                                &mut prompt_anchors,
+                                registration.as_ref(),
+                                &decode_handles,
+                                kv_bytes_per_token,
+                                qwen_joint_decode,
+                                &supervisor,
+                            );
+                            calls += 1;
+                            if outcome.is_some() {
+                                break;
+                            }
+                        }
+                        tracing::debug!(
+                            target: "hf2q::serve::api::engine_qwen35::progress",
+                            prefill_slot = prefill.slot_id.0,
+                            prefill_generation = prefill.generation,
+                            prefill_first,
+                            decode_service_calls = calls,
+                            "Qwen mixed decode service"
+                        );
+                        outcome
                     } else {
                         advance_qwen35_prefill_step(
                             &mut guard,
