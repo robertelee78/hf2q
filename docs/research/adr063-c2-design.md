@@ -905,6 +905,16 @@ neither owner can substitute for the other or authorize reference recapture.
 Retained discovery charges every `proof-run-*` directory, including failed and
 current CPU proof trees, rather than only enumerated historical versions.
 
+Formal diagnostic admission must independently authenticate the production
+predecessor's mounted-disk request, contract and source closure. Derive APFS,
+image-inode and physical backing-SSD custody from that contract and its captured
+kernel topology, not private producer execution or the review host's filesystem.
+Require complete canonical hash-chained journals joined one-to-one to baseline,
+prelaunch, runtime, terminal and publication observations, plus both postreceipt
+observations. Recompute independent filesystem floors, remaining-output reserves
+and all retained/current/pending/log byte charges; a missing matched raw log,
+missing sample or changed custody is a refusal, not a metadata-only pass.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

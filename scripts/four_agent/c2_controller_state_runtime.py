@@ -89,13 +89,6 @@ def retained_disk_checked(prepared, current):
     policy, allocation = prepared["policy"], prepared["allocation"]
     require(total + allocation["disk_upper_bytes"] <= min(843671408455, policy["paired_disk_working_limit_bytes"]),
             "aggregate retained+transient raw logical disk ceiling breached")
-    # Recheck actual filesystem free reserves without relabelling them RAM.
-    import os
-    internal, external = os.statvfs("/private/tmp"), os.statvfs(current)
-    require(internal.f_bavail * internal.f_frsize >= allocation["internal_free_floor_bytes"]
-            and external.f_bavail * external.f_frsize >= allocation["output_free_floor_bytes"]
-            + max(0, allocation["disk_upper_bytes"] - logical_disk(current)),
-            "actual independent filesystem free floor/reservation breached")
 
 
 def reaction_checked(receipt, prepared, series):
@@ -257,6 +250,8 @@ def measured_attempt(receipt, prepared):
     measured_disk = logical_disk(root)
     # Postreceipt metadata is charged, never refunded or mistaken for RAM.
     disk(max(measured_disk, receipt["terminal_owned_output_bytes"]))
+    from c2_controller_state_disk import mounted_attempt
+    mounted_attempt(receipt, prepared, series, measured_disk)
     retained_disk_checked(prepared, root)
     reaction_checked(receipt, prepared, series)
     return peak, rss, charge
