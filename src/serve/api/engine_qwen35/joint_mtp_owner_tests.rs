@@ -55,6 +55,11 @@ fn serving_mtp_draft_checks_shared_producer_and_cache_owners_before_observation(
         // with a later successful original head; one all-completed control.
         for case in 0..5 {
             let mut qwen = qwen(padded_policy(), &[], true);
+            // The synthetic model moved while being wrapped; establish its
+            // address-keyed device ownership before allocating the TQ cache.
+            qwen.model
+                .ensure_gpu_cache_primed()
+                .expect("prime GPU cache at the serving fixture's final address");
             let plan = LanePlan {
                 slot: 0, prompt: vec![1, 2, 3], max_tokens: 8,
                 penalty: false, mtp: true, join_turn: 0,
