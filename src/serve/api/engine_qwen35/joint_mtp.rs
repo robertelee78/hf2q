@@ -423,7 +423,7 @@ impl Qwen35LoadedModel {
             .as_ref()
             .context("Qwen joint MTP draft weights missing")?;
         let lease = supervisor.arm("Qwen35 joint MTP draft", QWEN35_WORKER_TRANSACTION_TIMEOUT)?;
-        let drafted = self.model.with_gpu_cache_mut(|device, registry| {
+        let draft = || self.model.with_gpu_cache_mut(|device, registry| {
             let mut drafts = vec![Vec::with_capacity(max_depth); lanes.len()];
             let mut hidden: Vec<Option<MlxBuffer>> = vec![None; lanes.len()];
             let mut tokens = lanes.iter().map(|lane| lane.token).collect::<Vec<_>>();
@@ -465,6 +465,13 @@ impl Qwen35LoadedModel {
             }
             Ok(drafts)
         });
+        #[cfg(test)]
+        let drafted = crate::inference::models::qwen35::mtp::MtpWeights::with_checked_draft_commands(draft);
+        #[cfg(not(test))]
+        let drafted = {
+            let mut draft = draft;
+            draft()
+        };
         let supervision = lease.finish();
         let mut restore = Ok(());
         for lane in lanes {

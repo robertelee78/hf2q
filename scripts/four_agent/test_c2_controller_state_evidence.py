@@ -335,7 +335,8 @@ class CompleteControllerIntegrity(ControllerEvidenceFixture):
             self.consume()
 
 
-def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driver_ref, claim_controller_ref):
+def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driver_ref, claim_controller_ref,
+                           reference_lane_count=4, selected_lane=0):
     """Return (plan_ref, owner_ref, [cal_prepared_ref, matched_prepared_ref]).
 
     SYNTHETIC CPU CONTROL METADATA ONLY. The binary files are deliberately
@@ -386,7 +387,7 @@ def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driv
         lanes=[dict(lane=lane, summary=opaque, turns=[]) for lane in range(4)],
         origin_inventory=inventory_ref, origin="synthetic-cpu-control-not-original-qualification"))
     lanes = []
-    for lane in range(4):
+    for lane in range(reference_lane_count):
         observations = [put(f"synthetic-original/lane-{lane}-turn-{turn}.json",
                             {"prepared": {"prompt": [7, 8, 9]}, "synthetic_cpu_only": True})
                         for turn in range(2)]
@@ -416,17 +417,17 @@ def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driv
     plan = dict(schema=PREFIX + "one-case-plan.v1", source_commit=identity["source_commit"],
         identity=identity, test_binary=test_binary, production_binary=production_binary,
         source_manifest=source_manifest, registration=registration, inputs=inputs,
-        creation_cell=[0, 0], restore_cell=[0, 1], checkpoint_prefix=prefix, limits=limits,
+        creation_cell=[selected_lane, 0], restore_cell=[selected_lane, 1], checkpoint_prefix=prefix, limits=limits,
         roles=roles, max_model_starts=2, retries=0, preserved_spent_budgets=preserved)
     plan_ref = put("synthetic-plan.json", plan)
     owner_ref = put("synthetic-owner.json", dict(schema=PREFIX + "owner-decision.v1", approved=True,
         work_key="robertelee78/hf2q:ADR-063:C2", purpose="production-mixed-state-composition",
         authorization_reference=instruction, prospective_plan=plan_ref, identity=identity,
-        registration=registration, inputs=inputs, creation_cell=[0, 0], restore_cell=[0, 1],
+        registration=registration, inputs=inputs, creation_cell=[selected_lane, 0], restore_cell=[selected_lane, 1],
         max_model_starts=2, retries=0, roles=["footprint-calibration", "matched-cap"]))
     controller_config = put("synthetic-controller-config.json", dict(schema=PREFIX + "config.v1",
         execution_approved=True, owner_decision=owner_ref, registration=registration, identity=identity,
-        creation_cell=[0, 0], restore_cell=[0, 1], checkpoint_prefix=prefix, limits=limits))
+        creation_cell=[selected_lane, 0], restore_cell=[selected_lane, 1], checkpoint_prefix=prefix, limits=limits))
     prepared_refs = []
     for role in roles:
         base = Path(role["prepared_path"]).parent
@@ -434,7 +435,7 @@ def make_authority_fixture(root, *, native_outer_ref, inventory_ref, native_driv
             mode="replay", owner_decision=owner_ref, family="Qwen38", identity=identity,
             acquisition=dict(composition=opaque, independent_review=opaque),
             model=str(root / "NO-MODEL-WEIGHTS" / "not-present.gguf"), output=str(Path(role["output"]) / "output"),
-            port=12345, server_argv=[], inputs=inputs, registration=registration, selected_cell=[0, 1],
+            port=12345, server_argv=[], inputs=inputs, registration=registration, selected_cell=[selected_lane, 1],
             arm="resumed", keep=4, route="Off", expected=None, payload_limit=1_000_000,
             ready_timeout_seconds=1, localization=None, controller_state=controller_config)
         packet_ref = put(str((base / "packet.json").relative_to(root)), packet)

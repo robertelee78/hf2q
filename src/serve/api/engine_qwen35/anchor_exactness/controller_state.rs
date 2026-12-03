@@ -366,6 +366,15 @@ fn measured_controller_files(root: &Path) -> Result<u64> {
     }
     visit(root,&mut std::collections::BTreeSet::new())
 }
+fn create_child_store(child:&Child,identity:&Identity,acquisition:&acquisition::Acquisition,disk_limit:u64)
+    ->Result<(Store,acquisition::Acquisition)> {
+    fs::create_dir_all(child.root.parent().context("child parent")?)?;
+    let store=Store::new(&child.root,identity.clone(),"C2-production-Mixed-controller-state-component-only".into(),
+        child.expected.clone(),disk_limit,child.expected.len()).map_err(anyhow::Error::msg)?;
+    let bound=acquisition.clone().for_store_root(&child.root)?;
+    Ok((store,bound))
+}
+
 pub(super) fn complete(run:&mut Run)->Result<()> {
     let Some(mut c)=run.controller_state.take() else {return Ok(())};
     let result=(||->Result<()> {
@@ -391,8 +400,7 @@ pub(super) fn complete(run:&mut Run)->Result<()> {
             let ordinal=event.value["ordinal"].as_u64().context("ordinal")?;
             let mut children=Vec::new();
             for child in &event.children {
-                fs::create_dir_all(child.root.parent().context("child parent")?)?;
-                let bound=acquisition.clone().for_store_root(&child.root)?;
+                let (mut store,bound)=create_child_store(child,&run.packet.identity,acquisition,c.config.limits.disk_bytes)?;
                 let plan=serde_json::json!({"schema":"hf2q.c2.controller-state-plan.v1","identity":run.packet.identity,
                     "scope_acquisition":bound,"registration":c.config.registration,"event_ordinal":ordinal,
                     "kind":event.value["kind"],"service_ordinal":event.value["service_ordinal"],"slot":child.slot,"role":child.role,
@@ -400,7 +408,6 @@ pub(super) fn complete(run:&mut Run)->Result<()> {
                     "ledger_source":if child.role=="ActualCache" {"engine.retained_tokens"} else {"saved_anchor_prefix"},
                     "actual_ledger_at_capture":child.actual.as_ref().unwrap_or(&child.ledger)});
                 ensure!(serde_json::to_vec(&plan)?.len() as u64 <= crate::adr063_invariance::store::METADATA_BYTES, "controller plan metadata extent exceeded");
-                let mut store=Store::new(&child.root,run.packet.identity.clone(),"C2-production-Mixed-controller-state-component-only".into(),child.expected.clone(),c.config.limits.disk_bytes,child.expected.len()).map_err(anyhow::Error::msg)?;
                 store.bind_acquisition(bound).map_err(anyhow::Error::msg)?;
                 state_layout::capture(&mut store,&child.layout,&child.state,&child.ledger,&format!("controller/slot{}",child.slot),0)?;
                 store.finish().map_err(anyhow::Error::msg)?;
@@ -430,3 +437,6 @@ pub(super) fn complete(run:&mut Run)->Result<()> {
         Ok(())
     })(); run.controller_state=Some(c); result
 }
+
+#[path = "controller_state_controls.rs"]
+mod controls;

@@ -904,3 +904,6 @@ fn qwen38_joint_verify_diagnostic_grid() {
     .unwrap_or_else(|error| panic!("write {}: {error}", output_path.display()));
     eprintln!("wrote {}", output_path.display());
 }
+
+#[path = "joint_mtp_owner_tests.rs"]
+mod owner_tests;

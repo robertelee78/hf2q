@@ -1223,6 +1223,8 @@ pub fn build_dense_ffn_layer_gpu(
             .context("complete source-teacher dense FFN")?;
     } else if seq_len == 1 {
         enc.commit();
+        #[cfg(test)]
+        super::encoder_stage::retain_submitted(enc, "layer.dense_ffn.wrapper");
     } else {
         enc.commit_and_wait().context("commit dense swiglu")?;
     }
@@ -1280,6 +1282,8 @@ pub fn build_dense_ffn_layer_gpu_q(
         build_dense_ffn_layer_gpu_q_into(&mut enc, device, registry, x, weights, add_residual)?;
     if seq_len == 1 {
         enc.commit();
+        #[cfg(test)]
+        super::encoder_stage::retain_submitted(enc, "layer.dense_ffn_q.wrapper");
     } else {
         enc.commit_and_wait().context("commit dense_q swiglu")?;
     }
@@ -2955,6 +2959,8 @@ pub fn build_moe_ffn_layer_gpu_q(
     let seq_len = (x.element_count() / shape.hidden_size as usize) as u32;
     if seq_len == 1 {
         enc.commit();
+        #[cfg(test)]
+        super::encoder_stage::retain_submitted(enc, "layer.moe_ffn_q.wrapper");
     } else {
         enc.commit_and_wait().context("commit moe_ffn_q")?;
     }

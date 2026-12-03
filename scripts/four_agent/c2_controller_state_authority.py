@@ -257,8 +257,11 @@ def preflight_launch(plan_ref, owner_ref, ordinal, prepared_ref):
             and capture["whole_c2_pass"] is False, "not original immutable independently registered reference")
     prefix = tokens(authority(plan["checkpoint_prefix"]), "independent prospective checkpoint prefix")
     require(prefix, "independent prospective checkpoint prefix empty")
+    lanes = capture.get("lanes")
+    require(type(lanes) is list and len(lanes) == 4,
+            "complete original four-lane reference inventory required")
     for lane, turn in (plan["creation_cell"], plan["restore_cell"]):
-        entry = capture["lanes"][lane]
+        entry = lanes[lane]
         require(entry["lane"] == lane and turn < len(entry["observations"]), "original prospective cell outside registration")
         observation = authority(entry["observations"][turn])
         require(observation["prepared"]["prompt"][:len(prefix)] == prefix, "prospective checkpoint prefix differs from original registered prompt")

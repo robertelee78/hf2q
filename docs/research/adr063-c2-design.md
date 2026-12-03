@@ -879,6 +879,22 @@ missing-context refusal, and all four real-process claim controls beneath the
 unchanged Native9 supervisor with empty/reaped cleanup. These model-free
 results do not establish a current-image model/state or whole-C2 pass.
 
+Subsequent independent source review rejected the initial bridge: narrowing an
+acquisition preceded creation of its child store, and a successful separate
+output head did not establish the status of earlier target/MTP commands.
+The store ordering is corrected and an actual CPU payload/acquisition round
+trip passes. Test-image target and draft paths retain and check their original
+asynchronous owners, including serving shared-embedding producers, before CPU
+views and success returns. Nested entries check their inherited owners first.
+This reuses hf2q's existing submitted-command collector; production submission,
+Native APIs, numerical arithmetic and prefill partitions remain unchanged.
+Real-Metal fault-propagation regressions and current-model capture still need
+their own observed results; this source correction supplies neither verdict.
+
+The closed authority reader also rejects an incomplete four-lane reference
+before indexing it. A genuine Native9-owned process regression verifies the
+structured refusal without entering the driver or spending a model role.
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

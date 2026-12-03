@@ -2944,6 +2944,8 @@ pub fn build_delta_net_layer(
                 .context("complete source-teacher Delta decode")?;
         } else {
             enc.commit_labeled("layer.delta_net.ops1-9");
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(enc, "layer.delta_net.ops1-9");
         }
         output
     } else {

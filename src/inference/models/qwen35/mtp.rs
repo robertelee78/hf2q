@@ -30,6 +30,8 @@ use super::kv_cache::HybridKvCache;
 use super::Qwen35Config;
 use crate::serve::forward_mlx_shared::MlxQWeight;
 use mlx_native::ops::fused_norm_add::dispatch_fused_residual_norm_f32;
+#[cfg(test)]
+pub(crate) use super::encoder_stage::FailSubmitted;
 
 pub use super::mtp_weights_load::{
     load_mtp_weights_if_present, load_mtp_weights_if_present_with_shared_head,
@@ -148,6 +150,18 @@ pub struct MtpDraftLane<'a> {
 }
 
 impl MtpWeights {
+    /// Test-image custody for a serving draft's shared embedding producer.
+    /// Drain the inherited scope before replacing it; check all local owners
+    /// on either Result before the serving caller may restore or observe state.
+    #[cfg(test)]
+    pub(crate) fn with_checked_draft_commands<R>(run: impl FnOnce() -> Result<R>) -> Result<R> {
+        super::encoder_stage::settle_submitted().context("MTP inherited original command drain")?;
+        let _submitted = super::encoder_stage::SubmittedCommands::open(true);
+        let encoded = run();
+        super::encoder_stage::settle_submitted().context("MTP serving draft original command drain")?;
+        encoded
+    }
+
     pub fn len(&self) -> usize {
         self.loaded_tensor_names.len()
     }
@@ -282,6 +296,11 @@ impl MtpWeights {
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP inherited original command drain")?;
+        #[cfg(test)]
+        let _submitted = super::encoder_stage::SubmittedCommands::open(true);
+        let encoded = (|| -> Result<(MlxBuffer, MlxBuffer)> {
         let embed = self.embeddings_for_tokens(&[token], shared_embed_t, device, registry)?;
         self.forward_draft_with_hidden(
             prev_hidden,
@@ -293,6 +312,10 @@ impl MtpWeights {
             registry,
             cfg,
         )
+        })();
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP draft original command drain")?;
+        encoded
     }
 
     /// Greedy artifact-aware draft entry point for the server hot path.
@@ -315,6 +338,11 @@ impl MtpWeights {
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
     ) -> Result<(u32, MlxBuffer)> {
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP inherited original command drain")?;
+        #[cfg(test)]
+        let _submitted = super::encoder_stage::SubmittedCommands::open(true);
+        let encoded = (|| -> Result<(u32, MlxBuffer)> {
         let embed = self.embeddings_for_tokens(&[token], shared_embed_t, device, registry)?;
         let body = self.forward_draft_body(
             prev_hidden,
@@ -331,6 +359,10 @@ impl MtpWeights {
             self.forward_shared_head_greedy(&body.hidden, device, registry, cfg.rms_norm_eps)?;
         self.report_draft_profile(&body, head_started.elapsed().as_secs_f64() * 1000.0);
         Ok((drafts[0], nextn_hidden))
+        })();
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP draft original command drain")?;
+        encoded
     }
 
     /// One greedy MTP draft step for several slots in one forward (joint
@@ -358,6 +390,11 @@ impl MtpWeights {
         cfg: &Qwen35Config,
         projection: JointProjectionKernel,
     ) -> Result<Vec<(u32, MlxBuffer)>> {
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP inherited original command drain")?;
+        #[cfg(test)]
+        let _submitted = super::encoder_stage::SubmittedCommands::open(true);
+        let encoded = (|| -> Result<Vec<(u32, MlxBuffer)>> {
         ensure!(!lanes.is_empty(), "MTP batched draft needs a lane");
         let rows = lanes.len();
         let hs = self.hidden_size as usize;
@@ -399,6 +436,8 @@ impl MtpWeights {
                 .with_context(|| format!("MTP pack prev hidden row {row}"))?;
             }
             enc.commit();
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(enc, "mtp.draft.pack_prev_hidden");
         }
         let mut positions = vec![0_i32; 4 * rows];
         for axis in 0..4 {
@@ -435,6 +474,10 @@ impl MtpWeights {
                 ))
             })
             .collect()
+        })();
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP draft original command drain")?;
+        encoded
     }
 
     /// Attention of the batched draft step: Q/K/V, norms and IMROPE over
@@ -653,6 +696,8 @@ impl MtpWeights {
             h,
         )?;
         enc.commit();
+        #[cfg(test)]
+        super::encoder_stage::retain_submitted(enc, "mtp.draft.batched_attention");
         Ok(out)
     }
 
@@ -673,6 +718,11 @@ impl MtpWeights {
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP inherited original command drain")?;
+        #[cfg(test)]
+        let _submitted = super::encoder_stage::SubmittedCommands::open(true);
+        let encoded = (|| -> Result<(MlxBuffer, MlxBuffer)> {
         let body = self.forward_draft_body(
             prev_hidden,
             embed_t,
@@ -688,6 +738,10 @@ impl MtpWeights {
             self.forward_shared_head(&body.hidden, device, registry, cfg.rms_norm_eps)?;
         self.report_draft_profile(&body, head_started.elapsed().as_secs_f64() * 1000.0);
         Ok((logits, nextn_hidden))
+        })();
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP draft original command drain")?;
+        encoded
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -744,6 +798,9 @@ impl MtpWeights {
                 .command_encoder()
                 .map(crate::inference::native_observation::encoder)
                 .context("MTP profile sync 1")?;
+            #[cfg(test)]
+            enc.commit_and_wait().context("MTP checked profile sync 1")?;
+            #[cfg(not(test))]
             enc.commit_and_wait().ok();
         }
         let t_proj = t0.elapsed().as_secs_f64() * 1000.0;
@@ -757,6 +814,9 @@ impl MtpWeights {
                 .command_encoder()
                 .map(crate::inference::native_observation::encoder)
                 .context("MTP profile sync 2")?;
+            #[cfg(test)]
+            enc.commit_and_wait().context("MTP checked profile sync 2")?;
+            #[cfg(not(test))]
             enc.commit_and_wait().ok();
         }
         let t_attn = t1.elapsed().as_secs_f64() * 1000.0;
@@ -768,6 +828,9 @@ impl MtpWeights {
                 .command_encoder()
                 .map(crate::inference::native_observation::encoder)
                 .context("MTP profile sync 3")?;
+            #[cfg(test)]
+            enc.commit_and_wait().context("MTP checked profile sync 3")?;
+            #[cfg(not(test))]
             enc.commit_and_wait().ok();
         }
         let t_ffn = t2.elapsed().as_secs_f64() * 1000.0;
@@ -1305,6 +1368,8 @@ impl MtpWeights {
                     .context("profile MTP draft attention projections")?;
             } else {
                 enc.commit();
+                #[cfg(test)]
+                super::encoder_stage::retain_submitted(enc, "mtp.draft.attention_projections");
             }
             (q_rope, k_rope, v_flat, gate_flat)
         };
@@ -1368,6 +1433,8 @@ impl MtpWeights {
                 .context("profile MTP draft attention output")?;
         } else {
             enc.commit();
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(enc, "mtp.draft.attention_output");
         }
         Ok(out)
     }
@@ -1417,10 +1484,15 @@ impl MtpWeights {
         if crate::inference::stage_profile::enabled() {
             enc.commit_and_wait_labeled("adr065.mtp_draft.residual_norm")
                 .context("profile MTP draft residual norm")?;
+            #[cfg(test)]
+            drop(enc);
         } else {
             enc.commit();
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(enc, "mtp.draft.residual_norm");
         }
         // Release before the FFN, whose teacher-scope route may wait.
+        #[cfg(not(test))]
         drop(enc);
 
         match &self.ffn {
@@ -1522,6 +1594,8 @@ impl MtpWeights {
                         .context("profile MTP draft MoE")?;
                 } else {
                     enc.commit();
+                    #[cfg(test)]
+                    super::encoder_stage::retain_submitted(enc, "mtp.draft.moe_ffn");
                 }
                 Ok(out)
             }
@@ -1576,6 +1650,8 @@ impl MtpWeights {
         } else {
             enc.commit_and_wait().context("MTP commit logits")?;
         }
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP checked original owners before logits")?;
         Ok((logits, normed))
     }
 
@@ -1662,6 +1738,8 @@ impl MtpWeights {
         }
         enc.commit_and_wait_labeled("mtp.shared_head_argmax")
             .context("MTP commit fused shared-head argmax")?;
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted().context("MTP checked original owners before argmax read")?;
         let tokens = indices
             .iter()
             .map(|(index, _)| {

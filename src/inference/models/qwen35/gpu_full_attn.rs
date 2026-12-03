@@ -5963,6 +5963,8 @@ pub fn apply_sdpa_with_kv_cache(
                 .context("complete source-teacher full-attention decode")?;
         } else {
             enc.commit_labeled("layer.full_attn.sdpa_kv");
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(enc, "layer.full_attn.sdpa_kv");
         }
     } else {
         // Prefill path (seq > 1) or non-standard head_dim:

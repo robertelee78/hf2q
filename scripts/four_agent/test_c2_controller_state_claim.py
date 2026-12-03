@@ -154,6 +154,37 @@ def exercise(root, native_outer_ref, inventory_ref, driver_ref, controller_ref, 
     }
 
 
+def missing_lane_control(root, native_outer_ref, inventory_ref, driver_ref, controller_ref):
+    plan_ref, owner_ref, prepared_refs = make_authority_fixture(
+        root, native_outer_ref=native_outer_ref, inventory_ref=inventory_ref,
+        native_driver_ref=driver_ref, claim_controller_ref=controller_ref,
+        reference_lane_count=3, selected_lane=3,
+    )
+    prepared_ref = prepared_refs[0]
+    argv = [
+        str(Path(sys.orig_argv[0]).resolve(strict=True)), controller_ref["path"],
+        "--plan", plan_ref["path"], "--plan-sha256", plan_ref["sha256"],
+        "--owner", owner_ref["path"], "--owner-sha256", owner_ref["sha256"],
+        "--ordinal", "0", "--prepared", prepared_ref["path"],
+        "--prepared-sha256", prepared_ref["sha256"],
+    ]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    require(result.returncode == 2, "truncated reference escaped structured authority refusal")
+    refusal = json.loads(result.stderr)
+    require(refusal == {
+        "status": "Refused", "error": "complete original four-lane reference inventory required",
+    }, "truncated reference reached another boundary or raised a traceback")
+    plan = json.loads(Path(plan_ref["path"]).read_text())
+    require(all(not Path(role["claim_path"]).exists() for role in plan["roles"]),
+            "invalid reference spent an otherwise authorized role")
+    require(not list(root.rglob("cpu-driver-entries.log")), "invalid reference entered the driver")
+    return {
+        "case": "truncated_selected_reference_lane_refused", "exit_code": result.returncode,
+        "refusal": refusal, "plan": plan_ref, "owner": owner_ref, "prepared": prepared_ref,
+        "synthetic_cpu_only": True, "model_starts": 0,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-outer", required=True)
@@ -176,10 +207,14 @@ def main():
         exercise(root / "successful-role", native_ref, inventory_ref, driver_ref, controller_ref, 0),
         exercise(root / "preflight-refused-role", native_ref, inventory_ref, driver_ref, controller_ref, 37),
     ]
+    missing_lane = missing_lane_control(
+        root / "truncated-reference", native_ref, inventory_ref, driver_ref, controller_ref,
+    )
     result = {
         "schema": "hf2q.c2.controller-state-launch-cpu-observations.v1",
         "synthetic_cpu_only": True, "cases": CASES, "model_starts": 0,
         "controller": controller_ref, "cpu_driver_fixture": driver_ref, "observations": results,
+        "additional_controls": [missing_lane],
         "whole_C2_qualified": False, "release_qualified": False,
     }
     path = root / "observations.json"

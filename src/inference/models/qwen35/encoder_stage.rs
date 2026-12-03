@@ -651,6 +651,8 @@ impl<'sess> LayerEncoder<'sess> {
         match self {
             LayerEncoder::Plain(mut enc) => {
                 enc.commit();
+                #[cfg(test)]
+                retain_submitted(enc, "decode.layer.unlabeled");
                 Ok(())
             }
             LayerEncoder::Sessioned(sess) => sess

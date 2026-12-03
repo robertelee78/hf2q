@@ -192,7 +192,7 @@ impl Qwen35DecodeState {
                 return Err(error.context("Qwen SlotAware MTP K3 draft admission"));
             }
         };
-        let drafted = qwen.model.with_gpu_cache_mut(|device, registry| {
+        let draft = || qwen.model.with_gpu_cache_mut(|device, registry| {
             let mut drafts = Vec::with_capacity(K3_DRAFT_DEPTH);
             let mut chain_hidden: Option<MlxBuffer> = None;
             let mut chain_token = next_token;
@@ -218,6 +218,13 @@ impl Qwen35DecodeState {
             }
             Ok::<_, anyhow::Error>(drafts)
         });
+        #[cfg(test)]
+        let drafted = crate::inference::models::qwen35::mtp::MtpWeights::with_checked_draft_commands(draft);
+        #[cfg(not(test))]
+        let drafted = {
+            let mut draft = draft;
+            draft()
+        };
         let draft_supervision = draft_lease.finish();
         if let Err(error) = draft_supervision.and(
             drafted
