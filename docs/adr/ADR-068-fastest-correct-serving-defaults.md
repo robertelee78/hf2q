@@ -144,10 +144,13 @@ measurements are context, not final v0.1.31 qualification.
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
-in parallel after technical design approval. C depends on their integrated
-results. Each outcome is one source-bound release-delivered story in v0.1.31.
-Product authorization is this operator decision; Ready additionally requires
-independent technical review of the design and acceptance boundaries.
+in parallel after technical design approval. Their delivery boundary is reviewed
+integration into main; both are scheduled in v0.1.31. C depends on those
+integrated results and owns the consumer-proof and published-release boundary.
+This avoids making publication depend on predecessors that only publication
+could finish; it does not waive C's runtime or release checks. Product
+authorization is this operator decision; Ready additionally requires independent
+technical review of the design and acceptance boundaries.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own
