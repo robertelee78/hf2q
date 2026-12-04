@@ -107,7 +107,7 @@ class NativeContracts(unittest.TestCase):
 
 
     def test_changed_supervisor_cannot_admit_historical_calibration(self):
-        receipt = {'host': {'physical_bytes': 128 << 30}}
+        receipt = {'host': {'physical_bytes': 128 << 30}, '_out': '/unused-output'}
         plan = {'binary': __file__, 'policy': {'free_cached_floor_bytes': 2 << 30}}
         with (mock.patch.object(q5_calibration, 'load_json', return_value={}),
               mock.patch.object(q5_calibration.q5_artifacts, 'input_hashes', return_value={})):
