@@ -170,8 +170,8 @@ impl KvSubstrate {
 /// between serialize-time and deserialize-time. Captured from
 /// `Qwen35Config` + `HybridKvCache` at engine load and threaded through
 /// to deserialize so we can validate (a) the envelope on disk was
-/// written by a compatible producer, and (b) the live cache is allocated
-/// to receive the bytes.
+/// written by a compatible producer, and (b) the live cache can admit its
+/// sequence extent. Restore materializes backing before copying those bytes.
 #[derive(Clone, Debug)]
 pub struct Qwen35HybridConfig {
     /// Number of full-attention layers.
@@ -182,7 +182,8 @@ pub struct Qwen35HybridConfig {
     pub has_mtp: bool,
     /// Number of sequences in the cache (1 for single-request inference).
     pub n_seqs: u32,
-    /// Per-full-attn-slot shape `[n_seqs, n_kv_heads, max_seq_len, head_dim]`.
+    /// Admission shape `[n_seqs, n_kv_heads, logical_max_seq_len, head_dim]`;
+    /// serialized tensors may have a shorter actual sequence axis.
     pub full_attn_shape: [u64; 4],
     /// Encoder's choice of full-attn codec. Iter 2 always uses F32Dense.
     pub full_attn_codec: FullAttnCodec,
@@ -193,7 +194,7 @@ pub struct Qwen35HybridConfig {
     /// Per-linear-attn-slot recurrent-state shape
     /// `[D_k, D_v, num_v_heads, n_seqs]`. Iter-3 scope.
     pub linear_recurrent_shape: [u64; 4],
-    /// MTP slot shape `[n_seqs, n_kv_heads, max_seq_len, head_dim]` (iter-4).
+    /// MTP admission shape `[n_seqs, n_kv_heads, logical_max_seq_len, head_dim]`.
     /// Same rank as `full_attn_shape` but allowed to differ — Qwen3.6
     /// MTP block has its own head-count config.  Ignored when has_mtp = false.
     pub mtp_shape: [u64; 4],
@@ -381,12 +382,11 @@ fn read_bytes<'a>(buf: &'a [u8], cursor: &mut usize, n: usize) -> Result<&'a [u8
     Ok(&buf[pos..end])
 }
 
-/// Derive a `Qwen35HybridConfig` from a live `HybridKvCache`. The cache
-/// is the runtime authority on shape (`HybridKvCache::new(cfg, dev,
-/// max_seq_len, n_seqs)` at kv_cache.rs:347+ allocates per-prefill
-/// from the input config + runtime params); reading the actually-
-/// allocated buffers gives the QH35 envelope writer the exact dims to
-/// stamp.
+/// Derive persistence admission geometry from a live cache. Head/slot dimensions
+/// come from the actual substrate; the sequence bound is the cache's logical
+/// `max_seq_len`, not its current demand-backed extent. The codec still writes
+/// each snapshot tensor's actual shape and allocates that serialized extent on
+/// read, so admitting a longer checkpoint does not eagerly allocate full context.
 ///
 /// `codec` is the operator's choice of full-attn codec for THIS
 /// snapshot — iter-6b.2 always passes `FullAttnCodec::F32Dense`;
@@ -401,15 +401,10 @@ pub fn cfg_from_cache(cache: &HybridKvCache, codec: FullAttnCodec) -> Result<Qwe
     let has_mtp = cache.mtp_slot.is_some();
     let n_seqs = cache.n_seqs;
 
-    // ADR-027 sub-iter 23d-γ (2026-08-03): derive one full-attn-family
-    // slot's logical `[n_seqs, n_kv_heads, max_seq_len, head_dim]` shape
-    // from WHICHEVER substrate is populated — F32 `k` when present
-    // (legacy / HF2Q_TQ_KV=0), else the TQ `k_packed` (production
-    // TQ-only mode, iter-34 F32-drop). TQ packed buffers carry the SAME
-    // four logical dims as F32 (U8 dtype, one byte per element — see
-    // `alloc_tq_full_attn_buffers`), so the derived shape is identical
-    // across substrates for the same model + max_seq_len. This closes
-    // the iter-23d TODO that previously hard-panicked in TQ-only mode.
+    // F32 and TQ roots share [slots, heads, backing_rows, inner] geometry.
+    // Backing rows may grow between writeback and cold-start hydration. Using
+    // that transient stride as the decoder's maximum would reject valid longer
+    // snapshots and poison the engine's once-per-fingerprint hydration attempt.
     let shape4_from_slot = |slot: &crate::inference::models::qwen35::kv_cache::FullAttnKvSlot,
                             what: &str|
      -> Result<[u64; 4]> {
@@ -429,7 +424,7 @@ pub fn cfg_from_cache(cache: &HybridKvCache, codec: FullAttnCodec) -> Result<Qwe
             "cfg_from_cache: {what}.{src} shape rank {} != 4",
             s.len()
         );
-        let shape = [s[0] as u64, s[1] as u64, s[2] as u64, s[3] as u64];
+        let shape = [s[0] as u64, s[1] as u64, u64::from(cache.max_seq_len), s[3] as u64];
         ensure!(
             shape[0] == n_seqs as u64,
             "cfg_from_cache: {what}.{src} shape[0] {} != n_seqs {}",

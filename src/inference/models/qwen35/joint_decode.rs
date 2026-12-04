@@ -558,6 +558,13 @@ impl Qwen35Model {
             "Qwen joint forward packs {} rows at width {width}",
             rows.len()
         );
+        kv_cache.bind_fa_producer(device)?;
+        let required_backing = packing.windows.iter().try_fold(0usize, |required, window| {
+            Ok::<_, anyhow::Error>(required.max(kv_cache.fa_append_requirement(
+                window.slot, window.rows, false,
+            )?))
+        })?;
+        kv_cache.ensure_fa_backing(required_backing)?;
         #[cfg(test)]
         {
             use crate::serve::api::engine_qwen35::anchor_exactness_tests::{

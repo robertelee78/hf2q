@@ -5095,6 +5095,15 @@ impl Qwen35Model {
         // chunks of one or more slots, each cut into the segments its own
         // forwards would run (the cue fold is one lane with a boundary).
         let joint = super::prefill_joint::take_request(seq_len, kv_cache.n_seqs)?;
+        let required_backing = if let Some(plan) = joint.as_ref() {
+            plan.lanes.iter().try_fold(0usize, |required, lane| {
+                Ok::<_, anyhow::Error>(required.max(kv_cache.fa_append_requirement(
+                    lane.slot, lane.rows as usize, false,
+                )?))
+            })?
+        } else {
+            kv_cache.fa_append_requirement(slot_id, tokens.len(), false)?
+        };
         if joint.is_some() {
             ensure!(
                 matches!(output_head_mode, OutputHeadMode::Last)
@@ -5276,6 +5285,8 @@ impl Qwen35Model {
         };
         // SAFETY: cache is populated above and not modified below.
         let device = unsafe { &*device_ref };
+        kv_cache.bind_fa_producer(device)?;
+        kv_cache.ensure_fa_backing(required_backing)?;
         let mut registry = unsafe { &mut *registry_ref };
         let layer_weights_gpu = unsafe { &*layer_weights_gpu };
         let output_head = unsafe { &*output_head_ref };
@@ -6358,7 +6369,7 @@ impl Qwen35Model {
                             ))
                         }
                     };
-                    let max_seq = kv_cache.max_seq_len;
+                    let max_seq = kv_cache.full_attn_capacity();
                     let width = h as usize;
                     ensure!(
                         joint_scratch.len() == joint_segments.len(),
@@ -6481,7 +6492,7 @@ impl Qwen35Model {
                             ))
                         }
                     };
-                    let max_seq = kv_cache.max_seq_len;
+                    let max_seq = kv_cache.full_attn_capacity();
                     let slot = &mut kv_cache.full_attn[full_attn_rank];
                     build_gated_attn_layer(
                         &device,
@@ -8563,6 +8574,8 @@ impl Qwen35Model {
             })?
         };
         let device = unsafe { &*device_ref };
+        kv_cache.bind_fa_producer(device)?;
+        kv_cache.ensure_fa_append(slot_id, tokens.len(), false)?;
         let mut registry = unsafe { &mut *registry_ref };
         let layer_weights_gpu = unsafe { &*layer_weights_gpu };
         let output_head = unsafe { &*output_head_ref };
@@ -8865,7 +8878,7 @@ impl Qwen35Model {
                                 ))
                             }
                         };
-                        let max_seq = kv_cache.max_seq_len;
+                        let max_seq = kv_cache.full_attn_capacity();
                         let slot = &mut kv_cache.full_attn[full_attn_rank];
                         apply_gated_attn_layer_decode_into(
                             enc,
@@ -9198,7 +9211,7 @@ impl Qwen35Model {
                                 ))
                             }
                         };
-                        let max_seq = kv_cache.max_seq_len;
+                        let max_seq = kv_cache.full_attn_capacity();
                         let slot = &mut kv_cache.full_attn[full_attn_rank];
                         build_gated_attn_layer(
                             &device,
@@ -9956,6 +9969,8 @@ impl Qwen35Model {
                 "forward_tree_verify_gpu: GPU_CACHE belongs to a different Qwen35Model"
             );
             let device = &cache.device;
+            kv_cache.bind_fa_producer(device)?;
+            kv_cache.ensure_fa_backing(mask_stride)?;
             let registry = &mut cache.registry;
             let cfg = &self.cfg;
             let mut hidden = embed_tokens_gpu(
@@ -9982,7 +9997,7 @@ impl Qwen35Model {
                 head_dim: cfg.head_dim,
                 tree_seq_len: tree_seq_len as u32,
                 cache_prefix_len: prefix_len as u32,
-                kv_capacity: kv_cache.max_seq_len as u32,
+                kv_capacity: kv_cache.full_attn_capacity(),
                 mask_stride: mask_stride as u32,
                 rotary_dim: cfg.rotary_dim,
                 freq_base: cfg.rope_theta as f32,
@@ -10083,6 +10098,10 @@ impl Qwen35Model {
                         ));
                     }
                 };
+                // Tree rows are completed by the layer helper, but their cursor
+                // is owned independently by EAGLE. Preserve only the written
+                // high water so a later backing replacement retains this prefix.
+                slot.initialized_len[0] = slot.initialized_len[0].max(mask_stride as u32);
                 if let Some(capture_idx) = hidden_collector.capture_index_for(layer_idx) {
                     let slab = download_f32(&hidden).with_context(|| {
                         format!("forward_tree_verify_gpu: download capture layer {layer_idx}")

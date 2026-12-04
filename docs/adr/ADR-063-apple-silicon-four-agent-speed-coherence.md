@@ -624,6 +624,24 @@ Acceptance:
 
 - A configuration may not fit by silently reducing matched context, task size or output budget. Any reduction is an explicit operator decision.
 
+- Qwen full-attention **materialization is not logical capacity**: retain
+  262,144 rows per slot and all four physical slots, while initially allocating
+  at most 16,384 FA rows (including MTP even when speculation is Off). Grow
+  backing fourfold, capped at the configured logical limit, before append,
+  restore or graft needs those rows. Kernel strides follow actual backing.
+  Growth drains the original owned producers and their actual execution queue,
+  preserves initialized high waters across every slot/head and retained or
+  pending anchor, and publishes all roots/strides only after successful
+  allocation and copy. Backing replacement does not change semantic lineage.
+  Charge old plus new ownership conservatively under the unchanged aggregate
+  KV grant; a drop, command completion or failed attempt is not release credit.
+  Anchor/spill quotas and live/readback/disk grants remain separate and unchanged.
+  Requested-byte arithmetic does not establish physical residency, fit, model
+  correctness or a calibration pass. Locked release compilation and 33 focused
+  regressions pass, including all 11 new demand-backing cases; two real-artifact
+  continuation tests remain ignored. Realistic cold/resumed Off/K4, physical fit
+  and whole-C2 acceptance are still required.
+
 - Record the host baseline, calibrated peak, pressure, swap and compression deltas, minimum Free plus cached memory and cleanup for each family.
 
 

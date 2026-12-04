@@ -531,8 +531,8 @@ impl HybridKvCache {
                 .get(slot_index)
                 .ok_or_else(|| anyhow!("plan_anchor_restore: cursor missing at layer {index}"))?;
             anyhow::ensure!(
-                live >= saved,
-                "plan_anchor_restore: live cursor {live} behind saved cursor {saved} at layer {index}"
+                live.max(layer.initialized_len[slot_index]) >= saved,
+                "plan_anchor_restore: initialized rows behind saved cursor {saved} at layer {index}"
             );
         }
         match (&self.mtp_slot, mtp_cursor) {
@@ -544,8 +544,8 @@ impl HybridKvCache {
                     )
                 })?;
                 anyhow::ensure!(
-                    live >= saved,
-                    "plan_anchor_restore: live MTP cursor {live} behind saved {saved}"
+                    live.max(mtp.initialized_len[slot_index]) >= saved,
+                    "plan_anchor_restore: initialized MTP rows behind saved {saved}"
                 );
             }
             (None, None) => {}
@@ -619,6 +619,11 @@ impl HybridKvCache {
     }
 
     pub(crate) fn apply_anchor_restore(&mut self, mut plan: LaAnchorRestorePlan) -> Result<()> {
+        // An anchor can restore deeper than today's cursor after a shallow
+        // restore. Preserve every initialized high water before publication.
+        let required = plan.cursors.iter().copied().chain(plan.mtp_cursor)
+            .max().unwrap_or(0);
+        self.ensure_fa_backing(required as usize)?;
         match self.la_restore_route {
             LaRestoreRoute::Host => {
                 #[cfg(test)]

@@ -19165,6 +19165,12 @@ fn run_slot_aware_qwen35(
             return;
         }
     };
+    if let Err(error) = guard.kv.as_mut().expect("kv Some at entry")
+        .set_fa_allocation_budget(per_slot_kv_budget_bytes)
+    {
+        drain_with_startup_error(rx, &format!("Qwen KV backing grant: {error:#}"));
+        return;
+    }
     if let Err(error) = crate::inference::models::qwen35::decode_pool::profile::register_worker(
         &guard.model.model as *const _ as usize,
     ) {

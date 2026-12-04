@@ -147,6 +147,22 @@ fn admission_boot_kv_payload_rejects_invalid_geometry() {
     assert!(super::super::HybridKvCache::initial_cache_payload_bytes(&cfg, 0, 4, true).is_err());
     assert!(super::super::HybridKvCache::initial_cache_payload_bytes(&cfg, 262144, 0, true).is_err());
 }
+
+#[test]
+fn demand_backing_qwen38_materialization_and_nonrefundable_growth_charge() {
+    let cfg = header_config(true);
+    let initial = HybridCacheAllocationPlan::new(&cfg, 16384, 4, true, true).unwrap();
+    let middle = HybridCacheAllocationPlan::new(&cfg, 65536, 4, true, true).unwrap();
+    let full = HybridCacheAllocationPlan::new(&cfg, 262144, 4, true, true).unwrap();
+    assert_eq!(initial.total_bytes, 3_572_498_432);
+    assert_eq!(middle.full_bytes + full.full_bytes + full.linear_bytes, 47_602_204_672);
+    let lifetime = initial.total_bytes + middle.full_bytes + full.full_bytes;
+    assert_eq!(lifetime, 49_919_557_632);
+    assert!(lifetime < 48usize * 1024 * 1024 * 1024);
+    // Neither retiring the initial roots nor outstanding clones/views earns
+    // release credit; separate anchors/spills/scratch still owe their grants.
+    assert_eq!(HybridKvCache::initial_cache_payload_bytes(&cfg, 262144, 4, true).unwrap(), 38_332_792_832);
+}
 #[test]
 fn production_cache_plan_f32_no_mtp_and_single_mtp_semantics() {
     for (q38, total, roots) in [(true, 147284033536usize, 226), (false, 47771549696, 142)] {

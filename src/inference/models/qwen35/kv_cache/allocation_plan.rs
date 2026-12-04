@@ -27,7 +27,7 @@ fn add(a: usize, b: usize) -> Result<usize> {
     a.checked_add(b).context("cache aggregate overflow")
 }
 impl BufferPlan {
-    fn new(label: &'static str, dtype: DType, shape: Vec<usize>, init: Init) -> Result<Self> {
+    pub(super) fn new(label: &'static str, dtype: DType, shape: Vec<usize>, init: Init) -> Result<Self> {
         let elements = product(&shape)?;
         let bytes = product(&[elements, dtype.size_of()])?;
         Ok(Self {

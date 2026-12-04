@@ -40,6 +40,7 @@ fn tq_cold_fused_layer_matches_the_persisted_cache_bridge() {
                 k: None,
                 v: None,
                 current_len: vec![0],
+                initialized_len: vec![0],
                 tq: Some(TqFullAttnKvBuffers {
                     k_packed: packed(),
                     k_norms: norms(),

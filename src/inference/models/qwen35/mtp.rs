@@ -495,6 +495,11 @@ impl MtpWeights {
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
     ) -> Result<MlxBuffer> {
+        kv_cache.bind_fa_producer(device)?;
+        let required_backing = slots.iter().try_fold(0usize, |required, &slot| {
+            Ok::<_, anyhow::Error>(required.max(kv_cache.fa_append_requirement(slot, 1, true)?))
+        })?;
+        kv_cache.ensure_fa_backing(required_backing)?;
         let h = self.hidden_size;
         let rows = slots.len();
         let rows_u32 = rows as u32;
@@ -510,7 +515,7 @@ impl MtpWeights {
         let q_total = n_heads * head_dim;
         let kv_total = n_kv_heads * head_dim;
         let attn = &self.attn;
-        let max_seq_len = kv_cache.max_seq_len;
+        let max_seq_len = kv_cache.full_attn_capacity();
         let slot = kv_cache
             .mtp_slot
             .as_mut()
@@ -1034,6 +1039,8 @@ impl MtpWeights {
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
     ) -> Result<()> {
+        kv_cache.bind_fa_producer(device)?;
+        kv_cache.ensure_fa_append(slot_id, seq_len as usize, true)?;
         let h = self.hidden_size;
         let kv_total = cfg.num_key_value_heads * cfg.head_dim;
         let attn = &self.attn;
@@ -1116,7 +1123,7 @@ impl MtpWeights {
             (k_rope, v_flat)
         };
 
-        let max_seq_len = kv_cache.max_seq_len;
+        let max_seq_len = kv_cache.full_attn_capacity();
         let slot = kv_cache
             .mtp_slot
             .as_mut()
@@ -1240,6 +1247,8 @@ impl MtpWeights {
         registry: &mut KernelRegistry,
         cfg: &Qwen35Config,
     ) -> Result<MlxBuffer> {
+        kv_cache.bind_fa_producer(device)?;
+        kv_cache.ensure_fa_append(slot_id, seq_len as usize, true)?;
         let h = self.hidden_size;
         let q_total = cfg.num_attention_heads * cfg.head_dim;
         let kv_total = cfg.num_key_value_heads * cfg.head_dim;
@@ -1374,6 +1383,7 @@ impl MtpWeights {
             (q_rope, k_rope, v_flat, gate_flat)
         };
 
+        let max_seq_len = kv_cache.full_attn_capacity();
         let slot = kv_cache
             .mtp_slot
             .as_mut()
@@ -1389,7 +1399,7 @@ impl MtpWeights {
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
             cfg.head_dim,
-            kv_cache.max_seq_len,
+            max_seq_len,
             None,
             slot_id,
         )

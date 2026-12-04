@@ -1831,7 +1831,7 @@ pub(crate) fn encode_joint_full_attn_layer(
         .context("profile Qwen joint full-attention projections")?;
 
     // ---- KV write at each slot's cursor + attention over each slot + gate ----
-    let max_seq_len = kv_cache.max_seq_len;
+    let max_seq_len = kv_cache.full_attn_capacity();
     let slot = &mut kv_cache.full_attn[rank];
     let tile = match rows.attention_tile {
         Some(scratch)

@@ -223,7 +223,7 @@ fn restore_attention(
             &format!("{name} buffer {index}"),
         )?;
     }
-    block.current_len[slot_idx] = spilled.cursor;
+    block.commit_written_rows(slot_idx, spilled.cursor);
     Ok(())
 }
 
@@ -335,6 +335,10 @@ impl HybridKvCache {
     ) -> Result<()> {
         let slot_idx = self.slot_spill_index(slot, "restore_slot_spill")?;
         let n_seqs = self.n_seqs as usize;
+        let required = spill.full_attn.iter().chain(spill.mtp.iter())
+            .map(|block| block.cursor).max().unwrap_or(0);
+        // SlotRows validates against actual backing, not the logical limit.
+        self.ensure_fa_backing(required as usize)?;
         anyhow::ensure!(
             spill.full_attn.len() == self.full_attn.len(),
             "restore_slot_spill: spill holds {} full-attention layers, cache holds {}",
