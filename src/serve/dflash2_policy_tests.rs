@@ -37,7 +37,7 @@ fn hf2q(source: &str) -> Provenance {
     }
 }
 
-fn config_for_geometry(geometry: &QwenTargetGeometry) -> Qwen35Config {
+pub(crate) fn config_for_geometry(geometry: &QwenTargetGeometry) -> Qwen35Config {
     use crate::inference::models::qwen35::{Qwen35LayerKind, Qwen35MoeConfig, Qwen35Variant};
     Qwen35Config {
         variant: Qwen35Variant::from_arch(&geometry.architecture).expect("Qwen geometry"),
@@ -2237,6 +2237,70 @@ fn the_pool_bound_is_the_fullest_route_the_policy_could_select() {
                 .total(routed_plane_bytes(&dense, &routes, true), route_scratch_bytes(&dense, &routes))
         }
     );
+}
+
+#[test]
+fn a_compatible_external_q8_target_publishes_its_partial_profile_without_leaking_routes() {
+    let mut facts = qwen38();
+    facts.provenance = Provenance::External;
+    facts.model_file_bytes = 29_047_086_048;
+    for tensor in &mut facts.tensors {
+        if tensor.shape.len() == 2 {
+            tensor.ggml_type = GgmlType::Q8_0;
+        }
+    }
+    let q8 = decided(&facts, &[], &Store::cached()).expect("compatible external Q8");
+    let published = q8.published();
+    assert_eq!(published["policy"], "auto");
+    assert_eq!(published["selected"], true);
+    assert_eq!(published["qualification"], "same_shapes");
+    assert_eq!(published["target_source"], "external");
+    assert_eq!(published["profile"], "partial");
+    assert_eq!(published["memory"]["prepared_plane_bytes"], 0);
+    assert!(q8.commitment.drafter_bytes > 0);
+    for name in ["HF2Q_REPACKED_GGUF_M32", "HF2Q_QWEN_PREFILL_PREPARED"] {
+        let row = &published["switches"][name];
+        assert_eq!(row["source"], "withheld", "{name}");
+        assert!(row["value"].is_null(), "{name}");
+        assert!(
+            row["withheld"].as_str().unwrap().contains("Q8_0"),
+            "{name}: {row}"
+        );
+    }
+    assert_eq!(
+        published["switches"]["HF2Q_REPACKED_GGUF_M32_HEAD"]["withheld"],
+        "HF2Q_REPACKED_GGUF_M32 is off"
+    );
+    for name in [
+        "HF2Q_DFLASH2_DRAFT_AF4_G64",
+        "HF2Q_DFLASH2_DRAFT_STAGED",
+        "HF2Q_DFLASH2_GPU_TARGET_TOKENS",
+        "HF2Q_QWEN_VERIFY_ATTN_TILE",
+    ] {
+        assert_eq!(published["switches"][name]["value"], "1", "{name}");
+    }
+
+    let q4 = decided(&qwen38(), &[], &Store::cached()).expect("qualified Q4");
+    let kill = decided(&facts, &[(DFLASH2_ENV, "0")], &Untouched).expect("kill switch");
+    assert_eq!(kill.published()["profile"], "none");
+    assert_eq!(kill.commitment.drafter_bytes, 0);
+    let m32 = switch("HF2Q_REPACKED_GGUF_M32");
+    let draft = switch("HF2Q_DFLASH2_DRAFT_AF4_G64");
+    let _q4 = route_profile::bind(Arc::clone(&q4.routes));
+    assert!(route_profile::is_on(m32));
+    {
+        let _q8 = route_profile::bind(Arc::clone(&q8.routes));
+        assert!(!route_profile::is_on(m32));
+        assert!(route_profile::is_on(draft));
+        {
+            let _kill = route_profile::bind(Arc::clone(&kill.routes));
+            assert!(!route_profile::is_on(m32));
+            assert!(!route_profile::is_on(draft));
+        }
+        assert!(route_profile::is_on(draft));
+        assert!(!route_profile::is_on(m32));
+    }
+    assert!(route_profile::is_on(m32));
 }
 
 #[test]

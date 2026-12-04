@@ -54,18 +54,6 @@ use super::engine_supervisor::EngineSupervisor;
 pub(in crate::serve::api) const QWEN35_WORKER_TRANSACTION_TIMEOUT: Duration =
     Duration::from_secs(30);
 
-/// Canonical Qwen3 chat-template stop tokens.
-///
-/// Used by `Qwen35LoadedModel::load` (ADR-028 iter-267) to scan
-/// `tokenizer.ggml.tokens` by name for the standard stop tokens —
-/// extended-vocab GGUFs (e.g. 27B-MTP-Q4_0 with vocab=248044) put
-/// `<|im_end|>` at a different ID than the standard 151645 and some
-/// omit `eos_token_id` metadata entirely (per iter-265).  Hoisted to
-/// module scope at iter-295 to satisfy the structural audit
-/// (`tests/structural_audit_serve_consts.rs`); previously was
-/// `fn`-local inside `load`, which is structurally untestable from a
-/// `mod tests` block (fn-local consts aren't `super::*`-visible).
-pub const QWEN35_EOS_STOP_NAMES: &[&str] = &["<|im_end|>", "<|endoftext|>"];
 const QWEN35_VISION_MARKERS: &[&str] = &["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
 
 /// Construct the serving tokenizer exclusively from the opened GGUF.
@@ -115,9 +103,8 @@ pub struct Qwen35LoadedModel {
     pub model_id: String,
     /// Filesystem path to the GGUF opened by this loaded model.
     pub model_path: PathBuf,
-    /// EOS tokens — Qwen3.5/3.6 typically uses 151645 (`<|im_end|>`).
-    /// Resolved from `tokenizer.ggml.eos_token_id` metadata; default is
-    /// the HF Qwen3.5 default (151645) per `cmd_generate_qwen35`.
+    /// EOS/EOT metadata plus canonical Qwen stop names, resolved by the shared
+    /// GGUF tokenizer contract with its existing legacy fallback.
     pub eos_token_ids: Vec<u32>,
     /// Hidden-state dimensionality.  From `model.cfg.hidden_size`.
     pub hidden_size: usize,
@@ -438,21 +425,15 @@ impl Qwen35LoadedModel {
         let loaded = (move || -> Result<Self> {
         // ADR-044 / #729: Qwen3.8 is qualified on the K-quant width-four
         // decode route (mvN off, `mul_mv_ext` on); no other family carries
-        // that receipt because `mul_mv_ext` is not bit-exact. The route is a
-        // property of this model, resolved from its identity and the explicit
-        // operator environment and frozen into this model's kernel
-        // registries. The process environment is never written, so models
-        // loaded before or after this one keep their own policy.
+        // that receipt because `mul_mv_ext` is not bit-exact.
+        // Match loaded numeric geometry, not the artifact's filename or its
+        // tokenizer/drafter compatibility. Explicit operator values still win.
         let routing_policy =
             crate::inference::models::qwen35::routing_policy::resolve_qwen_ggml_routing_policy(
-                model_path,
+                &gguf,
+                &model.cfg,
             );
         model.bind_ggml_routing_policy(routing_policy);
-        tracing::info!(
-            dense_decode_mvn = routing_policy.dense_decode_mvn,
-            dense_decode_mv_ext = routing_policy.dense_decode_mv_ext,
-            "Qwen GGML routing policy bound to model"
-        );
 
         // ADR-053: bind a GLP steering vector when the operator supplied one.
         // Fail-closed: any loader/conformance error aborts the serve load
@@ -593,34 +574,8 @@ impl Qwen35LoadedModel {
         // chat-template stop tokens (`<|im_end|>`, `<|endoftext|>`) and
         // include EVERY match.  is_eos.contains() then catches whatever
         // the model actually emits.
-        let mut eos_token_ids: Vec<u32> = Vec::with_capacity(2);
-        if let Some(id) = gguf.metadata_u32("tokenizer.ggml.eos_token_id") {
-            eos_token_ids.push(id);
-        }
-        if let Some(id) = gguf.metadata_u32("tokenizer.ggml.eot_token_id") {
-            if !eos_token_ids.contains(&id) {
-                eos_token_ids.push(id);
-            }
-        }
-        // Scan tokens array for canonical qwen3 chat-template stops.
-        if let Some(arr) = gguf.metadata("tokenizer.ggml.tokens") {
-            if let mlx_native::gguf::MetadataValue::Array(elems) = arr {
-                for (i, el) in elems.iter().enumerate() {
-                    if let mlx_native::gguf::MetadataValue::String(s) = el {
-                        if QWEN35_EOS_STOP_NAMES.contains(&s.as_str()) {
-                            let id = i as u32;
-                            if !eos_token_ids.contains(&id) {
-                                eos_token_ids.push(id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if eos_token_ids.is_empty() {
-            // Final fallback to legacy default.
-            eos_token_ids.push(151_645);
-        }
+        let eos_token_ids =
+            crate::inference::models::qwen35::tokenizer::serving_stop_token_ids(&gguf);
         let _eos_token: u32 = eos_token_ids[0];
         tracing::info!(
             count = eos_token_ids.len(),

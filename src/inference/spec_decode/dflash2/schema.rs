@@ -50,8 +50,8 @@ pub struct QwenTargetGeometry {
     pub embedding_shape: [usize; 2],
     /// The output head the adapter projects the vocabulary with.
     pub head_shape: [usize; 2],
-    /// `qwen35::tokenizer::tokenizer_identity` of the GGUF: pre-type,
-    /// vocabulary, merges, the atomic special-token set and the special ids.
+    /// `qwen35::tokenizer::tokenizer_identity` of the GGUF: supported pre-type,
+    /// effective vocabulary, ordered merges, atomic specials and serving stops.
     pub tokenizer_sha256: Cow<'static, str>,
 }
 
@@ -96,9 +96,10 @@ impl QwenTargetGeometry {
     }
 }
 
-/// Tokenizer identity shared by the pinned Qwen3.8 and Qwen3.6 targets.
+/// Effective tokenizer identity derived from both pinned Qwen target headers.
+/// The same semantics also admit compatible external conversions and fine-tunes.
 const QWEN_TOKENIZER_SHA256: &str =
-    "9219f5ca3e34386f338e789852257bb7089819c8b4f82fa106ce2f28dfbbb2bd";
+    "baa78d2301c7f7a6ddff10ee9440884816d8ffaf414dae224ca567bb814312ab";
 
 /// Geometry of `Qwen/Qwen3.8-27B`.
 pub static QWEN38_TARGET_GEOMETRY: QwenTargetGeometry = QwenTargetGeometry {

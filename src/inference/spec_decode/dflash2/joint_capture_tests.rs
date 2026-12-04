@@ -299,13 +299,14 @@ fn a_joint_lane_holds_the_capture_and_draft_rings_of_its_solo_prefill_on_the_rea
         PathBuf::from(std::env::var_os("HF2Q_DFLASH2_CONFIG").expect("HF2Q_DFLASH2_CONFIG"));
     let weights_path =
         PathBuf::from(std::env::var_os("HF2Q_DFLASH2_WEIGHTS").expect("HF2Q_DFLASH2_WEIGHTS"));
-    let policy =
-        crate::inference::models::qwen35::routing_policy::resolve_qwen_ggml_routing_policy(
-            &gguf_path,
-        );
     let gguf = mlx_native::gguf::GgufFile::open(&gguf_path).expect("open target GGUF");
     let mut progress = LoadProgress::new(false, 1, 0);
     let mut model = Qwen35Model::load_from_gguf(&gguf, &mut progress).expect("load target");
+    let policy =
+        crate::inference::models::qwen35::routing_policy::resolve_qwen_ggml_routing_policy(
+            &gguf,
+            &model.cfg,
+        );
     model.bind_ggml_routing_policy(policy);
     let model = model
         .finalize_canonical_experts()
