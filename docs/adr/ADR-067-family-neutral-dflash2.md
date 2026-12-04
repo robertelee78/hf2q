@@ -5,6 +5,7 @@
 - **Decider:** Robert E. Lee (product owner), 2026-11-10
 - **Scope:** every enabled hf2q text-generation architecture; Qwen3.8 is the first qualified checkpoint
 - **Updated:** 2026-11-22 — record registered D4 active consumed verifier-body overlap, persistent same-row ordinary comparisons, exact task/prefix proof and independently audited unprofiled observations; numerical, family and release qualification remain open.
+- **Amended by:** [ADR-068: Fastest correct automatic serving defaults](ADR-068-fastest-correct-serving-defaults.md) for the bounded v0.1.31 default-selection repair; historical v0.1.30 measurements and unfinished optimization obligations remain separate.
 
 ## Problem
 
@@ -4377,6 +4378,11 @@ not qualify the adapter.
   after that family's cutover.
 
 #### D6 policy as implemented (Qwen3.8 and Qwen3.6)
+
+The v0.1.31 default-selection repair is governed by
+[ADR-068](ADR-068-fastest-correct-serving-defaults.md). The configuration and
+measurements below retain their historical scope; they do not waive the
+compatible-target recognition and automatic-default requirements of that amendment.
 
 `HF2Q_DFLASH2` is a three-state policy resolved once per model load in
 `serve::load_engine`, from the GGUF header, before any weight is read
