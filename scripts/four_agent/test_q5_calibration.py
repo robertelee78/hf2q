@@ -996,6 +996,47 @@ class ArtifactIdentity(unittest.TestCase):
         with open(self.model + '.receipt.json', 'w') as handle:
             json.dump({'schema_version': 3, 'output': {'path': self.model, 'size': 100, 'sha256': 'a' * 64, **output}}, handle)
 
+    def test_generated_run_files_never_become_source_inputs(self):
+        source = os.path.join(self.root, 'source.py')
+        template = os.path.join(self.root, 'approval-template.json')
+        for path, raw in ((source, b'source\n'), (template, b'{}\n')):
+            with open(path, 'wb') as handle:
+                handle.write(raw)
+        output = os.path.join(self.root, 'run')
+        log = os.path.join(output, 'server.stderr')
+        approval = os.path.join(output, 'client-approval.json')
+        plan = {'serve': {'argv': [source]}, 'client': {
+            'argv': [source, '--c2-server-log', log, '--approval', approval],
+            'approval': {'template': template}}}
+        expected = {path: q5_artifacts.sha256(path) for path in (source, template)}
+        self.assertEqual(q5_artifacts.input_hashes(plan, output), expected)
+        os.mkdir(output)
+        for path in (log, approval):
+            with open(path, 'wb') as handle:
+                handle.write(b'generated run data\n')
+        self.assertEqual(q5_artifacts.input_hashes(plan, output), expected)
+        with open(source, 'wb') as handle:
+            handle.write(b'changed source\n')
+        self.assertNotEqual(q5_artifacts.input_hashes(plan, output)[source], expected[source])
+
+    def test_source_siblings_and_aliases_remain_bound_but_output_aliases_do_not(self):
+        output = os.path.join(self.root, 'run')
+        os.mkdir(output)
+        source = os.path.join(self.root, 'run-source.py')
+        generated = os.path.join(output, 'server.stderr')
+        for path in (source, generated):
+            with open(path, 'wb') as handle:
+                handle.write(b'actual bytes\n')
+        source_alias = os.path.join(self.root, 'source-alias')
+        generated_alias = os.path.join(self.root, 'generated-alias')
+        output_alias = os.path.join(self.root, 'output-alias')
+        os.symlink(source, source_alias)
+        os.symlink(generated, generated_alias)
+        os.symlink(output, output_alias)
+        plan = {'serve': {'argv': [source, source_alias, generated, generated_alias]}, 'client': None}
+        self.assertEqual(q5_artifacts.input_hashes(plan, output_alias),
+                         {path: q5_artifacts.sha256(path) for path in (source, source_alias)})
+
     def test_sha_comes_from_receipt_output_sha256(self):
         self.receipt()
         identity = q5_artifacts.artifact_identity(self.model)
