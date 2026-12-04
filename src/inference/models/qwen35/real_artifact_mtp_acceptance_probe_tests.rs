@@ -157,7 +157,7 @@ impl ServingRenderer {
             None,
             None,
         );
-        let stop_ids = crate::serve::api::engine_qwen35::QWEN35_EOS_STOP_NAMES
+        let stop_ids = super::tokenizer::QWEN35_EOS_STOP_NAMES
             .iter()
             .filter_map(|name| tokenizer.token_to_id(name))
             .collect::<Vec<_>>();

@@ -106,8 +106,7 @@ fn is_atomic_special(token_type: i32) -> bool {
     matches!(token_type, token_type::CONTROL | token_type::USER_DEFINED)
 }
 
-/// Special-token id keys: the fallback special set of a GGUF without
-/// `tokenizer.ggml.token_type`, and the ids the serving engine reads.
+/// Special-token id keys used by the builder when the GGUF has no type array.
 pub(crate) const SPECIAL_TOKEN_ID_KEYS: [&str; 6] = [
     "tokenizer.ggml.bos_token_id",
     "tokenizer.ggml.eos_token_id",
@@ -117,74 +116,126 @@ pub(crate) const SPECIAL_TOKEN_ID_KEYS: [&str; 6] = [
     "tokenizer.ggml.eom_token_id",
 ];
 
-/// SHA-256 identity of the tokenizer [`build_tokenizer_from_gguf`] builds
-/// from `gguf`: its pre-type, vocabulary, merges, the set of tokens it
-/// registers as atomic specials (from `tokenizer.ggml.token_type`, or from
-/// the special-token ids when a GGUF has no type array, exactly as the
-/// builder does) and the special-token ids themselves. Two GGUFs with the
-/// same identity tokenize alike; the chat template is not part of it.
+/// Canonical Qwen chat-template stop tokens, also recognized without EOS metadata.
+pub const QWEN35_EOS_STOP_NAMES: &[&str] = &["<|im_end|>", "<|endoftext|>"];
+
+/// Resolve serving stops in the existing priority order: explicit EOS, explicit
+/// EOT, then canonical vocabulary entries. The order is retained for callers;
+/// membership, rather than metadata spelling or ordering, defines compatibility.
+pub(crate) fn serving_stop_token_ids(gguf: &GgufFile) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(2);
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+        if let Some(id) = gguf.metadata_u32(key) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if let Some(MetadataValue::Array(tokens)) = gguf.metadata("tokenizer.ggml.tokens") {
+        for (index, value) in tokens.iter().enumerate() {
+            if let MetadataValue::String(token) = value {
+                let id = index as u32;
+                if QWEN35_EOS_STOP_NAMES.contains(&token.as_str()) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        ids.push(151_645);
+    }
+    ids
+}
+
+/// SHA-256 of the effective GGUF-built tokenizer and serving stop membership.
 ///
-/// Layout: for each section its name, its entry count and every entry
-/// length-prefixed (counts little-endian `u64`); then `ids`, the count and
-/// each of [`SPECIAL_TOKEN_ID_KEYS`] as a little-endian `u32` (`u32::MAX`
-/// when absent).
+/// Includes supported pre-type, vocabulary after the builder's empty-token
+/// normalization, ordered merges and atomic special-token membership. Special
+/// ids affect atomic membership only without a token-type array; EOS/EOT also
+/// affect the serving stop set. Unused typed PAD/BOS/UNK/EOM metadata does not
+/// change these semantics. The chat template is not part of this identity.
+///
+/// Layout: length-prefixed `pre`, `tokens`, `merges`, `special` sections (counts
+/// and lengths little-endian u64), then `stops`, its u64 count and sorted unique
+/// little-endian u32 ids. This is distinct from runtime tokenizer-JSON hashes.
 pub(crate) fn tokenizer_identity(gguf: &GgufFile) -> Result<String> {
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    let mut section = |name: &str, entries: &[&[u8]]| {
+
+    fn section(hasher: &mut Sha256, name: &str, count: usize) {
         hasher.update(name.as_bytes());
-        hasher.update((entries.len() as u64).to_le_bytes());
-        for entry in entries {
-            hasher.update((entry.len() as u64).to_le_bytes());
-            hasher.update(entry);
+        hasher.update((count as u64).to_le_bytes());
+    }
+    fn entry(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+
+    let pre = read_pre_type(gguf)?;
+    let tokens = read_array(gguf, "tokenizer.ggml.tokens")?;
+    let merges = read_array(gguf, "tokenizer.ggml.merges")?;
+    let token_types = read_array(gguf, "tokenizer.ggml.token_type")
+        .ok()
+        .filter(|types| types.iter().all(|value| integer_value(value).is_some()));
+    if let Some(types) = token_types {
+        if types.len() != tokens.len() {
+            bail!(
+                "tokenizer.ggml.token_type length {} != tokens length {}",
+                types.len(),
+                tokens.len()
+            );
         }
-    };
-    let bytes = |strings: &[String]| -> Vec<Vec<u8>> {
-        strings.iter().map(|text| text.as_bytes().to_vec()).collect()
-    };
+    }
+
+    let mut hasher = Sha256::new();
+    section(&mut hasher, "pre", 1);
+    entry(&mut hasher, pre.as_bytes());
+    for (name, key, values) in [
+        ("tokens", "tokenizer.ggml.tokens", tokens),
+        ("merges", "tokenizer.ggml.merges", merges),
+    ] {
+        section(&mut hasher, name, values.len());
+        for (index, value) in values.iter().enumerate() {
+            let text = string_entry(value, key, index)?;
+            if name == "tokens" && text.is_empty() {
+                entry(&mut hasher, format!("[EMPTY_{index}]").as_bytes());
+            } else {
+                entry(&mut hasher, text.as_bytes());
+            }
+        }
+    }
+    section(&mut hasher, "special", 1);
+    hasher.update((tokens.len() as u64).to_le_bytes());
+    if let Some(types) = token_types {
+        for value in types {
+            hasher.update([u8::from(integer_value(value).is_some_and(is_atomic_special))]);
+        }
+    } else {
+        let ids = SPECIAL_TOKEN_ID_KEYS.map(|key| gguf.metadata_u32(key));
+        for index in 0..tokens.len() {
+            hasher.update([u8::from(ids.contains(&Some(index as u32)))]);
+        }
+    }
+    let mut stops = serving_stop_token_ids(gguf);
+    stops.sort_unstable();
+    section(&mut hasher, "stops", stops.len());
+    for id in stops {
+        hasher.update(id.to_le_bytes());
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn read_pre_type(gguf: &GgufFile) -> Result<&str> {
     let pre = gguf
         .metadata_string("tokenizer.ggml.pre")
         .ok_or_else(|| anyhow!("GGUF missing `tokenizer.ggml.pre`"))?;
-    let tokens = read_string_array(gguf, "tokenizer.ggml.tokens")?;
-    let merges = read_string_array(gguf, "tokenizer.ggml.merges").unwrap_or_default();
-    let ids = SPECIAL_TOKEN_ID_KEYS.map(|key| gguf.metadata_u32(key));
-    let special: Vec<u8> = match read_i32_array(gguf, "tokenizer.ggml.token_type") {
-        Ok(types) => {
-            if types.len() != tokens.len() {
-                bail!(
-                    "tokenizer.ggml.token_type length {} != tokens length {}",
-                    types.len(),
-                    tokens.len()
-                );
-            }
-            types
-                .iter()
-                .map(|token_type| u8::from(is_atomic_special(*token_type)))
-                .collect()
-        }
-        Err(_) => {
-            let mut special = vec![0_u8; tokens.len()];
-            for id in ids.into_iter().flatten() {
-                if let Some(flag) = special.get_mut(id as usize) {
-                    *flag = 1;
-                }
-            }
-            special
-        }
-    };
-    section("pre", &[pre.as_bytes()]);
-    for (name, strings) in [("tokens", &tokens), ("merges", &merges)] {
-        let entries = bytes(strings);
-        let entries: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
-        section(name, &entries);
+    if pre != "qwen35" {
+        bail!(
+            "tokenizer.ggml.pre = {pre:?} is not supported by qwen35::tokenizer; \
+             this module only handles `qwen35`. Other pre-types need their \
+             own regex builder."
+        );
     }
-    section("special", &[&special]);
-    hasher.update(b"ids");
-    hasher.update((ids.len() as u64).to_le_bytes());
-    for id in ids {
-        hasher.update(id.unwrap_or(u32::MAX).to_le_bytes());
-    }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(pre)
 }
 
 /// Construct a `tokenizers::Tokenizer` from `gguf`'s tokenizer metadata.
@@ -197,16 +248,7 @@ pub(crate) fn tokenizer_identity(gguf: &GgufFile) -> Result<String> {
 /// Errors do not panic — they propagate through `anyhow::Error`.
 pub fn build_tokenizer_from_gguf(gguf: &GgufFile) -> Result<Tokenizer> {
     // ---- Pre-type guard ----
-    let pre = gguf
-        .metadata_string("tokenizer.ggml.pre")
-        .ok_or_else(|| anyhow!("GGUF missing `tokenizer.ggml.pre`"))?;
-    if pre != "qwen35" {
-        bail!(
-            "tokenizer.ggml.pre = {pre:?} is not supported by qwen35::tokenizer; \
-             this module only handles `qwen35`. Other pre-types need their \
-             own regex builder."
-        );
-    }
+    read_pre_type(gguf)?;
 
     // ---- Vocab tokens ----
     let tokens = read_string_array(gguf, "tokenizer.ggml.tokens")?;
@@ -379,115 +421,65 @@ pub fn build_tokenizer_from_gguf(gguf: &GgufFile) -> Result<Tokenizer> {
     Ok(tok)
 }
 
-/// Read a `MetadataValue::Array` of `String` entries.
-fn read_string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>> {
-    let v = gguf
+/// Borrow a GGUF metadata array without copying its entries.
+fn read_array<'a>(gguf: &'a GgufFile, key: &str) -> Result<&'a [MetadataValue]> {
+    match gguf
         .metadata(key)
-        .ok_or_else(|| anyhow!("GGUF missing `{key}`"))?;
-    let arr = match v {
-        MetadataValue::Array(a) => a,
+        .ok_or_else(|| anyhow!("GGUF missing `{key}`"))?
+    {
+        MetadataValue::Array(values) => Ok(values),
         other => bail!("`{key}` is not an array (got {other:?})"),
-    };
-    arr.iter()
+    }
+}
+
+fn string_entry<'a>(value: &'a MetadataValue, key: &str, index: usize) -> Result<&'a str> {
+    match value {
+        MetadataValue::String(text) => Ok(text),
+        other => Err(anyhow!("`{key}`[{index}] is not a string (got {other:?})")),
+    }
+}
+
+/// Read owned strings for the tokenizer's owned BPE vocabulary and merges.
+fn read_string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>> {
+    read_array(gguf, key)?
+        .iter()
         .enumerate()
-        .map(|(i, e)| match e {
-            MetadataValue::String(s) => Ok(s.clone()),
-            other => Err(anyhow!("`{key}`[{i}] is not a string (got {other:?})")),
-        })
+        .map(|(index, value)| string_entry(value, key, index).map(str::to_owned))
         .collect()
 }
 
-/// Read a `MetadataValue::Array` of integer entries (Int32 or Uint32).
+fn integer_value(value: &MetadataValue) -> Option<i32> {
+    match value {
+        MetadataValue::Int32(value) => Some(*value),
+        MetadataValue::Uint32(value) => Some(*value as i32),
+        MetadataValue::Int8(value) => Some(*value as i32),
+        MetadataValue::Uint8(value) => Some(*value as i32),
+        MetadataValue::Int16(value) => Some(*value as i32),
+        MetadataValue::Uint16(value) => Some(*value as i32),
+        _ => None,
+    }
+}
+
+/// Read a metadata array of the integer types accepted by the builder.
 fn read_i32_array(gguf: &GgufFile, key: &str) -> Result<Vec<i32>> {
-    let v = gguf
-        .metadata(key)
-        .ok_or_else(|| anyhow!("GGUF missing `{key}`"))?;
-    let arr = match v {
-        MetadataValue::Array(a) => a,
-        other => bail!("`{key}` is not an array (got {other:?})"),
-    };
-    arr.iter()
+    read_array(gguf, key)?
+        .iter()
         .enumerate()
-        .map(|(i, e)| match e {
-            MetadataValue::Int32(x) => Ok(*x),
-            MetadataValue::Uint32(x) => Ok(*x as i32),
-            MetadataValue::Int8(x) => Ok(*x as i32),
-            MetadataValue::Uint8(x) => Ok(*x as i32),
-            MetadataValue::Int16(x) => Ok(*x as i32),
-            MetadataValue::Uint16(x) => Ok(*x as i32),
-            other => Err(anyhow!("`{key}`[{i}] is not an integer (got {other:?})")),
+        .map(|(index, value)| {
+            integer_value(value)
+                .ok_or_else(|| anyhow!("`{key}`[{index}] is not an integer (got {value:?})"))
         })
         .collect()
 }
 
 #[cfg(test)]
+#[path = "tokenizer_identity_tests.rs"]
+mod identity_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
-
-    /// A metadata-only GGUF with a three-token vocabulary.
-    fn tokenizer_gguf(
-        tokens: [&str; 3],
-        token_types: Option<[i32; 3]>,
-        eos: Option<u32>,
-    ) -> (tempfile::TempDir, GgufFile) {
-        use crate::backends::gguf::types::MetaValue;
-        use crate::backends::gguf::writer::GgufWriter;
-        let mut metadata = vec![
-            ("general.architecture", MetaValue::String("qwen35".into())),
-            ("tokenizer.ggml.pre", MetaValue::String("qwen35".into())),
-            (
-                "tokenizer.ggml.tokens",
-                MetaValue::ArrayString(tokens.iter().map(|token| (*token).to_owned()).collect()),
-            ),
-            (
-                "tokenizer.ggml.merges",
-                MetaValue::ArrayString(vec!["a b".into()]),
-            ),
-        ];
-        if let Some(types) = token_types {
-            metadata.push(("tokenizer.ggml.token_type", MetaValue::ArrayI32(types.to_vec())));
-        }
-        if let Some(eos) = eos {
-            metadata.push(("tokenizer.ggml.eos_token_id", MetaValue::U32(eos)));
-        }
-        let mut writer = GgufWriter::new(std::io::Cursor::new(Vec::new()));
-        writer.write_header(0, metadata.len() as u64).expect("header");
-        for (key, value) in &metadata {
-            writer.write_metadata_kv(key, value).expect("metadata");
-        }
-        writer.pad_to_alignment().expect("alignment");
-        writer.finalize().expect("finalize");
-        let directory = tempfile::tempdir().expect("tempdir");
-        let path = directory.path().join("tokenizer.gguf");
-        std::fs::write(&path, writer.into_inner().into_inner()).expect("write GGUF");
-        let gguf = GgufFile::open(&path).expect("open GGUF");
-        (directory, gguf)
-    }
-
-    #[test]
-    fn tokenizer_identity_follows_the_special_tokens_the_builder_registers() {
-        let identity = |tokens, types, eos| {
-            let (_directory, gguf) = tokenizer_gguf(tokens, types, eos);
-            tokenizer_identity(&gguf).expect("identity")
-        };
-        let tokens = ["a", "b", "<|end|>"];
-        let base = identity(tokens, Some([1, 1, 3]), Some(2));
-        assert_eq!(base, identity(tokens, Some([1, 1, 3]), Some(2)), "deterministic");
-        // The same strings and merges with the control token retyped as an
-        // ordinary one: the builder no longer registers it as atomic.
-        assert_ne!(base, identity(tokens, Some([1, 1, 1]), Some(2)));
-        // CONTROL and USER_DEFINED register alike, as do the ordinary types.
-        assert_eq!(base, identity(tokens, Some([1, 1, 4]), Some(2)));
-        assert_eq!(base, identity(tokens, Some([1, 6, 3]), Some(2)));
-        // Without a type array the special set is the special-token ids.
-        assert_eq!(base, identity(tokens, None, Some(2)));
-        assert_ne!(base, identity(tokens, None, Some(1)));
-        assert_ne!(base, identity(tokens, None, None));
-        // A special-token id the engine reads, and the vocabulary itself.
-        assert_ne!(base, identity(tokens, Some([1, 1, 3]), Some(1)));
-        assert_ne!(base, identity(["a", "c", "<|end|>"], Some([1, 1, 3]), Some(2)));
-    }
 
     /// The qwen35 pre-tokenizer regex must be identical to the peer's
     /// literal. If the peer updates the regex, this test reminds us to
