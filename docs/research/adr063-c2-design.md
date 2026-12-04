@@ -790,6 +790,237 @@ bounds only. It does not prove cache/hidden-state bitwise equality, Class A,
 task quality, timing or complete C2 acceptance, and cannot qualify another
 source/image by relabeling these archived results.
 
+### 8.11 Mixed decode-service correction under qualification (2026-12-03)
+
+The original `3449edea` Qwen3.8 append campaign exhausted 20 blocks without
+proving the frozen SSE-gap bound: the paired ratio's 95% CI upper bound was
+1.035703, above 1.025. Its point estimate was below one; this is not evidence
+that K4 is slower. Preserve that failure, its precision stop and all spent
+attempts. A new source correction cannot refund or pool those observations.
+
+Retained maximum-gap frames carried short tool-argument fragments, not long
+file bodies. Two separately bounded host-scope diagnostics observed prefill
+overlapping the silent intervals; these intervals are not exclusive GPU time.
+A synthetic 2K-versus-64-row partition probe changed a logit from
+`0x3edd1570` to `0x3edd1568`. The smaller-partition hypothesis was rejected:
+the 2K non-goal and strict numerical requirements remain unchanged.
+
+Candidate `3329849f` changes only decode-first mixed service: call the existing
+decoder at most four times before the unchanged pending prefill transaction,
+checking a 250 ms budget between complete calls. One call may itself overrun
+that budget; this is not a hard latency limit. Remove fully settled empty
+lanes before reentry, retaining existing fatal checks for other invalid
+handles. Prefill-first service remains one call. Calls are not necessarily
+tokens, native forwards or speculative transactions.
+
+Observed component verification comprises 34 focused scheduler tests, a locked
+release build, and two fresh unprofiled Qwen3.8 K1/K4 calibrations with proven
+cleanup. Independent review accepted all eight tasks and 56 original request
+positions, including unary/SSE tool-result continuation. Full request/assistant
+comparisons match across these arms and the retained original diagnostic
+corpus after normalizing only tool-call identifiers. Actual mixed events
+numbered 50 and 52, each with four service calls; no prefill-first activation
+was observed. Both calibration ordinals are spent, with no retry.
+
+The subsequent current-source append supervisor stopped `Invalid`,
+nonresumable, at `n4-009-b04-A`: an automatic editor-triggered Cargo check
+competed with measurement. Three complete blocks did not reach the registered
+five-block minimum. Preserve every issued ordinal and the unpaired observation;
+do not resume, refund, pool or report a statistical pass or metric failure.
+Rust editing and its automatic checks now require an exclusive build lease.
+
+These observations are not current numerical, paired-quality, statistical or
+whole-C2 qualification. The unchanged 148-case fixture dispatcher bypasses the
+production mixed branch. Its distinct-reviewer raw reproduction is now complete
+on original `3449edea`: 7,332 exact comparisons and the 16 expected divergences
+across eight intentional-negative cases, with no missing case. Preserve those
+original identities rather than relabeling them as current-controller proof.
+Current-controller composition, complete applicable native/state and D1 rows,
+actual Off/Auto/default routes, cancellation, memory, fairness and frozen
+performance gates remain required. Independently registered references may
+retain their original identities; a selected-cell replay alone cannot supply
+the complete required union. No new Native feature, numerical tolerance,
+anchor default, threshold or original finite budget is authorized here.
+
+#### 8.11.1 Actual string-argument progress, not only decode-call priority
+
+The Qwen stream emitter previously waited for a whole `</parameter>` block
+before exposing its value. For grammar-backed calls with request-schema-declared
+raw strings, generated text has an unambiguous type and can be emitted as
+JSON-escaped fragments without guessing a closing quote or speculative parsing.
+Retain a possible closing-tag prefix and exactly one possible wrapper newline;
+preserve every other value byte. Non-string and mixed/unknown schemas keep
+their complete-value conversion. Unconstrained Auto retains its existing
+conversion and fallback policy. Keep the complete function name in the first
+tool delta and validate the complete call at close. An unfinished string that
+has already streamed cannot be retracted or silently made into a completed call.
+
+Component proof comprises 22 emitter/protocol tests, including an actual Axum SSE
+body regression. The latter holds native parameter completion until the body
+consumer receives the real string prefix, then checks mixed string/boolean/string
+arguments and the final `tool_calls` finish. This proves protocol progress, not
+model inference, a speedup or whole-C2 acceptance. Function-name silence and
+decode-ready inter-service wait remain separate performance questions. Native
+arithmetic, token partitions, anchor policy and all frozen gates are unchanged.
+
+### 8.12 Test-only production-controller state custody
+
+The fixture dispatcher remains a component proof, not a substitute for observing
+the actual controller. Opt-in test-executable hooks follow real checkpoint
+creation, selected-anchor restore, each complete successful mixed decode service,
+the pending prefill and both sides of the real Settlement/publication boundary.
+Capture the actual retained-token ledger, native owners and scheduler generations;
+generation zero is a valid initial scheduler generation, not a missing owner.
+Saved checkpoint state, selected state and all peer slots retain separate roles.
+
+Derive the complete state layout and aggregate readback/live-RAM/disk charges
+before borrowed CPU mapping. Read only after the original checked Native work
+has completed: an empty newly submitted encoder cannot fence an active owner.
+Keep strict Q1 stores and fail closed on missing events, incorrect extents,
+owner/publication mismatches or quota exhaustion. Do not add a Native feature,
+change forward arithmetic or infer a ledger from a saved prompt.
+
+Child plans and traces use the existing 16 MiB `c2_matrix_io.META_LIMIT`.
+Reserve that persisted-document ceiling for each child plan, streamed trace
+and proportional complete-index share, rather than charging the general Q1
+128 MiB parser ceiling three times to disk for every child. The strict store
+can only tighten its metadata limit; its writer rejects an over-limit chunk
+before writing it. Plan/index serialization and complete measured file charges
+must still fit their pre-read reservations and the unchanged 16 GiB disk grant.
+Keep the prior 128 MiB-based live metadata ownership charge, cumulative readback
+bound, saved-conversion transient and every actual 2–4-call/all-slot cut.
+The former complete three/four-call reservation contradiction is removed;
+conditional source accounting is not current-image or measured physical fit.
+
+The operator launcher binds a closed owner decision and prospective one-case
+plan to exactly two roles: footprint calibration, then matched cap. An exclusive
+0600 claim is flushed and fsynced before native/host preflight; failure spends
+that ordinal permanently. The existing Native9 outer must independently bind
+the entire actual claim-controller argv, source closure, root and cleanup.
+Model-free process regressions prove launch-control behavior only. Actual
+current-image runtime, source-layout review, diagnostic admission and original
+reference joins remain mandatory; none is supplied by a schema or success flag.
+All original matrix, C23 and append-campaign budgets remain spent as recorded.
+
+Use the physical Python interpreter in the direct outer argv. A genuine
+model-free process control exposed macOS's launcher re-executing Python with
+another `argv[0]`; retain that failed receipt and exact source. The launcher
+now refuses an outer/actual argv mismatch after spending its claim and before
+native preflight, rather than normalizing the discrepancy.
+
+Component verification comprises an optimized locked cfg(test) build with 68
+scheduler tests, 20 strict-store corruption/custody tests, the actual CLI's
+missing-context refusal, and all four real-process claim controls beneath the
+unchanged Native9 supervisor with empty/reaped cleanup. These model-free
+results do not establish a current-image model/state or whole-C2 pass.
+
+Subsequent independent source review rejected the initial bridge: narrowing an
+acquisition preceded creation of its child store, and a successful separate
+output head did not establish the status of earlier target/MTP commands.
+The store ordering is corrected and an actual CPU payload/acquisition round
+trip passes. Test-image target and draft paths retain and check their original
+asynchronous owners, including serving shared-embedding producers, before CPU
+views and success returns. Nested entries check their inherited owners first.
+This reuses hf2q's existing submitted-command collector; production submission,
+Native APIs, numerical arithmetic and prefill partitions remain unchanged.
+Real-Metal fault-propagation regressions and current-model capture still need
+their own observed results; this source correction supplies neither verdict.
+
+The closed authority reader also rejects an incomplete four-lane reference
+before indexing it. A genuine Native9-owned process regression verifies the
+structured refusal without entering the driver or spending a model role.
+
+The compiled subject manifest remains CORE-only. The reviewed claim controller
+joins that manifest; the reused external Native9 outer joins both actual
+prepared `file_sha256` runtime closures instead. Its original source/proof and
+actual Native9 envelope checks still apply. The outer registry admits the
+closed optional controller field only for fresh HTTP. Replay authenticates the
+new controller owner separately from the immutable original reference owner;
+neither owner can substitute for the other or authorize reference recapture.
+Retained discovery charges every `proof-run-*` directory, including failed and
+current CPU proof trees, rather than only enumerated historical versions.
+
+Formal diagnostic admission must independently authenticate the production
+predecessor's mounted-disk request, contract and source closure. Derive APFS,
+image-inode and physical backing-SSD custody from that contract and its captured
+kernel topology, not private producer execution or the review host's filesystem.
+Require complete canonical hash-chained journals joined one-to-one to baseline,
+prelaunch, runtime, terminal and publication observations, plus both postreceipt
+observations. Recompute independent filesystem floors, remaining-output reserves
+and all retained/current/pending/log byte charges; a missing matched raw log,
+missing sample or changed custody is a refusal, not a metadata-only pass.
+
+Count both complete canonical metadata parents: the immutable claim/config/packet
+directory and the prepared/outer/attempt directory. Config and packet must share
+the reserved claim parent; prepared and outer evidence remain under the reserved
+output parent. The live observer and formal reader share the same root/size
+implementation, deduplicate an identical parent, refuse nested/aliased roots and
+reject retained-root overlap with either parent. Every baseline, prelaunch,
+runtime and publication charge includes these directories; final replay also
+charges late outer or other metadata added after receipt publication. Metadata
+is not exempt from the existing grant, remaining-output reserves or paired cap.
+
+Keep metadata ownership separate rather than flattening every retained and
+registered-input binding into the execution-source map. The complete
+`plan.transitive` map remains in the prepared plan; the complete retained-root
+inventory remains in its SHA-bound manifest, with only its reference and measured
+total in `retained_outputs`. Execution sources retain the complete current code,
+compiled manifest and direct-document closure, including shared code bindings.
+Every owner remains authenticated at preparation, preclaim, dispatch/prelaunch,
+matched replay, post-validation/publication and formal consumption. Conflicting
+cross-owner digests refuse. Publishers must reject an encoded prepared document
+above the existing 16 MiB reader limit before writing it; neither a larger parser
+ceiling nor an omitted dependency is a transport fix.
+
+Retained inventory v3 uses a bounded index of SHA-bound per-root inventories;
+each document stays within 16 MiB and retains its complete absolute leaf map.
+Root identity and logical-byte joins must match the index. Canonical distinct
+inventory documents live outside payload and live-output roots, avoiding
+self-reference or double charging. Their actual encoded bytes, including the
+index itself, are added to the retained total before applying paired/global
+caps. Missing documents, hash changes and wrong root joins refuse. Historical
+oversized preparations are opaque retained blobs joined to independently
+acquired small configuration bindings, not decoded as current authority.
+
+#### Cold supervisor and immutable-envelope boundary
+
+The immutable claim controller has a separate **4 MiB outer-manifest limit**,
+checked after it creates and fsyncs the claim. Validate the actual encoded
+envelope before spending a role. Keep complete execution bindings in that
+envelope; authenticate the complete registered-input owner through its bound
+prepared document and the complete retained owner through its bound index.
+Flattening those inventories again is not required and can spend a role before
+the driver starts. Bind the actual stronger preclaim record into the envelope
+without making the record refer back to the envelope's hash.
+
+Before claiming, exercise the actual driver's complete metadata-only dispatch
+checks in a fresh interpreter with the intended clean environment and import
+context. A warmed prover process or public-reader pass does not prove that cold
+private imports work. Establish the shared sibling import path before retained
+validation, and authenticate execution sources before importing the shared
+retained reader. This does not permit model loading during preclaim.
+
+Predispatch failure publication must work before the attempt directory exists.
+Use the existing, charged prepared parent for that journal, preserve the original
+exception in stderr and durable failure/fatal records, and do not overwrite it
+with a generic retained-disposition message. Journal failure never authorizes
+lease release; independently proven Native9 cleanup remains required.
+
+Observed December3,2026: the original ordinal0 launch on compiled subject
+`5ae9c315` and observer `86618500` entered protected retention, then failed its
+450-second outer deadline. Native9 proved empty/reaped cleanup; the immutable
+claim remains spent and ordinal1 remains unclaimed. There is no completed
+numerical acquisition or borrowable footprint. The original exception was lost
+because its journal targeted an absent attempt directory. Subsequent
+metadata-only isolation raised `ModuleNotFoundError` for
+`c2_controller_state_authority`: the private path setup occurred after its first
+retained-reader import. That isolation is new evidence, not recovered original
+stderr. Outer receipt SHA256:
+`c3b2f0953f10d7cfd950266a480fb38368d131111afa6fe2ac4e1edae57e82e2`.
+Neither cleanup, CPU controls, green CI nor a corrected source grants a retry,
+relabels the failed role, or qualifies C2.
+
+
 ## 9. Risks and non-goals
 
 | ID | Risk | Mitigation |

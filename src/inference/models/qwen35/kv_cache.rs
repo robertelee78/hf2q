@@ -55,6 +55,7 @@ mod la_restore;
 #[cfg(test)]
 pub(crate) mod q1_capture_layout;
 mod slot_spill;
+mod demand_backing;
 mod source_teacher;
 use allocation_plan::{
     ensure_capture_with, CaptureAllocationPlan, CaptureRole, ExistingCapture,
@@ -79,6 +80,9 @@ pub struct FullAttnKvSlot {
     /// Per-seq write cursor. `current_len[s]` = number of tokens already
     /// stored for sequence s.
     pub current_len: Vec<u32>,
+    /// Prefix actually written by cache producers/copies. Metadata-only cursor
+    /// changes do not initialize backing; rollback never lowers this high water.
+    pub(crate) initialized_len: Vec<u32>,
     /// Production TQ K/V buffers. `Some` when the cache is constructed
     /// with `tq_kv_active = true` (the default and canonical-launcher
     /// path); `None` for the explicit `HF2Q_TQ_KV=0` F32 control path.
@@ -189,6 +193,11 @@ pub struct LinearAttnStateSlot {
 }
 
 impl FullAttnKvSlot {
+    pub(crate) fn commit_written_rows(&mut self, slot: usize, end: u32) {
+        self.initialized_len[slot] = self.initialized_len[slot].max(end);
+        self.current_len[slot] = end;
+    }
+
     /// ADR-027 Phase B iter-9 — encode one token's K and V into the
     /// TQ-active byte-packed buffers via mlx-native's
     /// `dispatch_hadamard_quantize_kv_hb`.
@@ -204,9 +213,9 @@ impl FullAttnKvSlot {
     ///   via [`HybridKvCache::new_with_options`] with `tq_kv_active = true`.
     /// - `head_dim` must be 256 or 512 (kernel requirement).
     /// - `codebook_bits` must be 5, 6, or 8.
-    /// - `cache_capacity` must equal the slot's `max_seq_len` from
-    ///   construction time (the kernel computes the linear offset
-    ///   `head*capacity*head_dim + write_pos*head_dim + dim`).
+    /// - `cache_capacity` must equal the current materialized FA capacity
+    ///   (`HybridKvCache::full_attn_capacity`), because the kernel offset is
+    ///   `head*capacity*head_dim + write_pos*head_dim + dim`.
     /// - `write_pos < cache_capacity` for the global path; the kernel
     ///   wraps for the sliding path.
     ///
@@ -684,8 +693,8 @@ impl FullAttnKvSlot {
     /// * `n_tokens`       — number of consecutive cache positions
     ///   `[start_pos..start_pos+n_tokens)` to dequant.
     /// * `start_pos`      — first cache position to read (inclusive).
-    /// * `cache_capacity` — must equal the slot's `max_seq_len` from
-    ///   construction time (the kernel uses it as the per-head stride).
+    /// * `cache_capacity` — current materialized FA capacity, used as the
+    ///   per-head stride; not the logical `max_seq_len` admission limit.
     ///
     /// # Errors
     ///
@@ -1111,7 +1120,7 @@ pub struct HybridKvCache {
     /// `layer_idx == cfg.num_hidden_layers`; absent for non-MTP GGUFs.
     pub mtp_slot: Option<FullAttnKvSlot>,
     pub linear_attn: Vec<LinearAttnStateSlot>,
-    /// Maximum tokens the full-attn K/V buffers can hold per sequence.
+    /// Logical context limit per sequence, independent of materialized backing.
     pub max_seq_len: u32,
     pub n_seqs: u32,
     /// Number of DeltaNet conv channels (derived from config; cached here so
@@ -1158,6 +1167,15 @@ pub struct HybridKvCache {
     /// Monotonic identity of each slot's physical cache lineage. Append-only
     /// writes preserve it; reset, graft replacement, drop and fork advance it.
     slot_state_generation: Vec<u64>,
+    /// Physical FA row stride; initialized high waters live with each FA slot.
+    fa_backing_rows: u32,
+    /// Conservative lifetime requested-byte charge. Replacement/drop is not a
+    /// release receipt; failed growth allocations are not refunded.
+    fa_allocation_charge: usize,
+    fa_allocation_budget: Option<usize>,
+    /// Last queue that actually encoded target/MTP writes, not necessarily
+    /// the distinct queue used to provision these shared-storage roots.
+    fa_producer_device: Option<MlxDevice>,
 }
 
 /// Resolved slot index for a given model layer.
@@ -1314,6 +1332,26 @@ impl HybridKvSlotAnchor {
         Ok(invalid)
     }
 
+    /// CPU-only checkpoint geometry for registering observation extents before
+    /// mapping the retained image. Cursor storage is borrowed, not copied.
+    #[cfg(test)]
+    pub(crate) fn test_geometry(&self) -> (usize, u64, u32, &[u32], Option<u32>) {
+        (
+            self.prompt_len,
+            self.state_generation,
+            self.graft_len,
+            &self.full_attn_current_len,
+            self.mtp_current_len,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_image_words(&self) -> Vec<u32> {
+        self.linear_image
+            .as_ref()
+            .map_or_else(Vec::new, LaAnchorImage::words)
+    }
+
     /// Everything the checkpoint holds, for bitwise comparison in tests.
     #[cfg(test)]
     pub(crate) fn test_words(&self) -> (usize, u64, u32, Vec<u32>, Option<u32>, Vec<u32>) {
@@ -1323,9 +1361,7 @@ impl HybridKvSlotAnchor {
             self.graft_len,
             self.full_attn_current_len.clone(),
             self.mtp_current_len,
-            self.linear_image
-                .as_ref()
-                .map_or_else(Vec::new, LaAnchorImage::words),
+            self.test_image_words(),
         )
     }
 }
@@ -2066,9 +2102,9 @@ impl HybridKvCache {
     /// - Per full-attn layer: 256*2*262144*1*4 = 512 MB × 2 (K+V) = 1 GB
     /// - Total for 10 full-attn layers ≈ 10 GB of KV cache alone.
     ///
-    /// Callers should pick `max_seq_len` for their actual use (e.g. 8192 or
-    /// 32768) rather than always using `cfg.max_position_embeddings`. See
-    /// ADR-013 Risk R8.
+    /// `max_seq_len` remains the logical admission limit. Only
+    /// `min(max_seq_len, 16384)` FA rows are initially materialized; later
+    /// appends grow backing without reducing the configured serving context.
     ///
     /// # Errors
     ///
@@ -2123,9 +2159,9 @@ impl HybridKvCache {
         Ok(cache)
     }
 
-    /// Requested payload of the exact boot allocation plan, including MTP.
-    /// This deliberately counts overwrite-only full-attention roots too:
-    /// allocation ownership is not a physical-residency/reclamation assertion.
+    /// Conservative configured payload envelope charged before boot, including
+    /// MTP and eventual full FA capacity. Materializing fewer rows must not
+    /// shrink the live-RAM allowance for full-context snapshots and anchors.
     pub(crate) fn initial_cache_payload_bytes(
         cfg: &Qwen35Config,
         max_seq_len: u32,
@@ -2146,8 +2182,10 @@ impl HybridKvCache {
         tq_kv_active: bool,
         include_mtp: bool,
     ) -> Result<Self> {
-        let plan =
-            HybridCacheAllocationPlan::new(cfg, max_seq_len, n_seqs, tq_kv_active, include_mtp)?;
+        let fa_backing_rows = demand_backing::initial_rows(max_seq_len);
+        let plan = HybridCacheAllocationPlan::new(
+            cfg, fa_backing_rows, n_seqs, tq_kv_active, include_mtp,
+        )?;
         let allocated = plan.allocate_with(|root| root.allocate(device))?;
         let conv_channels = plan.conv_channels;
         let mut full_attn = Vec::new();
@@ -2188,16 +2226,20 @@ impl HybridKvCache {
             la_capture_active_tokens: None,
             graft_len: vec![0; n_seqs as usize],
             slot_state_generation: vec![0; n_seqs as usize],
+            fa_backing_rows,
+            fa_allocation_charge: plan.total_bytes,
+            fa_allocation_budget: None,
+            fa_producer_device: None,
         })
     }
 
     /// Reset semantic state without touching unread full-attention pages.
     ///
-    /// Full K/V is valid only below `current_len`; lowering the cursor makes
-    /// prior bytes unobservable. Zeroing the entire logical capacity here
-    /// would commit every page of every slot and defeat full-context virtual
-    /// reservation. DeltaNet recurrent/conv state is semantic input, so
-    /// [`Self::reset`] still zeros those comparatively small buffers.
+    /// Full K/V is observable below `current_len`; reset lowers cursors but
+    /// does not clear initialized high waters or write unread FA tails.
+    /// Demand growth preserves those initialized rows at their real stride.
+    /// DeltaNet recurrent/conv state is semantic input, so [`Self::reset`]
+    /// still zeros those comparatively small buffers.
     ///
     /// `pub(crate)` because the qwen35 `--benchmark` 5-iter loop in
     /// `src/serve/mod.rs::cmd_generate_qwen35` calls this between
@@ -2525,11 +2567,12 @@ impl HybridKvCache {
                 full.current_len[slot_idx]
             );
         }
+        self.ensure_fa_backing(n_slots as usize)?;
         if self.tq_kv_active {
             self.splice_graft_tq_rows(slot, bank, n_slots)?;
         } else {
             let n_seqs_us = self.n_seqs as usize;
-            let max_len_us = self.max_seq_len as usize;
+            let max_len_us = self.full_attn_capacity() as usize;
             for (graph_layer, slot_of) in self.per_layer_slot.iter().enumerate() {
                 let LayerSlot::Full(rank) = slot_of else {
                     continue;
@@ -2580,7 +2623,7 @@ impl HybridKvCache {
                     graph_layer,
                     "V",
                 )?;
-                full.current_len[slot_idx] = n_slots;
+                full.commit_written_rows(slot_idx, n_slots);
             }
         }
         self.graft_len[slot_idx] = n_slots;
@@ -2682,7 +2725,7 @@ impl HybridKvCache {
                 n_slots,
                 heads,
                 head_dim,
-                self.max_seq_len,
+                self.fa_backing_rows,
                 0,
                 0,
                 false,
@@ -2700,7 +2743,7 @@ impl HybridKvCache {
                 n_slots,
                 heads,
                 head_dim,
-                self.max_seq_len,
+                self.fa_backing_rows,
                 0,
                 0,
                 false,
@@ -2712,7 +2755,7 @@ impl HybridKvCache {
                 &self.device,
             )
             .with_context(|| format!("graft TQ encode V (layer {graph_layer})"))?;
-            full.current_len[slot_idx] = n_slots;
+            full.commit_written_rows(slot_idx, n_slots);
         }
         encoder
             .commit_and_wait()
@@ -4048,6 +4091,10 @@ impl HybridKvCache {
     ///   `cfg`-shape cache — caller bug)
     /// - any `as_slice` / `as_mut_slice` call fails
     pub fn restore_from(&mut self, snapshot: &HybridKvCacheSnapshot) -> Result<()> {
+        let required = snapshot.full_attn_current_len.iter().flatten()
+            .chain(snapshot.mtp.iter().flat_map(|mtp| mtp.current_len.iter()))
+            .copied().max().unwrap_or(0);
+        self.ensure_fa_backing(required as usize)?;
         anyhow::ensure!(
             snapshot.full_attn_k.len() == self.full_attn.len(),
             "restore_from: full_attn slot count mismatch ({} snapshot vs {} cache)",
@@ -4084,30 +4131,32 @@ impl HybridKvCache {
             // iter-30 TQ-only mode where SDPA reads slot.tq directly
             // and F32 backing is absent on both sides.
             if let (Some(k_buf), Some(dst_k)) = (k_snap, slot.k.as_mut()) {
-                copy_buffer_bytes(k_buf, dst_k).context("restore full_attn.k")?;
+                demand_backing::copy_rows(k_buf, dst_k, len_snap).context("restore full_attn.k")?;
             }
             if let (Some(v_buf), Some(dst_v)) = (v_snap, slot.v.as_mut()) {
-                copy_buffer_bytes(v_buf, dst_v).context("restore full_attn.v")?;
+                demand_backing::copy_rows(v_buf, dst_v, len_snap).context("restore full_attn.v")?;
             }
             // iter-35 (sub-iter 23d-α): TQ restore. Mirrors F32 path's
             // (Some,Some) source/destination guard. When source has TQ
             // (iter-34 production case under tq_kv_active=true) AND
             // destination slot has TQ buffers, copy all 4 byte payloads.
             if let (Some(tq_src), Some(tq_dst)) = (tq_snap, slot.tq.as_mut()) {
-                copy_buffer_bytes(&tq_src.k_packed, &mut tq_dst.k_packed)
+                demand_backing::copy_rows(&tq_src.k_packed, &mut tq_dst.k_packed, len_snap)
                     .context("restore full_attn.tq.k_packed")?;
-                copy_buffer_bytes(&tq_src.k_norms, &mut tq_dst.k_norms)
+                demand_backing::copy_rows(&tq_src.k_norms, &mut tq_dst.k_norms, len_snap)
                     .context("restore full_attn.tq.k_norms")?;
-                copy_buffer_bytes(&tq_src.v_packed, &mut tq_dst.v_packed)
+                demand_backing::copy_rows(&tq_src.v_packed, &mut tq_dst.v_packed, len_snap)
                     .context("restore full_attn.tq.v_packed")?;
-                copy_buffer_bytes(&tq_src.v_norms, &mut tq_dst.v_norms)
+                demand_backing::copy_rows(&tq_src.v_norms, &mut tq_dst.v_norms, len_snap)
                     .context("restore full_attn.tq.v_norms")?;
             }
             anyhow::ensure!(
                 len_snap.len() == slot.current_len.len(),
                 "restore_from: full_attn current_len shape mismatch"
             );
-            slot.current_len.copy_from_slice(len_snap);
+            for (index, &end) in len_snap.iter().enumerate() {
+                slot.commit_written_rows(index, end);
+            }
         }
         match (&snapshot.mtp, self.mtp_slot.as_mut()) {
             (Some(snap), Some(slot)) => {
@@ -4116,27 +4165,29 @@ impl HybridKvCache {
                 // (iter-23c-α). Restore is a no-op when either side is
                 // None — matches iter-30 TQ-only mode.
                 if let (Some(snap_k), Some(dst_k)) = (&snap.k, slot.k.as_mut()) {
-                    copy_buffer_bytes(snap_k, dst_k).context("restore mtp.k")?;
+                    demand_backing::copy_rows(snap_k, dst_k, &snap.current_len).context("restore mtp.k")?;
                 }
                 if let (Some(snap_v), Some(dst_v)) = (&snap.v, slot.v.as_mut()) {
-                    copy_buffer_bytes(snap_v, dst_v).context("restore mtp.v")?;
+                    demand_backing::copy_rows(snap_v, dst_v, &snap.current_len).context("restore mtp.v")?;
                 }
                 // iter-35: MTP TQ restore.
                 if let (Some(tq_src), Some(tq_dst)) = (&snap.tq, slot.tq.as_mut()) {
-                    copy_buffer_bytes(&tq_src.k_packed, &mut tq_dst.k_packed)
+                    demand_backing::copy_rows(&tq_src.k_packed, &mut tq_dst.k_packed, &snap.current_len)
                         .context("restore mtp.tq.k_packed")?;
-                    copy_buffer_bytes(&tq_src.k_norms, &mut tq_dst.k_norms)
+                    demand_backing::copy_rows(&tq_src.k_norms, &mut tq_dst.k_norms, &snap.current_len)
                         .context("restore mtp.tq.k_norms")?;
-                    copy_buffer_bytes(&tq_src.v_packed, &mut tq_dst.v_packed)
+                    demand_backing::copy_rows(&tq_src.v_packed, &mut tq_dst.v_packed, &snap.current_len)
                         .context("restore mtp.tq.v_packed")?;
-                    copy_buffer_bytes(&tq_src.v_norms, &mut tq_dst.v_norms)
+                    demand_backing::copy_rows(&tq_src.v_norms, &mut tq_dst.v_norms, &snap.current_len)
                         .context("restore mtp.tq.v_norms")?;
                 }
                 anyhow::ensure!(
                     snap.current_len.len() == slot.current_len.len(),
                     "restore_from: mtp current_len shape mismatch"
                 );
-                slot.current_len.copy_from_slice(&snap.current_len);
+                for (index, &end) in snap.current_len.iter().enumerate() {
+                    slot.commit_written_rows(index, end);
+                }
             }
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => {
@@ -4212,6 +4263,7 @@ impl HybridKvCache {
         snapshot: &HybridKvCacheSnapshot,
         n_tokens: usize,
     ) -> Result<()> {
+        self.ensure_fa_backing(n_tokens)?;
         anyhow::ensure!(
             snapshot.full_attn_k.len() == self.full_attn.len(),
             "restore_partial: full_attn slot count mismatch ({} snapshot vs {} cache)",
@@ -4299,9 +4351,8 @@ impl HybridKvCache {
                 !slot.current_len.is_empty(),
                 "restore_partial: slot.current_len is empty"
             );
-            slot.current_len[0] = n_tokens as u32;
-            for v in slot.current_len.iter_mut().skip(1) {
-                *v = n_tokens as u32;
+            for index in 0..slot.current_len.len() {
+                slot.commit_written_rows(index, n_tokens as u32);
             }
         }
 
@@ -4356,8 +4407,8 @@ impl HybridKvCache {
                 );
                 let boundary = u32::try_from(n_tokens)
                     .context("restore_partial: n_tokens exceeds u32 cursor range")?;
-                for (dst, &src) in slot.current_len.iter_mut().zip(snap.current_len.iter()) {
-                    *dst = src.min(boundary);
+                for (index, &src) in snap.current_len.iter().enumerate() {
+                    slot.commit_written_rows(index, src.min(boundary));
                 }
             }
             (None, None) => {}
@@ -4393,25 +4444,7 @@ impl HybridKvCache {
 
     /// Total allocated bytes across all slots (for memory accounting / logs).
     pub fn total_bytes(&self) -> usize {
-        let mut n = 0usize;
-        for s in &self.full_attn {
-            // iter-29 (sub-sub-iter 23c-α): Optional K/V — 0 bytes when
-            // None (iter-30 TQ-only mode); element_count×4 when Some.
-            if let Some(b) = s.k.as_ref() {
-                n += b.element_count() * 4;
-            }
-            if let Some(b) = s.v.as_ref() {
-                n += b.element_count() * 4;
-            }
-        }
-        if let Some(s) = &self.mtp_slot {
-            if let Some(b) = s.k.as_ref() {
-                n += b.element_count() * 4;
-            }
-            if let Some(b) = s.v.as_ref() {
-                n += b.element_count() * 4;
-            }
-        }
+        let mut n = self.full_attn_bytes_breakdown().total_bytes();
         for s in &self.linear_attn {
             n += s.conv_state.element_count() * 4
                 + s.conv_state_scratch.element_count() * 4
@@ -4465,6 +4498,7 @@ fn full_attn_slot_from_roots(
         v,
         tq,
         current_len: vec![0; n_seqs as usize],
+        initialized_len: vec![0; n_seqs as usize],
     }
 }
 
@@ -4871,9 +4905,9 @@ impl crate::serve::multi_seq_kv::MultiSeqKvCache for HybridKvCache {
         }
         // 2. Layout: SeparateSlots is the only layout HybridKvCache supports
         //    — no LayoutNotSupported branch.
-        // 3. Budget: SeparateSlots cannot SlotOom on append (buffers are
-        //    pre-allocated at construction; cursor overflow is bounded by
-        //    `max_seq_len` and protected by `saturating_add` below).
+        // Metadata only: this acknowledges rows prepared by the caller. Actual
+        // GPU/copy writers materialize before access and publish initialized_len.
+        // Advancing this cursor alone never initializes or copies FA backing.
         //
         // ADR-040 Phase A2a scope: bump current_len across all full_attn
         // slots + the MTP slot.  Linear-attn cursor lift is DEFERRED to
@@ -5085,7 +5119,7 @@ impl crate::serve::multi_seq_kv::MultiSeqKvCache for HybridKvCache {
                 })?;
             }
             // Cursor copy AFTER buffer copy.
-            slot.current_len[dst_idx] = cur_src;
+            slot.commit_written_rows(dst_idx, cur_src);
         }
         // ADR-059: the graft region is part of the slot's state — a fork
         // of a grafted conversation carries its graft (the byte copy
@@ -5167,7 +5201,7 @@ impl crate::serve::multi_seq_kv::MultiSeqKvCache for HybridKvCache {
                     }
                 })?;
             }
-            mtp.current_len[dst_idx] = cur_src;
+            mtp.commit_written_rows(dst_idx, cur_src);
         }
 
         // (3) Linear-attn slots: recurrent + conv_state + scratches +
@@ -8997,8 +9031,9 @@ mod tests {
             }
         };
         let cfg = moe_cfg_40layer();
-        let cache = HybridKvCache::new_with_options(&cfg, &device, 32768, 1, true)
+        let mut cache = HybridKvCache::new_with_options(&cfg, &device, 32768, 1, true)
             .expect("kv tq-on at 32K");
+        cache.ensure_fa_backing(32768).expect("materialize the full 32K control");
         let breakdown = cache.full_attn_bytes_breakdown();
         assert_eq!(breakdown.n_full_attn_slots, 10);
         // **iter-34 LOAD-BEARING REGRESSION-PIN AT 32K SHAPE.**
@@ -12888,6 +12923,31 @@ mod tests {
         /// `[n_seqs, heads, max_seq_len, head_dim]` layout.
         fn elem(slot: usize, head: usize, pos: usize, head_dim: usize, max_len: usize) -> usize {
             ((slot * 2 + head) * max_len + pos) * head_dim
+        }
+
+        #[test]
+        fn demand_backing_graft_boundary_preserves_other_physical_slots() {
+            let _gpu = crate::inference::hf2q_gpu_test_lock();
+            let Some(device) = device() else { return };
+            for tq in [false, true] {
+                let dim = if tq { 256 } else { 8 };
+                let cfg = graft_cfg(dim);
+                let mut growing = HybridKvCache::new_with_options(&cfg, &device, 16385, 4, tq).unwrap();
+                let mut control = HybridKvCache::new_with_options(&cfg, &device, 16385, 4, tq).unwrap();
+                control.ensure_fa_backing(16385).unwrap();
+                let peers = bank(2, 2, dim as usize, &[3, 7]);
+                for slot in 1..4 {
+                    growing.splice_graft_for_slot(SlotId(slot), &peers).unwrap();
+                    control.splice_graft_for_slot(SlotId(slot), &peers).unwrap();
+                }
+                let boundary = bank(16385, 2, dim as usize, &[3, 7]);
+                growing.splice_graft_for_slot(SlotId(0), &boundary).unwrap();
+                control.splice_graft_for_slot(SlotId(0), &boundary).unwrap();
+                assert_eq!(growing.full_attn_capacity(), 16385);
+                for slot in 0..4 {
+                    assert!(growing.spill_slot(SlotId(slot)).unwrap() == control.spill_slot(SlotId(slot)).unwrap());
+                }
+            }
         }
 
         #[test]

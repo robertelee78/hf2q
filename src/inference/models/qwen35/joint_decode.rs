@@ -471,6 +471,12 @@ impl Qwen35Model {
             &JointPlan,
         ) -> Result<R>,
     ) -> Result<R> {
+        // Check the enclosing scope before temporarily replacing its owner list.
+        #[cfg(test)]
+        super::super::encoder_stage::settle_submitted()
+            .context("original parent commands before nested joint target scope")?;
+        #[cfg(test)]
+        let _submitted = super::super::encoder_stage::SubmittedCommands::open(true);
         self.ensure_gpu_cache_primed()?;
         let pool_operation = decode_pool::profile::Operation::enter(self as *const _ as usize)?;
         let result = GPU_CACHE.with(|cell| -> Result<R> {
@@ -497,6 +503,18 @@ impl Qwen35Model {
             mlx_native::command_timeline::mark("joint.pool_reset");
             encode(device, registry, layer_weights, output_head, &plan)
         });
+        #[cfg(test)]
+        let result = match (
+            result,
+            super::super::encoder_stage::settle_submitted()
+                .context("original joint target commands before test-state observation"),
+        ) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(gpu)) => Err(gpu),
+            (Err(host), Err(gpu)) => Err(gpu.context(format!(
+                "the joint target had already failed on the host: {host:#}"
+            ))),
+        };
         pool_operation.complete()?;
         result
     }
@@ -540,6 +558,13 @@ impl Qwen35Model {
             "Qwen joint forward packs {} rows at width {width}",
             rows.len()
         );
+        kv_cache.bind_fa_producer(device)?;
+        let required_backing = packing.windows.iter().try_fold(0usize, |required, window| {
+            Ok::<_, anyhow::Error>(required.max(kv_cache.fa_append_requirement(
+                window.slot, window.rows, false,
+            )?))
+        })?;
+        kv_cache.ensure_fa_backing(required_backing)?;
         #[cfg(test)]
         {
             use crate::serve::api::engine_qwen35::anchor_exactness_tests::{
@@ -977,15 +1002,19 @@ impl Qwen35Model {
             crate::inference::stage_profile::boundary(enc, "adr065.ffn_moe")
                 .with_context(|| format!("profile Qwen joint FFN layer {layer_idx}"))?;
             if closes_chain(layer_idx, chain_n, n_layers) {
-                chain
+                let mut submitted = chain
                     .take()
-                    .expect("joint layer encoder opened above")
-                    .commit_labeled("qwen35.joint_decode.layers");
+                    .expect("joint layer encoder opened above");
+                submitted.commit_labeled("qwen35.joint_decode.layers");
+                #[cfg(test)]
+                super::super::encoder_stage::retain_submitted(submitted, "qwen35.joint_decode.layers");
             }
             retained.push(std::mem::replace(&mut hidden, output));
         }
         if let Some(mut enc) = chain.take() {
             enc.commit_labeled("qwen35.joint_decode.layers.flush");
+            #[cfg(test)]
+            super::super::encoder_stage::retain_submitted(enc, "qwen35.joint_decode.layers.flush");
         }
         mlx_native::command_timeline::mark("joint.layers_committed");
         drop(pooled_scope);
@@ -1239,10 +1268,13 @@ impl Qwen35Model {
                 mlx_native::command_timeline::mark("joint.host_work_end");
             } else {
                 enc.commit_labeled(head_label);
+                #[cfg(test)]
+                super::super::encoder_stage::retain_submitted(enc, head_label);
                 mlx_native::command_timeline::mark("joint.head_submitted");
                 mlx_native::command_timeline::mark("joint.host_work_begin");
                 host_work();
                 mlx_native::command_timeline::mark("joint.host_work_end");
+                #[cfg(not(test))]
                 enc.wait_until_completed()
                     .map_err(|e| anyhow!("Qwen joint decode command buffer: {e}"))?;
             }
@@ -1250,6 +1282,9 @@ impl Qwen35Model {
             enc.commit_and_wait_labeled(head_label)
                 .map_err(|e| anyhow!("Qwen joint decode command buffer: {e}"))?;
         }
+        #[cfg(test)]
+        super::super::encoder_stage::settle_submitted()
+            .context("original joint target commands before output readback")?;
         mlx_native::command_timeline::mark("joint.head_completed");
         #[cfg(test)]
         if let Some(snapshots) = c23_layers {

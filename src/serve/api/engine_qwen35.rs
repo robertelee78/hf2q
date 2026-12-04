@@ -1103,9 +1103,9 @@ impl Qwen35LoadedModel {
         }
         let device = crate::inference::device_settle::SettledDevice::new()
             .context("ADR-040 C2d: MlxDevice::new for Qwen35 multi-seq KV provisioning")?;
-        // Every agent slot receives the complete model context. The Qwen KV
-        // allocator reserves full-attention storage lazily, while scheduler
-        // admission governs aggregate physical high-water use.
+        // Every slot retains the full logical model context. FA resources
+        // initially materialize at most 16,384 rows and grow transactionally;
+        // physical residency/fit still requires source-bound calibration.
         crate::inference::models::qwen35::prefill_prepared::validate_at_worker_start()?;
         let max_seq_len = self.model.cfg.max_position_embeddings;
         let restore_value = std::env::var_os("HF2Q_QWEN_LA_GPU_RESTORE");
@@ -13384,6 +13384,89 @@ mod tests {
                 crate::serve::api::qwen35_speculation::QwenSpeculationPolicy::Off,
             ),
             slot_spill_budget_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn demand_backing_disk_hydration_restores_grown_prefix_into_fresh_lazy_cache() {
+        use crate::serve::kv_persist::families::qwen35_disk_persistor::Qwen35DiskPersistor;
+        use crate::serve::kv_persist::families::qwen35_hybrid_persistor::{
+            cfg_from_cache, FullAttnCodec, LcpSidecarMetadata,
+        };
+        use crate::serve::kv_persist::format::ModelFingerprint;
+        use crate::serve::kv_persist::lcp_registry::LcpKey;
+        const ROWS: usize = 16385;
+        let _gpu = crate::inference::hf2q_gpu_test_lock();
+        let Ok(device) = MlxDevice::new() else { return };
+        for tq in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut cfg = moe_cfg_40layer_for_cache_test();
+            cfg.max_position_embeddings = 262144;
+            cfg.mtp_num_hidden_layers = 1;
+            let mut source = HybridKvCache::new_with_options(&cfg, &device, 262144, 1, tq).unwrap();
+            source.ensure_fa_backing(ROWS).unwrap();
+            let plant = |buffer: &mut MlxBuffer, seed: usize| {
+                let shape = buffer.shape();
+                let (heads, capacity, inner) = (shape[1], shape[2], shape[3]);
+                let row_bytes = inner * buffer.dtype().size_of();
+                let bytes = buffer.as_mut_slice::<u8>().unwrap();
+                for head in 0..heads {
+                    let start = head * capacity * row_bytes;
+                    for (offset, byte) in bytes[start..start + ROWS * row_bytes].iter_mut().enumerate() {
+                        *byte = ((seed + head * 31 + offset) % 251) as u8;
+                    }
+                }
+            };
+            for (layer, block) in source.full_attn.iter_mut().chain(source.mtp_slot.iter_mut()).enumerate() {
+                if let Some(tq) = block.tq.as_mut() {
+                    for (root, buffer) in [&mut tq.k_packed, &mut tq.k_norms, &mut tq.v_packed, &mut tq.v_norms].into_iter().enumerate() {
+                        plant(buffer, layer * 53 + root * 17);
+                    }
+                }
+                for (root, buffer) in block.k.iter_mut().chain(block.v.iter_mut()).enumerate() {
+                    plant(buffer, layer * 53 + root * 17);
+                }
+                block.commit_written_rows(0, ROWS as u32);
+            }
+            let key = LcpKey {
+                model_fingerprint: ModelFingerprint([37; 32]),
+                tenant_id: "demand-backed-hydration".into(),
+                params_hash: 17,
+            };
+            let prompt: Vec<u32> = (0..ROWS).map(|index| (index % 256) as u32).collect();
+            let sidecar = LcpSidecarMetadata {
+                model_fingerprint: key.model_fingerprint.clone(),
+                tenant_id: key.tenant_id.clone(),
+                params_hash: key.params_hash,
+                prompt_tokens: prompt.clone(),
+                sliding_window: 0,
+                linear_capacity: ROWS as u64,
+            };
+            {
+                let disk = Qwen35DiskPersistor::new(directory.path().to_path_buf()).unwrap();
+                let snapshot = source.snapshot_prefix(&device, ROWS).unwrap();
+                disk.write(&cfg_from_cache(&source, FullAttnCodec::F32Dense).unwrap(),
+                    &lcp_key_to_filename_hex(&key), &snapshot, &sidecar).unwrap();
+            }
+            let mut fresh = HybridKvCache::new_with_options(&cfg, &device, 262144, 1, tq).unwrap();
+            let mut loaded = synth_loaded_model_for_alloc_test(cfg, tq);
+            loaded.disk_persistor = Some(Arc::new(Qwen35DiskPersistor::new(directory.path().to_path_buf()).unwrap()));
+            loaded.hydrate_lcp_registry_from_disk(&fresh, &device);
+            assert_eq!(fresh.full_attn_capacity(), 16384, "hydration must not eagerly materialize the serving cache");
+            let mut continuation = prompt.clone();
+            continuation.push(11);
+            let hydrated = loaded.lcp_registry.lookup(&key, &continuation)
+                .expect("fresh lazy cache must admit the grown on-disk snapshot on its first hydration");
+            assert_eq!(hydrated.k, ROWS);
+            fresh.restore_partial(&hydrated.dense_kvs[0], hydrated.k).unwrap();
+            assert_eq!(fresh.full_attn_capacity(), 65536);
+            assert!(fresh.spill_slot(SlotId(0)).unwrap() == source.spill_slot(SlotId(0)).unwrap(),
+                "actual decoded and restored F32/TQ/MTP prefix bytes must survive hydration");
+            loaded.hydrate_lcp_registry_from_disk(&fresh, &device);
+            assert_eq!(loaded.lcp_hydrated_for_cfg.len(), 1);
+            assert_eq!(loaded.lcp_registry.len(), 1);
+            assert_eq!(loaded.lcp_registry.lookup(&key, &continuation).unwrap().k, ROWS,
+                "the hydration fingerprint must not poison a valid grown checkpoint");
         }
     }
 

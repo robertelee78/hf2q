@@ -245,6 +245,9 @@ Acceptance:
 - Lifecycle fixture setup consumes complete registered peer vectors and installs their real ready decode states without an extra scheduler tick before the fourth client joins. Native Qwen3.6 observations showed a truncated peer ending during prefill and complete-prompt peers ending during that premature tick. Canonical sampling/EOS handling and the requirement for all three active peers remain unchanged. A focused repaired-case pass is not fresh Q5 calibration or whole-C2 qualification; the integrated-source gates above remain mandatory.
 
 
+- Mixed decode-service correction (2026-12-03, under qualification): decode-first Qwen mixed steps service at most four existing decode calls, with a 250 ms check between calls, before the unchanged pending prefill. Prefill-first remains one call; the 2K quantum and native arithmetic are unchanged. Actual task/calibration smokes do not qualify the changed controller's numerical/state composition or reset the failed append campaign. All acceptance gates above remain mandatory; see [C2 design §8.11](../research/adr063-c2-design.md#811-mixed-decode-service-correction-under-qualification-2026-12-03).
+- Current-controller state observations use the test-only custody bridge in [C2 design §8.12](../research/adr063-c2-design.md#812-test-only-production-controller-state-custody), not a relabeled fixture matrix. Exactly two nonretrying diagnostic roles retain their own preflight-spent claims and independent actual Native9 launch/cleanup joins. The subsequent append supervisor's editor-build contention invalidated that campaign without a statistical verdict; no issued ordinal is refunded and no original gate or threshold changes.
+
 Repository ownership: hf2q owns Qwen model/cache integration and anchor selection; consume published mlx-native operations. Any required state-copy or storage primitive is implemented and parity-tested in mlx-native before a pinned hf2q integration.
 
 Validation: Run the four-slot divergent-edit state/lifecycle gates that C2 itself authors and runs (on the workload-variant mechanism), the paired TTFT and append-only campaigns above and allocation accounting. The F2 fixed-six successor campaign is not a C2 predecessor. An independent reviewer reproduces the exactness matrix and the paired TTFT effect from raw receipts.
@@ -620,6 +623,24 @@ Acceptance:
 - Exactly one hf2q or peer runtime runs at a time, including metadata commands. Listeners, processes and memory recovery are verified between loads. Idle user applications may be quit when a measurement needs the headroom; system services are kept.
 
 - A configuration may not fit by silently reducing matched context, task size or output budget. Any reduction is an explicit operator decision.
+
+- Qwen full-attention **materialization is not logical capacity**: retain
+  262,144 rows per slot and all four physical slots, while initially allocating
+  at most 16,384 FA rows (including MTP even when speculation is Off). Grow
+  backing fourfold, capped at the configured logical limit, before append,
+  restore or graft needs those rows. Kernel strides follow actual backing.
+  Growth drains the original owned producers and their actual execution queue,
+  preserves initialized high waters across every slot/head and retained or
+  pending anchor, and publishes all roots/strides only after successful
+  allocation and copy. Backing replacement does not change semantic lineage.
+  Charge old plus new ownership conservatively under the unchanged aggregate
+  KV grant; a drop, command completion or failed attempt is not release credit.
+  Anchor/spill quotas and live/readback/disk grants remain separate and unchanged.
+  Requested-byte arithmetic does not establish physical residency, fit, model
+  correctness or a calibration pass. Locked release compilation and 33 focused
+  regressions pass, including all 11 new demand-backing cases; two real-artifact
+  continuation tests remain ignored. Realistic cold/resumed Off/K4, physical fit
+  and whole-C2 acceptance are still required.
 
 - Record the host baseline, calibrated peak, pressure, swap and compression deltas, minimum Free plus cached memory and cleanup for each family.
 

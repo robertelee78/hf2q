@@ -96,6 +96,10 @@ pub(crate) use joint_verify::{Qwen35JointVerify, Qwen35JointVerifyLane, Qwen35Jo
 #[path = "native_head_observer.rs"]
 mod native_head_observer;
 
+#[cfg(test)]
+#[path = "target_owner_tests.rs"]
+mod target_owner_tests;
+
 /// Segment views own the shared attention roots until the outer checked drain,
 /// including when the layer loop returns an error before its terminal wait.
 struct JointSegmentScratch {
@@ -1944,7 +1948,15 @@ impl OutputHeadEncoder {
         self.fused
     }
     fn commit_and_wait_labeled(&mut self, label: &str) -> Result<()> {
-        context_output_head_commit(self.enc.commit_and_wait_labeled(label), label)
+        let waited = context_output_head_commit(self.enc.commit_and_wait_labeled(label), label);
+        #[cfg(test)]
+        {
+            let settled = super::encoder_stage::settle_submitted()
+                .context("original target commands before output-head readback");
+            return settled.and(waited);
+        }
+        #[cfg(not(test))]
+        waited
     }
 }
 
@@ -2205,6 +2217,9 @@ fn apply_output_head_gpu_last_with_nextn_hidden(
     enc.commit_and_wait_labeled("output_head.nextn_norm_last_lm_head")
         .context("commit output_head nextn norm + last lm_head")?;
     #[cfg(test)]
+    super::encoder_stage::settle_submitted()
+        .context("original target commands before nextn output readback")?;
+    #[cfg(test)]
     native_head_observer::completed(&last_normed)?;
 
     Ok((
@@ -2447,6 +2462,9 @@ fn apply_output_norm_only_last(
     )
     .context("dispatch_rms_norm embed output")?;
     enc.commit_and_wait().context("commit embed output norm")?;
+    #[cfg(test)]
+    super::encoder_stage::settle_submitted()
+        .context("original target commands before embedding output readback")?;
 
     download_f32(&normed).context("download embed normed")
 }
@@ -2691,6 +2709,9 @@ fn apply_output_head_gpu_greedy_into(
         // audit — host read of out_index follows immediately.
         enc.commit_and_wait_labeled("output_head.fused_norm_lm_argmax")
             .context("commit output_head.fused_norm_lm_argmax greedy")?;
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted()
+            .context("original greedy target commands before output readback")?;
         Ok(())
     }
 }
@@ -2735,7 +2756,9 @@ fn apply_output_head_gpu_greedy_legacy(
     )
     .context("dispatch_rms_norm output legacy")?;
     enc_norm.commit_labeled("output_head.norm");
-    // Release submitted encoders before the argmax wait checks the queue.
+    #[cfg(test)]
+    super::encoder_stage::retain_submitted(enc_norm, "output_head.norm");
+    #[cfg(not(test))]
     drop(enc_norm);
 
     let mut enc_lm = device.command_encoder().map(crate::inference::native_observation::encoder).context("enc lm_head legacy")?;
@@ -2753,6 +2776,9 @@ fn apply_output_head_gpu_greedy_legacy(
     )
     .context("lm_head projection legacy")?;
     enc_lm.commit_labeled("output_head.lm_head_native");
+    #[cfg(test)]
+    super::encoder_stage::retain_submitted(enc_lm, "output_head.lm_head_native");
+    #[cfg(not(test))]
     drop(enc_lm);
 
     let mut enc_argmax = device.command_encoder().map(crate::inference::native_observation::encoder).context("enc argmax legacy")?;
@@ -2770,6 +2796,9 @@ fn apply_output_head_gpu_greedy_legacy(
     enc_argmax
         .commit_and_wait_labeled("output_head.argmax")
         .context("commit argmax legacy")?;
+    #[cfg(test)]
+    super::encoder_stage::settle_submitted()
+        .context("original greedy target commands before legacy output readback")?;
 
     let token_id = out_index
         .as_slice::<u32>()
@@ -4889,12 +4918,18 @@ impl Qwen35Model {
         slot_id: SlotId,
         residual_capture: Option<ResidualLayerCapture<'_>>,
     ) -> Result<Vec<f32>> {
+        // A nested forward must not hide unchecked owners of its caller.
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted()
+            .context("original parent commands before nested target scope")?;
         #[cfg(test)]
         let c2_native = crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::acquire::native_begin()?;
         // Every command buffer a multi-row forward commits without a wait
         // is kept from its first submission (the embedding) on, at every
         // wait cadence.
-        let submitted = super::encoder_stage::SubmittedCommands::open(tokens.len() > 1);
+        // Test-executable state custody also checks the original one-row owners.
+        // The production one-row submission policy is unchanged.
+        let submitted = super::encoder_stage::SubmittedCommands::open(tokens.len() > 1 || cfg!(test));
         // Segment views retain the shared FA/projection/history roots through
         // the checked settle below, including early errors from the layer loop.
         let mut joint_scratch = Vec::new();
@@ -5060,6 +5095,15 @@ impl Qwen35Model {
         // chunks of one or more slots, each cut into the segments its own
         // forwards would run (the cue fold is one lane with a boundary).
         let joint = super::prefill_joint::take_request(seq_len, kv_cache.n_seqs)?;
+        let required_backing = if let Some(plan) = joint.as_ref() {
+            plan.lanes.iter().try_fold(0usize, |required, lane| {
+                Ok::<_, anyhow::Error>(required.max(kv_cache.fa_append_requirement(
+                    lane.slot, lane.rows as usize, false,
+                )?))
+            })?
+        } else {
+            kv_cache.fa_append_requirement(slot_id, tokens.len(), false)?
+        };
         if joint.is_some() {
             ensure!(
                 matches!(output_head_mode, OutputHeadMode::Last)
@@ -5241,6 +5285,8 @@ impl Qwen35Model {
         };
         // SAFETY: cache is populated above and not modified below.
         let device = unsafe { &*device_ref };
+        kv_cache.bind_fa_producer(device)?;
+        kv_cache.ensure_fa_backing(required_backing)?;
         let mut registry = unsafe { &mut *registry_ref };
         let layer_weights_gpu = unsafe { &*layer_weights_gpu };
         let output_head = unsafe { &*output_head_ref };
@@ -6323,7 +6369,7 @@ impl Qwen35Model {
                             ))
                         }
                     };
-                    let max_seq = kv_cache.max_seq_len;
+                    let max_seq = kv_cache.full_attn_capacity();
                     let width = h as usize;
                     ensure!(
                         joint_scratch.len() == joint_segments.len(),
@@ -6446,7 +6492,7 @@ impl Qwen35Model {
                             ))
                         }
                     };
-                    let max_seq = kv_cache.max_seq_len;
+                    let max_seq = kv_cache.full_attn_capacity();
                     let slot = &mut kv_cache.full_attn[full_attn_rank];
                     build_gated_attn_layer(
                         &device,
@@ -8287,6 +8333,11 @@ impl Qwen35Model {
     ) -> Result<u32> {
         let _native_input = crate::inference::native_observation::qwen_input(
             "qwen35.greedy.actual_tokens",slot_id.0,tokens.len(),positions_flat);
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted()
+            .context("original parent commands before nested greedy target scope")?;
+        #[cfg(test)]
+        let _submitted = super::encoder_stage::SubmittedCommands::open(true);
         let pool_operation = super::decode_pool::profile::Operation::enter(self as *const _ as usize)?;
         if super::decode_pool::profile::selected() { self.ensure_gpu_cache_primed()?; }
         debug_assert_eq!(
@@ -8523,6 +8574,8 @@ impl Qwen35Model {
             })?
         };
         let device = unsafe { &*device_ref };
+        kv_cache.bind_fa_producer(device)?;
+        kv_cache.ensure_fa_append(slot_id, tokens.len(), false)?;
         let mut registry = unsafe { &mut *registry_ref };
         let layer_weights_gpu = unsafe { &*layer_weights_gpu };
         let output_head = unsafe { &*output_head_ref };
@@ -8825,7 +8878,7 @@ impl Qwen35Model {
                                 ))
                             }
                         };
-                        let max_seq = kv_cache.max_seq_len;
+                        let max_seq = kv_cache.full_attn_capacity();
                         let slot = &mut kv_cache.full_attn[full_attn_rank];
                         apply_gated_attn_layer_decode_into(
                             enc,
@@ -9093,10 +9146,12 @@ impl Qwen35Model {
                             "layer.partial_chain_n{}.{}.g{}",
                             chain_n, ffn_family_label, group_idx
                         );
-                        chain_enc
+                        let mut submitted = chain_enc
                             .take()
-                            .expect("chain_enc opened above when partial_chain_enabled")
-                            .commit_labeled(&label);
+                            .expect("chain_enc opened above when partial_chain_enabled");
+                        submitted.commit_labeled(&label);
+                        #[cfg(test)]
+                        super::encoder_stage::retain_submitted(submitted, &label);
                     } else {
                         // Mid-group: cross-layer RAW barrier.
                         // GPU produces ffn_out in layer N's FFN; layer N+1's
@@ -9115,10 +9170,12 @@ impl Qwen35Model {
                     };
                     // Drop the &mut borrow before consuming owned_enc.
                     let _ = enc;
-                    owned_enc
+                    let mut submitted = owned_enc
                         .take()
-                        .expect("owned_enc opened above when !partial_chain_enabled")
-                        .commit_labeled(label);
+                        .expect("owned_enc opened above when !partial_chain_enabled");
+                    submitted.commit_labeled(label);
+                    #[cfg(test)]
+                    super::encoder_stage::retain_submitted(submitted, label);
                 }
                 out
             } else {
@@ -9139,6 +9196,8 @@ impl Qwen35Model {
                 // always take the single-cb arm.
                 if let Some(mut c) = chain_enc.take() {
                     c.commit_labeled("layer.partial_chain.flush_before_legacy");
+                    #[cfg(test)]
+                    super::encoder_stage::retain_submitted(c, "layer.partial_chain.flush_before_legacy");
                 }
                 let attn_out = match layer_gpu {
                     LayerWeightsGpu::FullAttn { attn, .. } => {
@@ -9152,7 +9211,7 @@ impl Qwen35Model {
                                 ))
                             }
                         };
-                        let max_seq = kv_cache.max_seq_len;
+                        let max_seq = kv_cache.full_attn_capacity();
                         let slot = &mut kv_cache.full_attn[full_attn_rank];
                         build_gated_attn_layer(
                             &device,
@@ -9362,6 +9421,8 @@ impl Qwen35Model {
                         })?;
                         if seq_len == 1 {
                             enc.commit_labeled("layer.moe_ffn");
+                            #[cfg(test)]
+                            super::encoder_stage::retain_submitted(enc, "layer.moe_ffn");
                         } else {
                             enc.commit_and_wait_labeled("layer.moe_ffn")
                                 .with_context(|| {
@@ -9402,6 +9463,8 @@ impl Qwen35Model {
                         })?;
                         if seq_len == 1 {
                             enc.commit_labeled("layer.dense_ffn");
+                            #[cfg(test)]
+                            super::encoder_stage::retain_submitted(enc, "layer.dense_ffn");
                         } else {
                             enc.commit_and_wait_labeled("layer.dense_ffn")
                                 .with_context(|| {
@@ -9438,6 +9501,8 @@ impl Qwen35Model {
                                 format!("dispatch_fused_residual_norm_f32 greedy layer {layer_idx}")
                             })?;
                             enc.commit();
+                            #[cfg(test)]
+                            super::encoder_stage::retain_submitted(enc, "decode.greedy.residual_norm");
                         }
                         let ffn_input = ffn_input_buf_ref.clone();
                         match ffn_weights_gpu {
@@ -9640,6 +9705,8 @@ impl Qwen35Model {
         // Logged at debug level via commit_labeled so xctrace MST captures it.
         if let Some(mut c) = chain_enc.take() {
             c.commit_labeled("layer.partial_chain.flush_post_loop");
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(c, "layer.partial_chain.flush_post_loop");
         }
 
         // ---- Output head: GPU argmax → 4-byte download ----
@@ -9702,6 +9769,9 @@ impl Qwen35Model {
         // Profile mode is slow because labeled async commits become syncs.
         print_and_reset_cb_profile("forward_gpu_greedy");
 
+        #[cfg(test)]
+        super::encoder_stage::settle_submitted()
+            .context("original greedy target commands before test-state observation")?;
         pool_operation.complete()?;
         #[cfg(test)]
         c2_native.finish()?;
@@ -9899,6 +9969,8 @@ impl Qwen35Model {
                 "forward_tree_verify_gpu: GPU_CACHE belongs to a different Qwen35Model"
             );
             let device = &cache.device;
+            kv_cache.bind_fa_producer(device)?;
+            kv_cache.ensure_fa_backing(mask_stride)?;
             let registry = &mut cache.registry;
             let cfg = &self.cfg;
             let mut hidden = embed_tokens_gpu(
@@ -9925,7 +9997,7 @@ impl Qwen35Model {
                 head_dim: cfg.head_dim,
                 tree_seq_len: tree_seq_len as u32,
                 cache_prefix_len: prefix_len as u32,
-                kv_capacity: kv_cache.max_seq_len as u32,
+                kv_capacity: kv_cache.full_attn_capacity(),
                 mask_stride: mask_stride as u32,
                 rotary_dim: cfg.rotary_dim,
                 freq_base: cfg.rope_theta as f32,
@@ -10026,6 +10098,10 @@ impl Qwen35Model {
                         ));
                     }
                 };
+                // Tree rows are completed by the layer helper, but their cursor
+                // is owned independently by EAGLE. Preserve only the written
+                // high water so a later backing replacement retains this prefix.
+                slot.initialized_len[0] = slot.initialized_len[0].max(mask_stride as u32);
                 if let Some(capture_idx) = hidden_collector.capture_index_for(layer_idx) {
                     let slab = download_f32(&hidden).with_context(|| {
                         format!("forward_tree_verify_gpu: download capture layer {layer_idx}")
@@ -10451,7 +10527,7 @@ mod tests {
     }
 
     /// Build a tiny model with deterministic non-zero weights.
-    fn tiny_hybrid_model_nonzero() -> Qwen35Model {
+    pub(super) fn tiny_hybrid_model_nonzero() -> Qwen35Model {
         let cfg = tiny_hybrid_cfg();
         let mut m = Qwen35Model::empty_from_cfg(cfg.clone());
 

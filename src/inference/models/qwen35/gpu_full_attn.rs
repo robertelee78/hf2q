@@ -327,7 +327,7 @@ pub fn append_kv_to_cache_without_attention(
         enc.commit_labeled("mtp.kv_only_append");
     }
     super::encoder_stage::retain_submitted(enc, "mtp.kv_only_append");
-    slot.current_len[slot_idx] = new_len;
+    slot.commit_written_rows(slot_idx, new_len);
     Ok(())
 }
 
@@ -5963,6 +5963,8 @@ pub fn apply_sdpa_with_kv_cache(
                 .context("complete source-teacher full-attention decode")?;
         } else {
             enc.commit_labeled("layer.full_attn.sdpa_kv");
+            #[cfg(test)]
+            super::encoder_stage::retain_submitted(enc, "layer.full_attn.sdpa_kv");
         }
     } else {
         // Prefill path (seq > 1) or non-standard head_dim:
@@ -6074,7 +6076,7 @@ pub fn apply_sdpa_with_kv_cache(
             )?;
             // --- Update current_len cursor (prefill path) ---
             let new_len = kv_seq_len;
-            slot.current_len[slot_id.0 as usize] = new_len;
+            slot.commit_written_rows(slot_id.0 as usize, new_len);
             return Ok(out_uploaded);
         }
 
@@ -6119,7 +6121,7 @@ pub fn apply_sdpa_with_kv_cache(
                 slot_id,
             )?;
             let new_len = kv_seq_len;
-            slot.current_len[slot_id.0 as usize] = new_len;
+            slot.commit_written_rows(slot_id.0 as usize, new_len);
             return Ok(out_uploaded);
         }
 
@@ -6242,7 +6244,7 @@ pub fn apply_sdpa_with_kv_cache(
                 .context("vec_small_path: commit")?;
 
             // Update current_len cursor.
-            slot.current_len[slot_id.0 as usize] = kv_seq_len;
+            slot.commit_written_rows(slot_id.0 as usize, kv_seq_len);
             return Ok(out_buf);
         }
 
@@ -6391,7 +6393,7 @@ pub fn apply_sdpa_with_kv_cache(
                 }
             };
             let new_len = kv_seq_len;
-            slot.current_len[slot_id.0 as usize] = new_len;
+            slot.commit_written_rows(slot_id.0 as usize, new_len);
             return Ok(out_uploaded);
         }
 
@@ -6474,12 +6476,12 @@ pub fn apply_sdpa_with_kv_cache(
         };
         // --- Update current_len cursor (prefill path) ---
         let new_len = kv_seq_len;
-        slot.current_len[slot_id.0 as usize] = new_len;
+        slot.commit_written_rows(slot_id.0 as usize, new_len);
         return Ok(out_uploaded);
     }
 
     // --- Update current_len cursor (decode path) ---
-    slot.current_len[slot_id.0 as usize] = kv_seq_len;
+    slot.commit_written_rows(slot_id.0 as usize, kv_seq_len);
 
     // For seq=1 out_buf is [1, nh, 1, d] head-major == [nh, d] seq-major (same bytes).
     Ok(out_buf)
@@ -7253,7 +7255,7 @@ pub fn build_gated_attn_layer(
                 // Update KV cursor (CPU-only counter; safe before GPU completes).
                 //
                 // ADR-040 Phase B4a-cont: per-slot cursor write.
-                slot.current_len[slot_idx] = kv_seq_len;
+                slot.commit_written_rows(slot_idx, kv_seq_len);
 
                 // ADR-019 Phase 2 iter89e2-G: defer the Stage-A terminal commit
                 // by moving `enc` into the function-scope Option. The ops6-7
@@ -8086,7 +8088,7 @@ pub fn apply_sdpa_with_kv_cache_decode_into(
 
     // Update current_len cursor (CPU-only counter — safe to update before
     // GPU completes; next read happens on the next token after CB drain).
-    slot.current_len[slot_id.0 as usize] = kv_seq_len;
+    slot.commit_written_rows(slot_id.0 as usize, kv_seq_len);
 
     Ok(out_buf)
 }
@@ -8290,7 +8292,7 @@ pub(crate) fn apply_tq_sdpa_rows_gated_into(
     .context("row-batched TQ un-rotation + sigmoid gate")?;
 
     for (&slot_id, &cursor) in slots.iter().zip(&cursors) {
-        slot.current_len[slot_id.0 as usize] = cursor + 1;
+        slot.commit_written_rows(slot_id.0 as usize, cursor + 1);
     }
     Ok(gated)
 }
@@ -10971,6 +10973,7 @@ mod tests {
             k: Some(alloc_kv_cache(kv_heads as usize, capacity as usize, dim as usize, &device)),
             v: Some(alloc_kv_cache(kv_heads as usize, capacity as usize, dim as usize, &device)),
             current_len: vec![0],
+            initialized_len: vec![0],
             tq: None,
         };
         let mut reference_slot = slot();
@@ -11034,6 +11037,7 @@ mod tests {
             k: Some(alloc_kv_cache(nkv as usize, capacity as usize * 3, d as usize, &device)),
             v: Some(alloc_kv_cache(nkv as usize, capacity as usize * 3, d as usize, &device)),
             current_len: vec![0],
+            initialized_len: vec![0],
             tq: None,
         };
 

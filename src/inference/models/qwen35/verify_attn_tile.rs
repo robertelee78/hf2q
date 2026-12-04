@@ -289,7 +289,8 @@ pub(crate) fn apply_tq_verify_tile_gated_into(
     .map_err(|e| anyhow!("tiled verify attention: {e}"))?;
 
     for window in windows {
-        slot.current_len[window.slot.0 as usize] += window.rows as u32;
+        let end = slot.current_len[window.slot.0 as usize] + window.rows as u32;
+        slot.commit_written_rows(window.slot.0 as usize, end);
     }
     static FIRST_TILE: std::sync::Once = std::sync::Once::new();
     FIRST_TILE.call_once(|| {

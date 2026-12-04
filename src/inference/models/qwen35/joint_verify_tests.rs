@@ -689,6 +689,61 @@ fn synthetic_model_with_cfg(
     model
 }
 
+#[test]
+fn demand_backing_tree_written_prefix_survives_growth_with_independent_cursor() {
+    use crate::inference::kv_slot_rows::read_rows;
+    use crate::inference::spec_decode::eagle3::multi_layer_hidden::Eagle3HiddenCollector;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let Ok(device) = MlxDevice::new() else { return };
+    let mut cfg = synthetic_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.layer_types = vec![Qwen35LayerKind::FullAttention; 2];
+    cfg.full_attention_interval = 1;
+    cfg.head_dim = 128; // The actual tree-attention kernel's supported geometry.
+    cfg.max_position_embeddings = 262144;
+    let model = synthetic_model_with_cfg(&device, padded_policy(), false, cfg);
+    model.ensure_gpu_cache_primed().unwrap();
+    let mut growing = HybridKvCache::new(&model.cfg, &device, 262144, 1).unwrap();
+    let mut control = HybridKvCache::new(&model.cfg, &device, 262144, 1).unwrap();
+    control.ensure_fa_backing(16385).unwrap();
+    let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let prefix_bytes = |cache: &HybridKvCache, rows: usize| {
+        cache.full_attn.iter().flat_map(|slot| slot.k.iter().chain(slot.v.iter()))
+            .map(|buffer| read_rows(buffer, 0, 1, rows, "tree-written prefix").unwrap())
+            .collect::<Vec<_>>()
+    };
+    let run_tree = |cache: &mut HybridKvCache, tokens: &[u32], prefix: usize, mask: &[f32]| {
+        let mut collector = Eagle3HiddenCollector::new(vec![0, 1], tokens.len(), model.cfg.hidden_size as usize).unwrap();
+        model.forward_tree_verify_gpu(tokens, mask,
+            &super::spec_decode::positions_for_range(prefix as i32, tokens.len()), prefix,
+            cache, &mut collector).unwrap()
+    };
+    let first_mask = [0.0, f32::NEG_INFINITY, 0.0, 0.0];
+    assert_eq!(bits(run_tree(&mut growing, &[11, 48], 0, &first_mask)),
+        bits(run_tree(&mut control, &[11, 48], 0, &first_mask)));
+    for slot in &growing.full_attn {
+        assert_eq!(slot.current_len[0], 0, "tree execution must not advance EAGLE's cursor");
+        assert_eq!(slot.initialized_len[0], 2);
+    }
+    let prefix = prefix_bytes(&growing, 2);
+    assert_eq!(prefix, prefix_bytes(&control, 2));
+    // EAGLE's cursor and the independently retained tree prefix need not agree.
+    for cache in [&mut growing, &mut control] {
+        for slot in &mut cache.full_attn { slot.current_len[0] = 1; }
+    }
+    growing.ensure_fa_backing(16385).unwrap();
+    assert_eq!(growing.full_attn_capacity(), 65536);
+    assert_eq!(prefix_bytes(&growing, 2), prefix);
+    let next_mask = [0.0, 0.0, 0.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(bits(run_tree(&mut growing, &[73, 19], 2, &next_mask)),
+        bits(run_tree(&mut control, &[73, 19], 2, &next_mask)));
+    assert_eq!(prefix_bytes(&growing, 4), prefix_bytes(&control, 4));
+    for slot in &growing.full_attn {
+        assert_eq!(slot.current_len[0], 1, "only EAGLE manages its independent cursor");
+        assert_eq!(slot.initialized_len[0], 4);
+    }
+}
+
 fn ones(device: &MlxDevice, n: usize) -> MlxBuffer {
     upload_f32(&vec![1.0; n], device).expect("upload norm weight")
 }

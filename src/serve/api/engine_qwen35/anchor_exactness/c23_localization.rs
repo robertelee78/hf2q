@@ -260,7 +260,7 @@ pub(in crate::serve::api) fn anchor_restored(cache:&HybridKvCache,slot:SlotId,an
             "conv_mapping":"la_restore.rs: image[k*channels+channel] -> live[channel*(K-1)+k]; recurrent copied unchanged"}));Ok(())})();
     if let Err(error)=result{fail("localization-anchor-restore",error)}
 }
-fn conv_to_live(image:&[u32],channels:usize,k:usize)->Result<Vec<u32>> {
+pub(super) fn conv_to_live(image:&[u32],channels:usize,k:usize)->Result<Vec<u32>> {
     ensure!(channels.checked_mul(k)==Some(image.len()),"convolution image extent mismatch");let mut out=vec![0;image.len()];
     for channel in 0..channels {for row in 0..k {out[channel*k+row]=image[row*channels+channel];}}Ok(out)
 }

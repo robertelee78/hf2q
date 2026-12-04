@@ -1062,3 +1062,6 @@ fn mtp_loads_canonical_dense_mtp_q8_0_with_dense_variant_2026_05_21() {
     assert!(!mtp.has_tensor_suffix("ffn_gate_exps.weight"));
     assert!(!mtp.has_tensor_suffix("ffn_gate_inp.weight"));
 }
+
+#[path = "mtp_command_owner_tests.rs"]
+mod command_owner_tests;

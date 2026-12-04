@@ -9,6 +9,8 @@ use serde_json::Value;
 mod localization;
 pub(crate) use localization::{anchor_created, anchor_staged, anchor_restore_ticket, localization_cohort};
 pub(in crate::serve::api) use localization::anchor_restored;
+#[path = "controller_state.rs"]
+pub(in crate::serve::api) mod controller_state;
 const HEADER:&str="x-hf2q-c2-ticket";
 #[derive(Clone,Copy,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
@@ -23,6 +25,7 @@ struct Packet {
     arm:String,keep:usize,route:Route,expected:Option<acquisition::FileBinding>,
     payload_limit:u64,ready_timeout_seconds:u64,
     localization:Option<acquisition::FileBinding>,
+    controller_state:Option<acquisition::FileBinding>,
 }
 struct Row {logits:Vec<f32>,hidden:Vec<f32>,route:String}
 struct Request {
@@ -54,6 +57,7 @@ struct Run {
     prefix:String,architecture:String,table:Option<TokenTable>,worker:Option<acquisition::c2::C2WorkerBinding>,
     writer:Option<Store>,error:Option<String>,
     localization:Option<localization::Session>,
+    controller_state:Option<controller_state::Capture>,
 }
 static RUN:LazyLock<Mutex<Option<Run>>>=LazyLock::new(||Mutex::new(None));
 fn lock()->std::sync::MutexGuard<'static,Option<Run>> {RUN.lock().unwrap_or_else(|e|e.into_inner())}
@@ -202,8 +206,10 @@ pub(crate) fn admitted(model:&Qwen35LoadedModel,cache:&HybridKvCache,slot:SlotId
         writer.bind_acquisition(observed.clone().for_store_root(&root)?).map_err(anyhow::Error::msg)?;run.writer=Some(writer);
     }
     let generation=run.owners.admit(slot.0,ticket)?;
-    let r=&mut run.requests[index];r.generation=generation;r.slot=Some(slot.0);r.origin=prompt.len()-1;r.acquisition=Some(observed);
+    let r=&mut run.requests[index];r.generation=generation;r.slot=Some(slot.0);r.origin=prompt.len()-1;
     r.prepared.as_mut().unwrap().cached_tokens=Some(cached);
+    controller_state::admitted(run,&observed)?;
+    run.requests[index].acquisition=Some(observed);
     localization::admitted(run,model,cache,slot,cached)?;
     Ok(())
 }
@@ -351,6 +357,7 @@ fn driver(requests:Vec<Vec<Vec<u8>>>,reference:Option<reference::Validated>,stop
     }
     {let mut global=lock();let run=global.as_mut().unwrap();if let Some(writer)=run.writer.take(){super::divergent::complete(writer)?;}else{ensure!(selected.is_none(),"selected replay store absent");}
         localization::complete(run)?;
+        controller_state::complete(run)?;
         let table=run.table.as_ref().map(|t|save(&output.join("token-table.json"),t.values.as_ref())).transpose()?;
         if run.packet.mode==Mode::Capture {let captured=reference::Capture{schema:reference::CAPTURE_SCHEMA.into(),inputs:run.packet.inputs.clone(),owner_decision:run.packet.owner_decision.clone(),identity:run.packet.identity.clone(),
             packet:acquisition::FileBinding{path:output.join("packet.json"),sha256:hash(&fs::read(output.join("packet.json"))?)},token_table:table,
@@ -369,7 +376,7 @@ pub(super) fn run(family:Family)->Result<()> {
     let raw=fs::read(path)?;ensure!(raw.len()<=4*1024*1024,"fresh packet exceeds4MiB");let packet:Packet=serde_json::from_slice(&raw)?;
     ensure!(packet.schema=="hf2q.c2.fresh-fixed-input-http-packet.v1"&&packet.execution_approved&&packet.family==family&&packet.identity.family==family,"fresh packet approval/schema/family");
     reference::validate_current_identity(&packet.identity)?;
-    let _:Value=serde_json::from_slice(&acquisition::checked_file(&packet.owner_decision,4*1024*1024)?)?;
+    let owner_decision:Value=serde_json::from_slice(&acquisition::checked_file(&packet.owner_decision,4*1024*1024)?)?;
     ensure!(packet.identity.model_sha256==if family==Family::Qwen38{Q38}else{Q36},"wrong declared artifact");
     let input_raw=acquisition::checked_file(&packet.inputs,4*1024*1024)?;let inputs:reference::Inputs=serde_json::from_slice(&input_raw)?;let requests=inputs.validate(family)?;
     let localization=packet.localization.as_ref().map(|binding|localization::Session::prepare(binding,&packet)).transpose()?;
@@ -382,6 +389,7 @@ pub(super) fn run(family:Family)->Result<()> {
             ensure!(reference.capture.inputs.sha256==packet.inputs.sha256,"replay substituted fixed inputs");
             let [lane,turn]=packet.selected_cell.unwrap();ensure!(lane<4&&turn<reference.requests[lane].len(),"replay outside complete per-lane reference");(scope,Some(reference))},
     };
+    let controller_state=controller_state::prepare(&packet,reference.as_ref(),owner_decision)?;
     ensure!(packet.port>=1024&&packet.ready_timeout_seconds>0&&packet.ready_timeout_seconds<=3600&&matches!(packet.keep,1|4)
         &&packet.payload_limit>0&&packet.payload_limit<=8*1024*1024*1024*1024,"bounded port/depth/time/disk grant required");
     let reservation=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,packet.port))?;
@@ -412,7 +420,7 @@ pub(super) fn run(family:Family)->Result<()> {
     let mut random=[0u8;32];fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let _gpu=crate::inference::hf2q_gpu_test_lock();scope.c2_hold()?;
     {let mut global=lock();ensure!(global.is_none()&&!super::fullw_http::historical_enabled(),"another HTTP acquisition active");*global=Some(Run{packet,requests:Vec::new(),owners:Owners::default(),
-        prefix:hex::encode(random),architecture:String::new(),table:None,worker:None,writer:None,error:None,localization});}
+        prefix:hex::encode(random),architecture:String::new(),table:None,worker:None,writer:None,error:None,localization,controller_state});}
     let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();drop(reservation);
     let worker=std::thread::spawn(move||{let result=driver(requests,reference,signal);if result.is_err(){unsafe{libc::raise(libc::SIGTERM);}}result});
     let served=crate::serve::cmd_serve(args,cli.log_format,None,None);stop.store(true,Ordering::Release);

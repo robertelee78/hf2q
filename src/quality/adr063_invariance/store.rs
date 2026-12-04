@@ -14,13 +14,14 @@ pub const METADATA_BYTES: u64 = 128 * 1024 * 1024;
 struct MetadataWriter<W> {
     inner: W,
     used: u64,
+    limit: u64,
 }
 impl<W: Write> Write for MetadataWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let next = self
             .used
             .checked_add(bytes.len() as u64)
-            .filter(|&n| n <= METADATA_BYTES)
+            .filter(|&n| n <= self.limit)
             .ok_or_else(|| std::io::Error::other("Q1 metadata quota exceeded"))?;
         self.inner.write_all(bytes)?;
         self.used = next;
@@ -38,6 +39,7 @@ pub struct Store {
     limit: u64,
     used: u64,
     record_limit: usize,
+    metadata_limit: u64,
     trace: Trace,
     seen: BTreeSet<Coordinate>,
 }
@@ -98,6 +100,7 @@ impl Store {
             limit: byte_limit,
             used: 0,
             record_limit,
+            metadata_limit: METADATA_BYTES,
             seen: BTreeSet::new(),
             trace: Trace {
                 schema: "hf2q.adr063.invariance.v2".into(),
@@ -113,6 +116,14 @@ impl Store {
                 },
             },
         })
+    }
+    /// Tighten the streamed trace quota without changing payload or record grants.
+    pub fn limit_metadata(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes == 0 || bytes > self.metadata_limit {
+            return Err("invalid or increased Q1 metadata quota".into());
+        }
+        self.metadata_limit = bytes;
+        Ok(())
     }
     pub fn bind_acquisition(
         &mut self,
@@ -261,6 +272,7 @@ impl Store {
             &mut MetadataWriter {
                 inner: &mut f,
                 used: 0,
+                limit: self.metadata_limit,
             },
             &self.trace,
         )
@@ -274,16 +286,65 @@ mod metadata_controls {
     use super::*;
     #[test]
     fn q1_metadata_writer_denies_before_exceeding_separate_quota() {
-        let mut writer = MetadataWriter {
-            inner: Vec::new(),
-            used: METADATA_BYTES - 2,
+        for limit in [2, METADATA_BYTES] {
+            let mut writer = MetadataWriter {
+                inner: Vec::new(),
+                used: limit - 2,
+                limit,
+            };
+            assert!(writer.write_all(b"abc").is_err());
+            assert!(writer.inner.is_empty());
+            assert_eq!(writer.used, limit - 2);
+            writer.write_all(b"ab").unwrap();
+            assert_eq!(writer.used, limit);
+            assert!(writer.write_all(b"c").is_err());
+            assert_eq!(writer.inner, b"ab");
+        }
+    }
+
+    #[test]
+    fn q1_metadata_scoped_store_rejects_unreadable_trace_without_overwriting_payload() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap().join("capture");
+        let identity = Identity {
+            family: Family::Qwen38,
+            source_commit: "a".repeat(40),
+            binary_sha256: "1".repeat(64),
+            native_version: env!("HF2Q_MLX_NATIVE_VERSION").into(),
+            native_checksum: "2".repeat(64),
+            model_sha256: "3".repeat(64),
+            tokenizer_sha256: "4".repeat(64),
+            template_sha256: "5".repeat(64),
+            config_sha256: "6".repeat(64),
+            token_vectors_sha256: "7".repeat(64),
         };
-        assert!(writer.write_all(b"abc").is_err());
-        assert!(writer.inner.is_empty());
-        assert_eq!(writer.used, METADATA_BYTES - 2);
-        writer.write_all(b"ab").unwrap();
-        assert_eq!(writer.used, METADATA_BYTES);
-        assert!(writer.write_all(b"c").is_err());
-        assert_eq!(writer.inner, b"ab");
+        let at = Coordinate {
+            logical_step: 0,
+            layer: 0,
+            stage: Stage::CacheState,
+            agent: "agent-0".into(),
+            logical_row_start: 0,
+            segment: 0,
+        };
+        let expected = vec![ExpectedTensor {
+            at: at.clone(),
+            scalar: Scalar::U8,
+            shape: vec![1],
+        }];
+        let mut store = Store::new(
+            &root, identity, "scoped-metadata-control".into(), expected, 1, 1,
+        ).unwrap();
+        assert!(store.limit_metadata(0).is_err());
+        assert!(store.limit_metadata(METADATA_BYTES + 1).is_err());
+        store.limit_metadata(64).unwrap();
+        assert!(store.limit_metadata(65).is_err());
+        store.capture(
+            at, Scalar::U8, vec![1], 1, 1, 0, None, "CPU synthetic boundary", &[9],
+        ).unwrap();
+        assert!(store.finish().unwrap_err().contains("Q1 metadata quota exceeded"));
+        let metadata = fs::read(root.join("trace.json")).unwrap();
+        assert!(!metadata.is_empty() && metadata.len() <= 64);
+        assert!(serde_json::from_slice::<Trace>(&metadata).is_err());
+        assert_eq!(fs::read(root.join("tensor-000000.bin")).unwrap(), [9]);
     }
 }

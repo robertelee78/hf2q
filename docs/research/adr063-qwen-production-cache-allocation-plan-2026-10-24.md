@@ -57,7 +57,7 @@ At C262144/nseq4, including the single MTP slot:
 | --- | ---: | ---: |
 | TQ full attention | 37077647360B | 11995709440B |
 | LA both legs | 1255145472B | 526909440B |
-| Initial TQ total / roots | 38332792832B / 260 | 12522618880B / 164 |
+| Configured TQ total / roots | 38332792832B / 260 | 12522618880B / 164 |
 | Fresh four-token capture / roots | 2510290944B / 96 | 1053818880B / 60 |
 | F32 control total / roots | 147284033536B / 226 | 47771549696B / 142 |
 
@@ -66,7 +66,109 @@ Qwen3.8 four-to-five-token capture current-owner bound is base+old+new
 nseq4 four-to-three replaces96 roots. These numbers are requested payload, not
 physical fit or permission to allocate the full profile in a test.
 
-## Validation status
+## Demand-grown FA materialization (model qualification pending)
+
+The allocation plan still describes a caller-selected physical extent. The
+production constructor now separates the configured logical limit from that
+extent: `max_seq_len` and all physical slots retain their original capacity;
+FA roots initially hold `min(16384, max_seq_len)` rows. LA retains both full
+ping-pong legs. MTP remains present even with speculation Off; TQ U8/F32-norm
+and explicit F32-control representations are unchanged.
+
+Before an actual append, restored spill/snapshot, or graft exceeds backing,
+grow fourfold (16384 -> 65536 -> 262144 for the matched profile). Logical
+admission, including the request's completion budget, still checks 262144;
+physical kernel/view strides use the materialized row capacity. Joint prefill
+and verifier windows materialize the maximum required extent once before their
+layer loop. Normal decode within existing backing allocates/copies/drains
+nothing for this mechanism and reads the canonical cursor, not every layer.
+
+Growth first checks original hf2q-owned submitted commands and fences the actual
+last target/MTP execution queue as well as the allocation queue. These can differ:
+each `MlxDevice::new` creates a queue. Queue changes drain the previous producer
+before its retained handle is replaced; steady-state calls only compare queue
+identities. All replacement descriptors and containers precede allocation.
+CPU copies walk every slot/head at its real old/new stride and preserve each
+layer's initialized high water, including rows beyond a lowered current cursor.
+Shallow restore/rollback cannot erase deeper retained/pending anchor rows.
+Only after every replacement and copy succeeds are all roots and the physical
+stride published. Cursors, LA state/parity, graft tags and slot lineage are not
+changed by backing replacement. Dispatches bind KV roots afresh; the persistent
+weight/prepared/decode scratch cache contains no KV-root binding to reuse.
+
+Initialized extents are explicit per-layer/per-slot `initialized_len` high
+waters, published by actual GPU writes and graft/snapshot/spill/fork copies.
+The metadata-only `MultiSeqKvCache::append_for_seq` remains per-slot O(1) and
+does not materialize or mark rows initialized. Its current consumers are fixture
+cursor setup, not production target writes. Growth never promotes a cursor-only
+advance into copied rows; fixtures that plant real bytes mark their initialized
+extents explicitly. Rollback/reset/anchor cursor publication never lowers these
+high waters or fabricates writes.
+
+Persistence admission likewise uses logical context for both target and MTP
+sequence bounds, while serialized tensors retain their actual compact shapes.
+A fresh16K-backed cache must hydrate and restore a longer compatible checkpoint
+without eager full-context allocation or a poisoned once-per-fingerprint lookup.
+Successful completed tree-verifier layer writes publish their initialized high
+water independently of EAGLE's current cursor. Root traversal during growth uses
+a stack-backed iterator, not an allocated temporary vector.
+
+The worker binds its existing aggregate KV grant (zero keeps existing unbounded
+semantics). The cache conservatively charges the initial roots plus every
+subsequent whole replacement attempt before allocation/copy, including abandoned
+attempts, without any retirement/drop/command/view release credit. No GPU-copy
+scratch is allocated: shared-storage copies use the existing roots directly.
+External views may retain old allocations and remain covered by that monotonic
+root charge. Anchor images, reclaimed-slot spills, execution/capture scratch and
+test-owned observations still owe their separate existing quotas, live-RAM and
+source-bound Q5/owned-RSS admission; the KV grant alone does not admit the process.
+The pre-boot `initial_cache_payload_bytes` envelope deliberately remains the
+full configured profile, so semantic snapshot/anchor readback bounds do not
+silently shrink with materialization. `total_bytes` counts current F32 or TQ
+roots plus LA/capture roots, not just F32 backing.
+
+Qwen3.8 source-derived requested-byte arithmetic, not physical measurements:
+
+| Materialization/ownership extent | Requested bytes |
+| --- | ---: |
+| Initial16384 FA rows plus unchanged LA | 3572498432 |
+| Final65536-old +262144-new FA plus LA | 47602204672 |
+| Initial + both growth attempts + LA, no release credit | 49919557632 |
+| Unchanged aggregate48GiB KV grant | 51539607552 |
+
+Twofold final growth would request56871616512B for old+new FA+LA alone,
+exceeding that grant. Fourfold growth does not increase it; insufficient grants,
+overflow, allocation/copy or producer failures fail before replacement-root
+publication. Failed attempts remain charged. No promise that all separate
+owners fit is inferred from the arithmetic.
+
+The observed M7OWN request wave remains failed/spent: model load reached
+serving, then the zero-compressor-growth guard stopped it at approximately6.5s
+with +4161536B compressor growth, normal pressure and zero swap. Those samples
+do not identify an individual allocator as the cause. The demand-backed subject
+now compiles with locked release dependencies. Its frozen test image passed
+33 focused tests (including all 11 new demand-backing regressions), with two
+official-artifact continuation tests ignored. TQ/F32, all seven target/MTP routes,
+tree high waters, persistence hydration, graft, anchors, spill and monotonic
+allocation/grant failures are covered. The first run's foreign-device MTP fixture
+failure remains retained; the fixture now uses production's `with_gpu_cache_mut`
+context without weakening scratch ownership checks.
+
+The current result is bound by
+`c9b8ccb83c3cc59ab9200d421a47cf62fc57148a4a7df47ed932fb7112545d57`
+and frozen image
+`757821010faa4fbe0667ef3d175ae37987cfefdee028522d92c5b98b95d5a25e`.
+No full model was loaded. Physical fit, realistic four-agent cold/resumed Off/K4,
+full C2 and release qualification remain unproved. This does not restart or
+refund the spent M7 scope or authorize its conditional MATCHED role.
+
+```sh
+cargo test --locked --bin hf2q demand_backing_ -- --nocapture
+cargo test --locked --bin hf2q production_cache_plan_ -- --nocapture
+```
+
+
+## Historical allocation-plan validation (before demand backing)
 
 Root validation passed ten focused pure tests with filter
 `production_cache_plan_` (10 passed, none failed or ignored), locked all-target /
