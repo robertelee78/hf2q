@@ -1125,10 +1125,10 @@ fn qwen_prepared_vs_stock_on_served_prompts() {
             .expect("read the prompt file"),
     )
     .expect("parse the prompt file");
-    let policy = super::routing_policy::resolve_qwen_ggml_routing_policy(&path);
     let gguf = GgufFile::open(&path).expect("open GGUF");
     let mut progress = LoadProgress::new(false, 1, 0);
     let mut model = Qwen35Model::load_from_gguf(&gguf, &mut progress).expect("load Qwen model");
+    let policy = super::routing_policy::resolve_qwen_ggml_routing_policy(&gguf, &model.cfg);
     model.bind_ggml_routing_policy(policy);
     let model = model
         .finalize_canonical_experts()

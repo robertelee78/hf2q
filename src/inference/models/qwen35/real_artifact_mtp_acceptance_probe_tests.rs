@@ -555,7 +555,7 @@ fn argmax(row: &[f32]) -> u32 {
 }
 
 /// The model the server would load from `path`: weights, MTP block and the
-/// routing policy `hf2q serve` resolves from the artifact path.
+/// routing policy `hf2q serve` resolves from the loaded numeric geometry.
 fn load_serving_model(path: &Path) -> Result<Qwen35Model> {
     use crate::serve::header::LoadProgress;
     let gguf = mlx_native::gguf::GgufFile::open(path)
@@ -563,7 +563,8 @@ fn load_serving_model(path: &Path) -> Result<Qwen35Model> {
     let mut progress = LoadProgress::new(false, 1, 0);
     let mut model = Qwen35Model::load_from_gguf(&gguf, &mut progress)?;
     model.bind_ggml_routing_policy(super::routing_policy::resolve_qwen_ggml_routing_policy(
-        path,
+        &gguf,
+        &model.cfg,
     ));
     model
         .finalize_canonical_experts()

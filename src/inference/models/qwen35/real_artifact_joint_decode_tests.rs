@@ -47,8 +47,8 @@ const BASE: [u32; 5] = [9707, 374, 279, 15, 1_782];
 /// Routing policy a gate binds before its first forward (#729).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum GateRouting {
-    /// The policy `hf2q serve` resolves from the artifact path: Qwen3.8
-    /// identity selects padded `mul_mv_ext` unless the operator overrides it.
+    /// The policy `hf2q serve` resolves from the loaded numeric geometry:
+    /// qualified Qwen3.8 selects padded `mul_mv_ext` unless overridden.
     Serve,
     /// The operator environment with `mul_mv_ext` off: the exact arm.
     Exact,
@@ -62,13 +62,15 @@ pub(super) fn load(env: &str, routing: GateRouting) -> Qwen35Model {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| panic!("ignored joint decode gate requires {env}"));
     assert!(path.is_file(), "artifact is absent at {}", path.display());
+    let gguf = GgufFile::open(&path).expect("open GGUF");
+    let config = super::Qwen35Config::from_gguf(&gguf).expect("parse Qwen config");
     let policy = match routing {
         GateRouting::Serve => {
-            let policy = super::routing_policy::resolve_qwen_ggml_routing_policy(&path);
+            let policy = super::routing_policy::resolve_qwen_ggml_routing_policy(&gguf, &config);
             assert!(
                 !policy.dense_decode_mvn && policy.dense_decode_mv_ext,
                 "padded gate needs the Qwen3.8 serve policy (mvN off, mul_mv_ext on): \
-                 {env}={} must name a Qwen3.8 artifact (qwen3.8/qwen38, any case) and \
+                 {env}={} must have qualified Qwen3.8 numeric geometry and \
                  HF2Q_DECODE_MVN/HF2Q_DECODE_MV_EXT must not override it",
                 path.display()
             );
@@ -80,7 +82,6 @@ pub(super) fn load(env: &str, routing: GateRouting) -> Qwen35Model {
             policy
         }
     };
-    let gguf = GgufFile::open(&path).expect("open GGUF");
     let mut progress = LoadProgress::new(false, 1, 0);
     let mut model = Qwen35Model::load_from_gguf(&gguf, &mut progress).expect("load Qwen model");
     model.bind_ggml_routing_policy(policy);

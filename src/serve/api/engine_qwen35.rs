@@ -425,21 +425,15 @@ impl Qwen35LoadedModel {
         let loaded = (move || -> Result<Self> {
         // ADR-044 / #729: Qwen3.8 is qualified on the K-quant width-four
         // decode route (mvN off, `mul_mv_ext` on); no other family carries
-        // that receipt because `mul_mv_ext` is not bit-exact. The route is a
-        // property of this model, resolved from its identity and the explicit
-        // operator environment and frozen into this model's kernel
-        // registries. The process environment is never written, so models
-        // loaded before or after this one keep their own policy.
+        // that receipt because `mul_mv_ext` is not bit-exact.
+        // Match loaded numeric geometry, not the artifact's filename or its
+        // tokenizer/drafter compatibility. Explicit operator values still win.
         let routing_policy =
             crate::inference::models::qwen35::routing_policy::resolve_qwen_ggml_routing_policy(
-                model_path,
+                &gguf,
+                &model.cfg,
             );
         model.bind_ggml_routing_policy(routing_policy);
-        tracing::info!(
-            dense_decode_mvn = routing_policy.dense_decode_mvn,
-            dense_decode_mv_ext = routing_policy.dense_decode_mv_ext,
-            "Qwen GGML routing policy bound to model"
-        );
 
         // ADR-053: bind a GLP steering vector when the operator supplied one.
         // Fail-closed: any loader/conformance error aborts the serve load

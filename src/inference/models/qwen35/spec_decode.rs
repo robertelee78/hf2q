@@ -1793,12 +1793,13 @@ mod tests {
         if expect_mv_ext {
             let policy =
                 crate::inference::models::qwen35::routing_policy::resolve_qwen_ggml_routing_policy(
-                    &path,
+                    &gguf,
+                    &model.cfg,
                 );
             assert!(
                 !policy.dense_decode_mvn && policy.dense_decode_mv_ext,
-                "Q4_K mv_ext route proof needs the Qwen3.8 serve policy (a Qwen3.8-named \
-                 path without operator HF2Q_DECODE_MVN/HF2Q_DECODE_MV_EXT overrides)"
+                "Q4_K mv_ext route proof needs qualified Qwen3.8 numeric geometry \
+                 without operator HF2Q_DECODE_MVN/HF2Q_DECODE_MV_EXT overrides"
             );
             model.bind_ggml_routing_policy(policy);
         }

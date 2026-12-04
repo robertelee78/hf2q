@@ -132,7 +132,8 @@ fn qwen36_dflash2_verify_moe_route_replay() {
     let mut progress = crate::serve::header::LoadProgress::new(false, 1, 0);
     let mut model = Qwen35Model::load_from_gguf(&gguf, &mut progress).expect("load Qwen model");
     model.bind_ggml_routing_policy(super::routing_policy::resolve_qwen_ggml_routing_policy(
-        &gguf_path,
+        &gguf,
+        &model.cfg,
     ));
     let model = model
         .finalize_canonical_experts()

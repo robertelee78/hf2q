@@ -481,10 +481,10 @@ fn qwen_prefill_fold_real_model_gate() {
         _ => panic!("set exactly one of HF2Q_QWEN38_GGUF and HF2Q_QWEN36_GGUF"),
     };
     let path = std::path::PathBuf::from(path);
-    let policy = super::routing_policy::resolve_qwen_ggml_routing_policy(&path);
     let gguf = GgufFile::open(&path).expect("open GGUF");
     let mut progress = LoadProgress::new(false, 1, 0);
     let mut model = Qwen35Model::load_from_gguf(&gguf, &mut progress).expect("load Qwen model");
+    let policy = super::routing_policy::resolve_qwen_ggml_routing_policy(&gguf, &model.cfg);
     model.bind_ggml_routing_policy(policy);
     let model = model
         .finalize_canonical_experts()
