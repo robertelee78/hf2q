@@ -256,8 +256,7 @@ def diagnostic_attempt(prepared_binding, receipt_binding, expected_mode):
 
 def strict_production_predecessor(reference, cfg, identity):
     chain = authority(reference)
-    require(chain["schema"] in ("hf2q.private.c2-native9-production-predecessor.v1",
-                               "hf2q.private.c2-diagnostic-production-predecessor.v1"),
+    require(chain["schema"] == "hf2q.private.c2-diagnostic-production-predecessor.v1",
             "actual production predecessor chain absent")
     production, strict, outer = (authority(chain[key]) for key in ("q5_receipt", "strict_receipt", "outer_receipt"))
     manifest, case = authority(chain["outer_manifest"]), authority(chain["case"])

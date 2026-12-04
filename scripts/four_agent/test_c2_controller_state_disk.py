@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from c2_controller_state_disk import SCHEMA, encoded, working_disk
-from c2_controller_state_runtime import diagnostic_attempt
+from c2_controller_state_runtime import diagnostic_attempt, strict_production_predecessor
 from q5_policy import effective_floor
 
 
@@ -69,7 +69,7 @@ class FormalMountedAttempt(unittest.TestCase):
         retained_size = payload_size + sum(Path(ref["path"]).stat().st_size for ref in (self.retained_root_ref, retained))
         self.original_ref = self.put_raw("original/request.bin", b"original registered input\n")
         binding, custody = self.make_producer()
-        predecessor = self.put("predecessor.json", dict(schema="hf2q.private.c2-native9-production-predecessor.v1",
+        predecessor = self.put("predecessor.json", dict(schema="hf2q.private.c2-diagnostic-production-predecessor.v1",
                                                        producer_request=binding["producer_request"]))
         cfg = {key: None for key in ("schema name mode endpoint test_binary production_binary source_manifest build_receipt packet env allocation resource_policy observers production_predecessor previous_cleanup footprint_record root_identity operating_review retained_outputs resource_compatibility").split()}
         cfg.update(schema="hf2q.private.c2-diagnostic-config.v1", name="synthetic", mode="matched-diagnostic",
@@ -212,6 +212,18 @@ class FormalMountedAttempt(unittest.TestCase):
         (self.output / "mounted-disk-observations.jsonl").unlink()
         with self.assertRaises(FileNotFoundError):
             self.consume()
+
+    def test_native_unsupported_predecessor_schema_is_refused(self):
+        predecessor = self.put("unsupported-predecessor.json",
+            dict(schema="hf2q.private.c2-native9-production-predecessor.v1",
+                 producer_request=self.prepared["disk_binding"]["producer_request"]))
+        self.prepared["config"]["production_predecessor"] = predecessor
+        self.prepared["config_binding"] = self.put("control/config.json", self.prepared["config"])
+        self.publish_main()
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            self.consume()
+        with self.assertRaisesRegex(ValueError, "production predecessor"):
+            strict_production_predecessor(predecessor, {}, {})
 
     def test_reauthenticated_physical_ssd_floor_violation_is_refused(self):
         self.assert_accepted()
