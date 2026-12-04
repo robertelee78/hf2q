@@ -102,7 +102,7 @@ def registered_runtime(source_plan, source_selector, family):
     return Path(ast.literal_eval(base.args[0])) / ast.literal_eval(suffix.right)
 
 
-def bound_inputs(binding, source_case, case, effective):
+def bound_inputs(binding, source_case, case, effective, output):
     """Keep original expectations; only the approved client toolchain/proof may move."""
     original = binding['inputs']
     require(isinstance(original, dict) and original, 'frozen input hash bindings missing')
@@ -119,7 +119,7 @@ def bound_inputs(binding, source_case, case, effective):
     toolchain = Path(proof['toolchain_root']).resolve(strict=True)
     require(cargo == toolchain / 'bin/cargo' and toolchain.name == values['TOOLCHAIN'] and
             digest(cargo) == proof['cargo_sha256'], 'replacement client toolchain differs from sandbox proof')
-    current = q5_artifacts.input_hashes(effective)
+    current = q5_artifacts.input_hashes(effective, output)
     require(all(path not in immutable or immutable[path] == expected for path, expected in current.items()),
             'effective input rebases an immutable original hash')
     return {**immutable, **current, values['SANDBOX_PROOF']: values['SANDBOX_PROOF_SHA256'],
@@ -208,7 +208,7 @@ def prepare(args):
         require(case['serve'] == source_case['serve'] and case['workload'] == source_case['workload'] and
                 case['readiness'] == source_case['readiness'] and case['artifact'] == source_case['artifact'],
                 'frozen runtime settings changed')
-        inputs = bound_inputs(binding, source_case, case, effective)
+        inputs = bound_inputs(binding, source_case, case, effective, root / 'unexecuted' / name)
         pins.update(inputs)
         pins[binding['case']] = binding['sha256']
         bindings[name] = {**binding, 'case': str(path), 'sha256': digest(path),

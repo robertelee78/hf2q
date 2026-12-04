@@ -52,7 +52,8 @@ def binary(path, siblings):
 
 def arm(name, case, overrides, environ):
     import q5_calibration
-    plan = q5_case.build_plan(case, q5_calibration.builtins(Path("/q3-identity") / name), qc.arm_environ(environ, overrides))
+    output = Path("/q3-identity") / name
+    plan = q5_case.build_plan(case, q5_calibration.builtins(output), qc.arm_environ(environ, overrides))
     artifact = plan["artifact"]
     exists = not q5_case.PLACEHOLDER.search(artifact["path"]) and os.path.isfile(artifact["path"])
     identity = {"binary": binary(plan["binary"], name.startswith("peer")),
@@ -60,7 +61,7 @@ def arm(name, case, overrides, environ):
                 "peer_build_info": plan["variables"].get("PEER_BUILD_INFO"),
                 "missing_variables": plan["missing_variables"],
                 "file_checks": q5_artifacts.file_checks(plan) if plan["complete"] else {},
-                "inputs": q5_artifacts.input_hashes(plan)}
+                "inputs": q5_artifacts.input_hashes(plan, output)}
     if native_peers.has_adapter(qc.engine_kind(case)):  # the arm's build identity and frozen native runtime
         identity.update(native_peers.adapter(qc.engine_kind(case)).campaign_identity(plan))
     return identity

@@ -486,7 +486,7 @@ def identities(plan, case_path, receipt, admission_path):
     receipt['supervisor_source_paths'] = {Path(path).name: path for path in bindings}
     receipt['native_ownership_sources'] = q5_runtime.source_bindings()
     receipt['case'] = None if case_path is None else {'path': str(case_path), 'sha256': sha256(case_path)}
-    receipt['inputs'] = q5_artifacts.input_hashes(plan)
+    receipt['inputs'] = q5_artifacts.input_hashes(plan, receipt['_out'])
     binary = plan['binary']
     receipt['binary'] = {'path': binary, 'sha256': sha256(binary), 'bytes': os.path.getsize(binary)}
     receipt['artifact'] = None

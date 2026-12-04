@@ -35,13 +35,25 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def input_hashes(plan):
-    """sha256 of every small regular file named in serve/client argv plus the approval template."""
+def input_hashes(plan, output_root):
+    """Hash source inputs, never files produced inside the owned run directory."""
+    output = os.path.realpath(output_root)
+    prefix = os.path.join(output, '')
     argv = plan['serve']['argv'] + (plan['client']['argv'] if plan.get('client') else [])
     if plan.get('client') and plan['client'].get('approval'):
         argv = argv + [plan['client']['approval']['template']]
-    return {item: sha256(item) for item in argv
-            if os.path.isabs(item) and os.path.isfile(item) and os.path.getsize(item) <= INPUT_FILE_LIMIT}
+    inputs, hashed = {}, {}
+    for item in argv:
+        if item in inputs or not os.path.isabs(item):
+            continue
+        path = os.path.realpath(item)
+        if path == output or path.startswith(prefix):
+            continue
+        if os.path.isfile(item) and os.path.getsize(item) <= INPUT_FILE_LIMIT:
+            if path not in hashed:
+                hashed[path] = sha256(item)
+            inputs[item] = hashed[path]
+    return inputs
 
 
 def file_checks(plan):
