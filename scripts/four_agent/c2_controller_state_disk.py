@@ -128,7 +128,7 @@ def encoded(row):
 
 def producer_contract(prepared, monitor):
     predecessor = authority(prepared["config"]["production_predecessor"])
-    require(predecessor["schema"] == "hf2q.private.c2-native9-production-predecessor.v1",
+    require(predecessor["schema"] == "hf2q.private.c2-diagnostic-production-predecessor.v1",
             "mandatory mounted production predecessor absent")
     producer_ref = predecessor["producer_request"]
     producer = authority(producer_ref)
