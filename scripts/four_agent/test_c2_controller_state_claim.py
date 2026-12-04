@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import cpu_driver_dependency
 p = argparse.ArgumentParser()
 p.add_argument("command", choices=("lease",))
 p.add_argument("--prepared", required=True)
@@ -49,6 +50,8 @@ c = json.loads((root / "cpu-driver-contract.json").read_text())
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+require(not (Path(__file__).parent / "__pycache__").exists(),
+        "driver import changed the frozen source namespace")
 raw = Path(c["claim_path"]).read_bytes()
 claim = json.loads(raw)
 require(claim["schema"] == "hf2q.c2.controller-state-start-claim.v1", "claim absent before driver preflight")
@@ -95,14 +98,14 @@ def exercise(root, native_outer_ref, inventory_ref, driver_ref, controller_ref, 
     # Use the actual physical interpreter, not macOS's re-executing launcher.
     interpreter = str(Path(sys.orig_argv[0]).resolve(strict=True))
     argv = [
-        interpreter, controller_ref["path"],
+        interpreter, "-E", "-s", "-B", controller_ref["path"],
         "--plan", plan_ref["path"], "--plan-sha256", plan_ref["sha256"],
         "--owner", owner_ref["path"], "--owner-sha256", owner_ref["sha256"],
         "--ordinal", "0", "--prepared", prepared_ref["path"],
         "--prepared-sha256", prepared_ref["sha256"],
     ]
     driver_argv = [
-        interpreter, driver_ref["path"], "lease", "--prepared",
+        interpreter, "-E", "-s", "-B", driver_ref["path"], "lease", "--prepared",
         role["prepared_path"], "--sha256", prepared_ref["sha256"],
         "--lease-name", role["lease_name"],
     ]
@@ -162,7 +165,7 @@ def missing_lane_control(root, native_outer_ref, inventory_ref, driver_ref, cont
     )
     prepared_ref = prepared_refs[0]
     argv = [
-        str(Path(sys.orig_argv[0]).resolve(strict=True)), controller_ref["path"],
+        str(Path(sys.orig_argv[0]).resolve(strict=True)), "-E", "-s", "-B", controller_ref["path"],
         "--plan", plan_ref["path"], "--plan-sha256", plan_ref["sha256"],
         "--owner", owner_ref["path"], "--owner-sha256", owner_ref["sha256"],
         "--ordinal", "0", "--prepared", prepared_ref["path"],
@@ -196,6 +199,8 @@ def main():
     root = Path(args.output)
     require(root.is_absolute() and root.resolve() == root, "absolute canonical output required")
     root.mkdir(mode=0o700)  # Existing output is spent, never retried or reset.
+    with (root / "cpu_driver_dependency.py").open("x", encoding="utf-8") as stream:
+        stream.write('"""Import must leave this retained source directory unchanged."""\n')
     driver = root / "cpu_driver.py"
     with driver.open("x", encoding="utf-8") as stream:
         stream.write(DRIVER_SOURCE)

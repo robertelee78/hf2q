@@ -63,8 +63,12 @@ def spend_claim(plan_ref, owner_ref, ordinal, prepared_ref):
             or manifest["runner_sha256"] != role["native_outer"]["sha256"]):
         raise ValueError("actual direct Native9 invocation differs; role remains spent")
     interpreter = str(Path(sys.orig_argv[0]).resolve(strict=True))
+    # Driver imports must not mutate frozen source roots or inherit ambient imports.
     argv = [
         interpreter,
+        "-E",
+        "-s",
+        "-B",
         role["native_driver"]["path"],
         "lease",
         "--prepared",
