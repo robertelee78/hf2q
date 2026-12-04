@@ -34,7 +34,7 @@ def logical_disk(root):
 
 
 def working_roots(prepared):
-    """Charge the claim/config and prepared/outer parents, not only attempt/."""
+    """Charge the union of claim/config and prepared/outer parents exactly once."""
     config = Path(prepared["config_binding"]["path"])
     output = Path(prepared["output"])
     require(config.is_absolute() and config.resolve(strict=True) == config
@@ -42,12 +42,11 @@ def working_roots(prepared):
             and output.resolve(strict=False) == output,
             "canonical diagnostic working metadata/output paths required")
     roots = tuple(sorted({config.parent, output.parent}))
-    for index, root in enumerate(roots):
-        require(root.resolve(strict=False) == root and (not root.exists() or root.is_dir())
-                and all(not root.is_relative_to(other) and not other.is_relative_to(root)
-                        for other in roots[:index]),
-                "diagnostic working metadata roots alias or overlap")
-    return roots
+    for root in roots:
+        require(root.resolve(strict=False) == root and (not root.exists() or root.is_dir()),
+                "diagnostic working metadata root aliases or is not a directory")
+    return tuple(root for root in roots
+                 if not any(root != other and root.is_relative_to(other) for other in roots))
 
 
 def working_disk(prepared):

@@ -276,10 +276,17 @@ class FormalMountedAttempt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink/alias"):
             self.consume()
 
-    def test_nested_control_parent_cannot_double_count_or_hide_scope(self):
+    def test_nested_control_parent_charges_both_acquisitions_once(self):
         self.prepared["config_binding"] = self.put("case/control/config.json", self.prepared["config"])
         self.publish_main()
-        with self.assertRaisesRegex(ValueError, "metadata roots alias or overlap"):
+        before = working_disk(self.prepared)
+        self.put_raw("case/control/late-metadata.bin", b"x" * 101)
+        self.assertEqual(working_disk(self.prepared) - before, 101)
+        remaining = self.prepared["allocation"]["disk_upper_bytes"] - working_disk(self.prepared)
+        self.put_raw("case/calibration/retained-capture.bin", b"x" * (remaining - 128))
+        self.assert_accepted()
+        self.put_raw("case/attempt/matched-capture.bin", b"x" * 256)
+        with self.assertRaisesRegex(ValueError, "disk ceiling/grant"):
             self.consume()
 
     def test_shared_metadata_parent_is_charged_once(self):
