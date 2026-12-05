@@ -191,6 +191,36 @@ calibrations, the failed-closed C23 result and its spent budgets stay historical
 no gate is cleared by this repair. Independently accept D before integration,
 then apply C's exact-artifact publication/install/rollback obligations to v0.1.32.
 
+### E: Preserve unrepresentable automatic-admission bounds
+
+**Why:** an optional profile whose allocation cannot be bounded must not prevent
+automatic activation of an otherwise admissible model. Subtracting the unchanged
+file-plus-KV baseline from an unrepresentable total can erase the refusal sentinel
+and make the optional profile appear to have a finite incremental commitment.
+
+**Outcome:** automatic admission excludes unrepresentable optional candidates
+while retaining a conservative finite partial or prior route when available.
+Required routes, explicit operator commitments and mandatory target preparation
+remain fail-closed; finite allocation charges do not change.
+
+**Design:** preserve an unrepresentable whole commitment before subtracting its
+baseline. Do not replace unknown bytes with zero, discard mandatory owners,
+raise a budget or change the existing profile-withdrawal policy.
+
+**Acceptance:** with nonzero baseline bytes, cover an unrepresentable optional
+full route with a finite partial route, both optional candidates unavailable
+with a finite prior route, required-route refusal, unrepresentable prior or
+mandatory commitments, and unchanged representative finite commitments.
+The optional-route regression must reach an unrepresentable whole commitment,
+not only an earlier drafter-planning error.
+
+**Validation:** exercise the consuming default-admission policy and actual
+activation of the affected MoE artifact under existing resource guards, then
+renew D's dense/MoE consumer proof on the rebuilt candidate. Retain earlier
+refusals and candidate identities. This corrects admission; it does not qualify
+new arithmetic, relax resource checks or resume C2. Independently accept E
+alongside D before C publishes v0.1.32.
+
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
@@ -202,9 +232,9 @@ could finish; it does not waive C's runtime or release checks. Product
 authorization is this operator decision; Ready additionally requires independent
 technical review of the design and acceptance boundaries.
 
-D is the corrective implementation boundary under the existing defaults work
-tree. Its merge and renewed consumer acceptance precede v0.1.32 publication;
-the v0.1.31 A/B delivery history remains intact.
+D and E are corrective implementation boundaries under the existing defaults
+work tree. Their accepted integration and renewed consumer proof precede
+v0.1.32 publication; the v0.1.31 A/B delivery history remains intact.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own
