@@ -43,9 +43,13 @@ policy fixture, not permission to allocate unbounded snapshots.
    together before capture. Bind the request and settled family transaction.
 2. After checked capture completion, publish only to pending. Pending cannot be
    selected for reuse, recovery or disk promotion.
-3. Commit pending exactly once after successful request/cache/token-ledger
-   publication. Cancellation and failed completion discard it. Eviction never
-   refunds a still-live asynchronous reader.
+3. After successful request/cache/token-ledger publication, commit pending
+   exactly once under the applicable retention policy. [ADR-068 §D](../adr/ADR-068-fastest-correct-serving-defaults.md#d-single-checkpoint-live-prefix-fork-retention)
+   amends Qwen SlotAware K=1: successful full-live-prefix reuse preserves an
+   existing parent and discards pending without publication. Other promotion,
+   cancellation and failed-completion rules remain unchanged. The original C1
+   oracle controls ordinary promotion, not this successful-preservation policy.
+   Eviction never refunds a still-live asynchronous reader.
 4. Preflight every component, identity, physical dependency, intended copy and
    temporary allocation before changing any cursor or byte. No open speculative
    or capture transaction is compatible with restore. A validated ticket is

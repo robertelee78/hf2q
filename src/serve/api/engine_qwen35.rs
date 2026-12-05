@@ -6751,6 +6751,11 @@ impl Qwen35DecodeState {
         (&self.prompt_tokens, &self.params)
     }
 
+    /// Logical prompt rows reused at admission, before completion replaces the live ledger.
+    pub(crate) fn cached_prefix_tokens(&self) -> usize {
+        self.cached_tokens
+    }
+
     /// Return true exactly once after the stream router has delivered content
     /// or a structured tool-call delta. Raw decoded reasoning is deliberately
     /// not treated as answer progress.

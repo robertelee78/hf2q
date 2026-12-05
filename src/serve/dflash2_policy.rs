@@ -616,8 +616,12 @@ fn route_required_bytes(
     routes: &ResolvedRoutes,
     drafter: Option<DrafterMemoryBound>,
 ) -> u64 {
-    route_commitment(facts, host, routes, drafter).total()
-        .saturating_sub(facts.model_file_bytes.saturating_add(host.kv_budget_bytes))
+    let total = route_commitment(facts, host, routes, drafter).total();
+    if total == u64::MAX {
+        u64::MAX
+    } else {
+        total.saturating_sub(facts.model_file_bytes.saturating_add(host.kv_budget_bytes))
+    }
 }
 
 impl Selection {
