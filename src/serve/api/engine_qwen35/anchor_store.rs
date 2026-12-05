@@ -882,6 +882,9 @@ pub(in crate::serve::api) fn recover_cancelled_prefix(
     Ok(AnchorRecovery::Reset)
 }
 
+// Preserve a conversation checkpoint while an auxiliary request completes.
+const DEFAULT_ANCHOR_DEPTH: usize = 2;
+
 pub(in crate::serve::api) fn configured_anchor_depth() -> Result<usize> {
     match std::env::var("HF2Q_QWEN_ANCHOR_DEPTH") {
         Ok(value) => value
@@ -896,7 +899,7 @@ pub(in crate::serve::api) fn configured_anchor_depth() -> Result<usize> {
                     ))
                 }
             }),
-        Err(std::env::VarError::NotPresent) => Ok(1),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_ANCHOR_DEPTH),
         Err(error) => Err(anyhow!("read HF2Q_QWEN_ANCHOR_DEPTH: {error}")),
     }
 }
@@ -1017,6 +1020,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![4, 6]
         );
+    }
+
+    #[test]
+    fn default_retention_preserves_conversation_across_prediction_forks() {
+        let mut store = Qwen35AnchorStore::new(DEFAULT_ANCHOR_DEPTH).unwrap();
+        let checkpoint = |tokens: &[u32], request| {
+            let mut saved = anchor(tokens.len(), request, 7);
+            saved.prompt_tokens.copy_from_slice(tokens);
+            saved
+        };
+        let mut conversation = vec![7, 8, 9, 10];
+        store.stage(1, checkpoint(&conversation, 1)).unwrap();
+        store.commit(1).unwrap();
+
+        for turn in 0..4 {
+            let request = 2 + u64::from(turn) * 2;
+            let mut next_turn = conversation.clone();
+            next_turn.extend([40 + turn, 50 + turn]);
+            let mut prediction = next_turn.clone();
+            prediction.push(100 + turn);
+            next_turn.push(200 + turn);
+
+            let prediction_id = store.stage(request, checkpoint(&prediction, request)).unwrap();
+            store.commit(request).unwrap();
+            assert_eq!(
+                store.deepest_prefix_of(&prediction, None, None).unwrap().id,
+                prediction_id,
+            );
+            let parent = store.deepest_prefix_of(&next_turn, None, None)
+                .expect("an auxiliary prediction must not evict the conversation checkpoint");
+            assert_eq!(parent.prompt_tokens, conversation);
+            let parent_id = parent.id;
+            let ticket = store.ticket(parent_id).unwrap();
+            store.before_restore(ticket).unwrap();
+            assert!(store.anchor(prediction_id).is_none(), "prune before divergent writes");
+            assert!(store.anchor(parent_id).is_some());
+            store.finish_restore(ticket, true).unwrap();
+
+            conversation = next_turn;
+            store.stage(request + 1, checkpoint(&conversation, request + 1)).unwrap();
+            store.commit(request + 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_auxiliary_capture_preserves_the_conversation_checkpoint() {
+        let mut store = Qwen35AnchorStore::new(DEFAULT_ANCHOR_DEPTH).unwrap();
+        let parent_id = store.stage(1, anchor(4, 1, 7)).unwrap();
+        store.commit(1).unwrap();
+        store.stage(2, anchor(8, 2, 7)).unwrap();
+        store.commit(2).unwrap();
+        store.stage(3, anchor(10, 3, 7)).unwrap();
+        assert!(store.discard_pending(3));
+        assert_eq!(
+            store.deepest_prefix_of(&[7, 8, 9, 10, 99], None, None)
+                .expect("cancelling an auxiliary capture must preserve the parent").id,
+            parent_id,
+        );
+    }
+
+    #[test]
+    fn single_checkpoint_override_does_not_retain_an_auxiliary_parent() {
+        let mut store = Qwen35AnchorStore::new(1).unwrap();
+        store.stage(1, anchor(4, 1, 7)).unwrap();
+        store.commit(1).unwrap();
+        store.stage(2, anchor(8, 2, 7)).unwrap();
+        store.commit(2).unwrap();
+        assert!(store.deepest_prefix_of(&[7, 8, 9, 10, 99], None, None).is_none());
     }
 
     #[test]

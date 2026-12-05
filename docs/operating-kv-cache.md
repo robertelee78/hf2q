@@ -31,12 +31,19 @@
 ## Qwen SlotAware multi-depth anchors (v0.1.30)
 
 `HF2Q_QWEN_ANCHOR_DEPTH` bounds committed anchors per physical slot to 1–8.
-The shipped default is `1`; use `4` only with the C2 Q5 reservation and
-qualification receipt for the exact artifact and workload. Captures remain
-pending until successful decode completion. Cancellation and errors discard
-pending state. Restore selects the deepest committed exact prefix, preflights
-all cursor/image ranges, prunes descendants before writes, and then restores
-through the configured `HF2Q_QWEN_LA_GPU_RESTORE` route.
+The default is `2`: a conversation checkpoint can survive an auxiliary
+prediction, so the next real user turn can restore the conversation instead of
+prefilling it again. Explicit `1` is the single-checkpoint kill switch; a
+successful prediction can then evict its parent. This is bounded retention,
+not an unlimited fork history. Use `4` only with the separate C2 Q5 reservation
+and qualification receipt for the exact artifact and workload.
+
+Captures remain pending until successful decode completion. Two committed
+images plus one pending image may coexist per slot; include that envelope in
+memory admission. Cancellation and errors discard pending state. Restore
+selects the deepest committed exact prefix, preflights all cursor/image ranges,
+prunes descendants before writes, and then restores through the configured
+`HF2Q_QWEN_LA_GPU_RESTORE` route.
 
 `HF2Q_QWEN_ANCHOR_BYTES_PER_SLOT_MAX=<bytes>` is an optional positive decimal
 quota for committed plus pending anchor-owned storage. Over-quota and

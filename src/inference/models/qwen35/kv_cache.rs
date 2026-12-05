@@ -12717,6 +12717,281 @@ mod tests {
     }
 
     #[test]
+    fn slot_ancestor_anchor_survives_auxiliary_fork_and_native_continuation() {
+        use mlx_native::ops::gated_delta_net::{
+            build_gated_delta_net_params, dispatch_gated_delta_net, GatedDeltaNetParams,
+        };
+        use mlx_native::ops::ssm_conv::{dispatch_ssm_conv, SsmConvParams};
+
+        fn filled(device: &MlxDevice, len: usize, value: f32) -> MlxBuffer {
+            let mut buffer = device
+                .alloc_buffer(len * 4, DType::F32, vec![len])
+                .unwrap();
+            buffer.as_mut_slice::<f32>().unwrap().fill(value);
+            buffer
+        }
+
+        fn observe_f32(buffer: &MlxBuffer, observed: &mut Vec<u32>) {
+            let values = buffer.as_slice::<f32>().unwrap();
+            assert!(values.iter().all(|value| value.is_finite()));
+            observed.extend_from_slice(bytemuck::cast_slice(values));
+        }
+
+        // Exercise the native cache consumers without model weights: conv
+        // writes the ping-pong history, DeltaNet consumes its Q/K/V slices,
+        // and TQ attention reads every visible FA row after appending one.
+        fn step(
+            cache: &mut HybridKvCache,
+            cfg: &Qwen35Config,
+            device: &MlxDevice,
+            registry: &mut mlx_native::KernelRegistry,
+            salt: u32,
+        ) -> Vec<u32> {
+            let position = cache.seq_len(SlotId(0)).unwrap();
+            let channels = conv_channels_for(cfg);
+            let qk_width = (cfg.linear_num_key_heads * cfg.linear_key_head_dim) as usize;
+            let v_width = (cfg.linear_num_value_heads * cfg.linear_value_head_dim) as usize;
+            let weights = filled(
+                device,
+                (channels * cfg.linear_conv_kernel_dim) as usize,
+                0.25,
+            );
+            let conv_output = filled(device, channels as usize, f32::NAN);
+            let output = filled(device, v_width, f32::NAN);
+            let gates = filled(device, cfg.linear_num_value_heads as usize, 0.125);
+            let beta = filled(device, cfg.linear_num_value_heads as usize, 0.25);
+            let conv_params = SsmConvParams {
+                channels,
+                n_tokens: 1,
+                n_seqs: 1,
+                k_width: cfg.linear_conv_kernel_dim,
+            };
+            let mut conv_params_buffer = device
+                .alloc_buffer(16, DType::U32, vec![4])
+                .unwrap();
+            conv_params_buffer
+                .as_mut_slice::<u32>()
+                .unwrap()
+                .copy_from_slice(&[channels, 1, 1, cfg.linear_conv_kernel_dim]);
+            let delta_params = GatedDeltaNetParams {
+                d_k: cfg.linear_key_head_dim,
+                d_v: cfg.linear_value_head_dim,
+                n_k_heads: cfg.linear_num_key_heads,
+                n_v_heads: cfg.linear_num_value_heads,
+                n_tokens: 1,
+                n_seqs: 1,
+            };
+            let delta_params_buffer = build_gated_delta_net_params(device, delta_params).unwrap();
+            let mut observed = Vec::new();
+            for (index, layer) in cache.linear_attn.iter_mut().enumerate() {
+                let input = synth_token_buffer(
+                    device,
+                    1,
+                    channels as usize,
+                    salt + index as u32 * 71,
+                );
+                let (conv_in, conv_out) = layer.conv_bufs_for_slot(SlotId(0));
+                let (recurrent_in, recurrent_out) = layer.recurrent_bufs_for_slot(SlotId(0));
+                let mut encoder = device.command_encoder().unwrap();
+                dispatch_ssm_conv(
+                    &mut encoder,
+                    registry,
+                    device.metal_device(),
+                    &input,
+                    &weights,
+                    conv_in,
+                    conv_out,
+                    &conv_output,
+                    &conv_params_buffer,
+                    conv_params,
+                )
+                .unwrap();
+                encoder.memory_barrier();
+                dispatch_gated_delta_net(
+                    &mut encoder,
+                    registry,
+                    device.metal_device(),
+                    &conv_output.slice_view(0, qk_width),
+                    &conv_output.slice_view(qk_width, qk_width),
+                    &conv_output.slice_view(2 * qk_width, v_width),
+                    &gates,
+                    &beta,
+                    recurrent_in,
+                    &output,
+                    recurrent_out,
+                    &delta_params_buffer,
+                    delta_params,
+                )
+                .unwrap();
+                encoder.commit_and_wait().unwrap();
+                layer.swap_for_slot(SlotId(0));
+                observe_f32(&conv_output, &mut observed);
+                observe_f32(&output, &mut observed);
+            }
+            let capacity = cache.full_attn_capacity();
+            for (index, layer) in cache.full_attn.iter_mut().enumerate() {
+                let k = synth_token_buffer(
+                    device,
+                    cfg.num_key_value_heads as usize,
+                    cfg.head_dim as usize,
+                    salt + index as u32 * 53,
+                );
+                let v = synth_token_buffer(
+                    device,
+                    cfg.num_key_value_heads as usize,
+                    cfg.head_dim as usize,
+                    salt + index as u32 * 53 + 19,
+                );
+                let (mut q, output, scratch) =
+                    alloc_sdpa_buffers(device, cfg.num_attention_heads, cfg.head_dim);
+                // A fixed query in the kernel's Hadamard coordinate system.
+                q.as_mut_slice::<f32>().unwrap().fill(0.125);
+                let params = Qwen35TqSdpaParams {
+                    num_heads: cfg.num_attention_heads,
+                    num_kv_heads: cfg.num_key_value_heads,
+                    head_dim: cfg.head_dim,
+                    kv_seq_len: position + 1,
+                    kv_capacity: capacity,
+                    scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                    mask_type: 0,
+                    sliding_window: 0,
+                    softcap: 0.0,
+                    ring_start: 0,
+                    scale_factor_d512: 1.0,
+                    codebook_bits: 8,
+                };
+                let mut encoder = device.command_encoder().unwrap();
+                layer
+                    .encode_token_to_tq(
+                        &k,
+                        &v,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        capacity,
+                        position,
+                        false,
+                        1.0,
+                        8,
+                        &mut encoder,
+                        registry,
+                        device,
+                    )
+                    .unwrap();
+                encoder.memory_barrier();
+                layer
+                    .dispatch_tq_sdpa(
+                        &q,
+                        &output,
+                        &scratch,
+                        &params,
+                        &mut encoder,
+                        registry,
+                        device,
+                    )
+                    .unwrap();
+                encoder.commit_and_wait().unwrap();
+                observe_f32(&output, &mut observed);
+            }
+            cache.append_for_seq(SlotId(0), 1).unwrap();
+            observed
+        }
+
+        fn state(cache: &HybridKvCache) -> (u32, Vec<u32>, Vec<bool>, Vec<Vec<u8>>) {
+            let len = cache.seq_len(SlotId(0)).unwrap();
+            let mut buffers = Vec::new();
+            for layer in &cache.linear_attn {
+                let (conv, _) = layer.conv_bufs_for_slot(SlotId(0));
+                let (recurrent, _) = layer.recurrent_bufs_for_slot(SlotId(0));
+                buffers.push(bytemuck::cast_slice::<f32, u8>(conv.as_slice::<f32>().unwrap()).to_vec());
+                buffers.push(bytemuck::cast_slice::<f32, u8>(recurrent.as_slice::<f32>().unwrap()).to_vec());
+            }
+            for layer in &cache.full_attn {
+                let tq = layer.tq.as_ref().unwrap();
+                for buffer in [&tq.k_packed, &tq.k_norms, &tq.v_packed, &tq.v_norms] {
+                    for head in 0..buffer.shape()[1] {
+                        // Anchor restore deliberately leaves the inaccessible
+                        // FA tail alone: only the visible prefix is semantic.
+                        buffers.push(read_head_prefix(buffer, head, len as usize));
+                    }
+                }
+            }
+            let cursors = cache
+                .full_attn
+                .iter()
+                .map(|layer| layer.current_len[0])
+                .collect();
+            let selectors = cache.linear_attn.iter().map(|layer| layer.pp_flipped[0]).collect();
+            (len, cursors, selectors, buffers)
+        }
+
+        fn restore(cache: &mut HybridKvCache, anchor: &HybridKvSlotAnchor) {
+            let plan = cache.plan_slot_anchor_restore(SlotId(0), anchor).unwrap();
+            cache.apply_slot_anchor_restore(plan).unwrap();
+        }
+
+        let _gpu = crate::inference::hf2q_gpu_test_lock();
+        let device = MlxDevice::new().expect("Metal device");
+        let mut cfg = tiny_dense_cfg_4layer_for_multi_seq_tests();
+        cfg.head_dim = 256; // Native TQ-HB kernel geometry; no model is loaded.
+        let mut registry = mlx_native::KernelRegistry::new();
+        let allocate = || {
+            let mut cache = HybridKvCache::new_with_options(&cfg, &device, 8, 1, true).unwrap();
+            cache.set_la_restore_route(la_restore::LaRestoreRoute::Gpu);
+            cache
+        };
+        let mut forked = allocate();
+        let mut parent_control = allocate();
+        let mut child_control = allocate();
+        for salt in [11, 29] {
+            for cache in [&mut forked, &mut parent_control, &mut child_control] {
+                step(cache, &cfg, &device, &mut registry, salt);
+            }
+        }
+        let parent = forked.snapshot_slot_anchor(SlotId(0), 2).unwrap();
+        let parent_rank0 = parent_control.snapshot_slot_anchor(SlotId(0), 2).unwrap();
+        let parent_image = parent.test_image_words();
+        for cache in [&mut forked, &mut child_control] {
+            step(cache, &cfg, &device, &mut registry, 47);
+        }
+        let child = forked.snapshot_slot_anchor(SlotId(0), 3).unwrap();
+        let child_rank0 = child_control.snapshot_slot_anchor(SlotId(0), 3).unwrap();
+        let child_image = child.test_image_words();
+        assert_ne!(
+            parent_image, child_image,
+            "native DeltaNet states must differ"
+        );
+        step(&mut forked, &cfg, &device, &mut registry, 83);
+        assert_eq!(parent.test_image_words(), parent_image);
+        assert_eq!(child.test_image_words(), child_image);
+
+        // Both checkpoints are independently restorable while their FA
+        // prefixes remain intact. Each twin has only its own rank-0 anchor.
+        restore(&mut forked, &child);
+        restore(&mut child_control, &child_rank0);
+        assert_eq!(state(&forked), state(&child_control));
+        assert_eq!(
+            step(&mut forked, &cfg, &device, &mut registry, 97),
+            step(&mut child_control, &cfg, &device, &mut registry, 97),
+        );
+        assert_eq!(state(&forked), state(&child_control));
+
+        restore(&mut forked, &parent);
+        restore(&mut parent_control, &parent_rank0);
+        assert_eq!(state(&forked), state(&parent_control));
+        for salt in [151, 193] {
+            assert_eq!(
+                step(&mut forked, &cfg, &device, &mut registry, salt),
+                step(&mut parent_control, &cfg, &device, &mut registry, salt),
+            );
+            assert_eq!(state(&forked), state(&parent_control));
+            assert_eq!(parent.test_image_words(), parent_image);
+            assert_eq!(child.test_image_words(), child_image);
+        }
+        // The child's LA image remains owned, but its FA rows were
+        // overwritten. Store-level pruning must prevent restoring it now.
+    }
+
+    #[test]
     fn slot_anchor_rewinds_only_target_cursor_and_linear_state() {
         let _gpu = crate::inference::hf2q_gpu_test_lock();
         let device = MlxDevice::new().expect("device");
