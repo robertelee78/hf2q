@@ -1,9 +1,10 @@
 # ADR-068: Fastest correct automatic serving defaults
 
 - **Date:** 2026-12-04
-- **Status:** Accepted; operator-authorized v0.1.31 maintenance scope, implementation and release evidence pending
+- **Status:** Accepted; v0.1.31 defaults decision and v0.1.32 corrective scope; implementation and release evidence are separate
 - **Decider:** Robert E. Lee (product owner), 2026-12-04
-- **Amends:** [ADR-067 D6](ADR-067-family-neutral-dflash2.md#d6-promotion)
+- **Updated:** 2026-12-05
+- **Amends:** [ADR-067 D6](ADR-067-family-neutral-dflash2.md#d6-promotion), [ADR-063 C1 publication policy](../research/adr063-anchor-state-contract.md#publication-and-restore-protocol)
 - **Related:** [ADR-063](ADR-063-apple-silicon-four-agent-speed-coherence.md), [ADR-062](ADR-062-serve-family-parity.md)
 
 ## Problem
@@ -30,9 +31,10 @@ switches remain supported.
 
 This release repairs default selection and its proof. It does not add kernels,
 train drafters, add model families, change numerical tolerances or resume the
-broader optimization program. The seventeen carried-forward v0.1.30 stories
-and their epics move from v0.1.31 to v0.1.32; they are not prerequisites for
-these maintenance fixes and are not declared accepted by this release.
+broader optimization program. The seventeen carried-forward optimization stories
+and their epics are deferred beyond the v0.1.32 corrective release to v0.1.33;
+they are not prerequisites for these maintenance fixes and are not declared
+accepted by this release.
 
 ### A: Compatible target recognition
 
@@ -141,6 +143,84 @@ and their proof before release. Verify published asset digests, clean consumer
 installation/update/rollback and supported milestone closure. Historical
 measurements are context, not final v0.1.31 qualification.
 
+### D: Single-checkpoint live-prefix fork retention
+
+**Why:** an omp background prediction can reuse the entire live conversation,
+then replace its sole committed checkpoint. The next divergent real turn loses
+that parent and starts cold.
+
+**Outcome:** at the existing one-checkpoint default, a successful full-live-prefix
+continuation does not evict the committed parent needed by the next divergent
+turn. Publish this bounded correction as v0.1.32 after consumer and release proof.
+
+**Design:** before successful seed-only or ordinary completion replaces the
+retained ledger, compare actual admission cached tokens with the previous
+retained length. A nonzero equal count identifies full retained-prefix reuse;
+an equal-depth anchor represents that same prefix. If K=1 and a committed parent
+exists, discard only this request's pending image and keep that parent unchanged.
+Cold or strict ancestor-restored success promotes its pending checkpoint.
+Validate request/transaction ownership before disposal, release pending owners
+before epoch/gauge publication, and do not count a discarded image as committed.
+Keep capture, prefill partitions, native arithmetic, quotas, identity checks,
+cancellation, poison, pruning and K>1 promotion unchanged. Do not promote K=2,
+classify composer prompts, preserve every restored request or add acquisition
+infrastructure.
+
+Ordinary live append still uses full KV. A long append chain may retain an older
+rollback point and increase suffix work on a later fork. Non-live predictions
+that rewrite prior reasoning can still promote a divergent checkpoint and make
+the following main turn cold. This is not unlimited history retention or a
+cross-slot generation-transplant repair.
+
+**Acceptance:** exercise repeated full-live prediction/main cycles through real
+SlotAware admission and both completion paths, unary/SSE, actual tool results,
+cancellation and peer isolation. Prove preserved parent identity, positive real
+main reuse/restoration, pending-owner release, unchanged false-policy/K>1 behavior,
+quota conservation and existing atomic-restore controls. Compare native state
+and continuation against the existing recovery/restore operation at the same
+checkpoint and suffix partitions; changed transaction histories retain applicable
+Class B/quality obligations rather than inheriting a blanket bitwise claim.
+
+**Validation:** distinguish exact echoed-reasoning omp forks, omitted-reasoning
+ordinary continuation and the unchanged omitted-reasoning fork diagnostic.
+Keep the latter's truthful failures; do not rewrite its inputs to manufacture
+qualification. Use bounded actual dense/MoE consumers and the existing resource
+admission, not the deferred C2 campaign. C1 ordinary-promotion differential
+evidence is not full new-policy equivalence. Historical C2 K1-cold rows, frozen
+calibrations, the failed-closed C23 result and its spent budgets stay historical;
+no gate is cleared by this repair. Independently accept D before integration,
+then apply C's exact-artifact publication/install/rollback obligations to v0.1.32.
+
+### E: Preserve unrepresentable automatic-admission bounds
+
+**Why:** an optional profile whose allocation cannot be bounded must not prevent
+automatic activation of an otherwise admissible model. Subtracting the unchanged
+file-plus-KV baseline from an unrepresentable total can erase the refusal sentinel
+and make the optional profile appear to have a finite incremental commitment.
+
+**Outcome:** automatic admission excludes unrepresentable optional candidates
+while retaining a conservative finite partial or prior route when available.
+Required routes, explicit operator commitments and mandatory target preparation
+remain fail-closed; finite allocation charges do not change.
+
+**Design:** preserve an unrepresentable whole commitment before subtracting its
+baseline. Do not replace unknown bytes with zero, discard mandatory owners,
+raise a budget or change the existing profile-withdrawal policy.
+
+**Acceptance:** with nonzero baseline bytes, cover an unrepresentable optional
+full route with a finite partial route, both optional candidates unavailable
+with a finite prior route, required-route refusal, unrepresentable prior or
+mandatory commitments, and unchanged representative finite commitments.
+The optional-route regression must reach an unrepresentable whole commitment,
+not only an earlier drafter-planning error.
+
+**Validation:** exercise the consuming default-admission policy and actual
+activation of the affected MoE artifact under existing resource guards, then
+renew D's dense/MoE consumer proof on the rebuilt candidate. Retain earlier
+refusals and candidate identities. This corrects admission; it does not qualify
+new arithmetic, relax resource checks or resume C2. Independently accept E
+alongside D before C publishes v0.1.32.
+
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
@@ -151,6 +231,10 @@ This avoids making publication depend on predecessors that only publication
 could finish; it does not waive C's runtime or release checks. Product
 authorization is this operator decision; Ready additionally requires independent
 technical review of the design and acceptance boundaries.
+
+D and E are corrective implementation boundaries under the existing defaults
+work tree. Their accepted integration and renewed consumer proof precede
+v0.1.32 publication; the v0.1.31 A/B delivery history remains intact.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own

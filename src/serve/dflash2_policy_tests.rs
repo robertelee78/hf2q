@@ -1037,6 +1037,45 @@ fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
         (&overlay, "DWQ overlay", false),
         (&f16_router, "blk.7.ffn_gate_inp.weight is F16, not F32", false),
     ];
+    // Native projections request preparation, but legacy shared experts prevent its closed forward.
+    let routed_q5 = restored(qwen36(), &["_exps", "_shexp"], GgmlType::Q5_K);
+    let pool_host = HostFacts {
+        physical_bytes: u64::MAX,
+        available_bytes: u64::MAX,
+        kv_budget_bytes: 0,
+        resident_bytes: 0,
+    };
+    let refusal = |row: &SwitchRow| switch_refusal(&routed_q5, row);
+    let full = ResolvedRoutes::resolve(Some(RouteProfile::Qwen36), &refusal, &env(&[]));
+    let partial = ResolvedRoutes::resolve(
+        Some(RouteProfile::Qwen36),
+        &|row| refusal(row).or_else(|| (!row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())),
+        &env(&[]),
+    );
+    let full_drafter = DrafterMemoryBound::required(&QWEN36_DFLASH2, &routed_q5, &full)
+        .expect("full drafter allocation is representable");
+    assert_eq!(
+        route_commitment(&routed_q5, pool_host, &full, Some(full_drafter)).total(),
+        u64::MAX,
+        "the optional target scratch, not an earlier drafter error, is unrepresentable"
+    );
+    let partial_drafter = DrafterMemoryBound::required(&QWEN36_DFLASH2, &routed_q5, &partial)
+        .expect("partial drafter allocation is representable");
+    let partial_total = route_commitment(&routed_q5, pool_host, &partial, Some(partial_drafter)).total();
+    assert!(partial_total < u64::MAX);
+    assert!(routed_q5.model_file_bytes > 0);
+    assert_eq!(
+        route_upper_bound(&routed_q5, &env(&[]), &|_| None),
+        partial_total - routed_q5.model_file_bytes,
+        "the invalid optional full profile must not poison conservative partial admission"
+    );
+    let auto = decided(&routed_q5, &[], &Store::cached()).expect("auto");
+    assert_prior_route(&auto, &[]);
+    assert!(
+        decided(&routed_q5, &[(DFLASH2_ENV, "1")], &Store::cached())
+            .expect("a finite partial route still supports required DFlash2")
+            .selected()
+    );
     for (facts, reason, keeps_staged) in cases {
         // Decided before any memory is counted; the drafter is not loaded.
         let auto = decided(facts, &[], &Store::cached()).expect("auto never fails");
@@ -2240,6 +2279,37 @@ fn the_pool_bound_is_the_fullest_route_the_policy_could_select() {
 }
 
 #[test]
+fn unrepresentable_prior_commitments_remain_refused_for_every_policy() {
+    let pool_host = HostFacts {
+        physical_bytes: u64::MAX,
+        available_bytes: u64::MAX,
+        kv_budget_bytes: 0,
+        resident_bytes: 0,
+    };
+    let mut missing_kv = qwen36();
+    missing_kv.kv_rows = None;
+    assert!(canonical_expert_storage_bound(&missing_kv).raw_bytes > 0);
+    let unprepared = qwen38();
+    let forced = [
+        ("HF2Q_QWEN_PREFILL_WAIT_LAYERS", "2"),
+        ("HF2Q_QWEN_PREFILL_PREPARED", "0"),
+    ];
+    for (facts, pairs) in [(&missing_kv, &[][..]), (&unprepared, &forced[..])] {
+        let prior = ResolvedRoutes::resolve(None, &|_| None, &env(pairs));
+        assert_eq!(route_commitment(facts, pool_host, &prior, None).total(), u64::MAX);
+        for policy in ["", "0", "1"] {
+            let mut settings = pairs.to_vec();
+            settings.push((DFLASH2_ENV, policy));
+            assert_eq!(
+                route_upper_bound(facts, &env(&settings), &|_| None),
+                u64::MAX,
+                "mandatory or explicit prior commitments cannot be withdrawn: {settings:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_compatible_external_q8_target_publishes_its_partial_profile_without_leaking_routes() {
     let mut facts = qwen38();
     facts.provenance = Provenance::External;
@@ -2705,10 +2775,24 @@ fn mtp_shared_weights_do_not_displace_the_full_target_profile() {
     assert!(selected.plan.is_some());
     assert!(!selected.routes.any_withheld(),
         "unprepared MTP weights must not force a partial default profile");
-    let short = decide(
-        &facts, host_with_headroom(&facts, required - 1, 0),
-        &environment, &Store::cached(), &|_| None,
-    ).expect("one byte below the complete canonical/MTP phase peak");
-    assert!(short.plan.is_none() || short.routes.any_withheld(),
-        "raw MTP is separate, but its live boot KV still participates in the peak");
+    let prior = ResolvedRoutes::resolve(None, &|_| None, &environment);
+    let short_host = host_with_headroom(&facts, required - 1, 0);
+    let prior_total = route_commitment(&facts, short_host, &prior, None).total();
+    if prior_total > short_host.physical_bytes - MEMORY_RESERVE_BYTES {
+        let error = decide(
+            &facts, short_host, &environment, &Store::cached(), &|_| None,
+        ).expect_err("optional fallback cannot waive mandatory canonical startup");
+        assert!(
+            error.to_string().contains("mandatory canonical expert phase does not fit"),
+            "{error}"
+        );
+    } else {
+        let short = decide(
+            &facts, short_host, &environment, &Store::cached(), &|_| None,
+        ).expect("the ordinary prior fits below the optional full-profile peak");
+        assert!(
+            short.plan.is_none() || short.routes.any_withheld(),
+            "the full canonical/MTP phase peak cannot fit one byte short"
+        );
+    }
 }

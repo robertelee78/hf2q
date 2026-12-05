@@ -21442,6 +21442,9 @@ fn finish_qwen35_prefill(
                 });
             }
         };
+        let cached_prefix = state.cached_prefix_tokens();
+        let preserve_live_parent =
+            cached_prefix > 0 && cached_prefix == retained_tokens[slot_idx].len();
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
@@ -21463,7 +21466,10 @@ fn finish_qwen35_prefill(
         let c2_completed_tokens = state.c2_generated_tokens().to_vec();
         let result = state.finish(guard.model, registration);
         if result.is_ok() {
-            if let Err(error) = prompt_anchors[slot_idx].commit(qwen35_operator_request_id(handle)) {
+            if let Err(error) = prompt_anchors[slot_idx].commit(
+                qwen35_operator_request_id(handle),
+                preserve_live_parent,
+            ) {
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),
                     reply: Qwen35FatalReply::Slot(reply),
@@ -21946,6 +21952,12 @@ fn settle_qwen35_decode_lane(
             answer_event_delivered,
         );
     }
+    let preserve_live_parent = if tick.finished && !client_dropped {
+        let cached_prefix = state.cached_prefix_tokens();
+        cached_prefix > 0 && cached_prefix == retained_tokens[slot_idx].len()
+    } else {
+        false
+    };
     if tick.finished && !client_dropped {
         let valid_tokens = match qwen35_retained_logical_cursor(guard, handle.slot_id) {
             Ok(tokens) => tokens,
@@ -22006,8 +22018,10 @@ fn settle_qwen35_decode_lane(
         );
         let gr = state.finish(guard.model, registration);
         if !client_dropped && gr.is_ok() {
-            if let Err(error) = prompt_anchors[slot_idx].commit(qwen35_operator_request_id(handle))
-            {
+            if let Err(error) = prompt_anchors[slot_idx].commit(
+                qwen35_operator_request_id(handle),
+                preserve_live_parent,
+            ) {
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),
                     reply: Qwen35FatalReply::Slot(reply),
