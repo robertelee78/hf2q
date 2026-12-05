@@ -57,6 +57,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ADR-065 E1 analysis rejects native-profiled wall controls and requires source-proven omission for empty profiling settings. Historical profile/wall ratios do not qualify unprofiled observer distortion; raw diagnostics and exact-transcript evidence are retained.
 - C2 divergent-history clients now admit the designed K1 cold control only on a real, current-turn pinned history edit under an observed, source-bound K1 configuration. Unchanged follow-ups and K4 still require positive reuse; unary/SSE and independent raw replay share that rule. Startup, approval and lineage evidence remain mandatory, and no memory, numeric, quality or performance gate is relaxed.
 
+## [0.1.31]
+
+### Fixed
+
+- Compatible Qwen GGUF conversions now select DFlash2 automatically when unused special-token metadata differs. Actual tokenization, stop behavior and complete model geometry remain compatibility requirements.
+- Qualified ordinary Qwen decode defaults follow the loaded model's numeric and tensor geometry, not its filename. Explicit operator overrides and storage-specific kernel admission remain intact.
+
+This is the bounded ADR-068 defaults repair. The unfinished optimization campaign remains scheduled for v0.1.32; no full-family or long-context campaign result is claimed by this release.
+
 ## [0.1.30]
 
 Historical experiment measurements below identify their own baselines and
@@ -1694,7 +1703,8 @@ First public release.
   150 GB (Qwen 3.5 MoE). Smoke preflight refuses to start below
   `disk_floor_gb + 10`.
 
-[Unreleased]: https://github.com/robertelee78/hf2q/compare/v0.1.30...HEAD
+[Unreleased]: https://github.com/robertelee78/hf2q/compare/v0.1.31...HEAD
+[0.1.31]: https://github.com/robertelee78/hf2q/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/robertelee78/hf2q/compare/v0.1.29...v0.1.30
 [0.1.15]: https://github.com/robertelee78/hf2q/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/robertelee78/hf2q/compare/v0.1.13...v0.1.14
