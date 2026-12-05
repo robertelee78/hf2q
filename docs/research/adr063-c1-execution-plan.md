@@ -4,6 +4,12 @@ Design approval: [recorded review](https://github.com/robertelee78/hf2q/issues/3
 
 Source design by f1-review-agent,2026-10-27. Read full issue[C1#359](https://github.com/robertelee78/hf2q/issues/359), ADR-063 §C1/C2 and ADR-049 current source audit. HFmainb0ecf434 and native85f3846 are parent-reported integrated baselines; final implementation manifest must bind exact clean source. F3#358 Done is a satisfied predecessor; Q5#371 remains open. Design can proceed now; final C1 delivery requires its predecessor and merged independently reviewed contract+boundary regression evidence. No implementation approval is implied, and no builds/tests/probes/metadata/model/HF/GitHub writes or repository edits were performed.
 
+> **2026-12-05 policy amendment:** [ADR-068 §D](../adr/ADR-068-fastest-correct-serving-defaults.md#d-single-checkpoint-live-prefix-fork-retention)
+> adds successful parent preservation for Qwen SlotAware K=1 full-live-prefix
+> reuse. The V1 promotion/oracle description below remains the ordinary-promotion
+> control, not full equivalence evidence for that new policy. Historical C2
+> K1-cold rows and calibrations remain source-bound historical evidence.
+
 ## HLD and deliberately small delivery
 
 C1 specifies the common identity/lineage/publication/byte-accounting protocol and typed family validity. It does not install a multi-depth production store, change affinity, choose a new decoder, implement S3, change native kernels or deliver C2's Qwen speed/quality claims. Deliver a checked-in contract/runbook plus finite synthetic state-machine and actual family-layout regressions using existing source types/planners/helpers. Existing real-model evidence is reused only for its exact layout/operation/source; no mandatory additional full-model run merely to label this design. A regression requiring genuinely missing restore code becomes a named C2/family implementation obligation, not a fake C1 PASS for current production.

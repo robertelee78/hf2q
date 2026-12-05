@@ -67,10 +67,11 @@ The self-hosted model qualification job is off by default and runs only if
 the owner asks for it (`-f skip_qualification=false`). QE is ad hoc
 (ADR-061 D2); it never gates a release.
 
-For v0.1.31, ADR-068 defines the bounded defaults repair. Verify its changed
-no-environment routes through real unary/SSE, tool continuation, prefix reuse,
-cancellation and a bounded matched route comparison. The prior unfinished
-optimization campaigns are scheduled for v0.1.32; do not restart their frozen
+For v0.1.32, ADR-068 §D defines the bounded single-checkpoint cache repair.
+Verify actual full-live prediction/main forks, unary/SSE, tool continuation,
+seed/ordinary completion, cancellation, peer isolation and native/resource
+controls. Keep rewritten-history fork limitations explicit. The unfinished
+optimization campaigns are deferred to v0.1.33; do not restart their frozen
 qualification runs for this repair. Use the normal dispatch above, whose
 self-hosted campaign qualification is off by default. Exact-source CI, signed
 candidate checks, notarization, packaged installation, registry publication and

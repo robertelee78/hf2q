@@ -55,7 +55,8 @@ impl Pair {
     }
     fn commit(&mut self, request: u64) {
         let before: Vec<_> = self.production.committed().iter().map(|a| a.id).collect();
-        let production = self.production.commit(request);
+        // This oracle covers ordinary promotion, not successful live-parent preservation.
+        let production = self.production.commit(request, false);
         let oracle = self.oracle.complete(request, true);
         // C1 reports duplicate completion as refusal; the serving API's specified
         // duplicate-completion result is an idempotent no-op. Publication is equal.

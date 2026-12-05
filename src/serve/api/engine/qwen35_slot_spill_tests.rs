@@ -229,7 +229,7 @@ fn seat_conversation(
             },
         )
         .expect("stage anchor");
-    anchors.commit(seed as u64).expect("commit anchor");
+    anchors.commit(seed as u64, false).expect("commit anchor");
     (retained, anchors)
 }
 

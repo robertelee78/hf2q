@@ -31,19 +31,32 @@
 ## Qwen SlotAware multi-depth anchors (v0.1.30)
 
 `HF2Q_QWEN_ANCHOR_DEPTH` bounds committed anchors per physical slot to 1–8.
-The default is `2`: a conversation checkpoint can survive an auxiliary
-prediction, so the next real user turn can restore the conversation instead of
-prefilling it again. Explicit `1` is the single-checkpoint kill switch; a
-successful prediction can then evict its parent. This is bounded retention,
-not an unlimited fork history. Use `4` only with the separate C2 Q5 reservation
-and qualification receipt for the exact artifact and workload.
+The default remains `1`. A successful request that reuses the entire previous
+live prefix keeps the existing rollback checkpoint rather than replacing it
+with its pending capture. An auxiliary prediction can therefore append to live
+KV without evicting the checkpoint needed by the next divergent real turn.
+Cold or ancestor-resumed completion promotes its new checkpoint.
 
-Captures remain pending until successful decode completion. Two committed
-images plus one pending image may coexist per slot; include that envelope in
-memory admission. Cancellation and errors discard pending state. Restore
-selects the deepest committed exact prefix, preflights all cursor/image ranges,
-prunes descendants before writes, and then restores through the configured
-`HF2Q_QWEN_LA_GPU_RESTORE` route.
+Ordinary append-only turns still use full live KV. Their rollback checkpoint
+may remain older until a restore or cold request establishes a newer one, so a
+later fork can reprocess a larger suffix. Rewritten/non-live prediction histories
+can still replace the parent. This is not unlimited fork retention or a repair
+for cross-slot generation transplantation. Larger depths keep their existing
+promotion policy; use `4` only with the separate C2 Q5 reservation and
+qualification receipt for the exact artifact and workload.
+
+One committed image plus one pending image may coexist at the default; no
+additional committed-image reservation is introduced. Captures remain pending
+until successful completion, and a preserved-parent completion discards its
+pending image without publishing it. Cancellation and errors also discard
+pending state. Restore selects the deepest committed exact prefix, preflights
+all cursor/image ranges, prunes descendants before writes, and uses the
+configured `HF2Q_QWEN_LA_GPU_RESTORE` route.
+
+The successful-preservation policy amends the original C1 publication contract
+under [ADR-068 §D](adr/ADR-068-fastest-correct-serving-defaults.md#d-single-checkpoint-live-prefix-fork-retention).
+Historical C2 K1-cold controls and frozen calibrations do not automatically
+qualify this source; the prior C23 failure and spent budgets remain unchanged.
 
 `HF2Q_QWEN_ANCHOR_BYTES_PER_SLOT_MAX=<bytes>` is an optional positive decimal
 quota for committed plus pending anchor-owned storage. Over-quota and
