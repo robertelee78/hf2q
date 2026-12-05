@@ -108,7 +108,8 @@ four slots, DFlash2 is selected for a target in either of two classes.
   descriptor of the same architecture.
 - *Same architecture and shapes*: the target has the architecture string,
   hidden size, layer count, vocabulary size, tokenizer identity (SHA-256 over
-  the GGUF tokenizer pre-type, tokens and merges), attention and DeltaNet
+  the effective GGUF pre-type, vocabulary, ordered merges, atomic specials
+  and serving stop membership), attention and DeltaNet
   head counts and dimensions, FFN width, MoE expert count, routed experts per
   token and expert widths, and embedding and output-head tensor shapes of a
   pinned descriptor's target. This admits fine-tunes and other quantizations
@@ -116,6 +117,10 @@ four slots, DFlash2 is selected for a target in either of two classes.
   2026-11-12). The drafter only proposes tokens; the target decides every
   emitted token, so a drafter that fits a fine-tune less well costs
   acceptance, not correctness. There is no acceptance-based drop-back.
+
+Representation-only differences, such as an unused typed PAD ID, do not
+reject an otherwise compatible tokenizer (ADR-068). The published runtime
+tokenizer-JSON hash is a separate identity.
 
 One static boundary narrows auto for MoE targets: auto qualifies a
 `qwen35moe` target only when its batched MoE verification route
