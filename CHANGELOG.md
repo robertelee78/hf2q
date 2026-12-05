@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Qwen SlotAware keeps its existing single rollback checkpoint when a successful request appends to the full live prefix. Background predictions no longer evict that parent before the next divergent real turn. Seed-only and ordinary completion use the same policy; no extra committed image is retained.
+- Supported MoE models can start with ordinary defaults when an optional accelerated profile cannot be admitted. Required routes and operator-set memory commitments still fail closed.
 
 Long append chains can retain an older rollback point. Rewritten/non-live prediction histories can still make a later turn cold; this is not unlimited fork retention. The unfinished optimization stories move to v0.1.33 without new C2 qualification claims.
 
