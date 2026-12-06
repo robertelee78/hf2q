@@ -1,9 +1,9 @@
 # ADR-068: Fastest correct automatic serving defaults
 
 - **Date:** 2026-12-04
-- **Status:** Accepted; v0.1.31 defaults decision and v0.1.32 corrective scope; implementation and release evidence are separate
+- **Status:** Accepted; v0.1.31 defaults, v0.1.32 corrective scope and v0.1.33 cached-decoder continuity; implementation and release evidence are separate
 - **Decider:** Robert E. Lee (product owner), 2026-12-04
-- **Updated:** 2026-12-05
+- **Updated:** 2026-12-06
 - **Amends:** [ADR-067 D6](ADR-067-family-neutral-dflash2.md#d6-promotion), [ADR-063 C1 publication policy](../research/adr063-anchor-state-contract.md#publication-and-restore-protocol)
 - **Related:** [ADR-063](ADR-063-apple-silicon-four-agent-speed-coherence.md), [ADR-062](ADR-062-serve-family-parity.md)
 
@@ -221,6 +221,65 @@ refusals and candidate identities. This corrects admission; it does not qualify
 new arithmetic, relax resource checks or resume C2. Independently accept E
 alongside D before C publishes v0.1.32.
 
+### F: Preserve the eligible decoder across cache restoration
+
+**Why:** a target KV cache hit does not imply that its speculative drafter is
+usable. The resident DFlash2 ring can rewind only before its first sliding-window
+wrap. A later target-prefix restore clears the incompatible draft lane; suffix
+prefill starts at the restored nonzero target cursor and cannot restart that
+cleared lane. The dispatcher can then use MTP or ordinary decoding while the
+model-wide DFlash2 policy still reports selected.
+
+**Outcome:** a compatible cache hit alone MUST NOT downgrade the default decoder.
+For the same eligible model, request semantics and loaded route profile, cold,
+live-prefix and checkpoint-restored turns retain the qualified fast route without
+recomputing the full target prefix or requiring operator tuning.
+
+**Design:** bind the target checkpoint to the exact bounded drafter state and
+token identity needed at that checkpoint's cursor. Capture and restore must
+preserve that pair, including a boundary inside a folded prefill chunk, before
+suffix work or speculation runs. Keep one committed checkpoint plus one pending
+capture per slot; charge all additional owned bytes and preserve quotas, atomic
+failure, cancellation, slot reassignment and conversation isolation. Do not add
+kernels, change arithmetic, raise resource limits or resume C2. Existing
+unsupported request semantics and genuine compatibility refusals remain explicit;
+do not satisfy continuity by disabling caching, disabling the qualified fast
+route, changing sampling/thinking limits or silently falling back.
+
+**Acceptance:** reproduce the ring-wrap failure in a focused regression. After
+the repair, repeated real tool-result and prediction/main cycles beyond the
+drafter window preserve cached prefixes and use the same eligible decoder.
+Prove exact restored state against the existing checkpoint/reference operation,
+correct generated code and tool semantics, valid unary/SSE results, cancellation
+and slot isolation. Report actual request-local decoder work and typed refusal
+reasons, not a startup-only engagement message or model-wide selected flag.
+
+**Validation:** use bounded matched cold/live/restored cases on the same local
+artifact, prompt/settings and host, including a long prefix comparable to the
+reported agent history. Record cached tokens, semantic TTFT, prefill/decode rates,
+correctness and owned/physical memory under the existing resource supervisor.
+Use focused native state and caller tests before actual coding consumers. A
+cache hit with an unexplained slower decoder does not pass. Independently approve
+the state/ownership design before execution and accept the integrated repair
+before publication.
+
+### G: Publish the cached-decoder continuity repair
+
+**Outcome:** publish the accepted F repair as v0.1.33 through GitHub, crates.io and
+hf2q.us, without treating unfinished optimization work as delivered.
+
+**Acceptance:** apply C's exact-artifact CI, signing/notarization, actual packaged
+consumer, website and installation/update/rollback/data-preservation boundary to
+v0.1.33. Renew the actual cached-turn decoder evidence on the released binary.
+Keep v0.1.31/v0.1.32 delivery and failed diagnostics historical; startup selection,
+previous passing cache checks and unrelated route measurements are not evidence
+that the new restored-turn fast path works. F integration is a predecessor;
+deferred optimization stories are not.
+
+**Validation:** independently review the released source/artifact/consumer join
+and truthful coverage boundaries, then close the milestone only from verified
+delivery. Retain any unresolved diagnostic failure without rescoring it.
+
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
@@ -235,6 +294,12 @@ technical review of the design and acceptance boundaries.
 D and E are corrective implementation boundaries under the existing defaults
 work tree. Their accepted integration and renewed consumer proof precede
 v0.1.32 publication; the v0.1.31 A/B delivery history remains intact.
+
+F is the next bounded implementation boundary and G owns its v0.1.33 publication.
+Their scope is restored-turn decoder continuity, not the deferred optimization
+program. The operator's 2026-12-06 clarification requires the same eligible fast
+path on cache hits where possible; technical design approval and runtime proof
+remain separate from that product authorization.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own
