@@ -17533,11 +17533,14 @@ fn recover_qwen35_slot_after_cancellation(
             .context("read Qwen35 live cursor before cancellation recovery")? as usize;
     record_retained_slot_kv(scheduler, handle, live_tokens, kv_bytes_per_token);
     use super::engine_qwen35::anchor_store::{recover_cancelled_prefix, AnchorRecovery};
-    let recovery = recover_cancelled_prefix(
+    let qwen = &mut *guard.model;
+    let recovery = qwen.model.with_gpu_cache_mut(|device, _| recover_cancelled_prefix(
         kv, handle.slot_id, qwen35_operator_request_id(handle), prompt_anchor,
         &mut retained_tokens.tokens, &mut retained_tokens.spec,
         preserve_unmodified_live_prefix, supervisor,
-    )?;
+        qwen.dflash2.as_mut().map(|runtime| (device, runtime)),
+        &mut retained_tokens.draft_prefix,
+    ))?;
     let (disposition, recovered_tokens, restored_rank, performed_restore_count) = match recovery {
         AnchorRecovery::Preserved { tokens } => ("preserved", tokens, -1i64, 0),
         AnchorRecovery::Restored { rank, tokens } => ("restored", tokens, rank as i64, 1),
@@ -17748,7 +17751,11 @@ fn fail_qwen35_worker_after_gpu_fatal(
     fail_qwen35_fatal_reply(fatal.reply, &message);
 
     for slot in slots.iter_mut() {
-        if let Some((_work, reply, handle)) = slot.take() {
+        if let Some((mut work, reply, handle)) = slot.take() {
+            match &mut work {
+                Qwen35SlotWork::Prefill(state) => state.emit_route_summary(),
+                Qwen35SlotWork::Decode(state) => state.emit_route_summary(),
+            }
             scheduler.release(handle);
             slot_fire_fatal(reply, &message);
         }
@@ -18105,6 +18112,7 @@ fn validate_qwen35_generation_request(
 pub(in crate::serve::api) struct Qwen35RetainedPrefix {
     pub(in crate::serve::api) tokens: Vec<u32>,
     pub(in crate::serve::api) spec: Option<super::engine_qwen35::Qwen35SpecPrefixBoundary>,
+    pub(in crate::serve::api) draft_prefix: super::engine_qwen35::Qwen35DraftPrefix,
 }
 
 impl std::ops::Deref for Qwen35RetainedPrefix {
@@ -18125,6 +18133,7 @@ impl Qwen35RetainedPrefix {
     fn clear_all(&mut self) {
         self.tokens.clear();
         self.spec = None;
+        self.draft_prefix = super::engine_qwen35::Qwen35DraftPrefix::default();
     }
 }
 
@@ -18163,6 +18172,9 @@ fn install_qwen35_stable_prompt_checkpoint(
             prefill_logits: checkpoint.prefill_logits,
             vision_fingerprint: checkpoint.vision_fingerprint,
             spec: checkpoint.spec,
+            draft: checkpoint.draft,
+            discard_only: checkpoint.discard_only,
+            draft_prefix: checkpoint.draft_prefix,
         },
     ) {
         tracing::warn!(
@@ -19179,6 +19191,21 @@ fn run_slot_aware_qwen35(
         return;
     }
     let n_slots = guard.kv.as_ref().expect("kv Some at entry").n_seqs as usize;
+    // A joint folded prefill may own one unpublished draft image per lane
+    // before any image joins the anchor census. Reserve that transient peak
+    // without raising the worker's existing memory allowance.
+    let draft_capture_transient = match (0..n_slots).try_fold(0u64, |bytes, slot| {
+        guard.model.draft_checkpoint_bytes(SlotId(slot as u32))
+            .map(|image| if image == 0 { bytes } else {
+                bytes.saturating_add((image as u64).checked_next_power_of_two().unwrap_or(u64::MAX))
+            })
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            drain_with_startup_error(rx, &format!("Qwen draft checkpoint sizing: {error:#}"));
+            return;
+        }
+    };
     let prefill_chunk_tokens = match crate::serve::phase_trace::qwen_prefill_quantum(
         qwen35_slot_prefill_chunk_tokens(n_slots),
     ) {
@@ -19406,6 +19433,7 @@ fn run_slot_aware_qwen35(
                         params,
                         None,
                         SlotReply::Unary(reply),
+                        qwen_joint_decode.is_some(),
                     ) {
                         fail_qwen35_worker_after_gpu_fatal(
                             &supervisor,
@@ -19464,6 +19492,7 @@ fn run_slot_aware_qwen35(
                         params,
                         vision,
                         reply,
+                        qwen_joint_decode.is_some(),
                     ) {
                         fail_qwen35_worker_after_gpu_fatal(
                             &supervisor,
@@ -19612,6 +19641,7 @@ fn run_slot_aware_qwen35(
                         params,
                         Some(vision),
                         SlotReply::Unary(reply),
+                        qwen_joint_decode.is_some(),
                     ) {
                         fail_qwen35_worker_after_gpu_fatal(
                             &supervisor,
@@ -19744,7 +19774,8 @@ fn run_slot_aware_qwen35(
             );
             let cfg = &guard.model.model.cfg;
             let rows = prefill_chunk_tokens as usize;
-            let retained = retained_bound(cfg, rows, n_slots).saturating_add(quota_bound);
+            let retained = retained_bound(cfg, rows, n_slots).saturating_add(quota_bound)
+                .saturating_add(draft_capture_transient);
             let phase = CatchupPlan::new(cfg, rows, cfg.mtp_use_dedicated_embeddings)
                 .compose(0, retained, 0);
             WorkerScope::open(owners, retained, phase)
@@ -19981,6 +20012,7 @@ fn admit_qwen35_slot(
     params: SamplingParams,
     vision: Option<super::engine_qwen35::Qwen35VisionPrefillData>,
     mut reply: SlotReply,
+    dflash2_configured: bool,
 ) -> Option<Qwen35FatalFailure> {
     let max_seq_len = guard
         .kv
@@ -20042,6 +20074,11 @@ fn admit_qwen35_slot(
         return None;
     }
     let request_vision_fingerprint = params.vision_fingerprint;
+    let request_exclusion = super::engine_qwen35::request_dflash2_exclusion(
+        guard.model.dflash2.is_some(), vision.is_some() || params.vision_fingerprint.is_some(), graft_bound)
+        .or_else(|| (!dflash2_configured).then_some(
+            super::engine_qwen35::decode_route_evidence::DFlash2Refusal::NoJointConfiguration));
+    let require_paired = request_exclusion.is_none();
     let text_anchor_reuse_limit = vision
         .as_ref()
         .and_then(|vision| vision.text_anchor_reuse_limit(prompt_tokens.len()));
@@ -20177,7 +20214,9 @@ fn admit_qwen35_slot(
     // spills that state first; a request whose own conversation was spilled
     // earlier and matches better than the granted slot gets it restored here
     // and then resumes exactly as it would have in its original slot.
-    let selected_preference = match qwen35_slot_spill::reclaim_qwen35_slot(
+    let selected_preference = match supervised_gpu_call(supervisor, "Qwen35 paired slot reclaim", || {
+        let qwen = &mut *guard.model;
+        qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::reclaim_qwen35_slot(
         guard.kv.as_mut().expect("kv Some during Qwen35 admission"),
         slot_spills,
         handle.slot_id,
@@ -20187,9 +20226,22 @@ fn admit_qwen35_slot(
         &prompt_tokens,
         request_vision_fingerprint,
         text_anchor_reuse_limit,
-    ) {
+        qwen.dflash2.as_mut().map(|runtime| (device, runtime)),
+        require_paired,
+    ))
+    }) {
         Ok(preference) => preference,
         Err(error) => {
+            let gpu_fatal = !supervisor.is_healthy() || is_fatal_command_buffer_error(&error);
+            if gpu_fatal || prompt_anchors[handle.slot_id.0 as usize].is_poisoned() {
+                return Some(Qwen35FatalFailure {
+                    handle: Some(handle),
+                    reply: Qwen35FatalReply::Slot(reply),
+                    error,
+                    kind: if gpu_fatal { Qwen35WorkerFatalKind::Gpu }
+                        else { Qwen35WorkerFatalKind::Invariant },
+                });
+            }
             reply = match reset_qwen35_slot_for_reply(
                 guard,
                 scheduler,
@@ -20209,7 +20261,7 @@ fn admit_qwen35_slot(
         }
     };
     let anchor_hit = selected_preference.is_some_and(|preference| preference.restore_prompt_anchor);
-    let mut cached_tokens = selected_preference
+    let cached_tokens = selected_preference
         .map(|preference| preference.cached_tokens)
         .unwrap_or(0);
     crate::serve::operator_ui::prefill_planned(
@@ -20223,14 +20275,15 @@ fn admit_qwen35_slot(
         prompt_anchors[handle.slot_id.0 as usize].reset();
     }
 
-    let (cached_prefill_logits, cached_spec_candidate) = if anchor_hit {
-        'anchor_restore: {
+    let (cached_prefill_logits, cached_spec_candidate, cached_draft_prefix) = if anchor_hit {
+        {
             let slot_idx = handle.slot_id.0 as usize;
             let anchor_id = prompt_anchors[slot_idx]
-                .deepest_prefix_of(
+                .deepest_prefix_for_route(
                     &prompt_tokens,
                     request_vision_fingerprint,
                     text_anchor_reuse_limit,
+                    require_paired,
                 )
                 .map(|anchor| anchor.id)
                 .expect("anchor preference matched a committed Qwen prompt anchor");
@@ -20242,17 +20295,23 @@ fn admit_qwen35_slot(
                     guard, slots, retained_tokens, handle, &params, selected,
                 );
             }
-            let restore = super::engine_qwen35::anchor_store::restore_committed_anchor(
-                guard.kv.as_mut().expect("kv Some during loop"),
-                handle.slot_id, &mut prompt_anchors[slot_idx], anchor_id, supervisor,
-            );
+            let qwen = &mut *guard.model;
+            let restore = qwen.model.with_gpu_cache_mut(|device, _| {
+                super::engine_qwen35::anchor_store::restore_committed_anchor(
+                    guard.kv.as_mut().expect("kv Some during loop"),
+                    handle.slot_id, &mut prompt_anchors[slot_idx], anchor_id, supervisor,
+                    qwen.dflash2.as_mut().map(|runtime| (device, runtime)),
+                )
+            });
             if let Err(e) = restore {
-                if !supervisor.is_healthy() || is_fatal_command_buffer_error(&e) {
+                let gpu_fatal = !supervisor.is_healthy() || is_fatal_command_buffer_error(&e);
+                if gpu_fatal || prompt_anchors[slot_idx].is_poisoned() {
                     return Some(Qwen35FatalFailure {
                         handle: Some(handle),
                         reply: Qwen35FatalReply::Slot(reply),
                         error: e.context("Qwen35 slot-local prompt-boundary restore"),
-                        kind: Qwen35WorkerFatalKind::Gpu,
+                        kind: if gpu_fatal { Qwen35WorkerFatalKind::Gpu }
+                            else { Qwen35WorkerFatalKind::Invariant },
                     });
                 }
                 reply = match reset_qwen35_slot_for_reply(
@@ -20267,19 +20326,10 @@ fn admit_qwen35_slot(
                 };
                 retained_tokens[slot_idx].clear_all();
                 prompt_anchors[slot_idx].reset();
-                cached_tokens = 0;
-                crate::serve::operator_ui::prefill_planned(
-                    "qwen35",
-                    operator_request_id,
-                    0,
-                    prompt_tokens.len(),
-                );
-                tracing::warn!(
-                    slot = handle.slot_id.0,
-                    error = %e,
-                    "Qwen anchor restore refused; continuing from a cold slot"
-                );
-                break 'anchor_restore (None, None);
+                scheduler.release(handle);
+                finish_qwen35_operator_request(handle, "failed");
+                slot_fire_done(reply, Err(e.context("Qwen paired cache restore refused")), false);
+                return None;
             }
             let anchor = prompt_anchors[slot_idx].anchor(anchor_id)
                 .expect("successful restore retains selected Qwen anchor");
@@ -20344,6 +20394,7 @@ fn admit_qwen35_slot(
                     }
                 }
             }
+            let cached_draft_prefix = anchor.draft_prefix;
             // ADR-059: speculative prefix boundaries carry MTP state that never
             // saw the graft; suppress reuse under a bound graft.
             let spec_candidate = if !graft_bound {
@@ -20380,7 +20431,7 @@ fn admit_qwen35_slot(
                     .expect("Qwen anchor exists after restore")
                     .spec = None;
             }
-            (cached_logits, cached_spec)
+            (cached_logits, cached_spec, cached_draft_prefix)
         }
     } else {
         let slot_idx = handle.slot_id.0 as usize;
@@ -20411,7 +20462,7 @@ fn admit_qwen35_slot(
             );
             retained_tokens[slot_idx].spec = None;
         }
-        (None, live_spec)
+        (None, live_spec, retained_tokens[slot_idx].draft_prefix)
     };
 
     // Record an explicit policy decision at SlotAware admission. Exact
@@ -20448,6 +20499,9 @@ fn admit_qwen35_slot(
     );
     let cached_spec =
         qwen35_cached_spec_for_decision(slot_mtp_decision, vision.is_none(), cached_spec_candidate);
+    let discard_only_checkpoint = !anchor_hit && cached_tokens > 0
+        && cached_tokens == retained_tokens[handle.slot_id.0 as usize].len()
+        && prompt_anchors[handle.slot_id.0 as usize].keeps_live_parent();
 
     let prefill = match (|| {
         #[cfg(test)]
@@ -20471,7 +20525,16 @@ fn admit_qwen35_slot(
             vision,
             guard.model.hidden_size,
             guard.model.model.kv_graft.as_ref(),
-        )
+        ).map(|mut state| {
+            state.initialize_route_evidence(guard.model.dflash2.is_some());
+            state.set_discard_only_checkpoint(discard_only_checkpoint);
+            state.set_draft_prefix(if cached_tokens > 0 { cached_draft_prefix }
+                else if guard.model.dflash2.is_some() {
+                    super::engine_qwen35::Qwen35DraftPrefix::Maintained
+                } else { super::engine_qwen35::Qwen35DraftPrefix::default() });
+            state.set_request_exclusion(request_exclusion);
+            state
+        })
     })() {
         Ok(state) => state,
         Err(error) => {
@@ -20567,7 +20630,7 @@ fn advance_qwen35_prefill(
             kind: Qwen35WorkerFatalKind::Invariant,
         });
     }
-    let state = match work {
+    let mut state = match work {
         Qwen35SlotWork::Prefill(state) => state,
         Qwen35SlotWork::Decode(_) => {
             return Some(Qwen35FatalFailure {
@@ -20584,6 +20647,7 @@ fn advance_qwen35_prefill(
     };
 
     if reply.client_closed() {
+        state.emit_route_summary();
         reply.record_client_cancellation();
         reply = match recover_qwen35_slot_after_cancellation_for_reply(
             guard,
@@ -20978,7 +21042,7 @@ fn advance_qwen35_prefill_joint(
 /// joint one): publish the advance, install a checkpoint, hand a finished
 /// prompt to decode, or reset the slot and fail the request.
 #[allow(clippy::too_many_arguments)]
-fn settle_qwen35_prefill_advance(
+pub(in crate::serve::api) fn settle_qwen35_prefill_advance(
     guard: &mut Qwen35KvGuard<'_>,
     scheduler: &mut InflightBatchedScheduler,
     slots: &mut [Option<Qwen35Slot>],
@@ -20995,7 +21059,7 @@ fn settle_qwen35_prefill_advance(
     let slot_idx = handle.slot_id.0 as usize;
     match advance {
         Ok(super::engine_qwen35::Qwen35PrefillAdvance::Pending {
-            state,
+            mut state,
             advanced_tokens,
             checkpoint,
         }) => {
@@ -21021,6 +21085,7 @@ fn settle_qwen35_prefill_advance(
                 install_qwen35_stable_prompt_checkpoint(handle, prompt_anchors, checkpoint);
             }
             if reply.client_closed() {
+                state.emit_route_summary();
                 reply.record_client_cancellation();
                 reply = match recover_qwen35_slot_after_cancellation_for_reply(
                     guard,
@@ -21049,7 +21114,7 @@ fn settle_qwen35_prefill_advance(
             }
         }
         Ok(super::engine_qwen35::Qwen35PrefillAdvance::Ready {
-            state,
+            mut state,
             prefill_logits,
             advanced_tokens,
             checkpoint,
@@ -21076,6 +21141,7 @@ fn settle_qwen35_prefill_advance(
                 install_qwen35_stable_prompt_checkpoint(handle, prompt_anchors, checkpoint);
             }
             if reply.client_closed() {
+                state.emit_route_summary();
                 reply.record_client_cancellation();
                 reply = match recover_qwen35_slot_after_cancellation_for_reply(
                     guard,
@@ -21251,6 +21317,9 @@ fn finish_qwen35_prefill(
         );
         prompt_anchors[slot_idx].discard_pending(qwen35_operator_request_id(handle));
     } else if !already_anchored {
+            let discard_only = state.cached_prefix_tokens() > 0
+                && state.cached_prefix_tokens() == retained_tokens[slot_idx].len()
+                && prompt_anchors[slot_idx].keeps_live_parent();
         'prompt_anchor_capture: {
             let spec = state
                 .spec_prefix_candidate(prompt_tokens.len())
@@ -21296,7 +21365,18 @@ fn finish_qwen35_prefill(
                     break 'prompt_anchor_capture;
                 }
             };
-            let capture_bytes = payload_bytes.checked_add(non_payload_bytes);
+            let draft_bytes = if !discard_only && state.draft_prefix().maintained() {
+                match guard.model.draft_checkpoint_bytes(handle.slot_id) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(slot = handle.slot_id.0, error = %error,
+                            "Qwen paired checkpoint sizing failed");
+                        break 'prompt_anchor_capture;
+                    }
+                }
+            } else { 0 };
+            let capture_bytes = payload_bytes.checked_add(non_payload_bytes)
+                .and_then(|bytes| bytes.checked_add(draft_bytes));
             if prompt_anchors[slot_idx]
                 .quota_headroom()
                 .is_some_and(|headroom| capture_bytes.is_none_or(|bytes| bytes > headroom))
@@ -21321,11 +21401,12 @@ fn finish_qwen35_prefill(
                         "Qwen35 anchor snapshot",
                         super::engine_qwen35::QWEN35_WORKER_TRANSACTION_TIMEOUT,
                     )?;
-                    let anchor = kv.snapshot_slot_anchor(handle.slot_id, physical_end);
-                    let completed = lease.finish();
-                    let anchor = anchor?;
-                    completed?;
-                    Ok(anchor)
+                    let anchor = kv.snapshot_slot_anchor(handle.slot_id, physical_end)?;
+                    let draft = if !discard_only && state.draft_prefix().maintained() {
+                        guard.model.snapshot_draft_checkpoint(handle.slot_id, &prompt_tokens)?
+                    } else { None };
+                    lease.finish()?;
+                    Ok((anchor, draft))
                 })();
                 let closed = prompt_anchors[slot_idx].finish_capture(ticket);
                 let anchor = snapshot?;
@@ -21334,7 +21415,7 @@ fn finish_qwen35_prefill(
             })();
             record_anchor_snapshot(snapshot_started.elapsed());
             match anchor {
-                Ok(kv) => {
+                Ok((kv, draft)) => {
                     tracing::info!(
                         slot = handle.slot_id.0,
                         prompt_tokens = prompt_tokens.len(),
@@ -21351,6 +21432,9 @@ fn finish_qwen35_prefill(
                             prefill_logits,
                             vision_fingerprint: params.vision_fingerprint,
                             spec,
+                            draft,
+                            discard_only,
+                            draft_prefix: state.draft_prefix(),
                         },
                     ) {
                         tracing::warn!(
@@ -21362,6 +21446,7 @@ fn finish_qwen35_prefill(
                 }
                 Err(error) => {
                     if !supervisor.is_healthy() || is_fatal_command_buffer_error(&error) {
+                        state.emit_route_summary();
                         return Some(Qwen35FatalFailure {
                             handle: Some(handle),
                             reply: Qwen35FatalReply::Slot(reply),
@@ -21409,6 +21494,7 @@ fn finish_qwen35_prefill(
         );
     }
     if seed_dropped {
+        state.emit_route_summary();
         reply = match recover_qwen35_slot_after_cancellation_for_reply(
             guard,
             scheduler,
@@ -21434,6 +21520,7 @@ fn finish_qwen35_prefill(
         let valid_tokens = match qwen35_retained_logical_cursor(guard, handle.slot_id) {
             Ok(tokens) => tokens,
             Err(error) => {
+                state.emit_route_summary();
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),
                     reply: Qwen35FatalReply::Slot(reply),
@@ -21446,6 +21533,7 @@ fn finish_qwen35_prefill(
         let preserve_live_parent =
             cached_prefix > 0 && cached_prefix == retained_tokens[slot_idx].len();
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
+        retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
@@ -21582,13 +21670,28 @@ fn embed_qwen35_inline(
     // can never advertise an anchor whose underlying cursor was reset.
     let slot_idx = handle.slot_id.0 as usize;
     // #727: the conversation that held this slot is spilled, not lost.
-    qwen35_slot_spill::spill_reclaimed_qwen35_slot(
+    let spill = supervised_gpu_call(supervisor, "Qwen35 paired embedding reclaim", || {
+        let qwen = &mut *guard.model;
+        qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::spill_reclaimed_qwen35_slot(
         guard.kv.as_ref().expect("kv Some during loop"),
         slot_spills,
         handle.slot_id,
         &mut retained_tokens[slot_idx],
         &mut prompt_anchors[slot_idx],
-    );
+        qwen.dflash2.as_mut().map(|runtime| (device, runtime)),
+    ))
+    });
+    if let Err(error) = spill {
+        if !supervisor.is_healthy() || is_fatal_command_buffer_error(&error) {
+            return Some(Qwen35FatalFailure {
+                handle: Some(handle), reply: Qwen35FatalReply::Embed(reply),
+                error, kind: Qwen35WorkerFatalKind::Gpu,
+            });
+        }
+        scheduler.release(handle);
+        let _ = reply.send(Err(error));
+        return None;
+    }
     retained_tokens[slot_idx].clear_all();
     prompt_anchors[slot_idx].reset();
     let result = supervised_gpu_call(supervisor, "qwen35_slot_embed", || {
@@ -21769,6 +21872,7 @@ pub(in crate::serve::api) fn decode_batch_qwen35(
         };
 
         if reply.client_closed() {
+            state.emit_route_summary();
             reply.record_client_cancellation();
             reply = match recover_qwen35_slot_after_cancellation_for_reply(
                 guard,
@@ -21879,6 +21983,7 @@ fn settle_qwen35_decode_lane(
     let qtick = match tick {
         Ok(t) => state.complete_tick(t),
         Err(e) => {
+            state.emit_route_summary();
             if !supervisor.is_healthy() {
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),
@@ -21962,6 +22067,7 @@ fn settle_qwen35_decode_lane(
         let valid_tokens = match qwen35_retained_logical_cursor(guard, handle.slot_id) {
             Ok(tokens) => tokens,
             Err(error) => {
+                state.emit_route_summary();
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),
                     reply: Qwen35FatalReply::Slot(reply),
@@ -21971,6 +22077,7 @@ fn settle_qwen35_decode_lane(
             }
         };
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
+        retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
@@ -21989,6 +22096,7 @@ fn settle_qwen35_decode_lane(
     scheduler.advance_after_decode(handle);
 
     if tick.finished || client_dropped {
+        state.emit_route_summary();
         if client_dropped {
             reply = match recover_qwen35_slot_after_cancellation_for_reply(
                 guard,

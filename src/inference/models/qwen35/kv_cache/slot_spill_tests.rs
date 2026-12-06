@@ -324,3 +324,103 @@ fn spill_and_restore_refuse_an_active_capture_transaction() {
         .restore_slot_spill(SlotId(2), &spill)
         .expect("restore between transactions");
 }
+
+#[test]
+fn spill_receipt_rehomes_only_exact_source_anchors_and_invalidates_destination_plans() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new().expect("Metal device");
+    let mut subject = cache(&device, true, true);
+    arrange(&mut subject);
+    subject.graft_len[3] = subject.graft_len[1];
+    for block in &mut subject.full_attn {
+        block.commit_written_rows(1, 12);
+        block.commit_written_rows(3, 20);
+    }
+    subject.mtp_slot.as_mut().unwrap().commit_written_rows(1, 6);
+    subject.mtp_slot.as_mut().unwrap().commit_written_rows(3, 20);
+    let source = subject.snapshot_slot_anchor(SlotId(1), 12).unwrap();
+    let destination = subject.snapshot_slot_anchor(SlotId(3), 20).unwrap();
+    let stale_plan = subject.plan_slot_anchor_restore(SlotId(3), &destination).unwrap();
+    assert_eq!(subject.slot_state_generation(SlotId(1)).unwrap(),
+        subject.slot_state_generation(SlotId(3)).unwrap(),
+        "equal counters must not authorize the wrong physical source slot");
+    let spill = subject.spill_slot_with_anchors(SlotId(1), std::iter::once(&source)).unwrap();
+    assert_eq!(spill.total_bytes(), subject.slot_spill_bytes_with_anchors(
+        SlotId(1), std::iter::once(&source)).unwrap());
+
+    let mut other = cache(&device, true, true);
+    arrange(&mut other);
+    for block in &mut other.full_attn { block.commit_written_rows(1, 12); }
+    other.mtp_slot.as_mut().unwrap().commit_written_rows(1, 6);
+    let other_cache = other.snapshot_slot_anchor(SlotId(1), 12).unwrap();
+    assert_eq!(source.lineage.generation, other_cache.lineage.generation);
+    for block in &mut subject.full_attn { block.commit_written_rows(1, 24); }
+    let uncopied = subject.snapshot_slot_anchor(SlotId(1), 24).unwrap();
+    let mut wrong_graft = source.clone();
+    wrong_graft.graft_len += 1;
+    subject.reset_for_slot(SlotId(1)).unwrap();
+    subject.graft_len[1] = source.graft_len;
+    for block in &mut subject.full_attn { block.commit_written_rows(1, 12); }
+    subject.mtp_slot.as_mut().unwrap().commit_written_rows(1, 6);
+    let stale_source = subject.snapshot_slot_anchor(SlotId(1), 12).unwrap();
+    let before = raw_slot(&subject, SlotId(3));
+    let peer = raw_slot(&subject, SlotId(0));
+    let peer_lineage = subject.slot_state_lineage(SlotId(0)).unwrap();
+    let plan = subject.plan_slot_spill_restore(SlotId(3), &spill).unwrap();
+    for invalid in [&destination, &other_cache, &uncopied, &wrong_graft, &stale_source] {
+        assert!(plan.validate_anchor(invalid).is_err());
+    }
+    plan.validate_anchor(&source).unwrap();
+    drop(plan);
+    assert!(raw_slot(&subject, SlotId(3)) == before,
+        "every invalid source must be refused before target writes");
+
+    let plan = subject.plan_slot_spill_restore(SlotId(3), &spill).unwrap();
+    plan.validate_anchor(&source).unwrap();
+    let receipt = plan.apply().unwrap();
+    let mut rehomed = source.clone();
+    receipt.rebind_anchor(&mut rehomed).unwrap();
+    assert!(receipt.rebind_anchor(&mut rehomed).is_err(),
+        "a rehomed image is no longer an original-source image");
+    drop(receipt);
+    assert!(subject.spill_slot(SlotId(3)).unwrap().observable_state_eq(&spill));
+    assert!(subject.full_attn.iter().all(|block| block.initialized_len[3] == 12));
+    assert_eq!(subject.mtp_slot.as_ref().unwrap().initialized_len[3], 6);
+    assert!(subject.plan_slot_anchor_restore(SlotId(3), &source).is_err());
+    assert!(subject.plan_slot_anchor_restore(SlotId(3), &destination).is_err());
+    let before_stale = raw_slot(&subject, SlotId(3));
+    assert!(subject.apply_slot_anchor_restore(stale_plan).is_err());
+    assert!(raw_slot(&subject, SlotId(3)) == before_stale,
+        "an old destination plan must fail before writing its retained views");
+    let plan = subject.plan_slot_anchor_restore(SlotId(3), &rehomed).unwrap();
+    subject.apply_slot_anchor_restore(plan).unwrap();
+    let restored = subject.snapshot_slot_anchor(SlotId(3), 12).unwrap();
+    assert_eq!(restored.test_image_words(), source.test_image_words());
+    assert!(raw_slot(&subject, SlotId(0)) == peer);
+    assert_eq!(subject.slot_state_lineage(SlotId(0)).unwrap(), peer_lineage);
+}
+
+#[test]
+fn spill_refuses_required_fa_or_mtp_rows_beyond_live_even_when_initialized() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new().expect("Metal device");
+    let mut subject = cache(&device, true, true);
+    arrange(&mut subject);
+    for block in &mut subject.full_attn { block.commit_written_rows(1, 12); }
+    subject.mtp_slot.as_mut().unwrap().commit_written_rows(1, 8);
+    let anchor = subject.snapshot_slot_anchor(SlotId(1), 12).unwrap();
+    for block in &mut subject.full_attn { block.current_len[1] = 6; }
+    let before = raw_slot(&subject, SlotId(1));
+    assert!(subject.slot_spill_bytes_with_anchors(
+        SlotId(1), std::iter::once(&anchor)).is_err());
+    assert!(subject.spill_slot_with_anchors(
+        SlotId(1), std::iter::once(&anchor)).is_err());
+    assert!(raw_slot(&subject, SlotId(1)) == before);
+    for block in &mut subject.full_attn { block.current_len[1] = 12; }
+    subject.mtp_slot.as_mut().unwrap().current_len[1] = 4;
+    let before = raw_slot(&subject, SlotId(1));
+    let error = subject.spill_slot_with_anchors(
+        SlotId(1), std::iter::once(&anchor)).err().expect("unproven MTP coverage");
+    assert!(error.to_string().contains("proven live MTP prefix"), "{error:#}");
+    assert!(raw_slot(&subject, SlotId(1)) == before);
+}

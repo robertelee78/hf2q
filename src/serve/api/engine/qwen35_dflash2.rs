@@ -1,6 +1,5 @@
 //! Slot-aware Qwen DFlash2 decode group.
 
-use std::sync::Once;
 
 use crate::inference::models::qwen35::joint_mixer_fused;
 use crate::inference::models::qwen35::joint_projection::JointProjectionKernel;
@@ -13,6 +12,7 @@ use crate::serve::api::engine_qwen35::{
     anchor_store::Qwen35AnchorStore, Qwen35DFlash2Forward, Qwen35DecodeState,
 };
 use crate::serve::api::registry::ModelRegistration;
+use crate::serve::api::engine_qwen35::decode_route_evidence::DFlash2Refusal;
 
 use super::{
     is_fatal_command_buffer_error, settle_qwen35_decode_lane, EngineSupervisor,
@@ -85,54 +85,55 @@ pub(super) fn run_qwen35_dflash2(
     config: Option<Qwen35JointDecodeConfig>,
     supervisor: &EngineSupervisor,
 ) -> Qwen35DFlash2Run {
-    let Some(config) = config else {
-        return Qwen35DFlash2Run::NotEligible;
-    };
-    let Some(runtime) = guard.model.dflash2.as_ref() else {
-        return Qwen35DFlash2Run::NotEligible;
-    };
-    if guard
-        .kv
-        .as_ref()
-        .expect("kv Some during loop")
-        .la_capture_active()
-    {
-        return Qwen35DFlash2Run::NotEligible;
-    }
-    let lane_lengths = runtime.lane_lengths().to_vec();
     let kv = guard.kv.as_ref().expect("kv Some during loop");
+    let runtime = guard.model.dflash2.as_ref();
     let mut selected = Vec::new();
     let mut serial = Vec::new();
     for &handle in handles {
-        let eligible = slots
-            .get(handle.slot_id.0 as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|(work, reply, installed)| {
-                let Qwen35SlotWork::Decode(state) = work else {
-                    return false;
-                };
-                if *installed != handle || reply.client_closed() {
-                    return false;
-                }
-                if prompt_anchors[handle.slot_id.0 as usize].open_transaction().is_some() {
-                    return false;
-                }
-                let slot = handle.slot_id.0 as usize;
-                state.joint_decode_readiness(kv).is_ok()
-                    && lane_lengths.get(slot).is_some_and(|&draft_cursor| {
-                        kv.sequence_len_for_slot(handle.slot_id)
-                            .is_ok_and(|target_cursor| draft_cursor == target_cursor as usize)
-                    })
+        let Some((work, reply, installed)) =
+            slots.get_mut(handle.slot_id.0 as usize).and_then(Option::as_mut)
+        else { continue; };
+        let Qwen35SlotWork::Decode(state) = work else { continue; };
+        let refusal = if *installed != handle {
+            Some(DFlash2Refusal::GenerationUnavailable)
+        } else if reply.client_closed() {
+            Some(DFlash2Refusal::ClientClosed)
+        } else if runtime.is_none() {
+            Some(DFlash2Refusal::NotProvisioned)
+        } else if config.is_none() {
+            Some(DFlash2Refusal::NoJointConfiguration)
+        } else if kv.la_capture_active() {
+            Some(DFlash2Refusal::ActiveTargetCapture)
+        } else if prompt_anchors[handle.slot_id.0 as usize].open_transaction().is_some() {
+            Some(DFlash2Refusal::AnchorTransaction)
+        } else if let Err(reason) = state.dflash2_readiness(kv) {
+            Some(reason)
+        } else if !runtime.expect("provisioned above").lane_lengths()
+            .get(handle.slot_id.0 as usize).is_some_and(|&draft_cursor| {
+                kv.sequence_len_for_slot(handle.slot_id)
+                    .is_ok_and(|target_cursor| draft_cursor == target_cursor as usize)
+            }) {
+            state.record_dflash2_refusal(DFlash2Refusal::DrafterCursorMismatch);
+            state.emit_route_summary();
+            return Qwen35DFlash2Run::Fatal(Qwen35FatalFailure {
+                handle: Some(handle),
+                reply: Qwen35FatalReply::None,
+                error: crate::serve::api::engine_qwen35::anchor_store::DFlash2CheckpointIncompatible(
+                    "eligible target/drafter decode cursors differ").into(),
+                kind: Qwen35WorkerFatalKind::Invariant,
             });
-        if eligible {
-            selected.push(handle);
-        } else {
+        } else { None };
+        if let Some(reason) = refusal {
+            state.record_dflash2_refusal(reason);
             serial.push(handle);
+        } else {
+            selected.push(handle);
         }
     }
     if selected.is_empty() {
         return Qwen35DFlash2Run::NotEligible;
     }
+    let config = config.expect("selected lanes require joint configuration");
     selected.sort_by_key(|handle| handle.slot_id);
     // A slot still in prefill appends to its draft ring before the next
     // DFlash2 step, which drops a draft committed ahead of that step: this
@@ -166,19 +167,8 @@ pub(super) fn run_qwen35_dflash2(
         }
     }
 
-    static FIRST_DFLASH2: Once = Once::new();
-    FIRST_DFLASH2.call_once(|| {
-        tracing::info!(
-            target: "hf2q::serve::api::engine_qwen35::progress",
-            lanes = lanes.len(),
-            checkpoint = guard
-                .model
-                .dflash2
-                .as_ref()
-                .map_or("unknown", |runtime| runtime.descriptor.id),
-            "Qwen DFlash2 decode engaged"
-        );
-    });
+    // Engagement is recorded where each request's verified window commits,
+    // never inferred from a process-wide route-selection notification.
     tracing::debug!(
         target: "hf2q::serve::api::engine_qwen35::progress",
         lanes = lanes.len(),
@@ -209,7 +199,8 @@ pub(super) fn run_qwen35_dflash2(
         Ok(ticks) => ticks,
         Err(error) => {
             let mut owned = lanes.into_iter();
-            let first = owned.next().expect("a DFlash2 step has at least one lane");
+            let mut first = owned.next().expect("a DFlash2 step has at least one lane");
+            first.state.emit_route_summary();
             reinstall(slots, owned);
             return Qwen35DFlash2Run::Fatal(Qwen35FatalFailure {
                 handle: Some(first.handle),

@@ -145,7 +145,7 @@ fn demand_backing_four_slots_heads_retained_anchors_mtp_and_snapshots_are_byte_e
         for slot in 0..4 {
             let full = cache.spill_slot(SlotId(slot)).unwrap();
             restored.restore_slot_spill(SlotId(slot), &full).unwrap();
-            assert!(restored.spill_slot(SlotId(slot)).unwrap() == full);
+            assert!(restored.spill_slot(SlotId(slot)).unwrap().observable_state_eq(&full));
         }
         assert_eq!(restored.full_attn_capacity(), 262144);
     }
@@ -223,7 +223,7 @@ fn demand_backing_spill_and_compact_restore_materialize_before_stride_validation
         let mut destination = HybridKvCache::new_with_options(&cfg, &device, 65536, 4, tq).unwrap();
         destination.restore_slot_spill(SlotId(3), &spill).unwrap();
         assert_eq!(destination.full_attn_capacity(), 65536);
-        assert!(destination.spill_slot(SlotId(3)).unwrap() == spill);
+        assert!(destination.spill_slot(SlotId(3)).unwrap().observable_state_eq(&spill));
         let mut compact = HybridKvCache::new_with_options(&cfg, &device, 65536, 4, tq).unwrap();
         // All slots in this compact fixture must own the serialized prefix.
         let uniform = [[16385; 4], [16385; 4]];
@@ -357,7 +357,8 @@ fn demand_backing_boundary_forward_and_mtp_match_prematerialized_control() {
             assert_eq!(run(&mut growing), run(&mut control), "operation={operation}, TQ={tq}");
             assert_eq!(growing.full_attn_capacity(), 16385);
             for slot in 0..4 {
-                assert!(growing.spill_slot(SlotId(slot)).unwrap() == control.spill_slot(SlotId(slot)).unwrap(),
+                assert!(growing.spill_slot(SlotId(slot)).unwrap()
+                    .observable_state_eq(&control.spill_slot(SlotId(slot)).unwrap()),
                     "all cursor-visible cache bytes must match: operation={operation}, TQ={tq}, slot={slot}");
             }
         }

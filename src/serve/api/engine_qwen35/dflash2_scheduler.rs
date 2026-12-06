@@ -468,6 +468,10 @@ impl Qwen35DecodeState {
 
     fn settle_dflash2_window(&mut self, plan: Qwen35DFlash2Plan) {
         let Qwen35DFlash2Plan { plan, .. } = plan;
+        self.route_evidence.record_work(
+            super::decode_route_evidence::DecodeWorkRoute::DFlash2,
+            plan.valid_input_tokens,
+        );
         self.mtp = None;
         self.history_lookup = None;
         self.pending_speculation_output = plan.output;

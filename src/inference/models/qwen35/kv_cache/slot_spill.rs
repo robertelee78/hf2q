@@ -8,9 +8,7 @@
 //! the slot's observable state:
 //!
 //! - each full-attention layer and the MTP block: rows `0..cursor` of every
-//!   head of the TQ codes and norms, or of the F32 K/V when TQ is off, plus
-//!   that block's cursor. The MTP cursor moves independently of the target
-//!   cursor, so each block keeps its own.
+//!   head of the TQ codes/norms or F32 K/V, plus its independent live cursor.
 //! - each DeltaNet layer: the slot's region of both physical conv buffers and
 //!   both physical recurrent buffers, plus the slot's ping-pong parity. The
 //!   restored slot then holds the same bytes in the same roles, so its next
@@ -27,10 +25,13 @@
 //! Metal buffers: the same access the slot-anchor checkpoint uses at the same
 //! admission point. The caller must not have GPU work in flight on the slot.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use mlx_native::MlxBuffer;
 
-use super::{copy_slot_region_in, copy_slot_region_out, FullAttnKvSlot, HybridKvCache};
+use super::{
+    copy_slot_region_in, copy_slot_region_out, FullAttnKvSlot, HybridKvCache,
+    HybridKvSlotAnchor, SlotStateLineage,
+};
 use crate::inference::kv_slot_rows::{read_rows, write_rows, SlotRows};
 use crate::serve::multi_seq_kv::SlotId;
 
@@ -39,8 +40,7 @@ use crate::serve::multi_seq_kv::SlotId;
 #[cfg_attr(test, derive(PartialEq, Eq))]
 struct SpilledAttention {
     cursor: u32,
-    /// Rows `0..cursor` of every head, head-major, of each K/V buffer the
-    /// block holds, in [`attention_buffers`] order.
+    /// Rows `0..cursor` of every head in [`attention_buffers`] order.
     rows: Vec<Vec<u8>>,
 }
 
@@ -56,13 +56,75 @@ struct SpilledLinear {
 /// module documentation for what it holds.
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct HybridKvSlotSpill {
+    lineage: SlotStateLineage,
     full_attn: Vec<SpilledAttention>,
     mtp: Option<SpilledAttention>,
     linear_attn: Vec<SpilledLinear>,
     graft_len: u32,
 }
 
+/// A fully preflighted restore retaining exclusive access to its target cache
+/// until application. Pairing owners may validate their other image before
+/// consuming this plan; no target bytes/cursors have been restored yet.
+pub(crate) struct HybridKvSlotSpillRestorePlan<'cache, 'image> {
+    cache: &'cache mut HybridKvCache,
+    spill: &'image HybridKvSlotSpill,
+    slot_idx: usize,
+    n_seqs: usize,
+}
+
+/// A successful replacement holds the cache exclusively until all associated
+/// checkpoints have been rehomed; no intervening reset/replacement can stale
+/// the proof that their append-only rows were copied.
+pub(crate) struct HybridKvSlotSpillRestoreReceipt<'cache, 'image> {
+    cache: &'cache mut HybridKvCache,
+    spill: &'image HybridKvSlotSpill,
+    slot: SlotId,
+}
+
+impl HybridKvSlotSpillRestoreReceipt<'_, '_> {
+    pub(crate) fn rebind_anchor(&self, anchor: &mut HybridKvSlotAnchor) -> Result<()> {
+        self.spill.validate_anchor(anchor)?;
+        anchor.lineage = self.cache.slot_state_lineage(self.slot)?;
+        Ok(())
+    }
+}
+
 impl HybridKvSlotSpill {
+    fn validate_anchor(&self, anchor: &HybridKvSlotAnchor) -> Result<()> {
+        anyhow::ensure!(anchor.lineage == self.lineage,
+            "slot spill: carried anchor source lineage differs");
+        anyhow::ensure!(anchor.graft_len == self.graft_len,
+            "slot spill: carried anchor graft identity differs");
+        anyhow::ensure!(
+            anchor.full_attn_current_len.len() == self.full_attn.len()
+                && anchor.full_attn_current_len.iter().zip(&self.full_attn)
+                    .all(|(&saved, block)| saved <= block.cursor),
+            "slot spill: carried anchor exceeds copied full-attention rows"
+        );
+        match (anchor.mtp_current_len, self.mtp.as_ref()) {
+            (Some(saved), Some(block)) if saved <= block.cursor => {}
+            (None, None) => {}
+            _ => anyhow::bail!("slot spill: carried anchor exceeds copied MTP rows"),
+        }
+        Ok(())
+    }
+
+    /// Compare physical continuation state, excluding the deliberately changed
+    /// cache/slot lineage. Transport authorization is tested separately.
+    #[cfg(test)]
+    pub(crate) fn observable_state_eq(&self, other: &Self) -> bool {
+        self.full_attn == other.full_attn && self.mtp == other.mtp
+            && self.linear_attn == other.linear_attn && self.graft_len == other.graft_len
+    }
+
+    pub(crate) fn validate_logical_token_boundary(&self, tokens: usize) -> Result<()> {
+        let physical = tokens.checked_add(self.graft_len as usize)
+            .ok_or_else(|| anyhow!("Qwen spill token cursor overflow"))?;
+        anyhow::ensure!(self.full_attn.iter().all(|block| block.cursor as usize == physical),
+            "Qwen spill target cursor does not match its retained token boundary");
+        Ok(())
+    }
     /// Host bytes owned by this spill.
     pub fn total_bytes(&self) -> usize {
         let attention = self
@@ -76,7 +138,7 @@ impl HybridKvSlotSpill {
             .iter()
             .flat_map(|layer| layer.regions.iter())
             .map(Vec::len);
-        attention.chain(linear).sum()
+        attention.chain(linear).sum::<usize>() + std::mem::size_of::<SlotStateLineage>()
     }
 }
 
@@ -164,14 +226,13 @@ fn spill_attention(
 
 fn attention_spill_bytes(
     block: &FullAttnKvSlot,
-    slot_idx: usize,
+    cursor: u32,
     n_seqs: usize,
     name: &str,
 ) -> Result<usize> {
-    let cursor = block_cursor(block, slot_idx, name)? as usize;
     attention_buffers(block)
         .into_iter()
-        .map(|buffer| SlotRows::of(buffer, n_seqs, name)?.spilled_len(cursor, name))
+        .map(|buffer| SlotRows::of(buffer, n_seqs, name)?.spilled_len(cursor as usize, name))
         .sum()
 }
 
@@ -224,10 +285,41 @@ fn restore_attention(
         )?;
     }
     block.commit_written_rows(slot_idx, spilled.cursor);
+    // A replacement owns only the rows it copied, not the previous
+    // destination conversation's incidental initialized high water.
+    block.initialized_len[slot_idx] = spilled.cursor;
     Ok(())
 }
 
 impl HybridKvCache {
+    fn validate_spill_anchors<'a>(
+        &self, slot: SlotId, anchors: impl Iterator<Item = &'a HybridKvSlotAnchor>,
+    ) -> Result<()> {
+        for anchor in anchors {
+            self.validate_slot_anchor_identity(slot, anchor)?;
+            self.validate_anchor_restore(
+                slot, anchor.linear_image.as_ref().context("slot spill: anchor image missing")?,
+                &anchor.full_attn_current_len, anchor.mtp_current_len,
+            )?;
+            // Initialized high water alone cannot prove an old branch's rows
+            // remain valid. Serving supplies only its current ledger members.
+            anyhow::ensure!(
+                anchor.full_attn_current_len.iter().zip(&self.full_attn)
+                    .all(|(&saved, block)| saved <= block.current_len[slot.0 as usize]),
+                "slot spill: carried anchor exceeds the proven live full-attention prefix"
+            );
+            anyhow::ensure!(
+                match (anchor.mtp_current_len, self.mtp_slot.as_ref()) {
+                    (Some(saved), Some(block)) => saved <= block.current_len[slot.0 as usize],
+                    (None, None) => true,
+                    _ => false,
+                },
+                "slot spill: carried anchor exceeds the proven live MTP prefix"
+            );
+        }
+        Ok(())
+    }
+
     fn slot_spill_index(&self, slot: SlotId, operation: &str) -> Result<usize> {
         let slot_idx = slot.0 as usize;
         anyhow::ensure!(
@@ -244,16 +336,27 @@ impl HybridKvCache {
     }
 
     /// Host bytes [`Self::spill_slot`] would copy for `slot`, without copying.
+    #[cfg(test)]
     pub(crate) fn slot_spill_bytes(&self, slot: SlotId) -> Result<usize> {
+        self.slot_spill_bytes_with_anchors(slot, std::iter::empty())
+    }
+
+    pub(crate) fn slot_spill_bytes_with_anchors<'a>(
+        &self, slot: SlotId,
+        anchors: impl Iterator<Item = &'a HybridKvSlotAnchor>,
+    ) -> Result<usize> {
         let slot_idx = self.slot_spill_index(slot, "slot_spill_bytes")?;
         let n_seqs = self.n_seqs as usize;
-        let mut total = 0usize;
+        self.validate_spill_anchors(slot, anchors)?;
+        let mut total = std::mem::size_of::<SlotStateLineage>();
         for (layer, block) in self.full_attn.iter().enumerate() {
-            total +=
-                attention_spill_bytes(block, slot_idx, n_seqs, &format!("full_attn[{layer}]"))?;
+            let cursor = block_cursor(block, slot_idx, "slot_spill_bytes")?;
+            total += attention_spill_bytes(
+                block, cursor, n_seqs, &format!("full_attn[{layer}]"))?;
         }
         if let Some(mtp) = &self.mtp_slot {
-            total += attention_spill_bytes(mtp, slot_idx, n_seqs, "mtp")?;
+            let cursor = block_cursor(mtp, slot_idx, "slot_spill_bytes MTP")?;
+            total += attention_spill_bytes(mtp, cursor, n_seqs, "mtp")?;
         }
         for (layer, linear) in self.linear_attn.iter().enumerate() {
             for (buffer, name) in linear_buffers(linear).into_iter().zip(LINEAR_BUFFER_NAMES) {
@@ -269,9 +372,20 @@ impl HybridKvCache {
 
     /// Copy `slot`'s complete observable state to host memory. The cache is
     /// not modified.
+    #[cfg(test)]
     pub(crate) fn spill_slot(&self, slot: SlotId) -> Result<HybridKvSlotSpill> {
+        self.spill_slot_with_anchors(slot, std::iter::empty())
+    }
+
+    /// `anchors` must be the caller's current, non-tombstoned token-ledger
+    /// members. A raw initialized high water is not a deeper-prefix proof.
+    pub(crate) fn spill_slot_with_anchors<'a>(
+        &self, slot: SlotId,
+        anchors: impl Iterator<Item = &'a HybridKvSlotAnchor>,
+    ) -> Result<HybridKvSlotSpill> {
         let slot_idx = self.slot_spill_index(slot, "spill_slot")?;
         let n_seqs = self.n_seqs as usize;
+        self.validate_spill_anchors(slot, anchors)?;
         let full_attn = self
             .full_attn
             .iter()
@@ -283,7 +397,9 @@ impl HybridKvCache {
         let mtp = self
             .mtp_slot
             .as_ref()
-            .map(|mtp| spill_attention(mtp, slot_idx, n_seqs, "mtp"))
+            .map(|mtp| {
+                spill_attention(mtp, slot_idx, n_seqs, "mtp")
+            })
             .transpose()?;
         let linear_attn = self
             .linear_attn
@@ -316,6 +432,7 @@ impl HybridKvCache {
             .get(slot_idx)
             .ok_or_else(|| anyhow!("spill_slot: graft length missing for slot {slot_idx}"))?;
         Ok(HybridKvSlotSpill {
+            lineage: self.slot_state_lineage(slot)?,
             full_attn,
             mtp,
             linear_attn,
@@ -323,16 +440,21 @@ impl HybridKvCache {
         })
     }
 
-    /// Restore a spill into `slot`, which may differ from the slot it was
-    /// taken from. Afterwards `slot`'s cursors, parity, graft length, every
-    /// cursor-visible K/V row and every DeltaNet byte equal the source slot
-    /// at spill time; peers are untouched. The whole spill is validated
-    /// against this cache's geometry before the first byte is written.
+    #[cfg(test)]
     pub(crate) fn restore_slot_spill(
-        &mut self,
-        slot: SlotId,
-        spill: &HybridKvSlotSpill,
+        &mut self, slot: SlotId, spill: &HybridKvSlotSpill,
     ) -> Result<()> {
+        self.plan_slot_spill_restore(slot, spill)?.apply().map(|_| ())
+    }
+
+    /// Preflight every source region and reserve target backing without
+    /// restoring any cursor or semantic state. The returned plan owns the
+    /// cache borrow, so its checked geometry cannot change before application.
+    pub(crate) fn plan_slot_spill_restore<'cache, 'image>(
+        &'cache mut self,
+        slot: SlotId,
+        spill: &'image HybridKvSlotSpill,
+    ) -> Result<HybridKvSlotSpillRestorePlan<'cache, 'image>> {
         let slot_idx = self.slot_spill_index(slot, "restore_slot_spill")?;
         let n_seqs = self.n_seqs as usize;
         let required = spill.full_attn.iter().chain(spill.mtp.iter())
@@ -396,8 +518,24 @@ impl HybridKvCache {
             slot_idx < self.graft_len.len(),
             "restore_slot_spill: graft length missing for slot {slot_idx}"
         );
+        Ok(HybridKvSlotSpillRestorePlan { cache: self, spill, slot_idx, n_seqs })
+    }
+}
 
-        for (layer, (block, spilled)) in self.full_attn.iter_mut().zip(&spill.full_attn).enumerate()
+impl<'cache, 'image> HybridKvSlotSpillRestorePlan<'cache, 'image> {
+    pub(crate) fn validate_anchor(&self, anchor: &HybridKvSlotAnchor) -> Result<()> {
+        self.spill.validate_anchor(anchor)?;
+        anchor.linear_image.as_ref().context("slot spill: anchor image missing")?
+            .validate_cache_layout(self.cache)
+    }
+
+    pub(crate) fn apply(self) -> Result<HybridKvSlotSpillRestoreReceipt<'cache, 'image>> {
+        let Self { cache, spill, slot_idx, n_seqs } = self;
+        // Invalidate every old destination checkpoint/plan even if a later
+        // copy fails; only a completed receipt can authorize new checkpoints.
+        cache.advance_slot_state_generation(slot_idx);
+
+        for (layer, (block, spilled)) in cache.full_attn.iter_mut().zip(&spill.full_attn).enumerate()
         {
             restore_attention(
                 block,
@@ -407,10 +545,10 @@ impl HybridKvCache {
                 &format!("full_attn[{layer}]"),
             )?;
         }
-        if let (Some(mtp), Some(spilled)) = (self.mtp_slot.as_mut(), spill.mtp.as_ref()) {
+        if let (Some(mtp), Some(spilled)) = (cache.mtp_slot.as_mut(), spill.mtp.as_ref()) {
             restore_attention(mtp, spilled, slot_idx, n_seqs, "mtp")?;
         }
-        for (layer, (linear, spilled)) in self
+        for (layer, (linear, spilled)) in cache
             .linear_attn
             .iter_mut()
             .zip(&spill.linear_attn)
@@ -431,8 +569,8 @@ impl HybridKvCache {
             }
             linear.pp_flipped[slot_idx] = spilled.pp_flipped;
         }
-        self.graft_len[slot_idx] = spill.graft_len;
-        Ok(())
+        cache.graft_len[slot_idx] = spill.graft_len;
+        Ok(HybridKvSlotSpillRestoreReceipt { cache, spill, slot: SlotId(slot_idx as u32) })
     }
 }
 

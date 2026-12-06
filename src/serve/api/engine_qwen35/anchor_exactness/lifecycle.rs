@@ -46,7 +46,7 @@ impl Lane {
         driver: matrix_dispatch::Driver::new()?, admission: None, _ram: ram }) }
     pub(super) fn restore(&mut self, id: u64, supervisor: &EngineSupervisor) -> Result<()> {
         let anchor = self.store.anchor(id).cloned();
-        let restored = restore_committed_anchor(&mut self.cache, self.slot, &mut self.store, id, supervisor);
+        let restored = restore_committed_anchor(&mut self.cache, self.slot, &mut self.store, id, supervisor, None);
         self.prune_witnesses();
         restored?;
         let anchor = anchor.context("successful restore lost its committed anchor")?;
@@ -127,7 +127,7 @@ fn prefill_transaction(fixture: &mut Fixture, lane: &mut Lane, prompt: &[u32], c
     } else { None };
     let params = SamplingParams { max_tokens: limit, ..SamplingParams::default() };
     let retained = crate::serve::api::engine::Qwen35RetainedPrefix {
-        tokens: lane.retained.clone(), spec: lane.spec.clone() };
+        tokens: lane.retained.clone(), spec: lane.spec.clone(), draft_prefix: Default::default() };
     let preference = crate::serve::api::engine::Qwen35TestSlotPreference {
         cached_tokens: cached, anchor_id: None, restore_prompt_anchor: false,
         use_prefill_logits: cached == prompt.len() };
@@ -209,7 +209,7 @@ fn prefill_transaction(fixture: &mut Fixture, lane: &mut Lane, prompt: &[u32], c
         lane.store.finish_capture(ticket)?;
         anchor = lane.store.stage(request, Qwen35Anchor { id: 0, request,
             prompt_tokens: prompt.to_vec(), kv: image, prefill_logits: logits,
-            vision_fingerprint: None, spec })?;
+            vision_fingerprint: None, spec, draft: None, discard_only: false, draft_prefix: Default::default() })?;
         lane.hidden_witnesses.insert(anchor, hidden);
         if let Some(witness) = witness { lane.checkpoint_witnesses.insert(anchor, witness); }
         lane.prune_witnesses();

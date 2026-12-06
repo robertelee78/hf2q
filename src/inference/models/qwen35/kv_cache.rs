@@ -42,6 +42,7 @@
 use anyhow::{anyhow, Context, Result};
 use mlx_native::ops::flash_attn_vec_tq_hb::{TqHbDecodeRow, TqHbRowKernel};
 use mlx_native::{DType, MlxBuffer, MlxDevice};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use super::gqa_q2_policy::Qwen35TqSdpaParams;
 #[allow(unused_imports)]
@@ -63,6 +64,16 @@ use allocation_plan::{
 };
 pub(crate) use la_restore::{LaAnchorImage, LaAnchorRestorePlan, LaRestoreRoute};
 pub use slot_spill::HybridKvSlotSpill;
+pub(crate) use slot_spill::HybridKvSlotSpillRestoreReceipt;
+
+static NEXT_CACHE_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotStateLineage {
+    cache: u64,
+    slot: u32,
+    generation: u64,
+}
 
 pub(super) use source_teacher::{
     plan_qwen35_base_text_cache, prepare_qwen35_base_text_cache, PreparedQwen35BaseTextCacheV1,
@@ -1115,6 +1126,7 @@ impl LinearAttnStateSlot {
 /// Top-level hybrid cache holding both full-attention and linear-attention
 /// per-layer state.
 pub struct HybridKvCache {
+    lineage_id: u64,
     pub full_attn: Vec<FullAttnKvSlot>,
     /// Full-attention KV slot for the appended MTP block at
     /// `layer_idx == cfg.num_hidden_layers`; absent for non-MTP GGUFs.
@@ -1258,7 +1270,7 @@ pub struct HybridKvCacheSnapshot {
 #[derive(Clone)]
 pub struct HybridKvSlotAnchor {
     prompt_len: usize,
-    state_generation: u64,
+    lineage: SlotStateLineage,
     graft_len: u32,
     full_attn_current_len: Vec<u32>,
     mtp_current_len: Option<u32>,
@@ -1303,7 +1315,7 @@ impl HybridKvSlotAnchor {
     pub(crate) fn test_stub(prompt_len: usize) -> Self {
         Self {
             prompt_len,
-            state_generation: 0,
+            lineage: SlotStateLineage { cache: 0, slot: 0, generation: 0 },
             graft_len: 0,
             full_attn_current_len: Vec::new(),
             mtp_current_len: None,
@@ -1338,7 +1350,7 @@ impl HybridKvSlotAnchor {
     pub(crate) fn test_geometry(&self) -> (usize, u64, u32, &[u32], Option<u32>) {
         (
             self.prompt_len,
-            self.state_generation,
+            self.lineage.generation,
             self.graft_len,
             &self.full_attn_current_len,
             self.mtp_current_len,
@@ -1352,12 +1364,13 @@ impl HybridKvSlotAnchor {
             .map_or_else(Vec::new, LaAnchorImage::words)
     }
 
-    /// Everything the checkpoint holds, for bitwise comparison in tests.
+    /// Cursor/recurrent contents for bitwise comparisons. Cache/slot identity
+    /// is validated independently by the restore guards.
     #[cfg(test)]
     pub(crate) fn test_words(&self) -> (usize, u64, u32, Vec<u32>, Option<u32>, Vec<u32>) {
         (
             self.prompt_len,
-            self.state_generation,
+            self.lineage.generation,
             self.graft_len,
             self.full_attn_current_len.clone(),
             self.mtp_current_len,
@@ -1800,6 +1813,35 @@ impl HybridKvCache {
         crate::serve::multi_seq_kv::MultiSeqKvCache::seq_len(self, slot)
     }
 
+    fn slot_state_lineage(
+        &self, slot: crate::serve::multi_seq_kv::SlotId,
+    ) -> Result<SlotStateLineage> {
+        Ok(SlotStateLineage {
+            cache: self.lineage_id,
+            slot: slot.0,
+            generation: self.slot_state_generation(slot)?,
+        })
+    }
+
+    fn validate_slot_anchor_identity(
+        &self, slot: crate::serve::multi_seq_kv::SlotId, anchor: &HybridKvSlotAnchor,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.slot_state_lineage(slot)? == anchor.lineage,
+            "plan_slot_anchor_restore: slot lineage changed"
+        );
+        anyhow::ensure!(
+            self.graft_len.get(slot.0 as usize) == Some(&anchor.graft_len),
+            "plan_slot_anchor_restore: graft identity changed"
+        );
+        anyhow::ensure!(
+            anchor.prompt_len <= self.max_seq_len as usize,
+            "plan_slot_anchor_restore: prompt_len={} exceeds max_seq_len={}",
+            anchor.prompt_len, self.max_seq_len
+        );
+        Ok(())
+    }
+
     pub(crate) fn slot_state_generation(
         &self,
         slot: crate::serve::multi_seq_kv::SlotId,
@@ -1943,7 +1985,7 @@ impl HybridKvCache {
         let linear_image = self.snapshot_la_anchor(slot)?;
         Ok(HybridKvSlotAnchor {
             prompt_len,
-            state_generation: self.slot_state_generation(slot)?,
+            lineage: self.slot_state_lineage(slot)?,
             graft_len: self.graft_len[slot_idx],
             full_attn_current_len,
             mtp_current_len,
@@ -2008,7 +2050,7 @@ impl HybridKvCache {
             .transpose()?;
         Ok(HybridKvSlotAnchor {
             prompt_len,
-            state_generation: self.slot_state_generation(slot)?,
+            lineage: self.slot_state_lineage(slot)?,
             graft_len: self.graft_len[slot_idx],
             full_attn_current_len: vec![boundary; self.full_attn.len()],
             mtp_current_len,
@@ -2025,21 +2067,7 @@ impl HybridKvCache {
         slot: crate::serve::multi_seq_kv::SlotId,
         anchor: &HybridKvSlotAnchor,
     ) -> Result<LaAnchorRestorePlan> {
-        let slot_idx = slot.0 as usize;
-        anyhow::ensure!(
-            self.slot_state_generation.get(slot_idx) == Some(&anchor.state_generation),
-            "plan_slot_anchor_restore: slot lineage changed"
-        );
-        anyhow::ensure!(
-            self.graft_len.get(slot_idx) == Some(&anchor.graft_len),
-            "plan_slot_anchor_restore: graft identity changed"
-        );
-        anyhow::ensure!(
-            anchor.prompt_len <= self.max_seq_len as usize,
-            "plan_slot_anchor_restore: prompt_len={} exceeds max_seq_len={}",
-            anchor.prompt_len,
-            self.max_seq_len
-        );
+        self.validate_slot_anchor_identity(slot, anchor)?;
         let image = anchor
             .linear_image
             .as_ref()
@@ -2212,6 +2240,7 @@ impl HybridKvCache {
         }
 
         Ok(HybridKvCache {
+            lineage_id: NEXT_CACHE_LINEAGE.fetch_add(1, Ordering::Relaxed),
             full_attn,
             mtp_slot,
             linear_attn,
@@ -13220,7 +13249,8 @@ mod tests {
                 control.splice_graft_for_slot(SlotId(0), &boundary).unwrap();
                 assert_eq!(growing.full_attn_capacity(), 16385);
                 for slot in 0..4 {
-                    assert!(growing.spill_slot(SlotId(slot)).unwrap() == control.spill_slot(SlotId(slot)).unwrap());
+                    assert!(growing.spill_slot(SlotId(slot)).unwrap()
+                        .observable_state_eq(&control.spill_slot(SlotId(slot)).unwrap()));
                 }
             }
         }

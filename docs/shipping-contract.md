@@ -2,21 +2,24 @@
 
 > Terminology: "the peer" = llama.cpp, the pinned upstream GGUF engine (see NOTICE, data/llama_cpp_pin.txt).
 
-Release line described by this checkout: `v0.1.32`. Treat it as a release
+Release line described by this checkout: `v0.1.33`. Treat it as a release
 candidate until exact-artifact release proof establishes public availability.
 
-This document defines the public hf2q product surface for `v0.1.32`. It also defines
+This document defines the public hf2q product surface for `v0.1.33`. It also defines
 the policy each environment variable is classified under. Per-variable
 effects live in `docs/operator-env-vars.md`; this document sits one level above
 and defines *what is supported*.
 
-ADR-068 §D governs the bounded v0.1.32 single-checkpoint cache repair. Changed
-retention requires actual serving-consumer and native/resource proof; it does
-not promise arbitrary rewritten-history fork retention. The unfinished
-ADR-063/ADR-067 optimization campaigns remain v0.1.33 work, not a gate or a
-completed-result claim for this repair. Normal exact-source CI, signing,
-notarization, packaged installation and all three publication channels remain
-mandatory.
+ADR-068 §D governs the shipped v0.1.32 single-checkpoint cache repair;
+§F governs v0.1.33 cached-turn decode continuity. Eligible cached Qwen turns retain
+DFlash2 decoding across prediction, cancellation and slot reassignment;
+model-wide selection alone does not establish per-request engagement.
+The default remains K1+pending. Changed retention requires actual serving
+consumers and native/resource proof, not an arbitrary rewritten-history or
+full-profile performance claim. The unfinished ADR-063/ADR-067 optimization
+campaigns remain v0.1.34 work, not a gate or a completed-result claim for this
+repair. Normal exact-source CI, signing, notarization, packaged installation
+and all three publication channels remain mandatory.
 
 **Anything not listed in Category 1, its explicitly named appendices, or
 Categories 2–3 below may be removed or relocated without notice** — it is not

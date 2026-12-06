@@ -367,6 +367,11 @@ impl Qwen35DecodeState {
                 0,
             );
         }
+        self.route_evidence.record_work(
+            super::decode_route_evidence::DecodeWorkRoute::Mtp,
+            accepted,
+        );
+        self.mark_target_only_work()?;
         self.pending_speculation_output = plan.output;
         self.terminal_after_pending = plan.terminal_after_pending;
         Ok(())

@@ -4,7 +4,7 @@ use mlx_native::{CommandEncoder, DType, KernelRegistry, MlxBuffer};
 
 use crate::serve::multi_seq_kv::SlotId;
 
-use super::{HybridKvCache, LinearAttnStateSlot};
+use super::{HybridKvCache, LinearAttnStateSlot, SlotStateLineage};
 use crate::inference::models::qwen35::Qwen35Variant;
 
 /// DeltaNet capture-to-state restore implementation selected for a cache.
@@ -51,7 +51,7 @@ pub(crate) struct LaAnchorImage {
     layers: Vec<LaAnchorLayer>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LaAnchorLayer {
     recurrent_offset: usize,
     recurrent_elements: usize,
@@ -64,6 +64,25 @@ struct LaAnchorLayer {
 impl LaAnchorImage {
     pub(crate) fn total_bytes(&self) -> usize {
         self.storage.data_byte_len()
+    }
+
+    pub(super) fn validate_cache_layout(&self, cache: &HybridKvCache) -> Result<()> {
+        anyhow::ensure!(
+            self.layers.len() == cache.linear_attn.len(),
+            "anchor image: linear-attention layer count mismatch"
+        );
+        let elements = visit_anchor_layout(cache, |index, expected| {
+            anyhow::ensure!(
+                self.layers[index] == expected,
+                "anchor image geometry mismatch at layer {index}"
+            );
+            Ok(())
+        })?;
+        anyhow::ensure!(
+            self.storage.element_count() == elements,
+            "anchor image geometry mismatch"
+        );
+        Ok(())
     }
 
     pub(crate) fn is_right_sized(&self) -> bool {
@@ -139,6 +158,7 @@ pub(crate) struct LaBoundaryViews {
 
 pub(crate) struct LaAnchorRestorePlan {
     slot: SlotId,
+    lineage: SlotStateLineage,
     cursors: Vec<u32>,
     mtp_cursor: Option<u32>,
     copies: LaRestorePlan,
@@ -263,11 +283,12 @@ fn views_overlap(left: &MlxBuffer, right: &MlxBuffer) -> Result<bool> {
     Ok(left.byte_offset() < right_end && right.byte_offset() < left_end)
 }
 
-fn anchor_layout(cache: &HybridKvCache) -> Result<(Vec<LaAnchorLayer>, usize)> {
+fn visit_anchor_layout(
+    cache: &HybridKvCache, mut visit: impl FnMut(usize, LaAnchorLayer) -> Result<()>,
+) -> Result<usize> {
     let n_seqs = cache.n_seqs as usize;
     anyhow::ensure!(n_seqs > 0, "anchor image: n_seqs is zero");
     let mut offset = 0usize;
-    let mut layers = Vec::with_capacity(cache.linear_attn.len());
     for (index, layer) in cache.linear_attn.iter().enumerate() {
         anyhow::ensure!(
             layer.recurrent.element_count() % n_seqs == 0,
@@ -292,16 +313,25 @@ fn anchor_layout(cache: &HybridKvCache) -> Result<(Vec<LaAnchorLayer>, usize)> {
         offset = offset
             .checked_add(conv_elements)
             .ok_or_else(|| anyhow!("anchor image: conv offset overflow"))?;
-        layers.push(LaAnchorLayer {
+        visit(index, LaAnchorLayer {
             recurrent_offset,
             recurrent_elements,
             conv_offset,
             conv_elements,
             channels,
             k_minus_one,
-        });
+        })?;
     }
-    Ok((layers, offset))
+    Ok(offset)
+}
+
+fn anchor_layout(cache: &HybridKvCache) -> Result<(Vec<LaAnchorLayer>, usize)> {
+    let mut layers = Vec::with_capacity(cache.linear_attn.len());
+    let elements = visit_anchor_layout(cache, |_, layer| {
+        layers.push(layer);
+        Ok(())
+    })?;
+    Ok((layers, elements))
 }
 
 impl HybridKvCache {
@@ -486,13 +516,13 @@ impl HybridKvCache {
         Ok(image)
     }
 
-    pub(crate) fn plan_anchor_restore(
+    pub(super) fn validate_anchor_restore(
         &self,
         slot: SlotId,
         image: &LaAnchorImage,
         cursors: &[u32],
         mtp_cursor: Option<u32>,
-    ) -> Result<LaAnchorRestorePlan> {
+    ) -> Result<()> {
         let slot_index = slot.0 as usize;
         anyhow::ensure!(
             slot_index < self.n_seqs as usize,
@@ -504,27 +534,7 @@ impl HybridKvCache {
             cursors.len() == self.full_attn.len(),
             "plan_anchor_restore: full-attention layer count mismatch"
         );
-        anyhow::ensure!(
-            image.layers.len() == self.linear_attn.len(),
-            "plan_anchor_restore: linear-attention layer count mismatch"
-        );
-        let (expected_layers, expected_elements) = anchor_layout(self)?;
-        anyhow::ensure!(
-            image.storage.element_count() == expected_elements
-                && image
-                    .layers
-                    .iter()
-                    .zip(&expected_layers)
-                    .all(|(actual, expected)| {
-                        actual.recurrent_offset == expected.recurrent_offset
-                            && actual.recurrent_elements == expected.recurrent_elements
-                            && actual.conv_offset == expected.conv_offset
-                            && actual.conv_elements == expected.conv_elements
-                            && actual.channels == expected.channels
-                            && actual.k_minus_one == expected.k_minus_one
-                    }),
-            "plan_anchor_restore: anchor image geometry mismatch"
-        );
+        image.validate_cache_layout(self)?;
         for (index, (layer, &saved)) in self.full_attn.iter().zip(cursors).enumerate() {
             let live = *layer
                 .current_len
@@ -551,6 +561,15 @@ impl HybridKvCache {
             (None, None) => {}
             _ => anyhow::bail!("plan_anchor_restore: MTP presence mismatch"),
         }
+        Ok(())
+    }
+
+    pub(crate) fn plan_anchor_restore(
+        &self, slot: SlotId, image: &LaAnchorImage, cursors: &[u32],
+        mtp_cursor: Option<u32>,
+    ) -> Result<LaAnchorRestorePlan> {
+        self.validate_anchor_restore(slot, image, cursors, mtp_cursor)?;
+        let slot_index = slot.0 as usize;
 
         let mut copies = Vec::with_capacity(self.linear_attn.len());
         for (layer, layout) in self.linear_attn.iter().zip(&image.layers) {
@@ -608,6 +627,7 @@ impl HybridKvCache {
         }
         Ok(LaAnchorRestorePlan {
             slot,
+            lineage: self.slot_state_lineage(slot)?,
             cursors: cursors.to_vec(),
             mtp_cursor,
             copies: LaRestorePlan { copies },
@@ -619,6 +639,10 @@ impl HybridKvCache {
     }
 
     pub(crate) fn apply_anchor_restore(&mut self, mut plan: LaAnchorRestorePlan) -> Result<()> {
+        anyhow::ensure!(
+            self.slot_state_lineage(plan.slot)? == plan.lineage,
+            "apply_anchor_restore: slot lineage changed after preflight"
+        );
         // An anchor can restore deeper than today's cursor after a shallow
         // restore. Preserve every initialized high water before publication.
         let required = plan.cursors.iter().copied().chain(plan.mtp_cursor)
