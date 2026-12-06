@@ -40,9 +40,12 @@ use super::{
 };
 use crate::inference::models::qwen35::kv_cache::{HybridKvCache, HybridKvSlotSpill};
 use crate::serve::api::engine_qwen35::{
-    anchor_store::{Qwen35Anchor as Qwen35PromptAnchor, Qwen35AnchorStore},
+    anchor_store::{draft_owned_bytes, DFlash2CheckpointIncompatible, DraftRestore,
+        Qwen35Anchor as Qwen35PromptAnchor, Qwen35AnchorStore},
     Qwen35SpecPrefixBoundary,
 };
+use crate::inference::spec_decode::dflash2::runtime::DFlash2LaneCheckpoint;
+use std::sync::Arc;
 
 const LOG_TARGET: &str = "hf2q::serve::api::engine_qwen35::slot_spill";
 
@@ -62,6 +65,7 @@ pub(super) struct Qwen35SlotSpill {
     kv: HybridKvSlotSpill,
     retained: Qwen35RetainedPrefix,
     anchor: Qwen35AnchorStore,
+    live_draft: Option<Arc<DFlash2LaneCheckpoint>>,
 }
 
 pub(super) type Qwen35SlotSpillStore = SlotSpillStore<Qwen35SlotSpill>;
@@ -73,6 +77,9 @@ pub(super) fn include_carry_owners(
     for (_, entry) in store.newest_first() {
         if let Some(spec) = entry.payload.retained.spec.as_ref() {
             owners.include(&spec.pending_target_hidden);
+        }
+        if let Some(image) = &entry.payload.live_draft {
+            image.include_carry_owners(owners);
         }
         entry.payload.anchor.include_carry_owners(owners);
     }
@@ -133,16 +140,18 @@ fn best_spill_match(
     prompt_tokens: &[u32],
     request_vision_fingerprint: Option<[u8; 32]>,
     text_anchor_reuse_limit: Option<usize>,
+    require_paired: bool,
 ) -> Option<(usize, Qwen35SlotPreference)> {
     if store.is_empty() {
         return None;
     }
     qwen35_best_ledger_match(
         store.newest_first().map(|(index, entry)| {
-            let anchor = entry.payload.anchor.deepest_prefix_of(
+            let anchor = entry.payload.anchor.deepest_prefix_for_route(
                 prompt_tokens,
                 request_vision_fingerprint,
                 text_anchor_reuse_limit,
+                require_paired,
             );
             let (retained, anchor) = qwen35_resume_candidate(
                 &entry.payload.retained,
@@ -150,10 +159,26 @@ fn best_spill_match(
                 request_vision_fingerprint,
                 text_anchor_reuse_limit,
             );
+            let retained = if require_paired && !entry.payload.retained.draft_prefix.maintained() {
+                &[][..]
+            } else { retained };
             (index, retained, anchor)
         }),
         prompt_tokens,
     )
+}
+
+fn in_place_for_route(
+    slot: SlotId, retained: &Qwen35RetainedPrefix, anchors: &Qwen35AnchorStore,
+    prompt: &[u32], vision: Option<[u8; 32]>, text_limit: Option<usize>,
+    original: Option<Qwen35SlotPreference>, require_paired: bool,
+) -> Option<Qwen35SlotPreference> {
+    if !require_paired { return original; }
+    let anchor = anchors.deepest_prefix_for_route(prompt, vision, text_limit, true);
+    let (live, anchor) = qwen35_resume_candidate(retained, anchor, vision, text_limit);
+    let live = if retained.draft_prefix.maintained() { live } else { &[][..] };
+    qwen35_best_ledger_match([(slot.0 as usize, live, anchor)], prompt)
+        .map(|(_, preference)| Qwen35SlotPreference { slot, ..preference })
 }
 
 fn ledger_tokens(retained: &Qwen35RetainedPrefix, anchors: &Qwen35AnchorStore) -> usize {
@@ -181,6 +206,18 @@ fn ledger_bytes(retained: &Qwen35RetainedPrefix, anchors: &Qwen35AnchorStore) ->
         .saturating_add(anchors.owned_bytes())
 }
 
+fn validate_carried_prefixes(
+    retained: &Qwen35RetainedPrefix, anchors: &Qwen35AnchorStore,
+) -> anyhow::Result<()> {
+    for old in anchors.committed().iter().chain(anchors.pending()) {
+        if !retained.tokens.starts_with(&old.prompt_tokens) {
+            return Err(DFlash2CheckpointIncompatible(
+                "carried anchor no longer belongs to the retained live token prefix").into());
+        }
+    }
+    Ok(())
+}
+
 /// Spill the conversation that held `slot` (see [`VictimSpill`]). A spill
 /// that cannot be taken or stored is logged; the conversation then goes cold
 /// exactly as it did before #727.
@@ -191,19 +228,30 @@ fn spill_qwen35_victim(
     retained: &mut Qwen35RetainedPrefix,
     anchor: &mut Qwen35AnchorStore,
     mode: VictimSpill,
-) {
+    mut draft: DraftRestore<'_>,
+) -> anyhow::Result<()> {
     if mode == VictimSpill::Keep {
-        return;
+        return Ok(());
     }
+    validate_carried_prefixes(retained, anchor)?;
     let tokens = ledger_tokens(retained, anchor);
-    let kv_bytes = match kv.slot_spill_bytes(slot) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!(target: LOG_TARGET, slot = slot.0, tokens, "Qwen35 slot spill skipped: {error:#}");
-            return;
-        }
-    };
-    let bytes = u64::try_from(kv_bytes + ledger_bytes(retained, anchor)).unwrap_or(u64::MAX);
+    let kv_bytes = kv.slot_spill_bytes_with_anchors(
+        slot, anchor.committed().iter().chain(anchor.pending()).map(|old| &old.kv))?;
+    let eligible = retained.draft_prefix.maintained();
+    if eligible && draft.is_none() {
+        return Err(DFlash2CheckpointIncompatible("maintained live spill has no runtime").into());
+    }
+    let shared_draft = if eligible {
+        anchor.committed().iter().find(|old| old.prompt_tokens == retained.tokens)
+            .and_then(|old| old.draft.clone())
+    } else { None };
+    let draft_bytes = if eligible && shared_draft.is_none() {
+        draft.as_ref().expect("eligible drafter").1.lane_checkpoint_owned_bytes(slot.0 as usize)?
+            .checked_add(2 * std::mem::size_of::<usize>())
+            .context("Qwen spill draft estimate overflow")?
+    } else { 0 };
+    let bytes = u64::try_from(kv_bytes.saturating_add(ledger_bytes(retained, anchor))
+        .saturating_add(draft_bytes)).unwrap_or(u64::MAX);
     if !store.admits(bytes) {
         tracing::debug!(
             target: LOG_TARGET,
@@ -212,15 +260,38 @@ fn spill_qwen35_victim(
             bytes,
             "Qwen35 slot spill not stored: entry exceeds the spill budget"
         );
-        return;
+        return Ok(());
     }
-    let spilled = match kv.spill_slot(slot) {
-        Ok(spilled) => spilled,
-        Err(error) => {
-            tracing::warn!(target: LOG_TARGET, slot = slot.0, tokens, "Qwen35 slot spill skipped: {error:#}");
-            return;
-        }
-    };
+    let ticket = anchor.begin_capture()?;
+    let snapshot = (|| -> anyhow::Result<_> {
+        let live_draft = if eligible {
+            let tokens = retained.as_slice();
+            if kv.sequence_len_for_slot(slot)? as usize != tokens.len() {
+                return Err(DFlash2CheckpointIncompatible("live spill target/token cursor").into());
+            }
+            match shared_draft {
+                Some(image) => Some(image),
+                None => {
+                    let (device, runtime) = draft.as_mut().expect("eligible drafter");
+                    let image = runtime.snapshot_lane_checkpoint(device, slot.0 as usize)?;
+                    runtime.validate_lane_checkpoint(slot.0 as usize, &image, tokens)
+                        .context(DFlash2CheckpointIncompatible("live spill token binding"))?;
+                    Some(Arc::new(image))
+                }
+            }
+        } else { None };
+        Ok((live_draft, kv.spill_slot_with_anchors(
+            slot, anchor.committed().iter().chain(anchor.pending()).map(|old| &old.kv))?))
+    })();
+    let closed = anchor.finish_capture(ticket);
+    let (live_draft, spilled) = snapshot?;
+    closed?;
+    let extra_draft_bytes = live_draft.as_ref().map_or(0, |image| {
+        if anchor.committed().iter().filter_map(|old| old.draft.as_ref())
+            .any(|old| Arc::ptr_eq(image, old)) { 0 } else { draft_owned_bytes(image) }
+    });
+    let bytes = u64::try_from(kv_bytes.saturating_add(ledger_bytes(retained, anchor))
+        .saturating_add(extra_draft_bytes)).unwrap_or(u64::MAX);
     let (retained, anchor) = match mode {
         VictimSpill::Move => {
             let empty = anchor.empty_like();
@@ -234,6 +305,7 @@ fn spill_qwen35_victim(
         kv: spilled,
         retained,
         anchor,
+        live_draft,
     };
     match store.insert(bytes, payload) {
         SpillInsert::Stored { stamp, evicted } => {
@@ -261,6 +333,7 @@ fn spill_qwen35_victim(
         }
         SpillInsert::Rejected(_) => unreachable!("admission was checked before the copy"),
     }
+    Ok(())
 }
 
 /// Spill a slot an embedding request takes over: its ledger is cleared.
@@ -270,10 +343,12 @@ pub(super) fn spill_reclaimed_qwen35_slot(
     slot: SlotId,
     retained: &mut Qwen35RetainedPrefix,
     anchor: &mut Qwen35AnchorStore,
-) {
+    draft: DraftRestore<'_>,
+) -> anyhow::Result<()> {
     if !retained.is_empty() || !anchor.is_empty() {
-        spill_qwen35_victim(kv, store, slot, retained, anchor, VictimSpill::Move);
+        spill_qwen35_victim(kv, store, slot, retained, anchor, VictimSpill::Move, draft)?;
     }
+    Ok(())
 }
 
 /// Generation admission's reclaim step, run once the scheduler granted
@@ -295,15 +370,24 @@ pub(super) fn reclaim_qwen35_slot(
     prompt_tokens: &[u32],
     request_vision_fingerprint: Option<[u8; 32]>,
     text_anchor_reuse_limit: Option<usize>,
+    mut draft: DraftRestore<'_>,
+    require_paired: bool,
 ) -> anyhow::Result<Option<Qwen35SlotPreference>> {
-    let spill_match = best_spill_match(
-        store,
-        prompt_tokens,
-        request_vision_fingerprint,
-        text_anchor_reuse_limit,
-    );
+    let raw_spill_match = best_spill_match(
+        store, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit, false);
+    let spill_match = if require_paired {
+        best_spill_match(store, prompt_tokens, request_vision_fingerprint,
+            text_anchor_reuse_limit, true)
+    } else { raw_spill_match };
+    let selected_in_place = in_place_for_route(slot, retained, anchor, prompt_tokens,
+        request_vision_fingerprint, text_anchor_reuse_limit, in_place, require_paired);
+    if require_paired && (in_place.is_some() || raw_spill_match.is_some())
+        && selected_in_place.is_none() && spill_match.is_none() {
+        return Err(DFlash2CheckpointIncompatible(
+            "eligible continuation has no compatible paired ancestor").into());
+    }
     let plan = plan_reclaim(
-        in_place,
+        selected_in_place,
         spill_match,
         prompt_tokens,
         retained.as_slice(),
@@ -314,18 +398,70 @@ pub(super) fn reclaim_qwen35_slot(
     let restore = plan
         .restore
         .map(|(index, preference)| (store.take(index), preference));
-    spill_qwen35_victim(kv, store, slot, retained, anchor, plan.victim);
-    let Some((entry, preference)) = restore else {
-        return Ok(in_place);
+    spill_qwen35_victim(kv, store, slot, retained, anchor, plan.victim,
+        draft.as_mut().map(|(device, runtime)| (*device, &mut **runtime)))?;
+    let Some((mut entry, preference)) = restore else {
+        return Ok(selected_in_place);
     };
     let tokens = ledger_tokens(&entry.payload.retained, &entry.payload.anchor);
-    kv.restore_slot_spill(slot, &entry.payload.kv)
-        .with_context(|| {
-            format!(
-                "Qwen35 slot spill restore into slot {} (spilled from slot {})",
-                slot.0, entry.payload.source_slot
-            )
-        })?;
+    validate_carried_prefixes(&entry.payload.retained, &entry.payload.anchor)?;
+    if entry.payload.retained.draft_prefix.maintained()
+        && (draft.is_none() || entry.payload.live_draft.is_none()) {
+        return Err(DFlash2CheckpointIncompatible("maintained spill has no live draft image/runtime").into());
+    }
+    if let Some((_, runtime)) = draft.as_mut() {
+        for old in entry.payload.anchor.committed().iter().chain(entry.payload.anchor.pending()) {
+            if old.draft_prefix.maintained() {
+                let image = old.draft.as_ref().ok_or(DFlash2CheckpointIncompatible(
+                    "maintained spilled anchor has no draft image"))?;
+                runtime.validate_lane_checkpoint(slot.0 as usize, image, &old.prompt_tokens)
+                    .context(DFlash2CheckpointIncompatible("spilled anchor token binding or geometry"))?;
+            }
+        }
+        if let Some(image) = entry.payload.live_draft.as_ref() {
+            entry.payload.kv.validate_logical_token_boundary(entry.payload.retained.tokens.len())?;
+            runtime.prepare_lane_checkpoint_restore(
+                slot.0 as usize, image, &entry.payload.retained.tokens)
+                .context(DFlash2CheckpointIncompatible("restored spill token binding or geometry"))?;
+        } else {
+            runtime.prepare_lane_checkpoint_change(slot.0 as usize)?;
+        }
+    } else if entry.payload.anchor.committed().iter().chain(entry.payload.anchor.pending())
+        .any(|old| old.draft_prefix.maintained()) {
+        return Err(DFlash2CheckpointIncompatible("maintained spilled anchor has no runtime").into());
+    }
+    let target_plan = kv.plan_slot_spill_restore(slot, &entry.payload.kv)?;
+    for old in entry.payload.anchor.committed().iter().chain(entry.payload.anchor.pending()) {
+        target_plan.validate_anchor(&old.kv)?;
+    }
+    let ticket = entry.payload.anchor.begin_capture()?;
+    let restored = (|| -> anyhow::Result<()> {
+        let receipt = target_plan.apply()?;
+        entry.payload.anchor.rebind_restored_checkpoints(&receipt)?;
+        if let (Some((device, runtime)), Some(image)) =
+            (draft.as_mut(), entry.payload.live_draft.as_ref()) {
+            runtime.restore_lane_checkpoint(device, slot.0 as usize, image)?;
+        }
+        if entry.payload.live_draft.is_none() {
+            if let Some((_, runtime)) = draft.as_mut() {
+                runtime.clear_lane(slot.0 as usize)?;
+            }
+        }
+        entry.payload.anchor.finish_capture(ticket)?;
+        Ok(())
+    })();
+    if let Err(error) = restored {
+        entry.payload.anchor.poison_and_clear();
+        anchor.poison_and_clear();
+        retained.clear_all();
+        if let Some((_, runtime)) = draft.as_mut() {
+            if let Err(invalidation) = runtime.clear_lane(slot.0 as usize) {
+                return Err(invalidation.context(format!(
+                    "invalidate Qwen draft lane after failed paired spill restore: {error:#}")));
+            }
+        }
+        return Err(error.context("Qwen paired live spill restore"));
+    }
     *retained = entry.payload.retained;
     *anchor = entry.payload.anchor;
     anchor.rebind_slot(slot.0 as usize);

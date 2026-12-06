@@ -522,6 +522,19 @@ pub(crate) fn observable_synthetic_model(device: &MlxDevice) -> Qwen35Model {
     model
 }
 
+/// The same observable weights with the context declared before cache construction.
+pub(crate) fn observable_synthetic_model_with_context_length(
+    device: &MlxDevice,
+    context_length: u32,
+) -> Qwen35Model {
+    let mut cfg = super::joint_verify_tests::synthetic_cfg();
+    cfg.max_position_embeddings = context_length;
+    let model =
+        super::joint_verify_tests::synthetic_model_with_cfg(device, padded_policy(), false, cfg);
+    rescale_routed_weights(&model);
+    model
+}
+
 /// [`observable_synthetic_model`] with its GPU cache primed, mutable.
 pub(super) fn with_synthetic_model_mut(run: impl FnOnce(&mut Qwen35Model)) {
     let _gpu = crate::inference::hf2q_gpu_test_lock();

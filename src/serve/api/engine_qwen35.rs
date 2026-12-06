@@ -29,7 +29,7 @@ use crate::inference::spec_decode::cost_controller::SpeculationCostController;
 use crate::inference::spec_decode::dflash2::{
     adapters::QwenDFlash2Adapter,
     route_profile,
-    runtime::DFlash2Runtime,
+    runtime::{DFlash2LaneCheckpoint, DFlash2Runtime},
     schema::{DFlash2CheckpointDescriptor, DFlash2FamilyAdapter, KNOWN_DFLASH2_CHECKPOINTS},
 };
 use crate::inference::spec_decode::ngram_proposer::{HistoryLookupConfig, HistoryLookupIndex};
@@ -50,6 +50,37 @@ use super::engine::{
 };
 use super::engine_error::EngineRequestError;
 use super::engine_supervisor::EngineSupervisor;
+
+pub(in crate::serve::api) mod decode_route_evidence;
+use decode_route_evidence::{DecodeRouteEvidence, DecodeWorkRoute, DFlash2Refusal};
+
+/// Provenance of the physical target prefix, not the provisioned model route.
+/// Only an actual excluded target forward may turn a maintained prefix into
+/// target-only state. A missing or mismatched maintained image is an error.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::serve::api) enum Qwen35DraftPrefix {
+    Maintained,
+    TargetOnly(DFlash2Refusal),
+}
+
+impl Default for Qwen35DraftPrefix {
+    fn default() -> Self { Self::TargetOnly(DFlash2Refusal::NotProvisioned) }
+}
+
+impl Qwen35DraftPrefix {
+    pub(in crate::serve::api) fn maintained(self) -> bool {
+        matches!(self, Self::Maintained)
+    }
+}
+
+pub(in crate::serve::api) fn request_dflash2_exclusion(
+    provisioned: bool, vision: bool, graft: bool,
+) -> Option<DFlash2Refusal> {
+    if !provisioned { Some(DFlash2Refusal::NotProvisioned) }
+    else if vision { Some(DFlash2Refusal::Vision) }
+    else if graft { Some(DFlash2Refusal::KvGraft) }
+    else { None }
+}
 
 pub(in crate::serve::api) const QWEN35_WORKER_TRANSACTION_TIMEOUT: Duration =
     Duration::from_secs(30);
@@ -1203,6 +1234,25 @@ impl Qwen35LoadedModel {
         Ok(())
     }
 
+    pub(in crate::serve::api) fn draft_checkpoint_bytes(&self, slot: SlotId) -> Result<usize> {
+        self.dflash2.as_ref().map_or(Ok(0), |runtime| {
+            runtime.lane_checkpoint_owned_bytes(slot.0 as usize)?
+                .checked_add(2 * std::mem::size_of::<usize>())
+                .context("Qwen draft checkpoint owner estimate overflow")
+        })
+    }
+
+    pub(in crate::serve::api) fn snapshot_draft_checkpoint(
+        &mut self, slot: SlotId, tokens: &[u32],
+    ) -> Result<Option<Arc<DFlash2LaneCheckpoint>>> {
+        let Some(runtime) = self.dflash2.as_mut() else { return Ok(None); };
+        self.model.with_gpu_cache_mut(|device, _| {
+            let image = runtime.snapshot_lane_checkpoint(device, slot.0 as usize)?;
+            runtime.validate_lane_checkpoint(slot.0 as usize, &image, tokens)?;
+            Ok(Some(Arc::new(image)))
+        })
+    }
+
     fn forward_dflash2_prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -1284,7 +1334,9 @@ impl Qwen35LoadedModel {
         boundary_len: usize,
         image: LaAnchorImage,
         dflash2: bool,
-    ) -> Result<crate::inference::models::qwen35::forward_gpu::FoldedPrefill> {
+        capture_draft: bool,
+    ) -> Result<(crate::inference::models::qwen35::forward_gpu::FoldedPrefill,
+        Option<Arc<DFlash2LaneCheckpoint>>)> {
         if !dflash2 {
             let _prefill = PrefillScope::enter();
             return self.model.forward_gpu_last_logits_folded(
@@ -1296,7 +1348,7 @@ impl Qwen35LoadedModel {
                 prefix_rows,
                 boundary_len,
                 image,
-            );
+            ).map(|folded| (folded, None));
         }
         let mut runtime = self
             .dflash2
@@ -1326,6 +1378,7 @@ impl Qwen35LoadedModel {
                 )?
             };
             let lane = slot_id.0 as usize;
+            let mut draft_boundary = None;
             for rows in [0..prefix_rows, prefix_rows..tokens.len()] {
                 self.model.with_gpu_cache_mut(|device, registry| {
                     runtime.ingest_target_capture_rows(
@@ -1337,9 +1390,16 @@ impl Qwen35LoadedModel {
                         rows.clone(),
                     )
                 })?;
-                runtime.record_lane_tokens(lane, &tokens[rows])?;
+                runtime.record_lane_tokens(lane, &tokens[rows.clone()])?;
+                if rows.end == prefix_rows && folded.boundary.is_ok() && capture_draft {
+                    // The cue may wrap and overwrite the parent's ring. Own it
+                    // after prefix binding is recorded, before cue ingestion.
+                    draft_boundary = self.model.with_gpu_cache_mut(|device, _| {
+                        runtime.snapshot_lane_checkpoint(device, lane).map(Arc::new)
+                    }).map(Some)?;
+                }
             }
-            Ok(folded)
+            Ok((folded, draft_boundary))
         })();
         self.dflash2 = Some(runtime);
         result
@@ -1402,7 +1462,8 @@ impl Qwen35LoadedModel {
         lanes: &[Qwen35PrefillLane],
         cohort: &Qwen35PrefillCohort,
         kv_cache: &mut HybridKvCache,
-    ) -> Result<Vec<crate::inference::models::qwen35::forward_gpu::JointPrefillOutput>> {
+    ) -> Result<Vec<(crate::inference::models::qwen35::forward_gpu::JointPrefillOutput,
+        Option<Arc<DFlash2LaneCheckpoint>>)>> {
         use crate::inference::models::qwen35::forward_gpu::JointPrefillLane;
         anyhow::ensure!(
             lanes.len() == cohort.lanes && lanes.len() == cohort.sharing.len(),
@@ -1453,7 +1514,7 @@ impl Qwen35LoadedModel {
                 cohort.shared_rows,
                 kv_cache,
                 None,
-            );
+            ).map(|outputs| outputs.into_iter().map(|output| (output, None)).collect());
         }
         let mut runtime = self
             .dflash2
@@ -1478,9 +1539,11 @@ impl Qwen35LoadedModel {
                     Some(&mut capture),
                 )?
             };
-            for (lane, output) in lanes.iter().zip(&outputs) {
+            let mut paired = Vec::with_capacity(outputs.len());
+            for (lane, output) in lanes.iter().zip(outputs) {
                 let draft_lane = lane.state.slot_id.0 as usize;
                 let tokens = &lane.state.prompt_tokens[tokens_of(lane)];
+                let mut draft_boundary = None;
                 let segments = match lane.chunk.fold_prefix_rows {
                     Some(prefix_rows) => vec![0..prefix_rows, prefix_rows..tokens.len()],
                     None => vec![0..tokens.len()],
@@ -1496,10 +1559,16 @@ impl Qwen35LoadedModel {
                             &output.forward_rows(rows.clone()),
                         )
                     })?;
-                    runtime.record_lane_tokens(draft_lane, &tokens[rows])?;
+                    runtime.record_lane_tokens(draft_lane, &tokens[rows.clone()])?;
+                    if lane.chunk.fold_prefix_rows == Some(rows.end) && !lane.state.discard_only_checkpoint {
+                        draft_boundary = self.model.with_gpu_cache_mut(|device, _| {
+                            runtime.snapshot_lane_checkpoint(device, draft_lane).map(Arc::new)
+                        }).map(Some)?;
+                    }
                 }
+                paired.push((output, draft_boundary));
             }
-            Ok(outputs)
+            Ok(paired)
         })();
         self.dflash2 = Some(runtime);
         result
@@ -4570,7 +4639,10 @@ pub(super) fn run_qwen35_joint_prefill(
         Err(error) => {
             return Qwen35JointPrefillAdvance::Failed {
                 error,
-                states: lanes.into_iter().map(|lane| lane.state).collect(),
+                states: lanes.into_iter().map(|mut lane| {
+                    lane.state.emit_route_summary();
+                    lane.state
+                }).collect(),
             }
         }
     };
@@ -4580,24 +4652,31 @@ pub(super) fn run_qwen35_joint_prefill(
         lanes
             .into_iter()
             .zip(outputs)
-            .map(|(lane, output)| {
+            .map(|(lane, (output, draft))| {
                 let Qwen35PrefillLane {
                     mut state,
                     chunk,
                     anchor_quota_headroom,
                     ..
                 } = lane;
-                let (advanced, checkpoint) = state.finish_chunk(
+                let finished = state.finish_chunk(
                     qwen,
                     kv_cache,
                     supervisor,
                     anchor_quota_headroom,
                     &chunk,
                     &output.logits,
-                    output.boundary,
+                    output.boundary.map(|(logits, kv, wall)| (logits, kv, wall, draft)),
                     elapsed,
                     joint,
-                )?;
+                );
+                let (advanced, checkpoint) = match finished {
+                    Ok(finished) => finished,
+                    Err(error) => {
+                        state.emit_route_summary();
+                        return Err(error);
+                    }
+                };
                 state.into_advance(qwen, registration, output.logits, None, advanced, checkpoint)
             })
             .collect(),
@@ -4610,6 +4689,9 @@ pub(crate) struct Qwen35StablePromptCheckpoint {
     pub prefill_logits: Vec<f32>,
     pub vision_fingerprint: Option<[u8; 32]>,
     pub spec: Option<Qwen35SpecPrefixBoundary>,
+    pub draft: Option<Arc<DFlash2LaneCheckpoint>>,
+    pub discard_only: bool,
+    pub(in crate::serve::api) draft_prefix: Qwen35DraftPrefix,
 }
 
 /// Model-semantic state paired with a physically snapshotted prompt prefix.
@@ -4849,9 +4931,36 @@ pub(crate) struct Qwen35PrefillState {
     /// reusable; only speculative semantic state is abandoned.
     speculation_unavailable: bool,
     prefill_started: Instant,
+    discard_only_checkpoint: bool,
+    route_evidence: Option<DecodeRouteEvidence>,
+    draft_prefix: Qwen35DraftPrefix,
+    request_exclusion: Option<DFlash2Refusal>,
 }
 
 impl Qwen35PrefillState {
+    pub(in crate::serve::api) fn set_discard_only_checkpoint(&mut self, discard: bool) {
+        self.discard_only_checkpoint = discard;
+    }
+
+    pub(in crate::serve::api) fn set_draft_prefix(&mut self, prefix: Qwen35DraftPrefix) {
+        self.draft_prefix = prefix;
+    }
+
+    pub(in crate::serve::api) fn set_request_exclusion(&mut self, reason: Option<DFlash2Refusal>) {
+        self.request_exclusion = reason;
+    }
+
+    pub(in crate::serve::api) fn initialize_route_evidence(&mut self, provisioned: bool) {
+        if self.route_evidence.is_none() {
+            self.route_evidence = Some(DecodeRouteEvidence::new(provisioned));
+        }
+    }
+
+    pub(in crate::serve::api) fn emit_route_summary(&mut self) {
+        if let Some(evidence) = self.route_evidence.take() {
+            evidence.emit_summary(self.slot_id.0, self.cached_tokens, 0);
+        }
+    }
     pub(crate) fn include_carry_owners(
         &self, owners: &mut crate::inference::models::qwen35::carry_memory::CarryOwners,
     ) {
@@ -5030,6 +5139,10 @@ impl Qwen35PrefillState {
             mtp_pending_hidden: cached_spec.map(|spec| spec.pending_target_hidden),
             speculation_unavailable: false,
             prefill_started: Instant::now(),
+            discard_only_checkpoint: false,
+            route_evidence: None,
+            draft_prefix: Qwen35DraftPrefix::Maintained,
+            request_exclusion: None,
         })
     }
 
@@ -5071,6 +5184,9 @@ impl Qwen35PrefillState {
             .mtp_pending_hidden
             .as_ref()
             .map_or(0, MlxBuffer::data_byte_len);
+        let draft_bytes = if dflash2_prefill && !self.discard_only_checkpoint {
+            qwen.draft_checkpoint_bytes(self.slot_id)?
+        } else { 0 };
         let capture_bytes = kv_cache
             .slot_anchor_image_bytes()?
             .checked_add(anchor_store::anchor_non_payload_bytes(
@@ -5078,6 +5194,7 @@ impl Qwen35PrefillState {
                 qwen.vocab_size,
                 hidden_bytes,
             )?)
+            .and_then(|bytes| bytes.checked_add(draft_bytes))
             .context("Qwen anchor capture-byte estimate overflow")?;
         if anchor_quota_headroom.is_some_and(|headroom| capture_bytes > headroom) {
             return Ok(None);
@@ -5150,6 +5267,8 @@ impl Qwen35PrefillState {
         supervisor: &EngineSupervisor,
         anchor_quota_headroom: Option<usize>,
     ) -> Result<Qwen35PrefillAdvance> {
+        self.initialize_route_evidence(qwen.dflash2.is_some());
+        let prepared = (|| -> Result<_> {
         self.align_draft_lane(qwen)?;
         let (prefill_logits, mtp_hidden, advanced_tokens, checkpoint) = if let Some(logits) =
             self.cached_prefill_logits.take()
@@ -5213,13 +5332,15 @@ impl Qwen35PrefillState {
                     self.graft_len + boundary_end,
                     image,
                     dflash2_prefill,
+                    !self.discard_only_checkpoint,
                 );
                 (
-                    folded.map(|folded| {
+                    folded.map(|(folded, draft)| {
                         folded_boundary = Some((
                             folded.boundary_logits,
                             folded.boundary,
                             folded.boundary_wall,
+                            draft,
                         ));
                         folded.logits
                     }),
@@ -5407,6 +5528,15 @@ impl Qwen35PrefillState {
             )?;
             (logits, mtp_hidden, advanced, checkpoint)
         };
+        Ok((prefill_logits, mtp_hidden, advanced_tokens, checkpoint))
+        })();
+        let (prefill_logits, mtp_hidden, advanced_tokens, checkpoint) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.emit_route_summary();
+                return Err(error);
+            }
+        };
 
         self.into_advance(
             qwen,
@@ -5424,13 +5554,22 @@ impl Qwen35PrefillState {
     /// conversation may have replaced the target cache while leaving
     /// unrelated draft state.
     fn align_draft_lane(&self, qwen: &mut Qwen35LoadedModel) -> Result<()> {
-        if self.next_token_index == self.cached_tokens
-            && !qwen.align_dflash2_lane_prefix(
-                self.slot_id,
-                &self.prompt_tokens[..self.cached_tokens],
-            )
-        {
-            qwen.clear_dflash2_lane(self.slot_id)?;
+        if self.next_token_index == self.cached_tokens && qwen.dflash2.is_some() {
+            if self.cached_tokens == 0 || self.vision.is_some() || self.graft_len != 0 {
+                qwen.clear_dflash2_lane(self.slot_id)?;
+            } else if !self.draft_prefix.maintained() {
+                if self.request_exclusion.or_else(|| request_dflash2_exclusion(
+                    true, self.vision.is_some(), self.graft_len != 0)).is_none() {
+                    return Err(anchor_store::DFlash2CheckpointIncompatible(
+                        "eligible continuation requires a compatible paired ancestor").into());
+                }
+            } else {
+                if !qwen.align_dflash2_lane_prefix(
+                    self.slot_id, &self.prompt_tokens[..self.cached_tokens]) {
+                    return Err(anchor_store::DFlash2CheckpointIncompatible(
+                        "restored/live prefix has no exact drafter binding").into());
+                }
+            }
         }
         Ok(())
     }
@@ -5473,6 +5612,7 @@ impl Qwen35PrefillState {
         let graft_bound = qwen.model.kv_graft.is_some();
         let dflash2_prefill = self.vision.is_none()
             && self.graft_len == 0
+            && self.draft_prefix.maintained()
             && qwen.dflash2_lane_matches(self.slot_id, self.next_token_index);
         let mtp_prefill = (self.cached_tokens == 0 || self.mtp_pending_hidden.is_some())
             && !self.speculation_unavailable
@@ -5568,13 +5708,14 @@ impl Qwen35PrefillState {
     #[allow(clippy::too_many_arguments)]
     fn finish_chunk(
         &mut self,
-        qwen: &Qwen35LoadedModel,
+        qwen: &mut Qwen35LoadedModel,
         kv_cache: &mut HybridKvCache,
         supervisor: &EngineSupervisor,
         anchor_quota_headroom: Option<usize>,
         chunk: &Qwen35PrefillChunk,
         logits: &[f32],
-        folded_boundary: Option<(Vec<f32>, Result<HybridKvSlotAnchor>, Duration)>,
+        folded_boundary: Option<(Vec<f32>, Result<HybridKvSlotAnchor>, Duration,
+            Option<Arc<DFlash2LaneCheckpoint>>)>,
         elapsed: Duration,
         joint: Option<(usize, usize)>,
     ) -> Result<(usize, Option<Qwen35StablePromptCheckpoint>)> {
@@ -5597,7 +5738,16 @@ impl Qwen35PrefillState {
         );
         let advanced = end - self.next_token_index;
         self.next_token_index = end;
-        let checkpoint = if let Some((boundary_logits, boundary, wall)) = folded_boundary {
+        self.draft_prefix = if chunk.dflash2_prefill {
+            Qwen35DraftPrefix::Maintained
+        } else {
+            let reason = self.request_exclusion.or_else(|| request_dflash2_exclusion(
+                qwen.dflash2.is_some(), self.vision.is_some(), self.graft_len != 0))
+                .ok_or_else(|| anchor_store::DFlash2CheckpointIncompatible(
+                    "eligible prefill abandoned its maintained draft prefix"))?;
+            Qwen35DraftPrefix::TargetOnly(reason)
+        };
+        let checkpoint = if let Some((boundary_logits, boundary, wall, draft)) = folded_boundary {
             // The folded forward took the checkpoint at the stable
             // boundary itself; its quota was decided before the fold. A
             // checkpoint that could not be assembled is counted, and
@@ -5621,6 +5771,9 @@ impl Qwen35PrefillState {
                         prefill_logits: boundary_logits,
                         vision_fingerprint: self.params.vision_fingerprint,
                         spec,
+                        discard_only: self.discard_only_checkpoint,
+                        draft,
+                        draft_prefix: self.draft_prefix,
                     })
                 }
                 Err(error)
@@ -5654,8 +5807,12 @@ impl Qwen35PrefillState {
             let non_payload_bytes =
                 anchor_store::anchor_non_payload_bytes(end, logits.len(), hidden_bytes)?;
             let payload_bytes = kv_cache.slot_anchor_image_bytes()?;
+            let draft_bytes = if chunk.dflash2_prefill && !self.discard_only_checkpoint {
+                qwen.draft_checkpoint_bytes(self.slot_id)?
+            } else { 0 };
             let capture_bytes = payload_bytes
                 .checked_add(non_payload_bytes)
+                .and_then(|bytes| bytes.checked_add(draft_bytes))
                 .context("Qwen anchor capture-byte estimate overflow")?;
             if anchor_quota_headroom.is_some_and(|headroom| capture_bytes > headroom) {
                 anchor_store::record_anchor_capture_skipped_quota();
@@ -5671,13 +5828,16 @@ impl Qwen35PrefillState {
                 let snapshot = (|| -> Result<_> {
                     let lease = supervisor
                         .arm("Qwen35 anchor snapshot", QWEN35_WORKER_TRANSACTION_TIMEOUT)?;
-                    let kv = kv_cache.snapshot_slot_anchor(self.slot_id, self.graft_len + end);
+                    let kv = kv_cache.snapshot_slot_anchor(self.slot_id, self.graft_len + end)?;
+                    let draft = if chunk.dflash2_prefill && !self.discard_only_checkpoint {
+                        qwen.snapshot_draft_checkpoint(self.slot_id, &self.prompt_tokens[..end])?
+                    } else { None };
                     lease.finish()?;
-                    kv
+                    Ok((kv, draft))
                 })();
                 anchor_store::record_anchor_snapshot(snapshot_started.elapsed());
                 match snapshot {
-                    Ok(kv) => Some(Qwen35StablePromptCheckpoint {
+                    Ok((kv, draft)) => Some(Qwen35StablePromptCheckpoint {
                         prompt_tokens: self.prompt_tokens[..end].to_vec(),
                         // ADR-059: the anchor's boundary is the physical cursor;
                         // plan/apply rewinds to it and the graft rows below it
@@ -5686,6 +5846,9 @@ impl Qwen35PrefillState {
                         prefill_logits: logits.to_vec(),
                         vision_fingerprint: self.params.vision_fingerprint,
                         spec,
+                        draft,
+                        discard_only: self.discard_only_checkpoint,
+                        draft_prefix: self.draft_prefix,
                     }),
                     Err(error)
                         if !supervisor.is_healthy()
@@ -5737,6 +5900,8 @@ impl Qwen35PrefillState {
             .map(|vision| vision.decode_position_base(self.prompt_tokens.len()))
             .unwrap_or(self.graft_len + self.prompt_tokens.len());
         let mtp_hidden = mtp_hidden.or_else(|| self.mtp_pending_hidden.take());
+        let mut evidence = self.route_evidence.take()
+            .unwrap_or_else(|| DecodeRouteEvidence::new(qwen.dflash2.is_some()));
         let state = Qwen35DecodeState::from_prefill_logits(
             qwen,
             self.prompt_tokens,
@@ -5748,7 +5913,18 @@ impl Qwen35PrefillState {
             prefill_duration,
             decode_position_base,
             mtp_hidden,
-        )?;
+        );
+        let mut state = match state {
+            Ok(state) => state,
+            Err(error) => {
+                evidence.emit_summary(self.slot_id.0, self.cached_tokens, 0);
+                return Err(error);
+            }
+        };
+        evidence.record_seed_tokens(1);
+        state.route_evidence = evidence;
+        state.draft_prefix = self.draft_prefix;
+        state.ordinary_exclusion = self.request_exclusion.or(state.ordinary_exclusion);
         Ok(Qwen35PrefillAdvance::Ready {
             state,
             prefill_logits,
@@ -5867,6 +6043,10 @@ pub(crate) struct Qwen35DecodeState {
     /// drafts are verified only as joint windows, so its own ticks never
     /// choose a serial K3 round, and it keeps no history lookup.
     joint_mtp: bool,
+    route_evidence: DecodeRouteEvidence,
+    route_summary_emitted: bool,
+    draft_prefix: Qwen35DraftPrefix,
+    ordinary_exclusion: Option<DFlash2Refusal>,
 }
 
 /// Route of one decode tick, decided from the request's own state by
@@ -5941,7 +6121,7 @@ mod k3_transaction;
 use k3_transaction::K3_VERIFY_ROWS;
 #[cfg(test)]
 #[path = "engine_qwen35/prefill_fold_scheduler_tests.rs"]
-mod prefill_fold_scheduler_tests;
+pub(in crate::serve::api) mod prefill_fold_scheduler_tests;
 #[cfg(test)]
 #[path = "engine_qwen35/round_slot_independence_tests.rs"]
 mod round_slot_independence_tests;
@@ -6618,6 +6798,17 @@ impl Qwen35DecodeState {
             &generated_tokens,
             cached_tokens,
         )?;
+        let mut route_evidence = DecodeRouteEvidence::new(qwen.dflash2.is_some());
+        route_evidence.record_seed_tokens(1);
+        let ordinary_exclusion = request_dflash2_exclusion(qwen.dflash2.is_some(),
+            params.vision_fingerprint.is_some(), decode_position_base != prompt_len);
+        let draft_prefix = if qwen.dflash2.is_some()
+            && params.vision_fingerprint.is_none() && decode_position_base == prompt_len {
+            Qwen35DraftPrefix::Maintained
+        } else {
+            Qwen35DraftPrefix::TargetOnly(ordinary_exclusion
+                .expect("unmaintained seed has a concrete route exclusion"))
+        };
 
         Ok(Self {
             slot_id,
@@ -6658,6 +6849,10 @@ impl Qwen35DecodeState {
             route: qwen.speculation.route(),
             planned_tick: None,
             joint_mtp,
+            route_evidence,
+            route_summary_emitted: false,
+            draft_prefix,
+            ordinary_exclusion,
         })
     }
 
@@ -6916,6 +7111,52 @@ impl Qwen35DecodeState {
         self.route
     }
 
+    pub(in crate::serve::api) fn record_dflash2_refusal(&mut self, reason: DFlash2Refusal) {
+        self.route_evidence.record_refusal(reason);
+        if matches!(reason, DFlash2Refusal::NotProvisioned
+            | DFlash2Refusal::NoJointConfiguration | DFlash2Refusal::ActiveTargetCapture
+            | DFlash2Refusal::UnsupportedSemantics | DFlash2Refusal::Vision | DFlash2Refusal::KvGraft) {
+            self.ordinary_exclusion = Some(reason);
+        }
+    }
+
+    pub(in crate::serve::api) fn draft_prefix(&self) -> Qwen35DraftPrefix { self.draft_prefix }
+
+    pub(in crate::serve::api) fn mark_target_only_work(&mut self) -> Result<()> {
+        let reason = self.ordinary_exclusion.ok_or_else(||
+            anchor_store::DFlash2CheckpointIncompatible(
+                "eligible target work cannot silently abandon the maintained draft prefix"))?;
+        self.draft_prefix = Qwen35DraftPrefix::TargetOnly(reason);
+        Ok(())
+    }
+
+    pub(in crate::serve::api) fn emit_route_summary(&mut self) {
+        if !self.route_summary_emitted {
+            self.route_evidence.emit_summary(
+                self.slot_id.0, self.cached_tokens, self.generated_tokens.len());
+            self.route_summary_emitted = true;
+        }
+    }
+
+    pub(in crate::serve::api) fn dflash2_readiness(
+        &self, kv: &HybridKvCache,
+    ) -> std::result::Result<(), DFlash2Refusal> {
+        if let Some(reason) = request_dflash2_exclusion(true,
+            self.params.vision_fingerprint.is_some(), self.decode_position_base != self.prompt_len) {
+            return Err(reason);
+        }
+        if let Qwen35DraftPrefix::TargetOnly(reason) = self.draft_prefix {
+            return Err(reason);
+        }
+        self.joint_decode_readiness(kv).map_err(|reason| match reason {
+            Qwen35LaneRefusal::StepBound => DFlash2Refusal::TokenLimit,
+            Qwen35LaneRefusal::PendingSpeculationOutput => DFlash2Refusal::PendingVerifiedOutput,
+            Qwen35LaneRefusal::NoSeed => DFlash2Refusal::SeedMissing,
+            Qwen35LaneRefusal::TargetCursor => DFlash2Refusal::TargetCursorMismatch,
+            _ => DFlash2Refusal::JointReadiness,
+        })
+    }
+
     /// One ordinary target decision without MTP state.
     fn ordinary_target_tick(
         &mut self,
@@ -7042,6 +7283,8 @@ impl Qwen35DecodeState {
         tok: u32,
         ordinary_target_elapsed: Duration,
     ) -> Result<Qwen35TickOutcome> {
+        self.route_evidence.record_work(DecodeWorkRoute::Target, 1);
+        self.mark_target_only_work()?;
         self.shadow_observe_committed(tok);
         self.mtp_cost
             .observe_ordinary_target(ordinary_target_elapsed);
@@ -7370,6 +7613,8 @@ impl Qwen35DecodeState {
             &self.pending_speculation_output,
             self.terminal_after_pending,
         );
+        self.route_evidence.record_work(DecodeWorkRoute::History, equivalent_decisions);
+        self.mark_target_only_work()?;
         let round_elapsed = round_started.elapsed();
         if let Some(equivalent_ordinary) = self
             .history_cost
@@ -7432,6 +7677,8 @@ impl Qwen35DecodeState {
             &self.pending_speculation_output,
             self.terminal_after_pending,
         );
+        self.route_evidence.record_work(DecodeWorkRoute::Mtp, equivalent_decisions);
+        self.mark_target_only_work()?;
         let round_elapsed = round_started.elapsed();
         if phase_profile {
             eprintln!(
@@ -7740,6 +7987,8 @@ impl Qwen35DecodeState {
         self.history_cost
             .observe_ordinary_target(ordinary_decision_elapsed);
         super::qwen35_speculation::record_outcome(0, 0, 0, 1, 0);
+        self.route_evidence.record_work(DecodeWorkRoute::Target, 1);
+        self.mark_target_only_work()?;
         if decision.terminal {
             self.finish_reason = "stop";
             return Ok(Qwen35TickOutcome {
@@ -7853,6 +8102,7 @@ impl Qwen35DecodeState {
         qwen: &Qwen35LoadedModel,
         registration: Option<&ModelRegistration>,
     ) -> Result<GenerationResult> {
+        self.emit_route_summary();
         #[cfg(test)]
         anchor_exactness_tests::fullw_http::finished(&self);
         validate_grammar_terminal(

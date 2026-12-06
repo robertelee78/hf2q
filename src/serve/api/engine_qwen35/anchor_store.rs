@@ -6,9 +6,30 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use crate::inference::models::qwen35::kv_cache::HybridKvSlotAnchor;
+use crate::inference::models::qwen35::kv_cache::{
+    HybridKvSlotAnchor, HybridKvSlotSpillRestoreReceipt,
+};
+use crate::inference::spec_decode::dflash2::runtime::{DFlash2LaneCheckpoint, DFlash2Runtime};
+use std::sync::Arc;
 
-use super::Qwen35SpecPrefixBoundary;
+pub(in crate::serve::api) type DraftRestore<'a> =
+    Option<(&'a MlxDevice, &'a mut DFlash2Runtime)>;
+
+pub(in crate::serve::api) fn draft_owned_bytes(image: &DFlash2LaneCheckpoint) -> usize {
+    image.owned_bytes().saturating_add(2 * std::mem::size_of::<usize>())
+}
+
+#[derive(Debug)]
+pub(in crate::serve::api) struct DFlash2CheckpointIncompatible(pub &'static str);
+
+impl std::fmt::Display for DFlash2CheckpointIncompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Qwen paired draft checkpoint incompatible: {}", self.0)
+    }
+}
+impl std::error::Error for DFlash2CheckpointIncompatible {}
+
+use super::{Qwen35DraftPrefix, Qwen35SpecPrefixBoundary};
 
 #[cfg(test)]
 #[path = "anchor_store/c1_differential_tests.rs"]
@@ -23,12 +44,18 @@ pub(in crate::serve::api) struct Qwen35Anchor {
     pub prefill_logits: Vec<f32>,
     pub vision_fingerprint: Option<[u8; 32]>,
     pub spec: Option<Qwen35SpecPrefixBoundary>,
+    pub draft: Option<Arc<DFlash2LaneCheckpoint>>,
+    /// Pending target capture retained only for lifecycle accounting. It can
+    /// never replace the K1 rollback parent or be restored.
+    pub discard_only: bool,
+    pub draft_prefix: Qwen35DraftPrefix,
 }
 
 impl Qwen35Anchor {
     pub fn owned(&self) -> AnchorOwnedBytes {
         AnchorOwnedBytes {
-            payload_image: self.kv.total_bytes(),
+            payload_image: self.kv.total_bytes()
+                .saturating_add(self.draft.as_ref().map_or(0, |image| draft_owned_bytes(image))),
             logits: self
                 .prefill_logits
                 .len()
@@ -115,7 +142,13 @@ impl AnchorOwnedBytes {
 fn incremental_owned(anchor: &Qwen35Anchor, earlier: &[Qwen35Anchor]) -> AnchorOwnedBytes {
     let mut owned = anchor.owned();
     if earlier.iter().any(|old| anchor.kv.shares_payload_owner_with(&old.kv)) {
-        owned.payload_image = 0;
+        owned.payload_image = owned.payload_image.saturating_sub(anchor.kv.total_bytes());
+    }
+    if let Some(image) = &anchor.draft {
+        if earlier.iter().filter_map(|old| old.draft.as_ref())
+            .any(|old| Arc::ptr_eq(image, old)) {
+            owned.payload_image = owned.payload_image.saturating_sub(draft_owned_bytes(image));
+        }
     }
     if let Some(spec) = &anchor.spec {
         let hidden = &spec.pending_target_hidden;
@@ -360,6 +393,9 @@ impl Qwen35AnchorStore {
             if let Some(spec) = anchor.spec.as_ref() {
                 owners.include(&spec.pending_target_hidden);
             }
+            if let Some(image) = &anchor.draft {
+                image.include_carry_owners(owners);
+            }
         }
     }
 
@@ -416,6 +452,15 @@ impl Qwen35AnchorStore {
         self.publish_gauge();
     }
 
+    pub fn rebind_restored_checkpoints(
+        &mut self, receipt: &HybridKvSlotSpillRestoreReceipt<'_, '_>,
+    ) -> Result<()> {
+        for anchor in self.committed.iter_mut().chain(self.pending.iter_mut()) {
+            receipt.rebind_anchor(&mut anchor.kv)?;
+        }
+        Ok(())
+    }
+
     pub fn quota_headroom(&self) -> Option<usize> {
         self.quota_bytes
             .map(|quota| quota.saturating_sub(self.committed_owned().total()))
@@ -468,6 +513,10 @@ impl Qwen35AnchorStore {
         self.restore_rank = None;
         Ok(())
     }
+
+    pub fn keeps_live_parent(&self) -> bool {
+        self.keep == 1 && !self.committed.is_empty()
+    }
     pub fn deepest(&self) -> Option<&Qwen35Anchor> {
         self.committed.last()
     }
@@ -482,6 +531,13 @@ impl Qwen35AnchorStore {
         vision_fingerprint: Option<[u8; 32]>,
         text_anchor_reuse_limit: Option<usize>,
     ) -> Option<&Qwen35Anchor> {
+        self.deepest_prefix_for_route(prompt, vision_fingerprint, text_anchor_reuse_limit, false)
+    }
+
+    pub fn deepest_prefix_for_route(
+        &self, prompt: &[u32], vision_fingerprint: Option<[u8; 32]>,
+        text_anchor_reuse_limit: Option<usize>, require_paired: bool,
+    ) -> Option<&Qwen35Anchor> {
         if self.poisoned {
             return None;
         }
@@ -490,6 +546,7 @@ impl Qwen35AnchorStore {
             .filter(|anchor| {
                 anchor.vision_fingerprint == vision_fingerprint
                     && !anchor.prompt_tokens.is_empty()
+                    && (!require_paired || anchor.draft_prefix.maintained())
                     && prompt.starts_with(&anchor.prompt_tokens)
                     && text_anchor_reuse_limit
                         .is_none_or(|limit| anchor.prompt_tokens.len() <= limit)
@@ -521,6 +578,17 @@ impl Qwen35AnchorStore {
         }
         anchor.prompt_tokens.shrink_to_fit();
         anchor.prefill_logits.shrink_to_fit();
+        anyhow::ensure!(!anchor.discard_only
+            || (self.keeps_live_parent() && anchor.draft.is_none()),
+            "Qwen discard-only checkpoint requires a retained K1 parent and no draft copy");
+        anyhow::ensure!(anchor.discard_only
+            || anchor.draft_prefix.maintained() == anchor.draft.is_some(),
+            "Qwen checkpoint provenance does not match its owned draft image");
+        if let Some(image) = &anchor.draft {
+            anyhow::ensure!(image.logical_tokens() == anchor.prompt_tokens.len()
+                && image.matches_tokens(&anchor.prompt_tokens),
+                "Qwen anchor draft checkpoint token binding mismatch");
+        }
         if let Some(spec) = &anchor.spec {
             if spec.pending_target_hidden.byte_len() != spec.pending_target_hidden.data_byte_len() {
                 ANCHOR_TELEMETRY
@@ -574,6 +642,10 @@ impl Qwen35AnchorStore {
         if anchor.request != request {
             self.pending = Some(anchor);
             return Err(anyhow!("Qwen anchor completion request mismatch"));
+        }
+        if anchor.discard_only && !(self.keeps_live_parent() && preserve_live_parent) {
+            self.pending = Some(anchor);
+            return Err(anyhow!("Qwen discard-only checkpoint cannot be published"));
         }
         if self.keep == 1 && preserve_live_parent && !self.committed.is_empty() {
             drop(anchor);
@@ -774,6 +846,7 @@ pub(in crate::serve::api) fn restore_committed_anchor(
     store: &mut Qwen35AnchorStore,
     anchor_id: u64,
     supervisor: &crate::serve::api::engine_supervisor::EngineSupervisor,
+    mut draft: DraftRestore<'_>,
 ) -> Result<usize> {
     use anyhow::Context;
     let ticket = store.ticket(anchor_id)?;
@@ -788,6 +861,10 @@ pub(in crate::serve::api) fn restore_committed_anchor(
             anyhow::bail!("last-layer preflight fault was not refused");
         }
         let plan = kv.plan_slot_anchor_restore(slot, &anchor.kv)?;
+        if anchor.draft_prefix.maintained() && (draft.is_none() || anchor.draft.is_none()) {
+            return Err(AnchorRestoreRefusal::Validation.counted());
+        }
+        let draft_image = anchor.draft.clone();
         #[cfg(test)]
         let plan = {
             let mut plan = plan;
@@ -798,12 +875,35 @@ pub(in crate::serve::api) fn restore_committed_anchor(
             }
             plan
         };
-        store.before_restore(ticket)?;
-        mutating = true;
         let lease = supervisor.arm(
             "Qwen35 anchor restore", super::QWEN35_WORKER_TRANSACTION_TIMEOUT,
         )?;
-        let applied = kv.apply_slot_anchor_restore(plan);
+        let applied = (|| -> Result<()> {
+            if let Some((_, runtime)) = draft.as_mut() {
+                if let Some(image) = draft_image.as_ref() {
+                    let anchor = store.validate_ticket(ticket)?;
+                    runtime.prepare_lane_checkpoint_restore(
+                        slot.0 as usize, image, &anchor.prompt_tokens)
+                        .context(DFlash2CheckpointIncompatible("anchor token binding or geometry"))?;
+                } else {
+                    runtime.prepare_lane_checkpoint_change(slot.0 as usize)
+                        .context(DFlash2CheckpointIncompatible("target-only anchor draft preparation"))?;
+                }
+            }
+            store.before_restore(ticket)?;
+            mutating = true;
+            kv.apply_slot_anchor_restore(plan)?;
+            if let (Some((device, runtime)), Some(image)) =
+                (draft.as_mut(), draft_image.as_ref()) {
+                runtime.restore_lane_checkpoint(device, slot.0 as usize, image)?;
+            }
+            if draft_image.is_none() {
+                if let Some((_, runtime)) = draft.as_mut() {
+                    runtime.clear_lane(slot.0 as usize)?;
+                }
+            }
+            Ok(())
+        })();
         let completed = lease.finish();
         // Do not mask the typed GPU failure with a watchdog completion error.
         applied.context("apply Qwen anchor restore")?;
@@ -823,6 +923,14 @@ pub(in crate::serve::api) fn restore_committed_anchor(
         record_anchor_restore_refused();
         if mutating {
             store.poison_and_clear();
+            if let Some((_, runtime)) = draft.as_mut() {
+                // A failed pair is never offered as a usable target or draft.
+                if let Err(error) = runtime.clear_lane(slot.0 as usize) {
+                    supervisor.poison_now("qwen-paired-draft-invalidation");
+                    tracing::error!(slot = slot.0, error = %error,
+                        "Qwen paired restore could not invalidate the draft lane");
+                }
+            }
         }
     }
     result
@@ -845,6 +953,8 @@ pub(in crate::serve::api) fn recover_cancelled_prefix(
     spec: &mut Option<Qwen35SpecPrefixBoundary>,
     preserve: bool,
     supervisor: &crate::serve::api::engine_supervisor::EngineSupervisor,
+    mut draft: DraftRestore<'_>,
+    draft_prefix: &mut Qwen35DraftPrefix,
 ) -> Result<AnchorRecovery> {
     use anyhow::Context;
     store.discard_pending(request);
@@ -852,6 +962,13 @@ pub(in crate::serve::api) fn recover_cancelled_prefix(
     let graft = kv.graft_region_for_slot(slot)? as usize;
     let physical_tokens = graft.checked_add(tokens.len()).context("Qwen recovery cursor overflow")?;
     if preserve && !tokens.is_empty() && live == physical_tokens {
+        if draft_prefix.maintained() {
+            let (_, runtime) = draft.as_mut()
+                .ok_or_else(|| DFlash2CheckpointIncompatible("maintained live prefix has no runtime"))?;
+            if !runtime.align_lane_prefix(slot.0 as usize, tokens) {
+                return Err(DFlash2CheckpointIncompatible("cancelled live-prefix binding").into());
+            }
+        }
         kv.validate_sequence_len_for_slot(slot, physical_tokens)?;
         if spec.as_ref().is_some_and(|boundary| boundary.token_count != tokens.len()
             || kv.validate_speculative_cursors_for_slot(slot, physical_tokens).is_err()) {
@@ -863,10 +980,12 @@ pub(in crate::serve::api) fn recover_cancelled_prefix(
         .find(|anchor| anchor.kv.prompt_len() <= live && !anchor.prompt_tokens.is_empty())
         .map(|anchor| anchor.id)
     {
-        match restore_committed_anchor(kv, slot, store, id, supervisor) {
+        match restore_committed_anchor(kv, slot, store, id, supervisor, draft.as_mut()
+            .map(|(device, runtime)| (*device, &mut **runtime))) {
             Ok(rank) => {
                 let anchor = store.anchor(id).expect("successful restore retains selected anchor");
                 tokens.clone_from(&anchor.prompt_tokens);
+                *draft_prefix = anchor.draft_prefix;
                 *spec = anchor.spec.clone().filter(|boundary|
                     boundary.token_count == tokens.len()
                     && kv.validate_speculative_cursors_for_slot(slot, anchor.kv.prompt_len()).is_ok());
@@ -876,15 +995,16 @@ pub(in crate::serve::api) fn recover_cancelled_prefix(
                 || crate::serve::api::engine::is_fatal_command_buffer_error(&error) => {
                 return Err(error.context("Qwen cancellation checkpoint restore"));
             }
-            Err(error) => {
-                tracing::warn!(slot = slot.0, error = %error,
-                    "Qwen cancellation checkpoint unavailable; resetting slot");
-            }
+            Err(error) => return Err(error.context("Qwen cancellation paired checkpoint restore")),
         }
     }
     kv.reset_for_slot(slot).context("reset Qwen slot after cancellation")?;
+    if let Some((_, runtime)) = draft.as_mut() {
+        runtime.clear_lane(slot.0 as usize)?;
+    }
     tokens.clear();
     *spec = None;
+    *draft_prefix = Qwen35DraftPrefix::default();
     store.reset();
     Ok(AnchorRecovery::Reset)
 }
@@ -955,6 +1075,9 @@ mod tests {
             prefill_logits: vec![seed as f32],
             vision_fingerprint: None,
             spec: None,
+            draft: None,
+            discard_only: false,
+            draft_prefix: Qwen35DraftPrefix::default(),
         }
     }
 

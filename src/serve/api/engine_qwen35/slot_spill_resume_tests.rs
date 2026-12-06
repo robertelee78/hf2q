@@ -99,14 +99,26 @@ fn occupy(
 }
 
 /// The reclaim of `source` and the restore of its spill into `dest`.
-fn move_slot(kv: &mut HybridKvCache, source: SlotId, dest: SlotId, label: &str) {
-    let spill = kv
-        .spill_slot(source)
+fn move_slot(
+    kv: &mut HybridKvCache, source: SlotId, dest: SlotId,
+    anchor: Option<&mut HybridKvSlotAnchor>, label: &str,
+) {
+    let spill = kv.spill_slot_with_anchors(source, anchor.as_deref().into_iter())
         .unwrap_or_else(|error| panic!("{label}: spill: {error:#}"));
     kv.reset_for_slot(source)
         .unwrap_or_else(|error| panic!("{label}: reclaim wipe: {error:#}"));
-    kv.restore_slot_spill(dest, &spill)
+    let plan = kv.plan_slot_spill_restore(dest, &spill)
+        .unwrap_or_else(|error| panic!("{label}: restore preflight: {error:#}"));
+    if let Some(anchor) = anchor.as_deref() {
+        plan.validate_anchor(anchor)
+            .unwrap_or_else(|error| panic!("{label}: anchor transport preflight: {error:#}"));
+    }
+    let receipt = plan.apply()
         .unwrap_or_else(|error| panic!("{label}: restore: {error:#}"));
+    if let Some(anchor) = anchor {
+        receipt.rebind_anchor(anchor)
+            .unwrap_or_else(|error| panic!("{label}: anchor transport: {error:#}"));
+    }
 }
 
 /// Final slot state and probe logits of a finished request in `slot`.
@@ -179,7 +191,7 @@ fn run_moved(
             "{label}: target did not finish within {MAX_TARGET_TICKS} ticks"
         );
         if !moved && ticks.len() == ticks_before_move {
-            move_slot(&mut kv, source, dest, &label);
+            move_slot(&mut kv, source, dest, None, &label);
             target.slot_id = dest;
             slot = dest;
             moved = true;
@@ -352,9 +364,9 @@ fn run_follow_up(
     if dest.is_some_and(|dest| dest != source) {
         occupy(qwen, &mut kv, slot, peer_prompt, &supervisor);
     }
-    let ledger = serve_first_turn(qwen, &mut kv, source, first_turn, &supervisor, &label);
+    let mut ledger = serve_first_turn(qwen, &mut kv, source, first_turn, &supervisor, &label);
     if dest.is_some() {
-        move_slot(&mut kv, source, slot, &label);
+        move_slot(&mut kv, source, slot, Some(&mut ledger.anchor), &label);
     }
 
     let (prompt, cached_tokens, candidate) = match form {

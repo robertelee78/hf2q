@@ -75,7 +75,8 @@ impl Driver {
     }
     pub(super) fn set_prefix(&mut self, slot: SlotId, tokens: &[u32],
         spec: Option<&Qwen35SpecPrefixBoundary>) {
-        self.retained[slot.0 as usize] = Qwen35RetainedPrefix { tokens: tokens.to_vec(), spec: spec.cloned() };
+        self.retained[slot.0 as usize] = Qwen35RetainedPrefix {
+            tokens: tokens.to_vec(), spec: spec.cloned(), draft_prefix: Default::default() };
     }
     pub(super) fn active(&self, slot: SlotId) -> bool { self.slots[slot.0 as usize].is_some() }
     pub(super) fn cancel(&mut self, slot: SlotId) {

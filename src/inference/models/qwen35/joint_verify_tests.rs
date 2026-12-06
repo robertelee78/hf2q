@@ -577,7 +577,7 @@ pub(crate) fn synthetic_model(
 
 /// [`synthetic_model`] for another attention geometry of the synthetic
 /// config.
-fn synthetic_model_with_cfg(
+pub(super) fn synthetic_model_with_cfg(
     device: &MlxDevice,
     policy: mlx_native::GgmlRoutingPolicy,
     mtp: bool,

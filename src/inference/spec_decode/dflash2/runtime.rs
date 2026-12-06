@@ -1,6 +1,6 @@
 //! Verified checkpoint ownership and bounded DFlash2 cycle execution.
 
-use std::{path::Path, sync::Mutex};
+use std::{path::Path, sync::{Arc, Mutex}};
 
 use sha2::{Digest, Sha256};
 
@@ -33,6 +33,10 @@ use mlx_native::{
 
 const GPU_TARGET_TOKENS_ENV: &str = "HF2Q_DFLASH2_GPU_TARGET_TOKENS";
 const PROPOSAL_REPETITION_ENV: &str = "HF2Q_DFLASH2_PROPOSAL_REPETITION";
+
+#[path = "lane_checkpoint.rs"]
+mod lane_checkpoint;
+pub(crate) use lane_checkpoint::DFlash2LaneCheckpoint;
 
 fn resolve_gpu_target_tokens(
     descriptor: &DFlash2CheckpointDescriptor,
@@ -118,7 +122,7 @@ impl DFlash2LaneBinding {
 /// A draft-context commit the GPU is executing
 /// ([`DFlash2Runtime::submit_target_context`]).
 pub(crate) struct SubmittedContextCommit {
-    encoder: CommandEncoder,
+    encoder: Arc<Mutex<CommandEncoder>>,
 }
 
 /// Every input of one draft command. Two drafts with equal inputs, issued
@@ -226,10 +230,23 @@ pub struct DFlash2Runtime {
     context_positions: Option<ContextPositions>,
 }
 
-/// `rope_positions` and `write_positions` of one context commit.
+/// Position copies and retained ownership of an asynchronous context producer.
+/// Keeping the producer here lets checkpoint operations check the exact command,
+/// not a later command on a queue whose encoders may overlap.
+#[derive(Default)]
 struct ContextPositions {
-    rope: MlxBuffer,
-    write: MlxBuffer,
+    copies: Option<(MlxBuffer, MlxBuffer)>,
+    submitted: Option<Arc<Mutex<CommandEncoder>>>,
+}
+
+impl SubmittedContextCommit {
+    fn wait(&self) -> Result<()> {
+        self.encoder
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DFlash2 context producer ownership mutex poisoned"))?
+            .wait_until_completed()
+            .context("commit DFlash2 target context")
+    }
 }
 
 impl DFlash2Runtime {
@@ -264,8 +281,14 @@ impl DFlash2Runtime {
             mul(2, config.num_hidden_layers)?, std::mem::size_of::<MlxBuffer>(),
         )?;
         let runtime_inline_bytes = std::mem::size_of::<Self>();
+        // One exact asynchronous context producer is shared with its external
+        // completion token. Reserve its Arc allocation even before first use.
+        let context_producer_owner_bytes = add(
+            std::mem::size_of::<Mutex<CommandEncoder>>(),
+            mul(2, std::mem::size_of::<usize>())?,
+        )?;
         let retained_bytes = add(
-            add(runtime_inline_bytes, config_heap_bytes)?,
+            add(add(runtime_inline_bytes, config_heap_bytes)?, context_producer_owner_bytes)?,
             add(
                 add(add(lane_state_bytes, lane_rewind_bytes)?, verify_budget_label_bytes)?,
                 add(weight_layer_array_bytes, workspace_ring_array_bytes)?,
@@ -936,9 +959,10 @@ impl DFlash2Runtime {
         registry: &mut KernelRegistry,
         retained_counts: &[u32],
     ) -> Result<SubmittedContextCommit> {
+        self.require_context_finalized()?;
         let mut encoder = self.encode_target_context(device, registry, retained_counts)?;
         encoder.commit();
-        Ok(SubmittedContextCommit { encoder })
+        Ok(self.retain_context_commit(encoder))
     }
 
     /// [`Self::submit_target_context`] for a step that commits the next
@@ -969,9 +993,11 @@ impl DFlash2Runtime {
         registry: &mut KernelRegistry,
         retained_counts: &[u32],
     ) -> Result<SubmittedContextCommit> {
+        self.require_context_finalized()?;
         self.settle_prefetch()?;
         self.stage_retained_counts(retained_counts)?;
-        if self.context_positions.is_none() {
+        let positions = self.context_positions.get_or_insert_with(ContextPositions::default);
+        if positions.copies.is_none() {
             let copy = |source: &MlxBuffer| {
                 device.alloc_buffer(
                     source.element_count() * std::mem::size_of::<u32>(),
@@ -979,19 +1005,15 @@ impl DFlash2Runtime {
                     vec![source.element_count()],
                 )
             };
-            self.context_positions = Some(ContextPositions {
-                rope: copy(&self.workspace.rope_positions)?,
-                write: copy(&self.workspace.write_positions)?,
-            });
+            positions.copies = Some((
+                copy(&self.workspace.rope_positions)?,
+                copy(&self.workspace.write_positions)?,
+            ));
         }
-        let positions = self.context_positions.as_mut().expect("allocated above");
-        positions
-            .rope
-            .as_mut_slice::<u32>()?
+        let (rope, write) = positions.copies.as_mut().expect("allocated above");
+        rope.as_mut_slice::<u32>()?
             .copy_from_slice(self.workspace.rope_positions.as_slice::<u32>()?);
-        positions
-            .write
-            .as_mut_slice::<u32>()?
+        write.as_mut_slice::<u32>()?
             .copy_from_slice(self.workspace.write_positions.as_slice::<u32>()?);
         let mut encoder = device
             .command_encoder()
@@ -1004,12 +1026,13 @@ impl DFlash2Runtime {
             &self.tensors,
             &self.workspace.retained_counts,
             &self.workspace,
-            &positions.rope,
-            &positions.write,
+            rope,
+            write,
         )?;
         encoder.commit();
+        let submitted = self.retain_context_commit(encoder);
         self.advance_lane_lengths(retained_counts)?;
-        Ok(SubmittedContextCommit { encoder })
+        Ok(submitted)
     }
 
     /// Wait for a submitted context commit itself (a wait on a later
@@ -1023,12 +1046,38 @@ impl DFlash2Runtime {
         retained_counts: &[u32],
         advance: bool,
     ) -> Result<()> {
-        submitted
-            .encoder
-            .wait_until_completed()
-            .context("commit DFlash2 target context")?;
+        ensure!(
+            self.context_positions.as_ref()
+                .and_then(|positions| positions.submitted.as_ref())
+                .is_some_and(|encoder| Arc::ptr_eq(encoder, &submitted.encoder)),
+            "DFlash2 context completion does not own the current producer"
+        );
+        submitted.wait()?;
+        self.context_positions.as_mut().expect("checked above").submitted = None;
         if advance {
             self.advance_lane_lengths(retained_counts)?;
+        }
+        Ok(())
+    }
+
+    fn retain_context_commit(&mut self, encoder: CommandEncoder) -> SubmittedContextCommit {
+        let encoder = Arc::new(Mutex::new(encoder));
+        self.context_positions.get_or_insert_with(ContextPositions::default).submitted =
+            Some(Arc::clone(&encoder));
+        SubmittedContextCommit { encoder }
+    }
+
+    /// Waiting does not commit acceptance: only finish_target_context knows
+    /// whether the submitted rows belong to a successful target transaction.
+    fn require_context_finalized(&self) -> Result<()> {
+        if let Some(encoder) = self.context_positions.as_ref()
+            .and_then(|positions| positions.submitted.as_ref())
+        {
+            encoder.lock()
+                .map_err(|_| anyhow::anyhow!("DFlash2 context producer ownership mutex poisoned"))?
+                .wait_until_completed()
+                .context("settle DFlash2 context producer before checkpoint")?;
+            bail!("DFlash2 context transaction must be finalized before checkpoint or submission");
         }
         Ok(())
     }

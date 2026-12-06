@@ -32,7 +32,7 @@ pub(super) fn changed_identity(fixture: &mut Fixture) -> Result<()> {
         "old graft identity was accepted after actual changed-bank splice");
     before.same(&super::live_ram::read(fixture, &lane.cache, SLOT)?, "graft identity Phase A mutated state")?;
     ensure!(restore_committed_anchor(&mut lane.cache, SLOT, &mut lane.store,
-        original.id, &fixture.supervisor).is_err(), "production restore accepted changed graft identity");
+        original.id, &fixture.supervisor, None).is_err(), "production restore accepted changed graft identity");
     before.same(&super::live_ram::read(fixture, &lane.cache, SLOT)?, "production changed-graft refusal mutated state")?;
     lane.cold()?;
     let mut twin = Lane::new(fixture)?;

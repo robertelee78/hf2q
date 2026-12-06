@@ -83,7 +83,8 @@ pub(super) fn run(fixture: &mut Fixture) -> Result<()> {
         };
         let recovering = trace::acquire::begin_step(StepWork::StateOnly)?;
         let recovery = recover_cancelled_prefix(&mut lane.cache, SLOT, request, &mut lane.store,
-            &mut lane.retained, &mut lane.spec, window == Window::BeforeCapture, &fixture.supervisor)?;
+            &mut lane.retained, &mut lane.spec, window == Window::BeforeCapture, &fixture.supervisor,
+            None, &mut Default::default())?;
         lane.cancel_admission()?;
         scope.publish(&lane.retained);
         trace::transaction(&lane.cache, SLOT)?;
@@ -115,7 +116,7 @@ pub(super) fn run(fixture: &mut Fixture) -> Result<()> {
     let request = begin_without_capture(fixture, &mut lane, &prompt, 0)?;
     let recovering = trace::acquire::begin_step(StepWork::StateOnly)?;
     let recovery = recover_cancelled_prefix(&mut lane.cache, SLOT, request, &mut lane.store,
-        &mut lane.retained, &mut lane.spec, true, &fixture.supervisor)?;
+        &mut lane.retained, &mut lane.spec, true, &fixture.supervisor, None, &mut Default::default())?;
     lane.cancel_admission()?;
     scope.publish(&lane.retained);
     trace::transaction(&lane.cache, SLOT)?;

@@ -933,7 +933,8 @@ fn run_qwen35_joint_group(
             }
             Err(error) if !supervisor.is_healthy() || is_fatal_command_buffer_error(&error) => {
                 let mut owned = lanes.into_iter();
-                let first = owned.next().expect("a joint step has at least one lane");
+                let mut first = owned.next().expect("a joint step has at least one lane");
+                first.state.emit_route_summary();
                 reinstall_lanes(slots, owned);
                 return Some(Qwen35FatalFailure {
                     handle: Some(first.handle),
