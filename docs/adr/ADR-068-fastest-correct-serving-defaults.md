@@ -1,7 +1,7 @@
 # ADR-068: Fastest correct automatic serving defaults
 
 - **Date:** 2026-12-04
-- **Status:** Accepted; v0.1.31 defaults, v0.1.32 corrective scope and v0.1.33 cached-decoder continuity; implementation and release evidence are separate
+- **Status:** Accepted; v0.1.31 defaults, v0.1.32 corrective scope, v0.1.33 cached-decoder continuity and ancestor-fork retention repair; implementation and release evidence are separate
 - **Decider:** Robert E. Lee (product owner), 2026-12-04
 - **Updated:** 2026-12-06
 - **Amends:** [ADR-067 D6](ADR-067-family-neutral-dflash2.md#d6-promotion), [ADR-063 C1 publication policy](../research/adr063-anchor-state-contract.md#publication-and-restore-protocol)
@@ -32,9 +32,8 @@ switches remain supported.
 This release repairs default selection and its proof. It does not add kernels,
 train drafters, add model families, change numerical tolerances or resume the
 broader optimization program. The seventeen carried-forward optimization stories
-and their epics are deferred beyond the v0.1.32 corrective release to v0.1.33;
-they are not prerequisites for these maintenance fixes and are not declared
-accepted by this release.
+and their epics are scheduled separately from these maintenance fixes. Their live
+milestone assignment does not make them prerequisites or declare them accepted.
 
 ### A: Compatible target recognition
 
@@ -280,6 +279,68 @@ deferred optimization stories are not.
 and truthful coverage boundaries, then close the milestone only from verified
 delivery. Retain any unresolved diagnostic failure without rescoring it.
 
+### H: Preserve a returning conversation across ancestor-restoring forks
+
+**Why:** background title, summary and tool-planning requests can branch from a
+stable prompt checkpoint rather than append the complete live answer. Sharing
+assistant-cue tokens beyond that checkpoint does not establish that the request
+is the original conversation's next turn. Misclassifying such a branch can
+overwrite both the live conversation and its only reusable checkpoint.
+
+**Outcome:** after a successful or cancelled ancestor-restoring branch, the
+original conversation retains an eligible cached ancestor and its applicable
+decoder. A background branch MUST NOT turn the next foreground turn into a full
+cold prefill merely because both requests share part of the generation cue.
+
+**Design:** classify displacement from actual token-prefix relationships, not
+request titles, shared assistant headers or presumed request ownership. Before
+rewinding and publishing a divergent descendant, retain the displaced resumable
+ledger in the existing bounded spill store. If that copy cannot be admitted,
+protect the existing common committed ancestor through the request-owned
+discard-only capture/publication lifecycle instead. Budget refusal is not a
+worker error that resets the state being protected. Carry that publication
+decision through bounded and fallback capture, seed completion, ordinary
+completion and cancellation. A true live extension that replays from an older
+paired checkpoint must also preserve its usable parent. Normal checkpoint
+advancement remains available when the displaced ledger was retained.
+
+Keep K1 plus pending, existing spill limits, paired target/drafter provenance,
+atomic restoration, ownership accounting and conversation isolation. Do not
+detect a particular client's title prompt, disable auxiliary requests, increase
+depth or quotas, weaken validation, change sampling or alter model arithmetic.
+Preserve the other family's deliberate interpretation of the shared spill plan.
+
+**Acceptance:** original-main → ancestor-fork → original-main retains positive
+prefix reuse and the same eligible decoder when divergence occurs at the stable
+boundary, inside the generation cue or after the cue but before the live tail
+ends. Cover admitted spills and zero/undersized spill budgets, successful seed
+and ordinary completion, cancellation and paired replay from a target-only
+tail. Full-live extensions and unrelated replacement keep their intended
+behavior; no pending-owner leak or uncharged checkpoint is introduced.
+
+**Validation:** exercise production reclaim, capture and settlement with bounded
+native fixtures, then a real HTTP main/fork/return consumer including the
+reported long-prefix shape. Record the actual rendered-prefix relationship,
+cached tokens, request-local decoder work and ownership/resource receipts.
+Saved client usage alone is not proof of the request's exact token LCP.
+Independently approve the design and accept the source-bound repair before merge.
+
+### I: Publish the ancestor-fork retention repair
+
+**Outcome:** publish the independently accepted H repair in the next corrective
+patch release, v0.1.34, without declaring deferred optimization work delivered.
+
+**Acceptance:** H is integrated before publication. Apply C/G's normal exact-source
+CI, signed/notarized artifact, real registry and standalone consumer, website,
+update/rollback and actual data-preservation boundaries. Renew the main/fork/return
+proof on the exact released artifact, including the ancestor-restoring branch
+shape rather than only the previously qualified full-live append.
+
+**Validation:** independently review the exact source/artifact/consumer join and
+actual restored-turn decoder and cache evidence. Close only through verified
+native release delivery. Earlier releases and failed diagnostics remain
+historical; unrelated unfinished work remains open and is not acceptance evidence.
+
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
@@ -300,6 +361,12 @@ Their scope is restored-turn decoder continuity, not the deferred optimization
 program. The operator's 2026-12-06 clarification requires the same eligible fast
 path on cache hits where possible; technical design approval and runtime proof
 remain separate from that product authorization.
+
+H is a separate corrective merge boundary for ancestor-restoring branches that
+the full-live append proof did not exercise. I depends on accepted H integration
+and owns v0.1.34 publication. The operator's standing maintenance authorization
+covers repairing the reported returning-turn miss, not widening the optimization
+campaign or waiving independent design, consumer or release evidence.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own
