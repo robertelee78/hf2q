@@ -13670,7 +13670,8 @@ mod tests {
             assert_eq!(hydrated.k, ROWS);
             fresh.restore_partial(&hydrated.dense_kvs[0], hydrated.k).unwrap();
             assert_eq!(fresh.full_attn_capacity(), 65536);
-            assert!(fresh.spill_slot(SlotId(0)).unwrap() == source.spill_slot(SlotId(0)).unwrap(),
+            assert!(fresh.spill_slot(SlotId(0)).unwrap()
+                .observable_state_eq(&source.spill_slot(SlotId(0)).unwrap()),
                 "actual decoded and restored F32/TQ/MTP prefix bytes must survive hydration");
             loaded.hydrate_lcp_registry_from_disk(&fresh, &device);
             assert_eq!(loaded.lcp_hydrated_for_cfg.len(), 1);

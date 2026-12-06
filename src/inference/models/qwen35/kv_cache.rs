@@ -13251,7 +13251,8 @@ mod tests {
                 control.splice_graft_for_slot(SlotId(0), &boundary).unwrap();
                 assert_eq!(growing.full_attn_capacity(), 16385);
                 for slot in 0..4 {
-                    assert!(growing.spill_slot(SlotId(slot)).unwrap() == control.spill_slot(SlotId(slot)).unwrap());
+                    assert!(growing.spill_slot(SlotId(slot)).unwrap()
+                        .observable_state_eq(&control.spill_slot(SlotId(slot)).unwrap()));
                 }
             }
         }

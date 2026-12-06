@@ -336,6 +336,7 @@ impl HybridKvCache {
     }
 
     /// Host bytes [`Self::spill_slot`] would copy for `slot`, without copying.
+    #[cfg(test)]
     pub(crate) fn slot_spill_bytes(&self, slot: SlotId) -> Result<usize> {
         self.slot_spill_bytes_with_anchors(slot, std::iter::empty())
     }
@@ -371,6 +372,7 @@ impl HybridKvCache {
 
     /// Copy `slot`'s complete observable state to host memory. The cache is
     /// not modified.
+    #[cfg(test)]
     pub(crate) fn spill_slot(&self, slot: SlotId) -> Result<HybridKvSlotSpill> {
         self.spill_slot_with_anchors(slot, std::iter::empty())
     }
@@ -438,6 +440,7 @@ impl HybridKvCache {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_slot_spill(
         &mut self, slot: SlotId, spill: &HybridKvSlotSpill,
     ) -> Result<()> {

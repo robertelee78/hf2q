@@ -357,7 +357,8 @@ fn demand_backing_boundary_forward_and_mtp_match_prematerialized_control() {
             assert_eq!(run(&mut growing), run(&mut control), "operation={operation}, TQ={tq}");
             assert_eq!(growing.full_attn_capacity(), 16385);
             for slot in 0..4 {
-                assert!(growing.spill_slot(SlotId(slot)).unwrap() == control.spill_slot(SlotId(slot)).unwrap(),
+                assert!(growing.spill_slot(SlotId(slot)).unwrap()
+                    .observable_state_eq(&control.spill_slot(SlotId(slot)).unwrap()),
                     "all cursor-visible cache bytes must match: operation={operation}, TQ={tq}, slot={slot}");
             }
         }
