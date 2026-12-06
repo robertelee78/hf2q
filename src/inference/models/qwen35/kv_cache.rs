@@ -2240,9 +2240,7 @@ impl HybridKvCache {
         }
 
         Ok(HybridKvCache {
-            lineage_id: NEXT_CACHE_LINEAGE.try_update(
-                Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1),
-            ).expect("Qwen cache lineage overflow"),
+            lineage_id: NEXT_CACHE_LINEAGE.fetch_add(1, Ordering::Relaxed),
             full_attn,
             mtp_slot,
             linear_attn,
