@@ -160,6 +160,7 @@ pub mod routing_policy;
 pub mod spec_decode;
 pub mod tokenizer;
 pub(crate) mod verify_attn_tile;
+pub(crate) mod verifier_output_memory;
 #[cfg(test)]
 mod verify_attn_tile_tests;
 #[cfg(test)]

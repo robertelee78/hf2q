@@ -961,7 +961,6 @@ fn the_profile_is_applied_switch_by_switch_to_storage_it_does_not_admit() {
     assert!(selection.routes.is_one(switch("HF2Q_DFLASH2_DRAFT_AF4_G64")));
     let memory = selection.memory.expect("selected route has an admission bound");
     assert_eq!(memory.plane_bytes, 0);
-    assert_eq!(memory.scratch_bytes, 0);
     let partial_bound = route_upper_bound(&mixed, &env(&[]), &|_| None);
     assert!(partial_bound < u64::MAX, "a refused full profile cannot poison its selectable fallback");
     assert!(partial_bound >= selection.commitment.drafter_bytes);
@@ -1119,7 +1118,6 @@ fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
             assert!(audit.contains(MEMORY_REFUSAL), "{audit}");
             let memory = required.memory.expect("required drafter remains accounted");
             assert_eq!(memory.plane_bytes, 0);
-            assert_eq!(memory.scratch_bytes, 0);
         }
         assert!(required.routes.withheld_audit().contains(reason));
         let [warning] = required.warnings.as_slice() else {
@@ -1191,7 +1189,6 @@ fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
             assert!(audit.contains(MEMORY_REFUSAL), "{audit}");
             let memory = required.memory.expect("forced drafter remains accounted");
             assert_eq!(memory.plane_bytes, 0);
-            assert_eq!(memory.scratch_bytes, 0);
         }
         let [warning] = required.warnings.as_slice() else {
             panic!("one cost warning, got {:?}", required.warnings);
@@ -1765,7 +1762,8 @@ fn a_load_takes_only_what_is_available_now_and_not_already_promised() {
     // profile fits; the load does not get bytes nobody has.
     let facts = qwen38();
     let (full_drafter, planes, scratch) = profile_memory(&facts, &[], false);
-    let (plain_drafter, plain_planes, plain_scratch) = profile_memory(&facts, &[], true);
+    let (plain_drafter, plain_planes, plain_scratch) =
+        profile_memory(&facts, &[("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "0")], true);
     let drafter = plain_drafter.total(plain_planes, plain_scratch);
     let full_route = full_drafter.total(planes, scratch);
     let decide_with = |available: u64| {
@@ -1796,13 +1794,13 @@ fn a_load_takes_only_what_is_available_now_and_not_already_promised() {
         back.published()["memory"]["present_headroom_bytes"],
         full_route
     );
-    // One byte less is available: the planes are withheld, the drafter is
-    // kept.
+    // One byte less keeps the same kernels and uses fresh verifier outputs.
     let lagging = decide_with(claims + full_route - 1);
     assert!(lagging.selected());
     assert_eq!(lagging.profile_label(), "partial");
-    assert_eq!(lagging.commitment.plane_bytes, 0);
-    assert_eq!(lagging.commitment.scratch_bytes, 0);
+    assert_eq!(lagging.commitment.plane_bytes, planes);
+    assert!(!lagging.routes.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")));
+    assert_eq!(lagging.commitment.scratch_bytes, prefill_and_mtp_scratch_bytes(&facts, &lagging.routes));
     // Not even the drafter is available: the prior route.
     let none = decide_with(claims + drafter - 1);
     assert_prior_route(&none, &[]);
@@ -1812,10 +1810,15 @@ fn a_load_takes_only_what_is_available_now_and_not_already_promised() {
 fn insufficient_memory_drops_the_planes_then_the_drafter() {
     let facts = qwen38();
     let (full_drafter, planes, scratch) = profile_memory(&facts, &[], false);
-    let (plain_drafter, plain_planes, plain_scratch) = profile_memory(&facts, &[], true);
-    let drafter = plain_drafter.total(plain_planes, plain_scratch);
+    let (plain_drafter, _, plain_scratch) = profile_memory(&facts, &[], true);
     let full_charge = full_drafter.charge(scratch);
     let full_bytes = full_drafter.total(planes, scratch);
+    let (fresh_full_drafter, fresh_planes, fresh_scratch) =
+        profile_memory(&facts, &[("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "0")], false);
+    let full_fresh_bytes = fresh_full_drafter.total(fresh_planes, fresh_scratch);
+    let (fresh_plain_drafter, fresh_plain_planes, fresh_plain_scratch) =
+        profile_memory(&facts, &[("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "0")], true);
+    let minimum_drafter = fresh_plain_drafter.total(fresh_plain_planes, fresh_plain_scratch);
     let decide_on = |headroom: u64, pairs: &[(&str, &str)]| {
         decide(
             &facts,
@@ -1856,9 +1859,9 @@ fn insufficient_memory_drops_the_planes_then_the_drafter() {
         }
     );
 
-    // One byte short: DFlash2 stays, every plane-carrying profile row goes,
-    // and so does a row that cannot run without one of them.
-    let dropped = decide_on(full_bytes - 1, &[]).expect("drafter fits");
+    // Below even the fresh full profile, DFlash2 stays and plane-carrying
+    // profile rows go, together with rows that require them.
+    let dropped = decide_on(full_fresh_bytes - 1, &[]).expect("drafter fits");
     assert!(dropped.selected());
     assert_eq!(dropped.profile_label(), "partial");
     for row in SWITCHES {
@@ -1888,7 +1891,10 @@ fn insufficient_memory_drops_the_planes_then_the_drafter() {
 
     // An explicit plane switch is the operator's: it is never dropped, and
     // its planes count against the drafter.
-    let forced: &[(&str, &str)] = &[("HF2Q_REPACKED_GGUF_M32", "1")];
+    let forced: &[(&str, &str)] = &[
+        ("HF2Q_REPACKED_GGUF_M32", "1"),
+        ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "0"),
+    ];
     let (forced_drafter, ffn, forced_scratch) = profile_memory(&facts, forced, true);
     let forced_bytes = forced_drafter.total(ffn, forced_scratch);
     let kept = decide_on(forced_bytes, forced).expect("drafter and forced planes fit");
@@ -1898,7 +1904,7 @@ fn insufficient_memory_drops_the_planes_then_the_drafter() {
     assert_prior_route(&decide_on(forced_bytes - 1, forced).expect("auto"), forced);
 
     // The drafter alone does not fit: auto keeps the prior route.
-    let none = decide_on(drafter - 1, &[]).expect("auto never fails");
+    let none = decide_on(minimum_drafter - 1, &[]).expect("auto never fails");
     assert_prior_route(&none, &[]);
     assert!(
         none.reason.contains("does not fit in memory"),
@@ -1907,7 +1913,7 @@ fn insufficient_memory_drops_the_planes_then_the_drafter() {
     );
     assert_eq!(none.commitment.total(), facts.model_file_bytes + 4 * GIB);
     // Required keeps the drafter, without the planes, and says so.
-    let required = decide_on(drafter - 1, &[(DFLASH2_ENV, "1")]).expect("required");
+    let required = decide_on(minimum_drafter - 1, &[(DFLASH2_ENV, "1")]).expect("required");
     assert!(required.selected());
     assert!(required.routes.any_withheld());
     assert!(required.warnings.iter().any(|w| w.contains("does not fit")));
@@ -2135,7 +2141,7 @@ fn separate_prepared_heads_are_counted_unless_the_model_shares_one() {
         other
     );
 
-    // At the memory boundary the second head decides, both ways.
+    // The second head remains part of the full-profile commitment.
     let decide_on = |headroom: u64, pairs: &[(&str, &str)]| {
         decide(
             &facts,
@@ -2153,12 +2159,6 @@ fn separate_prepared_heads_are_counted_unless_the_model_shares_one() {
     let both_heads = decide_on(one_head + head, unshared);
     assert!(!both_heads.routes.any_withheld());
     assert_eq!(both_heads.commitment.plane_bytes, other + 2 * head);
-    assert_eq!(
-        decide_on(one_head + head - 1, unshared)
-            .commitment
-            .plane_bytes,
-        0
-    );
 }
 
 #[test]
@@ -2328,6 +2328,10 @@ fn a_compatible_external_q8_target_publishes_its_partial_profile_without_leaking
     assert_eq!(published["profile"], "partial");
     assert_eq!(published["memory"]["prepared_plane_bytes"], 0);
     assert!(q8.commitment.drafter_bytes > 0);
+    assert_eq!(q8.commitment.scratch_bytes,
+        crate::inference::models::qwen35::verifier_output_memory::retained_bytes(
+            facts.qwen_config.as_ref().unwrap(),
+        ), "Q8's partial kernel profile still retains the independent output pool");
     for name in ["HF2Q_REPACKED_GGUF_M32", "HF2Q_QWEN_PREFILL_PREPARED"] {
         let row = &published["switches"][name];
         assert_eq!(row["source"], "withheld", "{name}");
@@ -2346,6 +2350,7 @@ fn a_compatible_external_q8_target_publishes_its_partial_profile_without_leaking
         "HF2Q_DFLASH2_DRAFT_STAGED",
         "HF2Q_DFLASH2_GPU_TARGET_TOKENS",
         "HF2Q_QWEN_VERIFY_ATTN_TILE",
+        "HF2Q_QWEN_JOINT_POOLED_OUTPUTS",
     ] {
         assert_eq!(published["switches"][name]["value"], "1", "{name}");
     }
@@ -2795,4 +2800,154 @@ fn mtp_shared_weights_do_not_displace_the_full_target_profile() {
             "the full canonical/MTP phase peak cannot fit one byte short"
         );
     }
+}
+
+#[test]
+fn verifier_pool_admission_keeps_kernels_and_publishes_the_exact_retained_charge() {
+    let facts = qwen38();
+    let pooled = decided(&facts, &[], &Store::cached()).expect("pooled profile");
+    let off = [("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "off")];
+    let fresh = decided(&facts, &off, &Store::cached()).expect("fresh profile");
+    let pool = switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS");
+    let retained = crate::inference::models::qwen35::verifier_output_memory::retained_bytes(
+        facts.qwen_config.as_ref().unwrap(),
+    );
+    assert!(retained > 0 && retained < u64::MAX);
+    assert_eq!(pooled.commitment.scratch_bytes,
+        fresh.commitment.scratch_bytes.checked_add(retained).unwrap());
+    assert_eq!(fresh.commitment.scratch_bytes,
+        prefill_and_mtp_scratch_bytes(&facts, &fresh.routes));
+    let required = route_required_bytes(
+        &facts, ROOMY, &pooled.routes,
+        Some(DrafterMemoryBound::required(&QWEN38_DFLASH2, &facts, &pooled.routes).unwrap()),
+    );
+    let fresh_required = route_required_bytes(
+        &facts, ROOMY, &fresh.routes,
+        Some(DrafterMemoryBound::required(&QWEN38_DFLASH2, &facts, &fresh.routes).unwrap()),
+    );
+    assert!(
+        required > fresh_required,
+        "this boundary must exercise retained-run capacity, not a larger drafter-load peak"
+    );
+    let resident = 3 * GIB;
+    let exact_host = host_with_headroom(&facts, required, resident);
+    let exact = decide(&facts, exact_host, &env(&[]), &Store::cached(), &|_| None)
+        .expect("exact pooled threshold");
+    assert!(exact.selected() && exact.routes.is_on(pool));
+    assert_eq!(exact.commitment.scratch_bytes, pooled.commitment.scratch_bytes);
+    for short_host in [
+        HostFacts { available_bytes: exact_host.available_bytes - 1, ..exact_host },
+        HostFacts { physical_bytes: exact_host.physical_bytes - 1, ..exact_host },
+    ] {
+        let short = decide(&facts, short_host, &env(&[]), &Store::cached(), &|_| None)
+            .expect("fresh outputs retain DFlash");
+        assert!(short.selected());
+        assert!(!short.routes.is_on(pool));
+        assert_eq!(short.commitment.scratch_bytes, fresh.commitment.scratch_bytes);
+        assert_eq!(short.commitment.plane_bytes, pooled.commitment.plane_bytes);
+        for row in SWITCHES.iter().filter(|row| row.name != "HF2Q_QWEN_JOINT_POOLED_OUTPUTS") {
+            assert_eq!(short.routes.value(switch(row.name)), pooled.routes.value(switch(row.name)),
+                "fresh fallback must not reset {}", row.name);
+        }
+        let published = short.published();
+        assert_eq!(published["switches"]["HF2Q_QWEN_JOINT_POOLED_OUTPUTS"]["source"], "withheld");
+        assert_eq!(published["switches"]["HF2Q_QWEN_JOINT_POOLED_OUTPUTS"]["withheld"],
+            OUTPUT_MEMORY_REFUSAL);
+        assert_eq!(published["memory"]["scratch_bytes"], fresh.commitment.scratch_bytes);
+        assert_eq!(published["memory"]["startup_peak_bytes"], short.commitment.total());
+    }
+}
+
+#[test]
+fn verifier_pool_unknown_bound_uses_fresh_outputs_without_withdrawing_the_drafter() {
+    let mut facts = qwen38();
+    facts.qwen_config = None;
+    let pairs = [
+        ("HF2Q_QWEN_PREFILL_PREPARED", "0"),
+        ("HF2Q_QWEN_PREFILL_JOINT", "0"),
+        ("HF2Q_QWEN_PREFILL_FOLD_CUE", "0"),
+        ("HF2Q_QWEN_PREFILL_WAIT_LAYERS", "1"),
+    ];
+    let requested = ResolvedRoutes::resolve(Some(RouteProfile::Qwen38), &|_| None, &env(&pairs));
+    assert_eq!(route_scratch_bytes(&facts, &requested), u64::MAX);
+    for policy in ["", "1"] {
+        let mut settings = pairs.to_vec();
+        settings.push((DFLASH2_ENV, policy));
+        let fresh = decided(&facts, &settings, &Store::cached()).expect("unknown optional owner");
+        assert!(fresh.selected());
+        assert!(!fresh.routes.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")));
+        assert_eq!(fresh.commitment.scratch_bytes, 0);
+        assert!(fresh.routes.withheld_audit().contains(OUTPUT_BOUND_REFUSAL));
+        assert!(fresh.routes.is_on(switch("HF2Q_REPACKED_GGUF_M32")));
+        let bound = route_upper_bound(&facts, &env(&settings), &|_| None);
+        let drafter = DrafterMemoryBound::required(&QWEN38_DFLASH2, &facts, &fresh.routes).unwrap();
+        let selected = route_required_bytes(&facts, ROOMY, &fresh.routes, Some(drafter));
+        assert!(bound >= selected && bound < u64::MAX,
+            "hot-swap admission must cover the finite fresh candidate, not merely the prior route");
+    }
+    let mut forced = pairs.to_vec();
+    forced.push(("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "on"));
+    assert_eq!(route_upper_bound(&facts, &env(&forced), &|_| None), u64::MAX,
+        "unknown explicit retained ownership cannot be waived");
+    forced.push((DFLASH2_ENV, "1"));
+    let required = decided(&facts, &forced, &Store::cached()).expect("explicit commitment semantics");
+    assert!(required.selected());
+    assert!(required.routes.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")));
+    assert_eq!(required.commitment.scratch_bytes, u64::MAX);
+}
+
+#[test]
+fn verifier_pool_overrides_are_model_local_and_do_not_promote_plain_or_mtp_defaults() {
+    let facts = qwen38();
+    let pool = switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS");
+    for value in ["0", "off", " FALSE ", "invalid"] {
+        let selection = decided(&facts, &[("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", value)],
+            &Store::cached()).expect("explicit fresh outputs");
+        assert!(selection.selected());
+        assert!(!selection.routes.is_on(pool));
+        assert_eq!(selection.routes.source(pool), SwitchSource::Env);
+        assert_eq!(selection.commitment.scratch_bytes,
+            prefill_and_mtp_scratch_bytes(&facts, &selection.routes));
+    }
+    let forced = [("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", " TRUE "), (DFLASH2_ENV, "1")];
+    let required = decide(&facts, host_with_headroom(&facts, 0, 0), &env(&forced),
+        &Store::cached(), &|_| None).expect("explicit ON is not withheld");
+    let auto_on = decide(&facts, host_with_headroom(&facts, 0, 0),
+        &env(&[("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "on")]),
+        &Store::cached(), &|_| None).expect("auto cannot waive explicit ON");
+    assert!(!auto_on.selected());
+    assert!(auto_on.routes.is_on(pool));
+    assert_eq!(auto_on.routes.source(pool), SwitchSource::Env);
+    assert!(auto_on.commitment.scratch_bytes > 0);
+    assert!(required.selected() && required.routes.is_on(pool));
+    assert_eq!(required.routes.source(pool), SwitchSource::Env);
+    assert!(required.commitment.scratch_bytes > 0);
+
+    let pooled = decided(&facts, &[], &Store::cached()).unwrap();
+    let kill = decided(&facts, &[(DFLASH2_ENV, "0")], &Untouched).unwrap();
+    assert!(!kill.routes.is_on(pool));
+    assert_eq!(kill.commitment.scratch_bytes, 0);
+    let mut other = qwen38();
+    other.architecture = "gemma4".to_owned();
+    other.qwen_config = None;
+    let other = decided(&other, &[], &Untouched).unwrap();
+    assert!(!other.selected() && !other.routes.is_on(pool));
+    assert_eq!(other.commitment.scratch_bytes, 0);
+    let mut mtp_facts = qwen38();
+    mtp_facts.qwen_config.as_mut().unwrap().mtp_num_hidden_layers = 1;
+    let mtp = decided(&mtp_facts, &[(DFLASH2_ENV, "0")], &Untouched).unwrap();
+    assert!(!mtp.routes.is_on(pool));
+    assert_eq!(mtp.commitment.scratch_bytes, prefill_and_mtp_scratch_bytes(&mtp_facts, &mtp.routes));
+    let _pooled = route_profile::bind(Arc::clone(&pooled.routes));
+    assert!(route_profile::is_on(pool));
+    {
+        let _kill = route_profile::bind(Arc::clone(&kill.routes));
+        assert!(!route_profile::is_on(pool));
+        {
+            let _other = route_profile::bind(Arc::clone(&other.routes));
+            assert!(!route_profile::is_on(pool));
+        }
+        assert!(!route_profile::is_on(pool));
+    }
+    assert!(route_profile::is_on(pool), "the model binding is restored");
 }

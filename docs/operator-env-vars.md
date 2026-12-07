@@ -192,6 +192,7 @@ is, and `HF2Q_DFLASH2=0` turns the whole bundle off.
 | `HF2Q_QWEN_VERIFY_ATTN_TILE` | `1` | `1` | | none |
 | `HF2Q_QWEN_VERIFY_MIXER_FUSED` | `1` | `1` | | none |
 | `HF2Q_QWEN_VERIFY_REPLAY_REUSE` | `1` | `1` | | none |
+| `HF2Q_QWEN_JOINT_POOLED_OUTPUTS` | `1` | `1` | retained-output memory admission | none |
 | `HF2Q_QWEN_PREFILL_PREPARED` | `1` | `1` | | dense FFN, projections |
 | `HF2Q_QWEN_PREFILL_FOLD_CUE` | `1` | `1` | `HF2Q_QWEN_PREFILL_PREPARED` | none |
 | `HF2Q_QWEN_PREFILL_JOINT` | `1` | `1` | `HF2Q_QWEN_PREFILL_PREPARED` | none |
@@ -200,6 +201,15 @@ is, and `HF2Q_DFLASH2=0` turns the whole bundle off.
 | `HF2Q_QWEN_MOE_BATCHED` | unset | `1` | | none |
 | `HF2Q_QWEN_MOE_STAGED_M8` | unset | `1` | `HF2Q_QWEN_MOE_BATCHED` | routed expert stacks |
 | `HF2Q_QWEN_MOE_LIVE_TILES` | unset | `1` | `HF2Q_QWEN_MOE_STAGED_M8` | shared expert |
+
+Verifier output reuse keeps the same DFlash2 kernels and sampling, but reuses
+temporary layer outputs instead of repeatedly allocating them. It defaults on
+only for an admitted DFlash2 profile. Its additional retained bucket capacity
+is added to the prefill/MTP memory envelope. If it cannot be bounded or does
+not fit, the profile keeps DFlash2 and the same kernels with fresh outputs;
+the runtime switch reports the withholding reason. `HF2Q_QWEN_JOINT_POOLED_OUTPUTS=0`
+also selects fresh outputs. An explicit `1` retains its existing opt-in effect
+on ordinary joint/MTP execution; their unset defaults do not change.
 
 Publication requires the combined profile to pass the ADR-063/ADR-067 release
 gates. The proposal-repetition route biases only the draft against the target
@@ -263,7 +273,7 @@ budget   = physical memory      - charged engines - model file bytes - KV budget
 headroom = the smaller of present and budget
 planes       = deduplicated native prepared-layout bytes for every resolved switch,
                including required padding/partials and unshared head copies
-scratch      = the additional shared-pool and route-transient lifetime envelope
+scratch      = prefill/MTP lifetime envelope + additional verifier-output retained capacity
 drafter_run  = format-specific retained weights, workspaces and bounded runtime payloads
 drafter_load = the checked serial-upload/load peak, including the checkpoint mapping
 drafter      = max(drafter_run, max(0, drafter_load - scratch))
@@ -285,6 +295,11 @@ The checkpoint mapping extent is conservatively charged during load; it is
 not presented as a measured resident-set size. Unclosed driver/allocator and
 metadata owners are disclosed, not silently assigned zero or treated as
 physical-memory proof.
+
+The verifier-output bound counts power-of-two buffer buckets across supported
+packed widths and the complete layer chain. It is requested retained capacity,
+not measured residency or a physical/lifetime high-water mark, and does not
+claim to close every owner of the legacy decode pool.
 
 What is available now is still owed to everything that has been promised
 memory and has not taken it: the incoming model's file and KV budget, and

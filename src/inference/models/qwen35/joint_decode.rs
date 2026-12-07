@@ -1377,15 +1377,17 @@ impl Qwen35Model {
 }
 
 #[cfg(test)]
+#[path = "joint_decode_pooled_output_tests.rs"]
+mod pooled_output_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::inference::models::qwen35::gpu_delta_net::apply_proj_with_ggml_type;
     use crate::inference::models::qwen35::gpu_ffn::{
         build_dense_ffn_layer_gpu_q_into, DenseFfnWeightsGpuQ,
     };
-    use crate::inference::models::qwen35::gpu_full_attn::{
-        apply_linear_projection_f32_pooled_with_ggml_type, upload_f32,
-    };
+    use crate::inference::models::qwen35::gpu_full_attn::upload_f32;
     use crate::inference::models::qwen35::joint_decode_core::project_rows;
     use crate::inference::models::qwen35::joint_decode_test_support::{
         bits, random_f32, synthetic_blocks,
@@ -1724,77 +1726,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Pooled step outputs (Class A): the packed shared-weights dense FFN
-    /// and an attention-style projection give the same bytes with and
-    /// without [`decode_pool::StepPooledOutputs`].
-    #[test]
-    fn step_pooled_outputs_keep_packed_ffn_and_projection_bitwise() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match MlxDevice::new() {
-            Ok(device) => device,
-            Err(_) => return,
-        };
-        let mut registry = KernelRegistry::new();
-        let (hidden, intermediate) = (512_u32, 1024_u32);
-        let h = hidden as usize;
-        let m = 4_usize;
-        let mut seed = 0x51A7_0005_u32;
-        let weights = DenseFfnWeightsGpuQ {
-            gate_q: synthetic_blocks(&device, GgmlType::Q4_K, intermediate, hidden, &mut seed),
-            up_q: synthetic_blocks(&device, GgmlType::Q4_K, intermediate, hidden, &mut seed),
-            down_q: synthetic_blocks(&device, GgmlType::Q6_K, hidden, intermediate, &mut seed),
-            ggml_type_gate_up: GgmlType::Q4_K,
-            ggml_type_down: GgmlType::Q6_K,
-            intermediate_size: intermediate,
-            hidden_size: hidden,
-            repacked_m32: Default::default(),
-        };
-        let projection = synthetic_blocks(&device, GgmlType::Q4_K, 256, hidden, &mut seed);
-        let x = upload_f32(&random_f32(&mut seed, m * h), &device)
-            .expect("upload x")
-            .with_shape(vec![m, h])
-            .expect("shape x");
-        let residual = upload_f32(&random_f32(&mut seed, m * h), &device)
-            .expect("upload residual")
-            .with_shape(vec![m, h])
-            .expect("shape residual");
-        decode_pool::checked_reset_decode_pool().expect("reset pool");
-        let mut enc = device.command_encoder().expect("encoder");
-        let mut run = |enc: &mut CommandEncoder, pooled: bool| {
-            let _scope = decode_pool::StepPooledOutputs::enter(pooled);
-            let ffn = build_dense_ffn_layer_gpu_q_into_with_gate_up(
-                enc,
-                &device,
-                &mut registry,
-                &x,
-                &weights,
-                Some(&residual),
-                DenseGateUpDispatch::Separate,
-            )
-            .expect("dense FFN");
-            let proj = apply_linear_projection_f32_pooled_with_ggml_type(
-                enc,
-                &mut registry,
-                &device,
-                &x,
-                &projection,
-                GgmlType::Q4_K,
-                m as u32,
-                hidden,
-                256,
-            )
-            .expect("projection");
-            (ffn, proj)
-        };
-        let (fresh_ffn, fresh_proj) = run(&mut enc, false);
-        let (pooled_ffn, pooled_proj) = run(&mut enc, true);
-        enc.commit_and_wait_labeled("test.qwen.joint.pooled_outputs")
-            .expect("complete pooled outputs");
-        assert_eq!(bits(&fresh_ffn, m * h), bits(&pooled_ffn, m * h));
-        assert_eq!(bits(&fresh_proj, m * 256), bits(&pooled_proj, m * 256));
-        decode_pool::checked_reset_decode_pool().expect("reset pool");
     }
 
     #[test]
