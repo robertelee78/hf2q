@@ -1,17 +1,18 @@
 //! Per-step execution choices of a Qwen joint decode step and their
 //! switches.
 //!
-//! The serving worker parses the switches once at start
-//! (`qwen35_joint_decode_config`); `forward_gpu_decode_joint_with_options`
-//! takes the options explicitly, so one process can run several (the Q1
-//! trace).
+//! The ordinary joint worker parses its switches once at start
+//! (`qwen35_joint_decode_config`); DFlash2 uses its admitted model-bound
+//! profile. `forward_gpu_decode_joint_with_options` takes choices explicitly,
+//! so one process can run several (the Q1 trace).
 
 use super::joint_projection::JointProjectionKernel;
 
 /// Switch for [`JointStepOptions::pooled_outputs`]: `1`/`on`/`true` takes the
-/// joint layer chain's multi-row outputs from the decode pool
-/// ([`super::decode_pool::StepPooledOutputs`]); unset, blank or
-/// `0`/`off`/`false` keeps fresh device allocations. Either mode.
+/// layer chain's multi-row outputs from the decode pool
+/// ([`super::decode_pool::StepPooledOutputs`]); `0`/`off`/`false` keeps fresh
+/// allocations. Unset defaults on only for an admitted DFlash2 profile;
+/// ordinary joint/MTP retains its fresh-output default in either mode.
 pub(crate) const QWEN_JOINT_POOLED_OUTPUTS_ENV: &str = "HF2Q_QWEN_JOINT_POOLED_OUTPUTS";
 
 /// Production kill switch for the combined joint MTP candidate. Dense Qwen

@@ -1203,10 +1203,10 @@ fn prefill_content_rows(facts: &TargetFacts) -> Option<usize> {
 /// The one place a route's retained scratch enters memory admission: the
 /// memory rule, the commitment, the pool's charge and the published
 /// decision carry what this returns, with or without a drafter. It takes the
-/// resolved routes as a whole, not one switch at a time, because routes can
-/// share a pool: their scratch is then one figure, not a sum. A bound that
-/// grows with a slot's KV cache takes the cache's capacity
-/// ([`TargetFacts::kv_rows`]) and the slot count ([`TargetFacts::slots`]),
+/// resolved routes as a whole: the prefill/MTP envelope shares some pools,
+/// whereas StepPooledOutputs is a distinct retained owner added to that
+/// complete envelope. A bound that grows with a slot's KV cache takes the
+/// cache's capacity ([`TargetFacts::kv_rows`]) and slot count ([`TargetFacts::slots`]),
 /// never the rows in use. Charge the maximum legal ordinary-solo, folded-solo
 /// and aggregate-joint lifetime with one prior-route TLS high-water. The solo
 /// scheduler may append its bounded cue beyond the worker's content quantum;
@@ -1215,6 +1215,16 @@ pub(crate) fn route_scratch_bytes(facts: &TargetFacts, routes: &ResolvedRoutes) 
     if !matches!(facts.architecture.as_str(), "qwen35" | "qwen35moe") {
         return 0;
     }
+    let existing = prefill_and_mtp_scratch_bytes(facts, routes);
+    if existing == u64::MAX || !routes.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")) {
+        return existing;
+    }
+    let retained = facts.qwen_config.as_ref().map_or(u64::MAX,
+        crate::inference::models::qwen35::verifier_output_memory::retained_bytes);
+    existing.saturating_add(retained)
+}
+
+fn prefill_and_mtp_scratch_bytes(facts: &TargetFacts, routes: &ResolvedRoutes) -> u64 {
     let slots = facts.slots.unwrap_or(1).max(1) as usize;
     let joint = slots > 1 && routes.is_on(switch("HF2Q_QWEN_PREFILL_JOINT"));
     let fold_cue = routes.is_on(switch("HF2Q_QWEN_PREFILL_FOLD_CUE"));
@@ -1421,6 +1431,34 @@ fn gib(bytes: u64) -> String {
 }
 
 const MEMORY_REFUSAL: &str = "its prepared planes do not fit in memory";
+const OUTPUT_MEMORY_REFUSAL: &str =
+    "its additional retained verifier-output capacity does not fit in memory";
+const OUTPUT_BOUND_REFUSAL: &str =
+    "its additional retained verifier-output capacity has no finite bound";
+
+/// Build only the existing full/plane-withheld profiles, optionally leaving
+/// the independent output pool fresh. Explicit values always win in resolve.
+fn profile_candidate(
+    profile: Option<RouteProfile>,
+    refusal: &dyn Fn(&SwitchRow) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
+    drop_planes: bool,
+    fresh_outputs: Option<&str>,
+) -> ResolvedRoutes {
+    ResolvedRoutes::resolve(profile, &|row| {
+        refusal(row)
+            .or_else(|| {
+                if row.name == "HF2Q_QWEN_JOINT_POOLED_OUTPUTS" {
+                    fresh_outputs.map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                (drop_planes && !row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())
+            })
+    }, env)
+}
 
 /// Why this host cannot run a table switch.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1653,7 +1691,7 @@ fn decide_route(
             .map(|refusal| refusal.reason)
             .or_else(|| switch_refusal(facts, row))
     };
-    let admitted = ResolvedRoutes::resolve(profile, &refusal, env);
+    let mut admitted = profile_candidate(profile, &refusal, env, false, None);
     // A static qualification boundary, decided from the artifact's storage
     // before the load: auto qualifies a MoE target only when its batched MoE
     // verification route is admitted. Without it every row of a 32-row
@@ -1693,11 +1731,7 @@ fn decide_route(
             ));
         }
     }
-    let dropped = ResolvedRoutes::resolve(
-        profile,
-        &|row| refusal(row).or_else(|| (!row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())),
-        env,
-    );
+    let mut dropped = profile_candidate(profile, &refusal, env, true, None);
     let plan_memory = |routes: &ResolvedRoutes| -> Result<_> {
         let drafter = DrafterMemoryBound::required(descriptor, facts, routes)?;
         Ok((
@@ -1706,8 +1740,8 @@ fn decide_route(
             route_scratch_bytes(facts, routes),
         ))
     };
-    let ((admitted_drafter, admitted_planes, admitted_scratch),
-         (dropped_drafter, dropped_planes, dropped_scratch)) =
+    let ((admitted_drafter, admitted_planes, mut admitted_scratch),
+         (dropped_drafter, dropped_planes, mut dropped_scratch)) =
         match (plan_memory(&admitted), plan_memory(&dropped)) {
             (Ok(admitted), Ok(dropped)) => (admitted, dropped),
             (Err(reason), _) | (_, Err(reason)) => {
@@ -1720,6 +1754,34 @@ fn decide_route(
                 ));
             }
         };
+    let headroom = memory_verdict(host, facts.model_file_bytes, 0, 0).1;
+    let fresh_reason = || {
+        if facts.qwen_config.as_ref().map_or(u64::MAX,
+            crate::inference::models::qwen35::verifier_output_memory::retained_bytes) == u64::MAX {
+            OUTPUT_BOUND_REFUSAL
+        } else {
+            OUTPUT_MEMORY_REFUSAL
+        }
+    };
+    // Preserve the full-kernel profile before considering a plane drop. Only
+    // the allocation source changes; every other resolved row is retained.
+    if admitted.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS"))
+        && route_required_bytes(facts, host, &admitted, Some(admitted_drafter)) > headroom.bytes()
+    {
+        let fresh = profile_candidate(profile, &refusal, env, false, Some(fresh_reason()));
+        if route_required_bytes(facts, host, &fresh, Some(admitted_drafter)) <= headroom.bytes() {
+            admitted_scratch = route_scratch_bytes(facts, &fresh);
+            admitted = fresh;
+        }
+    }
+    if dropped.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS"))
+        && route_required_bytes(facts, host, &dropped, Some(dropped_drafter)) > headroom.bytes()
+    {
+        // Even required DFlash keeps optional pooling fresh when no candidate
+        // fits. An explicit ON remains ON by the resolver's usual precedence.
+        dropped = profile_candidate(profile, &refusal, env, true, Some(fresh_reason()));
+        dropped_scratch = route_scratch_bytes(facts, &dropped);
+    }
     let (verdict, headroom) = memory_verdict(
         host,
         facts.model_file_bytes,
@@ -1888,21 +1950,26 @@ pub(crate) fn route_upper_bound(
             .map(|refusal| refusal.reason)
             .or_else(|| switch_refusal(facts, row))
     };
-    let routes = ResolvedRoutes::resolve(profile, &refusal, env);
-    let dropped = ResolvedRoutes::resolve(
-        profile,
-        &|row| refusal(row).or_else(|| (!row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())),
-        env,
-    );
-    let planned = |routes: &ResolvedRoutes| -> Result<_> {
+    let routes = profile_candidate(profile, &refusal, env, false, None);
+    let dropped = profile_candidate(profile, &refusal, env, true, None);
+    let planned = |routes: &ResolvedRoutes, drop_planes| -> Result<_> {
         let drafter = DrafterMemoryBound::required(descriptor, facts, routes)?;
         let bytes = route_bytes(routes, Some(drafter));
-        // A refused/unrepresentable route is not a byte-count candidate.
-        // decide cannot select its full profile; it uses a finite dropped
-        // profile or withdraws to the prior route instead.
+        // A finite pooled candidate already bounds its fresh counterpart:
+        // only the nonnegative independent retained charge differs.
+        if bytes != u64::MAX {
+            return Ok(Some(bytes));
+        }
+        if !routes.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")) {
+            return Ok(None);
+        }
+        let fresh = profile_candidate(
+            profile, &refusal, env, drop_planes, Some(OUTPUT_MEMORY_REFUSAL),
+        );
+        let bytes = route_bytes(&fresh, Some(drafter));
         Ok((bytes != u64::MAX).then_some(bytes))
     };
-    match (planned(&routes), planned(&dropped)) {
+    match (planned(&routes, false), planned(&dropped, true)) {
         (Ok(full), Ok(partial)) => {
             if request == PolicyRequest::Required && partial.is_none() {
                 return u64::MAX;

@@ -102,6 +102,7 @@ pub(crate) const SWITCHES: &[SwitchRow] = &[
     row("HF2Q_QWEN_VERIFY_ATTN_TILE",       None,      &[],                       ON,      ON),
     row("HF2Q_QWEN_VERIFY_MIXER_FUSED",     None,      &[],                       ON,      ON),
     row("HF2Q_QWEN_VERIFY_REPLAY_REUSE",    None,      &[],                       ON,      ON),
+    row("HF2Q_QWEN_JOINT_POOLED_OUTPUTS",   None,      &[],                       ON,      ON),
     row("HF2Q_QWEN_PREFILL_PREPARED",       None,      &[DenseFfn, Projections],  ON,      ON),
     row("HF2Q_QWEN_PREFILL_FOLD_CUE",       PREFILL,   &[],                       ON,      ON),
     row("HF2Q_QWEN_PREFILL_JOINT",          PREFILL,   &[],                       ON,      ON),
@@ -559,6 +560,12 @@ mod tests {
             ("HF2Q_QWEN_PREFILL_PREPARED", "0", false),
             ("HF2Q_QWEN_MOE_BATCHED", "on", true),
             ("HF2Q_QWEN_MOE_STAGED_M8", "yes", false),
+            ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "1", true),
+            ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", " On ", true),
+            ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "TRUE", true),
+            ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "off", false),
+            ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "false", false),
+            ("HF2Q_QWEN_JOINT_POOLED_OUTPUTS", "invalid", false),
         ] {
             assert_eq!(turns_on(switch(name), Some(value)), on, "{name}={value:?}");
             let routes = ResolvedRoutes::resolve(None, &|_| None, &env(&[(name, value)]));

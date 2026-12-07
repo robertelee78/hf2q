@@ -7,6 +7,7 @@ use crate::inference::models::qwen35::joint_step_options::{
     DFlash2VerifyOptions, JointStepOptions,
 };
 use crate::inference::models::qwen35::verify_attn_tile;
+use crate::inference::spec_decode::dflash2::route_profile::{self, switch};
 use crate::serve::api::engine::qwen35_joint_decode::Qwen35JointDecodeConfig;
 use crate::serve::api::engine_qwen35::{
     anchor_store::Qwen35AnchorStore, Qwen35DFlash2Forward, Qwen35DecodeState,
@@ -59,7 +60,7 @@ pub(in crate::serve::api) fn resolved_dflash2_forward(
         dense_ffn: config.dense_ffn,
         options: JointStepOptions {
             projection: JointProjectionKernel::Canonical,
-            pooled_outputs: config.step.pooled_outputs,
+            pooled_outputs: route_profile::is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")),
             verify_attention_tile: verify_attn_tile::enabled(),
             verify_mixer_fused: joint_mixer_fused::enabled(),
             dflash2: DFlash2VerifyOptions { hold_layer_outputs: draft_prefetch },
@@ -267,4 +268,48 @@ pub(super) fn run_qwen35_dflash2(
         }
     }
     Qwen35DFlash2Run::Ran { serial }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::models::qwen35::joint_decode_routes::{
+        JointDenseFfnRoute, JointRouteMode,
+    };
+    use crate::inference::spec_decode::dflash2::route_profile::{ResolvedRoutes, RouteProfile};
+    use std::sync::Arc;
+
+    #[test]
+    fn dflash_verifier_uses_the_admitted_model_pool_switch_not_plain_joint_options() {
+        let config = |pooled_outputs| Qwen35JointDecodeConfig {
+            max_rows: 4,
+            mode: JointRouteMode::PaddedMvExt,
+            dense_ffn: JointDenseFfnRoute::SerialBuilder,
+            solo: true,
+            step: JointStepOptions { pooled_outputs, ..JointStepOptions::default() },
+            joint_mtp: false,
+        };
+        let profile = Arc::new(ResolvedRoutes::resolve(
+            Some(RouteProfile::Qwen38), &|_| None, &|_| None,
+        ));
+        let fresh = Arc::new(ResolvedRoutes::resolve(
+            Some(RouteProfile::Qwen38),
+            &|row| (row.name == "HF2Q_QWEN_JOINT_POOLED_OUTPUTS")
+                .then(|| "retained output capacity does not fit".to_owned()),
+            &|_| None,
+        ));
+        let plain = Arc::new(ResolvedRoutes::resolve(None, &|_| None, &|_| None));
+        let _profile = route_profile::bind(profile);
+        assert!(resolved_dflash2_forward(config(false), false).options.pooled_outputs);
+        {
+            let _fresh = route_profile::bind(fresh);
+            assert!(!resolved_dflash2_forward(config(true), false).options.pooled_outputs);
+            {
+                let _plain = route_profile::bind(plain);
+                assert!(!resolved_dflash2_forward(config(true), false).options.pooled_outputs);
+            }
+            assert!(!resolved_dflash2_forward(config(true), false).options.pooled_outputs);
+        }
+        assert!(resolved_dflash2_forward(config(false), false).options.pooled_outputs);
+    }
 }

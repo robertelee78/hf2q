@@ -1178,7 +1178,21 @@ fn dflash2_width32_meets_q1_and_is_cohort_invariant() {
             }
         }
 
+        let mut fresh_arm = fixture.arm;
+        fresh_arm.options.pooled_outputs = false;
+        let fresh_fixture = Fixture {
+            model: fixture.model,
+            arm: fresh_arm,
+            new_cache: fixture.new_cache,
+            start: fixture.start,
+            token: fixture.token,
+        };
+        let fresh = run_dflash_case(&fresh_fixture, &full, "width32 fresh outputs");
         let observed = run_dflash_case(fixture, &full, "width32 full");
+        assert_eq!(
+            observed, fresh,
+            "output reuse changed logits, hidden states, committed cache or target captures"
+        );
         for (lane_index, lane) in full.iter().enumerate() {
             for row in 0..=lane.drafts {
                 let actual = &observed.rows[lane_index][row];

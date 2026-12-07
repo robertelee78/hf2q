@@ -1,9 +1,9 @@
 # ADR-068: Fastest correct automatic serving defaults
 
 - **Date:** 2026-12-04
-- **Status:** Accepted; v0.1.31 defaults, v0.1.32 corrective scope, v0.1.33 cached-decoder continuity and ancestor-fork retention repair; implementation and release evidence are separate
+- **Status:** Accepted; defaults, cache/decoder continuity, ancestor-fork retention and bounded verifier-output reuse qualification; implementation and release evidence are separate
 - **Decider:** Robert E. Lee (product owner), 2026-12-04
-- **Updated:** 2026-12-06
+- **Updated:** 2026-12-07
 - **Amends:** [ADR-067 D6](ADR-067-family-neutral-dflash2.md#d6-promotion), [ADR-063 C1 publication policy](../research/adr063-anchor-state-contract.md#publication-and-restore-protocol)
 - **Related:** [ADR-063](ADR-063-apple-silicon-four-agent-speed-coherence.md), [ADR-062](ADR-062-serve-family-parity.md)
 
@@ -341,6 +341,45 @@ actual restored-turn decoder and cache evidence. Close only through verified
 native release delivery. Earlier releases and failed diagnostics remain
 historical; unrelated unfinished work remains open and is not acceptance evidence.
 
+### J: Qualify reusable target-verifier outputs
+
+**Why:** an actually DFlash2-executing Qwen Q8_0 thinking turn can still spend
+host time allocating and zero-initializing target-verifier layer outputs.
+The existing step-scoped reusable-output route is off by default. A sampled
+allocation hotspot identifies a qualification target, not a measured speedup
+or proof that all slow thinking has this cause.
+
+**Outcome:** qualify that existing allocation-only route and make it the ordinary
+serving default only when current equivalence, lifetime, resource and matched
+bounded performance evidence support promotion. Keep an explicit off switch.
+
+**Design:** preserve the reset-before-forward and settle-before-reuse boundaries,
+fully written logical outputs, durable returned hidden state, copied captures
+and independently owned replay. Change serving selection, not prefill's output
+lifetime or fixture defaults. Do not pool escaping parents, remove waits, change
+kernel dispatch/arithmetic, force unsupported prepared products, alter sampling
+or thinking limits, or raise cache/spill/resource quotas. Invalid overrides must
+have truthful handling consistent with the selected production default.
+
+**Acceptance:** fresh and dirty-reused Q8_0 projection/FFN outputs with residual
+are bit-equal at width 32 and applicable smaller widths. Existing capture,
+partial/full commit, continuation, replay and owner-error boundaries remain
+correct across reuse. A matched seconds-scale native comparison changes only
+allocation source, keeps kernels/waits identical and records host/complete time
+and retained/high-water pool bytes; fewer sampled allocations alone do not
+qualify promotion. Actual no-environment serving selects the qualified route
+and explicit off retains fresh outputs.
+
+**Validation:** independently review the design before implementation. Run focused
+native equality, lifecycle and failure fixtures, then a fresh approved bounded
+changed-default consumer covering real tools/results, unary/SSE, cached reuse
+and cancellation with exact candidate/runtime and matched timing/resource
+evidence. Smaller-artifact integration is not Q8_0/approximately-40k performance
+proof. Keep distortion, unknown costs and unavailable coverage explicit; if
+qualification fails or required evidence is unavailable, retain the old default
+and leave promotion unaccepted. Independently accept the exact result before
+normal merge; do not call profiling alone a completed performance repair.
+
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
@@ -367,6 +406,11 @@ the full-live append proof did not exercise. I depends on accepted H integration
 and owns v0.1.34 publication. The operator's standing maintenance authorization
 covers repairing the reported returning-turn miss, not widening the optimization
 campaign or waiving independent design, consumer or release evidence.
+
+J is a separately authorized bounded follow-up to the operator's thinking-rate
+report. Its delivery boundary is accepted normal integration into main; a later
+publication retains C/G/I's exact-artifact obligations. It neither reopens H/I
+nor changes the scheduling or acceptance of the deferred optimization stories.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own
