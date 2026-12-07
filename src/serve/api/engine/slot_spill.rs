@@ -112,10 +112,8 @@ pub(super) enum VictimSpill {
     Keep,
     /// The slot's ledger is cleared or replaced: move it into the spill.
     Move,
-    /// An in-place anchor rewind keeps the slot's anchor for this request,
-    /// and the request starts new content exactly at that anchor (another
-    /// conversation sharing it, or a fork): the occupant's live tail beyond
-    /// the anchor would be lost, so spill a copy of the ledger.
+    /// An in-place anchor rewind diverges before the occupant's live end:
+    /// its live tail would be lost, so spill a copy of the ledger.
     Copy,
 }
 
@@ -140,11 +138,8 @@ pub(super) struct ReclaimPlan<I, P> {
 /// token ledger. A candidate is restored only when it resumes strictly more
 /// tokens than the granted slot does in place.
 ///
-/// An anchor rewind copies the occupant only when `prompt_tokens` diverges
-/// from `victim_retained` exactly at the anchor boundary. A conversation's
-/// own next turn or retry also rewinds to its stable anchor (the generation
-/// cue and reasoning are rewritten), but it shares at least the assistant
-/// header beyond the anchor, so it keeps the slot without a copy.
+/// An anchor rewind copies any live tail the request does not fully extend.
+/// Sharing tokens beyond the anchor does not establish a live continuation.
 pub(super) fn plan_reclaim<I, P: ResumePreference>(
     in_place: Option<P>,
     candidate: Option<(I, P)>,
@@ -159,11 +154,21 @@ pub(super) fn plan_reclaim<I, P: ResumePreference>(
         _ if restore.is_some() => VictimSpill::Move,
         None => VictimSpill::Move,
         Some(preference)
-            if preference.restores_prompt_anchor()
-                && victim_retained.len() > in_place_tokens
-                && common_prefix_len(prompt_tokens, victim_retained) == in_place_tokens =>
+            if preference.restores_prompt_anchor() && victim_retained.len() > in_place_tokens =>
         {
-            VictimSpill::Copy
+            let resident_common_prefix_tokens = common_prefix_len(prompt_tokens, victim_retained);
+            if resident_common_prefix_tokens < victim_retained.len() {
+                tracing::info!(
+                    target: "hf2q::serve::api::engine::slot_spill",
+                    resident_common_prefix_tokens,
+                    resident_tokens = victim_retained.len(),
+                    cached_anchor_tokens = in_place_tokens,
+                    "divergent anchor rewind plans victim copy"
+                );
+                VictimSpill::Copy
+            } else {
+                VictimSpill::Keep
+            }
         }
         Some(_) => VictimSpill::Keep,
     };

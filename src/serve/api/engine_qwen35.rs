@@ -1560,7 +1560,7 @@ impl Qwen35LoadedModel {
                         )
                     })?;
                     runtime.record_lane_tokens(draft_lane, &tokens[rows.clone()])?;
-                    if lane.chunk.fold_prefix_rows == Some(rows.end) && !lane.state.discard_only_checkpoint {
+                    if lane.chunk.fold_prefix_rows == Some(rows.end) && !lane.state.preserve_committed_parent {
                         draft_boundary = self.model.with_gpu_cache_mut(|device, _| {
                             runtime.snapshot_lane_checkpoint(device, draft_lane).map(Arc::new)
                         }).map(Some)?;
@@ -4931,15 +4931,16 @@ pub(crate) struct Qwen35PrefillState {
     /// reusable; only speculative semantic state is abandoned.
     speculation_unavailable: bool,
     prefill_started: Instant,
-    discard_only_checkpoint: bool,
+    /// Keep the existing K1 ancestor; child captures are discard-only.
+    preserve_committed_parent: bool,
     route_evidence: Option<DecodeRouteEvidence>,
     draft_prefix: Qwen35DraftPrefix,
     request_exclusion: Option<DFlash2Refusal>,
 }
 
 impl Qwen35PrefillState {
-    pub(in crate::serve::api) fn set_discard_only_checkpoint(&mut self, discard: bool) {
-        self.discard_only_checkpoint = discard;
+    pub(in crate::serve::api) fn set_preserve_committed_parent(&mut self, preserve: bool) {
+        self.preserve_committed_parent = preserve;
     }
 
     pub(in crate::serve::api) fn set_draft_prefix(&mut self, prefix: Qwen35DraftPrefix) {
@@ -5139,7 +5140,7 @@ impl Qwen35PrefillState {
             mtp_pending_hidden: cached_spec.map(|spec| spec.pending_target_hidden),
             speculation_unavailable: false,
             prefill_started: Instant::now(),
-            discard_only_checkpoint: false,
+            preserve_committed_parent: false,
             route_evidence: None,
             draft_prefix: Qwen35DraftPrefix::Maintained,
             request_exclusion: None,
@@ -5184,7 +5185,7 @@ impl Qwen35PrefillState {
             .mtp_pending_hidden
             .as_ref()
             .map_or(0, MlxBuffer::data_byte_len);
-        let draft_bytes = if dflash2_prefill && !self.discard_only_checkpoint {
+        let draft_bytes = if dflash2_prefill && !self.preserve_committed_parent {
             qwen.draft_checkpoint_bytes(self.slot_id)?
         } else { 0 };
         let capture_bytes = kv_cache
@@ -5332,7 +5333,7 @@ impl Qwen35PrefillState {
                     self.graft_len + boundary_end,
                     image,
                     dflash2_prefill,
-                    !self.discard_only_checkpoint,
+                    !self.preserve_committed_parent,
                 );
                 (
                     folded.map(|(folded, draft)| {
@@ -5771,7 +5772,7 @@ impl Qwen35PrefillState {
                         prefill_logits: boundary_logits,
                         vision_fingerprint: self.params.vision_fingerprint,
                         spec,
-                        discard_only: self.discard_only_checkpoint,
+                        discard_only: self.preserve_committed_parent,
                         draft,
                         draft_prefix: self.draft_prefix,
                     })
@@ -5807,7 +5808,7 @@ impl Qwen35PrefillState {
             let non_payload_bytes =
                 anchor_store::anchor_non_payload_bytes(end, logits.len(), hidden_bytes)?;
             let payload_bytes = kv_cache.slot_anchor_image_bytes()?;
-            let draft_bytes = if chunk.dflash2_prefill && !self.discard_only_checkpoint {
+            let draft_bytes = if chunk.dflash2_prefill && !self.preserve_committed_parent {
                 qwen.draft_checkpoint_bytes(self.slot_id)?
             } else { 0 };
             let capture_bytes = payload_bytes
@@ -5829,7 +5830,7 @@ impl Qwen35PrefillState {
                     let lease = supervisor
                         .arm("Qwen35 anchor snapshot", QWEN35_WORKER_TRANSACTION_TIMEOUT)?;
                     let kv = kv_cache.snapshot_slot_anchor(self.slot_id, self.graft_len + end)?;
-                    let draft = if chunk.dflash2_prefill && !self.discard_only_checkpoint {
+                    let draft = if chunk.dflash2_prefill && !self.preserve_committed_parent {
                         qwen.snapshot_draft_checkpoint(self.slot_id, &self.prompt_tokens[..end])?
                     } else { None };
                     lease.finish()?;
@@ -5847,7 +5848,7 @@ impl Qwen35PrefillState {
                         vision_fingerprint: self.params.vision_fingerprint,
                         spec,
                         draft,
-                        discard_only: self.discard_only_checkpoint,
+                        discard_only: self.preserve_committed_parent,
                         draft_prefix: self.draft_prefix,
                     }),
                     Err(error)
@@ -5925,6 +5926,7 @@ impl Qwen35PrefillState {
         state.route_evidence = evidence;
         state.draft_prefix = self.draft_prefix;
         state.ordinary_exclusion = self.request_exclusion.or(state.ordinary_exclusion);
+        state.preserve_committed_parent = self.preserve_committed_parent;
         Ok(Qwen35PrefillAdvance::Ready {
             state,
             prefill_logits,
@@ -6047,6 +6049,8 @@ pub(crate) struct Qwen35DecodeState {
     route_summary_emitted: bool,
     draft_prefix: Qwen35DraftPrefix,
     ordinary_exclusion: Option<DFlash2Refusal>,
+    /// Admission policy survives seed and ordinary completion unchanged.
+    preserve_committed_parent: bool,
 }
 
 /// Route of one decode tick, decided from the request's own state by
@@ -6853,6 +6857,7 @@ impl Qwen35DecodeState {
             route_summary_emitted: false,
             draft_prefix,
             ordinary_exclusion,
+            preserve_committed_parent: false,
         })
     }
 
@@ -6946,9 +6951,14 @@ impl Qwen35DecodeState {
         (&self.prompt_tokens, &self.params)
     }
 
+    #[cfg(test)]
     /// Logical prompt rows reused at admission, before completion replaces the live ledger.
     pub(crate) fn cached_prefix_tokens(&self) -> usize {
         self.cached_tokens
+    }
+
+    pub(crate) fn preserve_committed_parent(&self) -> bool {
+        self.preserve_committed_parent
     }
 
     /// Return true exactly once after the stream router has delivered content

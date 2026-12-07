@@ -20214,7 +20214,7 @@ fn admit_qwen35_slot(
     // spills that state first; a request whose own conversation was spilled
     // earlier and matches better than the granted slot gets it restored here
     // and then resumes exactly as it would have in its original slot.
-    let selected_preference = match supervised_gpu_call(supervisor, "Qwen35 paired slot reclaim", || {
+    let reclaim = match supervised_gpu_call(supervisor, "Qwen35 paired slot reclaim", || {
         let qwen = &mut *guard.model;
         qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::reclaim_qwen35_slot(
         guard.kv.as_mut().expect("kv Some during Qwen35 admission"),
@@ -20230,7 +20230,7 @@ fn admit_qwen35_slot(
         require_paired,
     ))
     }) {
-        Ok(preference) => preference,
+        Ok(reclaim) => reclaim,
         Err(error) => {
             let gpu_fatal = !supervisor.is_healthy() || is_fatal_command_buffer_error(&error);
             if gpu_fatal || prompt_anchors[handle.slot_id.0 as usize].is_poisoned() {
@@ -20260,6 +20260,7 @@ fn admit_qwen35_slot(
             return None;
         }
     };
+    let selected_preference = reclaim.preference;
     let anchor_hit = selected_preference.is_some_and(|preference| preference.restore_prompt_anchor);
     let cached_tokens = selected_preference
         .map(|preference| preference.cached_tokens)
@@ -20499,9 +20500,6 @@ fn admit_qwen35_slot(
     );
     let cached_spec =
         qwen35_cached_spec_for_decision(slot_mtp_decision, vision.is_none(), cached_spec_candidate);
-    let discard_only_checkpoint = !anchor_hit && cached_tokens > 0
-        && cached_tokens == retained_tokens[handle.slot_id.0 as usize].len()
-        && prompt_anchors[handle.slot_id.0 as usize].keeps_live_parent();
 
     let prefill = match (|| {
         #[cfg(test)]
@@ -20527,7 +20525,7 @@ fn admit_qwen35_slot(
             guard.model.model.kv_graft.as_ref(),
         ).map(|mut state| {
             state.initialize_route_evidence(guard.model.dflash2.is_some());
-            state.set_discard_only_checkpoint(discard_only_checkpoint);
+            state.set_preserve_committed_parent(reclaim.preserve_committed_parent);
             state.set_draft_prefix(if cached_tokens > 0 { cached_draft_prefix }
                 else if guard.model.dflash2.is_some() {
                     super::engine_qwen35::Qwen35DraftPrefix::Maintained
@@ -21317,9 +21315,7 @@ fn finish_qwen35_prefill(
         );
         prompt_anchors[slot_idx].discard_pending(qwen35_operator_request_id(handle));
     } else if !already_anchored {
-            let discard_only = state.cached_prefix_tokens() > 0
-                && state.cached_prefix_tokens() == retained_tokens[slot_idx].len()
-                && prompt_anchors[slot_idx].keeps_live_parent();
+        let discard_only = state.preserve_committed_parent();
         'prompt_anchor_capture: {
             let spec = state
                 .spec_prefix_candidate(prompt_tokens.len())
@@ -21529,9 +21525,7 @@ fn finish_qwen35_prefill(
                 });
             }
         };
-        let cached_prefix = state.cached_prefix_tokens();
-        let preserve_live_parent =
-            cached_prefix > 0 && cached_prefix == retained_tokens[slot_idx].len();
+        let preserve_committed_parent = state.preserve_committed_parent();
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
@@ -21556,7 +21550,7 @@ fn finish_qwen35_prefill(
         if result.is_ok() {
             if let Err(error) = prompt_anchors[slot_idx].commit(
                 qwen35_operator_request_id(handle),
-                preserve_live_parent,
+                preserve_committed_parent,
             ) {
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),
@@ -22057,12 +22051,7 @@ fn settle_qwen35_decode_lane(
             answer_event_delivered,
         );
     }
-    let preserve_live_parent = if tick.finished && !client_dropped {
-        let cached_prefix = state.cached_prefix_tokens();
-        cached_prefix > 0 && cached_prefix == retained_tokens[slot_idx].len()
-    } else {
-        false
-    };
+    let preserve_committed_parent = state.preserve_committed_parent();
     if tick.finished && !client_dropped {
         let valid_tokens = match qwen35_retained_logical_cursor(guard, handle.slot_id) {
             Ok(tokens) => tokens,
@@ -22128,7 +22117,7 @@ fn settle_qwen35_decode_lane(
         if !client_dropped && gr.is_ok() {
             if let Err(error) = prompt_anchors[slot_idx].commit(
                 qwen35_operator_request_id(handle),
-                preserve_live_parent,
+                preserve_committed_parent,
             ) {
                 return Some(Qwen35FatalFailure {
                     handle: Some(handle),

@@ -465,7 +465,7 @@ fn paired_prefill(
     discard_only: bool,
 ) -> super::Qwen35StablePromptCheckpoint {
     let mut state = begin(qwen, kv, prompt, Some(boundary), cached);
-    state.set_discard_only_checkpoint(discard_only);
+    state.set_preserve_committed_parent(discard_only);
     let supervisor = EngineSupervisor::new();
     let mut saved = None;
     loop {
