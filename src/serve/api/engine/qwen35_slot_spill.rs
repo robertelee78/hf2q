@@ -22,14 +22,11 @@
 //! eviction, so every outcome is a function of the request sequence alone.
 //! A spill runs only when admission would otherwise
 //! discard a granted slot's state: the request matches nothing in the slot
-//! (cold), a better-matching spill is restored over it, the request starts
-//! new content exactly at the slot's anchor (a fork, or another conversation
-//! sharing that anchor), or an embedding takes the slot. A conversation's own
-//! next turn or retry in its own slot resumes in place (live tail, or its
-//! stable anchor plus the shared assistant header) and copies nothing, and
-//! the lookup is skipped while the store is empty. A worker whose requests
-//! each continue (or retry) the conversation already in their slot, or land
-//! in an empty slot, therefore never copies anything.
+//! (cold), a better-matching spill is restored over it, the request rewinds
+//! to an anchor and diverges before the live tail ends, or an embedding takes
+//! the slot. A full-live extension copies nothing. If a divergent rewind's
+//! copy exceeds the spill budget, its request keeps the existing K1 parent
+//! instead of publishing a child checkpoint. Empty stores skip lookup.
 
 use anyhow::Context;
 
@@ -69,6 +66,19 @@ pub(super) struct Qwen35SlotSpill {
 }
 
 pub(super) type Qwen35SlotSpillStore = SlotSpillStore<Qwen35SlotSpill>;
+
+/// Admission's resume and request-owned checkpoint publication policy.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Qwen35ReclaimResult {
+    pub(super) preference: Option<Qwen35SlotPreference>,
+    pub(super) preserve_committed_parent: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Qwen35VictimSpillResult {
+    Stored,
+    BudgetRefused,
+}
 
 pub(super) fn include_carry_owners(
     store: &Qwen35SlotSpillStore,
@@ -218,9 +228,9 @@ fn validate_carried_prefixes(
     Ok(())
 }
 
-/// Spill the conversation that held `slot` (see [`VictimSpill`]). A spill
-/// that cannot be taken or stored is logged; the conversation then goes cold
-/// exactly as it did before #727.
+/// Spill the conversation that held `slot` (see [`VictimSpill`]).
+/// Budget refusal leaves the slot and ledger untouched; a copy's caller must
+/// preserve its committed parent rather than publish the divergent child.
 fn spill_qwen35_victim(
     kv: &HybridKvCache,
     store: &mut Qwen35SlotSpillStore,
@@ -229,10 +239,7 @@ fn spill_qwen35_victim(
     anchor: &mut Qwen35AnchorStore,
     mode: VictimSpill,
     mut draft: DraftRestore<'_>,
-) -> anyhow::Result<()> {
-    if mode == VictimSpill::Keep {
-        return Ok(());
-    }
+) -> anyhow::Result<Qwen35VictimSpillResult> {
     validate_carried_prefixes(retained, anchor)?;
     let tokens = ledger_tokens(retained, anchor);
     let kv_bytes = kv.slot_spill_bytes_with_anchors(
@@ -253,14 +260,16 @@ fn spill_qwen35_victim(
     let bytes = u64::try_from(kv_bytes.saturating_add(ledger_bytes(retained, anchor))
         .saturating_add(draft_bytes)).unwrap_or(u64::MAX);
     if !store.admits(bytes) {
-        tracing::debug!(
+        tracing::info!(
             target: LOG_TARGET,
             slot = slot.0,
             tokens,
             bytes,
+            copy = mode == VictimSpill::Copy,
+            outcome = "budget_refused",
             "Qwen35 slot spill not stored: entry exceeds the spill budget"
         );
-        return Ok(());
+        return Ok(Qwen35VictimSpillResult::BudgetRefused);
     }
     let ticket = anchor.begin_capture()?;
     let snapshot = (|| -> anyhow::Result<_> {
@@ -298,7 +307,7 @@ fn spill_qwen35_victim(
             (std::mem::take(retained), std::mem::replace(anchor, empty))
         }
         VictimSpill::Copy => (retained.clone(), anchor.clone()),
-        VictimSpill::Keep => unreachable!("Keep returned above"),
+        VictimSpill::Keep => unreachable!("Keep does not spill a victim"),
     };
     let payload = Qwen35SlotSpill {
         source_slot: slot.0,
@@ -319,13 +328,14 @@ fn spill_qwen35_victim(
                     "Qwen35 slot spill evicted (oldest stamp)"
                 );
             }
-            tracing::debug!(
+            tracing::info!(
                 target: LOG_TARGET,
                 slot = slot.0,
                 stamp,
                 tokens,
                 bytes,
                 copy = mode == VictimSpill::Copy,
+                outcome = "stored",
                 entries = store.len(),
                 resident_bytes = store.resident_bytes(),
                 "Qwen35 slot spilled"
@@ -333,7 +343,7 @@ fn spill_qwen35_victim(
         }
         SpillInsert::Rejected(_) => unreachable!("admission was checked before the copy"),
     }
-    Ok(())
+    Ok(Qwen35VictimSpillResult::Stored)
 }
 
 /// Spill a slot an embedding request takes over: its ledger is cleared.
@@ -354,11 +364,11 @@ pub(super) fn spill_reclaimed_qwen35_slot(
 /// Generation admission's reclaim step, run once the scheduler granted
 /// `slot`. Spills the slot's previous conversation when this admission
 /// discards it, restores the best-matching spilled conversation when it
-/// resumes more of the prompt than the slot does in place, and returns the
-/// resume preference for the granted slot.
+/// resumes more of the prompt than the slot does in place, and returns its
+/// resume preference and checkpoint publication policy.
 ///
-/// An `Err` means a restore wrote part of the slot; the caller must reset
-/// the slot and clear its ledger.
+/// An `Err` means the slot cannot safely resume; the caller must reset it and
+/// clear its ledger. Budget refusal is a successful admission, not an error.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reclaim_qwen35_slot(
     kv: &mut HybridKvCache,
@@ -372,7 +382,7 @@ pub(super) fn reclaim_qwen35_slot(
     text_anchor_reuse_limit: Option<usize>,
     mut draft: DraftRestore<'_>,
     require_paired: bool,
-) -> anyhow::Result<Option<Qwen35SlotPreference>> {
+) -> anyhow::Result<Qwen35ReclaimResult> {
     let raw_spill_match = best_spill_match(
         store, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit, false);
     let spill_match = if require_paired {
@@ -398,10 +408,18 @@ pub(super) fn reclaim_qwen35_slot(
     let restore = plan
         .restore
         .map(|(index, preference)| (store.take(index), preference));
-    spill_qwen35_victim(kv, store, slot, retained, anchor, plan.victim,
-        draft.as_mut().map(|(device, runtime)| (*device, &mut **runtime)))?;
+    let copy_refused = if plan.victim != VictimSpill::Keep {
+        let outcome = spill_qwen35_victim(kv, store, slot, retained, anchor, plan.victim,
+            draft.as_mut().map(|(device, runtime)| (*device, &mut **runtime)))?;
+        plan.victim == VictimSpill::Copy && outcome == Qwen35VictimSpillResult::BudgetRefused
+    } else { false };
     let Some((mut entry, preference)) = restore else {
-        return Ok(selected_in_place);
+        let extends_live = selected_in_place.is_some() && !retained.is_empty()
+            && prompt_tokens.starts_with(retained.as_slice());
+        return Ok(Qwen35ReclaimResult {
+            preference: selected_in_place,
+            preserve_committed_parent: anchor.keeps_live_parent() && (copy_refused || extends_live),
+        });
     };
     let tokens = ledger_tokens(&entry.payload.retained, &entry.payload.anchor);
     validate_carried_prefixes(&entry.payload.retained, &entry.payload.anchor)?;
@@ -476,7 +494,20 @@ pub(super) fn reclaim_qwen35_slot(
         anchor = preference.restore_prompt_anchor,
         "Qwen35 slot spill restored"
     );
-    Ok(Some(Qwen35SlotPreference { slot, ..preference }))
+    let preference = Qwen35SlotPreference { slot, ..preference };
+    // A restored ledger may itself be an ancestor fork, not a full-live
+    // continuation. Retain it before the caller rewinds its live cache.
+    let restored_plan = plan_reclaim::<usize, _>(
+        Some(preference), None, prompt_tokens, retained.as_slice(), true);
+    let copy_refused = if restored_plan.victim == VictimSpill::Copy {
+        spill_qwen35_victim(kv, store, slot, retained, anchor, VictimSpill::Copy, draft)?
+            == Qwen35VictimSpillResult::BudgetRefused
+    } else { false };
+    let extends_live = !retained.is_empty() && prompt_tokens.starts_with(retained.as_slice());
+    Ok(Qwen35ReclaimResult {
+        preference: Some(preference),
+        preserve_committed_parent: anchor.keeps_live_parent() && (copy_refused || extends_live),
+    })
 }
 
 #[cfg(test)]

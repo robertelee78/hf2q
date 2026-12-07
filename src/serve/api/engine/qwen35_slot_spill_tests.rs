@@ -68,15 +68,29 @@ fn reclaim_plan_spills_only_discarded_state_and_restores_only_longer_matches() {
     // A live-tail resume keeps the slot's conversation.
     let plan = qwen_plan(Some(live), None, &extended, &occupant, true);
     assert_eq!((plan.restore, plan.victim), (None, VictimSpill::Keep));
-    // The occupant's own next turn or retry rewinds to its stable anchor but
-    // shares the assistant header beyond it: no copy.
+    // Sharing an assistant header does not identify the request's owner.
+    // Diverging anywhere before the full live end displaces the conversation.
     let plan = qwen_plan(Some(anchor), None, &continuation, &occupant, true);
-    assert_eq!(plan.victim, VictimSpill::Keep);
+    assert_eq!(plan.victim, VictimSpill::Copy);
     // A request that starts new content exactly at the anchor (a fork, or
     // another conversation sharing the anchor) would discard the occupant's
     // tail: copy the ledger, the anchor stays in place for this request.
     let plan = qwen_plan(Some(anchor), None, &fork, &occupant, true);
     assert_eq!(plan.victim, VictimSpill::Copy);
+    for shared in [13, 17, 29] {
+        let mut fork = occupant[..shared].to_vec();
+        fork.push(700);
+        assert_eq!(
+            qwen_plan(Some(anchor), None, &fork, &occupant, true).victim,
+            VictimSpill::Copy,
+            "shared cue or answer tokens cannot establish conversation ownership"
+        );
+    }
+    // Replaying an older anchor for an actual full-live append loses no tail.
+    assert_eq!(
+        qwen_plan(Some(anchor), None, &extended, &occupant, true).victim,
+        VictimSpill::Keep
+    );
     // No tail beyond the anchor: nothing to lose.
     let plan = qwen_plan(Some(anchor), None, &fork, &occupant[..12], true);
     assert_eq!(plan.victim, VictimSpill::Keep);
@@ -320,7 +334,8 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         false,
     )
     .expect("cold reclaim");
-    assert_eq!(granted, None, "C stays cold");
+    assert_eq!(granted.preference, None, "C stays cold");
+    assert!(!granted.preserve_committed_parent);
     assert_eq!(store.len(), 1);
     assert!(retained[0].is_empty() && anchors[0].is_empty());
 
@@ -348,7 +363,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
     )
     .expect("restore A");
     assert_eq!(
-        granted,
+        granted.preference,
         Some(Qwen35SlotPreference {
             slot: SlotId(2),
             cached_tokens: 10,
@@ -357,6 +372,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         }),
         "A resumes its live tail in slot 2"
     );
+    assert!(!granted.preserve_committed_parent);
     assert!(store.is_empty(), "a restored spill leaves the store");
     assert_eq!(retained[2].tokens, a);
     assert_eq!(
@@ -395,13 +411,14 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         false,
     )
     .expect("anchor reclaim");
-    assert_eq!(granted, in_place);
+    assert_eq!(granted.preference, in_place);
+    assert!(!granted.preserve_committed_parent, "a stored copy permits advancement");
     assert_eq!(store.len(), 1);
     assert_eq!(retained[2].tokens, a, "the slot ledger is unchanged");
     assert!(!anchors[2].is_empty());
 
-    // A's own next turn also rewinds slot 2 to the anchor, but it shares the
-    // tokens after it (the assistant header): no copy is taken.
+    // Sharing the assistant header still displaces A's live tail: keep a
+    // separate bounded copy before this branch is allowed to publish.
     let mut continuation = a[..8].to_vec();
     continuation.push(77);
     let granted = reclaim_qwen35_slot(
@@ -417,9 +434,10 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         None,
         false,
     )
-    .expect("continuation keeps its slot");
-    assert_eq!(granted, in_place);
-    assert_eq!(store.len(), 1, "a continuation copies nothing");
+    .expect("shared-header fork copies its victim");
+    assert_eq!(granted.preference, in_place);
+    assert!(!granted.preserve_committed_parent);
+    assert_eq!(store.len(), 2, "each divergent rewind protects its displaced ledger");
 
     // A returns again, granted slot 1: its copied tail is restored.
     a_turn.push(13);
@@ -437,8 +455,9 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         false,
     )
     .expect("restore A again");
-    assert_eq!(granted.map(|preference| preference.cached_tokens), Some(10));
-    assert!(store.is_empty());
+    assert_eq!(granted.preference.map(|preference| preference.cached_tokens), Some(10));
+    assert!(!granted.preserve_committed_parent);
+    assert_eq!(store.len(), 1, "restoring the newest copy leaves the older copy bounded");
     assert!(cache.spill_slot(SlotId(1)).expect("restored A").observable_state_eq(&a_state));
 
     // An embedding request takes slot 1 over: A is spilled again.
@@ -450,7 +469,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         &mut anchors[1],
         None,
     ).expect("spill embedding victim");
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.len(), 2);
     assert!(retained[1].is_empty() && anchors[1].is_empty());
 }
 
@@ -477,7 +496,8 @@ fn a_spill_above_the_budget_is_not_stored_and_the_victim_goes_cold() {
         false,
     )
     .expect("cold reclaim");
-    assert_eq!(granted, None);
+    assert_eq!(granted.preference, None);
+    assert!(!granted.preserve_committed_parent, "disjoint replacement stays cold");
     assert!(store.is_empty(), "a 1 KiB budget cannot hold the slot");
     // The ledger stays for admission's ordinary cold clear.
     assert_eq!(retained.tokens, a);
@@ -759,7 +779,7 @@ fn a_deeper_live_spill_restores_its_own_draft_image_in_another_physical_slot() {
     next_turn.push(20);
     let preference = reclaim_qwen35_slot(&mut cache, &mut store, SlotId(2),
         &mut destination, &mut destination_anchors, None, &next_turn, None, None,
-        Some((&device, &mut runtime)), true).unwrap().unwrap();
+        Some((&device, &mut runtime)), true).unwrap().preference.unwrap();
     assert_eq!(preference.cached_tokens, live.len());
     assert!(!preference.restore_prompt_anchor);
     assert_eq!(runtime.test_lane_checkpoint_bits(2).unwrap(), live_draft);
@@ -826,7 +846,7 @@ fn actual_ordinary_turn(
     state.set_draft_prefix(if cached == 0 { Qwen35DraftPrefix::Maintained }
         else { retained[0].draft_prefix });
     state.set_request_exclusion(Some(DFlash2Refusal::NoJointConfiguration));
-    state.set_discard_only_checkpoint(cached > 0 && anchors[0].keeps_live_parent());
+    state.set_preserve_committed_parent(cached > 0 && anchors[0].keeps_live_parent());
     state.initialize_route_evidence(true);
     let (send, mut receive) = tokio::sync::oneshot::channel();
     slots[0] = Some((Qwen35SlotWork::Prefill(state), SlotReply::Unary(send), handle));
@@ -935,8 +955,10 @@ fn ordinary_tails_continue_ordinary_then_reenter_from_the_paired_ancestor_in_pla
             &mut retained[index], &mut anchors[index], original, &prompt, None, None,
             Some((&device, guard.model.dflash2.as_mut().unwrap())), true)
             .unwrap_or_else(|error| panic!(
-                "reclaimed={reclaimed} destination={} selection: {error:#}", destination.0))
-            .expect("paired ancestor selected");
+                "reclaimed={reclaimed} destination={} selection: {error:#}", destination.0));
+        assert!(selected.preserve_committed_parent,
+            "the actual full-live append preserves its older paired parent");
+        let selected = selected.preference.expect("paired ancestor selected");
         assert!(selected.restore_prompt_anchor);
         assert_eq!(selected.cached_tokens, PARENT, "replay only the suffix behind the maintained ancestor");
         let id = anchors[index].deepest_prefix_for_route(&prompt, None, None, true).unwrap().id;
@@ -950,6 +972,7 @@ fn ordinary_tails_continue_ordinary_then_reenter_from_the_paired_ancestor_in_pla
             guard.kv.as_mut().unwrap(), destination, selected.cached_tokens, None, None, None,
             guard.model.hidden_size, None).unwrap();
         state.set_draft_prefix(Qwen35DraftPrefix::Maintained);
+        state.set_preserve_committed_parent(true);
         let Qwen35PrefillAdvance::Ready { state, prefill_logits, .. } = state.advance(
             guard.model, None, guard.kv.as_mut().unwrap(), 720, &supervisor, None)
             .unwrap_or_else(|error| panic!(
@@ -1163,7 +1186,7 @@ fn tombstoned_branch_handles_stay_dead_after_same_or_changed_token_regrowth_and_
         let mut destination_anchors = Qwen35AnchorStore::new(4).unwrap();
         let selected = reclaim_qwen35_slot(&mut cache, &mut spills, SlotId(1),
             &mut destination, &mut destination_anchors, None, &prompt, None, None,
-            None, false).unwrap().unwrap();
+            None, false).unwrap().preference.unwrap();
         assert_eq!(selected.cached_tokens, 20);
         assert!(cache.spill_slot(SlotId(1)).unwrap().observable_state_eq(&source_state));
         assert_eq!(destination_anchors.committed().iter().map(|anchor| anchor.id)
@@ -1182,5 +1205,307 @@ fn tombstoned_branch_handles_stay_dead_after_same_or_changed_token_regrowth_and_
         let packed = &cache.full_attn[0].tq.as_ref().unwrap().k_packed;
         assert_eq!(read_rows(packed, 1, 2, 3, "transported parent").unwrap(), original_three);
         assert!(cache.spill_slot(SlotId(0)).unwrap() == peer);
+    }
+}
+
+/// A bounded native fixture driven through the serving admission, capture and
+/// settlement functions, not a reconstruction of their publication decisions.
+struct AncestorForkHarness<'a> {
+    guard: Qwen35KvGuard<'a>,
+    scheduler: InflightBatchedScheduler,
+    slots: Vec<Option<Qwen35Slot>>,
+    retained: Vec<Qwen35RetainedPrefix>,
+    caches: Vec<PromptCache>,
+    anchors: Vec<Qwen35AnchorStore>,
+    spills: Qwen35SlotSpillStore,
+    supervisor: crate::serve::api::engine_supervisor::EngineSupervisor,
+    last_pending: Option<(u64, bool, bool)>,
+}
+
+impl<'a> AncestorForkHarness<'a> {
+    fn new(qwen: &'a mut crate::serve::api::engine_qwen35::Qwen35LoadedModel, budget: u64) -> Self {
+        Self {
+            guard: Qwen35KvGuard::take(qwen).unwrap(),
+            scheduler: InflightBatchedScheduler::new(1, 1),
+            slots: vec![None],
+            retained: vec![Qwen35RetainedPrefix::default()],
+            caches: vec![PromptCache::new()],
+            anchors: vec![Qwen35AnchorStore::new(1).unwrap()],
+            spills: Qwen35SlotSpillStore::new(budget, 8),
+            supervisor: crate::serve::api::engine_supervisor::EngineSupervisor::new(),
+            last_pending: None,
+        }
+    }
+
+    fn turn(
+        &mut self, prompt: Vec<u32>, boundary: Option<usize>, max_tokens: usize,
+        paired: bool, cancel: bool,
+    ) -> Option<(usize, usize)> {
+        use crate::serve::api::engine::{Qwen35SlotWork, SamplingParams, SlotReply};
+        let stats = std::sync::Arc::new(std::sync::Mutex::new(self.scheduler.stats()));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.last_pending = None;
+        if let Some(fatal) = super::super::admit_qwen35_slot(
+            &mut self.guard, &mut self.scheduler, &mut self.slots, &mut self.retained,
+            &mut self.caches, &mut self.anchors, &mut self.spills, None, &stats,
+            0, 0, &self.supervisor, prompt, SamplingParams {
+                max_tokens, temperature: 0.0, seed: Some(7),
+                stable_prompt_prefix_tokens: boundary, ..SamplingParams::default()
+            }, None, SlotReply::Unary(send), paired,
+        ) {
+            panic!("ancestor-fork admission: {:#}", fatal.error);
+        }
+        let handle = self.slots[0].as_ref().expect("request admitted, not response-cached").2;
+        while matches!(&self.slots[0], Some((Qwen35SlotWork::Prefill(_), _, _))) {
+            if let Some(fatal) = super::super::advance_qwen35_prefill(
+                &mut self.guard, &mut self.scheduler, &mut self.slots, &mut self.retained,
+                &mut self.caches, &mut self.anchors, None, &stats, handle, 720, 0,
+                &self.supervisor,
+            ) {
+                panic!("ancestor-fork bounded prefill: {:#}", fatal.error);
+            }
+            let store = &self.anchors[0];
+            assert!(store.committed().len() <= 1, "K1 is not enlarged for the regression");
+            assert!(store.open_transaction().is_none());
+            assert_eq!(store.owned_bytes(),
+                store.committed_owned().total() + store.pending_owned().total());
+            if let Some(pending) = store.pending() {
+                assert!(store.pending_owned().total() > 0, "pending target is charged");
+                if pending.discard_only {
+                    assert!(pending.draft.is_none(), "protected parent must not copy a draft child");
+                }
+                self.last_pending = Some((pending.id, pending.discard_only, pending.draft.is_some()));
+            }
+        }
+        let mut receive = Some(receive);
+        if cancel {
+            assert!(self.slots[0].is_some(), "cancel after native prefill, before ordinary decode");
+            drop(receive.take());
+        }
+        for _ in 0..max_tokens {
+            if self.slots[0].is_none() { break; }
+            if let Some(fatal) = super::super::decode_batch_qwen35(
+                &mut self.guard, &mut self.scheduler, &mut self.slots, &mut self.retained,
+                &mut self.caches, &mut self.anchors, None, &[handle], 0, None, &self.supervisor,
+            ) {
+                panic!("ancestor-fork decode/settlement: {:#}", fatal.error);
+            }
+        }
+        assert!(self.slots[0].is_none() && self.supervisor.is_healthy());
+        assert_eq!(self.scheduler.stats().in_flight_slots, 0);
+        assert_eq!(self.anchors[0].committed().len(), 1);
+        assert!(self.anchors[0].pending().is_none());
+        assert_eq!(self.anchors[0].pending_owned().total(), 0);
+        assert!(self.anchors[0].open_transaction().is_none());
+        receive.map(|mut receive| {
+            let done = receive.try_recv().expect("settled native request").unwrap();
+            assert_eq!(done.completion_tokens, max_tokens);
+            (done.cached_tokens, done.completion_tokens)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AncestorForkSettlement {
+    Seed,
+    Ordinary,
+    Cancel,
+}
+
+fn ancestor_fork_native_roundtrip(settlement: AncestorForkSettlement) {
+    use crate::inference::models::qwen35::prefill_prepared::{PrefillSwitches, SwitchesForTest};
+    use crate::inference::spec_decode::dflash2::runtime::DFlash2Runtime;
+    use crate::serve::api::engine_qwen35::{
+        decode_route_evidence::DFlash2Refusal, prefill_fold_scheduler_tests::loaded_paired,
+        Qwen35DraftPrefix,
+    };
+    const STABLE: usize = 12;
+    const CUE: usize = 5;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new().expect("native ancestor-fork device");
+    let _switches = SwitchesForTest::set(PrefillSwitches {
+        prepared: true, fold_cue: false, joint: false, wait_layers: 1, keep_fresh: false,
+    });
+    let mut qwen = loaded_paired(&device);
+    let mut reference = None;
+    // The no-fork arm is the native continuation oracle. Every other arm has
+    // precisely the same original main and return request, in its own cache.
+    let cases = std::iter::once((None, 0, false)).chain(
+        [0, 2, CUE + 1].into_iter().flat_map(|shared| {
+            [0, 1, 1 << 30].into_iter().map(move |budget| (Some(shared), budget, false))
+        }),
+    ).chain([0, 2, CUE + 1].into_iter().map(|shared| (Some(shared), 1 << 30, true)));
+    for (shared, budget, restored_origin) in cases {
+        qwen.dflash2 = Some(DFlash2Runtime::test_for_prefill_checkpoints(
+            &device, 2, 256, qwen.hidden_size).unwrap());
+        qwen.persistent_kv_cache = Some(HybridKvCache::new_with_options(
+            &qwen.model.cfg, &device, 512, 2, true).unwrap());
+        let mut served = AncestorForkHarness::new(&mut qwen, budget);
+        let first: Vec<u32> = (10..10 + (STABLE + CUE) as u32).collect();
+        assert_eq!(served.turn(first.clone(), Some(STABLE), 4, false, false), Some((0, 4)));
+        let live = served.retained[0].tokens.clone();
+        assert!(live.len() > STABLE + CUE + 1);
+        assert!(matches!(served.retained[0].draft_prefix,
+            Qwen35DraftPrefix::TargetOnly(DFlash2Refusal::NoJointConfiguration)));
+        let parent = served.anchors[0].deepest().unwrap().clone();
+        let parent_bytes = served.anchors[0].owned_bytes();
+        let parent_image = parent.draft.as_ref().expect("native paired main ancestor");
+        assert!(parent_image.matches_tokens(&first[..STABLE]));
+        assert_eq!(parent_image.logical_tokens(), STABLE);
+        let parent_words = parent.kv.test_image_words();
+        let old_ticket = served.anchors[0].ticket(parent.id).unwrap();
+        served.anchors[0].abort_transaction(old_ticket).unwrap();
+        let peer_target = served.guard.kv.as_ref().unwrap().spill_slot(SlotId(1)).unwrap();
+        let peer_draft = served.guard.model.dflash2.as_mut().unwrap()
+            .test_lane_checkpoint_bits(1).unwrap();
+        if restored_origin {
+            // A was displaced before B arrived. Its selected resume must
+            // survive being taken out of the store and rewound for B, too.
+            spill_reclaimed_qwen35_slot(
+                served.guard.kv.as_ref().unwrap(), &mut served.spills, SlotId(0),
+                &mut served.retained[0], &mut served.anchors[0],
+                Some((&device, served.guard.model.dflash2.as_mut().unwrap())),
+            ).unwrap();
+            assert_eq!(served.spills.len(), 1);
+            assert!(served.retained[0].is_empty() && served.anchors[0].is_empty());
+            served.guard.kv.as_mut().unwrap().reset_for_slot(SlotId(0)).unwrap();
+            served.guard.model.dflash2.as_mut().unwrap().clear_lane(0).unwrap();
+        }
+        if let Some(shared) = shared {
+            let lcp = STABLE + shared;
+            let mut fork = live[..lcp].to_vec();
+            // The first new token must really differ, including when the
+            // branch shares generated answer tokens after the five-token cue.
+            fork.push((live[lcp] + 1) % 512);
+            fork.extend(400..408);
+            assert_eq!(fork.iter().zip(&live).take_while(|(a, b)| a == b).count(), lcp);
+            let fallback = matches!(settlement, AncestorForkSettlement::Ordinary);
+            let boundary = (!fallback).then_some(fork.len() - CUE);
+            let max_tokens = match settlement {
+                AncestorForkSettlement::Seed => 1,
+                AncestorForkSettlement::Ordinary => 2,
+                AncestorForkSettlement::Cancel => 3,
+            };
+            let cancel = matches!(settlement, AncestorForkSettlement::Cancel);
+            let result = served.turn(fork, boundary, max_tokens, false, cancel);
+            assert_eq!(result, (!cancel).then_some((STABLE, max_tokens)));
+            if restored_origin {
+                assert!(served.guard.kv.as_ref().unwrap()
+                    .plan_slot_anchor_restore(SlotId(0), &parent.kv).is_err(),
+                    "transport rebinds the current ledger, not stale pre-reset lineage handles");
+            }
+            let stored = budget != 0 && budget != 1;
+            assert_eq!(served.spills.len(), usize::from(stored));
+            assert_eq!(served.spills.resident_bytes() > 0, stored);
+            assert!(served.spills.resident_bytes() <= budget);
+            let (child_id, discard_only, has_draft) =
+                served.last_pending.expect("the production request captured its own checkpoint");
+            assert_eq!(discard_only, !stored);
+            assert_eq!(has_draft, stored);
+            if !stored || cancel {
+                assert_eq!(served.anchors[0].deepest().unwrap().id, parent.id);
+                assert_eq!(served.anchors[0].owned_bytes(), parent_bytes);
+                assert!(std::sync::Arc::ptr_eq(
+                    served.anchors[0].deepest().unwrap().draft.as_ref().unwrap(), parent_image));
+                assert_eq!(served.anchors[0].deepest().unwrap().kv.test_image_words(), parent_words);
+                assert!(served.anchors[0].anchor(child_id).is_none(),
+                    "discarded pending child cannot become a committed branch handle");
+            } else {
+                assert_ne!(served.anchors[0].deepest().unwrap().id, parent.id,
+                    "admitted spill preserves ordinary checkpoint advancement");
+                assert!(served.anchors[0].anchor(parent.id).is_none(), "K1 prunes the displaced parent");
+            }
+            assert!(served.anchors[0].validate_ticket(old_ticket).is_err());
+        }
+        let expected_spill = (shared.is_some() && budget > 1).then(|| {
+            if matches!(settlement, AncestorForkSettlement::Cancel) {
+                live.clone()
+            } else {
+                served.retained[0].tokens.clone()
+            }
+        });
+        let mut returning = live.clone();
+        returning.extend(300..308);
+        // Route-qualified admission must replay the older paired anchor, not
+        // mistake the longer target-only tail for a maintained draft prefix.
+        assert_eq!(served.turn(returning.clone(), Some(returning.len() - CUE), 1, true, false),
+            Some((STABLE, 1)), "shared={shared:?} budget={budget}: original main must not go cold");
+        assert_eq!(served.anchors[0].deepest().unwrap().prompt_tokens, first[..STABLE]);
+        assert!(std::sync::Arc::ptr_eq(
+            served.anchors[0].deepest().unwrap().draft.as_ref().unwrap(), parent_image),
+            "full-live paired replay retains its common parent even when cached != old live length");
+        assert_eq!(served.anchors[0].owned_bytes(), parent_bytes);
+        let mut remaining = served.spills.newest_first();
+        assert_eq!(remaining.next().map(|(_, entry)| entry.payload.retained.tokens.as_slice()),
+            expected_spill.as_deref(), "returning main retains the correct displaced or tied ledger");
+        assert!(remaining.next().is_none(), "returning main must not duplicate bounded ownership");
+        assert_eq!(served.spills.resident_bytes() > 0, expected_spill.is_some());
+        assert!(served.spills.resident_bytes() <= budget);
+        assert!(served.retained[0].draft_prefix.maintained());
+        let runtime = served.guard.model.dflash2.as_mut().unwrap();
+        assert!(runtime.align_lane_prefix(0, &returning));
+        let ring = runtime.test_lane_checkpoint_bits(0).unwrap();
+        let cursor = served.guard.kv.as_ref().unwrap().sequence_len_for_slot(SlotId(0)).unwrap();
+        assert_eq!(cursor as usize, returning.len());
+        let logits = served.guard.model.model.forward_gpu_last_logits(
+            &[77], &[cursor as i32; 4], served.guard.kv.as_mut().unwrap(), SlotId(0)).unwrap();
+        let continuation = (
+            served.retained[0].tokens.clone(),
+            logits.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            ring,
+        );
+        if let Some(reference) = &reference {
+            assert_eq!(&continuation, reference,
+                "shared={shared:?} budget={budget}: native main continuation changed after fork");
+        } else {
+            reference = Some(continuation);
+        }
+        assert!(served.guard.kv.as_ref().unwrap().spill_slot(SlotId(1)).unwrap() == peer_target);
+        assert_eq!(served.guard.model.dflash2.as_mut().unwrap()
+            .test_lane_checkpoint_bits(1).unwrap(), peer_draft);
+    }
+}
+
+#[test]
+fn ancestor_fork_seed_completion_preserves_native_main_with_stored_or_refused_spill() {
+    ancestor_fork_native_roundtrip(AncestorForkSettlement::Seed);
+}
+
+#[test]
+fn ancestor_fork_fallback_ordinary_completion_preserves_native_main_with_stored_or_refused_spill() {
+    ancestor_fork_native_roundtrip(AncestorForkSettlement::Ordinary);
+}
+
+#[test]
+fn ancestor_fork_cancellation_preserves_native_main_with_stored_or_refused_spill() {
+    ancestor_fork_native_roundtrip(AncestorForkSettlement::Cancel);
+}
+
+#[test]
+fn no_tail_and_full_live_reclaims_leave_native_ledger_and_spill_budget_unchanged() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new().expect("Metal device");
+    let mut cache = HybridKvCache::new_with_options(&tiny_cfg(), &device, 32, 2, true).unwrap();
+    let live: Vec<u32> = (10..30).collect();
+    for anchor_len in [live.len(), 12] {
+        let (mut retained, mut anchors) =
+            seat_conversation(&mut cache, SlotId(0), &live, anchor_len, 7);
+        let mut spills = Qwen35SlotSpillStore::new(1 << 30, 8);
+        let before = cache.spill_slot(SlotId(0)).unwrap();
+        let owned = anchors.owned_bytes();
+        let mut prompt = live.clone();
+        prompt.push(200);
+        let preferred = Some(preference(anchor_len, true));
+        let result = reclaim_qwen35_slot(
+            &mut cache, &mut spills, SlotId(0), &mut retained, &mut anchors,
+            preferred, &prompt, None, None, None, false,
+        ).unwrap();
+        assert_eq!(result.preference, preferred);
+        assert!(spills.is_empty());
+        assert_eq!(spills.resident_bytes(), 0);
+        assert_eq!(anchors.owned_bytes(), owned);
+        assert!(anchors.pending().is_none() && anchors.open_transaction().is_none());
+        assert_eq!(retained.tokens, live);
+        assert!(cache.spill_slot(SlotId(0)).unwrap() == before);
     }
 }
