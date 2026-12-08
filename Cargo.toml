@@ -150,7 +150,7 @@ console = "0.15"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 # Chat templates consume client JSON object order as part of their wire format.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 # ADR-045 setup owns a closed, bounded TOML configuration document. Pin the
 # parser/serializer so canonical producer bytes and hostile-input behavior do
 # not drift under an otherwise unrelated dependency update.
