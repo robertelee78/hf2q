@@ -4,7 +4,8 @@
 - **Status:** Accepted; implementation authorized for the v0.1.30 program
 - **Decider:** Robert E. Lee (product owner), 2026-11-10
 - **Scope:** every enabled hf2q text-generation architecture; Qwen3.8 is the first qualified checkpoint
-- **Updated:** 2026-11-22 — record registered D4 active consumed verifier-body overlap, persistent same-row ordinary comparisons, exact task/prefix proof and independently audited unprofiled observations; numerical, family and release qualification remain open.
+- **Updated:** 2026-12-07 — add the ADR-066 V4.1-Flash-1017 adapter and distinct DFly2 compatibility/qualification obligation; native DSpark is not a DFlash2 checkpoint and qualified defaults follow ADR-068.
+- **History (2026-11-22):** registered D4 active consumed verifier-body overlap, persistent same-row ordinary comparisons, exact task/prefix proof and independently audited unprofiled observations; numerical, family and release qualification remain open.
 - **Amended by:** [ADR-068: Fastest correct automatic serving defaults](ADR-068-fastest-correct-serving-defaults.md) for the bounded v0.1.31 default-selection repair; historical v0.1.30 measurements and unfinished optimization obligations remain separate.
 
 ## Problem
@@ -86,6 +87,7 @@ text-generation architecture is in scope through an explicit adapter:
 | `qwen35moe`, including Qwen3.5/3.6 | MoE recurrent/attention capture, routing and confidence-priced verify | Yes for Qwen3.6: `incoai/Qwen3.6-35B-A3B-DFlash2@51ef7b6923ad6c14cb1bb41c37a9041446496ab6`; no compatible Qwen3.5 checkpoint found |
 | `gemma4` dense and MoE | Gemma hybrid-cache capture, verify and rollback | Yes for `google/gemma-4-E2B-it` and `google/gemma-4-31B-it`; no checkpoint matching the release-gate `gemma-4-26B-A4B-it` artifact found |
 | `deepseek4` | DeepSeek recurrent/attention capture, MoE verify and rollback | No compatible DeepSeek-V4 checkpoint found |
+| `deepseek41` / V4.1-Flash-1017 (ADR-066) | explicit shared-KV/index, hyper-connection/Engram capture, verify and rollback adapter | Native MTP/DSpark is bundled with the target, not DFlash2. Distinct DFly2 candidate `AngelSlim/DS-V4.1-Flash-DFly2-B6@018ab15e33c6af2a458f3a2bca25872e9ceb7e5a` exists; compatibility with the exact 1017 target remains unproven. |
 
 Embedding-only architectures do not decode and are excluded. Conversion-only
 architectures enter this table when their generation surface is enabled; they
@@ -114,19 +116,31 @@ dimensions; its 5,494,652,680-byte weights have SHA256
 Both use the nested `speculators` config envelope, which requires a separate
 versioned config schema even though the tensor naming convention is shared.
 
-The search found no DFlash2 checkpoint compatible with DeepSeek-V4 and none for
-the release-gate Gemma 4 26B-A4B target. A family or target without compatible
-trained weights can receive the shared runtime and explicit adapter, but hf2q
-must report DFlash2 as unavailable until source-bound weights and their
-training/export provenance exist. Synthetic or cross-family weights cannot
-qualify a production path.
+The decision-time search found no DFlash2 checkpoint compatible with
+DeepSeek-V4-Flash-0731 and none for the release-gate Gemma 4 26B-A4B target.
+That historical finding is not a claim that V4.1 has no alternative drafter.
+A family or target without compatible trained weights can receive the shared
+runtime and explicit adapter, but hf2q must report DFlash2 as unavailable until
+source-bound weights and training/export provenance exist. Synthetic or
+cross-family weights cannot qualify a production path.
+
+[ADR-066 D1–D5](ADR-066-deepseek-v41-flash.md) governs V4.1's native
+MTP/DSpark and alternative-drafter qualification. The published
+[DFly2 candidate](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6/tree/018ab15e33c6af2a458f3a2bca25872e9ceb7e5a)
+names the unsuffixed V4.1-Flash base, not the pinned 1017 target. Its
+`DFlyDeepseekV41DraftModel` architecture and target KV/index-sharing graph
+require their own validated descriptor even though its `model_type` is
+`deepseek_v41`. Do not load it as a target, native DSpark, or DFlash2 graph.
+Share verification, transactions, scheduling and overlap machinery only where
+the explicit contracts agree. Prove target compatibility and paired
+Apple Silicon end-to-end gains; the vendor's NVIDIA results are not local proof.
 
 The implementation order follows available evidence, not family preference:
 the shared checkpoint/runtime/selector/transaction layer first; Qwen3.8 and
 Qwen3.6 end-to-end because their exact weights and target artifacts exist;
 Gemma adapters against an exact supported target/checkpoint pair next; and
-DeepSeek when compatible weights exist. This is one cross-family program, not a
-Qwen implementation followed by uncommitted ports.
+DeepSeek's explicit native/alternative paths under ADR-066. This is one
+cross-family program, not a Qwen implementation followed by uncommitted ports.
 
 ## Prior hf2q work: reusable and rejected
 
