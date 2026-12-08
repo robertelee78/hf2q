@@ -1,19 +1,22 @@
 # ADR-066: DeepSeek-V4.1-Flash-1017 — conversion, loading, inference and agentic serving
 
-- **Status:** Proposed
+- **Status:** Accepted; execution authorized by the owner's 2026-12-07 direction to prepare the reviewed tasks for execution. Implementation, hardware qualification and release acceptance remain open.
 - **Date:** 2026-11-02
-- **Updated:** 2026-11-02 — amended by the owner after a field report: UD-IQ1_S runs on a 128 GiB M5 Max (the peer, about 360 tok/s prefill and 35 tok/s decode). hf2q supports UD-IQ1_S on the M5 Max as its first V4.1 target, starting now; the M5 Ultra remains the target for the higher-quality versions.
-- **Updated:** 2026-11-03 — operator decision (ADR-063 v0.1.30 speed program): the IQ2_XXS subset of N1, N3 and N4 is pulled ahead of B2 as its own story, N-IQ2XXS, for ADR-063 Q4-DS4-RACE (#667), which serves ds4's DeepSeek-V4-Flash-0731 IQ2_XXS file. N1, N3 and N4 are narrowed to build on it, with no duplicate kernels. Design: `docs/research/adr066-iq2xxs-subset-design.md`.
-- **Updated:** 2026-11-03 (later) — operator approval of the N-IQ2XXS design (`docs/research/adr066-iq2xxs-subset-design.md` §3), jointly with ADR-063 Q4-DS4-RACE (#667); see N-IQ2XXS.
+- **Updated:** 2026-12-07 — owner priority: latest full-quality V4.1-Flash-1017, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
+- **History (2026-11-02):** the owner added UD-IQ1_S serving on a 128 GiB M5 Max after a peer field report of about 360 tok/s prefill and 35 tok/s decode. It was then the first target; the 2026-12-07 priority supersedes that ordering.
+- **History (2026-11-03):** N-IQ2XXS was pulled ahead for ADR-063 Q4-DS4-RACE (#667), with owner approval of `docs/research/adr066-iq2xxs-subset-design.md` §3. Its types and kernels are reused, not implemented again.
 - **Deciders:** Robert E. Lee (product owner)
+- **Design review:** Independent Opus review, 2026-12-07 — PASS, no blocking design findings. Document review is not runtime, performance or release proof.
 - **Tags:** deepseek, deepseek41, gguf, split-gguf, mxfp4, iq-quants, engram, dspark, vision, m5-max, m5-ultra, agentic-serving
 - **Depends on:** ADR-042, ADR-063, ADR-065
 - **Amends (when the named story lands):** ADR-004 and README conversion compatibility (C4), ADR-062 D5 effort table (E3), ADR-042 variant relationship (Q6), `docs/shipping-contract.md` production and r2c matrices (M4, Q5), README, ADR-017 and `docs/shipping-contract.md` for M5 Max support (M6)
-- **Related:** ADR-033, ADR-035, ADR-050, ADR-052, ADR-053, ADR-056, ADR-059, ADR-061
+- **Related:** ADR-033, ADR-035, ADR-050, ADR-052, ADR-053, ADR-056, ADR-059, ADR-061, ADR-067, ADR-068
 - Stable source ID: ADR-066
-- Audited baseline: hf2q `188c277e` (origin/main, 2026-11-01) with mlx-native `=0.15.15` (`9c67e1f`). Cited hf2q lines refer to that commit.
-- Model sources studied: `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `1bae0e1088993b9b82de08f59de5be5a34e42170` (official FP8/FP4 checkpoint, reference `inference/` and `encoding/`); `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at `8a6ec9cf118e785a362ea94ee123c61c70553be6`.
-- Reference implementations studied read-only: the upstream peer `3c809f443` (DeepSeek-V4.1 merged in #31086 `74bca3950`, review fixes #31137); the unsloth fork of the peer (PR #298) for its GGUF type table; antirez ds4 `c97964b` (C/Metal, V4.1 text, vision, Engram, DSpark, SSD streaming); `deepseek-ai/deepseek-recipe` `935817c` (official Rust prompt toolkit).
+- Original audited baseline: hf2q `188c277e` (2026-11-01), mlx-native `=0.15.15` (`9c67e1f`). The original implementation-audit line references below describe that snapshot, not current capabilities.
+- Current source audit: hf2q `05c25c4c514c809a582bdb1d49a74e871e098df9`, published mlx-native `=0.24.0` (crate SHA-256 `522f97e41655e16367e57116e7f18fa2132ab933d3c6db390bd8a34e8d7900a6`).
+- Official target: `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518`. All 48 weight-file LFS identities and the inspected configuration, tokenizer and reference-code blob identities match the earlier pin `1bae0e1088993b9b82de08f59de5be5a34e42170`; the later inventory adds `chat_template.jinja`. Further revision changes require B2 review.
+- Original third-party references: `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at `8a6ec9cf118e785a362ea94ee123c61c70553be6`; the peer `3c809f443` (V4.1 merge #31086, `74bca3950`); the Unsloth fork for type tables; ds4 `c97964b`; official Rust `deepseek-recipe` `935817c`.
+- Primary served reference: mlx-serve `1932fe6be7bd002c77173ef3dd3729f78ae0acbe` and `ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless` snapshot `85002f89c120efa1bfa10afc497b253d6c90bc2f`. B2 binds the actual running binary and effective settings separately from the source checkout.
 
 ## Context
 
@@ -34,7 +37,7 @@ DeepSeek-V4.1-Flash-1017 is a 748B-parameter model with 16B active parameters (`
 | Context | YaRN ×16 to 1,048,576 | 1,048,576 declared; launcher cap 262,144 |
 | Vision | 32-layer ViT (dim 1024, patch 14) + aligner; image token 129264 | none |
 
-The source checkpoint is 510.3 GB in 48 safetensors shards: FP8 E4M3 dense weights with 32×32 UE8M0 scales, routed experts packed FP4 E2M1 with one E8M0 scale per 32 values, and Engram tables in E4M3 with one E8M0 scale per 32 values per row. The model card ships no Jinja template; prompt format is defined by `encoding/encoding.py` (55 passing reference tests and 5 goldens) and the official Rust `deepseek-recipe`.
+The source checkpoint is 510.3 GB in 48 safetensors shards: FP8 E4M3 dense weights with 32×32 UE8M0 scales, routed experts packed FP4 E2M1 with one E8M0 scale per 32 values, and Engram tables in E4M3 with one E8M0 scale per 32 values per row. The latest repository includes a Jinja template despite the older model-card statement to the contrary. Prompt authority remains the pinned `encoding/encoding.py` fixtures and the explicitly specified hf2q API adapter; Python, deepseek-recipe and Jinja effort aliases are not interchangeable.
 
 ### The third-party GGUFs
 
@@ -43,7 +46,7 @@ Unsloth publishes split GGUF sets (shard 1 holds metadata only, 0 tensors; `spli
 | Unsloth quant | Body GB (non-Engram) | Engram table | Routed-expert types | Admissible under this ADR |
 |---|---:|---|---|---|
 | UD-IQ1_S | 122.4 | IQ4_NL 110.6 | IQ1_S, IQ2_XXS | Yes (M5 Max target, section M) |
-| UD-IQ1_M | 139.8 | IQ4_NL 110.6 | IQ1_M and others | No (IQ1 quant) |
+| UD-IQ1_M | 139.8 | IQ4_NL 110.6 | IQ1_S and IQ2 variants; no IQ1_M/type 29 in the inspected set | No (product scope) |
 | UD-IQ2_XXS | 165.3 | Q5_K 135.2 | IQ2_S, IQ2_XXS, IQ3_XXS, IQ1_S, IQ2_XS, Q2_K | Yes |
 | UD-Q2_K_XL | 199.6 | Q5_K 135.2 | IQ3_XXS, IQ2_XXS, IQ2_S, IQ3_S, MXFP4, IQ2_XS | Yes |
 | UD-IQ3_XXS | 233.5 | Q6_K 161.3 | MXFP4, Q3_K, IQ3_XXS, IQ2_S, IQ3_S, IQ2_XXS, IQ2_XS | Yes |
@@ -56,7 +59,7 @@ Non-expert tensors are Q8_0, Q6_K, Q5_K, BF16 or F32 in every quant. The Engram 
 
 **GGML type 43 means two different layouts.** Upstream ggml defines `GGML_TYPE_F8_E4M3 = 43` with block size 1 and no scale (added 2026-10-29). The unsloth fork defines `GGML_TYPE_MXFP8 = 43` as `{u8 e8m0; u8 e4m3[32]}`, 33 bytes per 32 values. The published 202,758,032,592-byte table shard equals 768,022,850 × 264 + 192 header bytes, which only the fork layout fits. The upstream peer reads that tensor as 1 byte per value, which passes its bounds check and decodes garbage; mlx-native's byte-length check (`src/gguf/mod.rs:423-453`) would likewise not notice. ds4 uses a third, private row layout. Upstream's converter writes the Engram table as BF16 (393.2 GB).
 
-### Where hf2q stands
+### Original implementation audit (2026-11-01)
 
 hf2q serves DeepSeek-V4-Flash-0731 in production (ADR-042) and cannot load either V4.1 artifact family. In load order:
 
@@ -70,61 +73,87 @@ hf2q serves DeepSeek-V4-Flash-0731 in production (ADR-042) and cannot load eithe
 8. **Serving.** The native encoder implements the 0731 format. V4.1 changes 22 encoding details, including spaced DSML tags (`<｜DSML｜ calls>`), a `<｜System｜>` token (id 128799), numeric reasoning effort 1–100 rendered after BOS, `developer` role removal, `\n\n` content-part joins, tool placement on the leading system message, and argument normalization. The unsloth GGUF's tokenizer pre-type `joyai-llm` is refused by `deepseek4/tokenizer.rs:40`. Its embedded Jinja reproduces the reference only when tool-call arguments arrive pre-parsed. Reasoning controls route only `"deepseek4"` to the DeepSeek channel (`reasoning_controls.rs:314-322`).
 9. **DSpark and vision.** DeepSeek conversion drops `mtp.*`; the weight catalog rejects draft tensors; no DeepSeek vision projector exists (`src/inference/vision/mmproj.rs` supports Mlp, Gemma4v, Qwen3VlMerger and Resampler).
 
+The 2026-12-07 re-audit changes several blockers above: `joyai-llm` and zero-padded trailing compression entries are accepted; published mlx-native 0.24.0 supplies IQ2_XXS expert kernels/CPU decoding and IQ4_XS source registration. These do not prove V4.1 geometry. Its GGUF parser also incorrectly maps wire type 17 to I16; canonical type 17 is IQ2_XS and I16 is 25. N1 corrects this before admitting affected types. Quantized conversion destinations still pass through F16, but direct F32/BF16/I32 destinations do not. Generic config parsing already reads `text_config`; V4.1-specific dtype gates, mappings, graph and cache semantics remain missing.
+
 ### Hardware
 
-The current host is an M5 Max with 128 GiB and 186 GB of free disk. UD-IQ1_S fits it: its body is 122.4 GB (114 GiB) of resident weights, the Engram table stays on SSD, and V4.1's KV cache is small (about 0.1 GiB per 32K-token slot). It needs the GPU memory limit raised above the default recommended working set (107.52 GiB) with `iogpu.wired_limit_mb`, and about 56 GB of disk freed plus headroom for the 233 GB set and its 0.97 GB projector. A colleague reports the peer running UD-IQ1_S on an identical M5 Max at about 360 tok/s prefill and 35 tok/s decode. Decode reads about 7.5 GB of weights per token (attention, shared expert, output head and 6 of 384 experts per layer), so 35 tok/s is about 260 GB/s, consistent with fully resident weights rather than SSD paging. M1 reproduces this. The original analysis treated hf2q's ADR-042 peak budget (116 GiB) as a hardware limit and wrongly concluded that nothing fits. The DSpark drafter (7.43 GiB) does not fit beside the UD-IQ1_S body, so it is not offered on the M5 Max. Every other admissible quant needs the M5 Ultra (512 GB, expected December 2026; Metal limits and SSD unmeasured); the smallest, UD-IQ2_XXS, has a 165.3 GB body. On the M5 Ultra every admissible body fits with the Engram table on SSD; UD-Q4_K_XL body plus table (≈466 GiB) would exceed a working set scaled from the M5 Max ratio (≈430 GiB), so the table stays off-GPU in every mode. Storage on the M5 Ultra for the full program is about 3.7 TB (source 510 GB, the hf2q profiles 1,691 GB, the three largest admissible unsloth quants 1,494 GB), about 4.4 TB with interim IQ artifacts, plus staging for the admissible unsloth quants.
+The original 128 GiB M5 Max/disk estimates and the IQ1_S peer field report motivated section M. They are historical capacity evidence, not a current host inventory or a prerequisite to the full-quality target. The owner now reports that mlx-serve serves the supplied Lossless pack well. Q1 records the actual reference host and resource limits for a matched comparison; it does not repeat a feasibility experiment merely to confirm that observation. Engram remains off-GPU. Reduced-quality M5 Max support remains separately qualified under section M.
+
+### Current full-quality target and implementation plan
+
+The primary target is the latest **unpruned 384-expert** 1017 checkpoint, with original FP4 experts, FP8 dense values, Engram, vision and DSpark. A lower-quality quant or pruned model MUST NOT stand in for it.
+
+The supplied reference pack's retained snapshot inventory contains 80 root safetensors files (309,150,021,216 bytes, including draft and vision) and two original Engram source shards (203,073,077,576 bytes). Its root index contains 1,832 tensors, including 112 `language_model.mtp.*` tensors. The `omlx_deepseek_v41` metadata declares 312 MXFP8 and 129 MXFP4 modules and planar FP8-code/E8M0-scale table locations. Header/extent and inventory-size inspection is not a fresh payload-hash or whole-pack value-equivalence proof; B2 and C8a require those bindings.
+
+mlx-serve's own V4.1 graph, `engram.zig`, `cache_codec.zig`, `decode/`, `prompt/` and `vision.zig` are design references, not dependencies to link or external processes to call. The owned hf2q conversion path remains official-source-to-GGUF; the existing Lossless pack is the served comparison artifact. Direct MLX-pack import is not silently added by architecture registration.
+
+| Order | Deliverable | Governing work |
+|---|---|---|
+| 1 | Freeze latest source, working reference, numerical modes and acceptance thresholds; protect 0731 | B1–B4, B6, Q1 |
+| 2 | Preserve source values, keep Engram off-GPU, produce the lossless artifact and companions | N1, N2, N6, N8, S1–S3, L1–L5, C1–C5, C8a, C9a, D1, V1 |
+| 3 | Prove the owned graph, shared cache, recovery and four-agent execution | S4, G1–G6, E1–E5, E7a, E8 |
+| 4 | Complete vision, DSpark and the fast served execution matching mlx-serve | V2–V3, D2–D4, G7 |
+| 5 | Pass the real omp workflow, matched quality/performance and release gates; lift only the qualified profile | E6, Q2a, Q3–Q6, E7b |
+
+The additional IQ types, reduced profiles and M5 Max release remain obligations, but are not prerequisites to this first full-quality release. N1 is narrowed to baseline storage; N3–N5 own the additional IQ registrations. C9d owns the reduced MXFP4 profile's real conversion. No issue is complete merely because one baseline capability landed.
 
 ## Decision
 
-### Product decisions (owner, 2026-11-02)
+### Product decisions (owner; priority amended 2026-12-07)
 
 | # | Decision |
 |---|---|
-| P-1 | hf2q supports DeepSeek-V4.1-Flash-1017 on the 512 GB M5 Ultra through **both** paths: `hf2q serve` loads the unsloth split GGUFs, and `hf2q convert` produces hf2q-owned V4.1 GGUFs from the official checkpoint. M5 Max support is limited to serving UD-IQ1_S (P-11). |
+| P-1 | hf2q supports the latest pinned DeepSeek-V4.1-Flash-1017 through owned official-source conversion and qualified GGUF serving. The first target is the full-quality Lossless baseline matching mlx-serve; additional Unsloth quant support and M5 Max UD-IQ1_S support remain separately qualified obligations. |
 | P-2 | Weight types in scope: MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_S kernels, plus the existing Q2_K–Q8_0 family. IQ1_S kernels admit UD-IQ1_S and UD-IQ2_XXS. UD-IQ1_M and any IQ1 output from `hf2q convert` remain out of scope. (Amended 2026-11-02.) |
-| P-3 | `hf2q convert` writes the Engram table as Q8_0 (MXFP4 profile), Q6_K (IQ3 profiles) or Q5_K (IQ2 profiles), **and** offers a lossless MXFP8 encoding in the fork's type-43 layout as an explicit option. |
+| P-3 | The primary `deepseek41-mxfp4-lossless` profile preserves every decoded checkpoint tensor value, not only experts and Engram. Lower-quality profiles write Engram as Q8_0 (MXFP4), Q6_K (IQ3) or Q5_K (IQ2). Lossless Engram uses explicitly marked MXFP8 in the fork's type-43 layout; upstream interoperability limits are disclosed. |
 | P-4 | The release imatrix for hf2q IQ profiles is hf2q-generated. The unsloth imatrix MAY be used as an explicit, receipt-bound operator input for interim IQ artifacts. |
-| P-5 | V4.1 numerics match the DeepSeek reference exactly, including its activation fake-quantization. The Numerical contract below defines how "exactly" is proven. |
-| P-6 | The M5 Ultra release (Q6) includes text, the DSpark drafter and vision. Work is ordered text first; DSpark and vision depend on the text forward pass. The M5 Max release (M6) includes text and vision; DSpark does not fit there. |
+| P-5 | The DeepSeek full-forward oracle defines primitive and diagnostic correctness. Production qualification additionally matches the working mlx-serve Lossless baseline under the explicit served-execution contract below; approximate CED replay is never described as exact recovery. |
+| P-6 | The full-quality release (Q6) includes text, the DSpark drafter and vision on the Q1-qualified reference-capable host. Text correctness precedes draft/vision integration. The separately qualified M5 Max release (M6) includes text and vision, without DSpark. |
 | P-7 | Four-agent joint decode is required at release, matching V4's production default. |
-| P-8 | 1M-token context per slot in the M5 Ultra release (Q6). The M5 Max release (M6) supports the context frozen in B6 from M1's measurement. |
-| P-9 | Execution starts now on the M5 Max with UD-IQ1_S (section M). Work that needs more than 128 GiB starts when the M5 Ultra arrives (December 2026). (Amended 2026-11-02.) |
+| P-8 | 1M-token context per slot in the full-quality release (Q6), with four slots. Section M supports the context frozen in B6 from M1's measurement. |
+| P-9 | Execute the full-quality target and matched mlx-serve qualification first on the reference-capable host. Do not wait for all IQ profiles, the M5 Max milestone or a historical hardware-arrival date. Builds and model runs still require the integration owner's reserved host window. |
 | P-10 | The agentic serving gate uses omp, not OpenCode. |
-| P-11 | hf2q offers supported V4.1 serving of UD-IQ1_S on a 128 GiB M5 Max, documented as the lower-quality option, released when section M is qualified and ahead of the M5 Ultra release. (Added 2026-11-02.) |
+| P-11 | UD-IQ1_S on a 128 GiB M5 Max remains a separately supported lower-quality target after section M qualifies it. It does not precede or satisfy the full-quality release by requirement. |
+| P-12 | Match or exceed mlx-serve's prefill/decode throughput and match its first-semantic-token and cached-turn latency within the B6 noise envelope, while preserving model quality, tool/vision semantics, prefix reuse and multi-agent isolation. Loading the model alone is not acceptance. |
+| P-13 | Greedy non-speculative decoding is the correctness and performance control, not the production ceiling. Qualify native MTP/DSpark, compatible DFlash2-style alternatives and combined target/runtime optimizations. Under ADR-068, use the fastest correct qualified configuration automatically for its measured workload and host envelope; retain user kill switches, not permanent opt-in acceleration. |
 
 ### Defaults adopted in this ADR
 
-Items marked **(owner review)** are listed again under Owner confirmations.
+The defaults below govern execution. Changing the accepted product or numerical contract requires an explicit amendment; a task becoming Ready does not claim its implementation or qualification is complete.
 
 - **Structure.** V4.1 is a `Deepseek4Variant::{V4Flash0731, V41Flash1017}` inside `src/inference/models/deepseek4/`, resolved only from the exact `general.architecture` string; every divergent behaviour is an exhaustive `match`, and unknown strings still fail. A per-layer `LayerPlan` resolved once at load replaces the `ratio == 4/128` predicates. V4.1-only logic lives in new focused files. One binary serves both variants. Rationale: reuses the ADR-063 scheduler, joint-decode, cooperative-prefill, anchor and supervisor machinery (about 6,300 serve LOC and 673 `engine.rs` references typed on DeepSeek), follows the `Qwen35Variant` precedent and what both peers converged on (ds4 variant enum; the peer's subclass), and keeps AGENTS.md's explicit-family rule.
-- **Experimental gating until qualification.** `deepseek41` serve admission and `deepseek_v41` conversion require `HF2Q_UNSAFE_EXPERIMENTS=1` (shipping-contract Category 3) until a qualifying story lifts the gate for specific artifacts: M5 lifts it for UD-IQ1_S on the M5 Max after M2–M4; E7b lifts it for artifacts and profiles that Q2a, Q2b or Q2c qualified, after the M5 Ultra release gate exists (Q5). No release advertises V4.1 support for an artifact before its gate is lifted.
-- **Two first milestones.** M2 proves UD-IQ1_S end to end on the M5 Max, available now; it needs the IQ1_S and IQ2_XXS expert kernels and IQ4_NL Engram decoding. Q2a proves the MXFP4 artifacts end to end on the M5 Ultra: UD-Q4_K_XL, UD-Q8_K_XL and the hf2q MXFP4 profiles, with drafters and projectors. IQ quantizers, the native imatrix, the remaining unsloth quants and kernel tuning follow Q2a.
+- **Experimental gating until qualification.** `deepseek41` serving and `deepseek_v41` conversion require `HF2Q_UNSAFE_EXPERIMENTS=1` until E7b qualifies the primary profile through Q2a/Q3/Q4/Q5. Additional artifacts require their own Q2b/Q2c or section M evidence. No release advertises support merely because this ADR or an admission branch exists.
+- **First milestone.** Q2a proves `deepseek41-mxfp4-lossless` with the owned drafter and projector, followed by the Q3/Q4 matched served qualification and Q6 release. Q2b/Q2c, C9d and section M qualify additional artifacts independently; they do not gate the primary profile's release.
 - **Engram placement.** The table is never mapped as a Metal buffer, never joins the residency set and contributes zero resident bytes beyond a fixed staging buffer. Rows are read on the CPU with parallel `pread` on a dedicated descriptor, sorted and deduplicated per batch, decoded on the CPU into a BF16 staging buffer, and prefetched during prefill. `F_NOCACHE` is on provisionally; L3 measures it against buffered reads and keeps the faster one. No row cache in the first release, and no resident-table mode.
 - **Type 43.** mlx-native classifies a type-43 tensor by its byte extent, defined as the distance to the next tensor's offset or to end of file, less at most one alignment unit of padding: 264 bytes per 256-wide row is fork MXFP8, 256 bytes is upstream F8_E4M3. Exactly one layout MUST match; a tensor whose extent fits neither layout, or fits both (possible for tiny tensors within the padding tolerance), fails closed unless an explicit `deepseek41.engram.encoding` marker names the layout and the marker agrees with the extent. hf2q-written MXFP8 tables always carry `deepseek41.engram.encoding = "mxfp8_e4m3_e8m0_32"`. ds4's private row layout is not accepted.
 - **Shard sets.** A set is opened from its `-00001-of-NNNNN` path following the peer's validation rules (shard 0 first, `split.no` per shard, `split.count`, no duplicate tensors, `split.tensors.count` total), plus a check that no extra shard exists. The Engram shard is located by the tensor name `per_layer_token_embd.weight`. Hub-resolved sets MUST match the B2 lock's size and LFS SHA-256 per shard; a one-time SHA-256 per shard is recorded in the managed store and not repeated on every load. Local sets opened by path have no Hub identity: they load, and receipts label them `unverified-local`; this is how an unsloth Engram swap runs. Cache fingerprints include a content hash of the Engram shard, computed once per file identity, so a swapped table never reuses another table's cached state.
 - **Artifact identity.** V4.1 artifacts are identified by an explicit selector (an unsloth label such as `UD-Q4_K_XL` or an hf2q profile name) plus the shard-set identity, not by `general.file_type`.
-- **Conversion output.** Split sets: a metadata-only first shard, every non-Engram shard at most 50 GB, and the Engram tensor alone in its own shard. Metadata uses the upstream peer's keys plus `hash_layer_count = 0`; `tokenizer.ggml.pre = "joyai-llm"`; token 128799 marked control; a Jinja chat-template port is embedded for peer interop (validated against the reference goldens) and never executed by hf2q. The converter uses an F32 intermediate for `deepseek_v41`, never F16. Default outputs are the text set plus a paired `deepseek41v` projector; the `dflash` drafter is an explicit additional output.
+- **Conversion output.** Split sets: a metadata-only first shard, every non-Engram shard at most 50 GB, and the Engram tensor alone in its own shard. Metadata uses the upstream peer's keys plus `hash_layer_count = 0`; `tokenizer.ggml.pre = "joyai-llm"`; token 128799 marked control; a Jinja chat-template port is embedded for peer interop (validated against the reference goldens) and never executed by hf2q. The converter uses an F32 intermediate for `deepseek_v41`, never F16. Default outputs are the text set plus a paired `deepseek41v` projector; D1b adds a separately identified native DSpark `dflash` companion to the lossless production bundle. Qualified serving automatically resolves that exact compatible companion, obtaining missing approved artifacts under the normal download policy; it does not require an extra performance-enabling flag.
 - **Request mapping.** Reasoning effort accepts an integer 1–100, a decimal string "1".."100", or a name: `none`/`minimal` → thinking off, `low` 50, `medium` 75, `high` 75, `xhigh` 100, `max` 100 (names follow ADR-062 D5's tiers; numbers follow `encoding.py` and deepseek-recipe); absent with thinking on → 75; bool, float and out-of-range values → 400 with `param=reasoning_effort`. ADR-062 D5's `thinking_token_budget` ceilings apply as an independent cap: by name for named efforts, and for numeric efforts 1–50 → the `low` ceiling, 51–75 → the `high` ceiling, 76–100 → no ceiling. Thinking is on by default. `developer` maps to `system` (the reference raises). Tools attach only to a leading system message (an empty one is inserted otherwise). `tool_choice` `required`/named while thinking keeps hf2q's grammar-constrained path (deepseek-recipe returns 400). Family defaults when the request omits them: temperature 1.0 and top_p 1.0 (model card); `max_tokens` 8,192 without thinking, 65,536 with thinking, 131,072 at effort 100 (deepseek-recipe; the model card's "≥ 256K" recommendation is an operator setting, not a default). Tool namespaces are deferred.
-- **Not ported to V4.1 at release (owner review):** the B=4 same-position decode cohort (`decode_cohort.rs`, used only when joint decode is disabled; V4.1 falls back to serial decode), KV grafts (ADR-059) and GLP steering/calibration (ADR-053/054). Graft and GLP flags are refused at startup when a `deepseek41` model is loaded. Grammar-constrained decoding and structured output (ADR-052, ADR-056, ADR-057) ARE ported (E8).
+- **Not ported to V4.1 at release:** the B=4 same-position decode cohort (`decode_cohort.rs`, used only when joint decode is disabled; V4.1 falls back to serial decode), KV grafts (ADR-059) and GLP steering/calibration (ADR-053/054). Graft and GLP flags are refused at startup when a `deepseek41` model is loaded. Grammar-constrained decoding and structured output (ADR-052, ADR-056, ADR-057) ARE ported (E8).
 
 ### Global acceptance and exclusions
 
-The program MUST deliver, on the M5 Max: supported UD-IQ1_S serving with the omp agentic gate (section M). It MUST deliver, on the M5 Ultra: loading and serving of every admissible unsloth quant; `hf2q convert` producing the C8a and C8b profiles from the pinned official checkpoint; text, DSpark and vision inference under the Numerical contract; four-agent joint decode; 1M-token context per slot; and an omp multi-turn agentic gate with OpenAI unary/SSE compatibility, native tool semantics, tool-result continuation, structured output and prefix reuse.
+The first release MUST deliver the latest full-quality `deepseek41-mxfp4-lossless` profile from owned conversion, text, DSpark and vision, four-agent execution, 1M-token context per slot, and an omp multi-turn gate with OpenAI unary/SSE compatibility, native tools, tool-result continuation, structured output and prefix reuse. Q3 and Q4 MUST establish quality and served performance against the working mlx-serve Lossless baseline. The broader program still qualifies every other admissible Unsloth quant, the reduced C8a/C8b profiles and section M; none is advertised before its own gates pass, and none substitutes for or blocks the first full-quality target.
 
 The program MUST preserve every product boundary in AGENTS.md: Rust-owned conversion, quantization and inference; no Python, peer engine or vendor converter at runtime; hosted GGUF bytes never satisfy `convert`; downloads only through `hf-hub` or operator scripts. Python and peer engines appear only in developer parity harnesses. The program MUST NOT regress DeepSeek-V4-Flash-0731 serving (the 0731 invariance gate).
 
-Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private tensor and row layouts and any ds4-produced V4.1 file (the standard-ggml ds4 DeepSeek-V4-Flash-0731 GGUF, IQ2_XXS/Q2_K/Q8_0/F16, is served under ADR-063 Q4-DS4-RACE using N-IQ2XXS, not by this ADR's V4.1 work); GPU-resident Engram tables; SSD expert streaming for 128 GiB hosts (successor watchlist); tool namespaces; executing a GGUF's embedded Jinja template; a hosted admission contract for `deepseek4` (0731); new drafter architectures beyond DeepSeek's DSpark.
+Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private tensor and row layouts and any ds4-produced V4.1 file (the standard-ggml ds4 DeepSeek-V4-Flash-0731 GGUF, IQ2_XXS/Q2_K/Q8_0/F16, is served under ADR-063 Q4-DS4-RACE using N-IQ2XXS, not by this ADR's V4.1 work); GPU-resident Engram tables; SSD expert streaming for 128 GiB hosts (successor watchlist); tool namespaces; executing a GGUF's embedded Jinja template; a hosted admission contract for `deepseek4` (0731); substituting untrained or cross-family draft weights. Compatible alternative drafters are in scope through D5, not silently treated as DSpark.
 
 ### Numerical contract
 
-- **Reference semantics.** DeepSeek's `inference/model.py`, `engram.py`, `vision.py` and `image_processor.py` at the pinned source revision define V4.1. hf2q MUST reproduce its activation fake-quantization: window KV FP8 E4M3 with E8M0 scale per 32 over all 512 dims including the RoPE tail (`model.py:708`); compressed KV FP4 E2M1 with an E4M3 scale per 16 (`:761`); indexer query and key MXFP4 per 32 without Hadamard rotation (`:546,553`); attention output FP8 per 32 before `wo_a` (`:787`); and FP8 per 32 activation quantization of every linear input whose checkpoint weight is FP8 or FP4 (`:181-205`), applied by tensor class regardless of GGUF storage type. The routed-expert down-projection input is the routing-weighted activation rounded to BF16 and then FP8-quantized (`:852-853`). Candidate selection pins the newest block to +inf and returns final indices in position order (`:580,584-611`).
+- **Two execution contracts.** Full-forward diagnostics use DeepSeek's pinned reference and the exact-input/tolerance rules below. Production qualification uses an explicitly versioned served profile matching the working mlx-serve baseline. B2/B6 record the actual reference binary and effective CED, attention precision, output-head, flash, DSpark, cache and sampling settings. Source defaults are evidence to inspect, not proof of the running configuration.
+- **Served numerical choices.** The inspected mlx-serve source defaults CED and F16 attention on, requests 8-bit/group-64 conversion of a dense head, and leaves exact speculative-row mode off (`numerics.zig:9–15`; `deepseek_v41.zig:765–802,2067–2076`). B6 freezes each adopted hf2q choice and its quality envelope; G7 implements and proves it. Do not disable successful reference fast paths to weaken the comparator. Do not copy its request-validation bugs or describe a Lossless weight pack as proof of unchanged runtime weights.
+- **CED and replay.** DeepSeek's full-forward implementation executes all backbone layers on prefill. The technical report's encoder-only prefill and last-window SWA replay are explicitly approximate; mlx-serve implements that distinction. A served CED mode MUST preserve committed global rows, track stale decoder state and pooling boundaries, and pass quality/recovery gates. Fingerprints and anchor images MUST distinguish numerical modes; exact snapshots MUST NOT be replaced silently by approximate sliced-prefix replay.
+
+- **Reference semantics (full-forward diagnostics).** DeepSeek's `inference/model.py`, `engram.py`, `vision.py` and `image_processor.py` at the pinned source revision define V4.1. hf2q MUST reproduce its activation fake-quantization: window KV FP8 E4M3 with E8M0 scale per 32 over all 512 dims including the RoPE tail (`model.py:708`); compressed KV FP4 E2M1 with an E4M3 scale per 16 (`:761`); indexer query and key MXFP4 per 32 without Hadamard rotation (`:546,553`); attention output FP8 per 32 before `wo_a` (`:787`); and FP8 per 32 activation quantization of every linear input whose checkpoint weight is FP8 or FP4 (`:181-205`), applied by tensor class regardless of GGUF storage type. The routed-expert down-projection input is the routing-weighted activation rounded to BF16 and then FP8-quantized (`:852-853`). Candidate selection pins the newest block to +inf and returns final indices in position order (`:580,584-611`).
 - **BF16 rounding points.** The reference keeps activations in BF16; hf2q keeps DeepSeek state in F32. B3 MUST enumerate every BF16 rounding point in the reference forward. hf2q MUST reproduce each rounding point that feeds a quantization, a selection (routing, top-k, candidates) or a hash, and MAY keep F32 elsewhere; each remaining F32-for-BF16 deviation is listed in B3 with its measured effect on the synthetic oracle. KV is stored as BF16 holding fake-quantized values.
 - **Ties.** Top-k, candidate and routing selections break exact ties toward the lower index in both hf2q and the B3 oracle (the reference's `torch.topk` tie order is unspecified).
 - **0731 invariance gate.** After every change that touches shared DeepSeek code: (a) logits, transcripts and serialized anchor images on the B1 production-route corpus (serial decode, matrix prefill, cooperative prefill, 4-lane joint decode, mixed steps) and the B1 diagnostic per-layer dumps MUST be byte-identical between the candidate binary and the pre-change main binary, both run in the same reserved window on the same macOS and Metal build; (b) performance MUST pass a paired, interleaved comparison with the pre-change binary: the candidate's decode and prefill medians are not slower by more than the larger of 2% and the noise floor of a same-window A/A run (one-sided; speedups pass); (c) the frozen B1 golden is a drift detector and is re-captured with the pre-change binary whenever the OS or Metal build changes. A story that deliberately changes 0731 arithmetic MUST say so, and then the fallback criterion (identical greedy transcripts, logit max-abs ≤ 1e-3, top-5 agreement) applies only after independent review.
 - **Synthetic oracle parity.** Quantization, selection and hash kernels fed the oracle's own inputs MUST produce bit-identical outputs. Floating-point ops MUST stay within a norm-wise relative error bound expressed in BF16 rounding units. End-to-end comparisons on the B3 models are teacher-forced: per-position KL divergence and top-1 agreement within bounds. All bounds are calibrated in B3 from oracle-versus-oracle perturbation (for example a different reduction order) and frozen in B6 before the first Metal comparison.
-- **Route references.** Joint decode is bitwise equal to serial decode; cooperative prefill is bitwise equal to solo prefill with the same chunk plan; a mixed step is bitwise equal to its solo parts (as ADR-063 established for 0731). Matrix and chunked prefill are compared with a token-serial, teacher-forced oracle within the synthetic bounds. DSpark speculation keeps exact transactions given identical logits, and its output stays within the decision envelope frozen in B6 against the non-speculative route; it is never described as bitwise equal.
-- **Real-model correctness.** On the M5 Ultra, Q2a runs a teacher-forced, layer-by-layer comparison of hf2q against `model.py` (B3 harness at real dimensions, one layer resident at a time, never co-resident with hf2q) for layers 0, 1, 2, 14, 20, 24 and 39, within the B6 bounds; on the M5 Max, M2 runs the same comparison for UD-IQ1_S. The oracle's weights are the same artifact's weights decoded independently of hf2q, so the comparison measures implementation error, not quantization loss. Against UD-Q8_K_XL, whose weights are value-equivalent to the official checkpoint (MXFP4 experts and the MXFP8 Engram table byte-exact, FP8 dense weights exactly representable in BF16), this also proves official-checkpoint semantics. Quantization loss is judged only by the quality rule below.
-- **Real-model quality.** hf2q running UD-Q8_K_XL (MXFP4 experts, BF16 dense) is the in-repo quality reference; no full-precision reference fits Apple hardware. Q2a–Q2c measure KL divergence and top-1 agreement of every admitted quant and profile against it on a fixed corpus; Q2b includes UD-IQ1_S. Until Q2b runs, M5 Max documentation cites Unsloth's published UD-IQ1_S figure, labelled as Unsloth's. Unsloth's published figures (the peer, F32 reference, no activation fake-quantization) are a sanity check, not a threshold. Pass thresholds are frozen in B6.
+- **Route references.** Within one declared numerical mode, joint decode is bitwise equal to serial decode; cooperative prefill is bitwise equal to solo prefill with the same chunk plan; a mixed step is bitwise equal to its solo parts. Matrix and chunked full-forward prefill use the token-serial oracle and B6 bounds. Speculative greedy tokens MUST be bitwise identical to non-speculative tokens under that same mode, including tie, grammar and stopping policy; a B6 tolerance between different engines or modes cannot excuse a speculative decision mismatch. Sampling MUST preserve the target distribution under the declared seed/policy; draft randomness is separate from target randomness and both state transitions are specified. Approximate CED is not claimed byte-identical to full-forward, nor are different engines' sampled transcripts claimed identical.
+- **Real-model correctness.** Q2a runs the lossless profile's full-forward diagnostic through the B3 real-dimension, teacher-forced comparison for layers 0, 1, 2, 14, 20, 24 and 39, one resident layer at a time. G7 separately localizes served-mode deviations against that diagnostic and the pinned mlx-serve reference. The oracle independently decodes the same weights, so implementation error is not confused with quantization loss. M2 applies the diagnostic rules to UD-IQ1_S.
+- **Real-model quality.** The primary served quality baseline is mlx-serve on the pinned unpruned Lossless pack. Q2a/Q3/Q4 MUST preserve its quality and actual coding/tool/vision outcomes under B6's teacher-forced and task-based criteria. Once qualified, hf2q's lossless profile is the internal reference for additional Q2b/Q2c artifacts. Unsloth quality figures remain labelled third-party context, not thresholds. Weight-value preservation, numerical-mode differences and quantization loss are reported separately.
 
 ### Measurement and acceptance rules
 
@@ -142,7 +171,7 @@ A story closes by type:
 
 ## Repository ownership
 
-mlx-native owns every Metal kernel, GGUF type, shard-set reader, residency filter, CPU decode helper, parity test and release. hf2q owns the variant, plan, graph, cache, Engram reader orchestration, conversion, quantizers, serving, launcher, gates, receipts and documentation. The integration owner owns release-gate infrastructure, Actions variables and the peer pin. A native change is evidence only after it is merged, released, verified on crates.io and pinned exactly in hf2q (AGENTS.md). Native releases are batched: (0) N-IQ2XXS, ahead of the others, for v0.1.30 — no other ADR-066 story ships in that release, which may also carry ADR-063's v0.1.30 mlx-native work (for example Q4-GEMMA-KERNEL); (1) N1, N2, S1; (2) N3–N6, S2, S3, L1; (3) N8 and any G3 kernel change; (4) N7.
+mlx-native owns every Metal kernel, GGUF type, shard-set reader, residency filter, CPU decode helper, parity test and release. hf2q owns the variant, plan, graph, cache, Engram reader orchestration, conversion, quantizers, serving, launcher, gates, receipts and documentation. The integration owner owns release-gate infrastructure, Actions variables and the peer pin. A native change is evidence only after it is merged, released, verified on crates.io and pinned exactly in hf2q. The existing N-IQ2XXS infrastructure is reused. Baseline releases batch N1/N2/N6, S1–S3 and L1 as their real dependencies allow, followed by N8 and any G3/G7 native changes. N3–N5 and N7 extend additional quant coverage without delaying the full-quality baseline.
 
 ## B. Baselines, references, oracles and thresholds
 
@@ -178,7 +207,8 @@ Requirement: The program MUST pin the source checkpoint, unsloth repository, pro
 
 Acceptance:
 
-- `docs/research/adr066-reference-lock.md` records: official checkpoint `1bae0e10…` with per-shard sizes; unsloth repository `8a6ec9cf…` with every shard's size and LFS SHA-256 for the admissible quants, the DSpark files, the mmproj files and `imatrix_unsloth.gguf_file`; `encoding.py` and its 5 golden fixtures; deepseek-recipe `935817c`; the peer `74bca3950`/`3c809f443`; the unsloth fork commit used for type tables; ds4 `c97964b`.
+- `docs/research/adr066-reference-lock.md` records the official checkpoint `08c8657f02291e11b6f6b63e0e16014f8e748518` with per-shard sizes/LFS identities and its unchanged-weight relation to `1bae0e10…`; Unsloth `8a6ec9cf…` with every relevant member identity; `encoding.py` and its five goldens; deepseek-recipe `935817c`; the peer `74bca3950`/`3c809f443`; the Unsloth type-table fork; and ds4 `c97964b`.
+- The primary served reference is mlx-serve source `1932fe6be7bd002c77173ef3dd3729f78ae0acbe` and Lossless pack `85002f89c120efa1bfa10afc497b253d6c90bc2f`. Bind every pack member, tokenizer and Engram identity, freshly verified payload receipts, actual executable/build identity, resolved runtime modes and host settings. Header/size checks and a source checkout alone are not payload or running-binary proof.
 - The lock records the type-43 layout evidence and the published Engram type per quant.
 - A later revision change is a deliberate lock update with its own review.
 
@@ -262,12 +292,12 @@ Delivery boundary: Merged to main.
 
 Outcome: Every numeric pass criterion in this ADR is fixed before the evidence it judges exists.
 
-Requirement: The program MUST record, with owner approval: the synthetic-oracle bounds (from B3); the real-model layer-parity bounds; the agreement thresholds for M2 and the quality thresholds for Q2a–Q2c; time-to-first-semantic-token bounds for cold 8K, 128K and 1M prompts and for a cached suffix (proposed: a provisional ceiling of one hour for a cold 1M prompt, and much tighter bounds for cached turns); for the M5 Max, the minimum slots and context section M must support (proposed: four slots at the largest context M1 records for the peer) and time-to-first-semantic-token bounds at that context; the prefix-reuse slack used by E5 and E6; performance targets against matched peers (proposed: at least 1.0× matched-peer throughput with no regression in time to first semantic token, against the M1 baseline on the M5 Max; any shortfall needs the owner's sign-off); and the DSpark decision envelope.
+Requirement: Before the first candidate result, B6 MUST freeze the full-forward oracle/layer bounds, served-mode quality and DSpark envelopes, prefix-reuse slack, and comparison noise rule. The full-quality target MUST match or exceed mlx-serve's prefill/decode throughput, with no regression in first-semantic-token or cached-turn latency beyond that noise envelope, at matched prompts, context, sampling and concurrency. Freeze cold 8K/128K/1M and warm-suffix cells, coding/tool/vision outcomes, and the numerical-mode adapter; an empty SSE role event is not TTFT. Section M retains its own M1-relative criteria. Any later threshold change or accepted shortfall requires an explicit owner amendment, not a post-hoc passing verdict.
 
 Acceptance:
 
-- One checked-in threshold file referenced by E5, E6, G4–G6, D3, D4, M1–M3, Q2a–Q2c, Q3 and Q4.
-- Hardware-dependent values MAY be revised once with owner approval: M5 Max values at M1, before any hf2q V4.1 run on that host, and M5 Ultra values at Q1, before any V4.1 run there; any later change is an amendment.
+- One checked-in threshold file referenced by E5, E6, G4–G7, D3, D4, M1–M3, Q2a–Q2c, Q3 and Q4; the full-quality baseline and lower-quality compatibility arms are separate.
+- Q1 records the working reference host before candidate qualification; M1 records section M's host. Actual reference measurements establish matched deltas and noise, not whether the owner's successful-serving report was true. Freeze thresholds before inspecting candidate results.
 
 Repository ownership: hf2q.
 
@@ -309,25 +339,25 @@ Priority: High.
 
 Delivery boundary: A published mlx-native release pinned by hf2q for v0.1.30.
 
-### N1. Register and parse every V4.1 storage type
+### N1. Register baseline storage types and correct wire identities
 
-Outcome: mlx-native can open every admissible unsloth shard and every hf2q V4.1 profile, and every kernel resolves without the precompiled metallib.
+Outcome: mlx-native opens the full-quality profile and its companions with correct storage geometry, without requiring additional IQ types first.
 
-Requirement: mlx-native MUST parse GGML types 17, 18, 19, 21, 22, 39 and 43 with correct block geometry and CPU dequantization, MUST classify type 43 by byte extent as defined under Defaults, and MUST register kernel sources for every kernel name. Type 16 (IQ2_XXS) is delivered by N-IQ2XXS, and N1 does not change its parse, dequantization or serde name.
+Requirement: mlx-native MUST provide MXFP4, marked MXFP8 and F8_E4M3 parsing/CPU decoding, the type-43 extent checks under Defaults, and source registration for the required kernels. It MUST correct I16 to canonical wire ID 25 and MUST reject ID 17 until IQ2_XS is implemented by N4; no incorrect-I16 alias is retained. Existing IQ2_XXS and IQ4_XS implementations are reused.
 
 Acceptance:
 
-- `GgmlType` gains IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, MXFP4, MXFP8 and F8_E4M3 with frozen serde names, beside N-IQ2XXS's IQ2_XXS; block sizes match ggml and, for MXFP8, the fork.
-- A type-43 tensor whose extent matches neither layout, or matches both without an agreeing encoding marker, fails with a typed error.
-- CPU dequantization for every new type matches ggml's `dequantize_row_*` bit for bit on random blocks.
-- Every existing kernel name, including IQ4_XS, has a registered source; a test resolves every `GgmlType` kernel name with `MLX_PRECOMPILED_METALLIB=0`.
-- Capability rows report "no kernel" until N2–N5 land.
+- Baseline type geometry and serde identities are frozen. Source-value-preserving BF16/F32 matrices and the existing integer/control types remain admitted.
+- A type-43 tensor whose extent matches neither layout, or matches both without an agreeing marker, fails with a typed error.
+- CPU decoders match the canonical formats bit for bit on seeded and edge blocks; wire-ID tests distinguish IQ2_XS=17, I16=25 and I32=26.
+- Every required kernel resolves with `MLX_PRECOMPILED_METALLIB=0`; capability rows report a typed refusal until its operation is implemented.
+- N3, N4 and N5 register/decode their additional IQ formats with the same checked tables and canonical IDs. Their completion is not a prerequisite to baseline admission.
 
 Repository ownership: mlx-native.
 
 Validation: Native primitive closure.
 
-Predecessors: B2, N-IQ2XXS.
+Predecessors: B2.
 
 Priority: High.
 
@@ -359,7 +389,7 @@ Delivery boundary: Released and pinned in hf2q.
 
 Outcome: The two IQ types present in every admissible IQ/Q2/Q3 quant run on Metal.
 
-Requirement: mlx-native MUST extend N-IQ2XXS's checked table source with the remaining IQ grid and sign tables in Rust and Metal, and MUST provide IQ3_XXS and IQ2_S `mv_id`, `mm_id` and tensor `mm_id` kernels with CPU-oracle parity.
+Requirement: mlx-native MUST register and CPU-decode IQ3_XXS and IQ2_S with canonical block geometry, extend N-IQ2XXS's checked Rust/Metal tables, and provide their `mv_id`, `mm_id` and tensor `mm_id` kernels with CPU-oracle parity.
 
 Acceptance:
 
@@ -380,7 +410,7 @@ Delivery boundary: Released and pinned in hf2q.
 
 Outcome: Every IQ2/IQ3 expert type used by the admissible quants runs on Metal.
 
-Requirement: mlx-native MUST provide `mv_id`, `mm_id` and tensor `mm_id` kernels for IQ3_S and IQ2_XS with CPU-oracle parity, and MUST prove N-IQ2XXS's IQ2_XXS kernels at V4.1 expert shapes. It MUST NOT add a second IQ2_XXS kernel; any geometry change a V4.1 shape needs is made in N-IQ2XXS's kernels.
+Requirement: mlx-native MUST register and CPU-decode IQ3_S and IQ2_XS (wire ID 17) with canonical geometry and provide their expert kernels with CPU-oracle parity. It MUST prove the existing IQ2_XXS kernels at V4.1 shapes, not add a second implementation.
 
 Acceptance:
 
@@ -401,7 +431,7 @@ Delivery boundary: Released and pinned in hf2q.
 
 Outcome: UD-IQ1_S and UD-IQ2_XXS (whose 20 gate/up tensors in 10 layers are IQ1_S) run on Metal.
 
-Requirement: mlx-native MUST provide IQ1_S `mv_id`, `mm_id` and tensor `mm_id` kernels with CPU-oracle parity.
+Requirement: mlx-native MUST register and CPU-decode IQ1_S with canonical geometry and provide its `mv_id`, `mm_id` and tensor `mm_id` kernels with CPU-oracle parity.
 
 Acceptance:
 
@@ -762,6 +792,7 @@ Acceptance:
 - The layout is chosen in this story between group slabs (no kernel change) and two-buffer attention kernels (a native change released per the batching plan), with measurements, and recorded by amendment.
 - Growth, migration, prefix plan checks and serialization work for both variants.
 - V4.1 anchors use a new image version (new magic, per-source sections, a fingerprint covering variant, KV/index/candidate topology, compression schedule, Engram layout, Engram artifact identity and a model content digest); 0731 anchor images stay byte-identical.
+- The fingerprint includes the effective served numerical profile (CED/replay, attention precision, output head and draft policy). Exact windows, pending ratio-2 KV/score pools, mapped Engram history including image boundaries, and draft state survive serialization and rollback; an approximate replay image has a distinct contract.
 - A new hostile-fill proof covers the per-forward arena.
 - Per-slot bytes at 1M tokens are reported by the plan.
 
@@ -821,13 +852,13 @@ Delivery boundary: Merged to main.
 
 ### G6. Serve 1M-token context
 
-Outcome: Four slots of 1M tokens are admitted, correct and within the B6 bounds on the M5 Ultra.
+Outcome: Four 1M-token slots of the primary lossless profile are admitted, correct and within B6 bounds on the Q1-qualified host.
 
 Requirement: hf2q MUST support 1,048,576 tokens per slot with four slots, including YaRN at full length, cache growth to 1M and indexer prefill tiled for long context.
 
 Acceptance:
 
-- L4 admits four 1M slots for UD-Q4_K_XL and `deepseek41-mxfp4`, using the V4.1 scratch high-water measured here.
+- L4 admits four 1M slots for `deepseek41-mxfp4-lossless`, using its measured scratch high-water. Additional profiles repeat resource/context qualification before being offered; they do not delay this proof.
 - Long-context retrieval tests at 512K and 1M pass.
 - Cold 1M time to first semantic token, cached-suffix time to first token and decode rate meet the B6 bounds.
 
@@ -840,6 +871,30 @@ Predecessors: G5, L4, Q1, B6, C9a.
 Priority: High.
 
 Delivery boundary: Merged to main with receipts.
+
+### G7. Match mlx-serve's fast served execution
+
+Outcome: The full-quality model matches the working reference's served numerical and performance contract, not merely its tensor shapes.
+
+Requirement: hf2q MUST implement and qualify the B6-served profile, including the applicable CED encoder/decoder replay path, attention precision, output-head policy and DSpark execution. The full-forward diagnostic remains available for localization; successful reference fast paths are not disabled to create an easier benchmark.
+
+Acceptance:
+
+- Teacher-forced and task-based quality remains within B6 bounds against the pinned Lossless reference; every difference from full-forward diagnostics is attributed to a declared mode.
+- CED preserves committed global rows, open compressor groups and decoder-stale state through chunks, cancellation, warm reuse, growth and restart. Approximate sliced-prefix replay is not reported as an exact anchor restore.
+- Numerical settings bind cache and draft identity. Same-grid changed images invalidate the affected prefix; rejected draft tokens never reach unary/SSE/tool publication.
+- One- and four-client routes preserve the declared isolation/transaction rules; sampled distribution/quality is checked independently of path-dependent seeded text.
+- Q4 uses this production profile, not an unqualified kernel microbenchmark or a forced slow diagnostic.
+
+Repository ownership: hf2q; mlx-native for new kernels.
+
+Validation: hf2q implementation and hardware qualification closure.
+
+Predecessors: G5, D3, V3, B6.
+
+Priority: High.
+
+Delivery boundary: Merged to main with receipts; native additions released and pinned.
 
 ## E. Encoding and serving
 
@@ -1005,7 +1060,7 @@ Delivery boundary: Merged to main.
 
 Outcome: Qualified V4.1 artifacts serve and convert without the experimental acknowledgement.
 
-Requirement: hf2q MUST lift the serve gate for each unsloth quant or hf2q artifact, and the conversion gate for each hf2q profile, that Q2a, Q2b or Q2c qualified, and only for those, once Q5's release gate exists. Artifacts whose gate M5 lifted stay lifted.
+Requirement: hf2q MUST lift serving/conversion gates for `deepseek41-mxfp4-lossless` only after Q2a, Q3, Q4 and Q5 qualify it. Additional Unsloth artifacts and reduced profiles are lifted only after their Q2b/Q2c qualification and applicable served gates; they do not block the first profile. Artifacts already lifted by M5 stay lifted.
 
 Acceptance:
 
@@ -1015,7 +1070,7 @@ Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.
 
-Predecessors: E7a, Q2a, Q2b, Q2c, Q3, Q5.
+Predecessors: E7a, Q2a, Q3, Q4, Q5.
 
 Priority: High.
 
@@ -1117,7 +1172,7 @@ Acceptance:
 
 - MXFP8 output is byte-identical to the source codes and scales.
 - K-quant outputs match ggml's quantizers bit for bit on sampled rows.
-- ADR-004 and README's conversion sentence are amended: MXFP8-Engram artifacts load in hf2q and the unsloth fork but are misread by the upstream peer, whose type 43 means F8_E4M3; receipt and metadata say so, and MXFP8 is never a default.
+- ADR-004 and README disclose that MXFP8-Engram artifacts load in hf2q and the Unsloth fork but are misread by the upstream peer. Receipts and metadata name the encoding. MXFP8 is required by the explicitly selected lossless profile; it is not silently substituted for another profile's table.
 
 Repository ownership: hf2q.
 
@@ -1131,9 +1186,9 @@ Delivery boundary: Merged to main.
 
 ### C5. Write split GGUF sets and paired outputs atomically
 
-Outcome: hf2q writes Hub-uploadable split sets plus the paired projector as one commit.
+Outcome: hf2q writes Hub-uploadable split sets and identified companions as one atomic publication.
 
-Requirement: hf2q MUST write split sets as defined under Defaults and MUST define a multi-file commit protocol covering the text set and the paired `deepseek41v` projector (ADR-004 automatic pairing, `hf2q.mmproj_sha256`), extensible to the `dflash` drafter (D1b).
+Requirement: hf2q MUST write split sets as defined under Defaults and MUST define a multi-file commit protocol covering the text set, paired `deepseek41v` projector (ADR-004 automatic pairing, `hf2q.mmproj_sha256`) and, when D1b lands, the native DSpark companion. Record each companion's role, content digest and exact target compatibility; neither the `dflash` file label nor a shared `model_type` establishes drafter architecture.
 
 Acceptance:
 
@@ -1213,26 +1268,29 @@ Delivery boundary: Merged to main with receipts.
 
 ### C8a. Define the MXFP4 profiles
 
-Outcome: The two MXFP4 conversion profiles exist and load in hf2q and, where the format allows, in the pinned peer.
+Outcome: The full-quality profile and separately labelled reduced MXFP4 profile exist, with explicit source-value and interoperability contracts.
 
-Requirement: hf2q MUST define these profiles (non-expert tensors Q8_0, control tensors F32):
+Requirement: hf2q MUST define:
 
-| Profile | Routed experts | Engram | Body GB | Total GB |
-|---|---|---|---:|---:|
-| `deepseek41-mxfp4` | MXFP4 passthrough | Q8_0 | 298.0 | 506.9 |
-| `deepseek41-mxfp4-lossless` | MXFP4 passthrough | MXFP8 | 298.0 | 500.8 |
+| Profile | Routed experts | Engram | Other tensors |
+|---|---|---|---|
+| `deepseek41-mxfp4-lossless` (primary) | Original MXFP4 values | Original MXFP8 values | Original decoded values, using exact BF16/F32 or a proven value-preserving packed representation |
+| `deepseek41-mxfp4` (reduced compatibility) | MXFP4 passthrough | Q8_0 | Q8_0 matrices, F32 controls |
+
+The primary profile is not the former Engram-only “lossless” option with Q8_0 non-experts. No lower-precision tensor conversion or expert pruning satisfies its weight contract. Runtime head conversion is an independently declared served choice, never hidden in conversion provenance.
 
 Acceptance:
 
-- Each profile converts a synthetic checkpoint end to end, with its projector, and loads in hf2q.
-- `deepseek41-mxfp4` loads and generates in the pinned peer (B5).
-- Receipts record profile, passthrough byte counts and Engram encoding.
+- Each profile converts a synthetic checkpoint with its paired projector and loads in hf2q; include finite source values outside F16 range.
+- The lossless profile proves decoded-value preservation for every tensor class, including projections, embeddings, head, Engram, vision and draft companions. Packed-code/layout changes carry independent code/scale/value evidence.
+- Sizes are measured in C9a/C9d, not inherited from the former Q8_0-body estimate. Receipts bind per-member identities and runtime settings separately.
+- The reduced profile's peer compatibility is qualified with B5 before offering it; that compatibility does not delay the primary profile.
 
 Repository ownership: hf2q.
 
 Validation: Conversion closure.
 
-Predecessors: C2, C3, C4, C5, G1, L2, B5.
+Predecessors: C2, C3, C4, C5, G1, L2.
 
 Priority: High.
 
@@ -1240,9 +1298,9 @@ Delivery boundary: Merged to main.
 
 ### C8b. Define the IQ profiles
 
-Outcome: The two IQ conversion profiles exist and load in hf2q and in the pinned peer.
+Outcome: Additional quantized conversion profiles load and meet their declared quality/interoperability thresholds.
 
-Requirement: hf2q MUST define these profiles (non-expert tensors Q8_0, control tensors F32):
+Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32). Their real conversion and Q2c qualification follow the primary full-quality milestone.
 
 | Profile | Routed experts | Engram | Body GB | Total GB |
 |---|---|---|---:|---:|
@@ -1264,23 +1322,45 @@ Priority: High.
 
 Delivery boundary: Merged to main.
 
-### C9a. Convert the MXFP4 profiles on the M5 Ultra
+### C9a. Convert the full-quality profile on the reference-capable host
 
-Outcome: Real hf2q MXFP4 artifacts, with their drafter and projectors, exist with conversion receipts.
+Outcome: The real lossless GGUF set, owned drafter and projector exist with source-value and conversion receipts.
 
-Requirement: The program MUST convert the pinned checkpoint on the M5 Ultra to both MXFP4 profiles, each with its paired `deepseek41v` projector, and to a `dflash` drafter (D1b).
+Requirement: The program MUST convert the pinned official checkpoint to `deepseek41-mxfp4-lossless` with its paired `deepseek41v` projector and a value-preserving `dflash` drafter. The existing MLX Lossless pack is the comparison artifact, not a hosted-quant replacement for owned conversion.
 
 Acceptance:
 
-- Peak RSS, duration and disk use recorded per artifact, including the drafter and projectors.
+- Source-value preservation is checked against independently decoded reference weights; retain each member identity, passthrough/value evidence, peak RSS, duration and disk use.
+- The primary conversion does not wait for reduced-profile conversion or additional IQ codecs.
 
 Repository ownership: hf2q.
 
-Validation: Hardware qualification closure.
+Validation: Conversion and hardware qualification closure.
 
 Predecessors: C8a, D1b, Q1.
 
 Priority: High.
+
+Delivery boundary: Receipts merged to main; artifacts stay local.
+
+### C9d. Convert the reduced MXFP4 compatibility profile
+
+Outcome: The separately labelled `deepseek41-mxfp4` artifact and companions exist without being confused with the full-quality target.
+
+Requirement: The program MUST convert the pinned checkpoint to the reduced C8a profile and record its quantization loss against the qualified lossless profile before offering it.
+
+Acceptance:
+
+- Conversion/resource receipts and the B5 peer-compatibility result bind the exact artifact and companion identities.
+- Q2c qualifies its quality; this artifact does not satisfy Q2a's full-quality milestone.
+
+Repository ownership: hf2q.
+
+Validation: Conversion closure.
+
+Predecessors: C9a, Q2a, B5.
+
+Priority: Medium.
 
 Delivery boundary: Receipts merged to main; artifacts stay local.
 
@@ -1324,7 +1404,13 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main; artifacts stay local.
 
-## D. DSpark drafter
+## D. Native MTP/DSpark and alternative speculative drafters
+
+The checkpoint's `mtp.*` weights implement native DSpark: three stages and up to five proposals, not a generic one-token MTP head or a DFlash2 checkpoint. D1–D4 are required full-quality work, not optional post-release acceleration. ADR-067 supplies shared verification/transaction contracts; each draft graph retains an explicit descriptor and architecture adapter.
+
+Every speculative route MUST retain a supported non-speculative greedy control and sampled target path, with identical tools, thinking, grammar, vision-turn continuation, prefix reuse and stopping semantics. Qualify cold/cached turns and one/four-agent execution, including cancellation, zero acceptance, partial acceptance, all acceptance, EOS inside a block and output-budget truncation. No rejected token or stale draft/target state may reach the cache or SSE.
+
+Native drafting is not the only performance lever. G7/Q4 MUST profile target kernels and dispatch, shared attention/index work, output-head precision, Engram I/O/staging, CPU grammar/sampling overlap, cached prefill and joint verification. Measure individual changes and the combined served profile; kernel speed, acceptance rate or decode-only throughput alone does not establish an end-to-end win.
 
 ### D1a. Load the DSpark drafter
 
@@ -1342,7 +1428,7 @@ Validation: hf2q implementation closure.
 
 Predecessors: N1, L2.
 
-Priority: Medium.
+Priority: High.
 
 Delivery boundary: Merged to main.
 
@@ -1350,7 +1436,7 @@ Delivery boundary: Merged to main.
 
 Outcome: `hf2q convert` produces a `dflash` drafter from the official checkpoint.
 
-Requirement: hf2q MUST convert `mtp.*` into a separate `dflash` GGUF (MXFP4 experts passed through, FP8 projections Q8_0 or BF16, Markov and confidence heads) following upstream naming, as an explicit additional output under the C5 commit protocol.
+Requirement: hf2q MUST convert `mtp.*` into a separately identified native DSpark `dflash` GGUF following upstream naming, published with the lossless production bundle under C5. Preserve expert FP4 and every other decoded source value; Q8_0 projections are allowed only in a separately labelled reduced artifact, not the primary drafter.
 
 Acceptance:
 
@@ -1362,7 +1448,7 @@ Validation: Conversion closure.
 
 Predecessors: C3, C5.
 
-Priority: Medium.
+Priority: High.
 
 Delivery boundary: Merged to main.
 
@@ -1382,7 +1468,7 @@ Validation: hf2q implementation closure.
 
 Predecessors: D1a, D1b, G4, N2, S1.
 
-Priority: Medium.
+Priority: High.
 
 Delivery boundary: Merged to main.
 
@@ -1394,7 +1480,7 @@ Requirement: hf2q MUST define a DSpark transaction contract (what is drafted, ve
 
 Acceptance:
 
-- Transaction exactness given identical logits; greedy output within the B6 DSpark decision envelope against the non-speculative route; sampled requests consume no speculative randomness.
+- Exact commit/rollback and bitwise greedy token equality to the same-mode non-speculative control, including ties and constrained decisions. Sampled verification preserves the target law after penalties, temperature, thinking and grammar; draft/selector draws never advance the target RNG stream. Receipts bind the sampling algorithm, draw ordering and rollback rules rather than claiming cross-engine seed identity.
 - After a prefix-cache hit, the drafter's acceptance rate matches a cold run on the same prompt within the B6 envelope.
 - Block size clamped to 5.
 
@@ -1404,7 +1490,7 @@ Validation: hf2q implementation closure.
 
 Predecessors: D2, E2, E5, E8.
 
-Priority: Medium.
+Priority: High.
 
 Delivery boundary: Merged to main.
 
@@ -1412,7 +1498,7 @@ Delivery boundary: Merged to main.
 
 Outcome: DSpark speeds up the four-agent workload, or is recorded as not doing so.
 
-Requirement: The program MUST integrate DSpark verify into V4.1 joint decode under the D3 contract, coordinated with ADR-065's joint-verify work, and MUST make it default only on a win under ADR-065's paired-A/B verdict rules.
+Requirement: The program MUST integrate DSpark verify into V4.1 joint decode under the D3 contract, coordinated with ADR-065's joint-verify work. ADR-065 paired-A/B verdicts and ADR-068 govern default selection: enable it automatically in each qualified winning envelope, keep the faster qualified non-speculative route elsewhere, and expose the decision and reason. Do not invent an unstable per-generation timing selector or disable unrelated target accelerations when drafting loses.
 
 Acceptance:
 
@@ -1425,9 +1511,36 @@ Validation: Hardware qualification closure.
 
 Predecessors: D3, G5, Q2a.
 
-Priority: Medium.
+Priority: High.
 
 Delivery boundary: Merged to main with receipts.
+
+### D5. Qualify compatible alternative speculative drafters
+
+Outcome: Source-bound alternatives are compared with native DSpark on the actual 1017 target; compatible end-to-end winners become qualified automatic routes.
+
+Requirement: Evaluate DFlash2-style block-parallel drafting and the published Apache-2.0 `AngelSlim/DS-V4.1-Flash-DFly2-B6@018ab15e33c6af2a458f3a2bca25872e9ceb7e5a`. DFly2 is a distinct architecture, not a renamed DFlash2 or DSpark checkpoint. Its card names the unsuffixed V4.1-Flash target, so compatibility with the pinned 1017 weights, tokenizer, hidden captures, numerical profile and training/export provenance MUST be established before implementation is accepted. A source-bound incompatibility verdict is evidence, not permission to substitute another target or synthetic weights.
+
+The pinned DFly2 config declares `DFlyDeepseekV41DraftModel` despite `model_type = deepseek_v41`: discriminate by an explicit validated architecture/schema. It declares six rows (anchor plus five proposals), three draft layers reading target KV/index views at layers 28, 32 and 36, shared target embedding/head and hidden/attentive corrections. The card claims no private draft KV cache and fixed sparse reads. Audit those graph and cache contracts against pinned implementation sources; do not infer that a target prefix hit or CED replay is automatically sufficient.
+
+Compatible candidates require Rust-owned conversion, an explicit hf2q/mlx-native graph and target-state adapter, and the D3/ADR-067 exact verification contract. Reuse shared transaction, scheduling and CPU/GPU overlap machinery without forcing unlike draft graphs into one tensor catalog. If a compatible DFlash2 checkpoint exists, pin and qualify its own descriptor; absence of one does not exclude applicable runtime techniques or the distinct DFly2 candidate.
+
+Acceptance:
+
+- Record exact target/checkpoint revisions, tensor/catalog and tokenizer compatibility, license/provenance and a reproducible compatibility verdict. Reject mismatched architecture, target or cache semantics before generation.
+- For each compatible candidate, prove greedy/sampled verification, rejection rollback, tool/grammar semantics, cold/cached continuation, one/four-agent isolation and the block-boundary cases required above.
+- Run paired same-host comparisons against non-speculative decoding, native DSpark and the working mlx-serve profile under Q4. Report accepted proposals and delivered target tokens separately, draft/verify/rollback cost, semantic TTFT, cached-turn latency, full-task makespan, memory and quality. Vendor NVIDIA measurements do not establish Apple Silicon performance.
+- Promote only qualified end-to-end winners under ADR-068; retain negative findings and keep the fastest qualified route when a candidate loses. This investigation is a program obligation, not a prerequisite that blocks Q6 on an incompatible or unqualified alternative.
+
+Repository ownership: hf2q and mlx-native.
+
+Validation: Hardware qualification closure.
+
+Predecessors: B2, G3, D3, G5, Q2a.
+
+Priority: High.
+
+Delivery boundary: Merged to main with compatibility and paired qualification receipts.
 
 ## V. Vision
 
@@ -1610,7 +1723,7 @@ Requirement: hf2q MUST lift the serve gate for UD-IQ1_S only, on hosts L4 admits
 
 Acceptance:
 
-- Every other V4.1 artifact still requires the acknowledgement.
+- No additional artifact's gate is lifted by M5. Independently qualified full-quality artifacts remain as E7b left them.
 
 Repository ownership: hf2q.
 
@@ -1642,24 +1755,24 @@ Priority: High.
 
 Delivery boundary: Included in a published hf2q release.
 
-## Q. Qualification on the M5 Ultra
+## Q. Qualification against the full-quality reference
 
-### Q1. Record the M5 Ultra host
+### Q1. Record the reference-capable host
 
-Outcome: The target host's limits are measured before any V4.1 run.
+Outcome: The working full-quality reference host's limits and effective settings are recorded before candidate qualification.
 
 Requirement: The program MUST record `maxBufferLength`, `recommendedMaxWorkingSetSize`, `iogpu.wired_limit_mb`, memory bandwidth, SSD sequential and random-read rates, free storage, and macOS and Metal versions.
 
 Acceptance:
 
 - A checked-in receipt in the ADR-030 format.
-- At least 8 TB of usable internal SSD (the program needs about 3.7–4.4 TB plus staging), with active Engram tables on internal storage; external storage only for idle artifacts.
+- Record free storage and the actual artifact/staging budget, with active Engram on the same storage class as the reference. The older 3.7–4.4 TB whole-program estimate and 8 TB purchase recommendation are not minimum prerequisites to the first existing Lossless comparison.
 
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: none (hardware arrival).
+Predecessors: none; use the working reference-capable host, not the historical hardware-arrival schedule.
 
 Priority: High.
 
@@ -1667,23 +1780,23 @@ Delivery boundary: Receipt merged to main.
 
 ### Q2a. Prove the MXFP4 artifacts end to end (bootstrap milestone)
 
-Outcome: The first real V4.1 models run correctly on real weights: UD-Q4_K_XL, UD-Q8_K_XL, `deepseek41-mxfp4` and `deepseek41-mxfp4-lossless`, with their drafters and projectors.
+Outcome: The primary `deepseek41-mxfp4-lossless` model and its owned drafter/projector are correct on real weights before additional quantized artifacts are qualified.
 
-Requirement: The program MUST run each through the G4/G5 routes and compare against references before any IQ work starts.
+Requirement: Run the G4/G5 full-forward diagnostic against the official oracle and the G7-served profile against mlx-serve on the pinned Lossless pack. Freeze the adapters/settings in B2/B6; lower-quality substitutions are not accepted.
 
 Acceptance:
 
-- The real-model correctness and quality rules of the Numerical contract, with B6 thresholds.
-- DSpark: teacher-forced stage-by-stage parity against `model.py` on real weights, separately for the unsloth drafter and the hf2q drafter from C9a, each against its own decoded weights.
-- Vision: parity against `vision.py` on real weights from identical decoded RGB arrays, separately for the unsloth projector and the hf2q projector from C9a.
-- Greedy transcripts and logits compared with the unsloth fork of the peer on the same unsloth file, and with ds4 as unmatched behavioural context; every disagreement localized to a layer and explained.
-- Engram reads verified against an independent decode of sampled rows.
+- The Numerical contract's independent source-value, per-layer and served-quality bounds pass.
+- Draft and vision stages match independent official-reference computations on the same decoded weights; input RGB/preprocessing identities are explicit.
+- Compare teacher-forced logits and actual coding/tool/vision outcomes against the working mlx-serve baseline; localize deviations rather than requiring identical sampled strings across different speculative schedules.
+- Verify sampled Engram rows through independent decoding, with exact file/table identity.
+- Retain weight-losslessness and runtime-mode evidence separately; the publisher's “Lossless” label alone is not proof.
 
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: G5, L3, L4, N2, Q1, C9a, B6, D2, V2.
+Predecessors: G5, G7, L3, L4, N2, Q1, C9a, B6, D2, V2.
 
 Priority: High.
 
@@ -1691,13 +1804,13 @@ Delivery boundary: Receipts merged to main.
 
 ### Q2b. Prove the remaining unsloth quants
 
-Outcome: Every other admissible unsloth quant (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_XL) runs correctly on real weights, and its quality is measured against the UD-Q8_K_XL reference.
+Outcome: Every additional admissible Unsloth quant, including UD-Q4_K_XL and UD-Q8_K_XL, runs correctly and has quality measured against the qualified lossless reference.
 
 Requirement: The program MUST apply Q2a's correctness and quality rules to each.
 
 Acceptance:
 
-- Q2a's acceptance items for each quant, compared with the upstream peer (B5 pin) where it reads the file correctly and with the unsloth fork otherwise.
+- Apply the diagnostic/quality rules to each quant and its companions, using the upstream peer where it reads the file correctly and the Unsloth fork otherwise. These are additional-artifact gates, not substitutes for the mlx-serve full-quality comparison.
 
 Repository ownership: hf2q.
 
@@ -1709,11 +1822,11 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
-### Q2c. Prove quality of the release IQ profiles
+### Q2c. Prove quality of the reduced release profiles
 
-Outcome: The release IQ profiles meet the quality thresholds.
+Outcome: Additional reduced profiles meet their quality thresholds without delaying or relabelling the full-quality target.
 
-Requirement: The program MUST measure `deepseek41-iq2` and `deepseek41-iq3` under the Numerical contract and compare them with the unsloth quants of nearest body size and, where C9b produced them, with their interim counterparts.
+Requirement: Measure `deepseek41-mxfp4`, `deepseek41-iq2` and `deepseek41-iq3` against the qualified lossless profile, the nearest-size Unsloth artifacts and, where C9b produced them, their interim counterparts.
 
 Acceptance:
 
@@ -1723,7 +1836,7 @@ Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: C10, Q2b.
+Predecessors: C9d, C10, Q2b.
 
 Priority: High.
 
@@ -1733,18 +1846,18 @@ Delivery boundary: Receipts merged to main.
 
 Outcome: Real multi-turn agent work succeeds on V4.1.
 
-Requirement: The program MUST pass E6 in V4.1 mode with 1 and 4 clients, with DSpark on and off, with a structured-output turn and with an image turn, in two arms: UD-Q4_K_XL resolved from the Hub with the unsloth drafter and mmproj, and `deepseek41-mxfp4` with the hf2q drafter and projector from C9a.
+Requirement: Pass E6 with the primary lossless profile and its owned drafter/projector, with 1 and 4 clients, DSpark on and off, structured output and image turns. Run the same real omp task on the pinned working mlx-serve Lossless configuration as the primary matched reference. Additional Unsloth/reduced arms qualify separately before their gates are lifted.
 
 Acceptance:
 
 - All E6 assertions and B6 bounds; cached-token counts, prefill and decode rates, time to first semantic token, exact prompts and settings, and the agent task outcome recorded.
-- The same scripted task run once against the fork or the upstream peer serving the same unsloth file is recorded as the matched reference result.
+- Record the reference's actual tools, final code/test outcome, per-turn prefix reuse and semantic TTFT. Preserve successful reference fast paths; protocol adapters must not copy its invalid-effort handling or weaken hf2q's request validation.
 
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: Q2a, E5, E6, E7a, E8, D4, V3, G6, L6.
+Predecessors: Q2a, E5, E6, E7a, E8, D4, V3, G6, G7.
 
 Priority: High.
 
@@ -1752,33 +1865,38 @@ Delivery boundary: Receipts merged to main.
 
 ### Q4. Measure performance against matched peers
 
-Outcome: V4.1 performance is known against matched peers on the same host.
+Outcome: Full-quality V4.1 meets the matched mlx-serve performance and quality bar on the same host.
 
-Requirement: The program MUST measure prefill, decode and time to first token at 8K, 128K and 1M contexts, single and four-agent, under AGENTS.md's performance rules. The matched pairs are the upstream peer (B5 pin) on a Q6_K-table quant such as UD-IQ3_S, and the unsloth fork on the MXFP8-table quants; ds4 on its own artifact is reported as unmatched context.
+Requirement: Compare hf2q's primary lossless profile with mlx-serve on the pinned Lossless pack at 8K, 128K and 1M contexts, cold and cached, with one and four agents. Different containers require independently proven equality of the source weights, not identical file SHA-256s. Match prompts, sampling, context, numerical modes, device clock/thermal conditions and concurrency. Upstream/fork comparisons remain additional-artifact evidence; ds4 on its own file is unmatched context.
 
 Acceptance:
 
-- Medians of at least 5 warm runs per cell; peers and hf2q never co-resident; checked-in commands; each peer's support for 1M context and concurrent clients recorded; B6 performance targets met or the shortfall referred to the owner.
+- At least five warmed runs per cell, checked-in commands and exact binary/weight/settings/host receipts; large engines never co-resident.
+- Prefill/decode medians match or exceed the working reference; first-semantic-token and cached-turn latency do not regress beyond the predeclared B6 noise envelope. Record cached tokens, stage costs, quality, memory/swap, fairness and full coding-task outcomes/makespan with the rates.
+- An empty SSE role event, lower-quality/pruned model, disabled reference fast path or primitive microbenchmark cannot satisfy the gate. Failures remain failures unless the owner explicitly amends the requirement.
+- Include same-mode greedy spec-off control, native MTP/DSpark and each compatible alternative, plus the ordinary automatically selected production route without performance opt-in flags. Sampled arms use the same target policy; compare quality/distributions rather than requiring cross-engine random transcript identity.
+- Record proposed/accepted draft tokens, acceptance fraction and accepted-length histogram, delivered target tokens per cycle (including mismatch/bonus), draft/target-verify/commit/rollback costs and prefill/decode contention. Bind block limits and selector decisions; a high acceptance rate without a net served win does not qualify.
+- Profile and ablate target/runtime optimizations individually and together at cold/cached, one/four-agent points. Publish reproducible route eligibility and the fastest qualified default for each supported envelope; preserve target-only accelerations even where speculation does not win.
 
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: Q2a, Q2b, N7, G6, B5, B6.
+Predecessors: Q2a, G6, G7, B6.
 
-Priority: Medium.
+Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
 ### Q5. Add V4.1 to the release gates
 
-Outcome: Every release is checked against V4.1 on the M5 Ultra.
+Outcome: Every release is checked against the qualified full-quality V4.1 profile on the reference-capable runner.
 
-Requirement: The integration owner MUST add `deepseek41` to the shipping-contract production and r2c matrices, run them on an M5 Ultra runner with shard-set artifact identity in the Actions variables, and freeze a V4.1 production-route golden for later regression checks.
+Requirement: The integration owner MUST add the qualified lossless `deepseek41` profile to production/r2c gates on the reference-capable runner, with complete artifact identity in Actions variables and a production-route golden. Additional quants/profiles are added only after their own qualification; this amendment alone does not change the current shipping matrix.
 
 Acceptance:
 
-- A passing release-gate run on the M5 Ultra for the qualified artifacts.
+- A passing release-gate run on the Q1-qualified runner for the exact supported artifacts and numerical modes.
 
 Repository ownership: hf2q; integration owner.
 
@@ -1798,13 +1916,13 @@ Requirement: The program MUST update README, `docs/ARCHITECTURE.md`, `docs/arch-
 
 Acceptance:
 
-- Supported quants, profiles, hardware, limits and known deviations documented; release follows ADR-061.
+- Supported quants, profiles, hardware, limits and numerical modes are documented; only qualified artifacts are advertised. Additional quant/profile releases require their own Q2b/Q2c or section M evidence. Release follows ADR-061.
 
 Repository ownership: hf2q.
 
 Validation: Independent review.
 
-Predecessors: Q2b, Q2c, Q3, Q4, Q5, E7b.
+Predecessors: Q2a, Q3, Q4, Q5, E7b.
 
 Priority: High.
 
@@ -1812,74 +1930,25 @@ Delivery boundary: Included in a published hf2q release.
 
 ## Coverage and sequencing
 
-Execution starts now on the M5 Max. B4 precedes B1, and B1 precedes every hf2q change to shared DeepSeek code (G1, G2) and S4. B2 precedes everything that cites a reference, except N-IQ2XXS, which the operator pulled ahead on 2026-11-03 (its ggml reference is the ADR-063 peer checkout; B2 re-verifies its table hashes). The plan runs in four phases. **Phase 0, M5 Max with UD-IQ1_S (starts now):** N-IQ2XXS, B1–B6, N1–N6, N8, S1–S4, L1–L6, G1–G5, E1–E7a, E8, C1–C5, D1a–D3, V1a–V3 and M1–M6. **Phase 1, M5 Ultra MXFP4 bootstrap:** Q1, C8a, C9a, Q2a and G6. **Phase 2, IQ and remaining quants:** N7, C6, C7a, C7b, C8b, C9b, C10, Q2b, Q2c and D4. **Phase 3, M5 Ultra qualification and release:** Q3–Q6 and E7b. E6 rehearses on 0731 once B6 exists; its V4.1 mode needs E7a (dotted). Open DeepSeek-V4 pull requests (#420, #421, #439, #453) and ADR-065 F1 change files that G2, G3 and G5 rewrite; whichever lands first, the pre-change binary for the 0731 invariance gate is taken from the resulting main.
+The full-quality target is first. B4 precedes B1, and the 0731 invariance guard precedes shared DeepSeek edits. B2 binds every reference; B3/B6 freeze the oracle and served-mode thresholds. N1 now admits baseline storage only, with additional IQ registrations in N3–N5. Existing IQ2_XXS infrastructure is reused. Q1 records the working reference host rather than waiting for a historical arrival date.
+
+The implementation order is the table under Current full-quality target and implementation plan. Text correctness precedes DSpark/vision integration, which precedes the matched production qualification. Native primitives are published and pinned before dependent hf2q results count as reproducible.
 
 ```mermaid
 flowchart LR
-  NIQ2XXS["N-IQ2XXS"] --> N1 & N3
-  B2 --> B3 & N1 & E1 & C1 & B5 & L5 & C7a
-  B3 --> B6
-  B4 --> B1
-  N1 --> N2 & N3 & N6 & L1 & G1 & C3 & C4 & D1a & V1a
-  N3 --> N4 & N5
-  V1a --> N8 & V1b
-  S1 & B3 --> S2
-  S1 & B6 --> S3
-  B1 --> G1 & G2
-  G1 --> G2
-  B1 & B4 & S1 & G2 --> S4 --> G3
-  L1 --> L2 --> L4
-  L2 --> L5 & D1a
-  N6 & L1 --> L3
-  C1 --> C2 & C3 & C4 & C6 & V1b
-  C4 & L1 & V1b --> C5
-  C2 & C3 & C4 & C5 & G1 & L2 & B5 --> C8a
-  C6 & C8a & N3 & N4 --> C8b
-  C6 --> C7a
-  G3 & S2 & S3 & L3 & B3 & B6 & C2 & C3 & C4 & N2 --> G4 --> G5
-  E1 & G1 --> E2
-  E1 & E2 --> E3
-  E1 --> E4
-  G3 & E1 & B6 --> E5
-  E2 & E3 --> E8
-  B6 --> E6
-  G4 & L4 & L5 & E2 & E3 & E4 & E5 --> E7a
-  E7a -.-> E6
-  L4 & L5 & E7a --> L6
-  C3 & C5 --> D1b
-  D1a & D1b & G4 & N2 & S1 --> D2 --> D3
-  E2 & E5 & E8 --> D3
-  V1a & V1b & N8 & B3 & B6 --> V2
-  V2 & G4 & E1 & E5 --> V3
-  Q1 --> N7 & G6 & C9a
-  N2 & N4 & Q2a --> N7
-  G5 & L4 & B6 & C9a --> G6
-  C8a & D1b --> C9a
-  C8b & C7a & Q1 --> C9b
-  C6 & C9a & Q2a --> C7b
-  C7b & C8b --> C10
-  G5 & L3 & L4 & N2 & Q1 & C9a & B6 & D2 & V2 --> Q2a
-  Q2a & N4 & N5 --> Q2b
-  C10 & Q2b --> Q2c
-  D3 & G5 & Q2a --> D4
-  Q2a & E5 & E6 & E7a & E8 & D4 & V3 & G6 & L6 --> Q3
-  Q2a & Q2b & N7 & G6 & B5 & B6 --> Q4
-  Q2a & B4 --> Q5
-  E7a & Q2a & Q2b & Q2c & Q3 & Q5 --> E7b
-  Q2b & Q2c & Q3 & Q4 & Q5 & E7b --> Q6
-  B5 --> M1
-  G5 & L3 & L4 & N4 & N5 & N6 & B6 & M1 & V2 --> M2
-  M2 & E5 & E6 & E7a & E8 & V3 & L6 --> M3
-  M2 & B4 --> M4
-  E7a & M2 & M3 & M4 --> M5
-  M3 & M4 & M5 --> M6
+  refs["B2/B3/B6: lock references and criteria"] --> storage["N/S/L/C: lossless storage and conversion"]
+  guard["B4/B1: protect 0731"] --> graph["G1-G6: graph, cache and four agents"]
+  storage --> graph
+  graph --> serving["E/D/V: tools, vision and DSpark"]
+  serving --> fast["G7: match served numerical modes"]
+  fast --> parity["Q2a/Q3/Q4: quality, real omp and speed"]
+  parity --> release["Q5/E7b/Q6: gates and qualified release"]
+  parity --> extra["N3-N5/C9d/IQ/M: additional artifacts"]
 ```
 
-**Critical paths.** Phase 0: B4 → B1 → G1 → G2 → S4 → G3 → G4 → G5 → M2 → M3 → M5 → M6, the first V4.1 support release, on the M5 Max. Phase 1: Q1 → C9a → Q2a. Phase 2: Q2a → C7b → C10 → Q2c (release IQ profiles), the longest path because the native imatrix needs the qualified MXFP4 forward pass. Phase 3: Q2a → D4 → Q3 → E7b → Q6.
+The new G7, C9d and D5 obligations and changed source bindings require issue/Project reconciliation before execution-ready claims. Existing stable keys and delivered evidence are retained; a proposed ADR or partial capability is not proof of implementation.
 
-**Effort.** Estimated engineer-weeks for one engineer familiar with the code, to be revised as stories close: B 3–4; N 6–8; S 4–6; L 6–8; G 10–13; E 6–8; C 9–11; D 5–7; V 5–8; M 2–3; Q 3–4 of engineering. Total about 59–80 engineer-weeks, excluding hardware-bound runtime (conversions, imatrix collection and qualification campaigns). This is a planning range, not a schedule: the owner executes with agent workers per area and independent agent reviewers, and sets release dates after M2 and Q2a.
-
-Release placement: stories merge to main as they close, behind the experimental gate where it applies. UD-IQ1_S support on the M5 Max ships in the first hf2q release after M6; the full V4.1 feature ships in the first hf2q release after Q6.
+Reduced-quality section M and other profiles remain independently managed after the primary milestone. Q6 may release only the qualified full-quality profile without waiting for Q2b/Q2c/M6; each later artifact still requires all of its own quality, serving and release evidence. No date or unchanged historical effort estimate substitutes for these gates.
 
 ## Consequences
 
@@ -1889,29 +1958,31 @@ hf2q gains DeepSeek-V4.1-Flash-1017 on its target hardware through both an owned
 
 ### Negative
 
-The program is large. The M5 Max milestone (M2) gives an early end-to-end proof on UD-IQ1_S, but that quant's quality is low, so it does not stand in for the M5 Ultra proof (Q2a) of the higher-quality versions. Matching reference fake-quantization on every linear input adds work per token that neither the peer nor ds4 does, which pressures the M5 Max speed bar against the peer. The MXFP8 Engram option produces files that the upstream peer silently misreads, contained only by metadata, receipts and documentation. Unsloth's type-43 choice and the fork it relies on can change; B2's lock and N1's extent check make that visible rather than silent. Cold 1M-token prefill will take minutes even on the M5 Ultra (indexer cost grows with the square of context), which pressures AGENTS.md's time-to-first-semantic-token requirement; B6 makes the owner set that bound explicitly.
+The program remains substantial. Full-forward correctness alone will not match the working reference's CED/precision/speculation path, so G7 and the Q3/Q4 served comparison are required. Approximate replay and numerical-mode changes complicate cache identity and quality acceptance; source-value preservation is not runtime byte equivalence. Fork type-43 interoperability remains a fail-closed storage hazard. Long-context TTFT and scratch are measured against the actual reference, not inferred from model shape or an old throughput report. Lower-quality IQ1_S evidence does not satisfy this target.
 
 ### Neutral
 
 DeepSeek-V4-Flash-0731 remains supported in the same binary. The canonical V4.1 launcher keeps the `serve_*_opencode.sh` naming convention while its gate uses omp.
 
-## Owner confirmations
+## Execution approval and retained defaults
 
-An independent review (GPT-6.1 Sol, 2026-11-02) recommended the defaults below, and this ADR adopts them. The owner confirms or changes each when accepting the ADR.
+The owner requested execution-ready tasks after mission-aligned Opus review on 2026-12-07. That independent review passed with no blocking design findings. The accepted defaults below retain the earlier design choices while superseding the former IQ1-first sequence; this is design approval, not implementation acceptance.
 
-1. **What "matches DeepSeek exactly" means.** Bit-identical wherever inputs are identical, measured tolerances elsewhere, plus a real-weight layer-by-layer check. Default: accept.
-2. **Storage to buy.** The plan needs about 4 TB plus staging, the Engram table must sit on fast internal storage, and the internal SSD can't be upgraded later. Default: 8 TB internal.
-3. **When V4.1 becomes generally available.** It stays behind the experimental switch until it is qualified on the M5 Ultra and covered by the release gate. Default: accept.
-4. **Speed bar.** hf2q does extra work to match DeepSeek's training-time numerics, which costs speed. Default: at least as fast as the peer on the same file; any shortfall needs your sign-off.
-5. **First-read wait for a 1M-token prompt.** The first read of a whole-codebase prompt takes minutes; follow-ups are fast. Default: provisional one-hour ceiling, revisited after measuring the M5 Ultra; follow-ups held to much tighter limits.
+Execution targets the latest unpruned model, full-quality-first ordering and matching the working mlx-serve Lossless baseline. No approval here claims an implementation gate passed or permits weakening a quality/performance threshold.
+
+1. **Numerical contracts.** Full-forward diagnostics retain exact-input/tolerance proofs. Production adopts only the B6-declared served modes with G7/Q2a quality evidence; approximate replay is never called exact.
+2. **Storage.** Measure current host inventory and the first-target staging budget in Q1. The old whole-program 8 TB recommendation is not a prerequisite to the existing Lossless baseline.
+3. **General availability.** The primary profile stays experimental until its own Q2a/Q3/Q4/Q5/E7b gates pass; unqualified additional artifacts remain gated.
+4. **Speed bar (owner confirmed).** Match or exceed the working mlx-serve full-quality baseline, preserving its successful configuration and the B6 noise/quality rules. Any shortfall requires an explicit amendment.
+5. **First-read wait.** Cold and warm semantic TTFT must meet the matched reference-relative B6 criteria; the former provisional one-hour ceiling is not sufficient acceptance.
 6. **"Think harder" limits and request mapping.** Default: as in Defaults → Request mapping, including tiered thinking limits for numeric effort.
 7. **Features skipped for V4.1 at first.** KV grafts, GLP steering and the B=4 fallback decode mode. Default: skip.
 8. **If our own compressed version loses to Unsloth's.** Default: revise and re-measure; dropping it needs your amendment.
 9. **Lossless Engram option.** Default: offered only with the MXFP4 profiles.
 10. **Engram swaps and caching.** Default: allow local swaps as unverified, with caches tied to the table's contents; keep page-cache bypass only if measurement favours it.
-11. **Staffing and date.** Default: the owner acts as integration owner, with agent workers per area and independent agent reviewers; release dates are set after the M5 Max milestone (M2) and the MXFP4 milestone (Q2a).
-12. **MXFP4 first on the M5 Ultra.** Default: prove the MXFP4 artifacts end to end before IQ work there (Phase 1 above).
-13. **UD-IQ1_S on the M5 Max.** Supported as the lower-quality option (Unsloth measures about 83% top-token agreement with the full model), with text and vision but no DSpark drafter, which doesn't fit. Raising the GPU memory limit is an operator step that hf2q reports but never performs, and about 56 GB of disk must be freed plus headroom. Default: accept.
+11. **Staffing and date.** The owner remains integration owner. Publish independent source-bound proofs; set release dates from the full-quality qualification, not the former M2-first sequence.
+12. **Full quality first (owner confirmed).** Latest 1017 with all 384 experts and lossless source values; no IQ1, pruned or blanket-Q8 substitute satisfies the primary target.
+13. **UD-IQ1_S on the M5 Max.** Retained as a separately qualified lower-quality option, not the first-release prerequisite. Resource limits and any wired-limit change remain explicit operator decisions based on current admission evidence.
 
 ## Successor watchlist
 
@@ -1922,6 +1993,8 @@ SSD expert streaming for 128 GiB hosts (ds4 measured 11.9–19.3 tok/s decode on
 - [ADR-042: DeepSeek-V4-Flash-0731](ADR-042-deepseek-v4-flash-rust-native.md)
 - [ADR-063: four-agent speed and coherence](ADR-063-apple-silicon-four-agent-speed-coherence.md)
 - [ADR-065: joint speculative verify](ADR-065-four-agent-joint-speculative-verify.md)
+- [ADR-067: family-neutral DFlash2 and speculative transactions](ADR-067-family-neutral-dflash2.md)
+- [ADR-068: fastest correct automatic serving defaults](ADR-068-fastest-correct-serving-defaults.md)
 - [ADR-062: serve family parity](ADR-062-serve-family-parity.md)
 - [ADR-052: structured output compatibility](ADR-052-structured-output-compatibility.md)
 - [ADR-056: GCD serving conformance battery](ADR-056-gcd-serving-conformance-battery.md)
@@ -1935,3 +2008,10 @@ SSD expert streaming for 128 GiB hosts (ds4 measured 11.9–19.3 tok/s decode on
 - deepseek-recipe: https://github.com/deepseek-ai/deepseek-recipe
 - The peer's DeepSeek-V4.1 support: upstream PR #31086 (the peer project is named in `NOTICE`).
 - ds4: https://github.com/antirez/ds4
+- Latest official source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518
+- Primary reference source: https://github.com/ddalcu/mlx-serve/tree/1932fe6be7bd002c77173ef3dd3729f78ae0acbe
+- Primary Lossless pack: https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless/tree/85002f89c120efa1bfa10afc497b253d6c90bc2f
+- CED and approximate bounded replay: https://arxiv.org/html/2609.19969v1
+- DFly2 candidate and training provenance: https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6/blob/018ab15e33c6af2a458f3a2bca25872e9ceb7e5a/README.md
+- DFly2 exact graph descriptor: https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6/blob/018ab15e33c6af2a458f3a2bca25872e9ceb7e5a/config.json
+- DFly2 paper: https://arxiv.org/abs/2611.34776
