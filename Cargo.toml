@@ -15,8 +15,8 @@ keywords = ["llm", "gguf", "mlx", "quantization", "huggingface"]
 categories = ["command-line-utilities", "science"]
 
 # Publish runtime sources and the fixtures needed by packed hardware tests.
-# Full architectural prose remains at the repository URL. Documents embedded
-# by Rust tests are retained explicitly so exact-archive test binaries build.
+# Full architectural prose remains at the repository URL. Fixed document inputs
+# used by Rust and packaged operator/gate harnesses are retained explicitly.
 exclude = [
     # Local agent configuration and generated model/evidence artifacts are
     # deliberately outside the crate, even when a developer has not added
@@ -51,9 +51,13 @@ exclude = [
     "docs/2306.14048.pdf",
     # Full ADRs remain on GitHub rather than consuming registry upload budget.
     "docs/adr/**",
-    # These documents are compile-time inputs to the exact packed test binary.
+    # Compiler and packaged harness document inputs, including fixed references.
+    "!docs/adr/033-audit/gguf-writer.md",
+    "!docs/adr/033-real-model-findings/2026-05-18-gemma4-arch-mismatch.md",
+    "!docs/adr/033-real-model-findings/2026-05-19-quality-equivalence-gemma4-26b.md",
     "!docs/adr/ADR-040-continuous-batching-reopen.md",
     "!docs/adr/ADR-040-history.md",
+    "!docs/adr/ADR-042-deepseek-v4-flash-rust-native.md",
     # Investigation byproducts.
     "docs/spike-*.md",
     "docs/wave*.md",
