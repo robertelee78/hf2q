@@ -30,7 +30,7 @@ Metal kernels we own end-to-end.
 | **Rust** | 1.89+ |
 | **Inference backend** | Exact [`mlx-native`](https://crates.io/crates/mlx-native) registry pin in `Cargo.toml` (Apple Metal) — ADR-008 |
 | **Output formats** | GGUF; full-model MLX-affine safetensors output is planned under [ADR-046](docs/adr/ADR-046-evidence-driven-apple-auto-quant.md). |
-| **Status** | This checkout describes the hf2q 0.1.32 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.32` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match the exact release source and proofs. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
+| **Status** | This checkout describes the hf2q 0.1.36 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.36` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match the exact release source and proofs. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
 
 ```bash
 curl -fsSL https://hf2q.us/install.sh | sh

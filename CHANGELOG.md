@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.36]
+
 ### Added
 
 - Rust-owned IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S conversion uses each expert's own importance row. IQ2_XXS and IQ2_XS require an imatrix; encoder support does not imply inference support.
@@ -26,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Use the qualified eight-row MMA route for single-lane Qwen3.8 Q8_0 DFlash2 verification, including cached turns. Complete native target-matrix admission keeps mixed quantizations, other model geometries, multiple lanes, Exact mode and explicit serial-FFN overrides on their existing routes. Sampling, thinking limits and cache policy are unchanged.
+- Eligible single-lane Qwen3.8 dense 27B targets with uniform native Q8_0 matrices use the qualified eight-row MMA DFlash2 verification route by default, including cached turns; no opt-in is needed. Mixed quantizations, other model geometries, multiple lanes, Exact mode and explicit serial-FFN overrides keep their existing routes. This alternate Class B arithmetic does not guarantee word-exact output against the old route; sampling, thinking limits and cache policy are unchanged. Existing frozen exact gates remain mandatory, and unfinished campaigns are not qualified by this scoped correction.
 - IQ2 sign-parity correction preserves the peer's signed refinement comparison instead of wrapping a negative candidate level into a byte.
 - `--quant f32` keeps floating-point heads, embeddings and modality tensors in F32 instead of sending them through quantized promotion rules. Integer control tensors remain integer.
 - Qwen full-attention backing initially materializes at most 16,384 rows and grows transactionally fourfold without reducing logical context, physical slots, MTP or retained anchors. Kernels use actual backing strides; original producers and allocation/execution queues are drained before copying initialized high waters. Replacement attempts remain conservatively charged against the unchanged KV grant without drop-release credit. Separate anchor/live/readback/disk grants are unchanged. Full-profile physical behavior remains unmeasured; no physical fit, real-model correctness or release qualification is claimed.
@@ -1719,7 +1721,8 @@ First public release.
   150 GB (Qwen 3.5 MoE). Smoke preflight refuses to start below
   `disk_floor_gb + 10`.
 
-[Unreleased]: https://github.com/robertelee78/hf2q/compare/v0.1.32...HEAD
+[Unreleased]: https://github.com/robertelee78/hf2q/compare/v0.1.36...HEAD
+[0.1.36]: https://github.com/robertelee78/hf2q/compare/v0.1.32...v0.1.36
 [0.1.32]: https://github.com/robertelee78/hf2q/compare/v0.1.31...v0.1.32
 [0.1.31]: https://github.com/robertelee78/hf2q/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/robertelee78/hf2q/compare/v0.1.29...v0.1.30

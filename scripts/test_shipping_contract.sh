@@ -56,7 +56,8 @@ expected_variants="$(printf '%s\n' \
     NomicBert \
     Llama3 \
     MiniMaxM2 \
-    Deepseek4)"
+    Deepseek4 \
+    Deepseek41)"
 [[ "$catalog_variants" == "$expected_variants" ]] || {
     printf 'shipping-contract check failed: conversion architecture catalog changed\nexpected:\n%s\nactual:\n%s\n' \
         "$expected_variants" "$catalog_variants" >&2
@@ -72,6 +73,9 @@ require_literal "$contract" "| Standalone Qwen3-VL"
 require_literal "$contract" "| BERT / Nomic-BERT"
 require_literal "$contract" "| Llama 3 / MiniMax M2.7"
 require_literal "$contract" "| Qwen3.5 / Qwen3.6 / Qwen3.8 |"
+# Conversion catalog membership does not grant production serving support.
+require_literal "$contract" 'DeepSeek-V4.1 source conversion (`deepseek_v41` → `deepseek41`) is'
+require_literal "$contract" 'generation or serving, and never selects the 0731 loader as a fallback.'
 require_literal "$contract" "\`HF2Q_DECODE_MVN\`"
 require_literal "$contract" "\`HF2Q_DECODE_MV_EXT\`"
 require_literal "$contract" "ADR-041"

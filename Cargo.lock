@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "hf2q"
-version = "0.1.34"
+version = "0.1.36"
 dependencies = [
  "ahash",
  "anyhow",

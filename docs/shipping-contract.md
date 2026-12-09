@@ -2,10 +2,10 @@
 
 > Terminology: "the peer" = llama.cpp, the pinned upstream GGUF engine (see NOTICE, data/llama_cpp_pin.txt).
 
-Release line described by this checkout: `v0.1.34`. Treat it as a release
+Release line described by this checkout: `v0.1.36`. Treat it as a release
 candidate until exact-artifact release proof establishes public availability.
 
-This document defines the public hf2q product surface for `v0.1.34`. It also defines
+This document defines the public hf2q product surface for `v0.1.36`. It also defines
 the policy each environment variable is classified under. Per-variable
 effects live in `docs/operator-env-vars.md`; this document sits one level above
 and defines *what is supported*.
@@ -23,6 +23,16 @@ full-profile performance claim. The unfinished ADR-063/ADR-067 optimization
 campaigns remain independently scheduled work, not a gate or a completed-result
 claim for this repair. Normal exact-source CI, signing, notarization, packaged
 installation and all three publication channels remain mandatory.
+
+The v0.1.36 correction enables the qualified default eight-row MMA DFlash2
+verification route for eligible single-lane Qwen3.8 dense 27B targets with
+uniform native Q8_0 matrices, including cached turns, without an opt-in.
+Mixed quantizations, other geometries, multiple lanes, Exact mode and explicit
+serial-FFN overrides retain their existing routes. This is alternate Class B
+arithmetic, not a word-exact guarantee against the old route. Sampling,
+thinking limits and cache policy are unchanged. Frozen exact gates remain
+mandatory; this scoped correction neither qualifies unfinished campaigns nor
+extends DeepSeek serving support.
 
 **Anything not listed in Category 1, its explicitly named appendices, or
 Categories 2–3 below may be removed or relocated without notice** — it is not
