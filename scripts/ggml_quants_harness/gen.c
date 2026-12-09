@@ -74,6 +74,29 @@ static int write_all(const char *path, const void *data, size_t bytes) {
     return 0;
 }
 
+// C4 source specification, independent of hf2q's FP8 decoder. The first
+// three rows belong to layer 0, the final five to layer 1. All finite
+// E4M3 codes (including signed zero/subnormals) and per-row E8M0 blocks
+// occur; values stay within the reduced encoders' finite scale range.
+static void make_engram_c4(float *out) {
+    for (size_t row = 0; row < 8; ++row) {
+        size_t layer = row < 3 ? 0 : 1;
+        size_t local_row = row < 3 ? row : row - 3;
+        for (size_t col = 0; col < 256; ++col) {
+            size_t i = local_row * 256 + col;
+            unsigned code = (unsigned)((i * 37 + layer * 53) % 254);
+            if (code >= 127) ++code; // skip both NaN encodings
+            int exponent = (int)((code >> 3) & 15);
+            int mantissa = (int)(code & 7);
+            float magnitude = exponent == 0
+                ? ldexpf((float)mantissa, -9)
+                : ldexpf((float)(8 + mantissa), exponent - 10);
+            unsigned scale = 120 + (unsigned)(((i / 32) * 5 + layer * 3) % 15);
+            out[row * 256 + col] = ldexpf(code & 128 ? -magnitude : magnitude, (int)scale - 127);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 8) {
         fprintf(stderr,
@@ -86,7 +109,8 @@ int main(int argc, char **argv) {
     enum ggml_type ttype = parse_type(argv[1]);
     int64_t n_per_row    = atoll(argv[2]);
     int64_t n_rows       = atoll(argv[3]);
-    uint32_t input_seed  = (uint32_t)strtoul(argv[4], NULL, 10);
+    int engram_c4 = !strcmp(argv[4], "engram-c4");
+    uint32_t input_seed = engram_c4 ? 0 : (uint32_t)strtoul(argv[4], NULL, 10);
     const char *imseed_s = argv[5];
     const char *out_in   = argv[6];
     const char *out_ex   = argv[7];
@@ -101,7 +125,16 @@ int main(int argc, char **argv) {
     size_t n_elements = (size_t)(n_per_row * n_rows);
     float *input = (float *)malloc(n_elements * sizeof(float));
     if (!input) { perror("malloc input"); return 1; }
-    make_input(input, n_elements, input_seed);
+    if (engram_c4) {
+        if (n_per_row != 256 || n_rows != 8 || strcmp(imseed_s, "none")) {
+            fprintf(stderr, "engram-c4 requires 256 columns, 8 rows and no imatrix\n");
+            free(input);
+            return 2;
+        }
+        make_engram_c4(input);
+    } else {
+        make_input(input, n_elements, input_seed);
+    }
 
     float *imatrix = NULL;
     int has_imatrix = strcmp(imseed_s, "none") != 0;

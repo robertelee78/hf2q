@@ -1,4 +1,4 @@
-//! V4.1-specific source transforms and zero-copy source packing access.
+//! V4.1-specific source transforms and bounded file-backed source access.
 use super::*;
 use crate::convert::arch::deepseek41 as arch;
 
@@ -6,17 +6,17 @@ use crate::convert::arch::deepseek41 as arch;
 #[derive(Debug, Clone, Copy)]
 pub struct RawScaleView<'a> {
     pub shape: &'a [usize],
-    pub bytes: &'a [u8],
+    pub bytes: RawSourceBytes<'a>,
 }
 
-/// Borrowed source representation for future block-streaming consumers.
+/// Metadata and file-backed original source spans, without mapped payloads.
 /// `logical_shape` describes decoded values; packed FP4 stores half as many
-/// columns in `bytes`. No payload is copied or dequantized by this API.
+/// columns. Consumers explicitly read bounded ranges from each span.
 #[derive(Debug, Clone, Copy)]
 pub struct RawSourceTensorView<'a> {
     pub logical_shape: &'a [usize],
     pub source_dtype: SourceDtype,
-    pub bytes: &'a [u8],
+    pub bytes: RawSourceBytes<'a>,
     pub scales: Option<RawScaleView<'a>>,
     pub scale_block: Option<(usize, usize)>,
 }
@@ -67,11 +67,13 @@ impl HfModelSource {
                     SourceDtype::BF16 => (Dtype::BF16, 2),
                     _ => (Dtype::F16, 2),
                 };
-                read_floats_to_f32(
-                    &raw.bytes[start * bytes_per_value..end * bytes_per_value],
-                    dtype,
-                )
-                .map_err(|error| SourceError::Safetensors(format!("{name} rows: {error}")))
+                let byte_start = start.checked_mul(bytes_per_value)
+                    .ok_or_else(|| SourceError::InvalidDeepseek41("Engram byte offset overflow".into()))?;
+                let byte_end = end.checked_mul(bytes_per_value)
+                    .ok_or_else(|| SourceError::InvalidDeepseek41("Engram byte offset overflow".into()))?;
+                let bytes = raw.bytes.read_range(byte_start..byte_end)?;
+                read_floats_to_f32(&bytes, dtype)
+                    .map_err(|error| SourceError::Safetensors(format!("{name} rows: {error}")))
             }
             SourceDtype::Fp8E4M3 => {
                 let scale = raw.scales.ok_or_else(|| {
@@ -82,15 +84,16 @@ impl HfModelSource {
                         "{name}: expected one UE8M0 scale per 32 table values"
                     )));
                 }
-                let scale_bytes = &scale.bytes[start / 32..end / 32];
-                validate_fp8_exponents(scale_bytes, name)?;
+                let scale_bytes = scale.bytes.read_range(start / 32..end / 32)?;
+                validate_fp8_exponents(&scale_bytes, name)?;
                 let scales: Vec<f32> = scale_bytes
                     .iter()
                     .copied()
                     .map(mxfp4::decode_e8m0)
                     .collect();
+                let bytes = raw.bytes.read_range(start..end)?;
                 fp8::dequantize_fp8_block(
-                    &raw.bytes[start..end],
+                    &bytes,
                     &scales,
                     &[rows.end - rows.start, width],
                     (1, 32),
@@ -112,8 +115,7 @@ impl HfModelSource {
             .get(name)
             .map(|&i| &self.metas[i])
             .ok_or_else(|| SourceError::Safetensors(format!("source tensor `{name}` not found")))?;
-        let bytes =
-            self.shards[meta.shard_idx].tensor_bytes(meta.data_off_start, meta.data_off_end);
+        let bytes = self.shards[meta.shard_idx].tensor_span(meta.data_off_start, meta.data_off_end);
         let scaled = matches!(
             meta.source_dtype,
             SourceDtype::Fp8E4M3 | SourceDtype::Mxfp4E2M1
@@ -138,6 +140,11 @@ impl HfModelSource {
                 return Err(SourceError::InvalidFp8Config(format!(
                     "{scale_name} must be UE8M0"
                 )));
+            }
+            if meta.source_dtype == SourceDtype::Mxfp4E2M1 {
+                mxfp4::validate_layout(&meta.shape, bytes.len(), &scale.shape,
+                    scale.data_off_end - scale.data_off_start)
+                    .map_err(|error| SourceError::Mxfp4Source { tensor: name.into(), error })?;
             }
             let block =
                 if meta.source_dtype == SourceDtype::Mxfp4E2M1 || arch::is_engram_table(name) {
@@ -166,7 +173,7 @@ impl HfModelSource {
                 Some(RawScaleView {
                     shape: &scale.shape,
                     bytes: self.shards[scale.shard_idx]
-                        .tensor_bytes(scale.data_off_start, scale.data_off_end),
+                        .tensor_span(scale.data_off_start, scale.data_off_end),
                 }),
                 Some(block),
             )

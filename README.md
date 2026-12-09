@@ -284,6 +284,20 @@ Reserved names surface as typed errors with actionable hints:
 `--quant apex` (unqualified) → suggests `apex-balanced` etc.;
 `--quant tq1_0`/`tq2_0` → "recognized ftype but out of v1 scope".
 
+Experimental DeepSeek-V4.1 conversion requires `HF2Q_UNSAFE_EXPERIMENTS=1`.
+`--quant mxfp4_moe-engram-{q8_0,q6_k,q5_k,mxfp8}` explicitly selects
+Engram storage while preserving original MXFP4 routed experts; bare
+`mxfp4_moe` keeps Q8_0 Engram. These are not whole-model lossless profiles:
+the separately qualified `deepseek41-mxfp4-lossless` profile requires MXFP8
+and preservation of the remaining checkpoint tensors too.
+Metadata and conversion receipts name the selected encoding/profile.
+MXFP8 Engram preserves the original E4M3 codes and per-32 E8M0 scales in
+the Unsloth fork's 33-byte type-43 blocks, marked
+`deepseek41.engram.encoding = "mxfp8_e4m3_e8m0_32"`.
+hf2q's native reader and the Unsloth fork understand this layout; the
+upstream peer instead interprets type 43 as unscaled F8_E4M3 and silently
+misreads it. Do not load these artifacts with the upstream peer.
+
 ## Quick start: convert + serve a model
 
 For a repository that already publishes a supported GGUF, conversion is not

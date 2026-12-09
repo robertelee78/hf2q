@@ -1160,6 +1160,15 @@ Outcome: Routed experts reach the GGUF as value-exact MXFP4 blocks.
 
 Requirement: hf2q MUST add a raw-payload lane that repacks E2M1 nibbles and E8M0 scales into `block_mxfp4`, streamed per expert, with evidence over raw bytes.
 
+The existing `mxfp4_moe` selector preserves original MXFP4 expert codes and
+scales; float-source experts cannot satisfy that raw-payload contract. The
+canonical `.tensor-conversion.json` uses a distinct
+`raw_mxfp4_original_bytes_to_stored_v1` scope binding original source spans
+and independently verified stored regions to the sealed output digest.
+Local identity is unverified and remote identity is declared, not newly
+authenticated. Other tensors and later lossless-bundle qualification do not
+inherit this expert-only lineage claim.
+
 Acceptance:
 
 - Every repacked block decodes to the same values as the source; an E8M0 byte of 0xFF fails closed.
@@ -1180,6 +1189,16 @@ Delivery boundary: Merged to main.
 Outcome: The 196.6B-element table converts in bounded memory to every chosen encoding.
 
 Requirement: hf2q MUST decode the source's per-row 1×32 E8M0 scales, stream row chunks of both layer tables into one `per_layer_token_embd.weight`, and encode it as Q8_0, Q6_K, Q5_K or MXFP8 (fork type-43 layout with the encoding marker).
+
+The explicit C4 selectors are `mxfp4_moe-engram-{q8_0,q6_k,q5_k,mxfp8}`;
+bare `mxfp4_moe` retains Q8_0. They pin only the table encoding on the
+existing MXFP4-expert policy, not whole-model losslessness. The full
+`deepseek41-mxfp4-lossless` profile additionally requires C8's remaining
+tensor-value preservation and MUST select MXFP8. Configured Engram layer
+order defines the concatenated row offsets. `hf2q.quantization.profile`
+records the exact selector and `deepseek41.engram.encoding` the actual
+table encoding; original-source tensor receipts bind both and distinguish
+reduced encoding lineage from original-byte MXFP8 preservation.
 
 Acceptance:
 

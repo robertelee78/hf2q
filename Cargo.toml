@@ -57,6 +57,9 @@ exclude = [
     "docs/adr/diary/",
     # Historical speculative-decode investigation remains available on GitHub.
     "docs/adr/ADR-034-speculative-decode-end-to-end.md",
+    # Archived ADR-040 investigation history is available on GitHub; keep
+    # the governing continuous-batching ADR and all crate test inputs.
+    "docs/adr/ADR-040-history.md",
     # Investigation byproducts.
     "docs/spike-*.md",
     "docs/wave*.md",

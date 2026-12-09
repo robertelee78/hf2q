@@ -45,6 +45,9 @@ pub enum GgmlType {
     TQ1_0 = 34,
     TQ2_0 = 35,
     MXFP4 = 39,
+    /// Fork type 43 only; upstream F8_E4M3 is a different layout.
+    /// GGUF readers must disambiguate using the encoding marker and extent.
+    MXFP8 = 43,
 }
 
 impl GgmlType {
@@ -61,7 +64,8 @@ impl GgmlType {
             | GgmlType::Q8_0
             | GgmlType::Q8_1
             | GgmlType::IQ4_NL
-            | GgmlType::MXFP4 => 32,
+            | GgmlType::MXFP4
+            | GgmlType::MXFP8 => 32,
             GgmlType::Q2_K
             | GgmlType::Q3_K
             | GgmlType::Q4_K
@@ -116,6 +120,7 @@ impl GgmlType {
             GgmlType::TQ1_0 => 54,
             GgmlType::TQ2_0 => 66,
             GgmlType::MXFP4 => 17, // u8 scale + 16 nibbles
+            GgmlType::MXFP8 => 33, // u8 E8M0 + 32 original E4M3 codes
         }
     }
 
@@ -164,6 +169,7 @@ impl GgmlType {
             GgmlType::TQ1_0 => "tq1_0",
             GgmlType::TQ2_0 => "tq2_0",
             GgmlType::MXFP4 => "mxfp4",
+            GgmlType::MXFP8 => "mxfp8",
         }
     }
 
@@ -218,6 +224,7 @@ impl GgmlType {
             "tq1_0" => GgmlType::TQ1_0,
             "tq2_0" => GgmlType::TQ2_0,
             "mxfp4" => GgmlType::MXFP4,
+            "mxfp8" => GgmlType::MXFP8,
             _ => return None,
         })
     }

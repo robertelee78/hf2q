@@ -45,7 +45,16 @@ pub(super) fn table_plan(
         .get("engram_head_dim")
         .and_then(|value| value.as_u64())
         .ok_or_else(|| invalid("missing engram_head_dim"))? as usize;
-    tables.sort_by_key(|meta| layer_suffix(&meta.name).unwrap().0);
+    // Configuration order is the hash-offset order, not source or numeric
+    // layer order. Remove each member once so duplicates cannot alias rows.
+    let mut ordered = Vec::with_capacity(layers.len());
+    for &layer in &layers {
+        let index = tables.iter()
+            .position(|meta| layer_suffix(&meta.name).map(|parts| parts.0) == Some(layer as usize))
+            .ok_or_else(|| invalid(format!("missing or duplicate Engram layer {layer}")))?;
+        ordered.push(tables.remove(index));
+    }
+    let tables = ordered;
     if sizes.len() != layers.len() {
         return Err(invalid(
             "Engram table sizes must cover every configured layer",

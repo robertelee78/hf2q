@@ -9,6 +9,11 @@ use mlx_native::gguf::{GgufFile, MetadataValue};
 use safetensors::tensor::{Dtype, TensorView};
 use serde_json::{json, Value};
 
+#[path = "deepseek41_mxfp4_tests.rs"]
+mod mxfp4_tests;
+#[path = "deepseek41_engram_tests.rs"]
+mod engram_tests;
+
 fn fixture_config() -> Value {
     let mut config: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/deepseek41/config.json"
@@ -573,9 +578,10 @@ fn deepseek41_packed_metadata_and_bounded_table_rows_preserve_source_bytes() {
         .unwrap();
     assert_eq!(expert.source_dtype, SourceDtype::Mxfp4E2M1);
     assert_eq!(expert.logical_shape, [32, 32]);
-    assert_eq!(expert.bytes, vec![0x21; 512]);
+    assert_eq!(expert.bytes.read_range(0..expert.bytes.len()).unwrap(), vec![0x21; 512]);
     assert_eq!(expert.scales.unwrap().shape, [32, 1]);
-    assert_eq!(expert.scales.unwrap().bytes, vec![127; 32]);
+    let scales = expert.scales.unwrap().bytes;
+    assert_eq!(scales.read_range(0..scales.len()).unwrap(), vec![127; 32]);
     assert_eq!(expert.scale_block, Some((1, 32)));
     for (row, value) in [
         f32::from_bits(1 << 16),
