@@ -133,6 +133,7 @@ pub struct HfModelSource {
     /// Shared official DeepSeek V4/V4.1 packed and scaled source layout.
     deepseek_v4: bool,
     deepseek_v41: bool,
+    projector_only: bool,
     /// Explicitly excluded companion namespaces.
     excluded_mtp_tensors: usize,
     excluded_vision_tensors: usize,
@@ -421,7 +422,25 @@ impl HfModelSource {
         )
     }
 
+    /// Index only the official V4.1 projector namespace. The experimental
+    /// conversion acknowledgement is identical to the text reader's gate.
+    pub(crate) fn open_projector(model_dir: &Path) -> Result<Self, SourceError> {
+        Self::open_namespace(
+            model_dir,
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+            true,
+        )
+    }
+
     pub(crate) fn open_with_experiments(model_dir: &Path, unsafe_experiments: bool) -> Result<Self, SourceError> {
+        Self::open_namespace(model_dir, unsafe_experiments, false)
+    }
+
+    fn open_namespace(
+        model_dir: &Path,
+        unsafe_experiments: bool,
+        projector_only: bool,
+    ) -> Result<Self, SourceError> {
         // ----- config.json --------------------------------------------------
         let config_path = model_dir.join("config.json");
         let config_raw = fs::read_to_string(&config_path).map_err(|e| {
@@ -437,12 +456,17 @@ impl HfModelSource {
         if deepseek_v41 && !unsafe_experiments {
             return Err(SourceError::UnsafeExperimentsRequired { architecture: "deepseek_v41" });
         }
+        if projector_only && !deepseek_v41 {
+            return Err(SourceError::InvalidDeepseek41(
+                "projector namespace requires deepseek_v41".into(),
+            ));
+        }
         if deepseek_v41 {
             if config.get("model_type").and_then(|value| value.as_str()).is_some_and(|model_type| model_type != "deepseek_v41") {
                 return Err(SourceError::InvalidDeepseek41("DeepseekV41ForCausalLM conflicts with model_type".into()));
             }
             super::arch::deepseek41::metadata::text_config(&config).map_err(SourceError::InvalidDeepseek41)?;
-            if config["quantization_config"].get("scale_fmt").and_then(|value| value.as_str()).unwrap_or("ue8m0") != "ue8m0" {
+            if !projector_only && config["quantization_config"].get("scale_fmt").and_then(|value| value.as_str()).unwrap_or("ue8m0") != "ue8m0" {
                 return Err(SourceError::InvalidDeepseek41("unsupported FP8 scale_fmt (expected ue8m0)".into()));
             }
         }
@@ -451,7 +475,7 @@ impl HfModelSource {
         // Per ADR-033 Decision §"FP8 source-dtype auto-detect": presence
         // of `quantization_config.quant_method == "fp8"` silently
         // switches dispatch.
-        let fp8_cfg = Fp8Config::from_config(&config)?;
+        let fp8_cfg = if projector_only { None } else { Fp8Config::from_config(&config)? };
         if deepseek_v41 && fp8_cfg.as_ref().is_some_and(|config| config.block_size.0 == 0 || config.block_size.1 == 0) {
             return Err(SourceError::InvalidDeepseek41("FP8 block dimensions must be positive".into()));
         }
@@ -531,8 +555,15 @@ impl HfModelSource {
                 // (e.g. BERT's I64 `embeddings.position_ids`) before the
                 // dtype check. Mirrors canonical's per-class
                 // `filter_tensors` override.
-                if (deepseek_v41 && (name.starts_with("mtp.") || super::arch::deepseek41::is_vision_tensor(&name)))
-                    || super::arch::should_drop_source_tensor(&model_type, &name)
+                let vision = super::arch::deepseek41::is_vision_tensor(&name);
+                if projector_only && !vision {
+                    if name.starts_with("mtp.") {
+                        excluded_mtp_tensors += 1;
+                    }
+                    continue;
+                }
+                if (!projector_only && deepseek_v41 && (name.starts_with("mtp.") || vision))
+                    || (!projector_only && super::arch::should_drop_source_tensor(&model_type, &name))
                 {
                     if deepseek_v4 && name.starts_with("mtp.") {
                         excluded_mtp_tensors += 1;
@@ -540,6 +571,12 @@ impl HfModelSource {
                         excluded_vision_tensors += 1;
                     }
                     continue;
+                }
+                if projector_only && !matches!(info.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+                    return Err(SourceError::UnsupportedSourceDtype {
+                        tensor: name.to_string(),
+                        dtype: format!("{:?} in deepseek41v projector", info.dtype),
+                    });
                 }
                 let mut logical_shape = info.shape.clone();
                 let source_dtype = match info.dtype {
@@ -618,11 +655,12 @@ impl HfModelSource {
             fp8_cfg,
             deepseek_v4,
             deepseek_v41,
+            projector_only,
             excluded_mtp_tensors,
             excluded_vision_tensors,
             by_name,
         };
-        if deepseek_v41 { source.validate_deepseek41_source()?; }
+        if deepseek_v41 && !projector_only { source.validate_deepseek41_source()?; }
         Ok(source)
     }
 
@@ -640,6 +678,7 @@ impl HfModelSource {
         let fp8_active = self.fp8_cfg.is_some();
         let deepseek_v4 = self.deepseek_v4;
         self.metas.iter().filter(move |m| {
+            self.projector_only ||
             !(fp8_active && m.name.ends_with(".weight_scale_inv"))
                 && !(deepseek_v4 && m.name.ends_with(".scale"))
                 && !(self.deepseek_v41 && m.name.ends_with(".engram.k_weight"))

@@ -1618,6 +1618,13 @@ Outcome: `hf2q convert` produces a `deepseek41v` projector from the official che
 
 Requirement: hf2q MUST convert `vision.*`, `aligner.*` and `image_*` into a projector GGUF following upstream naming.
 
+The owned converter streams the 266 original projector tensors into V1a's
+298-tensor catalog. Dense weights retain their uniform BF16 or F16 storage;
+catalog F32 vectors and the BF16 patch stem are widened exactly. Projector-only
+reads exclude the text and Engram namespaces. Automatic pairing uses the same
+generation, content-hash and rollback transaction as other managed pairs;
+conversion does not admit a vision forward graph or serving.
+
 Acceptance:
 
 - The converted synthetic projector matches upstream names and shapes and loads through V1a.

@@ -29,6 +29,7 @@ use crate::quantize::ggml_quants::{is_vision_tensor_pattern, ArchName, GgufFtype
 pub(super) enum ProjectorEmitter {
     NativeVit,
     GemmaMapper,
+    Deepseek41Mapper,
 }
 
 pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
@@ -43,9 +44,8 @@ pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
     // actual vision tensors before either output is touched.
     let source = HfModelSource::open(&args.hf_dir)?;
     let has_vision_config = source.config.get("vision_config").is_some();
-    let has_vision_tensors = source
-        .tensor_metas()
-        .any(|tensor| is_vision_tensor_pattern(&tensor.name));
+    let has_vision_tensors = source.excluded_vision_tensor_count() > 0
+        || source.tensor_metas().any(|tensor| is_vision_tensor_pattern(&tensor.name));
     if !has_vision_config {
         if requested_projector_output.is_some() {
             return Err(pair_error(
@@ -68,6 +68,12 @@ pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
     }
     let arch = detect_arch(&source.config)?;
     let emitter = projector_emitter(arch)?;
+    let projector_quant = if emitter == ProjectorEmitter::Deepseek41Mapper {
+        let projector_source = HfModelSource::open_projector(&args.hf_dir)?;
+        super::deepseek41_projector::ProjectorPlan::new(&projector_source)?.receipt_name()
+    } else {
+        "f16-mmproj"
+    };
     let requires_processor_config = emitter == ProjectorEmitter::NativeVit
         && VisionConfig::from_hf_config(&source.config)
             .map_err(crate::models::vit::VitConvertError::from)?
@@ -83,13 +89,17 @@ pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
         .map(Ok)
         .unwrap_or_else(|| default_projector_output(&args.output))?;
     validate_pair_paths(&args.output, &projector_output)?;
+    if args.no_clobber && !args.dry_run {
+        super::ensure_conversion_destinations_absent(&args.output)?;
+        super::ensure_conversion_destinations_absent(&projector_output)?;
+    }
 
     if args.dry_run {
         tracing::info!(
             target: "convert",
             text_output = %args.output.display(),
             projector_output = %projector_output.display(),
-            projector_quant = "f16-mmproj",
+            projector_quant,
             emitter = ?emitter,
             "multimodal dry run plans a text + projector pair; no output is written"
         );
@@ -107,6 +117,7 @@ pub(super) fn projector_emitter(arch: ArchName) -> Result<ProjectorEmitter, Conv
             Ok(ProjectorEmitter::NativeVit)
         }
         ArchName::Gemma4 => Ok(ProjectorEmitter::GemmaMapper),
+        ArchName::Deepseek41 => Ok(ProjectorEmitter::Deepseek41Mapper),
         other => Err(ConvertError::UnsupportedArch {
             arch_name: format!(
                 "{other:?} has vision_config but no automatic projector converter; pass --text-only only when vision is intentionally excluded"
@@ -246,11 +257,26 @@ fn run_pair_in_workspace(
         true,
     )?;
     let staged_projector_receipt = retarget_receipt(staged_projector, projector_output)?;
+    let projector_gguf = mlx_native::gguf::GgufFile::open(staged_projector)
+        .map_err(|error| pair_error(format!("reopen staged projector: {error}")))?;
+    let projector_quant = if projector_gguf.metadata_string("clip.projector_type")
+        == Some(crate::inference::vision::deepseek41::PROJECTOR)
+    {
+        let validated = crate::inference::vision::deepseek41::ValidatedProjector::new(&projector_gguf)
+            .map_err(|error| pair_error(error.to_string()))?;
+        if validated.dense_type() == mlx_native::GgmlType::BF16 {
+            "bf16-mmproj"
+        } else {
+            "f16-mmproj"
+        }
+    } else {
+        "f16-mmproj"
+    };
     let projector_sha256 = fresh_artifact_sha256(
         staged_projector,
         staged_projector_receipt.as_deref(),
         projector_output,
-        "f16-mmproj",
+        projector_quant,
     )?;
 
     let mut text_args = args.clone();
@@ -268,10 +294,15 @@ fn run_pair_in_workspace(
     let staged_text_receipt = retarget_receipt(staged_text, text_output)?;
     validate_bound_text(staged_text, &projector_sha256, workspace.transaction_id())?;
     validate_bound_projector(staged_projector, workspace.transaction_id())?;
+    let text_gguf = mlx_native::gguf::GgufFile::open(staged_text)
+        .map_err(|error| pair_error(format!("reopen staged text: {error}")))?;
+    crate::inference::vision::deepseek41::validate_text_pair(&text_gguf, &projector_gguf)
+        .map_err(|error| pair_error(error.to_string()))?;
     validate_receipt_pair(
         args,
         staged_text_receipt.as_deref(),
         staged_projector_receipt.as_deref(),
+        projector_quant,
     )?;
 
     let destinations = vec![
@@ -444,6 +475,7 @@ fn validate_receipt_pair(
     args: &ConvertArgs,
     text_path: Option<&Path>,
     projector_path: Option<&Path>,
+    projector_quant: &str,
 ) -> Result<(), ConvertError> {
     let Some(remote) = args.remote_source.as_ref() else {
         return Ok(());
@@ -460,7 +492,7 @@ fn validate_receipt_pair(
         || text.source.repository_id != remote.reference().repo_id()
         || text.source.revision != remote.reference().revision()
         || text.source.bundle_sha256 != remote.source_sha256()
-        || projector.quant_selector != "f16-mmproj"
+        || projector.quant_selector != projector_quant
     {
         return Err(pair_error(
             "text and projector receipts do not share the exact verified source, converter, and projector quant contract",
@@ -566,6 +598,10 @@ mod tests {
             projector_emitter(ArchName::Gemma4).unwrap(),
             ProjectorEmitter::GemmaMapper
         );
+        assert_eq!(
+            projector_emitter(ArchName::Deepseek41).unwrap(),
+            ProjectorEmitter::Deepseek41Mapper
+        );
         assert!(projector_emitter(ArchName::Llama3).is_err());
     }
 
@@ -585,6 +621,7 @@ mod tests {
             &args,
             Some(&text_receipt_path),
             Some(&projector_receipt_path),
+            "f16-mmproj",
         )
         .unwrap();
 
@@ -595,6 +632,7 @@ mod tests {
             &args,
             Some(&text_receipt_path),
             Some(&projector_receipt_path),
+            "f16-mmproj",
         )
         .is_err());
 
@@ -603,6 +641,7 @@ mod tests {
             &args,
             Some(&text_receipt_path),
             Some(&projector_receipt_path),
+            "f16-mmproj",
         )
         .is_err());
     }
