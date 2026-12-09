@@ -286,14 +286,6 @@ pub(super) fn run_deepseek4_joint_decode(
         }
     }
 
-    static FIRST_JOINT_DECODE: Once = Once::new();
-    FIRST_JOINT_DECODE.call_once(|| {
-        tracing::info!(
-            target: "hf2q::serve::api::engine_deepseek4::progress",
-            lanes = lanes.len(),
-            "DeepSeek-V4 joint decode engaged"
-        );
-    });
     // One shared budget keeps every row in lockstep for the whole turn; the
     // scheduler re-forms the group (and interleaves prefill) next turn.
     let budget = lanes
@@ -374,6 +366,17 @@ pub(super) fn run_deepseek4_joint_decode(
                         lanes[index].state.install_next_logits(logits);
                         lanes[index].completed_ticks += 1;
                     }
+                    // Record completed native work, not a routing decision.
+                    // A smaller first group must not hide a later B=4 step.
+                    static COMPLETED_WIDTHS: [Once; MAX_JOINT_DECODE_ROWS + 1] =
+                        [const { Once::new() }; MAX_JOINT_DECODE_ROWS + 1];
+                    COMPLETED_WIDTHS[commits.len()].call_once(|| {
+                        tracing::info!(
+                            target: "hf2q::serve::api::engine_deepseek4::progress",
+                            lanes = commits.len(),
+                            "DeepSeek-V4 joint decode completed"
+                        );
+                    });
                 }
                 Err(error) if is_worker_fatal(supervisor, &error) => {
                     return Deepseek4JointRun::Fatal(joint_lanes_fatal(lanes, error));
