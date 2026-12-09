@@ -1501,6 +1501,10 @@ Priority: High.
 
 Delivery boundary: Merged to main.
 
+Implementation evidence: source `c34a8edae2e95480edd655e552b7876c56c66aa5`, published native `0.27.2`, loads both complete pinned Q8_0 and BF16 references with the exact 78-tensor catalog, semantic metadata and actual token-map digests. Ten native consumer cases, seven unchanged 0731 configuration cases, the opt-in two-reference native load and locked production checking passed. Both drafter lifetimes retain the same immutable, Arc-owned target embedding/head objects; only those two target tensors (1,406,566,400 bytes) are mapped. Target paths use the canonical descriptor/manifest/split resolver; drafter split declarations are explicitly refused.
+
+This establishes structural loading and typed mismatch refusal, not payload authentication, a complete target forward graph, DSpark generation, S1/B3 conversion parity or serving qualification. Producer names and unused Jinja templates are not compatibility authority. The two evidenced tokenizer pre-labels remain bound to the same three independently pinned token-array digests.
+
 ### D1b. Convert the DSpark drafter
 
 Outcome: `hf2q convert` produces a `dflash` drafter from the official checkpoint.
