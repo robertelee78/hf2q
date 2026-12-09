@@ -743,6 +743,15 @@ Acceptance:
 - Hub artifacts carry ordered (filename, bytes, LFS SHA-256) lists; set identity is the SHA-256 over that list.
 - Local sets carry `unverified-local` identity in receipts.
 
+Implementation boundary (2026-12-09):
+
+- Explicit publisher/local profile selectors stay distinct from `general.file_type`. Managed model, pool, recovery-anchor and KV-cache identities include the profile and complete ordered set; identical payloads under different local profiles do not alias.
+- Hub set receipts retain every ordered repository-relative filename, byte length and LFS SHA-256. The domain-separated catalog commitment is not a fabricated single-file digest. The pinned V4.1 repository must match B2; generic retrieval authenticates its descriptor against canonical immutable Hub metadata before using cached or downloaded payloads.
+- Local declarations remain `unverified-local`, including after managed publication and restart. Missing, changed, partial or ambiguous selected sets fail closed; unrelated complete artifacts remain discoverable. Cache listing and clearing preserve the whole-set/profile boundary and legacy single-file behavior.
+- Serving a known-unqualified Hub set reports its exact catalog without downloading bulk weights. Explicit retrieval can publish a fully verified set, but neither a downloaded set nor a local declaration gains V4.1 runtime admission. L6/M5 remain separate qualification gates.
+
+Evidence: runtime `6aefd9a1667a8beb11fa0bdeee9b5e55e2dcdecc`, published native `0.27.2`, passed 311 focused source checks, 303 clean-archive consumer checks and four actual 0731 renderer/tokenizer fixtures. A real three-member Hub set (1,107,409,792 bytes) passed Rust retrieval, independent payload hashes, fresh-process reuse and offline resolution with correct runtime refusal. The exact archive also passed the canonical 0731 PTY, structured tools, cached-suffix overlap/cancellation/recovery and frozen agentic unary/SSE/tool-result consumers. These prove L5 resolution and preserved 0731 behavior, not V4.1 inference, model quality, full four-family qualification or release publication.
+
 Repository ownership: hf2q.
 
 Validation: hf2q implementation closure with recorded Hub fixtures.
