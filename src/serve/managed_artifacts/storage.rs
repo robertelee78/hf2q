@@ -20,6 +20,9 @@ pub(super) fn scan_bindings(
                     }
                     if repository.is_none_or(|expected| expected == binding.repository) {
                         let artifact = sibling_from_sidecar(path)?;
+                        if crate::serve::api::local_artifacts::is_nonfirst_split_shard(&artifact) {
+                            return Ok(());
+                        }
                         // A regular conversion output keeps its schema-v3
                         // receipt as repository/artifact authority. Its
                         // sidecar may contribute recency only in the receipt
@@ -243,6 +246,9 @@ pub(super) fn candidate_from_binding_in(
 
 pub(super) fn conversion_authority(path: &Path) -> Result<Option<Candidate>> {
     use crate::convert::receipt::{receipt_path, CONVERSION_RECEIPT_SCHEMA_VERSION};
+    if crate::serve::api::local_artifacts::is_nonfirst_split_shard(path) {
+        return Ok(None);
+    }
     let artifact_metadata = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
         _ => return Ok(None),

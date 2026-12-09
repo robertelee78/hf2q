@@ -298,6 +298,13 @@ hf2q's native reader and the Unsloth fork understand this layout; the
 upstream peer instead interprets type 43 as unscaled F8_E4M3 and silently
 misreads it. Do not load these artifacts with the upstream peer.
 
+V4.1 text/default conversion writes a `.hf2q.json` descriptor selecting a
+complete immutable split generation, including its real paired projector.
+Use `--text-only` for intentional vision omission; `--mmproj` still writes
+a standalone GGUF. Inspect the descriptor with `hf2q info --model`; this
+does not enable V4.1 serving. See [split outputs and atomic publication](docs/split-gguf-publication.md)
+for relocation, upload, identity and recovery rules.
+
 ## Quick start: convert + serve a model
 
 For a repository that already publishes a supported GGUF, conversion is not

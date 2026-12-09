@@ -10,6 +10,10 @@ use clap::CommandFactory as _;
 use clap_complete::CompletionCandidate;
 
 use super::Cli;
+use crate::core::split_artifact::is_private_split_directory;
+use crate::serve::api::local_artifacts::{
+    is_nonfirst_split_shard, is_private_split_path, split_directory_artifacts,
+};
 
 const MAX_MODEL_PATH_CANDIDATES: usize = 256;
 
@@ -179,14 +183,26 @@ fn complete_from_root(
     output_parent: &Path,
     kind: ModelPathKind,
 ) -> Vec<CompletionCandidate> {
+    if is_private_split_path(search_root)
+        || search_root
+            .canonicalize()
+            .ok()
+            .is_some_and(|path| is_private_split_path(&path))
+    {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(search_root) else {
         return Vec::new();
     };
+    let split = split_directory_artifacts(search_root);
 
     let mut candidates = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name();
+            if is_private_split_directory(&name) {
+                return None;
+            }
             if !name
                 .as_encoded_bytes()
                 .starts_with(file_prefix.as_encoded_bytes())
@@ -195,10 +211,26 @@ fn complete_from_root(
             }
 
             let path = entry.path();
+            if entry.file_type().ok().is_some_and(|kind| kind.is_symlink())
+                && path.canonicalize().ok().is_some_and(|target| {
+                    is_private_split_path(&target)
+                        || is_nonfirst_split_shard(&target)
+                        || target.parent().is_some_and(|directory| {
+                            split_directory_artifacts(directory).governs(&target)
+                        })
+                })
+            {
+                return None;
+            }
+            if split.governs(&path) || is_nonfirst_split_shard(&path) {
+                return None;
+            }
+            let split_document = matches!(kind, ModelPathKind::Decoder)
+                && split.bundles.iter().any(|(document, _)| document == &path);
             let mut suggestion = output_parent.join(&name);
             if path.is_dir() {
                 suggestion.push("");
-            } else if !kind.wants_file(&path) {
+            } else if !split_document && !kind.wants_file(&path) {
                 return None;
             }
 
@@ -338,5 +370,93 @@ mod tests {
             candidates.last().unwrap().get_value(),
             root.path().join("model-0255/").as_os_str()
         );
+    }
+
+    #[test]
+    fn split_completion_prunes_private_roots_and_nonfirst_members() {
+        use crate::core::split_artifact::{SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR};
+        use crate::serve::api::local_artifacts::split_tests::{
+            write_portable_set, write_tiny_gguf, GENERATION_A,
+        };
+        let root = tempfile::tempdir().unwrap();
+        for reserved in [SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR] {
+            let directory = root.path().join(reserved).join("staged");
+            write_portable_set(&directory, 2, true, GENERATION_A);
+            assert!(decoder_model_paths(directory.join("").as_os_str()).is_empty());
+        }
+        write_tiny_gguf(&root.path().join("model-00001-of-00002.gguf"));
+        write_tiny_gguf(&root.path().join("model-00002-of-00002.gguf"));
+        write_tiny_gguf(&root.path().join("legacy.gguf"));
+        let values = decoder_model_paths(root.path().join("").as_os_str())
+            .into_iter()
+            .map(|candidate| candidate.get_value().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            vec![
+                root.path().join("legacy.gguf").into_os_string(),
+                root.path()
+                    .join("model-00001-of-00002.gguf")
+                    .into_os_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn portable_completion_emits_only_the_document_and_unrelated_legacy_models() {
+        use crate::serve::api::local_artifacts::split_tests::{
+            write_portable_set, write_tiny_gguf, GENERATION_A, GENERATION_B,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_portable_set(root.path(), 2, true, GENERATION_A);
+        let legacy = root.path().join("legacy.gguf");
+        write_tiny_gguf(&legacy);
+        let candidates = || {
+            decoder_model_paths(root.path().join("").as_os_str())
+                .into_iter()
+                .map(|candidate| candidate.get_value().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            candidates(),
+            vec![
+                legacy.clone().into_os_string(),
+                manifest.clone().into_os_string()
+            ]
+        );
+        assert!(mmproj_model_paths(root.path().join("").as_os_str()).is_empty());
+        write_portable_set(root.path(), 3, false, GENERATION_B);
+        assert_eq!(
+            candidates(),
+            vec![
+                legacy.clone().into_os_string(),
+                manifest.clone().into_os_string()
+            ]
+        );
+        std::fs::write(&manifest, b"{").unwrap();
+        assert_eq!(candidates(), vec![legacy.clone().into_os_string()]);
+        std::fs::remove_file(&manifest).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), b"{}").unwrap();
+        std::os::unix::fs::symlink(outside.path(), &manifest).unwrap();
+        assert_eq!(candidates(), vec![legacy.into_os_string()]);
+    }
+
+    #[test]
+    fn publication_completion_keeps_one_descriptor_after_generation_changes() {
+        use crate::serve::api::local_artifacts::split_tests::{
+            write_publication, GENERATION_A, GENERATION_B,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let document = write_publication(root.path(), "model.hf2q.json", 2, true, GENERATION_A);
+        let candidates = || {
+            decoder_model_paths(root.path().join("").as_os_str())
+                .into_iter()
+                .map(|candidate| candidate.get_value().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(candidates(), vec![document.clone().into_os_string()]);
+        write_publication(root.path(), "model.hf2q.json", 3, false, GENERATION_B);
+        assert_eq!(candidates(), vec![document.into_os_string()]);
     }
 }

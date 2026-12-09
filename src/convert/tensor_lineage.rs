@@ -35,8 +35,9 @@ use super::{
 mod receipt;
 mod raw_mxfp4;
 pub(crate) use raw_mxfp4::prepare_raw_mxfp4_receipt;
+pub(crate) use raw_mxfp4::prepare_split_raw_mxfp4_receipt;
 #[cfg(test)]
-pub(crate) use raw_mxfp4::{RawMxfp4ConversionReceipt, RawMxfp4SourceIdentity, RAW_MXFP4_SCOPE};
+pub(crate) use raw_mxfp4::RawMxfp4SourceIdentity;
 #[cfg(test)]
 pub(crate) use receipt::stored_tensor_conversion_receipt_sha256;
 pub(crate) use receipt::{

@@ -365,7 +365,7 @@ impl ProjectorPlan {
                 .sum::<u64>())
     }
 
-    fn write<W: Write + Seek>(
+    pub(super) fn write<W: Write + Seek>(
         &self,
         source: &HfModelSource,
         sink: W,

@@ -55,6 +55,8 @@ use crate::quantize::ggml_quants::GgmlType;
 pub enum WriterError {
     /// Underlying I/O failure on `write` / `seek` / `flush`.
     Io(std::io::Error),
+    /// A completed physical split member disagrees with its frozen plan.
+    MemberSizeMismatch { ordinal: usize, expected: u64, actual: u64 },
 
     /// `stream_tensor_payload` called with a `tensor_idx` whose
     /// `reserve_tensor_info` was never called. Indicates a caller-side
@@ -101,6 +103,9 @@ impl std::fmt::Display for WriterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WriterError::Io(e) => write!(f, "gguf writer I/O: {e}"),
+            WriterError::MemberSizeMismatch { ordinal, expected, actual } => write!(
+                f, "split member {ordinal}: planned {expected} bytes, wrote {actual}"
+            ),
             WriterError::UnknownTensorIndex {
                 tensor_idx,
                 reserved,

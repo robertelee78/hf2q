@@ -36,7 +36,7 @@ pub(crate) use cli_driver::recover_conversion_publication;
 pub use cli_driver::{run_convert, ConvertArgs, ConvertError, ConvertMode};
 pub use orchestrator::{
     ConvertOrchestrator, OrchestratorError, PlanEntry, PlannedSizeSummary, PlannedTypeSize,
-    StreamingWriter,
+    PreparedSplitWrite, SplitMemberPlan, SplitPlanError, StreamingWriter,
 };
 pub use quant_selector::{approximate_for_apex, QuantSelector, QuantSelectorError};
 pub use receipt::{ReceiptError, RemoteConversionSource};

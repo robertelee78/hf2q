@@ -131,6 +131,7 @@ pub(crate) fn is_explicit_path(path: &Path) -> bool {
         || rendered.starts_with("./")
         || rendered.starts_with("../")
         || rendered.starts_with('~')
+        || (!rendered.contains("://") && rendered.ends_with(".hf2q.json"))
 }
 
 /// `${XDG_DATA_HOME:-$HOME/.local/share}/hf2q/models`.
@@ -257,6 +258,14 @@ mod tests {
             ModelSpec::Path(PathBuf::from("./missing.gguf"))
         );
         assert!(parse_model_spec("missing.gguf").is_err());
+        for descriptor in ["missing.hf2q.json", "models/missing.hf2q.json"] {
+            assert_eq!(
+                parse_model_spec(descriptor).unwrap(),
+                ModelSpec::Path(PathBuf::from(descriptor))
+            );
+        }
+        assert!(parse_model_spec("https://huggingface.co/owner/model/resolve/main/model.hf2q.json")
+            .is_err());
     }
 
     #[test]

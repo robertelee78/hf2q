@@ -10,8 +10,10 @@ use mlx_native::gguf::{GgufFile, GgufMappedTensorPlan};
 
 pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 
-pub(crate) fn open(path: &Path) -> mlx_native::Result<GgufFile> {
-    exclude_engram(GgufFile::open(path)?)
+pub(crate) fn open(path: &Path) -> Result<GgufFile> {
+    let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
+    let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
+    Ok(exclude_engram(GgufFile::open(native_path)?)?)
 }
 
 pub(crate) fn exclude_engram(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
@@ -74,6 +76,10 @@ pub(crate) fn model_name(name: &str) -> &str {
 }
 
 pub(crate) fn path_model_id(path: &Path) -> Option<String> {
+    if crate::core::split_artifact::is_split_document_path(path) {
+        return path.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".hf2q.json")).map(str::to_owned);
+    }
     path.file_stem()
         .map(|stem| model_name(&stem.to_string_lossy()).to_owned())
 }

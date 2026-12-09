@@ -517,9 +517,10 @@ pub struct ConvertCliArgs {
     )]
     pub quant: Option<String>,
 
-    /// Destination GGUF file or existing directory. Remote models default to
-    /// the managed hf2q model directory when omitted. Existing conflicting
-    /// files are never overwritten implicitly.
+    /// Destination file or existing directory. DeepSeek-V4.1 text/default
+    /// conversion requires .hf2q.json and publishes an immutable GGUF set;
+    /// --mmproj and other families write one GGUF. Remote models default to
+    /// the managed hf2q model directory. No implicit overwrites.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -527,9 +528,10 @@ pub struct ConvertCliArgs {
     #[arg(long, hide = true, default_value_t = false)]
     pub no_clobber: bool,
 
-    /// Build and report the exact tensor/type/byte plan without creating the
-    /// output GGUF. Source download or provenance hashing may still read the
-    /// complete input; no tensor payload is materialized by the converter.
+    /// Build and report the exact tensor/type/byte plan without creating
+    /// output files, directories, or locks. Source download or provenance
+    /// hashing may still read the complete input; no tensor payload is
+    /// materialized by the converter.
     #[arg(
         long,
         default_value_t = false,
@@ -597,7 +599,8 @@ pub struct ConvertCliArgs {
     /// Export only the multimodal projector (mmproj) sidecar instead of
     /// the text decoder. This expert mode is retained for repairing or
     /// replacing a projector independently. By default, a supported
-    /// multimodal source produces both the text GGUF and its F16 projector.
+    /// multimodal source produces text plus its projector. DeepSeek-V4.1
+    /// includes the projector inside its immutable generation.
     ///
     /// When set, hf2q routes the input model through its family-specific
     /// projector emitter. The output GGUF carries the vision tower (`v.*`)
@@ -606,8 +609,8 @@ pub struct ConvertCliArgs {
     /// Conventional output filename: `<basename>-mmproj.gguf` —
     /// operator picks via `--output`.
     ///
-    /// Currently supported arches include Gemma 4 multimodal and the
-    /// Qwen3.5/Qwen3-VL conditional-generation families.
+    /// Currently supported arches include Gemma 4 multimodal,
+    /// Qwen3.5/Qwen3-VL conditional-generation families, and DeepSeek-V4.1.
     #[arg(long, default_value_t = false, conflicts_with = "text_only")]
     pub mmproj: bool,
 
@@ -619,8 +622,9 @@ pub struct ConvertCliArgs {
 
     /// Override the projector path for an automatic paired conversion.
     /// Without this flag, `<output-stem>-mmproj.gguf` is used beside the
-    /// text GGUF. Paired outputs must share one directory. Invalid for
-    /// `--text-only` and projector-only `--mmproj`.
+    /// text GGUF. Paired outputs must share one directory. DeepSeek-V4.1
+    /// rejects this flag: its projector is generation/mmproj.gguf. Invalid
+    /// for `--text-only` and projector-only `--mmproj`.
     #[arg(
         long,
         value_name = "GGUF",

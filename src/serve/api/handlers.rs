@@ -9530,6 +9530,11 @@ pub(crate) fn scan_cache_dir(cache_dir: Option<&Path>) -> std::io::Result<Vec<Mo
     let Some(dir) = cache_dir else {
         return Ok(Vec::new());
     };
+    if super::local_artifacts::is_private_split_path(dir)
+        || dir.canonicalize().ok().is_some_and(|path| super::local_artifacts::is_private_split_path(&path))
+    {
+        return Ok(Vec::new());
+    }
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -9551,9 +9556,28 @@ fn visit_dir(
     if depth > max_depth {
         return Ok(());
     }
+    let split = super::local_artifacts::split_directory_artifacts(dir);
+    for (document, bundle) in &split.bundles {
+        if let Some(mut obj) = inspect_gguf(bundle.first_shard_path()) {
+            obj.id = document.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".hf2q.json"))
+                .unwrap_or("manifest")
+                .to_owned();
+            obj.provenance = Some("unverified-local");
+            obj.backend = None;
+            out.push(obj);
+        }
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        if crate::core::split_artifact::is_private_split_directory(&entry.file_name()) {
+            continue;
+        }
         let path = entry.path();
+        if split.governs(&path) || super::local_artifacts::is_nonfirst_split_shard(&path) {
+            continue;
+        }
         let ft = entry.file_type()?;
         if ft.is_dir() {
             // Don't follow symlinks to directories; they can cycle.

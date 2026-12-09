@@ -28,8 +28,8 @@
 //!    or `begin_tensor_chunks` → repeated row-aligned
 //!    `stream_tensor_chunk` → `finish_tensor_chunks` for a fused tensor.
 //!    Chunk mode bounds working memory to one expert/row batch.
-//! 6. [`StreamingWriter::finalize`] — seek-back to fill tensor offsets,
-//!    flush, return the underlying writer.
+//! 6. [`StreamingWriter::finalize`] — seek-back to fill tensor offsets
+//!    and flush the underlying writer.
 //!
 //! No silent F16 demotion outside the vision/audio gate — any other
 //! quantization / shape failure surfaces as [`OrchestratorError`].
@@ -57,6 +57,9 @@ mod raw_mxfp4;
 pub(crate) use raw_mxfp4::RawMxfp4ExpertEvidence;
 mod engram;
 pub(crate) use engram::EngramTableEvidence;
+mod split;
+pub use split::{PreparedSplitWrite, SplitMemberPlan, SplitPlanError};
+use split::Storage;
 
 /// Errors raised by [`ConvertOrchestrator::plan_tensors`] /
 /// [`ConvertOrchestrator::begin_write`] /
@@ -80,6 +83,8 @@ pub enum OrchestratorError {
     /// duplicate / missing tensor payload). Propagated unmodified.
     Writer(WriterError),
     Source(crate::convert::source_reader::SourceError),
+    /// Metadata-only split preparation refused the proposed physical layout.
+    SplitPlan(SplitPlanError),
 
     /// Caller violated the streaming protocol — e.g. called
     /// `stream_tensor` with an out-of-bounds plan index, or in the
@@ -104,6 +109,7 @@ impl std::fmt::Display for OrchestratorError {
             OrchestratorError::Apex(e) => write!(f, "convert/apex: {e}"),
             OrchestratorError::Writer(e) => write!(f, "convert/writer: {e}"),
             OrchestratorError::Source(e) => write!(f, "convert/source: {e}"),
+            OrchestratorError::SplitPlan(e) => write!(f, "convert/split-plan: {e}"),
             OrchestratorError::StreamProtocol(s) => write!(f, "convert/stream-protocol: {s}"),
             OrchestratorError::Imatrix(e) => write!(f, "convert/imatrix: {e}"),
         }
@@ -117,6 +123,7 @@ impl std::error::Error for OrchestratorError {
             OrchestratorError::Apex(e) => Some(e),
             OrchestratorError::Writer(e) => Some(e),
             OrchestratorError::Source(e) => Some(e),
+            OrchestratorError::SplitPlan(e) => Some(e),
             OrchestratorError::StreamProtocol(_) => None,
             OrchestratorError::Imatrix(e) => Some(e),
         }
@@ -599,8 +606,12 @@ impl ConvertOrchestrator {
         for &orig_idx in &canonical_order {
             let e = &entries[orig_idx];
             let dims_gguf: Vec<u64> = e.shape.iter().map(|&d| d as u64).collect();
-            let expected_numel: usize = e.shape.iter().product();
-            let n_per_row = e.shape[0];
+            let expected_numel = e.shape.iter().try_fold(1usize, |count, &dim| {
+                count.checked_mul(dim).ok_or(SplitPlanError::SizeOverflow)
+            })?;
+            let n_per_row = *e.shape.first().filter(|&&dim| dim != 0).ok_or_else(|| {
+                SplitPlanError::InvalidTensor { name: e.name.clone() }
+            })?;
 
             // MTP-layer override: canonical `convert_hf_to_gguf.py:base.py:821-851`
             // applies F32-keep for ffn_gate_inp/ffn_gate_inp_shexp via
@@ -986,7 +997,7 @@ impl ConvertOrchestrator {
         w.pad_to_alignment()?;
 
         Ok(StreamingWriter {
-            writer: w,
+            writer: Storage::Single(w),
             planned,
             next_idx: 0,
             active_chunks: None,
@@ -1006,7 +1017,7 @@ impl ConvertOrchestrator {
 /// working memory is `max_chunk_elements × 4` for the caller buffer,
 /// the same-sized F16-roundtrip F32 buffer, and one chunk payload.
 pub struct StreamingWriter<W: Write + Seek> {
-    writer: GgufWriter<W>,
+    writer: Storage<W>,
     planned: Vec<PlannedTensor>,
     next_idx: usize,
     active_chunks: Option<ActiveTensorChunks>,
@@ -1247,7 +1258,7 @@ impl<W: Write + Seek> StreamingWriter<W> {
                 }.into());
             }
         }
-        self.writer.begin_tensor_payload(tensor_idx)?;
+        self.writer.begin_tensor_payload(tensor_idx, &self.planned)?;
         if quantized {
             self.coverage_quantized += 1;
             if imatrix.is_some() {

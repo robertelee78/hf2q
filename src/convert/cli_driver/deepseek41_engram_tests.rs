@@ -3,7 +3,8 @@
 //! Run with HF2Q_UNSAFE_EXPERIMENTS=1; no Metal/model loads are needed.
 use super::*;
 use crate::convert::quant_selector::EngramEncoding;
-use crate::convert::tensor_lineage::{tensor_conversion_receipt_path, RawMxfp4ConversionReceipt};
+use super::split_test_support::{evidence_path, stored_evidence, stored_payload};
+use crate::convert::tensor_lineage::tensor_conversion_receipt_path;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::FileExt;
 
@@ -70,7 +71,7 @@ fn args(dir: &Path, selector: &str, remote: bool) -> ConvertArgs {
     ConvertArgs {
         hf_dir: dir.into(),
         selector: QuantSelector::from_name(selector).unwrap(),
-        output: dir.join("engram.gguf"),
+        output: dir.join("engram.hf2q.json"),
         no_clobber: false,
         dry_run: false,
         imatrix: None,
@@ -104,19 +105,19 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 fn payload(path: &Path) -> Vec<u8> {
-    let gguf = GgufFile::open(path).unwrap();
+    let (bundle, gguf) = open_split(path);
     let table = gguf.tensor_info("per_layer_token_embd.weight").unwrap();
+    let member = gguf.shard_info(table.shard_index).unwrap();
     let mut bytes = vec![0; table.byte_len];
-    std::fs::File::open(path)
+    std::fs::File::open(bundle.generation_dir().join(
+        &bundle.manifest().text.shards[table.shard_index].name,
+    ))
         .unwrap()
-        .read_exact_at(&mut bytes, gguf.tensor_data_offset() + table.offset)
+        .read_exact_at(&mut bytes, member.tensor_data_offset + table.offset)
         .unwrap();
     bytes
 }
 
-fn receipt(path: &Path) -> RawMxfp4ConversionReceipt {
-    serde_json::from_slice(&std::fs::read(tensor_conversion_receipt_path(path)).unwrap()).unwrap()
-}
 
 #[test]
 fn engram_all_explicit_selectors_match_independently_frozen_original_source_oracles() {
@@ -146,7 +147,7 @@ fn engram_all_explicit_selectors_match_independently_frozen_original_source_orac
             let args = args(dir.path(), encoding.selector(), remote);
             let output = args.output.clone();
             convert(args).unwrap();
-            let gguf = GgufFile::open(&output).unwrap();
+            let (bundle, gguf) = open_split(&output);
             assert_eq!(
                 gguf.metadata_string("deepseek41.engram.encoding"),
                 Some(encoding.name())
@@ -172,13 +173,8 @@ fn engram_all_explicit_selectors_match_independently_frozen_original_source_orac
                     encoding.ggml_type().name()
                 ))
             );
-            let receipt = receipt(&output);
-            assert_eq!(receipt.schema_version, 2);
-            assert_eq!(
-                receipt.scope,
-                "original_source_engram_and_raw_mxfp4_to_stored_v1"
-            );
-            assert_eq!(receipt.quant_selector.as_deref(), Some(encoding.selector()));
+            let receipt = stored_evidence(&bundle);
+            assert_eq!(receipt.quant_selector, encoding.selector());
             assert_eq!(
                 receipt
                     .engram
@@ -188,12 +184,27 @@ fn engram_all_explicit_selectors_match_independently_frozen_original_source_orac
                 [0, 3]
             );
             assert_eq!(receipt.experts.len(), 6);
-            assert_eq!(
-                receipt.output_sha256,
-                hex::encode(Sha256::digest(std::fs::read(&output).unwrap()))
-            );
+            assert_eq!(bundle.conversion_receipt_path().is_some(), remote);
+            for expert in &receipt.experts {
+                stored_payload(
+                    &bundle, &gguf, &expert.original.tensor_name, &expert.destination,
+                    expert.original.output_payload_bytes, &expert.original.output_payload_sha256,
+                );
+            }
             for stored in &receipt.engram {
                 let original = &stored.original;
+                let table_info = gguf.tensor_info("per_layer_token_embd.weight").unwrap();
+                let member = gguf.shard_info(table_info.shard_index).unwrap();
+                let row_bytes = original.output_payload_bytes / original.logical_shape[0];
+                assert_eq!(
+                    stored.destination.absolute_payload_offset,
+                    member.tensor_data_offset + table_info.offset
+                        + (original.row_offset * row_bytes) as u64
+                );
+                stored_payload(
+                    &bundle, &gguf, "per_layer_token_embd.weight", &stored.destination,
+                    original.output_payload_bytes, &original.output_payload_sha256,
+                );
                 let codes = tensors
                     .iter()
                     .find(|tensor| tensor.0 == original.source_tensor_name)
@@ -214,10 +225,7 @@ fn engram_all_explicit_selectors_match_independently_frozen_original_source_orac
                 );
             }
             if remote {
-                let remote: crate::convert::receipt::ConversionReceipt = serde_json::from_slice(
-                    &std::fs::read(crate::convert::receipt::receipt_path(&output)).unwrap(),
-                )
-                .unwrap();
+                let remote = canonical_receipt(&bundle);
                 assert_eq!(remote.quant_selector, encoding.selector());
                 assert_eq!(remote.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
             }
@@ -227,10 +235,8 @@ fn engram_all_explicit_selectors_match_independently_frozen_original_source_orac
     let output = bare.output.clone();
     convert(bare).unwrap();
     assert_eq!(payload(&output), fixture("engram_c4_q8_0_expected.bin"));
-    assert_eq!(
-        receipt(&output).quant_selector.as_deref(),
-        Some("mxfp4_moe")
-    );
+    let (bundle, _) = open_split(&output);
+    assert_eq!(stored_evidence(&bundle).quant_selector, "mxfp4_moe");
 }
 
 #[test]
@@ -285,10 +291,8 @@ fn engram_mxfp8_crosses_bounded_source_shards_and_preserves_extreme_scale_bytes(
             block += 1;
         }
     }
-    let remote: crate::convert::receipt::ConversionReceipt = serde_json::from_slice(
-        &std::fs::read(crate::convert::receipt::receipt_path(&output)).unwrap(),
-    )
-    .unwrap();
+    let (bundle, _) = open_split(&output);
+    let remote = canonical_receipt(&bundle);
     assert_eq!(remote.peak_chunk_bound.max_chunk_elements, 4096 * 32);
     assert_eq!(remote.peak_chunk_bound.max_input_f32_bytes, 0);
     assert_eq!(
@@ -405,18 +409,20 @@ fn engram_stored_corruption_cannot_mint_a_replacement_receipt() {
     let args = args(dir.path(), "mxfp4_moe-engram-mxfp8", false);
     let output = args.output.clone();
     convert(args).unwrap();
-    let proof = std::fs::read(tensor_conversion_receipt_path(&output)).unwrap();
-    let receipt = receipt(&output);
+    let (bundle, _) = open_split(&output);
+    let proof_path = evidence_path(&bundle);
+    let proof = std::fs::read(&proof_path).unwrap();
+    let receipt = stored_evidence(&bundle);
+    let destination = &receipt.engram[0].destination;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&output)
+        .open(bundle.generation_dir().join(&destination.member_name))
         .unwrap();
-    file.write_all_at(&[255], receipt.engram[0].absolute_payload_offset)
-        .unwrap();
-    assert!(crate::convert::tensor_lineage::prepare_raw_mxfp4_receipt(
-        &output,
-        &file,
+    file.write_all_at(&[255], destination.absolute_payload_offset).unwrap();
+    assert!(crate::convert::tensor_lineage::prepare_split_raw_mxfp4_receipt(
+        &bundle.generation_dir().join("conversion"),
+        bundle.first_shard_path(),
         &receipt
             .experts
             .iter()
@@ -431,10 +437,7 @@ fn engram_stored_corruption_cannot_mint_a_replacement_receipt() {
         None,
     )
     .is_err());
-    assert_eq!(
-        std::fs::read(tensor_conversion_receipt_path(&output)).unwrap(),
-        proof
-    );
+    assert_eq!(std::fs::read(proof_path).unwrap(), proof);
 }
 
 #[test]
@@ -479,6 +482,6 @@ fn engram_explicit_selectors_refuse_other_architectures() {
             convert(args(dir.path(), encoding.selector(), false)),
             Err(ConvertError::UnsupportedArch { .. })
         ));
-        assert!(!dir.path().join("engram.gguf").exists());
+        assert!(!dir.path().join("engram.hf2q.json").exists());
     }
 }

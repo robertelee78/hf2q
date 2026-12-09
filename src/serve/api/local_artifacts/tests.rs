@@ -28,7 +28,7 @@ fn write_q4_k_m_gguf(path: &Path) {
     write_quant_gguf(path, 15);
 }
 
-fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceipt {
+pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceipt {
     ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
         source: SourceReceipt {
@@ -61,7 +61,7 @@ fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceipt {
     }
 }
 
-fn write_receipt(artifact: &Path, receipt: &ConversionReceipt) {
+pub(super) fn write_receipt(artifact: &Path, receipt: &ConversionReceipt) {
     fs::write(
         crate::convert::receipt::receipt_path(artifact),
         serde_json::to_vec(receipt).unwrap(),
@@ -407,4 +407,83 @@ fn canonical_managed_cache_artifact_is_selectable() {
         1,
         "manifest-bound legacy cache bytes remain discoverable"
     );
+}
+
+#[test]
+fn private_split_subtrees_do_not_leak_receipts_or_hide_nested_legacy_artifacts() {
+    use crate::core::split_artifact::{SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR};
+    let root = tempfile::tempdir().unwrap();
+    for directory in [SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR, ".hf2q-split-generations-legacy"] {
+        let stage = root.path().join(directory).join("nested");
+        fs::create_dir_all(&stage).unwrap();
+        let artifact = stage.join("valid.gguf");
+        write_q4_k_m_gguf(&artifact);
+        write_receipt(&artifact, &receipt_for(&artifact, "owner/model"));
+    }
+    let catalog = LocalArtifactInventory::for_test(vec![root.path().to_path_buf()])
+        .discover(Some("owner/model"), None);
+    assert_eq!(catalog.artifacts.len(), 1);
+    assert!(catalog.artifacts[0].path.starts_with(root.path().join(".hf2q-split-generations-legacy").canonicalize().unwrap()));
+}
+
+#[test]
+fn portable_manifest_governs_member_receipts_and_uses_only_its_bound_source_metadata() {
+    use super::split_tests::{write_portable_set, GENERATION_A};
+    let root = tempfile::tempdir().unwrap();
+    let manifest = write_portable_set(root.path(), 2, true, GENERATION_A);
+    for name in ["model-00001-of-00002.gguf", "model-00002-of-00002.gguf", "mmproj.gguf"] {
+        let path = root.path().join(name);
+        write_receipt(&path, &receipt_for(&path, "other/model"));
+    }
+    let mut receipt = receipt_for(&manifest, "owner/model");
+    receipt.output.path = "/not/a/source/of/authority".into();
+    write_receipt(&manifest, &receipt);
+    let inventory = LocalArtifactInventory::for_test(vec![root.path().to_path_buf()]);
+    let catalog = inventory.discover(Some("owner/model"), None);
+    assert_eq!(catalog.artifacts.len(), 1);
+    assert_eq!(catalog.artifacts[0].repository, "owner/model");
+    assert_eq!(catalog.artifacts[0].revision, receipt.source.revision);
+    assert!(catalog.artifacts[0].sha256.is_none());
+    assert!(!catalog.artifacts[0].selectable);
+    assert!(inventory.discover(Some("other/model"), None).artifacts.is_empty());
+    assert_eq!(inventory.discover(None, None).artifacts.len(), 1);
+
+    receipt.output.sha256 = "f".repeat(64);
+    write_receipt(&manifest, &receipt);
+    assert!(inventory.discover(None, None).artifacts.is_empty());
+    let legacy = root.path().join("legacy.gguf");
+    write_q4_k_m_gguf(&legacy);
+    write_receipt(&legacy, &receipt_for(&legacy, "owner/model"));
+    let only_legacy = inventory.discover(None, None);
+    assert_eq!(only_legacy.artifacts.len(), 1);
+    assert_eq!(only_legacy.artifacts[0].path, legacy.canonicalize().unwrap());
+}
+
+#[test]
+fn malformed_portable_documents_never_reclassify_partials_as_receipt_candidates() {
+    use super::split_tests::{write_portable_set, GENERATION_A};
+    let root = tempfile::tempdir().unwrap();
+    let manifest = write_portable_set(root.path(), 2, true, GENERATION_A);
+    for name in ["model-00001-of-00002.gguf", "model-00002-of-00002.gguf", "mmproj.gguf", "legacy.gguf"] {
+        let path = root.path().join(name);
+        write_q4_k_m_gguf(&path);
+        write_receipt(&path, &receipt_for(&path, "owner/model"));
+    }
+    let original = fs::read(&manifest).unwrap();
+    let mut traversal: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    traversal["text"]["shards"][0]["name"] = "../legacy.gguf".into();
+    let inventory = LocalArtifactInventory::for_test(vec![root.path().to_path_buf()]);
+    for bytes in [b"{".to_vec(), serde_json::to_vec(&traversal).unwrap()] {
+        fs::write(&manifest, bytes).unwrap();
+        let catalog = inventory.discover(None, None);
+        assert_eq!(catalog.artifacts.len(), 1);
+        assert_eq!(catalog.artifacts[0].filename, "legacy.gguf");
+    }
+    fs::remove_file(&manifest).unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), original).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &manifest).unwrap();
+    let catalog = inventory.discover(None, None);
+    assert_eq!(catalog.artifacts.len(), 1);
+    assert_eq!(catalog.artifacts[0].filename, "legacy.gguf");
 }

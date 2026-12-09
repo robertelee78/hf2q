@@ -504,6 +504,13 @@ async fn verify_local_gguf_cancellable(
     supervisor: super::cancellation::PreparationSupervisor,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::result::Result<std::path::PathBuf, Response> {
+    let sha256 = artifact.sha256.as_deref().ok_or_else(|| {
+        ApiError::invalid_request(
+            "selected local artifact has no authenticated file digest",
+            Some("artifact".into()),
+        )
+        .into_response()
+    })?;
     let executable =
         std::env::current_exe().map_err(|_| ApiError::internal_error().into_response())?;
     let quant = artifact.quant.ok_or_else(|| {
@@ -523,7 +530,7 @@ async fn verify_local_gguf_cancellable(
         .arg("--bytes")
         .arg(artifact.bytes.to_string())
         .arg("--sha256")
-        .arg(&artifact.sha256)
+        .arg(sha256)
         .arg("--quant")
         .arg(quant.as_str());
     let output = run_preparation_command(
@@ -1325,7 +1332,17 @@ mod tests {
     async fn local_candidate_is_repository_bound_and_keeps_path_server_private() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("model.gguf");
-        std::fs::write(&path, b"GGUF fixture").unwrap();
+        let mut writer = crate::backends::gguf::writer::GgufWriter::new(
+            std::fs::File::create(&path).unwrap(),
+        );
+        writer.write_header(0, 1).unwrap();
+        writer.write_metadata_kv(
+            "general.file_type", &crate::backends::gguf::types::MetaValue::U32(17),
+        ).unwrap();
+        writer.finalize().unwrap();
+        drop(writer);
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let expected_digest = crate::core::sha256::compute_file_sha256(&path).unwrap();
         let state = AppState::new(super::super::state::ServerConfig::default());
         let view = state
             .artifact_catalog
@@ -1336,14 +1353,15 @@ mod tests {
                     filename: "model.gguf".into(),
                     root: root.path().to_path_buf(),
                     path: path.clone(),
-                    bytes: 12,
-                    sha256: "b".repeat(64),
+                    bytes,
+                    sha256: Some(expected_digest.clone()),
                     quant_hint: "Q4_K_M".into(),
                     quant: Some(QuantType::Q4_K_M),
                     selectable: true,
                     unavailable_reason: None,
                     provenance:
                         super::super::local_artifacts::LocalArtifactProvenance::ConversionReceipt,
+                    split_bundle: None,
                 }],
                 warnings: Vec::new(),
             })
@@ -1353,7 +1371,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(target.verified_local_path(), Some(path.as_path()));
-        assert!(!target.request_model.contains(&"b".repeat(64)));
+        assert!(!target.request_model.contains(&expected_digest));
         assert!(target.request_model.contains(candidate_id));
 
         let response =

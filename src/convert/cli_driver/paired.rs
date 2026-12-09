@@ -67,6 +67,9 @@ pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
         ));
     }
     let arch = detect_arch(&source.config)?;
+    if arch == ArchName::Deepseek41 {
+        return run_convert_internal(args, None, PairBinding::default(), true).map(|_| ());
+    }
     let emitter = projector_emitter(arch)?;
     let projector_quant = if emitter == ProjectorEmitter::Deepseek41Mapper {
         let projector_source = HfModelSource::open_projector(&args.hf_dir)?;
