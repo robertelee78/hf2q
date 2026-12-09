@@ -41,7 +41,7 @@ Throughout this repository the pinned llama.cpp build is referred to as
 ## DeepSeek-V4.1-Flash-1017
 
 The native DeepSeek-V4.1 conversation encoder, embedded conversion chat
-template, configuration fixtures, reference tests, examples and golden
+template, configuration and tokenizer fixtures, reference tests, examples and golden
 fixtures are derived from DeepSeek's checkpoint and `encoding/encoding.py`
 and `encoding/test_encoding.py` at revision
 `08c8657f02291e11b6f6b63e0e16014f8e748518`:
@@ -50,6 +50,13 @@ https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e1
 The developer-only CPU oracle's six numerical kernel stand-ins in
 `scripts/adr066_oracle/kernels.py` are derived from `inference/kernel.py`
 at the same pinned revision and are covered by the following MIT notice.
+
+The comparison-only Engram metadata prefix in
+`tests/fixtures/deepseek41/engram-shard1.gguf-prefix` comes from Unsloth's
+`DeepSeek-V4.1-Flash-1017-GGUF` at
+`8a6ec9cf118e785a362ea94ee123c61c70553be6`, derived from the same DeepSeek
+checkpoint. Its bounded retrieval and original-byte identities are recorded
+in the adjacent `engram-reference.json`; it contains no tensor payload.
 
 The upstream code and fixtures are distributed under the MIT License:
 
