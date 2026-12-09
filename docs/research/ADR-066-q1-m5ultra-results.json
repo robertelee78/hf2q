@@ -1,0 +1,457 @@
+{
+  "schema": "hf2q.adr066.reference-host.v1",
+  "spec": "ADR-066 Q1 reference-capable M5 Ultra host",
+  "target": "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless",
+  "draft": "included pack MTP; not loaded",
+  "cycles": 5,
+  "cool_down_sec": 0,
+  "max_tokens": 0,
+  "block_size": null,
+  "prompts": [],
+  "device": {
+    "current_allocated_size": 65536,
+    "device_name": "Apple M5 Ultra",
+    "has_unified_memory": true,
+    "max_buffer_length": 386547056640,
+    "max_recommended_working_set_size": 515396075520,
+    "memory_size": 549755813888
+  },
+  "host": {
+    "macos_version": "27.2.1",
+    "macos_build": "26B131",
+    "metal_support": [
+      {
+        "_name": "Apple M5 Ultra",
+        "spdisplays_mtlgpufamilysupport": "spdisplays_metal4",
+        "spdisplays_vendor": "sppci_vendor_Apple",
+        "sppci_bus": "spdisplays_builtin",
+        "sppci_cores": "80",
+        "sppci_device_type": "spdisplays_gpu",
+        "sppci_model": "Apple M5 Ultra"
+      }
+    ],
+    "metal_framework": {
+      "build": "383.1",
+      "bundle_identifier": "com.apple.Metal",
+      "version": "383.1"
+    },
+    "metal_compiler": "Apple metal version 32023.922 (metalfe-32023.922.4)\nTarget: air64-apple-darwin27.2.0\nThread model: posix",
+    "swift_compiler": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)\nTarget: arm64-apple-macosx27.2.0",
+    "iogpu_wired_limit_mb": 0,
+    "wired_limit_note": "Observed 0, not changed; record Metal's effective recommendation separately, not as a zero-byte budget."
+  },
+  "identity": {
+    "hf2q_base": "5f3d488895aa47d2aad3e7f31a7cdfc62182bc1a",
+    "adr_approval": "c8a5fc8f9cf1479ed62f5f4c0bd987e13c86242a",
+    "mlx_serve_source_head": "1932fe6be7bd002c77173ef3dd3729f78ae0acbe",
+    "mlx_serve_tracked_changes": "",
+    "binary_bytes": 41488944,
+    "binary_sha256": "8d3d621fd48dface0b9bf6bf24294f6f55269eda12b53149362ad2ccc8213346",
+    "binary_macho_uuid": "962E6C09-300B-330D-9995-707EBDEAF70A",
+    "binary_binding": "Installed executable identity only; not proof it was built from this source HEAD. Not launched.",
+    "pack_snapshot_reference": "85002f89c120efa1bfa10afc497b253d6c90bc2f",
+    "pack_identity_status": "Metadata hashes and file sizes only; payload verification belongs to B2.",
+    "config_sha256": "8077875255db739912b2791ca35049f23b0b869e5c1e3659d24b10a83cff38ac",
+    "index_sha256": "ffda415d6641fd92482566e3857810f7daaed6c5d2ad20a97d0250616928ec8a",
+    "runtime_settings": null,
+    "runtime_settings_status": "No runtime resident or launched; effective serving settings are unobserved, not inferred from defaults. B2/B6 bind them for model qualification.",
+    "mlx_native_version": "not applicable to this Python/Swift host probe; no hf2q runtime loaded",
+    "collection_script_sha256": "28d3e19656446f60e0cede9eec322d25977dc26df5dc8a87db79e3afba35c88a",
+    "reproducer_script_sha256": "a3ff2bd8b5bd133ac7da63627326ee33b58f1f730b844e175ec1b005775fe27f",
+    "mlx_serve_source_repository": "https://github.com/ddalcu/mlx-serve",
+    "binary_basename": "mlx-serve",
+    "binary_architecture": "arm64",
+    "pack_repository": "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless"
+  },
+  "storage": {
+    "filesystem": "apfs",
+    "internal": true,
+    "solid_state": true,
+    "ssd_model": "APPLE SSD AP4096Z",
+    "ssd_capacity_bytes": 4002222325760,
+    "apfs_container_capacity_bytes": 3996276899840,
+    "apfs_container_free_bytes": 3321196740608,
+    "same_device_model_engram_scratch": true,
+    "engram_tables_metadata": {
+      "language_model.layers.14.engram.embed": {
+        "weight_key": "layers.14.engram.embed.weight",
+        "weight_file": "engram/model-00048-of-00048.safetensors",
+        "scale_key": "layers.14.engram.embed.scale",
+        "scale_file": "engram/model-00048-of-00048.safetensors",
+        "bias_key": null,
+        "bits": null,
+        "group_size": null
+      },
+      "language_model.layers.1.engram.embed": {
+        "weight_key": "layers.1.engram.embed.weight",
+        "weight_file": "engram/model-00047-of-00048.safetensors",
+        "scale_key": "layers.1.engram.embed.scale",
+        "scale_file": "engram/model-00047-of-00048.safetensors",
+        "bias_key": null,
+        "bits": null,
+        "group_size": null
+      }
+    },
+    "root_weight_files": 80,
+    "root_weight_bytes": 309150021216,
+    "engram_source_files": 2,
+    "engram_source_bytes": 203073077576,
+    "pack_logical_bytes": 512229714109,
+    "pack_size_note": "Logical file sizes, not allocated APFS extents or payload hashes; includes retained download metadata.",
+    "budget": {
+      "available_bytes": 3321196650496,
+      "operator_reserve_bytes": 68719476736,
+      "free_after_reserve_bytes": 3252477173760,
+      "reserve_policy": "Explicit inventory planning reserve, not a model admission requirement.",
+      "additional_artifact_allocation_bytes": 0,
+      "allocation_note": "Existing reference pack already staged; no new conversion artifact allocated by Q1. Free headroom is not a promise that all future conversions fit.",
+      "scratch_peak_file_bytes": 268435456,
+      "purchase_requirement": "No 8 TB capacity prerequisite."
+    },
+    "placement": "Model, active Engram and dedicated scratch share one internal APFS SSD."
+  },
+  "memory_bandwidth": {
+    "advertised": {
+      "bytes_per_second": 1200000000000,
+      "display": "1.2 TB/s (decimal)",
+      "source": "https://www.apple.com/mac-studio/specs/",
+      "accessed_utc": "2026-12-09T04:11:48.432457+00:00",
+      "scope": "Manufacturer M5 Ultra 36-CPU/80-GPU specification, not a measurement."
+    },
+    "method": "Single CPU-thread libc memcpy, 128 MiB source + 128 MiB destination, initialized before timing, five passes, no warm-up excluded.",
+    "samples": [
+      {
+        "logical_read_plus_write_bytes_per_second": 140732517709.82312,
+        "payload_bytes": 134217728,
+        "payload_bytes_per_second": 70366258854.91156,
+        "seconds": 0.001907416
+      },
+      {
+        "logical_read_plus_write_bytes_per_second": 141944850816.31305,
+        "payload_bytes": 134217728,
+        "payload_bytes_per_second": 70972425408.15652,
+        "seconds": 0.001891125
+      },
+      {
+        "logical_read_plus_write_bytes_per_second": 140972717714.73706,
+        "payload_bytes": 134217728,
+        "payload_bytes_per_second": 70486358857.36853,
+        "seconds": 0.001904166
+      },
+      {
+        "logical_read_plus_write_bytes_per_second": 140486958524.13974,
+        "payload_bytes": 134217728,
+        "payload_bytes_per_second": 70243479262.06987,
+        "seconds": 0.00191075
+      },
+      {
+        "logical_read_plus_write_bytes_per_second": 141015818582.21124,
+        "payload_bytes": 134217728,
+        "payload_bytes_per_second": 70507909291.10562,
+        "seconds": 0.001903584
+      }
+    ],
+    "median_payload_bytes_per_second": 70486358857.36853,
+    "physical_dram_bandwidth_bytes_per_second": null,
+    "limitations": "Bounded copy throughput includes CPU/libc/cache effects; logical read+write traffic is not measured DRAM bus traffic. No peak/unified-GPU bandwidth qualification."
+  },
+  "measurement": {
+    "started_utc": "2026-12-09T04:11:48.432457+00:00",
+    "microbenchmarks_completed_utc": "2026-12-09T04:11:52.770191+00:00",
+    "contention_before": {
+      "matching_processes": [],
+      "scope": "Process-name and listener snapshot, not continuous/exhaustive runtime detection.",
+      "listener_commands": [
+        "vox",
+        "omp",
+        "omp"
+      ],
+      "listener_count": 3
+    },
+    "contention_after": {
+      "matching_processes": [],
+      "scope": "Process-name and listener snapshot, not continuous/exhaustive runtime detection.",
+      "listener_commands": [
+        "vox",
+        "omp",
+        "omp"
+      ],
+      "listener_count": 3
+    },
+    "scratch_file_bytes": 268435456,
+    "random_seed": 6601,
+    "random_operations_per_sample": 1024,
+    "random_block_bytes": 4096,
+    "sequential_block_bytes": 1048576,
+    "io_read_deadline_seconds": 12,
+    "scratch_cleaned": true,
+    "cache_behavior": "Fresh non-sparse random-data file, writer requests F_NOCACHE, fsync before reads. Five sequential/random interleaved cycles with F_NOCACHE requested, then five buffered cycles. No global purge, cache eviction, device counters or cold-SSD proof. Repeated 256 MiB file fits host RAM; buffered samples can be cache-served; F_NOCACHE is a request, not evidence all reads reached physical media.",
+    "limitations": "QD1 synchronous Python pread; syscall/allocation/loop overhead included. Small random requests do not model Engram row batching or 100 GB-class table behavior. Single short window, no thermal or steady-state SSD qualification."
+  },
+  "samples": [
+    {
+      "kind": "sequential_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 0,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.03644454199820757,
+      "bytes_per_second": 7365587308.332817,
+      "iops": 7024.37144120485
+    },
+    {
+      "kind": "random_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 0,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.07377533300314099,
+      "bytes_per_second": 56852389.94206136,
+      "iops": 13879.978013198574
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 1,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.03399354199063964,
+      "bytes_per_second": 7896660373.723797,
+      "iops": 7530.842183803365
+    },
+    {
+      "kind": "random_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 1,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.07419470899912994,
+      "bytes_per_second": 56531039.16142033,
+      "iops": 13801.523232768635
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 2,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.035531000001356006,
+      "bytes_per_second": 7554964847.309545,
+      "iops": 7204.975936231179
+    },
+    {
+      "kind": "random_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 2,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.07799649999651592,
+      "bytes_per_second": 53775541.212584645,
+      "iops": 13128.794241353673
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 3,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.035368249999010004,
+      "bytes_per_second": 7589729658.875229,
+      "iops": 7238.130244136075
+    },
+    {
+      "kind": "random_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 3,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.07725658299750648,
+      "bytes_per_second": 54290570.94248363,
+      "iops": 13254.533921504792
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 4,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.03406437499506865,
+      "bytes_per_second": 7880240164.0676,
+      "iops": 7515.182651584244
+    },
+    {
+      "kind": "random_read",
+      "mode": "F_NOCACHE_requested",
+      "cycle": 4,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.07253983301052358,
+      "bytes_per_second": 57820701.06766746,
+      "iops": 14116.382096598501
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "buffered",
+      "cycle": 0,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.018358458997681737,
+      "bytes_per_second": 14621894791.599741,
+      "iops": 13944.52551994299
+    },
+    {
+      "kind": "random_read",
+      "mode": "buffered",
+      "cycle": 0,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.0008397909987252206,
+      "bytes_per_second": 4994461724.842058,
+      "iops": 1219351.007041518
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "buffered",
+      "cycle": 1,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.007517999998526648,
+      "bytes_per_second": 35705700459.24542,
+      "iops": 34051.609477277205
+    },
+    {
+      "kind": "random_read",
+      "mode": "buffered",
+      "cycle": 1,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.0007394160056719556,
+      "bytes_per_second": 5672454975.042583,
+      "iops": 1384876.7028912557
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "buffered",
+      "cycle": 2,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.00735062500461936,
+      "bytes_per_second": 36518725391.556076,
+      "iops": 34826.970473819805
+    },
+    {
+      "kind": "random_read",
+      "mode": "buffered",
+      "cycle": 2,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.0007270000060088933,
+      "bytes_per_second": 5769331451.626827,
+      "iops": 1408528.1864323309
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "buffered",
+      "cycle": 3,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.007229583992739208,
+      "bytes_per_second": 37130138645.54229,
+      "iops": 35410.05959085683
+    },
+    {
+      "kind": "random_read",
+      "mode": "buffered",
+      "cycle": 3,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.000740916992072016,
+      "bytes_per_second": 5660963434.338837,
+      "iops": 1382071.15096163
+    },
+    {
+      "kind": "sequential_read",
+      "mode": "buffered",
+      "cycle": 4,
+      "bytes": 268435456,
+      "operations": 256,
+      "block_bytes": 1048576,
+      "seconds": 0.007268417000886984,
+      "bytes_per_second": 36931763266.64281,
+      "iops": 35220.87408699303
+    },
+    {
+      "kind": "random_read",
+      "mode": "buffered",
+      "cycle": 4,
+      "bytes": 4194304,
+      "operations": 1024,
+      "block_bytes": 4096,
+      "seconds": 0.0007632500055478886,
+      "bytes_per_second": 5495321283.344343,
+      "iops": 1341631.17269149
+    }
+  ],
+  "summary": {
+    "F_NOCACHE_requested": {
+      "sequential_read": {
+        "median_bytes_per_second": 7589729658.875229,
+        "median_iops": 7238.130244136075
+      },
+      "random_read": {
+        "median_bytes_per_second": 56531039.16142033,
+        "median_iops": 13801.523232768635
+      }
+    },
+    "buffered": {
+      "sequential_read": {
+        "median_bytes_per_second": 36518725391.556076,
+        "median_iops": 34826.970473819805
+      },
+      "random_read": {
+        "median_bytes_per_second": 5660963434.338837,
+        "median_iops": 1382071.15096163
+      }
+    }
+  },
+  "qualification": {
+    "inventory_status": "observed",
+    "runtime_quality_or_performance_claim": false,
+    "physical_uncached_ssd_bandwidth_established": false,
+    "independent_verdict": "not yet recorded; integration owner arranges independent review",
+    "unresolved_evidence": [
+      "B2 fresh per-member payload hashes and executable-to-source binding",
+      "B2/B6 effective running serving settings",
+      "Cold physical SSD and peak DRAM rates are not established by these bounded probes"
+    ]
+  },
+  "reproduce": {
+    "collect_template": "python3 scripts/adr066_reference_host.py collect --reserved-window --model \"$MODEL_PATH\" --source \"$MLX_SERVE_SOURCE\" --binary \"$MLX_SERVE_BINARY\" --scratch-parent \"$SCRATCH_PARENT\" --raw-output \"$RAW_RECEIPT_OUTPUT\" --reserve-gib 64 --output docs/research/ADR-066-q1-m5ultra-results.json",
+    "arguments": "Set the five path variables to operator-supplied paths; raw output must be outside the repository. This is a template, not a claim that the publication tool collected the historical samples.",
+    "check": "python3 scripts/adr066_reference_host.py check docs/research/ADR-066-q1-m5ultra-results.json"
+  },
+  "provenance": {
+    "raw_capture_sha256": "f129e475704b14efbf9b90339f238048c75866cdf470df152e707caf2334fa75",
+    "raw_capture_location": "Retained outside the product repository by the integration owner.",
+    "publication_transform": "Removed local filesystem paths, compiler InstalledDir, device registry ID and raw listener identities; retained listener commands/count and normalized UUID/architecture. Measurements, limits, versions, sizes, digests, settings status and cache limitations are unchanged.",
+    "script_binding": "collection_script_sha256 identifies the actual original measuring collector; reproducer_script_sha256 identifies the current publication/reproduction tool, not the historical measuring bytes."
+  }
+}
