@@ -14,14 +14,9 @@ readme = "README.md"
 keywords = ["llm", "gguf", "mlx", "quantization", "huggingface"]
 categories = ["command-line-utilities", "science"]
 
-# Drop heavy investigation logs + test fixtures + a reference PDF from
-# the published tarball.  Pre-exclude the package was 38.4 MiB / 698
-# files; the items below account for ~22 MiB and are all crate-internal
-# (consumers don't run our tests, don't read our iter-log ADRs, don't
-# need the TurboQuant paper to use the binary).  The smaller ADRs that
-# document architectural decisions (ADR-008 candle-divorce, ADR-009
-# parity, ADR-027 TQ-KV) stay in the published tarball so docs.rs / the
-# crates.io page can link them.
+# Publish runtime sources and the fixtures needed by packed hardware tests.
+# Full architectural prose remains at the repository URL. Documents embedded
+# by Rust tests are retained explicitly so exact-archive test binaries build.
 exclude = [
     # Local agent configuration and generated model/evidence artifacts are
     # deliberately outside the crate, even when a developer has not added
@@ -54,14 +49,11 @@ exclude = [
     "!tests/fixtures/structured_output/r2c/**",
     # Reference paper PDF (TurboQuant arxiv 2504.19874).
     "docs/2306.14048.pdf",
-    # Iter-log ADRs — internal investigation diaries, not user-facing
-    # architectural decisions.  Each is hundreds of KB to >1 MB.
-    "docs/adr/diary/",
-    # Historical speculative-decode investigation remains available on GitHub.
-    "docs/adr/ADR-034-speculative-decode-end-to-end.md",
-    # Archived ADR-040 investigation history is available on GitHub; keep
-    # the governing continuous-batching ADR and all crate test inputs.
-    "docs/adr/ADR-040-history.md",
+    # Full ADRs remain on GitHub rather than consuming registry upload budget.
+    "docs/adr/**",
+    # These documents are compile-time inputs to the exact packed test binary.
+    "!docs/adr/ADR-040-continuous-batching-reopen.md",
+    "!docs/adr/ADR-040-history.md",
     # Investigation byproducts.
     "docs/spike-*.md",
     "docs/wave*.md",
@@ -70,7 +62,6 @@ exclude = [
     "docs/research/",
     "archive/",
     "docs/reference-lock.md",
-    "docs/adr/007-pathC/",
     # Per-runbook docs that ship at the URL via repository link.
     "docs/operator-peer-refresh-runbook.md",
     # Release history and the large four-agent operator runbook remain at the
