@@ -44,8 +44,9 @@ exclude = [
     "!tests/lcp_registry_unit.rs",
     "!tests/fixtures/deepseek_v4_encoding/**",
     "!tests/fixtures/deepseek_v41_encoding/**",
-    # Full-tokenizer parity fixtures are repository-only integration inputs.
+    # Only the small native-consumer inputs are included, not full tokenizers.
     "!tests/fixtures/deepseek41/config.json",
+    "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
     "!tests/fixtures/ggml_quants/**",
     "!tests/fixtures/hf2q-0.1.24-normalized-cargo.toml",
     "!tests/fixtures/qwen38/**",

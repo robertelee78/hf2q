@@ -663,6 +663,24 @@ Outcome: Engram contributions for any decode or prefill batch are produced from 
 
 Requirement: hf2q MUST produce, for each batch, the BF16 Engram rows the reference would gather, reading the table from disk as described under Defaults and decoding through N6.
 
+The owned `deepseek4::engram` consumer binds the serialized compressed-token
+hash geometry to the excluded table's retained descriptor. Each sequence keeps
+only its three-token lookback; failed reads and cancelled/dropped prefetches
+join every reader without publishing prepared hash history. Sorted, deduplicated
+parallel `pread` uses N6's resolved-layout BF16 decoder, not a second codec or a
+table mapping. A chunk is at most 2,048 tokens; its fixed staging/metadata and
+worker-stack charges are exposed separately from allocator/runtime bookkeeping.
+These primitives do not admit the V4.1 graph or certify a whole-model load.
+
+`scripts/generate_adr066_engram_hash_oracle.py` reproduces frozen hash IDs with
+the pinned official Torch forward and complete pinned metadata-only first shard.
+`scripts/generate_adr066_engram_io_fixture.py` writes the benchmark's 100 GB
+physical BF16 table (a smaller `--bytes` spike remains explicitly labelled).
+The ignored `materialized_table_decode_prefill_and_native_layer_overlap` case
+records paired buffered/`F_NOCACHE` observations, independent row-value checks,
+and completed physical reads during actual native BF16-weight linear layers.
+Its synthetic layer scope is not a trained-model or served-performance claim.
+
 Acceptance:
 
 - Hash ids equal `engram.py` exactly for synthetic and real metadata, including look-back stops at sequence start and at image (DEAD) positions.
