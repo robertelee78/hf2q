@@ -173,6 +173,12 @@ A story closes by type:
 
 mlx-native owns every Metal kernel, GGUF type, shard-set reader, residency filter, CPU decode helper, parity test and release. hf2q owns the variant, plan, graph, cache, Engram reader orchestration, conversion, quantizers, serving, launcher, gates, receipts and documentation. The integration owner owns release-gate infrastructure, Actions variables and the peer pin. A native change is evidence only after it is merged, released, verified on crates.io and pinned exactly in hf2q. The existing N-IQ2XXS infrastructure is reused. Baseline releases batch N1/N2/N6, S1–S3 and L1 as their real dependencies allow, followed by N8 and any G3/G7 native changes. N3–N5 and N7 extend additional quant coverage without delaying the full-quality baseline.
 
+Published native 0.27.1 adds N8's producer-precision and layout primitives,
+with frozen CPU-oracle parity through both actual compilation origins.
+Its operation inventory does not admit a vision graph, preprocessing,
+full-model quality or serving. The routing-witness source is unchanged;
+qualification remains tied to the exact registry pin and model artifacts.
+
 ## B. Baselines, references, oracles and thresholds
 
 ### B1. Freeze the V4-0731 production-route golden
