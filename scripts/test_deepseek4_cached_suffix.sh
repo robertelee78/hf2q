@@ -186,9 +186,12 @@ build_base_request() {
 build_peer_request() {
   local output=$1
   local run_id=$2
+  # This peer proves visible answer progress, not reasoning quality. Keep its
+  # fixed output budget available for content rather than hidden thinking.
   jq -n --arg model "$MODEL" --arg run_id "$run_id" --argjson max_tokens "$PEER_MAX_TOKENS" '{
     model: $model,
     messages: [{role: "user", content: ("Peer run " + $run_id + ". Write at least 400 tokens explaining why bounded GPU transactions preserve multi-request liveness. End with PEER_DONE.")}],
+    hf2q_enable_thinking: false,
     temperature: 0,
     max_tokens: $max_tokens,
     stream: false
