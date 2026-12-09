@@ -51,6 +51,7 @@ pub(crate) mod bounded_file;
 pub mod chat_template_resolver;
 pub mod chat_templates;
 pub mod deepseek_v4_encoding;
+pub mod deepseek_v41_encoding;
 pub mod hardware;
 pub mod integrity;
 pub mod kernel_parity;
