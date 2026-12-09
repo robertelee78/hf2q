@@ -450,6 +450,12 @@ impl StableRegularFile {
         self.sha256_with_progress(|_| {})
     }
 
+    /// Hash the retained inode for an unverified runtime/cache fingerprint.
+    /// This does not authenticate its public pathname or adjacent authorities.
+    pub(crate) fn sha256_retained_descriptor(&mut self) -> Result<Option<String>> {
+        self.sha256_with_stability(|_| {}, Self::descriptor_is_stable)
+    }
+
     #[cfg(test)]
     pub(crate) fn sha256_with_hook(
         &mut self,
@@ -465,7 +471,15 @@ impl StableRegularFile {
 
     pub(crate) fn sha256_with_progress(
         &mut self,
+        after_chunk: impl FnMut(u64),
+    ) -> Result<Option<String>> {
+        self.sha256_with_stability(after_chunk, Self::is_stable)
+    }
+
+    fn sha256_with_stability(
+        &mut self,
         mut after_chunk: impl FnMut(u64),
+        stable: fn(&Self) -> Result<bool>,
     ) -> Result<Option<String>> {
         use sha2::{Digest, Sha256};
 
@@ -483,7 +497,7 @@ impl StableRegularFile {
             total = total.saturating_add(read as u64);
             after_chunk(total);
         }
-        let result = self.is_stable().map(|stable| {
+        let result = stable(self).map(|stable| {
             (stable && total == self.identity.length).then(|| hex::encode(hasher.finalize()))
         });
         self.file.rewind()?;

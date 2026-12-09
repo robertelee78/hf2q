@@ -129,11 +129,11 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// The additive V4.1 primitives and microscaling storage do not change this
 /// witness protocol; model, memory and serving qualification still require
 /// the exact new pin.
-/// Re-reviewed 0.27.0 -> 0.27.1 (registry sources `6381bb4` -> `d736c31`):
+/// Re-reviewed 0.27.1 -> 0.27.2 (registry sources `d736c31` -> `8b97a89`):
 /// both witness ops and all four selection shaders are byte-identical.
-/// Additive vision primitives do not change this witness protocol;
+/// Additive retained shard descriptors do not change this witness protocol;
 /// model, memory and serving qualification still require the exact new pin.
-pub const WITNESS_NATIVE_VERSION: &str = "0.27.1";
+pub const WITNESS_NATIVE_VERSION: &str = "0.27.2";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

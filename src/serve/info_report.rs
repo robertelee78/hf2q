@@ -24,8 +24,18 @@ pub(super) fn print_report(report: &StaticInspection) {
     println!("Architecture: {} ({})", report.architecture, report.family);
     println!("Quantization: {}", report.quant);
     println!("Model file size: {}", format_bytes(report.file_bytes));
+    println!("Model storage bytes: {}", report.file_bytes);
+    println!("Resident body bytes: {}", report.body_bytes);
+    println!("Engram storage bytes: {} (excluded from Metal residency)", report.engram_bytes);
     println!(
-        "GGUF directory: {} metadata entries, {} tensors; required names and nonzero shapes validated; encoded types parsed",
+        "Storage plan: {}-byte host pages; device buffer limit not probed; local identity unverified-local",
+        report.storage_page_size
+    );
+    for range in &report.storage_ranges {
+        println!("{range}");
+    }
+    println!(
+        "GGUF directory: {} metadata entries, {} tensors; nonzero shapes validated; encoded types parsed",
         report.metadata_count, report.tensor_count
     );
     println!(
@@ -124,8 +134,8 @@ pub(super) fn print_report(report: &StaticInspection) {
             format_bytes(worst_case)
         );
         println!(
-            "Estimated model file + worst-case KV: {} (before runtime scratch and allocator overhead)",
-            format_bytes(report.file_bytes.saturating_add(worst_case))
+            "Estimated resident body + worst-case KV: {} (before runtime scratch and allocator overhead)",
+            format_bytes(report.body_bytes.saturating_add(worst_case))
         );
     } else {
         println!("Estimated KV cache: unavailable for this rejected architecture");
@@ -136,10 +146,10 @@ pub(super) fn print_report(report: &StaticInspection) {
             format_bytes(hardware.total_memory_bytes),
             format_bytes(hardware.available_memory_bytes)
         );
-        let planned_residency = report.file_bytes.saturating_add(worst_case);
+        let planned_residency = report.body_bytes.saturating_add(worst_case);
         if report.kv_bytes_per_token > 0 && planned_residency > hardware.available_memory_bytes {
             println!(
-                "Warning: model-file + worst-case KV estimate exceeds currently available host memory by {}, before runtime overhead",
+                "Warning: resident body + worst-case KV estimate exceeds currently available host memory by {}, before runtime overhead",
                 format_bytes(planned_residency.saturating_sub(hardware.available_memory_bytes))
             );
         }

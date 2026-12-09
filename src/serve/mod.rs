@@ -871,7 +871,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
 
     // --- Architecture detection (fast: metadata-only GGUF open) ---
     {
-        let gguf_peek = mlx_native::gguf::GgufFile::open(model_path)
+        let gguf_peek = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open (arch peek): {e}"))?;
         if let Some(arch) = gguf_peek.metadata_string("general.architecture") {
             use crate::inference::models::qwen35::{
@@ -1018,7 +1018,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
     // the downstream `render_chat_template` + BOS detection. The GGUF
     // header parse is mmap-backed and the OS page cache is already warm
     // from the load above.
-    let gguf = mlx_native::gguf::GgufFile::open(model_path)
+    let gguf = crate::inference::gguf_storage::open(model_path)
         .map_err(|e| anyhow::anyhow!("GGUF re-open (post-load, banner+prompt): {e}"))?;
 
     let mut info = <api::engine::GemmaLoadedModel as load_info::LoadInfoBuilder>::build_load_info(
@@ -1051,7 +1051,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                 "mmproj not found: {}",
                 mmp_path.display()
             );
-            let mmp_gguf = mlx_native::gguf::GgufFile::open(mmp_path)
+            let mmp_gguf = crate::inference::gguf_storage::open(mmp_path)
                 .map_err(|e| anyhow::anyhow!("mmproj GGUF header parse failed: {e}"))?;
             let mmp_config =
                 crate::inference::vision::mmproj::MmprojConfig::from_gguf(&mmp_gguf)
@@ -1069,9 +1069,8 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                  classic CLIP nor Qwen3-VL SigLIP markers found. hf2q's ViT \
                  forward path cannot dispatch on this file."
             );
-            let mmproj_sha256 = Some(crate::core::sha256::compute_file_sha256(mmp_path).map_err(
-                |error| anyhow::anyhow!("hash mmproj '{}': {error}", mmp_path.display()),
-            )?);
+            crate::core::provenance::artifact_identity::validate_pair_authority(&gguf, &mmp_gguf)?;
+            let mmproj_sha256 = Some(crate::core::provenance::artifact_identity::fingerprint(&mmp_gguf, mmp_path)?);
             pair_read_guard
                 .as_ref()
                 .expect("pair guard acquired whenever --mmproj is present")
@@ -1101,9 +1100,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                     device,
                 )
                 .map_err(|e| anyhow::anyhow!("mmproj weight load: {e}"))?;
-                let model_id = mmp_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
+                let model_id = crate::inference::gguf_storage::path_model_id(mmp_path)
                     .unwrap_or_else(|| "mmproj".into());
                 tracing::info!(
                     path = %mmp_path.display(),
@@ -3971,8 +3968,7 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
 /// Deterministic per identical input: two requests resolving to the
 /// same on-disk file yield the same key, the pool reuses the engine.
 pub fn pool_key_for_path(path: &Path) -> String {
-    path.file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
+    crate::inference::gguf_storage::path_model_id(path)
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
@@ -4109,7 +4105,7 @@ fn load_and_spawn_on_route(
     // message (Wedge-3 deferred follow-up wires the live forward
     // pass).  See `LoadedModel::load` for the dispatch surface.
     let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
-        let gguf = mlx_native::gguf::GgufFile::open(path)
+        let gguf = crate::inference::gguf_storage::open(path)
             .map_err(|e| anyhow::anyhow!("GGUF header parse failed: {e}"))?;
         let model_id_uses_filename_fallback = gguf.metadata_string("general.name").is_none();
         let arch = gguf
@@ -5114,7 +5110,7 @@ pub fn cmd_serve(
             // `(layer, range)` block contract. Non-DeepSeek models keep
             // the ADR-017 stub + factory registration below.
             let operator_arch = if Path::new(model_arg).exists() {
-                mlx_native::gguf::GgufFile::open(Path::new(model_arg))
+                crate::inference::gguf_storage::open(Path::new(model_arg))
                     .ok()
                     .and_then(|gguf| {
                         gguf.metadata_string("general.architecture").map(|s| s.to_string())
@@ -5406,7 +5402,7 @@ pub fn cmd_serve(
         // weights, so a bad reference fails fast. This is the same resolver
         // every load uses, and it caches the result for that load.
         if let Some(reference) = args.glp.as_deref() {
-            let architecture = mlx_native::gguf::GgufFile::open(&resolved.gguf_path)
+            let architecture = crate::inference::gguf_storage::open(&resolved.gguf_path)
                 .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?
                 .metadata_string("general.architecture")
                 .map(str::to_string)
@@ -5446,9 +5442,7 @@ pub fn cmd_serve(
             direct_startup_ui.as_mut(),
             startup_progress::StartupEvent::TextLoad {
                 quant: pool_quant.as_str().to_owned(),
-                bytes: std::fs::metadata(&resolved.gguf_path)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or(0),
+                bytes: crate::inference::gguf_storage::resident_bytes(&resolved.gguf_path)?,
                 filename: resolved
                     .gguf_path
                     .file_name()
@@ -5526,7 +5520,7 @@ pub fn cmd_serve(
             "Embedding model not found: {}",
             emb_path.display()
         );
-        let gguf = mlx_native::gguf::GgufFile::open(emb_path)
+        let gguf = crate::inference::gguf_storage::open(emb_path)
             .map_err(|e| anyhow::anyhow!("Embedding GGUF header parse failed: {e}"))?;
 
         // Sniff the architecture so we dispatch the correct loader +
@@ -5547,9 +5541,7 @@ pub fn cmd_serve(
         let vocab = crate::inference::models::bert::BertVocab::from_gguf(&gguf)
             .map_err(|e| anyhow::anyhow!("Embedding GGUF vocab parse failed: {e}"))?;
         let tokenizer = crate::inference::models::bert::BertWpmTokenizer::new(&vocab);
-        let model_id = emb_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
+        let model_id = crate::inference::gguf_storage::path_model_id(emb_path)
             .unwrap_or_else(|| "embedding-model".into());
 
         let device = mlx_native::MlxDevice::new()
@@ -5661,20 +5653,10 @@ pub fn cmd_serve(
         // description and therefore shares its seek offset. Hash the retained
         // authority first (which rewinds and stability-checks it), then let
         // the GGUF reader seek its fresh activation descriptor.
-        let mmproj_sha256 = match startup_mmproj_authority.as_mut() {
-            Some(authority) => authority
-                .sha256()?
-                .context("automatically selected mmproj changed while hashing")?,
-            None => crate::core::sha256::compute_file_sha256(&mmproj_activation_path)
-                .with_context(|| format!("hash vision projector '{}'", mmp_path.display()))?,
-        };
-        if let Some(expected) = startup_mmproj_sha256.as_deref() {
-            anyhow::ensure!(
-                mmproj_sha256.eq_ignore_ascii_case(expected),
-                "automatically selected mmproj no longer matches the exact repository catalog"
-            );
-        }
-        let gguf = mlx_native::gguf::GgufFile::open(&mmproj_activation_path)
+        let retained_digest = startup_mmproj_authority.as_mut().map(|authority| {
+            authority.sha256()?.context("automatically selected mmproj changed while hashing")
+        }).transpose()?;
+        let gguf = crate::inference::gguf_storage::open(&mmproj_activation_path)
             .map_err(|e| anyhow::anyhow!("mmproj GGUF header parse failed: {e}"))?;
         let text_path = args.model.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -5686,13 +5668,12 @@ pub fn cmd_serve(
             .map(|authority| authority.activation_path())
             .transpose()?
             .unwrap_or_else(|| text_path.clone());
-        let text_gguf = mlx_native::gguf::GgufFile::open(&text_activation_path)
+        let text_gguf = crate::inference::gguf_storage::open(&text_activation_path)
             .map_err(|error| anyhow::anyhow!("text GGUF pair preflight failed: {error}"))?;
-        pair_read_guard
-            .as_ref()
-            .expect("pair guard acquired whenever --model and --mmproj are present")
-            .validate(&text_gguf, &gguf, &mmproj_sha256)
-            .map_err(|error| anyhow::anyhow!(error))?;
+        crate::core::provenance::artifact_identity::validate_pair_authority(&text_gguf, &gguf)?;
+        if retained_digest.is_some() || startup_mmproj_sha256.is_some() {
+            crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
+        }
         let mmp_config = crate::inference::vision::mmproj::MmprojConfig::from_gguf(&gguf)
             .map_err(|e| anyhow::anyhow!("mmproj GGUF config parse failed: {e}"))?;
         // Walk the GGUF's tensor list against the arch-agnostic
@@ -5738,6 +5719,21 @@ pub fn cmd_serve(
                 "--mmproj requires --model so hf2q can prove the projector/text-model binding before loading GPU weights"
             )
         })?;
+        let mmproj_sha256 = match retained_digest {
+            Some(digest) => digest,
+            None => crate::core::provenance::artifact_identity::fingerprint(&gguf, &mmproj_activation_path)?,
+        };
+        if let Some(expected) = startup_mmproj_sha256.as_deref() {
+            anyhow::ensure!(
+                mmproj_sha256.eq_ignore_ascii_case(expected),
+                "automatically selected mmproj no longer matches the exact repository catalog"
+            );
+        }
+        pair_read_guard
+            .as_ref()
+            .expect("pair guard acquired whenever --model and --mmproj are present")
+            .validate(&text_gguf, &gguf, &mmproj_sha256)
+            .map_err(|error| anyhow::anyhow!(error))?;
         validate_mmproj_text_binding(
             text_engine.vision_consumer_contract(),
             arch,
@@ -5779,9 +5775,7 @@ pub fn cmd_serve(
             )
             .map_err(|e| anyhow::anyhow!("mmproj weight load: {e}"))?
         };
-        let model_id = mmp_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
+        let model_id = crate::inference::gguf_storage::path_model_id(mmp_path)
             .unwrap_or_else(|| "mmproj".into());
         tracing::info!(
             path = %mmp_path.display(),
@@ -7217,7 +7211,7 @@ fn cmd_parity_check(
     let tokenizer_path = find_tokenizer(model_path, None)?;
     let mut ctx =
         gpu::GpuContext::new_for_gemma4().map_err(|e| anyhow::anyhow!("GPU init: {e}"))?;
-    let gguf = mlx_native::gguf::GgufFile::open(model_path)
+    let gguf = crate::inference::gguf_storage::open(model_path)
         .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
     // ADR-022 P1.8 (operator pushback "requiring the config seems dumb"):
     // the GGUF carries every architectural parameter `Gemma4Config` needs;
@@ -7383,7 +7377,7 @@ fn cmd_parity_capture(
     let tokenizer_path = find_tokenizer(model_path, None)?;
     let mut ctx =
         gpu::GpuContext::new_for_gemma4().map_err(|e| anyhow::anyhow!("GPU init: {e}"))?;
-    let gguf = mlx_native::gguf::GgufFile::open(model_path)
+    let gguf = crate::inference::gguf_storage::open(model_path)
         .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
     // ADR-022 P1.8 — prefer GGUF-self-sufficient config; see cmd_parity_check.
     let cfg = config::Gemma4Config::from_gguf(&gguf)?;

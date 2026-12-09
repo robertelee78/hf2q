@@ -649,10 +649,12 @@ Requirement: hf2q MUST accept split sets wherever it accepts a local GGUF path, 
 
 Acceptance:
 
-- `info` reports per-shard ranges and separates body bytes from Engram bytes.
-- The model id strips `-NNNNN-of-NNNNN`.
-- Every resident-byte site that uses file size (`src/serve/multi_model.rs:1438-1446,1592`, `src/serve/api/control.rs:748`, `src/serve/mod.rs:5248`, `src/serve/api/local_artifacts.rs:422-425`) uses the storage plan instead.
-- Launcher preflight sums shards and excludes the Engram shard from resident bytes.
+- `info` reports each physical shard's tensor-data and planned body/Engram ranges, summed file storage, page-rounded resident body storage and excluded logical Engram bytes. Static planning reports its host-page geometry without initializing Metal or claiming a device buffer limit. Local-path identity is labelled `unverified-local`.
+- The model id strips the canonical `-NNNNN-of-NNNNN` suffix in info, runtime family loaders, retained-path fallback and local pool keys.
+- Every resident-byte site uses the native body-storage plan rather than any first-shard or aggregate file-size floor: `HotSwapManager::{resident_bytes_for,retained_bytes_for}`, diagnostic activation in `src/serve/api/control.rs`, startup text-load reporting in `src/serve/mod.rs`, route-policy admission in `src/serve/dflash2_policy.rs`, and Gemma's fixed batched-prefill route budget. `src/serve/api/local_artifacts.rs` validates the storage plan while preserving file sizes/digests as artifact-integrity authority, never as resident-byte estimates.
+- Launcher preflight consumes the same native static report, sums all shard storage and excludes Engram from the resident-body memory guard. Missing, extra, duplicate, mismatched and non-first shard entries fail before admission. Metadata-only `deepseek41` info reports a rejected serve verdict until its inference graph is independently admitted and qualified; inspection is not serving qualification.
+- Unbound local split projectors retain normal compatibility checks. Runtime/cache identity uses SHA-256 over the domain `hf2q\0unverified-local\0gguf-split-content\0v1\0`, the little-endian u64 member count, and each ordered member's little-endian u64 ordinal and byte length plus its 64-byte lowercase-hex full-file SHA-256. Single-file identity remains its exact file SHA-256. This local fingerprint is not Hub or receipt authority and is never compared to a legacy `hf2q.mmproj_sha256` file binding. Single-file managed receipts and transactional pair bindings presented with split artifacts fail closed with a typed identity-kind mismatch. Static info does not hash an unbound local set.
+- Fingerprints hash native 0.27.2's exact retained shard descriptors, including metadata-only members, rather than reopen descriptive paths. Descriptor-only stability is sufficient for unverified runtime/cache identity; file/receipt authority retains its existing namespace checks. Same-length pathname replacement must never make a fingerprint describe different sources from tensor loading.
 
 Repository ownership: hf2q.
 

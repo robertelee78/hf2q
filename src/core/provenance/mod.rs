@@ -33,6 +33,7 @@
 use mlx_native::gguf::GgufFile;
 
 pub mod tensor_execution;
+pub(crate) mod artifact_identity;
 
 // ---------------------------------------------------------------------
 // Public schema

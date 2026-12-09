@@ -375,6 +375,9 @@ impl Drop for Scope {
 /// Test-only loader seam. The exact File checked by fstat is consumed by the
 /// production parser; ordinary tests without a scope keep the existing open.
 pub fn open_model(path: &Path) -> Result<mlx_native::gguf::GgufFile> {
+    if ACTIVE.with(|slot| slot.borrow().is_none()) {
+        return Ok(crate::inference::gguf_storage::open(path)?);
+    }
     let file = File::open(path)?;
     ACTIVE.with(|slot| -> Result<()> {
         if let Some(active) = slot.borrow_mut().as_mut() {
@@ -386,7 +389,9 @@ pub fn open_model(path: &Path) -> Result<mlx_native::gguf::GgufFile> {
         }
         Ok(())
     })?;
-    Ok(mlx_native::gguf::GgufFile::from_file(file)?)
+    Ok(crate::inference::gguf_storage::exclude_engram(
+        mlx_native::gguf::GgufFile::from_file(file)?,
+    )?)
 }
 
 pub fn validate_pair_for(

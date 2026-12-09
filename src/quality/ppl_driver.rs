@@ -235,7 +235,7 @@ pub fn measure_ppl_qwen35(
     }
 
     // --- 2. Open the GGUF -----------------------------------------
-    let gguf = GgufFile::open(model).map_err(|source| PplDriverError::Gguf {
+    let gguf = crate::inference::gguf_storage::open(model).map_err(|source| PplDriverError::Gguf {
         path: model.to_path_buf(),
         source,
     })?;

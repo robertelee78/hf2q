@@ -119,16 +119,15 @@ pub struct MoeShape {
 
 /// Vision-projector pairing — `None` if no mmproj is loaded.
 ///
-/// The path is canonical (already-resolved); the SHA-256 is provenance
-/// data sourced from the projector GGUF's own
-/// `hf2q.mmproj_sha256` key (when written by the hf2q writer) and may
-/// be `None` for externally-produced mmprojs.
+/// The runtime-computed identity is the unchanged file SHA-256 for a single
+/// GGUF, or the domain-separated ordered whole-set content fingerprint for an
+/// unverified-local split projector. It is not source/receipt authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisionProjector {
     /// Filesystem path to the projector GGUF.
     pub mmproj_path: PathBuf,
-    /// Optional lowercase-hex SHA-256 of the projector GGUF, lifted from
-    /// its provenance metadata.
+    /// Runtime content SHA-256 (file or domain-separated local set), never
+    /// substituted for a legacy file-authenticated projector binding.
     pub mmproj_sha256: Option<String>,
 }
 

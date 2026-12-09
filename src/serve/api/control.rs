@@ -471,7 +471,7 @@ impl ActivationTarget {
         if !validate_catalog_type {
             return Ok((self.repo, self.quant, path, self.bytes, self.request_model));
         }
-        let actual = mlx_native::gguf::GgufFile::open(&path).map_err(|error| {
+        let actual = crate::inference::gguf_storage::open(&path).map_err(|error| {
             ApiError::invalid_request(
                 format!("selected artifact is not a loadable GGUF: {error}"),
                 Some("artifact".into()),
@@ -490,7 +490,11 @@ impl ActivationTarget {
             )
             .into_response());
         }
-        Ok((self.repo, self.quant, path, self.bytes, self.request_model))
+        let bytes = crate::inference::gguf_storage::body_bytes(&actual)
+            .map_err(|error| ApiError::invalid_request(
+                format!("cannot plan selected GGUF storage: {error:#}"), Some("artifact".into())
+            ).into_response())?;
+        Ok((self.repo, self.quant, path, bytes, self.request_model))
     }
 }
 
@@ -697,7 +701,10 @@ async fn resolve_activation_target(
                 Ok(ActivationTarget {
                     repo: request_model.clone(),
                     quant,
-                    bytes: artifact.bytes,
+                    bytes: crate::inference::gguf_storage::resident_bytes(&artifact.path)
+                        .map_err(|error| ApiError::invalid_request(
+                            format!("cannot plan local GGUF storage: {error:#}"), Some("candidate_id".into())
+                        ).into_response())?,
                     request_model,
                     payload: ActivationPayload::VerifiedLocal(artifact),
                 })
@@ -727,7 +734,7 @@ async fn resolve_activation_target(
         )
         .into_response());
     }
-    let header = mlx_native::gguf::GgufFile::open(&gguf_path).map_err(|error| {
+    let header = crate::inference::gguf_storage::open(&gguf_path).map_err(|error| {
         ApiError::invalid_request(
             format!("cannot open local GGUF header: {error}"),
             Some("model".into()),
@@ -747,19 +754,11 @@ async fn resolve_activation_target(
             .into_response())
         }
     };
-    let bytes = std::fs::metadata(&gguf_path)
-        .map_err(|error| {
-            tracing::error!(
-                path = %gguf_path.display(),
-                error = %error,
-                "cannot inspect local diagnostic GGUF size"
-            );
-            ApiError::generation_error(
-                "cannot inspect local GGUF file metadata; inspect server diagnostics",
-            )
-            .into_response()
-        })?
-        .len();
+    let bytes = crate::inference::gguf_storage::body_bytes(&header).map_err(|error| {
+        ApiError::invalid_request(
+            format!("cannot plan local GGUF storage: {error:#}"), Some("model".into())
+        ).into_response()
+    })?;
     let repo = crate::serve::pool_key_for_path(&gguf_path);
     Ok(ActivationTarget {
         request_model: repo.clone(),

@@ -65,6 +65,7 @@ pub(crate) fn hf2q_gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 pub(crate) mod expert_dispatch;
 pub(crate) mod gguf_contract;
+pub(crate) mod gguf_storage;
 /// Issue #727 — slot-major KV row copies shared by every family's
 /// reclaimed-slot spill.
 pub(crate) mod kv_slot_rows;

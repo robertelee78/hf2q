@@ -521,6 +521,9 @@ mod tests {
     }
 
     impl ModelLoader<TestEngine> for TestLoader {
+        fn admission_bytes(&self, path: &Path, _config: Option<&EngineConfig>) -> Option<u64> {
+            Some(std::fs::metadata(path).unwrap().len())
+        }
         fn load(&self, _path: &Path, _config: &EngineConfig) -> anyhow::Result<TestEngine> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.events.lock().unwrap().push("load");
@@ -560,7 +563,12 @@ mod tests {
     fn fixture_file(bytes: usize) -> tempfile::NamedTempFile {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(&vec![0; bytes]).unwrap();
+        assert!(bytes >= 32);
+        file.write_all(b"GGUF").unwrap();
+        file.write_all(&3_u32.to_le_bytes()).unwrap();
+        file.write_all(&0_u64.to_le_bytes()).unwrap();
+        file.write_all(&0_u64.to_le_bytes()).unwrap();
+        file.as_file().set_len(bytes as u64).unwrap();
         file
     }
 

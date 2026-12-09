@@ -76,6 +76,7 @@ pub(crate) fn verify_retained_local_artifact_with_progress(
     }
     let header = mlx_native::gguf::GgufFile::from_file(opened.try_clone()?)
         .context("open selected local GGUF after hashing")?;
+    crate::core::provenance::artifact_identity::require_file_authority(&header)?;
     if header
         .metadata_u32("general.file_type")
         .and_then(quant_from_file_type)
