@@ -72,6 +72,10 @@ exclude = [
     "docs/adr/007-pathC/",
     # Per-runbook docs that ship at the URL via repository link.
     "docs/operator-peer-refresh-runbook.md",
+    # Release history and the large four-agent operator runbook remain at the
+    # repository URL; neither is a runtime or crate-test input.
+    "CHANGELOG.md",
+    "scripts/four_agent/README.md",
     # The GCD write-up ships at the repository URL; its rebuilt PDF and the
     # stack diagram are multi-MB binaries that pushed the package past the
     # crates.io 10 MiB upload cap (0.1.21 measured 12.28 MiB and was rejected
