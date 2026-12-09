@@ -608,6 +608,92 @@ class ProcessOwnershipTests(unittest.TestCase):
 
 
 
+class DeepseekWaveWitnessTests(unittest.TestCase):
+    @staticmethod
+    def policy(budget=96, maximum=128):
+        return ("DeepSeek-V4 required-tool thinking budget policy resolved "
+                f"effective_thinking_budget={budget} max_tokens={maximum}\n")
+
+    @staticmethod
+    def forced(budget=8):
+        return ("DeepSeek-V4 required-tool thinking budget reached; forcing reasoning close "
+                f"request_id=1 budget={budget} generated_tokens={budget}\n")
+
+    def test_exact_and_completed_joint_routes_preserve_distinct_counts(self):
+        cases = (
+            ("DeepSeek-V4 exact decode cohort selected lanes=4 decode_quantum=64\n", 1, 0),
+            ("DeepSeek-V4 joint decode completed lanes=2\n"
+             "DeepSeek-V4 joint decode completed lanes=4\n", 0, 1),
+            ("DeepSeek-V4 exact decode cohort selected lanes=4 decode_quantum=64\n"
+             "DeepSeek-V4 joint decode completed lanes=4\n", 1, 1),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "server.log"
+            for content, exact, joint in cases:
+                with self.subTest(content=content):
+                    path.write_text(self.policy() * 16 + content)
+                    result = gate.deepseek_wave_witnesses(path)
+                    self.assertEqual(result["decode_cohort_transactions"], exact)
+                    self.assertEqual(result["joint_decode_completion_witnesses"], joint)
+
+    def test_configuration_selection_and_non_four_widths_cannot_qualify_a_wave(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "server.log"
+            for content in (
+                "",
+                "DeepSeek-V4 joint decode configuration requested=true max_rows=4 selected=true\n",
+                "DeepSeek-V4 joint decode engaged lanes=4\n",
+                "DeepSeek-V4 joint decode turn lanes=4\n",
+                "DeepSeek-V4 joint decode completed lanes=2\n",
+                "DeepSeek-V4 joint decode completed lanes=40\n",
+                "DeepSeek-V4 joint decode completed lanes=4x\n",
+                "DeepSeek-V4 exact decode cohort selected lanes=3\n",
+            ):
+                with self.subTest(content=content):
+                    path.write_text(self.policy() * 16 + content)
+                    with self.assertRaisesRegex(gate.Refusal, "warm B=4"):
+                        gate.deepseek_wave_witnesses(path)
+
+    def test_bounded_reasoning_can_close_naturally_or_be_forced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "server.log"
+            for budget, maximum, forced in ((96, 128, 0), (8, 128, 16), (192, 256, 2)):
+                with self.subTest(budget=budget, maximum=maximum, forced=forced):
+                    path.write_text(self.policy(budget, maximum) * 16
+                                    + self.forced(budget) * forced
+                                    + "DeepSeek-V4 joint decode completed lanes=4\n")
+                    result = gate.deepseek_wave_witnesses(path)
+                    self.assertEqual(result["required_tool_budget_resolutions"], 16)
+                    self.assertEqual(result["required_tool_forced_closes"], forced)
+                    self.assertEqual(result["required_tool_budget_observations"][0],
+                                     {"thinking_tokens": budget, "max_tokens": maximum})
+
+    def test_missing_unbounded_malformed_or_unresolved_reasoning_witnesses_refuse(self):
+        valid = self.policy() * 16
+        failures = (
+            self.policy() * 15,
+            self.policy() * 17,
+            self.policy(0) + self.policy() * 15,
+            self.policy(-1) + self.policy() * 15,
+            self.policy(128, 128) + self.policy() * 15,
+            self.policy(129, 128) + self.policy() * 15,
+            self.policy(8, 0) + self.policy() * 15,
+            self.policy("None") + self.policy() * 15,
+            valid.replace("max_tokens=128", "max_tokens=invalid", 1),
+            valid.replace("effective_thinking_budget=96", "effective_default_thinking_budget=8", 1),
+            valid + self.forced(96) * 17,
+            valid + self.forced(8),
+            valid + self.forced(0),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "server.log"
+            for content in failures:
+                with self.subTest(content=content):
+                    path.write_text(content + "DeepSeek-V4 joint decode completed lanes=4\n")
+                    with self.assertRaises(gate.Refusal):
+                        gate.deepseek_wave_witnesses(path)
+
+
 class PowerTelemetryTests(unittest.TestCase):
     def test_live_power_records_enforce_the_canonical_policy(self):
         with tempfile.TemporaryDirectory() as temporary:

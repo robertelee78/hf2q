@@ -2331,6 +2331,7 @@ where
     if budget_resolution.deepseek_required_tool_mode {
         tracing::info!(
             effective_thinking_budget = budget_resolution.thinking_budget,
+            max_tokens,
             "DeepSeek-V4 required-tool thinking budget policy resolved"
         );
     }

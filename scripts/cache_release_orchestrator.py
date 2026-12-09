@@ -640,6 +640,53 @@ def coverage_check(work: str, artifacts: dict) -> None:
                     for name, desc in artifacts.items()), f"{work}: missing child-produced output coverage: {prefix}")
 
 
+def deepseek_wave_witnesses(server_log: Path) -> dict:
+    """Validate B=4 work and bounded required-tool policy, not mutable defaults."""
+    patterns = {
+        "decode_cohort_transactions": re.compile(
+            r"\bDeepSeek-V4 exact decode cohort selected lanes=4(?:\s|$)"),
+        "joint_decode_completion_witnesses": re.compile(
+            r"\bDeepSeek-V4 joint decode completed lanes=4(?:\s|$)"),
+    }
+    policy_message = "DeepSeek-V4 required-tool thinking budget policy resolved"
+    policy_pattern = re.compile(
+        re.escape(policy_message) + r" effective_thinking_budget=([0-9]+) max_tokens=([0-9]+)(?:\s|$)")
+    close_message = "DeepSeek-V4 required-tool thinking budget reached; forcing reasoning close"
+    close_pattern = re.compile(re.escape(close_message) + r" .*\bbudget=([0-9]+)(?:\s|$)")
+    counts = dict.fromkeys(patterns, 0)
+    observations = []
+    forced_budgets = []
+    with server_log.open() as stream:
+        for line in stream:
+            for name, pattern in patterns.items():
+                if pattern.search(line):
+                    counts[name] += 1
+            if policy_message in line:
+                match = policy_pattern.search(line)
+                require(match is not None, "DeepSeek wave has an invalid required-tool policy witness")
+                budget, maximum = map(int, match.groups())
+                require(0 < budget < maximum, "DeepSeek wave required-tool budget leaves no answer capacity")
+                observations.append({"thinking_tokens": budget, "max_tokens": maximum})
+            if close_message in line:
+                match = close_pattern.search(line)
+                require(match is not None, "DeepSeek wave has an invalid forced-close witness")
+                forced_budgets.append(int(match[1]))
+    require(sum(counts.values()) > 0,
+            "DeepSeek wave observed no exact warm B=4 decode execution witness")
+    require(len(observations) == 16,
+            "DeepSeek wave must resolve all 16 required-tool request budgets")
+    require(len(forced_budgets) <= len(observations),
+            "DeepSeek wave has more forced closes than required-tool requests")
+    if forced_budgets:
+        resolved = {observation["thinking_tokens"] for observation in observations}
+        require(all(budget > 0 and budget in resolved for budget in forced_budgets),
+                "DeepSeek wave forced-close budget has no resolved policy")
+    counts.update(required_tool_budget_resolutions=len(observations),
+                  required_tool_forced_closes=len(forced_budgets),
+                  required_tool_budget_observations=observations)
+    return counts
+
+
 def require_fresh_outputs(root: Path, work: str) -> None:
     if work in PHASES:
         for name in COVERAGE[work] + [f"phases/{work}"]:
