@@ -1,0 +1,303 @@
+//! Native loading boundary for the two pinned V4.1-1017 DSpark artifacts.
+//!
+//! This is not a forward graph or serving-admission route. The complete drafter
+//! directory and metadata are checked before mapping. Token-map hashes bind
+//! actual header contents, not self-declared hashes; neither they nor a matching
+//! architecture authenticate the weight payload. Artifact authentication belongs
+//! to the source/store verification boundary.
+
+mod catalog;
+mod metadata;
+mod target;
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+use mlx_native::gguf::{GgufFile, GgufHeaderLimits};
+use mlx_native::ops::quantized_matmul_ggml::GgmlType;
+use mlx_native::{MlxBuffer, MlxDevice, MlxError};
+use thiserror::Error;
+
+pub use metadata::{DsparkConfig, DsparkStorage, TokenMapIdentity};
+pub use target::{inspect_target, DsparkTargetWeights};
+
+use catalog::{tensor_specs, validate_catalog, validate_ranges};
+use metadata::{validate_drafter, Contract};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArtifactRole {
+    Drafter,
+    Target,
+}
+
+#[derive(Debug, Error)]
+pub enum DsparkLoadError {
+    #[error("DSpark target mismatch at {field}: expected {expected}, got {actual}")]
+    TargetMismatch {
+        field: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("DSpark metadata {field}: expected {expected}, got {actual}")]
+    Metadata {
+        field: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("DSpark token map {field}: expected {expected}, got {actual}")]
+    TokenMap {
+        field: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("DSpark tensor '{name}' is missing")]
+    MissingTensor { name: String },
+    #[error("unexpected DSpark tensor '{name}'")]
+    UnexpectedTensor { name: String },
+    #[error("DSpark tensor '{name}' shape: expected {expected:?}, got {actual:?}")]
+    TensorShape {
+        name: String,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
+    },
+    #[error("DSpark tensor '{name}' storage: expected {expected:?}, got {actual:?}")]
+    TensorType {
+        name: String,
+        expected: GgmlType,
+        actual: GgmlType,
+    },
+    #[error("{role:?} tensor '{name}' has invalid storage: {reason}")]
+    Storage {
+        role: ArtifactRole,
+        name: String,
+        reason: String,
+    },
+    #[error("DSpark target device {target} differs from drafter device {drafter}")]
+    DeviceMismatch { target: u64, drafter: u64 },
+    #[error("resolve DSpark target artifact {path:?}: {source}")]
+    TargetResolution {
+        path: std::path::PathBuf,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error("open {role:?} GGUF: {source}")]
+    Open {
+        role: ArtifactRole,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("parse {role:?} GGUF header: {source}")]
+    Header {
+        role: ArtifactRole,
+        #[source]
+        source: MlxError,
+    },
+    #[error("load {role:?} tensor '{name}': {source}")]
+    Load {
+        role: ArtifactRole,
+        name: String,
+        #[source]
+        source: MlxError,
+    },
+    #[error("DSpark tensor '{name}' is not loaded")]
+    Lookup { name: String },
+}
+
+/// Native packed/dense view. No decoding, allocation, or buffer cloning occurs
+/// when requesting a view. File-backed buffers are immutable kernel inputs.
+#[derive(Clone, Copy)]
+pub struct DsparkTensorRef<'a> {
+    pub buffer: &'a MlxBuffer,
+    pub ggml_type: GgmlType,
+    pub shape: &'a [usize],
+}
+
+struct Tensor {
+    buffer: MlxBuffer,
+    ggml_type: GgmlType,
+}
+
+impl Tensor {
+    fn view(&self) -> DsparkTensorRef<'_> {
+        DsparkTensorRef {
+            buffer: &self.buffer,
+            ggml_type: self.ggml_type,
+            shape: self.buffer.shape(),
+        }
+    }
+}
+
+/// The owned 78 drafter views plus shared ownership of the real target views.
+///
+/// An owned target+drafter state can move into an engine worker without
+/// self-reference or leaks. Arc clones retain the SAME immutable native weight
+/// objects, not copied payloads. Native buffer ownership independently keeps
+/// mappings alive after parsed GGUFs/pathnames have gone away.
+pub struct DsparkWeights {
+    config: DsparkConfig,
+    storage: DsparkStorage,
+    token_map: TokenMapIdentity,
+    tensors: HashMap<String, Tensor>,
+    target: Arc<DsparkTargetWeights>,
+    logical_bytes: u64,
+    mapped_bytes: usize,
+    mapped_segments: usize,
+    _device: MlxDevice,
+}
+
+impl DsparkWeights {
+    pub fn load_path(
+        path: &Path,
+        target: Arc<DsparkTargetWeights>,
+        device: MlxDevice,
+    ) -> Result<Self, DsparkLoadError> {
+        let gguf = open_header(path, ArtifactRole::Drafter)?;
+        Self::load_from_gguf(&gguf, target, device)
+    }
+
+    pub fn load_from_gguf(
+        gguf: &GgufFile,
+        target: Arc<DsparkTargetWeights>,
+        device: MlxDevice,
+    ) -> Result<Self, DsparkLoadError> {
+        Self::load_with_contract(gguf, target, device, &Contract::reference())
+    }
+
+    fn load_with_contract(
+        gguf: &GgufFile,
+        target: Arc<DsparkTargetWeights>,
+        device: MlxDevice,
+        contract: &Contract,
+    ) -> Result<Self, DsparkLoadError> {
+        let (storage, token_map) = validate_drafter(gguf, contract)?;
+        // All compatibility/catalog/storage checks precede ANY drafter mapping.
+        target.check_compatible(contract, &token_map, &device)?;
+        let specs = tensor_specs(&contract.config, storage);
+        validate_catalog(gguf, &specs)?;
+        validate_ranges(gguf, ArtifactRole::Drafter)?;
+        let mapped = gguf
+            .map_tensor_data(&device)
+            .map_err(|source| DsparkLoadError::Load {
+                role: ArtifactRole::Drafter,
+                name: "complete tensor data".into(),
+                source,
+            })?;
+        let mut tensors = HashMap::with_capacity(specs.len());
+        let mut logical_bytes = 0;
+        for spec in specs {
+            let buffer =
+                mapped
+                    .load_tensor(&spec.name)
+                    .map_err(|source| DsparkLoadError::Load {
+                        role: ArtifactRole::Drafter,
+                        name: spec.name.clone(),
+                        source,
+                    })?;
+            logical_bytes += buffer.data_byte_len() as u64;
+            tensors.insert(
+                spec.name,
+                Tensor {
+                    buffer,
+                    ggml_type: spec.ggml_type,
+                },
+            );
+        }
+        Ok(Self {
+            config: contract.config.clone(),
+            storage,
+            token_map,
+            tensors,
+            target,
+            logical_bytes,
+            mapped_bytes: mapped.physical_byte_len(),
+            mapped_segments: mapped.segment_count(),
+            _device: device,
+        })
+    }
+
+    pub fn config(&self) -> &DsparkConfig {
+        &self.config
+    }
+    pub fn storage(&self) -> DsparkStorage {
+        self.storage
+    }
+    pub fn token_map_identity(&self) -> &TokenMapIdentity {
+        &self.token_map
+    }
+    pub fn logical_bytes(&self) -> u64 {
+        self.logical_bytes
+    }
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+    pub fn mapped_segment_count(&self) -> usize {
+        self.mapped_segments
+    }
+
+    pub fn tensor(&self, name: &str) -> Result<DsparkTensorRef<'_>, DsparkLoadError> {
+        self.tensors
+            .get(name)
+            .map(Tensor::view)
+            .ok_or_else(|| DsparkLoadError::Lookup { name: name.into() })
+    }
+
+    pub fn target_embedding(&self) -> DsparkTensorRef<'_> {
+        self.target.embedding()
+    }
+    pub fn target_head(&self) -> DsparkTensorRef<'_> {
+        self.target.head()
+    }
+}
+
+/// Header-only inspection; it never maps or reads a tensor payload.
+/// The supported production contract is fixed, not inferred from `dflash`.
+pub fn inspect_drafter(gguf: &GgufFile) -> Result<(DsparkConfig, DsparkStorage), DsparkLoadError> {
+    let contract = Contract::reference();
+    let (storage, _) = validate_drafter(gguf, &contract)?;
+    validate_catalog(gguf, &tensor_specs(&contract.config, storage))?;
+    validate_ranges(gguf, ArtifactRole::Drafter)?;
+    Ok((contract.config, storage))
+}
+
+fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
+    // Preserve native's canonical split-name classification while explicitly
+    // refusing every drafter split member before pathless bounded parsing.
+    // Metadata declarations are independently refused by validate_drafter.
+    if role == ArtifactRole::Drafter
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".gguf"))
+            .is_some_and(|name| crate::inference::gguf_storage::model_name(name) != name)
+    {
+        return Err(metadata::mismatch(
+            role,
+            "drafter.storage",
+            "single-file GGUF, not a canonical split member",
+            "canonical split-member path",
+        ));
+    }
+    let file = File::open(path).map_err(|source| DsparkLoadError::Open { role, source })?;
+    // Exact reads from the retained descriptor. These are declared parser
+    // budgets, not physical-memory or authentication claims.
+    GgufFile::from_file_with_limits(
+        file,
+        GgufHeaderLimits {
+            max_read_bytes: 64 * 1024 * 1024,
+            max_declared_allocation_bytes: 64 * 1024 * 1024,
+            max_metadata_entries: 4096,
+            max_tensors: 16_384,
+            max_string_bytes: 1024 * 1024,
+            max_total_array_elements: 1_000_000,
+            max_nesting_depth: 4,
+        },
+    )
+    .map_err(|source| DsparkLoadError::Header { role, source })
+}
+
+#[cfg(test)]
+mod real_artifact_tests;
+#[cfg(test)]
+mod tests;
