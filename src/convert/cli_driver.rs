@@ -96,6 +96,8 @@ mod deepseek41;
 #[cfg(test)]
 #[path = "cli_driver/deepseek41_tests.rs"]
 mod deepseek41_tests;
+#[path = "cli_driver/deepseek41_projector.rs"]
+mod deepseek41_projector;
 
 // ============================================================================
 // Public API
@@ -551,6 +553,13 @@ pub(super) fn plan_projector_output_bytes_for_source(
         ConvertError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     })?;
     match paired::projector_emitter(detect_arch(&config)?)? {
+        paired::ProjectorEmitter::Deepseek41Mapper => {
+            let source = HfModelSource::open_projector(hf_dir)?;
+            deepseek41_projector::ProjectorPlan::new(&source)?.planned_output_bytes(
+                remote_source.as_ref().map(RemoteConversionSource::source_sha256),
+                pair_generation,
+            )
+        }
         paired::ProjectorEmitter::NativeVit => {
             Ok(crate::models::vit::planned_vision_tower_output_bytes(
                 hf_dir,
@@ -622,6 +631,15 @@ fn run_convert_internal(
     pair_binding: PairBinding<'_>,
     emit_dry_run_summary: bool,
 ) -> Result<ConvertRunOutcome, ConvertError> {
+    if matches!(args.mode, ConvertMode::ProjectorOnly) {
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(args.hf_dir.join("config.json"))?,
+        ).map_err(|error| ConvertError::Source(SourceError::ConfigParse(error)))?;
+        if detect_arch(&config)? == ArchName::Deepseek41 {
+            let source = HfModelSource::open_projector(&args.hf_dir)?;
+            return deepseek41_projector::run(&source, &args, pair_binding, emit_dry_run_summary);
+        }
+    }
     // ----- 1. Open source (mmap, metadata-only) ---------------------------
     // Per ADR-033 §"Open Issues / Real-Model Findings" 2026-05-18: the
     // source reader does NOT load every safetensors shard into RAM. It
