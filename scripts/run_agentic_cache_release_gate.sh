@@ -581,6 +581,8 @@ agentic_payload_sha=$(
 test "$agentic_payload_sha" = \
   "$(jq -er '.tool_result.combined_payload_sha256' "$agentic_prompt_contract")"
 
+# Check every frozen request's rendering and token IDs before loading weights.
+# The per-agent receipts also prove rejection of the legacy key-sorted prompt.
 mkdir -p "$agentic_fixture_evidence"
 cp "$agentic_prompt_contract" "$agentic_fixture_evidence/"
 cp "$agentic_fixture" "$agentic_fixture_evidence/"
@@ -645,26 +647,6 @@ test "$(sha256_file "$OUT_ROOT/fixtures/public-347.json")" = \
   "3558d4f4b251ed833ee7da1b037fa3f241a4309590d45930b525b690f543a31e"
 test "$(sha256_file "$OUT_ROOT/fixtures/public-short.json")" = \
   "7aeddea35e6363c698ea0bcb4934b9f2cf1e0c48fb2045fa9db3272461e54004"
-
-# Fail fast on prompt-render/tokenizer drift before paying the cost of loading
-# the 100 GiB DeepSeek verifier. This request is byte-for-byte the first
-# request used by the four-agent wave below.
-deepseek_agentic_request="$OUT_ROOT/fixtures/deepseek-agentic-request.json"
-HF2Q_AGENTIC_REQUEST_ONLY_OUTPUT="$deepseek_agentic_request" \
-RUN_ID=full-context-deepseek4-agent-1 \
-SENTINEL=HF2Q_DEEPSEEK4_AGENT_1_OK \
-EXPECTED_PATH=/opt/hf2q-worktrees/full-context-slots/Cargo.toml \
-TOOL_RESULT_PATH="$PWD/Cargo.toml" \
-AGENTIC_FIXTURE_ID=full-context-agentic-v1 EXPECTED_PROMPT_TOKENS=6684 \
-AGENTIC_CONTEXT_FIXTURE="$agentic_fixture" \
-AGENTIC_CONTEXT_FIXTURE_SHA256="$agentic_fixture_sha" \
-  scripts/test_deepseek4_agentic.sh
-HF2Q_DEEPSEEK4_GGUF="$DEEPSEEK_MODEL" \
-HF2Q_DEEPSEEK4_AGENTIC_REQUEST_JSON="$deepseek_agentic_request" \
-HF2Q_DEEPSEEK4_EXPECTED_PROMPT_TOKENS=6684 \
-  "$debug_test_binary" \
-    release_agentic_fixture_renders_to_expected_tokens \
-    --ignored --test-threads=1 >"$OUT_ROOT/fixtures/deepseek-prompt-preflight.log" 2>&1
 
 }
 set_cooperative_paths() {
