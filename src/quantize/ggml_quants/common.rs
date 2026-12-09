@@ -495,7 +495,10 @@ pub fn make_qp_quants(n: usize, nmax: i32, x: &[f32], l: &mut [u8], quant_weight
                 if new_l > nmax {
                     new_l = nmax;
                 }
-                if new_l as u8 != l[i] {
+                // C promotes the stored byte to int before comparing. IQ2's
+                // parity correction can make new_l negative; wrapping it here
+                // would incorrectly skip the reference refinement.
+                if new_l != i32::from(l[i]) {
                     slx = (w * x[i]).mul_add(new_l as f32, slx);
                     sl2 = (w * (new_l as f32)).mul_add(new_l as f32, sl2);
                     if slx * slx * suml2 > sumlx * sumlx * sl2 {

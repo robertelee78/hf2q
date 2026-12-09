@@ -222,10 +222,9 @@ impl LoadedImatrix {
         })
     }
 
-    /// Get the per-row importance vector for a specific weight tensor.
-    /// Returns the dense or per-expert `values` array; the consumer
-    /// (P4b quantizer wiring) divides by `counts` per imatrix.cpp:151's
-    /// normalization convention.
+    /// Get raw dense or expert-major sums and counts for a weight tensor.
+    /// The converter preserves dense behavior and normalizes each MoE
+    /// expert independently before slicing at the quantizer boundary.
     pub fn accumulator(&self, weight_name: &str) -> Option<&Accumulator> {
         self.registry.get(weight_name)
     }

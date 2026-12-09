@@ -1211,6 +1211,14 @@ Outcome: hf2q quantizes experts to IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
 
 Requirement: hf2q MUST port ggml's quantizers for those five types, including grid neighbour maps, MUST mark IQ2_XXS and IQ2_XS as requiring an imatrix, and MUST slice imatrix data per expert instead of averaging across experts.
 
+The converter's encoder capability is separate from native inference
+admission. IQ2_XXS and IQ2_XS reject missing importance weights with a typed
+error. Dense imatrix sums retain their existing behavior; expert-major sums
+are normalized by each expert's own count, with the peer's unit weights for
+an unobserved expert, and sliced correctly across streamed chunk boundaries.
+Converter byte proofs inspect the real emitted GGUF directory and payload;
+they do not require or imply N3/N4 inference admission.
+
 Acceptance:
 
 - Byte parity with ggml's quantizers on fixed inputs and imatrix data.

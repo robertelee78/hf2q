@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust-owned IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S conversion uses each expert's own importance row. IQ2_XXS and IQ2_XS require an imatrix; encoder support does not imply inference support.
 - Native V4.1 tokenization distinguishes encoder-inserted controls from literal user and tool text without changing 0731 tokenization.
 - A developer-only V4.1 CPU oracle runs the pinned official graph on reproducible synthetic main, DSpark and vision fixtures, retaining reduction-order calibration and every observed decision disagreement without qualifying serving or freezing numerical tolerances.
 - Experimental DeepSeek-V4.1 base-text conversion preserves its source configuration, Engram metadata and companion-exclusion counts without enabling a 0731 runtime fallback.
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- IQ2 sign-parity correction preserves the peer's signed refinement comparison instead of wrapping a negative candidate level into a byte.
 - `--quant f32` keeps floating-point heads, embeddings and modality tensors in F32 instead of sending them through quantized promotion rules. Integer control tensors remain integer.
 - Qwen full-attention backing initially materializes at most 16,384 rows and grows transactionally fourfold without reducing logical context, physical slots, MTP or retained anchors. Kernels use actual backing strides; original producers and allocation/execution queues are drained before copying initialized high waters. Replacement attempts remain conservatively charged against the unchanged KV grant without drop-release credit. Separate anchor/live/readback/disk grants are unchanged. Full-profile physical behavior remains unmeasured; no physical fit, real-model correctness or release qualification is claimed.
   Persistence hydration admits compact checkpoints against logical context rather than the fresh cache's backing stride. Completed tree-verifier writes retain their initialized prefixes across growth without advancing EAGLE's independent cursor. Locked release compilation and 33 focused regressions pass (including 11 new cases); two real-artifact continuation tests remain ignored. Real-model correctness and physical fit are still unproved.

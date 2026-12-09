@@ -9,9 +9,9 @@
 //!   / MostlyQ5_1 / MostlyQ2_K / MostlyQ3_K_S/M/L / MostlyQ4_K_S/M /
 //!   MostlyQ5_K_S/M / MostlyQ6_K / MostlyQ8_0 / MostlyIQ4_NL.
 //!
-//! Holes (4, 5, 6, 19-24, 26-31) reserved for IQ2_*/IQ3_*/IQ1_*/TQ1_0/
-//! TQ2_0 (out of v1 scope; reservation per Decision §6 reserved-name
-//! typed-error stubs).
+//! IQ2/IQ3 and IQ4 encoders extend that original set. IQ1, TQ and MXFP4
+//! conversion still require their own implementations; a numeric ftype
+//! identity alone does not promise an encoder or inference support.
 
 use super::error::QuantizeError;
 use super::ggml_type::GgmlType;
@@ -37,11 +37,9 @@ pub enum GgufFtype {
     MostlyQ5_K_S = 16,
     MostlyQ5_K_M = 17,
     MostlyQ6_K = 18,
-    // 19..24 + 26..31: IQ-family placeholders. Convert pipeline has no
-    // path to these in v1 (`primary_type` will panic if called on them),
-    // but `target_for` needs the variants to express
-    // `llama_tensor_get_type_impl`'s arch/ftype branches verbatim.
-    // Per [[feedback-no-loop-suppression-2026-05-17]].
+    // Keep canonical IQ identities and mixed-profile policy branches.
+    // Encoder availability is checked by quantizer_for; inference admission
+    // is a separate native contract.
     MostlyIQ2_XXS = 19,
     MostlyIQ2_XS = 20,
     MostlyQ2_K_S = 21,
@@ -84,7 +82,7 @@ impl GgufFtype {
             GgufFtype::MostlyQ4_K_S | GgufFtype::MostlyQ4_K_M => GgmlType::Q4_K,
             GgufFtype::MostlyQ5_K_S | GgufFtype::MostlyQ5_K_M => GgmlType::Q5_K,
             GgufFtype::MostlyQ6_K => GgmlType::Q6_K,
-            // IQ-family placeholders: primary == the matching ggml_type.
+            // IQ-family primary types retain their canonical wire identities.
             GgufFtype::MostlyIQ2_XXS => GgmlType::IQ2_XXS,
             GgufFtype::MostlyIQ2_XS => GgmlType::IQ2_XS,
             GgufFtype::MostlyIQ3_XS => GgmlType::IQ3_S, // C: ftype Q3_K_XS → IQ3_S

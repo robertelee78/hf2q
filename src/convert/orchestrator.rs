@@ -177,6 +177,7 @@ struct PlannedTensor {
 fn encode_planned_tensor_payload(
     planned: &PlannedTensor,
     data: &[f32],
+    element_offset: usize,
     imatrix: Option<&[f32]>,
 ) -> Result<(Vec<u8>, Option<Vec<f32>>), OrchestratorError> {
     Ok(match planned.ggml_type {
@@ -220,8 +221,40 @@ fn encode_planned_tensor_payload(
         }
         _ => {
             let quantizer = quantizer_for(planned.ggml_type)?;
+            let quantize = |values: &[f32]| -> Result<Vec<u8>, QuantizeError> {
+                let Some(weights) = imatrix.filter(|weights| weights.len() > planned.n_per_row) else {
+                    return quantizer.quantize(values, planned.n_per_row, imatrix);
+                };
+                // GGUF ne[1] rows belong to each ne[2] expert. A streamed
+                // chunk may begin inside one expert and cross several.
+                let expert_elements = planned.n_per_row * planned.dims_gguf[1] as usize;
+                let first_expert = element_offset / expert_elements;
+                if values.len() <= expert_elements - element_offset % expert_elements {
+                    return quantizer.quantize(values, planned.n_per_row, Some(
+                        &weights[first_expert * planned.n_per_row..(first_expert + 1) * planned.n_per_row],
+                    ));
+                }
+                let mut payload = Vec::with_capacity(
+                    values.len() / planned.ggml_type.block_size() * planned.ggml_type.type_size(),
+                );
+                let mut consumed = 0;
+                while consumed < values.len() {
+                    let position = element_offset + consumed;
+                    let expert = position / expert_elements;
+                    let count = (expert_elements - position % expert_elements)
+                        .min(values.len() - consumed);
+                    let importance = &weights[expert * planned.n_per_row..(expert + 1) * planned.n_per_row];
+                    payload.extend_from_slice(&quantizer.quantize(
+                        &values[consumed..consumed + count],
+                        planned.n_per_row,
+                        Some(importance),
+                    )?);
+                    consumed += count;
+                }
+                Ok(payload)
+            };
             if planned.f32_intermediate {
-                return Ok((quantizer.quantize(data, planned.n_per_row, imatrix)?, None));
+                return Ok((quantize(data)?, None));
             }
             // Canonical first writes an F16 intermediate and reads it back
             // before quantizing. This helper is the single byte-authority
@@ -230,7 +263,7 @@ fn encode_planned_tensor_payload(
                 .iter()
                 .map(|&value| f16::from_f32(value).to_f32())
                 .collect();
-            let payload = quantizer.quantize(&f16_roundtrip, planned.n_per_row, imatrix)?;
+            let payload = quantize(&f16_roundtrip)?;
             (payload, Some(f16_roundtrip))
         }
     })
@@ -681,7 +714,7 @@ impl ConvertOrchestrator {
                 "stored-evidence v1 replay does not admit imatrix state".into(),
             ));
         }
-        let (payload, f16_roundtrip) = encode_planned_tensor_payload(planned, data, None)?;
+        let (payload, f16_roundtrip) = encode_planned_tensor_payload(planned, data, 0, None)?;
         let mut converted_hasher = Sha256::new();
         for value in data {
             converted_hasher.update(value.to_bits().to_le_bytes());
@@ -988,21 +1021,10 @@ impl<W: Write + Seek> StreamingWriter<W> {
     ///   imatrix file is worse than no imatrix because mis-calibration
     ///   biases the quantization in the wrong direction.
     ///
-    /// **Aggregation policy** (matches what most quantizers consume —
-    /// `quantize_row_X(src, dst, n_per_row, imatrix)` reuses the same
-    /// `imatrix` pointer for every row of the tensor):
-    ///
-    /// - **Dense** (`n_mat == 1`): return `Accumulator.values[..n_per_row]`
-    ///   as-is. The accumulator stores sum-of-squared-activations per
-    ///   column; the canonical quantizer passes these raw to the K-quant kernel,
-    ///   which then combines them with `sqrt(sigma2 + x_l²)` per-block.
-    /// - **MoE** (`n_mat > 1`, e.g. `ffn_*_exps` for Qwen MoE): sum
-    ///   per-column across all experts, divide by total token count, to
-    ///   produce a single n_per_row importance vector that's then reused
-    ///   per row. This loses per-expert specificity vs. the peer's
-    ///   per-expert imatrix path but is the simplest correct first-cut for
-    ///   the row-uniform quantize() signature; a future iter could thread
-    ///   per-mat slices through if measurement justifies it.
+    /// Dense weights retain their existing raw-sum behavior. MoE weights
+    /// remain expert-major, normalized by each expert's own count as in
+    /// the peer's GGUF imatrix loader. Unobserved experts receive unit
+    /// weights, exactly as in the pinned peer; experts are never averaged.
     fn tensor_imatrix(
         &self,
         tensor_name: &str,
@@ -1011,7 +1033,7 @@ impl<W: Write + Seek> StreamingWriter<W> {
         let Some(data) = self.imatrix.as_ref() else {
             return Ok(None);
         };
-        let Some(acc) = data.loaded.registry.get(tensor_name) else {
+        let Some(acc) = data.loaded.accumulator(tensor_name) else {
             return Ok(None);
         };
         if acc.n_per_row != n_per_row {
@@ -1029,24 +1051,18 @@ impl<W: Write + Seek> StreamingWriter<W> {
             // Dense — `values` is already shaped [n_per_row].
             return Ok(Some(acc.values[..n_per_row].to_vec()));
         }
-        // MoE — `values` is laid out as `[n_per_row * n_mat]` per
-        // `accumulator.rs:54-58` (mat_id-major). Aggregate per column.
-        let total_counts: i64 = acc.counts.iter().copied().sum();
-        if total_counts <= 0 {
-            return Ok(None);
-        }
-        let mut agg = vec![0.0_f32; n_per_row];
-        for mat in 0..acc.n_mat {
-            let base = mat * n_per_row;
-            for j in 0..n_per_row {
-                agg[j] += acc.values[base + j];
+        let mut weights = acc.values.clone();
+        for (expert, values) in weights.chunks_exact_mut(n_per_row).enumerate() {
+            let count = acc.counts[expert] as f32;
+            if count > 0.0 {
+                for value in values {
+                    *value /= count;
+                }
+            } else {
+                values.fill(1.0);
             }
         }
-        let inv_total = 1.0_f32 / (total_counts as f32);
-        for v in agg.iter_mut() {
-            *v *= inv_total;
-        }
-        Ok(Some(agg))
+        Ok(Some(weights))
     }
 
     /// Number of tensors remaining to stream.
@@ -1123,6 +1139,17 @@ impl<W: Write + Seek> StreamingWriter<W> {
         } else {
             None
         };
+        if let Some(weights) = imatrix.as_ref() {
+            let model_n_mat = p.dims_gguf.get(2).copied().unwrap_or(1) as usize;
+            let imatrix_n_mat = weights.len() / p.n_per_row;
+            if imatrix_n_mat != model_n_mat {
+                return Err(crate::quantize::imatrix::ImatrixError::ApplyExpertMismatch {
+                    tensor: p.name.clone(),
+                    imatrix_n_mat,
+                    model_n_mat,
+                }.into());
+            }
+        }
         self.writer.begin_tensor_payload(tensor_idx)?;
         if quantized {
             self.coverage_quantized += 1;
@@ -1203,8 +1230,9 @@ impl<W: Write + Seek> StreamingWriter<W> {
             )));
         }
 
-        let (payload, f16_roundtrip) =
-            encode_planned_tensor_payload(p, data, active.imatrix.as_deref())?;
+        let (payload, f16_roundtrip) = encode_planned_tensor_payload(
+            p, data, active.total_elements, active.imatrix.as_deref(),
+        )?;
 
         let input_f32_bytes = data
             .len()
@@ -1221,9 +1249,25 @@ impl<W: Write + Seek> StreamingWriter<W> {
         );
         let f16_roundtrip_f32_bytes = if f16_roundtrip.is_some() { input_f32_bytes } else { 0 };
         let quantized_payload_bytes = if quantized { payload.len() } else { 0 };
+        // A chunk crossing an expert boundary assembles its final payload
+        // while one expert's encoded segment is live. Include that bounded
+        // temporary in the streaming working-vector bound.
+        let expert_payload_scratch = if active.imatrix.as_ref()
+            .is_some_and(|weights| weights.len() > p.n_per_row)
+        {
+            let expert_elements = p.n_per_row * p.dims_gguf[1] as usize;
+            if data.len() > expert_elements - active.total_elements % expert_elements {
+                data.len().min(expert_elements) / p.ggml_type.block_size() * p.ggml_type.type_size()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let working_vec_bytes = input_f32_bytes
             .checked_add(f16_roundtrip_f32_bytes)
             .and_then(|bytes| bytes.checked_add(payload.len()))
+            .and_then(|bytes| bytes.checked_add(expert_payload_scratch))
             .ok_or_else(|| {
                 OrchestratorError::StreamProtocol(format!(
                     "stream_tensor_chunk: tensor `{}` working byte count overflow",
@@ -2685,38 +2729,162 @@ mod tests {
         }
     }
 
-    /// Build a synthetic MoE `ImatrixData` — accumulator with n_mat > 1.
-    /// Exercises `tensor_imatrix`'s MoE aggregation branch (sum-across-mats,
-    /// divide by total counts) instead of the dense pass-through.
-    fn make_moe_imatrix(
-        tensor_name: &str,
-        n_per_row: usize,
-        n_experts: usize,
-        seed: u32,
-    ) -> crate::quantize::imatrix::ImatrixData {
+    fn iq_c6_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ggml_quants").join(name)).expect("C6 reference fixture")
+    }
+
+    fn iq_c6_f32_fixture(name: &str) -> Vec<f32> {
+        iq_c6_fixture(name).chunks_exact(4)
+            .map(|value| f32::from_le_bytes(value.try_into().unwrap())).collect()
+    }
+
+    const IQ_C6_FTYPES: [GgufFtype; 5] = [
+        GgufFtype::MostlyIQ2_XXS, GgufFtype::MostlyIQ2_XS, GgufFtype::MostlyIQ2_S,
+        GgufFtype::MostlyIQ3_XXS, GgufFtype::MostlyIQ3_S,
+    ];
+
+    fn iq_c6_convert_payload(
+        ftype: GgufFtype,
+        experts: usize,
+        counts: [i64; 2],
+        chunk_rows: &[usize],
+    ) -> Vec<u8> {
+        let name = "blk.0.ffn_up_exps.weight";
+        let input = iq_c6_f32_fixture("iq_c6_input.bin");
+        let importance = iq_c6_f32_fixture("iq_c6_imatrix.bin");
         let mut registry = crate::quantize::imatrix::AccumulatorRegistry::new();
-        let acc = registry
-            .register(tensor_name, n_per_row, n_experts)
-            .expect("register MoE accumulator");
-        // Absorb one row per expert so counts[expert] = 1 for all experts.
-        for expert_id in 0..n_experts {
-            let row = deterministic_data(n_per_row, seed.wrapping_add(expert_id as u32));
-            acc.absorb_moe(expert_id, &row).expect("absorb moe");
+        let acc = registry.register(name, 512, experts).unwrap();
+        for expert in 0..experts {
+            acc.counts[expert] = counts[expert];
+            for column in 0..512 {
+                // Dense raw-sum behavior is deliberately unchanged.
+                acc.values[expert * 512 + column] = importance[expert * 512 + column]
+                    * if experts == 1 { 1.0 } else { counts[expert] as f32 };
+            }
         }
-        let loaded = crate::quantize::imatrix::LoadedImatrix {
-            source_path: "<synthetic-moe>".into(),
-            datasets: vec!["test-moe".into()],
-            chunk_count: 1,
-            chunk_size: 512,
-            registry,
-        };
-        crate::quantize::imatrix::ImatrixData {
-            loaded,
-            provenance: crate::quantize::imatrix::ImatrixProvenance::Computed {
-                corpus_label: "test-moe".into(),
-                n_ctx: 512,
+        let imatrix = crate::quantize::imatrix::ImatrixData {
+            loaded: crate::quantize::imatrix::LoadedImatrix {
+                source_path: "<c6-fixture>".into(), datasets: vec!["c6".into()],
+                chunk_count: 1, chunk_size: 512, registry,
             },
+            provenance: crate::quantize::imatrix::ImatrixProvenance::Computed {
+                corpus_label: "c6".into(), n_ctx: 512,
+            },
+        };
+        let mut hparams = default_hparams();
+        hparams.n_expert = experts as _;
+        let mut orch = ConvertOrchestrator::new(ftype, ArchName::Llama3, hparams)
+            .with_imatrix(Some(imatrix));
+        orch.add_metadata("general.architecture".into(), MetaValue::String("llama".into()));
+        let shape = if experts == 1 { vec![512, 4] } else { vec![512, 2, 2] };
+        orch.plan_tensors(vec![PlanEntry {
+            name: name.into(), shape, source_dtype: SourceDtype::F32, layer_index: Some(0),
+        }]).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = orch.begin_write(std::fs::File::create(file.path()).unwrap()).unwrap();
+        writer.begin_tensor_chunks(0).unwrap();
+        let mut offset = 0;
+        for &rows in chunk_rows {
+            let end = offset + rows * 512;
+            writer.stream_tensor_chunk(0, &input[offset..end]).unwrap();
+            offset = end;
         }
+        writer.finish_tensor_chunks(0).unwrap();
+        writer.finalize().unwrap();
+        let bytes = std::fs::read(file.path()).unwrap();
+        let (mut headers, data_offset) =
+            crate::inference::glp::reader::inspect_gguf_wire_headers(&bytes).unwrap();
+        assert_eq!(headers.len(), 1);
+        let (actual_name, dims, wire_type, tensor_offset) = headers.next().unwrap();
+        assert_eq!(actual_name, name);
+        assert_eq!(dims, if experts == 1 { vec![512, 4] } else { vec![512, 2, 2] });
+        assert_eq!(wire_type, u32::from(ftype.primary_type()));
+        assert_eq!(data_offset % 32, 0);
+        assert_eq!(tensor_offset, 0, "first tensor starts at the GGUF data section");
+        let start = (data_offset + tensor_offset) as usize;
+        let end = start + 4 * ftype.primary_type().row_size(512);
+        let payload = bytes.get(start..end).expect("complete tensor payload in actual GGUF");
+        assert_eq!(bytes.len(), end.div_ceil(32) * 32);
+        assert!(bytes[end..].iter().all(|&byte| byte == 0), "alignment padding must be zero");
+        payload.to_vec()
+    }
+
+    #[test]
+    fn iq_c6_converter_expert_rows_match_pinned_reference_across_chunks() {
+        for ftype in IQ_C6_FTYPES {
+            let expected = iq_c6_fixture(&format!(
+                "{}_c6_experts_expected.bin", ftype.primary_type().name(),
+            ));
+            for chunks in [&[4][..], &[1, 2, 1][..], &[1, 1, 1, 1][..]] {
+                assert_eq!(
+                    iq_c6_convert_payload(ftype, 2, [2, 5], chunks), expected,
+                    "{ftype:?} must use each expert's importance row across chunk boundaries",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iq_c6_converter_unobserved_expert_uses_peer_unit_weights() {
+        for ftype in IQ_C6_FTYPES {
+            let expected = iq_c6_fixture(&format!(
+                "{}_c6_unobserved_expected.bin", ftype.primary_type().name(),
+            ));
+            assert_eq!(iq_c6_convert_payload(ftype, 2, [2, 0], &[1, 2, 1]), expected);
+        }
+    }
+
+    #[test]
+    fn iq_c6_converter_preserves_dense_imatrix_bytes() {
+        for ftype in IQ_C6_FTYPES {
+            let expected = iq_c6_fixture(&format!(
+                "{}_c6_im_expected.bin", ftype.primary_type().name(),
+            ));
+            assert_eq!(iq_c6_convert_payload(ftype, 1, [2, 5], &[1, 2, 1]), expected);
+        }
+    }
+
+    #[test]
+    fn iq_c6_converter_missing_required_imatrix_is_typed() {
+        for ftype in [GgufFtype::MostlyIQ2_XXS, GgufFtype::MostlyIQ2_XS] {
+            let mut orch = ConvertOrchestrator::new(ftype, ArchName::Llama3, default_hparams());
+            orch.plan_tensors(vec![PlanEntry {
+                name: "blk.0.ffn_up.weight".into(), shape: vec![256, 1],
+                source_dtype: SourceDtype::F32, layer_index: Some(0),
+            }]).unwrap();
+            let mut output = std::io::Cursor::new(Vec::new());
+            let mut writer = orch.begin_write(&mut output).unwrap();
+            assert!(matches!(
+                writer.stream_tensor(0, &[0.5; 256]),
+                Err(OrchestratorError::Quantize(QuantizeError::ImatrixRequired(ty)))
+                    if ty == ftype.primary_type()
+            ));
+        }
+    }
+
+    #[test]
+    fn iq_c6_converter_rejects_expert_count_mismatch() {
+        let name = "blk.0.ffn_up_exps.weight";
+        let mut hparams = default_hparams();
+        hparams.n_expert = 2;
+        let mut orch = ConvertOrchestrator::new(
+            GgufFtype::MostlyIQ2_XS, ArchName::Llama3, hparams,
+        ).with_imatrix(Some(make_dense_imatrix(name, 512, 17)));
+        orch.plan_tensors(vec![PlanEntry {
+            name: name.into(), shape: vec![512, 2, 2],
+            source_dtype: SourceDtype::F32, layer_index: Some(0),
+        }]).unwrap();
+        let mut output = std::io::Cursor::new(Vec::new());
+        let mut writer = orch.begin_write(&mut output).unwrap();
+        assert!(matches!(
+            writer.begin_tensor_chunks(0),
+            Err(OrchestratorError::Imatrix(
+                crate::quantize::imatrix::ImatrixError::ApplyExpertMismatch {
+                    imatrix_n_mat: 1, model_n_mat: 2, ..
+                }
+            ))
+        ));
     }
 
     /// Direct quantizer A/B at Q4_K: same input, same n_per_row, two
@@ -2956,57 +3124,6 @@ mod tests {
         }
     }
 
-    /// Pin the `tensor_imatrix` aggregation policy for MoE tensors:
-    /// the result must equal `(sum over experts of values[expert*npr + j]) / total_counts`.
-    /// This is the row-uniform aggregate that quantize() consumes — losing
-    /// per-expert specificity vs. the peer's per-expert imatrix path, but
-    /// the first-cut correct behavior for the current quantize() signature.
-    #[test]
-    fn p4b_tensor_imatrix_moe_aggregates_across_experts() {
-        let n_per_row = 4usize;
-        let n_experts = 3usize;
-        let tensor_name = "blk.0.ffn_gate_exps.weight";
-        let imatrix = make_moe_imatrix(tensor_name, n_per_row, n_experts, 200);
-
-        // Reconstruct expected aggregate. Each expert absorbed exactly
-        // one row (`absorb_moe` increments counts[expert] by 1), so
-        // total_counts = n_experts, and per-column sum of squares.
-        let mut expected = vec![0.0_f32; n_per_row];
-        for expert_id in 0..n_experts {
-            let row = deterministic_data(n_per_row, 200u32.wrapping_add(expert_id as u32));
-            for j in 0..n_per_row {
-                expected[j] += row[j] * row[j];
-            }
-        }
-        let inv_total = 1.0_f32 / (n_experts as f32);
-        for v in expected.iter_mut() {
-            *v *= inv_total;
-        }
-
-        let mut orch =
-            ConvertOrchestrator::new(GgufFtype::MostlyQ4_K_M, ArchName::Llama3, default_hparams())
-                .with_imatrix(Some(imatrix));
-        orch.plan_tensors(Vec::new()).expect("plan empty");
-        let mut buf = Vec::<u8>::new();
-        let sw = orch
-            .begin_write(std::io::Cursor::new(&mut buf))
-            .expect("begin_write");
-
-        let got = sw
-            .tensor_imatrix(tensor_name, n_per_row)
-            .expect("Result Ok")
-            .expect("imatrix slice present");
-
-        assert_eq!(got.len(), n_per_row);
-        for j in 0..n_per_row {
-            assert!(
-                (got[j] - expected[j]).abs() < 1e-6,
-                "MoE imatrix col {j}: got {} expected {}",
-                got[j],
-                expected[j]
-            );
-        }
-    }
 
     /// Missing-tensor returns `Ok(None)` (legitimate gap, recorded as a
     /// coverage miss at finalize). Wrong-n_per_row returns `Err`
