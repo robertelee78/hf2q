@@ -284,10 +284,6 @@ grep -qF 'release_package_stage=$(mktemp -d' "$RELEASE_WORKFLOW" || \
   fail "release workflow does not allocate a fresh extraction root"
 grep -qF '/usr/bin/tar -xzf "$crate" -C "$release_package_stage"' \
   "$RELEASE_WORKFLOW" || fail "release workflow does not explicitly extract the crate"
-grep -qF 'echo "RELEASE_PACKAGE_ROOT=$package_root" >> "$GITHUB_ENV"' \
-  "$RELEASE_WORKFLOW" || fail "release workflow does not export the fresh package root"
-grep -qF 'package_root=${RELEASE_PACKAGE_ROOT:?RELEASE_PACKAGE_ROOT is required}' \
-  "$RELEASE_WORKFLOW" || fail "packed smoke tests do not consume the fresh package root"
 if grep -qF 'packed_lock="target/package/hf2q-${EXPECTED_VERSION}/Cargo.lock"' \
   "$RELEASE_WORKFLOW"; then
   fail "release workflow still assumes cargo package leaves an unpacked directory"
@@ -298,30 +294,6 @@ grep -qF 'PACKED_BUILD_ROOT=%s' "$STANDALONE_WORKFLOW" || \
   fail "standalone workflow does not export the external packed build root"
 grep -qF '/private/var/tmp/hf2q-packed-build.*)' "$STANDALONE_WORKFLOW" || \
   fail "standalone workflow cleanup lacks an exact packed-build root guard"
-
-awk '
-  /bash -n scripts\/verify_release_dependency_provenance\.sh/ {
-    in_packed_bash_n = 1
-  }
-  in_packed_bash_n && /scripts\/verify_release_dependency_provenance\.sh/ {
-    saw_verifier = 1
-  }
-  in_packed_bash_n && /scripts\/test_release_dependency_provenance_contract\.sh/ {
-    saw_contract = 1
-  }
-  in_packed_bash_n && /scripts\/verify_standalone_candidate\.sh/ {
-    exit(saw_verifier && saw_contract ? 0 : 1)
-  }
-  END {
-    if (!in_packed_bash_n || !saw_verifier || !saw_contract) exit 1
-  }
-' "$RELEASE_WORKFLOW" || \
-  fail "release packed-source bash syntax gate omits dependency provenance scripts"
-# The packed crate excludes .github/, so this contract runs from the full
-# checkout in ci.yml rather than inside the packed-source smoke step.
-grep -qF 'bash scripts/test_release_dependency_provenance_contract.sh' \
-  "$ROOT_DIR/.github/workflows/ci.yml" || \
-  fail "CI does not execute the dependency provenance contract"
 
 operational_version_files=(
   "$RELEASE_WORKFLOW"

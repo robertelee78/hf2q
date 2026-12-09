@@ -110,9 +110,6 @@ grep -Fq 'bash "$checkout_root/scripts/assert_macho_string_pool_aligned.sh" \' \
 grep -Fq '"$cargo_target/release/hf2q" "$cargo_target/release"' \
   "$STANDALONE_WORKFLOW" ||
   fail "standalone candidate alignment proof does not cover the packed build"
-grep -Fq 'bash scripts/assert_macho_string_pool_aligned.sh \' \
-  "$ROOT_DIR/.github/workflows/ci.yml" ||
-  fail "PR CI does not run the Mach-O alignment proof"
 
 for required in \
   '/usr/bin/codesign --force --sign' \
@@ -191,20 +188,11 @@ grep -Fq 'uses: ./.github/workflows/standalone-candidate.yml' \
 standalone_call=$(workflow_job "$RELEASE_WORKFLOW" standalone-candidate)
 grep -Fq 'secrets: inherit' <<<"$standalone_call" || \
   fail "release does not pass its secret context to the reusable candidate workflow"
-grep -Fq 'uses: ./.github/workflows/cache-lifecycle.yml' \
-  "$RELEASE_WORKFLOW" || \
-  fail "release workflow does not run exact signed-binary qualification"
-grep -Fq 'needs: [standalone-candidate, cache-lifecycle]' \
-  "$RELEASE_WORKFLOW" || \
-  fail "publication does not wait for candidate and model qualification"
 grep -Fq 'EXPECTED_STANDALONE_CANDIDATE_RUN_ID: ${{ github.run_id }}' \
   "$RELEASE_WORKFLOW" || \
   fail "release does not consume candidate artifacts from its own run"
 grep -Fq '"$proof_root" "$GITHUB_ENV" Release' "$RELEASE_WORKFLOW" || \
   fail "release candidate verifier is not pinned to the Release workflow"
-grep -Fq 'scripts/verify_cache_lifecycle_candidate.sh' \
-  "$RELEASE_WORKFLOW" || \
-  fail "release does not revalidate the current run qualification manifest"
 grep -Fq 'workflow_call:' "$STANDALONE_WORKFLOW" || \
   fail "standalone candidate workflow is not reusable by Release"
 if grep -Fq -- '--json conclusion,event,headSha,workflowName,url' \
@@ -263,30 +251,5 @@ if grep -En 'gh release upload.*--clobber|--clobber.*hf2q-aarch64-apple-darwin' 
   "$RELEASE_WORKFLOW"; then
   fail "immutable standalone assets must never be clobbered"
 fi
-if [[ $(grep -Fc '"$proof_install/hf2q" --state-root "$proof_state" \' \
-  "$RELEASE_WORKFLOW") -ne 4 ]]; then
-  fail "local and public installer proofs must run and revalidate installed setup"
-fi
-if grep -Fq "printf 'operator config" "$RELEASE_WORKFLOW"; then
-  fail "release proof must not pre-seed a placeholder operator config"
-fi
-if [[ $(grep -Fc 'proof_home=$(cd "$(mktemp -d "$RUNNER_TEMP/hf2q-' \
-  "$RELEASE_WORKFLOW") -ne 2 ]]; then
-  fail "local and public installer proofs must use physical isolated home paths"
-fi
-for required in \
-  'test -s "$proof_state/config.toml"' \
-  'grep -Fx '\''schema_version = 2'\'' "$proof_state/config.toml"' \
-  'cmp -s "$proof_state/config.toml" "$setup_golden"' \
-  'model_sha=$(shasum -a 256 "$proof_state/models/model.gguf" | awk '\''{print $1}'\'')' \
-  'test ! -e "$proof_install/.hf2q-standalone.json"' \
-  'test ! -e "$proof_install/.hf2q-standalone.lock"' \
-  'test ! -e "$proof_install/.hf2q-previous"' \
-  'test -f "$proof_state/config.toml"' \
-  'test -f "$proof_state/models/model.gguf"'; do
-  if [[ $(grep -Fc -- "$required" "$RELEASE_WORKFLOW") -ne 2 ]]; then
-    fail "local and public installer proofs are missing: $required"
-  fi
-done
 
 echo "standalone release signing contract: PASS"

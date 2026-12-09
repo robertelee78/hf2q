@@ -80,6 +80,9 @@ exclude = [
     "scripts/four_agent/test_*.py",
     # CI/CD workflow definitions are not consumer-facing source.
     ".github/",
+    "scripts/ci_*",
+    "scripts/test_ci_*",
+    "scripts/test_hosted_safe.sh",
     # macOS Finder metadata never belongs in a published tarball.
     "**/.DS_Store",
 ]
