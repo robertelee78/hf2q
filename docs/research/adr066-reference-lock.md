@@ -291,3 +291,50 @@ Extra local cache/download bookkeeping is not mistaken for a Hub member.
 Payload hashes prove retained-byte identity, not model quality, conversion
 value equivalence, runtime numerical modes or served performance. Official and
 Unsloth full payloads have not been downloaded or hashed by this work.
+
+## Source-bound baseline observations
+
+`scripts/capture_adr066_reference_baseline.py` extends the one-token identity
+capture with an explicitly planned cold/warm, one/four-client measurement
+matrix. It binds the installed release's API/template/counter source blobs,
+retains actual HTTP/SSE bytes and read timestamps, and measures first semantic
+output rather than an empty role event. Server prefill/decode counters retain
+their source-defined meanings; per-slot rates are not summed as throughput.
+
+First fetch the small source lock and declare every budget, without loading a
+model. Set `CONTEXT_CORPUS` to a reviewed printable-ASCII context file; its exact
+contents and digest become part of the immutable plan:
+
+```sh
+python3 scripts/capture_adr066_reference_baseline.py sources \
+  --output /tmp/adr066-installed-source
+python3 scripts/capture_adr066_reference_baseline.py plan \
+  --corpus "$CONTEXT_CORPUS" --output /tmp/adr066-baseline-plan.json \
+  --output-tokens 256 --suffix-tokens 512 --repeats 5 --warmups 1 \
+  --port 18091 --ready-timeout 600 --request-timeout 72060 \
+  --stall-timeout 72000 --wire-bytes 134217728
+```
+
+These explicit budgets are not measured acceptance thresholds. The plan
+declares 18 cells and 540 cold/warm generation requests, including near-1M
+prompts with suffix and output headroom. Only the integration owner may run
+that matrix in a reserved, uncontended model window:
+
+```sh
+python3 scripts/capture_adr066_reference_baseline.py run \
+  --plan /tmp/adr066-baseline-plan.json --binary "$REFERENCE_BINARY" \
+  --model "$MODEL_DIR" --payload-receipt /tmp/adr066-lossless-payload.json \
+  --release-receipt docs/research/adr066-installed-release-receipt.json \
+  --host-receipt docs/research/ADR-066-q1-m5ultra-results.json \
+  --sources /tmp/adr066-installed-source \
+  --output /tmp/adr066-baseline-observations --reserved-host
+python3 scripts/capture_adr066_reference_baseline.py validate \
+  --input /tmp/adr066-baseline-observations
+```
+
+The helper preserves the B2 launch policy and isolates its HOME/TMPDIR. It
+verifies exact rendered prompt tokenization, cache counts, client identities
+and cleanup without generation retries. Offline validation replays retained
+wire bytes; it is not model-quality acceptance. The small ASCII adapter does
+not claim omp/tool/vision task coverage, teacher-forced layer parity, complete
+DSpark transaction/cost attribution, or a B6 threshold freeze.
