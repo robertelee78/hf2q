@@ -49,6 +49,9 @@ use crate::convert::source_dtype::{fp8, mxfp4};
 use crate::core::mlx_safetensors_loader::{discover_shards, read_floats_to_f32};
 use crate::quantize::ggml_quants::SourceDtype;
 
+mod deepseek41;
+pub use deepseek41::{RawScaleView, RawSourceTensorView};
+
 /// One safetensors-side tensor, dequantized to F32 row-major.
 ///
 /// `shape` is in PyTorch order (`[out_dim, in_dim]` for a Linear weight).
@@ -138,10 +141,12 @@ pub struct HfModelSource {
     /// `Some(_)` when `config.json::quantization_config.quant_method ==
     /// "fp8"`. Routes FP8 dispatch + governs sibling-scale lookup.
     fp8_cfg: Option<Fp8Config>,
-    /// Official DeepSeek-V4 source layout discriminator.
+    /// Shared official DeepSeek V4/V4.1 packed and scaled source layout.
     deepseek_v4: bool,
-    /// Base-artifact exclusions from the separate MTP/DSpark namespace.
+    deepseek_v41: bool,
+    /// Explicitly excluded companion namespaces.
     excluded_mtp_tensors: usize,
+    excluded_vision_tensors: usize,
     /// Reverse-lookup table for FP8 sibling resolution:
     /// `"<name>.weight_scale_inv"` → index into `metas` — populated even
     /// when fp8 is off so the indexer is stable, but only consumed by
@@ -231,6 +236,9 @@ pub enum SourceError {
     /// FP8 config field is malformed (e.g. `weight_block_size` not a
     /// `[i, j]` pair).
     InvalidFp8Config(String),
+    /// V4.1 conversion is opt-in and cannot be admitted by architecture aliases.
+    UnsafeExperimentsRequired { architecture: &'static str },
+    InvalidDeepseek41(String),
 }
 
 impl std::fmt::Display for SourceError {
@@ -262,6 +270,10 @@ impl std::fmt::Display for SourceError {
                 "source/hash-route: `{tensor}` value {value} is not exactly representable as I32"
             ),
             SourceError::InvalidFp8Config(s) => write!(f, "source/fp8 config: {s}"),
+            SourceError::UnsafeExperimentsRequired { architecture } => write!(
+                f, "source: {architecture} conversion requires HF2Q_UNSAFE_EXPERIMENTS=1"
+            ),
+            SourceError::InvalidDeepseek41(detail) => write!(f, "source/deepseek_v41: {detail}"),
         }
     }
 }
@@ -406,6 +418,13 @@ impl HfModelSource {
     /// immediately via [`Self::tensor_metas`]; payload bytes flow
     /// through [`Self::iter_tensors`] one tensor at a time.
     pub fn open(model_dir: &Path) -> Result<Self, SourceError> {
+        Self::open_with_experiments(
+            model_dir,
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+        )
+    }
+
+    pub(crate) fn open_with_experiments(model_dir: &Path, unsafe_experiments: bool) -> Result<Self, SourceError> {
         // ----- config.json --------------------------------------------------
         let config_path = model_dir.join("config.json");
         let config_raw = fs::read_to_string(&config_path).map_err(|e| {
@@ -415,12 +434,30 @@ impl HfModelSource {
             ))
         })?;
         let config: serde_json::Value = serde_json::from_str(&config_raw)?;
+        let deepseek_v41 = config.get("model_type").and_then(|value| value.as_str()) == Some("deepseek_v41")
+            || config.get("architectures").and_then(|value| value.as_array())
+                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("DeepseekV41ForCausalLM")));
+        if deepseek_v41 && !unsafe_experiments {
+            return Err(SourceError::UnsafeExperimentsRequired { architecture: "deepseek_v41" });
+        }
+        if deepseek_v41 {
+            if config.get("model_type").and_then(|value| value.as_str()).is_some_and(|model_type| model_type != "deepseek_v41") {
+                return Err(SourceError::InvalidDeepseek41("DeepseekV41ForCausalLM conflicts with model_type".into()));
+            }
+            super::arch::deepseek41::metadata::text_config(&config).map_err(SourceError::InvalidDeepseek41)?;
+            if config["quantization_config"].get("scale_fmt").and_then(|value| value.as_str()).unwrap_or("ue8m0") != "ue8m0" {
+                return Err(SourceError::InvalidDeepseek41("unsupported FP8 scale_fmt (expected ue8m0)".into()));
+            }
+        }
 
         // ----- FP8 auto-detect ---------------------------------------------
         // Per ADR-033 Decision §"FP8 source-dtype auto-detect": presence
         // of `quantization_config.quant_method == "fp8"` silently
         // switches dispatch.
         let fp8_cfg = Fp8Config::from_config(&config)?;
+        if deepseek_v41 && fp8_cfg.as_ref().is_some_and(|config| config.block_size.0 == 0 || config.block_size.1 == 0) {
+            return Err(SourceError::InvalidDeepseek41("FP8 block dimensions must be positive".into()));
+        }
 
         // ----- per-arch source-tensor drop list ----------------------------
         // BERT's `embeddings.position_ids` is an I64 lookup table —
@@ -434,7 +471,7 @@ impl HfModelSource {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let deepseek_v4 = model_type == "deepseek_v4";
+        let deepseek_v4 = model_type == "deepseek_v4" || deepseek_v41;
 
         // ----- shard discovery ---------------------------------------------
         let shards_map: BTreeMap<String, PathBuf> =
@@ -449,6 +486,7 @@ impl HfModelSource {
         let mut metas: Vec<TensorMeta> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         let mut excluded_mtp_tensors = 0usize;
+        let mut excluded_vision_tensors = 0usize;
 
         for (shard_idx, shard_path) in shard_paths.iter().enumerate() {
             let f = File::open(shard_path).map_err(|e| {
@@ -498,9 +536,13 @@ impl HfModelSource {
                 // (e.g. BERT's I64 `embeddings.position_ids`) before the
                 // dtype check. Mirrors canonical's per-class
                 // `filter_tensors` override.
-                if super::arch::should_drop_source_tensor(&model_type, &name) {
+                if (deepseek_v41 && (name.starts_with("mtp.") || super::arch::deepseek41::is_vision_tensor(&name)))
+                    || super::arch::should_drop_source_tensor(&model_type, &name)
+                {
                     if deepseek_v4 && name.starts_with("mtp.") {
                         excluded_mtp_tensors += 1;
+                    } else if deepseek_v41 && super::arch::deepseek41::is_vision_tensor(&name) {
+                        excluded_vision_tensors += 1;
                     }
                     continue;
                 }
@@ -572,15 +614,19 @@ impl HfModelSource {
             });
         }
 
-        Ok(HfModelSource {
+        let source = HfModelSource {
             config,
             shards,
             metas,
             fp8_cfg,
             deepseek_v4,
+            deepseek_v41,
             excluded_mtp_tensors,
+            excluded_vision_tensors,
             by_name,
-        })
+        };
+        if deepseek_v41 { source.validate_deepseek41_source()?; }
+        Ok(source)
     }
 
     /// Iterate per-tensor metadata WITHOUT loading any payload.
@@ -599,6 +645,7 @@ impl HfModelSource {
         self.metas.iter().filter(move |m| {
             !(fp8_active && m.name.ends_with(".weight_scale_inv"))
                 && !(deepseek_v4 && m.name.ends_with(".scale"))
+                && !(self.deepseek_v41 && m.name.ends_with(".engram.k_weight"))
         })
     }
 
@@ -612,6 +659,10 @@ impl HfModelSource {
     /// artifact/lane and is never guessed into the base tensor namespace.
     pub fn excluded_mtp_tensor_count(&self) -> usize {
         self.excluded_mtp_tensors
+    }
+
+    pub fn excluded_vision_tensor_count(&self) -> usize {
+        self.excluded_vision_tensors
     }
 
     /// Materialize a single tensor by name. Slices the bytes out of the
@@ -641,7 +692,7 @@ impl HfModelSource {
                 dtype: "fp8 sibling scale (consumed inline by main weight)".into(),
             });
         }
-        materialize_tensor(self, m)
+        self.materialize_with_engram_gate(m)
     }
 
     /// Stream every tensor as an `HfTensor` one at a time. Each call to
@@ -681,12 +732,13 @@ impl<'a> Iterator for TensorStream<'a> {
             let m = &self.source.metas[self.cursor];
             if (fp8_active && m.name.ends_with(".weight_scale_inv"))
                 || (deepseek_v4 && m.name.ends_with(".scale"))
+                || (self.source.deepseek_v41 && m.name.ends_with(".engram.k_weight"))
             {
                 self.cursor += 1;
                 continue;
             }
             self.cursor += 1;
-            return Some(materialize_tensor(self.source, m));
+            return Some(self.source.materialize_with_engram_gate(m));
         }
     }
 }
@@ -773,6 +825,9 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
             let scale_shard = &src.shards[scale_meta.shard_idx];
             let scale_bytes =
                 scale_shard.tensor_bytes(scale_meta.data_off_start, scale_meta.data_off_end);
+            if src.deepseek_v41 {
+                deepseek41::validate_fp8_exponents(scale_bytes, &scale_name)?;
+            }
             let scale_inv = if src.deepseek_v4 {
                 scale_bytes
                     .iter()
@@ -784,8 +839,13 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
                     SourceError::Safetensors(format!("scale dequant {scale_name}: {e:#}"))
                 })?
             };
+            let block_size = if src.deepseek_v41 && super::arch::deepseek41::is_engram_table(&m.name) {
+                (1, 32)
+            } else {
+                cfg.block_size
+            };
             let f32_data =
-                fp8::dequantize_fp8_block(raw_bytes, &scale_inv, &m.shape, cfg.block_size)
+                fp8::dequantize_fp8_block(raw_bytes, &scale_inv, &m.shape, block_size)
                     .map_err(|e| SourceError::Fp8Dequant {
                         tensor: m.name.clone(),
                         error: e,
@@ -826,6 +886,9 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
                         tensor: m.name.clone(),
                         error,
                     })?;
+            if src.deepseek_v41 && data.iter().any(|value| !value.is_finite()) {
+                return Err(SourceError::InvalidDeepseek41(format!("{} overflows F32", m.name)));
+            }
             (SourceDtype::Mxfp4E2M1, data)
         }
         SourceDtype::I32 => {

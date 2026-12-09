@@ -807,7 +807,7 @@ pub fn build_tokenizer_metadata(
             "tokenizer.ggml.add_sep_token".into(),
             MetaValue::Bool(false),
         ));
-    } else if arch == ArchName::Deepseek4 {
+    } else if matches!(arch, ArchName::Deepseek4 | ArchName::Deepseek41) {
         // DeepSeek-V4-Flash-0731 uses GPT-2 BPE plus the DeepSeek-V3
         // pre-tokenizer regex bucket. Canonical `_set_vocab_gpt2` order:
         // model, pre, tokens, token_type, merges, bos, eos, pad,
@@ -1031,7 +1031,13 @@ pub fn build_tokenizer_metadata(
     // `tokenizer.chat_template` INLINE between mask_token_id and
     // add_space_prefix per canonical's dump position. Other arches
     // continue to use the end-of-block position for backward compat.
-    if arch != ArchName::Gemma4 {
+    if arch == ArchName::Deepseek41 {
+        kv.push((
+            "tokenizer.chat_template".into(),
+            MetaValue::String(chat_inputs.template.as_ref().map(|resolved| resolved.template.clone())
+                .unwrap_or_else(|| crate::convert::arch::deepseek41::CHAT_TEMPLATE.into())),
+        ));
+    } else if arch != ArchName::Gemma4 {
         let template = chat_inputs
             .template
             .as_ref()
@@ -1246,7 +1252,7 @@ fn determine_pre_tokenizer_type(arch: ArchName) -> String {
         ArchName::MiniMaxM2 => "minimax-m2".into(),
         // DeepSeek-V4 shares the published DeepSeek-V3 tokenizer
         // fingerprint (`877081d1...`) and therefore its regex bucket.
-        ArchName::Deepseek4 => "deepseek-v3".into(),
+        ArchName::Deepseek4 | ArchName::Deepseek41 => "deepseek-v3".into(),
         // BERT: BAAI bge tokenizer hashes to the same chkhsh as
         // jinaai/jina-embeddings-v2-base-en
         // (`0876d13b50744004aa9aeae05e7b0647eac9d801b5ba4668afc01e709c15e19f`)

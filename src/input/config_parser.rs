@@ -78,7 +78,13 @@ fn parse_config_value(
 
     // For multimodal models (like Gemma4), the text config is nested
     let text_config = config.get("text_config");
-    let primary = text_config.unwrap_or(config);
+    let primary = if model_type == "deepseek_v41" {
+        text_config.filter(|value| value.is_object()).ok_or_else(|| ConfigParseError::MissingField {
+            field: "text_config".to_string(),
+        })?
+    } else {
+        text_config.unwrap_or(config)
+    };
 
     let hidden_size = extract_u64(primary, "hidden_size").unwrap_or_else(|| {
         warn!("config.json missing hidden_size — defaulting to 0");
@@ -111,7 +117,9 @@ fn parse_config_value(
 
     let layer_types = extract_layer_types(primary);
 
-    let num_experts = extract_u64(primary, "num_experts").map(|v| v as u32);
+    let num_experts = extract_u64(primary, "num_experts")
+        .or_else(|| extract_u64(primary, "n_routed_experts"))
+        .map(|v| v as u32);
     let top_k_experts = extract_u64(primary, "top_k_experts")
         .or_else(|| extract_u64(primary, "num_experts_per_tok"))
         .map(|v| v as u32);

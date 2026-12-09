@@ -63,6 +63,7 @@ fn receipt(path: &Path) -> ConversionReceipt {
             tensor_count: 0,
             status: "none_detected".into(),
         },
+        excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
     }
 }

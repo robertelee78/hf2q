@@ -164,6 +164,8 @@ pub struct ConversionReceipt {
     pub quant_selector: String,
     pub output: OutputReceipt,
     pub excluded_dspark: ExcludedDsparkReceipt,
+    #[serde(default)]
+    pub excluded_vision: ExcludedDsparkReceipt,
     pub peak_chunk_bound: PeakChunkBoundReceipt,
 }
 
@@ -204,6 +206,14 @@ pub struct ExcludedDsparkReceipt {
     pub status: String,
 }
 
+impl Default for ExcludedDsparkReceipt {
+    fn default() -> Self {
+        // Legacy receipts did not observe this namespace. Zero is the schema
+        // default, not newly measured evidence of its absence.
+        Self { tensor_count: 0, status: "not_recorded".into() }
+    }
+}
+
 pub fn receipt_path(output: &Path) -> PathBuf {
     let mut name = output.as_os_str().to_os_string();
     name.push(".receipt.json");
@@ -238,6 +248,7 @@ pub fn prepare_success_receipt(
     converter_git_commit: &str,
     quant_selector: &str,
     excluded_dspark_count: usize,
+    excluded_vision_count: usize,
     peak_chunk_bound: PeakChunkBoundReceipt,
 ) -> Result<PreparedSuccessReceipt, ReceiptError> {
     prepare_success_receipt_at(
@@ -248,6 +259,7 @@ pub fn prepare_success_receipt(
         converter_git_commit,
         quant_selector,
         excluded_dspark_count,
+        excluded_vision_count,
         peak_chunk_bound,
     )
 }
@@ -260,6 +272,7 @@ fn prepare_success_receipt_at(
     converter_git_commit: &str,
     quant_selector: &str,
     excluded_dspark_count: usize,
+    excluded_vision_count: usize,
     peak_chunk_bound: PeakChunkBoundReceipt,
 ) -> Result<PreparedSuccessReceipt, ReceiptError> {
     if destination == output || destination == artifact {
@@ -303,6 +316,10 @@ fn prepare_success_receipt_at(
             } else {
                 "excluded_from_base_gguf".into()
             },
+        },
+        excluded_vision: ExcludedDsparkReceipt {
+            tensor_count: excluded_vision_count,
+            status: if excluded_vision_count == 0 { "none_detected" } else { "excluded_from_base_gguf" }.into(),
         },
         peak_chunk_bound,
     };
@@ -534,6 +551,7 @@ mod tests {
                 &"d".repeat(40),
                 "q4_k_m",
                 0,
+                0,
                 PeakChunkBoundReceipt::default(),
             )
             .unwrap();
@@ -648,6 +666,7 @@ mod tests {
             &"d".repeat(40),
             "q4_k_m",
             3,
+            0,
             PeakChunkBoundReceipt {
                 strategy: "row_aligned_tensor_chunks".into(),
                 scope: "all_streamed_tensors".into(),
@@ -680,6 +699,12 @@ mod tests {
         assert_eq!(parsed.source.filename, None);
         assert_eq!(parsed.converter.git_commit, "d".repeat(40));
         assert_eq!(parsed.peak_chunk_bound.max_working_vec_bytes, 80);
+        let mut legacy_0731 = serde_json::to_value(&parsed).unwrap();
+        legacy_0731.as_object_mut().unwrap().remove("excluded_vision");
+        let legacy_0731: ConversionReceipt = serde_json::from_value(legacy_0731).unwrap();
+        assert_eq!(legacy_0731.excluded_dspark.tensor_count, 3);
+        assert_eq!(legacy_0731.excluded_vision.tensor_count, 0);
+        assert_eq!(legacy_0731.excluded_vision.status, "not_recorded");
     }
 
     #[test]
@@ -693,6 +718,7 @@ mod tests {
             &remote(),
             "not-a-commit",
             "q4_k_m",
+            0,
             0,
             PeakChunkBoundReceipt::default(),
         )
@@ -713,6 +739,7 @@ mod tests {
             &remote(),
             &"d".repeat(40),
             "q4_k_m",
+            0,
             0,
             PeakChunkBoundReceipt::default(),
         )
@@ -767,6 +794,7 @@ mod tests {
                 tensor_count: 0,
                 status: "none_detected".into(),
             },
+            excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
             peak_chunk_bound: PeakChunkBoundReceipt::default(),
         })
         .unwrap();

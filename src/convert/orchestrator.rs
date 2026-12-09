@@ -170,6 +170,8 @@ struct PlannedTensor {
     /// Innermost dim — `quantizer.quantize(..., n_per_row, ..)` consumes
     /// this. Stored to avoid recomputing from dims_gguf at stream time.
     n_per_row: usize,
+    /// V4.1 bypasses the legacy F16 intermediate before quantization.
+    f32_intermediate: bool,
 }
 
 fn encode_planned_tensor_payload(
@@ -218,6 +220,9 @@ fn encode_planned_tensor_payload(
         }
         _ => {
             let quantizer = quantizer_for(planned.ggml_type)?;
+            if planned.f32_intermediate {
+                return Ok((quantizer.quantize(data, planned.n_per_row, imatrix)?, None));
+            }
             // Canonical first writes an F16 intermediate and reads it back
             // before quantizing. This helper is the single byte-authority
             // used by both the streaming writer and persisted replay.
@@ -553,6 +558,10 @@ impl ConvertOrchestrator {
             let ggml_type = if matches!(e.source_dtype, SourceDtype::I32 | SourceDtype::I64) {
                 // Hash routing is a lookup table, not a float weight.
                 GgmlType::I32
+            } else if self.ftype == GgufFtype::AllF32 && self.apex_policy.is_none() {
+                // Float-only conversion must not enter quantized head/embedding
+                // promotion or the modality defaults below.
+                GgmlType::F32
             } else if is_vision_tensor_pattern(&e.name)
                 || is_audio_tensor_pattern(&e.name)
                 || mtp_ffn_gate_inp_demote
@@ -582,7 +591,9 @@ impl ConvertOrchestrator {
                 } else {
                     GgmlType::F16
                 }
-            } else if is_f32_keep_tensor(&e.name, e.shape.len()) {
+            } else if (self.arch == ArchName::Deepseek41
+                && (e.source_dtype == SourceDtype::F32 || e.name.ends_with(".engram_gate.weight")))
+                || is_f32_keep_tensor(&e.name, e.shape.len()) {
                 // F32-keep gate — emit the F32 row-major payload as-is.
                 // See `is_f32_keep_tensor` doc for the rule list.
                 GgmlType::F32
@@ -622,6 +633,7 @@ impl ConvertOrchestrator {
                 ggml_type,
                 expected_numel,
                 n_per_row,
+                f32_intermediate: self.arch == ArchName::Deepseek41,
             });
         }
 
@@ -1207,7 +1219,7 @@ impl<W: Write + Seek> StreamingWriter<W> {
             p.ggml_type,
             GgmlType::F16 | GgmlType::BF16 | GgmlType::F32 | GgmlType::I32
         );
-        let f16_roundtrip_f32_bytes = if quantized { input_f32_bytes } else { 0 };
+        let f16_roundtrip_f32_bytes = if f16_roundtrip.is_some() { input_f32_bytes } else { 0 };
         let quantized_payload_bytes = if quantized { payload.len() } else { 0 };
         let working_vec_bytes = input_f32_bytes
             .checked_add(f16_roundtrip_f32_bytes)
