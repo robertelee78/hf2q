@@ -311,6 +311,13 @@ Delivery boundary: Merged to main.
 
 ## N. Native quantized types (mlx-native)
 
+Native loading boundary: `mlx-native` 0.27 retains each split tensor's owning
+file and exposes its checked absolute range through `tensor_source`. Configure
+sticky Metal-payload exclusions before loading or mapping; earlier buffers are
+not revoked, and incidental shared-page bytes remain fully charged. Excluded
+Engram tables remain accessible through bounded CPU row reads. These primitives
+do not establish model-family loading, memory admission or serving qualification.
+
 ### N-IQ2XXS. Provide the IQ2_XXS storage type and DeepSeek-V4-Flash expert kernels
 
 Outcome: mlx-native opens, decodes and multiplies IQ2_XXS routed experts at DeepSeek-V4-Flash shapes, so hf2q can serve ds4's DeepSeek-V4-Flash-0731 IQ2_XXS file (ADR-063 Q4-DS4-RACE). N1, N3 and N4 later extend the same type, tables and kernels to V4.1.
