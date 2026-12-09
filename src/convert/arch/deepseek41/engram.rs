@@ -178,6 +178,35 @@ pub fn buckets(
     Ok((offsets, sizes))
 }
 
+/// Concatenated storage advances by the declared table capacity, whereas each
+/// layer's hash ranges advance only by its prime bucket sizes.
+pub(crate) fn table_offsets(
+    capacities: &[u64], sizes: &[u32], heads_per_layer: usize,
+) -> Result<(Vec<u64>, bool), String> {
+    if heads_per_layer == 0 || capacities.len().checked_mul(heads_per_layer) != Some(sizes.len()) {
+        return Err("Engram capacity/bucket count mismatch".into());
+    }
+    let mut offsets = Vec::with_capacity(sizes.len());
+    let mut base = 0_u64;
+    let mut padded = false;
+    for (&capacity, buckets) in capacities.iter().zip(sizes.chunks_exact(heads_per_layer)) {
+        let end = base.checked_add(capacity).filter(|&n| n <= i64::MAX as u64)
+            .ok_or("Engram concatenated capacity exceeds signed int64")?;
+        let mut cursor = base;
+        for &size in buckets {
+            if size < 2 {
+                return Err("Engram bucket size must be at least two".into());
+            }
+            offsets.push(cursor);
+            cursor = cursor.checked_add(size as u64).filter(|&n| n <= end)
+                .ok_or("Engram bucket range exceeds declared table capacity")?;
+        }
+        padded |= cursor != end;
+        base = end;
+    }
+    Ok((offsets, padded))
+}
+
 pub fn compressed_token_map(
     path: &Path,
     vocab: u32,
@@ -255,6 +284,20 @@ mod tests {
         let (offsets, sizes) = buckets(2, 3, 2, 5).unwrap();
         assert_eq!(sizes, [5, 7, 11, 13, 17, 19, 23, 29]);
         assert_eq!(offsets, [0, 5, 12, 23, 36, 53, 72, 95]);
+    }
+
+    #[test]
+    fn padded_capacity_shifts_only_next_layer_and_refuses_bad_ranges() {
+        let (canonical, sizes) = buckets(2, 3, 2, 17).unwrap();
+        let (offsets, padded) = table_offsets(&[256, 256], &sizes, 4).unwrap();
+        assert!(padded);
+        assert_eq!(offsets, [0, 17, 36, 59, 256, 287, 324, 365]);
+        assert_eq!(table_offsets(&[88, 152], &sizes, 4).unwrap(), (canonical, false));
+        assert!(table_offsets(&[87, 256], &sizes, 4).is_err());
+        assert!(table_offsets(&[256, 151], &sizes, 4).is_err());
+        assert!(table_offsets(&[256], &sizes, 4).is_err());
+        assert!(table_offsets(&[u64::MAX, 256], &sizes, 4).is_err());
+        assert!(table_offsets(&[i64::MAX as u64, 256], &sizes, 4).is_err());
     }
 
     #[test]

@@ -429,7 +429,6 @@ fn target_mismatches_are_typed_before_selected_weight_mapping() {
             "general.architecture",
             MetaValue::String("deepseek4".into()),
         ),
-        ("general.version", MetaValue::String("0731".into())),
         ("deepseek41.block_count", MetaValue::U32(39)),
         ("deepseek41.embedding_length", MetaValue::U32(64)),
         ("tokenizer.ggml.pre", MetaValue::String("unrelated".into())),
@@ -916,18 +915,49 @@ fn target_path_consumer_resolves_metadata_only_split_and_c5_documents_without_co
         }
         _ => panic!("C5 resolution refusal must preserve its typed cause"),
     }
-    let mut wrong_version = target_metadata(&contract);
-    set_metadata(
-        &mut wrong_version,
-        "general.version",
-        MetaValue::String("0731".into()),
-    );
-    let (descriptor, _, _) =
-        split_target_publication(&root.path().join("wrong-version"), &contract, wrong_version);
-    assert!(
-        matches!(DsparkTargetWeights::load_path(&descriptor, device),
-        Err(DsparkLoadError::TargetMismatch { field, .. }) if field == "general.version")
-    );
+    // Display-name version parsing is not target compatibility authority.
+    // Local opaque directories legitimately produce no general.version.
+    for version in [None, Some("0731")] {
+        let mut metadata = target_metadata(&contract);
+        if let Some(version) = version {
+            set_metadata(
+                &mut metadata,
+                "general.version",
+                MetaValue::String(version.into()),
+            );
+        } else {
+            metadata.retain(|(key, _)| key != "general.version");
+        }
+        let (descriptor, _, _) = split_target_publication(
+            &root.path().join(version.unwrap_or("unlabelled")),
+            &contract,
+            metadata,
+        );
+        let target = Arc::new(
+            DsparkTargetWeights::load_synthetic_path(&descriptor, device.clone(), &contract).unwrap(),
+        );
+        assert_eq!(target.embedding().buffer.as_slice::<u8>().unwrap(), embedding);
+        assert_eq!(target.head().buffer.as_slice::<u8>().unwrap(), head);
+        let draft = DsparkWeights::load_with_contract(
+            &draft_header,
+            Arc::clone(&target),
+            device.clone(),
+            &contract,
+        )
+        .unwrap();
+        assert!(std::ptr::eq(
+            draft.target_embedding().buffer,
+            target.embedding().buffer
+        ));
+        assert!(std::ptr::eq(
+            draft.target_head().buffer,
+            target.head().buffer
+        ));
+        assert!(
+            matches!(DsparkTargetWeights::load_path(&descriptor, device.clone()),
+            Err(DsparkLoadError::TargetMismatch { field, .. }) if field == "deepseek41.embedding_length")
+        );
+    }
 }
 
 #[test]

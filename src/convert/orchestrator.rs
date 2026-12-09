@@ -772,6 +772,35 @@ impl ConvertOrchestrator {
         Ok(())
     }
 
+    /// Exact, lossless drafter storage. No base quant policy or F16 roundtrip.
+    pub(crate) fn plan_dspark_tensors(
+        &mut self,
+        entries: Vec<(PlanEntry, GgmlType)>,
+    ) -> Result<(), OrchestratorError> {
+        if !self.planned.is_empty() {
+            return Err(OrchestratorError::StreamProtocol("drafter already planned".into()));
+        }
+        for (entry, ggml_type) in entries {
+            let n_per_row = *entry.shape.first().filter(|&&n| n > 0)
+                .ok_or(SplitPlanError::SizeOverflow)?;
+            let expected_numel = entry.shape.iter().try_fold(1usize, |a, &b|
+                a.checked_mul(b).filter(|_| b > 0).ok_or(SplitPlanError::SizeOverflow))?;
+            if n_per_row % ggml_type.block_size() != 0
+                || !matches!(ggml_type, GgmlType::F32 | GgmlType::BF16 | GgmlType::MXFP4)
+                || (ggml_type == GgmlType::MXFP4 && entry.source_dtype != SourceDtype::Mxfp4E2M1) {
+                return Err(OrchestratorError::StreamProtocol("invalid lossless drafter storage".into()));
+            }
+            self.planned.push(PlannedTensor {
+                name: entry.name,
+                dims_gguf: entry.shape.into_iter().map(|n| n as u64).collect(),
+                ggml_type, expected_numel, n_per_row,
+                f32_intermediate: true,
+                raw_mxfp4: ggml_type == GgmlType::MXFP4,
+            });
+        }
+        Ok(())
+    }
+
     /// Number of planned tensors. Zero before `plan_tensors` runs.
     pub fn planned_count(&self) -> usize {
         self.planned.len()

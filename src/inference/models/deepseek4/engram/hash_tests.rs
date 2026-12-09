@@ -55,6 +55,63 @@ fn parse(metadata: &[(String, MetaValue)]) -> anyhow::Result<EngramHashConfig> {
     EngramHashConfig::from_gguf(&GgufFile::open(&path).unwrap())
 }
 
+fn parse_padded(metadata: &[(String, MetaValue)], rows: usize) -> anyhow::Result<EngramHashConfig> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("padded.gguf");
+    let mut writer = GgufWriter::new(File::create(&path).unwrap());
+    writer.write_header(1, metadata.len() as u64).unwrap();
+    for (key, value) in metadata {
+        writer.write_metadata_kv(key, value).unwrap();
+    }
+    writer.reserve_tensor_info("per_layer_token_embd.weight", &[32, rows as u64],
+        crate::quantize::ggml_quants::GgmlType::BF16).unwrap();
+    writer.pad_to_alignment().unwrap();
+    writer.stream_tensor_payload(0, &vec![0; rows * 32 * 2]).unwrap();
+    writer.finalize().unwrap();
+    EngramHashConfig::from_gguf(&GgufFile::open(&path).unwrap())
+}
+
+#[test]
+fn padded_tables_shift_only_later_layer_ids_and_bind_actual_capacity() {
+    let mut metadata = tiny_metadata();
+    let offsets = [0, 5, 12, 23, 36, 53, 128, 151, 180, 211, 248, 289];
+    replace(&mut metadata, "deepseek41.ple.head_offsets", MetaValue::ArrayU64(offsets.into()));
+    metadata.push(("deepseek41.engram.table_rows_per_layer".into(), MetaValue::ArrayU32(vec![128, 256])));
+    let config = parse_padded(&metadata, 384).unwrap();
+    assert_eq!(config.total_table_rows(), 384);
+    let ids = hash(&config, &mut config.new_sequence(), &[4, 2, 5, 3], Some(&[true, true, false, true]));
+    for (actual, original) in ids.chunks_exact(12).zip(MASKED_IDS.chunks_exact(12)) {
+        assert_eq!(&actual[..6], &original[..6]);
+        assert!(actual[6..].iter().zip(&original[6..]).all(|(&a, &b)| a == b + 56));
+    }
+    assert!(parse_padded(&metadata, 383).is_err());
+    assert!(parse(&metadata).is_err()); // No actual table: no capacity authority.
+    for capacities in [
+        MetaValue::ArrayU32(vec![71, 256]), // First layer's buckets need 72 rows.
+        MetaValue::ArrayU32(vec![128, 203]), // Second layer needs 204 rows.
+        MetaValue::ArrayU32(vec![128]),
+        MetaValue::ArrayU32(vec![128, 0]),
+        MetaValue::ArrayU64(vec![128, u64::MAX]), // Unsupported width cannot truncate.
+        MetaValue::ArrayI32(vec![128, -1]),
+    ] {
+        let mut malformed = metadata.clone();
+        replace(&mut malformed, "deepseek41.engram.table_rows_per_layer", capacities);
+        assert!(parse_padded(&malformed, 384).is_err());
+    }
+    for index in [0, 1, 6, 7] {
+        let mut malformed = metadata.clone();
+        let mut bad = offsets.to_vec();
+        bad[index] += 1;
+        replace(&mut malformed, "deepseek41.ple.head_offsets", MetaValue::ArrayU64(bad));
+        assert!(parse_padded(&malformed, 384).is_err());
+    }
+    let mut overflow = metadata;
+    let mut sizes = vec![5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43];
+    sizes[0] = u64::MAX;
+    replace(&mut overflow, "deepseek41.ple.head_vocab_sizes", MetaValue::ArrayU64(sizes));
+    assert!(parse_padded(&overflow, 384).is_err());
+}
+
 fn tiny_config() -> EngramHashConfig {
     parse(&tiny_metadata()).unwrap()
 }

@@ -206,7 +206,7 @@ impl HfModelSource {
                         SourceDtype::Fp8E4M3 | SourceDtype::Mxfp4E2M1
                     )
                 }) || meta.source_dtype != SourceDtype::E8M0Scale
-                    || arch::map_tensor_name(&weight).is_none()
+                    || (!self.dspark_only && arch::map_tensor_name(&weight).is_none())
                 {
                     return Err(SourceError::InvalidDeepseek41(format!(
                         "unmapped or orphan scale `{}`",
@@ -225,7 +225,7 @@ impl HfModelSource {
                 }
                 continue;
             }
-            if arch::map_tensor_name(&meta.name).is_none() {
+            if !self.dspark_only && arch::map_tensor_name(&meta.name).is_none() {
                 return Err(SourceError::InvalidDeepseek41(format!(
                     "unmapped tensor `{}`",
                     meta.name

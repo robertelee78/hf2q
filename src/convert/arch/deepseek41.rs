@@ -5,6 +5,7 @@
 
 pub mod engram;
 pub mod metadata;
+pub(crate) mod dspark;
 
 use super::qwen35moe::MappedTensor;
 

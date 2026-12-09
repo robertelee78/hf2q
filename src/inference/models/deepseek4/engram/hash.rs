@@ -91,14 +91,49 @@ impl EngramHashConfig {
         let head_vocab_sizes =
             required_u64_array(gguf, "deepseek41.ple.head_vocab_sizes", output_columns)?;
         let mut total_table_rows = 0_u64;
-        for (index, (&offset, &size)) in head_offsets.iter().zip(&head_vocab_sizes).enumerate() {
-            if offset != total_table_rows || size < 2 {
-                bail!("Engram: head {index} must have a contiguous global offset and size >= 2");
+        let capacity_key = "deepseek41.engram.table_rows_per_layer";
+        if gguf.metadata(capacity_key).is_some() {
+            let capacities = required_array(gguf, capacity_key)?;
+            if capacities.len() != layers.len() {
+                bail!("Engram: table capacities must cover every layer");
             }
-            total_table_rows = offset
-                .checked_add(size)
-                .filter(|&end| end <= i64::MAX as u64)
-                .ok_or_else(|| anyhow!("Engram: head {index} range exceeds signed int64"))?;
+            for (layer, capacity) in capacities.iter().enumerate() {
+                let capacity = match capacity {
+                    MetadataValue::Uint32(value) if *value > 0 => u64::from(*value),
+                    _ => bail!("Engram: table capacity must be a positive uint32"),
+                };
+                let end = total_table_rows.checked_add(capacity)
+                    .filter(|&end| end <= i64::MAX as u64)
+                    .ok_or_else(|| anyhow!("Engram: table capacity exceeds signed int64"))?;
+                let mut cursor = total_table_rows;
+                for index in layer * columns_per_layer..(layer + 1) * columns_per_layer {
+                    if head_offsets[index] != cursor || head_vocab_sizes[index] < 2 {
+                        bail!("Engram: buckets must be contiguous within their declared layer table");
+                    }
+                    cursor = cursor.checked_add(head_vocab_sizes[index])
+                        .filter(|&range_end| range_end <= end)
+                        .ok_or_else(|| anyhow!("Engram: bucket range exceeds layer table capacity"))?;
+                }
+                total_table_rows = end;
+            }
+            // Capacity declarations must describe actual retained storage, not
+            // create an arbitrary gap-acceptance route for hash-only headers.
+            let table = gguf.tensor_info("per_layer_token_embd.weight")
+                .ok_or_else(|| anyhow!("Engram: padded capacities require the actual table tensor"))?;
+            if table.shape.len() != 2 || u64::try_from(table.shape[0])? != total_table_rows
+                || table.shape[1] == 0 {
+                bail!("Engram: declared padded capacities differ from actual table shape");
+            }
+        } else {
+            for (index, (&offset, &size)) in head_offsets.iter().zip(&head_vocab_sizes).enumerate() {
+                if offset != total_table_rows || size < 2 {
+                    bail!("Engram: head {index} must have a contiguous global offset and size >= 2");
+                }
+                total_table_rows = offset
+                    .checked_add(size)
+                    .filter(|&end| end <= i64::MAX as u64)
+                    .ok_or_else(|| anyhow!("Engram: head {index} range exceeds signed int64"))?;
+            }
         }
         let token_map = required_array(gguf, "deepseek41.engram.token_map")?;
         if token_map.is_empty() || token_map.len() > MAX_TOKEN_MAP_ENTRIES {

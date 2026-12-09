@@ -320,3 +320,52 @@ fn overlapping_roots_keep_one_split_artifact_after_shard_count_changes() {
         .projector_path()
         .is_none());
 }
+
+#[test]
+fn local_catalog_governs_dspark_without_misclassifying_it_as_a_projector() {
+    for paired in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let document = write_portable_set(&directory, 2, paired, GENERATION_A);
+        let mut manifest: SplitBundleManifest =
+            serde_json::from_slice(&fs::read(&document).unwrap()).unwrap();
+        let drafter = directory.join("dspark.gguf");
+        use crate::backends::gguf::{types::MetaValue, writer::GgufWriter};
+        let mut writer = GgufWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.write_header(0, 2).unwrap();
+        writer
+            .write_metadata_kv("general.architecture", &MetaValue::String("dflash".into()))
+            .unwrap();
+        writer
+            .write_metadata_kv("dflash.embedding_length", &MetaValue::U32(5120))
+            .unwrap();
+        writer.finalize().unwrap();
+        let mut bytes = writer.into_inner().into_inner();
+        bytes.resize(256, 0);
+        fs::write(&drafter, bytes).unwrap();
+        manifest.companions.insert(
+            0,
+            SplitCompanionRecord {
+                role: SplitCompanionRole::DsparkDrafter,
+                architecture: "dflash".into(),
+                embedding_length: 5120,
+                file: file_record(&drafter),
+                target_identity_sha256: manifest.text.identity_sha256.clone(),
+            },
+        );
+        fs::write(&document, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let governed = split_directory_artifacts(&directory);
+        assert!(governed.governs(&drafter));
+        let catalog = LocalArtifactInventory::for_test(vec![directory.clone()]).discover(None, None);
+        let [artifact] = catalog.artifacts.as_slice() else {
+            panic!("companions must not become standalone model choices");
+        };
+        let bundle = artifact.split_bundle.as_ref().unwrap();
+        assert_eq!(
+            bundle.projector_path(),
+            paired.then(|| directory.join("mmproj.gguf")).as_deref()
+        );
+        assert!(!artifact.selectable);
+        assert!(artifact.sha256.is_none());
+    }
+}

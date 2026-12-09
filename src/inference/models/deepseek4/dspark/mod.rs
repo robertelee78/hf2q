@@ -297,6 +297,39 @@ fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadEr
     .map_err(|source| DsparkLoadError::Header { role, source })
 }
 
+/// Private converted B3 consumer seam: the frozen geometry is not inferred
+/// from the artifact and is unreachable from production callers.
+#[cfg(test)]
+pub(crate) fn load_converted_b3(
+    target_path: &Path,
+    drafter_path: &Path,
+    device: MlxDevice,
+    token_map: TokenMapIdentity,
+    merge_count: usize,
+) -> Result<DsparkWeights, DsparkLoadError> {
+    let mut config = DsparkConfig::reference();
+    config.context_length = 16;
+    config.hidden_size = 1024;
+    config.vocab_size = 64;
+    config.feed_forward_size = 512;
+    config.q_lora_rank = 128;
+    config.output_lora_rank = 64;
+    config.experts = 8;
+    config.markov_rank = 32;
+    config.block_size = 2;
+    config.target_layers = [5, 6, 7];
+    config.noise_token_id = 0;
+    let contract = Contract {
+        config,
+        target: metadata::TargetGeometry { layers: 8, experts: 16, experts_per_token: 6 },
+        token_map,
+        merge_count,
+    };
+    let target = Arc::new(DsparkTargetWeights::load_synthetic_path(target_path, device.clone(), &contract)?);
+    let drafter = open_header(drafter_path, ArtifactRole::Drafter)?;
+    DsparkWeights::load_with_contract(&drafter, target, device, &contract)
+}
+
 #[cfg(test)]
 mod real_artifact_tests;
 #[cfg(test)]

@@ -224,12 +224,6 @@ fn synthetic_source() -> Vec<SourceTensor> {
         ),
         ("aligner.w1.weight".into(), Dtype::BF16, vec![1], vec![0; 2]),
         ("image_start".into(), Dtype::BF16, vec![1], vec![0; 2]),
-        (
-            "mtp.0.main_proj.weight".into(),
-            Dtype::BF16,
-            vec![1],
-            vec![0; 2],
-        ),
     ]);
     tensors
 }
@@ -476,7 +470,7 @@ fn deepseek41_owned_synthetic_conversion_matches_upstream_directory_metadata_and
         0
     );
     let receipt = canonical_receipt(&bundle);
-    assert_eq!(receipt.excluded_dspark.tensor_count, 1);
+    assert_eq!(receipt.excluded_dspark.tensor_count, 0);
     assert_eq!(receipt.excluded_vision.tensor_count, 3);
     assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
 }

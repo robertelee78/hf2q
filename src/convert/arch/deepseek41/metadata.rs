@@ -245,23 +245,25 @@ pub fn build_metadata(
         }
         let ngram = u32_req(config, "engram_max_ngram_size")?;
         let heads = u32_req(config, "engram_n_heads")?;
-        let (offsets, sizes) = super::engram::buckets(
+        let (_, sizes) = super::engram::buckets(
             layer_ids.len(),
             ngram,
             heads,
             u32_req(config, "engram_vocab_size")?,
         )?;
         let embeddings = u32_array(config, "engram_num_embeddings")?;
-        let per_layer = (ngram as usize - 1) * heads as usize;
-        if embeddings.len() != layer_ids.len()
-            || sizes
-                .chunks_exact(per_layer)
-                .zip(&embeddings)
-                .any(|(sizes, &expected)| {
-                    sizes.iter().map(|&v| v as u64).sum::<u64>() != expected as u64
-                })
-        {
-            return Err("deepseek_v41 Engram prime sums differ from engram_num_embeddings".into());
+        let per_layer = (ngram as usize - 1).checked_mul(heads as usize)
+            .ok_or("Engram bucket count overflow")?;
+        if embeddings.len() != layer_ids.len() {
+            return Err("deepseek_v41 Engram capacities must cover every layer".into());
+        }
+        let capacities: Vec<u64> = embeddings.iter().map(|&rows| u64::from(rows)).collect();
+        let (offsets, padded) = super::engram::table_offsets(&capacities, &sizes, per_layer)?;
+        if padded {
+            // Only padded sources need this extension. Existing equal-capacity
+            // metadata and all hash/multiplier identities remain unchanged.
+            output.push(("deepseek41.engram.table_rows_per_layer".into(),
+                MetaValue::ArrayU32(embeddings)));
         }
         let compressed_vocab = u32_req(config, "engram_compressed_vocab_size")?;
         if compressed_vocab == 0 {

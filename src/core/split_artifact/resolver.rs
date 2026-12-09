@@ -184,7 +184,8 @@ pub(crate) fn resolve_split_bundle(
     let first_shard = generation.path.join(&manifest.text.shards[0].name);
     let projector = manifest
         .companions
-        .first()
+        .iter()
+        .find(|companion| companion.role == super::SplitCompanionRole::VisionProjector)
         .map(|companion| generation.path.join(&companion.file.name));
     let generation_dir = generation.path.clone();
     Ok(Some(ResolvedSplitBundle {
