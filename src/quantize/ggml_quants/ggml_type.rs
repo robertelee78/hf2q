@@ -6,9 +6,8 @@
 //! Per ADR-033 Decision §"Per-tensor IR (Decision §1 concrete)" and
 //! the GgufFtype mapping in §"GgufFtype mapping (Decision §2 concrete)".
 //!
-//! Holes in the numeric space (4, 5, 16..19, 21..29) are peer
-//! values currently out of v1 scope (TQ1_0/TQ2_0/IQ2_*/IQ3_*/IQ1_*).
-//! Add only when the matching `Quantizer` impl ships.
+//! Types without an encoder remain representable for policy and GGUF
+//! metadata; the quantizer factory rejects them without demotion.
 
 use super::error::QuantizeError;
 
@@ -31,13 +30,7 @@ pub enum GgmlType {
     Q5_K = 13,
     Q6_K = 14,
     Q8_K = 15,
-    // 16..23 + 29: IQ-family. Placeholders for target_for return-values
-    // — `llama_tensor_get_type_impl` selects these for several
-    // ftype/category combinations (e.g. IQ3_S on attn_v at IQ3_XXS).
-    // The convert pipeline has no Quantizer impl for these in v1; if
-    // target_for returns one of these, the downstream `quantizer_for`
-    // call surfaces `QuantizeError::NoQuantizerForType` instead of
-    // silently demoting. Per [[feedback-no-loop-suppression-2026-05-17]].
+    // IQ-family wire identifiers from the pinned peer.
     IQ2_XXS = 16,
     IQ2_XS = 17,
     IQ3_XXS = 18,
@@ -111,9 +104,7 @@ impl GgmlType {
             GgmlType::Q5_K => 176,  // f16 d + f16 dmin + scales[12] + qh[32] + qs[128]
             GgmlType::Q6_K => 210,  // ql[128] + qh[64] + scales[16] (i8) + f16 d
             GgmlType::Q8_K => 292, // f32 d + qs[256] + bsums[16] (only used internally by the peer)
-            // Placeholder IQ/TQ/MXFP4 types — no Quantizer impl in v1.
-            // Sizes mirror the peer's block sizes for documentation
-            // value; v1 pipeline never emits these rows (NoQuantizerForType).
+            // IQ/TQ/MXFP4 disk layouts from the pinned peer.
             GgmlType::IQ2_XXS => 66,
             GgmlType::IQ2_XS => 74,
             GgmlType::IQ3_XXS => 98,
@@ -137,11 +128,9 @@ impl GgmlType {
     /// Whether the type structurally requires imatrix at quantize time
     /// (matches `ggml_quantize_requires_imatrix` at `ggml.c:7655`).
     ///
-    /// For the v1 set, NONE of the supported types hard-require
-    /// imatrix — only `IQ2_XXS / IQ2_XS / IQ1_S` do, and those are out
-    /// of v1 scope.
+    /// IQ2_XXS and IQ2_XS cannot be encoded without calibration.
     pub const fn requires_imatrix(self) -> bool {
-        false
+        matches!(self, Self::IQ2_XXS | Self::IQ2_XS | Self::IQ1_S)
     }
 
     /// Canonical lowercase name used for `--quant <name>` CLI dispatch.

@@ -291,6 +291,24 @@ fn parse_gguf(bytes: &[u8]) -> Result<(BTreeMap<String, MetaValue>, Vec<TensorIn
     Ok((metadata, tensors, data_offset as u64))
 }
 
+/// Inspect real GGUF wire headers in cross-module converter tests without
+/// applying GLP conformance or native runtime format-admission gates.
+#[cfg(test)]
+pub(crate) fn inspect_gguf_wire_headers(
+    bytes: &[u8],
+) -> Result<
+    (impl ExactSizeIterator<Item = (String, Vec<u64>, u32, u64)>, u64),
+    GlpError,
+> {
+    let (_, tensors, data_offset) = parse_gguf(bytes)?;
+    Ok((
+        tensors.into_iter().map(|tensor| {
+            (tensor.name, tensor.dims, tensor.ggml_type, tensor.offset)
+        }),
+        data_offset,
+    ))
+}
+
 impl GlpVector {
     /// Load and conformance-check a GLP vector from a GGUF file.
     pub fn load(path: &Path) -> Result<Self, GlpError> {

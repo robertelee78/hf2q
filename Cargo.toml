@@ -80,7 +80,7 @@ exclude = [
     "scripts/grammar_probe/",
     # Python regression modules remain repository CI inputs, not Rust CLI
     # runtime assets. Exclude them to retain registry upload-size headroom.
-    "scripts/four_agent/test_*.py",
+    "scripts/**/test_*.py",
     # CI/CD workflow definitions are not consumer-facing source.
     ".github/",
     "scripts/ci_*",

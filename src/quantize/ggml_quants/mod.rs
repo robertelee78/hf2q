@@ -19,6 +19,8 @@ pub mod deepseek4_agentic;
 pub mod error;
 pub mod ftype;
 pub mod ggml_type;
+mod iq;
+mod iq_tables;
 pub mod iq4_nl;
 pub mod iq4_xs;
 pub mod q2_k;

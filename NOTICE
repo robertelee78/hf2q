@@ -9,6 +9,12 @@ benchmark and parity peer. The peer build is pinned in
 `data/llama_cpp_pin.txt`. hf2q has since diverged with its own optimizations;
 compatibility with GGUF consumers is maintained deliberately.
 
+The Rust IQ2/IQ3 encoders and compressed search grids in
+`src/quantize/ggml_quants/iq*.rs`, and their developer-only fixture generator
+under `scripts/ggml_quants_harness/`, derive from `ggml-quants.c` at
+`74bca3950054eed1795f525cb9cf06bfe796492d`. IQ2_XXS reuses mlx-native's
+canonical decoded grid; no peer code is linked into the production CLI.
+
 llama.cpp is distributed under the MIT License:
 
 ```

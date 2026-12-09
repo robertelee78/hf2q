@@ -1,20 +1,12 @@
 //! `Quantizer` trait + `GgmlQuantizer` dispatch struct + factory.
 //!
-//! Per ADR-033 Decision §"Quantizer trait (Decision §2 concrete)":
-//! unifies the 11 v1 kernel modules behind a single trait surface for
-//! the policy-driven pipeline. Each call validates shape constraints
-//! and dispatches to the matching `<type>::quantize` kernel.
-//!
-//! Wraps:
-//! `q4_0` `q4_1` `q5_0` `q5_1` `q8_0` `iq4_nl` `q2_k` `q3_k` `q4_k`
-//! `q5_k` `q6_k` (11 of the peer's 14 numeric GgmlType values — F32 /
-//! F16 / BF16 / Q8_1 / Q8_K are pass-through or internal-only and not
-//! Quantizer-bound here).
+//! All converter encoders share one shape-checked, no-fallback dispatch
+//! surface. IQ2_XXS and IQ2_XS additionally require an importance matrix.
 
 use super::error::QuantizeError;
 use super::ggml_type::GgmlType;
 
-/// Unified quantizer surface over all v1 ggml_quants kernel modules.
+/// Unified quantizer surface over the native ggml encoder ports.
 /// Per ADR Decision §"Quantizer trait": every byte the pipeline emits
 /// flows through `quantize`; the type-system enforces no-fallback at
 /// the return type (`Result<Vec<u8>, QuantizeError>`).
@@ -76,6 +68,9 @@ impl Quantizer for GgmlQuantizer {
                 });
             }
         }
+        if self.ty.requires_imatrix() && imatrix.is_none() {
+            return Err(QuantizeError::ImatrixRequired(self.ty));
+        }
 
         Ok(match self.ty {
             GgmlType::Q4_0 => super::q4_0::quantize(src, n_per_row, imatrix),
@@ -85,6 +80,11 @@ impl Quantizer for GgmlQuantizer {
             GgmlType::Q8_0 => super::q8_0::quantize(src, n_per_row, imatrix),
             GgmlType::IQ4_NL => super::iq4_nl::quantize(src, n_per_row, imatrix),
             GgmlType::IQ4_XS => super::iq4_xs::quantize(src, n_per_row, imatrix),
+            GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S => super::iq::quantize(self.ty, src, n_per_row, imatrix),
             GgmlType::Q2_K => super::q2_k::quantize(src, n_per_row, imatrix),
             GgmlType::Q3_K => super::q3_k::quantize(src, n_per_row, imatrix),
             GgmlType::Q4_K => super::q4_k::quantize(src, n_per_row, imatrix),
@@ -110,6 +110,11 @@ pub fn quantizer_for(ty: GgmlType) -> Result<GgmlQuantizer, QuantizeError> {
         | GgmlType::Q8_0
         | GgmlType::IQ4_NL
         | GgmlType::IQ4_XS
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ3_S
         | GgmlType::Q2_K
         | GgmlType::Q3_K
         | GgmlType::Q4_K
@@ -124,6 +129,50 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn iq_c6_imatrix_byte_parity_including_zero_tiny_and_sign_edges() {
+        let weights = read_f32s("iq_c6_imatrix.bin");
+        for ty in [
+            GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS, GgmlType::IQ3_S,
+        ] {
+            let quantizer = quantizer_for(ty).unwrap();
+            for variant in ["", "edges_"] {
+                let input = read_f32s(&format!("iq_c6_{variant}input.bin"));
+                let expected = read_bytes(&format!("{}_c6_{variant}im_expected.bin", ty.name()));
+                assert_eq!(
+                    quantizer.quantize(&input, 512, Some(&weights[..512])).unwrap(),
+                    expected, "{ty:?} {variant} pinned ggml parity",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iq_c6_optional_imatrix_byte_parity() {
+        for ty in [GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S] {
+            let quantizer = quantizer_for(ty).unwrap();
+            for variant in ["", "edges_"] {
+                let input = read_f32s(&format!("iq_c6_{variant}input.bin"));
+                let expected = read_bytes(&format!("{}_c6_{variant}noim_expected.bin", ty.name()));
+                assert_eq!(
+                    quantizer.quantize(&input, 512, None).unwrap(),
+                    expected, "{ty:?} {variant} pinned ggml parity without calibration",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iq_c6_required_imatrix_is_a_typed_refusal() {
+        for ty in [GgmlType::IQ2_XXS, GgmlType::IQ2_XS] {
+            assert_eq!(
+                quantizer_for(ty).unwrap().quantize(&[0.5; 256], 256, None),
+                Err(QuantizeError::ImatrixRequired(ty)),
+            );
+        }
+    }
 
     fn fixture_path(name: &str) -> PathBuf {
         let manifest =

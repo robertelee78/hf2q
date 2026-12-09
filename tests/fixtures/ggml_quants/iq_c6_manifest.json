@@ -1,0 +1,62 @@
+{
+  "schema": "hf2q-iq-c6-fixtures-v1",
+  "peer_pin": "74bca3950054eed1795f525cb9cf06bfe796492d",
+  "license": "MIT",
+  "n_per_row": 512,
+  "n_rows": 4,
+  "n_experts": 2,
+  "rows_per_expert": 2,
+  "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)\nTarget: arm64-apple-darwin27.2.0\nThread model: posix\nInstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+  "flags": [
+    "-O2",
+    "-ffp-contract=off",
+    "-std=c11",
+    "-Wall",
+    "-Wextra"
+  ],
+  "peer_sources_sha256": {
+    "ggml/src/ggml-quants.c": "5574a2dccf7c07e75b143733e04a5412d3d8c819e7945f5217a7b83a2b2ff8ab",
+    "ggml/src/ggml-common.h": "0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c",
+    "ggml/include/ggml.h": "2b4dd92fa992cb4ef484917a6c62fef5097698744160ccc09214fd0c459c92c7"
+  },
+  "reference_libraries_sha256": {
+    "libggml.dylib": "edb5036b2ffebf655f60527df967521bedbb09dc7247ae37eda7b142e2f9f8d5",
+    "libggml-cpu.dylib": "a4f6669a6d69dc44957a4e51d6762f6f18b78dd56ca96eaf120b179a6edbdeb6",
+    "libggml-base.dylib": "b8c67e5a3081cf15589649828a307e00a3ab84529f87844ff2db7f20a16e7309"
+  },
+  "generator_sha256": {
+    "gen_iq.c": "91757ae021a234b1594e1df4980b862d5d381c8946004c0c446f21bca5b2edcb",
+    "generate_iq.sh": "1347537ce198d06121a76cfe839d1868b732d10793bc34c06c92378422366eb8"
+  },
+  "fixtures_sha256": {
+    "iq2_s_c6_edges_im_expected.bin": "0e20059fb01b0225e80b342e15080f6114ecc22391f0de43366a194d183b6689",
+    "iq2_s_c6_edges_noim_expected.bin": "acbf6f092af5117bc3691ced4f405c76f06d157aa84e6198432c3f46a7042998",
+    "iq2_s_c6_experts_expected.bin": "3e66a330d7ae8de9575f49001ca1e5d03b23149e63001a95ebb74dfe6263eaf1",
+    "iq2_s_c6_im_expected.bin": "b11c492e66b3b3435e42701da7351aeaa95a1cc50ebb3f50cea5535a812793ad",
+    "iq2_s_c6_noim_expected.bin": "8b017f342cb8572493b61b2e972f7203855b5d3f1333c78a83eccd376b284a10",
+    "iq2_s_c6_unobserved_expected.bin": "f5691c1813a7b90f9022e0523d7683a34aecb02b6959869c6f711d49f9e43f03",
+    "iq2_xs_c6_edges_im_expected.bin": "cac9e161289884e6c34c76db73c56dd1de54675bd4c35a8ab0b4a3d9923f20ec",
+    "iq2_xs_c6_experts_expected.bin": "48054ecf83cffd9b01f609147da46b523f102b3aadd11baed56db397006e0167",
+    "iq2_xs_c6_im_expected.bin": "990de1ec96d25c3cfcfc5a58987825dc5425b9ad260be4548874546f625a2eab",
+    "iq2_xs_c6_unobserved_expected.bin": "dc249fcdfcbb92f0a9adb08612a60069a678a26d4f4f68ac6c35480b22b06879",
+    "iq2_xxs_c6_edges_im_expected.bin": "278f7a805f3fea69b79272ea9944f601393fc14c305464583e7070b5e789de5e",
+    "iq2_xxs_c6_experts_expected.bin": "5801e4b77b6c65588062e694d93d9608fac4675b543899bb95aced4d02c8d228",
+    "iq2_xxs_c6_im_expected.bin": "1359466a57dd78b235cd061e4126122e6b8b3049b3bf2ca378da6818424a4595",
+    "iq2_xxs_c6_unobserved_expected.bin": "fb3867497a2cec66edccc810b1c6027b534864b0a45554900e66c7e4ae6d96bf",
+    "iq3_s_c6_edges_im_expected.bin": "0f3b60fbe481acca49dffbe63db4267719f42683337eedd0cab157f5441d5243",
+    "iq3_s_c6_edges_noim_expected.bin": "27f4131a41836406777d23a3f535bbf9541ae66fdace8ba09a981e737561a747",
+    "iq3_s_c6_experts_expected.bin": "2d4ed0b36a7587a7bb503a5f65def96eca18d83b579dd758883b7d91f732486e",
+    "iq3_s_c6_im_expected.bin": "cdea570297751d4169db11c7694d643589e7e24861da93a6d2aae1f038b80f08",
+    "iq3_s_c6_noim_expected.bin": "a16484d47b9a30cdc6ec20b922cc7fcbc9d5151346ddeff5b0e7e7a90bc686cc",
+    "iq3_s_c6_unobserved_expected.bin": "c1fcb74dc0f734e4ae54a5f2ee226f640e6d3ddfae20478dbc1febdfd4e62ce6",
+    "iq3_xxs_c6_edges_im_expected.bin": "b906738b2fd87a46cf53ed9d56937857dc11b50071b1b738324fcf89288549db",
+    "iq3_xxs_c6_edges_noim_expected.bin": "e882cc99916c0b772c908c6234396382e799ee4687bd627ddcca808185d14ae5",
+    "iq3_xxs_c6_experts_expected.bin": "9f29963a3f569101b06d758437b0129d81e57d607da6a384f90fb843919d536e",
+    "iq3_xxs_c6_im_expected.bin": "89442993b074c443e5de219ba4c8acbf60b30b7da0782c6e5de6e788588066fd",
+    "iq3_xxs_c6_noim_expected.bin": "6fdcf5075d38467fcdc73b5012850975d7863b67a677589d565a296d644efeae",
+    "iq3_xxs_c6_unobserved_expected.bin": "ca04b5002690c4f882ade69493f4ec8d51434fc9532e60fc2a3ea552fcef76ce",
+    "iq_c6_edges_input.bin": "1e0a56e2383ae42b40dde1748fc9c02c814ed13649e048d41c5aa04d8a98409b",
+    "iq_c6_imatrix.bin": "8eb020d4bfcfe3d0c667f023063b0f3a3d4311f495878e801826bffeed2a3760",
+    "iq_c6_input.bin": "0f8dd1274217230b05dde825652ea8eb306edda15580e794b5c6ee6ce1c9f545"
+  }
+}

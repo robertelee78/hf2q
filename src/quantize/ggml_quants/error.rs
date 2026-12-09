@@ -43,6 +43,10 @@ pub enum QuantizeError {
     #[error("imatrix len {im_len} must equal n_per_row {n_per_row} (per-row weights)")]
     ImatrixLenMismatch { n_per_row: usize, im_len: usize },
 
+    /// The selected codec requires calibrated importance weights.
+    #[error("{0:?} requires an importance matrix")]
+    ImatrixRequired(GgmlType),
+
     /// Numeric `u32` value didn't decode to a known `GgufFtype`.
     #[error("unknown ftype value {0} (not in supported set)")]
     UnknownGgufFtype(u32),

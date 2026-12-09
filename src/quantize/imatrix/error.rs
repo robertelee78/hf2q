@@ -161,6 +161,17 @@ pub enum ImatrixError {
         imatrix_n_per_row: usize,
         model_n_per_row: usize,
     },
+
+    /// An attached imatrix must have one importance row per model expert.
+    #[error(
+        "imatrix apply: tensor `{tensor}` expert count mismatch: imatrix recorded \
+         {imatrix_n_mat}, model expects {model_n_mat} — collect against the same model/config"
+    )]
+    ApplyExpertMismatch {
+        tensor: String,
+        imatrix_n_mat: usize,
+        model_n_mat: usize,
+    },
 }
 
 #[cfg(test)]
