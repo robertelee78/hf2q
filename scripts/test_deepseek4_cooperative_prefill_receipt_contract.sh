@@ -9,7 +9,7 @@ RELEASE_MLX_NATIVE_CHECKSUM=$(jq -er .checksum <<<"$RELEASE_NATIVE_IDENTITY")
 readonly RELEASE_NATIVE_IDENTITY RELEASE_MLX_NATIVE_VERSION RELEASE_MLX_NATIVE_CHECKSUM
 VERIFY="$ROOT_DIR/scripts/verify_deepseek4_cooperative_prefill_receipt.sh"
 SOURCE_SHA=0123456789abcdef0123456789abcdef01234567
-MODEL_SHA=936a97e68fe1a04185df149fcb833c3e1462ca5923fbf4ef3e7296bd78c7ad0d
+MODEL_SHA=90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147
 
 tmp_dir=$(mktemp -d -t hf2q-cooperative-receipt.XXXXXX)
 cleanup() {
@@ -47,7 +47,7 @@ contention_settle="$tmp_dir/settle-contention.log"
 summary="$tmp_dir/summary.json"
 
 jq -n '{
-  schema_version:1,status:"pass",artifact_bytes:107431343168,layers:43,
+  schema_version:1,status:"pass",artifact_bytes:107431343264,layers:43,
   prefix_rows:148,prefix_mod_128:20,prefix_mod_4:0,
   parity_shapes:[
     {sequences:2,rows_per_lane:1024,aggregate_rows:2048,exact_state_logits_decode:true},

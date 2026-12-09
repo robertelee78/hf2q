@@ -6,7 +6,7 @@
 set -euo pipefail
 
 BASE_URL=${BASE_URL:-http://127.0.0.1:8080}
-MODEL=${MODEL:-Deepseek v4 Flash 0731 Source}
+MODEL=${MODEL:-DeepSeek V4 Flash 0731}
 MODEL_PATH=${MODEL_PATH:-/opt/hf2q/artifacts/DeepSeek-V4-Flash-0731-agentic-q2-repro.gguf}
 FIXTURE_JSON=${FIXTURE_JSON:?FIXTURE_JSON must be the canonical public 347-tool request}
 SERVER_LOG=${SERVER_LOG:?SERVER_LOG must name the current server log}

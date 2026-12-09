@@ -483,6 +483,28 @@ actions; pushing requires explicit authorization. No artifact is described as
 ready until its exact-source receipt and all applicable acceptance gates are
 green.
 
+## Canonical artifact regeneration for v0.1.35
+
+The active gate identity is the newly owned `deepseek4-agentic-q2` conversion:
+107,431,343,264 bytes, SHA-256
+`90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147`,
+served model ID `DeepSeek V4 Flash 0731`. Official hf2q v0.1.34 at
+`01b6b50f3222378c6fc51519c1842b1f270310fd` converted the independently
+verified official source revision pinned above; its receipt retains source
+bundle `a8544e6469f8f392e72f953e9a2b4ee33a23c50a859f47dd354d37ab0093993d`.
+The complete output SHA-256 was independently re-read and verified.
+
+Only the API model label changes in the frozen four-agent request: each JSON
+request is now 22,948 bytes. Rendered prompt and token-ID goldens remain
+unchanged. Static model inspection passed; no historical runtime receipt,
+including the 11,954 hostile-fill dumps below, is transferred to these new
+bytes or to a new native dependency. Exact-source real-model gates are still
+required.
+
+Conversion took 3,279.04 seconds with two workers and no swaps. Darwin maximum
+RSS was 156,553,035,776 bytes; peak memory footprint was 5,251,508,808 bytes.
+These are different metrics: this run does not establish a 20 GiB RSS bound.
+
 ## Agentic acceptance revalidation (2026-08-06)
 
 The following source-bound measurements validate the mixed profile and runtime

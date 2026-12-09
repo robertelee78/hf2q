@@ -219,6 +219,8 @@ pub(super) fn alloc(
     // any consumer reads them. ADR-042 records the hostile-fill proof: all
     // 11,954 prefill/decode state dumps were byte-identical for artifact
     // 936a97e68fe1a04185df149fcb833c3e1462ca5923fbf4ef3e7296bd78c7ad0d.
+    // This historical proof does not qualify the regenerated 90c9954d artifact;
+    // its exact-source model and serving gates remain independent requirements.
     // Keep this opt-in at the family boundary; other model families retain
     // mlx-native's zero-on-fresh default until they have equivalent proof.
     match TRANSIENT_POOL_PHASE.with(Cell::get) {

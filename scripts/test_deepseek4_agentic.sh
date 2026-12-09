@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BASE_URL=${BASE_URL:-http://127.0.0.1:8080}
-MODEL=${MODEL:-Deepseek v4 Flash 0731 Source}
+MODEL=${MODEL:-DeepSeek V4 Flash 0731}
 EXPECTED_PATH=${EXPECTED_PATH:-$ROOT_DIR/Cargo.toml}
 TOOL_RESULT_PATH=${TOOL_RESULT_PATH:-$EXPECTED_PATH}
 TOOL_RESULT_SUCCESS_PREFIX=${TOOL_RESULT_SUCCESS_PREFIX:-$'Successful read_file result. File follows:\n'}

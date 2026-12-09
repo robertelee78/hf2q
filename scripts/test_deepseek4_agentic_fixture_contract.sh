@@ -90,7 +90,7 @@ RUN_ID=fixture-contract SENTINEL=FIXTURE_OK MAX_TOKENS=128 \
 
 jq -e --argjson expected_chars "$FIXTURE_CHARS" \
   --arg expected_path "$ROOT_DIR/Cargo.toml" '
-    .model == "Deepseek v4 Flash 0731 Source"
+    .model == "DeepSeek V4 Flash 0731"
     and .max_tokens == 128
     and .stream == false
     and .tool_choice == "required"
@@ -239,7 +239,7 @@ expect_contract_rejected token_digest '.agents[0].prompt_token_ids_sha256 = ("a"
 provenance_receipt="$tmp_dir/prompt-provenance.json"
 jq -n --slurpfile contract "$CONTRACT" \
   --arg contract_sha256 "$CONTRACT_SHA256" \
-  --arg model_sha256 "936a97e68fe1a04185df149fcb833c3e1462ca5923fbf4ef3e7296bd78c7ad0d" '
+  --arg model_sha256 "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147" '
   $contract[0] as $c
   | {schema_version:2,status:"pass",prompt_contract_sha256:$contract_sha256,
      model_sha256:$model_sha256,
@@ -261,7 +261,7 @@ jq -n --slurpfile contract "$CONTRACT" \
 ' >"$provenance_receipt"
 jq -e --slurpfile contract "$CONTRACT" \
   --arg prompt_contract_sha256 "$CONTRACT_SHA256" \
-  --arg model_sha256 "936a97e68fe1a04185df149fcb833c3e1462ca5923fbf4ef3e7296bd78c7ad0d" \
+  --arg model_sha256 "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147" \
   -f "$ROOT_DIR/scripts/deepseek4_agentic_prompt_provenance.jq" \
   "$provenance_receipt" >/dev/null
 
@@ -271,7 +271,7 @@ expect_provenance_failure() {
   jq "$mutation" "$provenance_receipt" >"$tmp_dir/$label-provenance.json"
   if jq -e --slurpfile contract "$CONTRACT" \
     --arg prompt_contract_sha256 "$CONTRACT_SHA256" \
-    --arg model_sha256 "936a97e68fe1a04185df149fcb833c3e1462ca5923fbf4ef3e7296bd78c7ad0d" \
+    --arg model_sha256 "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147" \
     -f "$ROOT_DIR/scripts/deepseek4_agentic_prompt_provenance.jq" \
     "$tmp_dir/$label-provenance.json" >/dev/null; then
     echo "DeepSeek provenance validator accepted invalid case: $label" >&2

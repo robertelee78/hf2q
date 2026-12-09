@@ -11,7 +11,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BASE_URL=${BASE_URL:-http://127.0.0.1:8080}
-MODEL=${MODEL:-Deepseek v4 Flash 0731 Source}
+MODEL=${MODEL:-DeepSeek V4 Flash 0731}
 SERVER_LOG=${SERVER_LOG:?SERVER_LOG must name the current server log}
 SERVER_PID=${SERVER_PID:?SERVER_PID must name the current hf2q process}
 OUT_DIR=${OUT_DIR:?OUT_DIR must name a fresh receipt directory}
