@@ -1,0 +1,13 @@
+{
+  "finished_utc": "2026-12-09T04:14:31.052276+00:00",
+  "lock_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+  "operations": [
+    "hub-metadata-only",
+    "source-identities",
+    "five-encoding-goldens",
+    "type43-header-and-extent-only"
+  ],
+  "schema": "hf2q.adr066-verification.v1",
+  "started_utc": "2026-12-09T04:14:27.768071+00:00",
+  "verified": true
+}

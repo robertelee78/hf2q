@@ -1,0 +1,20 @@
+{
+  "asset": {
+    "name": "mlx-serve-bin-macos-arm64.tar.gz",
+    "sha256": "1a51266901f533323d1167437d9bbc1c26b1b83beb55b8c3347eee6b11c01689",
+    "size": 99060437
+  },
+  "executable": {
+    "sha256": "8d3d621fd48dface0b9bf6bf24294f6f55269eda12b53149362ad2ccc8213346",
+    "size": 41488944
+  },
+  "proof": "installed-executable-equals-official-release-asset",
+  "release_url": "https://github.com/ddalcu/mlx-serve/releases/tag/v26.12.2",
+  "repository": "ddalcu/mlx-serve",
+  "schema": "hf2q.adr066-installed-release.v1",
+  "source_boundary": "release-tag association, not a reproducible-build or signed source attestation",
+  "tag": "v26.12.2",
+  "tag_commit": "c05df81c58d671a718e067b63ebba7e2d2f86f6d",
+  "verified": true,
+  "verified_utc": "2026-12-09T04:17:49.021837+00:00"
+}
