@@ -8,10 +8,11 @@
 //! so every op a row sees is the op the spec-off joint step runs for the
 //! same slot at the same position:
 //!
-//! - packed products at the verify width: column-invariant MMA uses the
-//!   exact real-row count at `m <= 8`; canonical products use
-//!   [`joint_verify_padded_width`]. The output head stays inside that width,
-//!   preserving the spec-off kernel for every row;
+//! - packed products at the verify width: joint MTP column-invariant MMA
+//!   uses the exact real-row count at `m <= 8`; canonical MTP products use
+//!   [`joint_verify_padded_width`]. Qualified single-lane Q8 DFlash2 uses
+//!   physical width eight and MMA; other DFlash2 targets retain their dense
+//!   or MoE width. The output head stays inside that width;
 //! - DeltaNet: one `ssm_conv` and one gated delta net dispatch per lane
 //!   with `n_tokens` = the window's rows, reading the current parity and
 //!   writing the opposite one (bitwise the sequential one-token steps);
@@ -119,8 +120,9 @@ impl Qwen35JointVerifyPending {
 enum VerifyLayout {
     /// Existing MTP diagnostic: preserve the caller's joint-decode route.
     JointMtp,
-    /// DFlash2 target: dense targets fill the width-32 tile; MoE targets use
-    /// the smallest admitted tile so padding does not trigger expert work.
+    /// DFlash2 target: qualified single-lane Q8 targets use width-eight MMA;
+    /// other dense targets fill the width-32 tile, and MoE targets use the
+    /// smallest admitted tile so padding does not trigger expert work.
     DFlash2,
 }
 
@@ -146,6 +148,23 @@ fn dflash2_verify_width(is_moe: bool, total: usize) -> usize {
     } else {
         DFLASH2_VERIFY_WIDTH
     }
+}
+
+/// Called only after validating the lanes and their cache windows. Slot
+/// identity does not affect the qualified single-lane route.
+fn q8_dflash2_mma_eligible(
+    model_admitted: bool,
+    layout: VerifyLayout,
+    mode: JointRouteMode,
+    dense_ffn: JointDenseFfnRoute,
+    windows: &[JointWindow],
+) -> bool {
+    model_admitted
+        && layout == VerifyLayout::DFlash2
+        && mode == JointRouteMode::PaddedMvExt
+        && dense_ffn == JointDenseFfnRoute::SharedWeights
+        && windows.len() == 1
+        && (1..=8).contains(&windows[0].rows)
 }
 
 impl Qwen35Model {
@@ -181,17 +200,19 @@ impl Qwen35Model {
 
     /// Run the DFlash2 target verify as one temporal tile.
     ///
-    /// A dense target's tile is always [`DFLASH2_VERIFY_WIDTH`] rows; a MoE
-    /// target's is the smallest power of two that holds its rows (at least
-    /// 4), so padding triggers no expert work. With the stock kernels a
-    /// lane's bytes therefore depend on the tile width on MoE targets; with
-    /// the prepared routes admitted at every width
-    /// (`HF2Q_REPACKED_GGUF_ANY_WIDTH=1`) the projections, dense FFN and
-    /// head of a row do not. This is a Q1 Class B alternate route against
-    /// one-token decode and against plain joint decode: its decision
-    /// envelope and argmax equality are qualification gates, not
-    /// assumptions, and a token verified here and the same token decoded
-    /// serially or in a plain joint step need not agree in bits.
+    /// A qualified Q8 target with one lane of 1..=8 rows, padded mode and
+    /// shared-weight FFN uses physical width eight and column-invariant MMA.
+    /// Other dense targets retain [`DFLASH2_VERIFY_WIDTH`] rows; MoE targets
+    /// use the smallest power of two that holds their rows (at least 4), so
+    /// padding triggers no expert work. Callers must supply canonical
+    /// projection options; the qualified Q8 route is selected internally
+    /// after lane validation and admitted before any cache write.
+    ///
+    /// This is a Q1 Class B alternate route against one-token decode and
+    /// plain joint decode: its decision envelope and argmax equality are
+    /// qualification gates, not assumptions, and a token verified here and
+    /// the same token decoded serially or in a plain joint step need not
+    /// agree in bits.
     ///
     /// `host_work` runs once after output-head submission and before the
     /// checked wait, except native CB/dispatch profiling runs it after the
@@ -331,7 +352,8 @@ impl Qwen35Model {
             );
             ensure!(
                 options.projection == JointProjectionKernel::Canonical,
-                "Qwen DFlash2 verify requires the canonical width-32 projection route"
+                "Qwen DFlash2 verify requires canonical caller projection options; \
+                 qualified single-lane Q8 targets select width-eight MMA internally"
             );
         } else {
             ensure!(
@@ -427,21 +449,38 @@ impl Qwen35Model {
                 });
             }
         }
-        self.check_joint_step_admission(kv_cache, mode, dense_ffn, options)?;
-        let width = match layout {
-            VerifyLayout::DFlash2 => dflash2_verify_width(self.cfg.moe.is_some(), total),
-            VerifyLayout::JointMtp
-                if options.projection == JointProjectionKernel::ColumnInvariantMma =>
-            {
-                ensure!(
-                    total <= MAX_JOINT_DECODE_ROWS,
-                    "Qwen joint verify column-invariant MMA supports at most \
-                     {MAX_JOINT_DECODE_ROWS} rows, got {total}"
-                );
-                total
-            }
-            VerifyLayout::JointMtp => joint_verify_padded_width(mode, total),
+        let (options, width) = if q8_dflash2_mma_eligible(
+            self.q8_dflash2_mma_admitted,
+            layout,
+            mode,
+            dense_ffn,
+            &windows,
+        ) {
+            (
+                JointStepOptions {
+                    projection: JointProjectionKernel::ColumnInvariantMma,
+                    ..options
+                },
+                8,
+            )
+        } else {
+            let width = match layout {
+                VerifyLayout::DFlash2 => dflash2_verify_width(self.cfg.moe.is_some(), total),
+                VerifyLayout::JointMtp
+                    if options.projection == JointProjectionKernel::ColumnInvariantMma =>
+                {
+                    ensure!(
+                        total <= MAX_JOINT_DECODE_ROWS,
+                        "Qwen joint verify column-invariant MMA supports at most \
+                         {MAX_JOINT_DECODE_ROWS} rows, got {total}"
+                    );
+                    total
+                }
+                VerifyLayout::JointMtp => joint_verify_padded_width(mode, total),
+            };
+            (options, width)
         };
+        self.check_joint_step_admission(kv_cache, mode, dense_ffn, options)?;
         let packing = super::joint_decode::JointPacking {
             rows: &rows,
             windows: &windows,
@@ -679,6 +718,78 @@ fn settle_verify_lanes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q8_dflash2_mma_route_requires_one_qualified_shared_padded_lane() {
+        for slot in [0, 3, 7] {
+            for rows in [1, 4, 8] {
+                let windows = [JointWindow {
+                    slot: SlotId(slot),
+                    start: 0,
+                    rows,
+                }];
+                assert!(q8_dflash2_mma_eligible(
+                    true,
+                    VerifyLayout::DFlash2,
+                    JointRouteMode::PaddedMvExt,
+                    JointDenseFfnRoute::SharedWeights,
+                    &windows,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn q8_dflash2_mma_route_leaves_unqualified_layouts_and_windows_unchanged() {
+        let window = |slot, start, rows| JointWindow {
+            slot: SlotId(slot),
+            start,
+            rows,
+        };
+        let one_lane = [window(3, 0, 8)];
+        for (admitted, layout, mode, dense_ffn) in [
+            (
+                false,
+                VerifyLayout::DFlash2,
+                JointRouteMode::PaddedMvExt,
+                JointDenseFfnRoute::SharedWeights,
+            ),
+            (
+                true,
+                VerifyLayout::JointMtp,
+                JointRouteMode::PaddedMvExt,
+                JointDenseFfnRoute::SharedWeights,
+            ),
+            (
+                true,
+                VerifyLayout::DFlash2,
+                JointRouteMode::Exact,
+                JointDenseFfnRoute::SharedWeights,
+            ),
+            (
+                true,
+                VerifyLayout::DFlash2,
+                JointRouteMode::PaddedMvExt,
+                JointDenseFfnRoute::SerialBuilder,
+            ),
+        ] {
+            assert!(!q8_dflash2_mma_eligible(
+                admitted, layout, mode, dense_ffn, &one_lane,
+            ));
+        }
+        let two_lanes = [window(3, 0, 4), window(1, 4, 4)];
+        let nine_rows = [window(3, 0, 9)];
+        let zero_rows = [window(3, 0, 0)];
+        for windows in [&two_lanes[..], &nine_rows[..], &zero_rows[..], &[][..]] {
+            assert!(!q8_dflash2_mma_eligible(
+                true,
+                VerifyLayout::DFlash2,
+                JointRouteMode::PaddedMvExt,
+                JointDenseFfnRoute::SharedWeights,
+                windows,
+            ));
+        }
+    }
 
     #[test]
     fn dflash2_moe_width_avoids_unverified_padding_expert_work() {

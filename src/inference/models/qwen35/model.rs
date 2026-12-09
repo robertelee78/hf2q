@@ -179,6 +179,8 @@ pub struct Qwen35Model {
     /// model's identity with [`Self::bind_ggml_routing_policy`] before the
     /// first forward.
     pub(crate) ggml_routing_policy: mlx_native::GgmlRoutingPolicy,
+    /// Native target header admission, frozen after validating the loaded config.
+    pub(super) q8_dflash2_mma_admitted: bool,
     /// The actual GGUF loading queue/residency set, retained across handoff.
     pub(super) weight_device: Option<MlxDevice>,
     /// Converted main experts, committed only after source-set retirement.
@@ -252,6 +254,7 @@ impl Qwen35Model {
             glp: None,
             kv_graft: None,
             ggml_routing_policy: mlx_native::ggml_routing_policy_from_environment(),
+            q8_dflash2_mma_admitted: false,
             weight_device: None,
             canonical_expert_storage_bytes: Default::default(),
             #[cfg(test)]
@@ -526,6 +529,13 @@ impl Qwen35Model {
         // row. Mirrors the Gemma path's terminal-side hygiene.
         progress.finish();
 
+        let q8_dflash2_mma_admitted =
+            super::routing_policy::qwen38_q8_dflash2_mma_admitted(gguf, &cfg);
+        tracing::info!(
+            q8_dflash2_mma_admitted,
+            "qwen35 native Q8 DFlash2 MMA admission"
+        );
+
         Ok(Self {
             cfg,
             layers,
@@ -540,6 +550,7 @@ impl Qwen35Model {
             glp: None,
             kv_graft: None,
             ggml_routing_policy: mlx_native::ggml_routing_policy_from_environment(),
+            q8_dflash2_mma_admitted,
             weight_device: Some(device),
             canonical_expert_storage_bytes: Default::default(),
             #[cfg(test)]

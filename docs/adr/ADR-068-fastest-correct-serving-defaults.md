@@ -402,6 +402,18 @@ not ordinary-serving timing. Prefer local existing artifacts; do not download or
 copy full weights. Any in-place remote probe needs its own bounded, isolated,
 owned-process/resource frame and must not restart or reconfigure production.
 
+**Qualified default:** native, uniformly Q8_0 dense Qwen3.8 targets use the
+existing eight-row column-invariant MMA verifier for one active lane, including
+cached turns. Admission checks the complete target-matrix inventory and loaded
+numeric geometry, not the filename or tokenizer. Multiple lanes, other storage
+classes, Exact mode and an explicit serial-FFN override keep their existing
+routes. This introduces no weight conversion, new tuning switch or change to
+sampling, thinking limits or cache retention.
+
+The performance claim is the total serving-route effect on the qualified local
+M5 Max/128-GiB configuration, including observed frequency and proposal dynamics.
+It is not a width-only, matched-clock shader or thinking-only rate claim.
+
 **Acceptance:** preserve actual Q8 identity and raw results, including unfavorable
 or incomplete observations. Quantify cycle cost and output productivity before
 choosing a correction; source hypotheses and synthetic costs are not attribution
