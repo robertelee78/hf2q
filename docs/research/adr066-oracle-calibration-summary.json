@@ -1,0 +1,1052 @@
+{
+  "authority": "executed oracle-only perturbation evidence for B6; not a freeze or Metal acceptance",
+  "bf16_unit": 0.00390625,
+  "independent_standin_review": "separate source review required",
+  "production_fallback": false,
+  "schema": "hf2q.adr066-oracle-calibration-summary.v1",
+  "seed": 660576,
+  "token_count": 8,
+  "variants": {
+    "dspark": {
+      "artifacts": {
+        "checkpoint/config.json": {
+          "bytes": 2827,
+          "sha256": "c7b3595195acb65661e0268d8e6f669c89ae53d28fce5eff6319f559864d331e"
+        },
+        "checkpoint/model-00001-of-00014.safetensors": {
+          "bytes": 131200,
+          "sha256": "90155b1470790166195e39b714f04961302dbc64fd7e2b1b48897cfd3322e4df"
+        },
+        "checkpoint/model-00002-of-00014.safetensors": {
+          "bytes": 23261496,
+          "sha256": "d23391557d07df5f887306d442d30fbe4927f68cbc0e223e6111be0ce8ca1068"
+        },
+        "checkpoint/model-00003-of-00014.safetensors": {
+          "bytes": 23942968,
+          "sha256": "29fdb07ed38b43c6a12e4d9f027c219cef241f004bd94aa7cd02563ab8bf3d76"
+        },
+        "checkpoint/model-00004-of-00014.safetensors": {
+          "bytes": 26082304,
+          "sha256": "79d1ca1b21e5d10db22f3e05011ae2662ee4cf60808c586a1b9d2d93a8370b6d"
+        },
+        "checkpoint/model-00005-of-00014.safetensors": {
+          "bytes": 23261496,
+          "sha256": "86aa8fd5cc789584a097a868df6e13d772973d2e7721f8aacbe3c78e0f21789d"
+        },
+        "checkpoint/model-00006-of-00014.safetensors": {
+          "bytes": 23852208,
+          "sha256": "73f332feef8bc1e3b71aae3fea4da8c3ab80f1a1389b15a607bd8140c56132fb"
+        },
+        "checkpoint/model-00007-of-00014.safetensors": {
+          "bytes": 25715080,
+          "sha256": "80c572eecd0f29b1bebf453ceaefd89ac2e0e8f94d0936bdececf71ac47b0875"
+        },
+        "checkpoint/model-00008-of-00014.safetensors": {
+          "bytes": 23852208,
+          "sha256": "12656e0c58eb79eedb17ec720d74e5680b4a53e14ba07aafbe1b0e509e48faaf"
+        },
+        "checkpoint/model-00009-of-00014.safetensors": {
+          "bytes": 23852208,
+          "sha256": "5da46b59e3a7c2e6131ded9d4893d7adb9010ce6c41119e90acd9a06dcb9a608"
+        },
+        "checkpoint/model-00010-of-00014.safetensors": {
+          "bytes": 2168,
+          "sha256": "a280b0502ff87f1cadb6c74a348e6c9cc07192396478770abf6fd473a0b856cb"
+        },
+        "checkpoint/model-00011-of-00014.safetensors": {
+          "bytes": 131200,
+          "sha256": "a16fa076479c6130bc5ec96c28fb99721f161f305cd0c4780c7d8fa8bff7c3ad"
+        },
+        "checkpoint/model-00012-of-00014.safetensors": {
+          "bytes": 19705760,
+          "sha256": "309c4fd4c631c8a916cbf2195f2ce1e0186960db4ca3bcf3ca4999a5a2f46607"
+        },
+        "checkpoint/model-00013-of-00014.safetensors": {
+          "bytes": 16554600,
+          "sha256": "d81ca9cc8b0249e9d0ec4964fe6d80e78c49ffbc5d26c1c366f3fea7490e4985"
+        },
+        "checkpoint/model-00014-of-00014.safetensors": {
+          "bytes": 16567360,
+          "sha256": "02e46edbec4d27b8dfc1554e6d33132e192b22e3e58a42167420a220f9f9090e"
+        },
+        "checkpoint/model.safetensors.index.json": {
+          "bytes": 109058,
+          "sha256": "20162c20b7de121db57726d2e3b65810948562f464ef8c99b749f05c24138ab4"
+        },
+        "checkpoint/oracle_model_args.json": {
+          "bytes": 1906,
+          "sha256": "889a443993a769cba8fa318ba05b3c717ee840ab1d1bd5f0f4ee7485a7f8ae78"
+        },
+        "kernel-calls.json": {
+          "bytes": 1526904,
+          "sha256": "36b289fcea44bb09c97c08444e8173e3c58304a4b486f59c3f1d63682a024993"
+        },
+        "manifest.json": {
+          "bytes": 8593,
+          "sha256": "1d3f30f5ef480902080c11e9d8a125bf054e2febe019ceb7fec9a180b139edff"
+        },
+        "oracle.safetensors": {
+          "bytes": 63438028,
+          "sha256": "b09896fbdfdd57618acd0409ee56e158dc9cc79d551cb30b32d8fdeb64c6734c"
+        },
+        "tensor-inventory.json": {
+          "bytes": 4177964,
+          "sha256": "3631bb0eefdc16bd3450993ea3e279e55b84a59fa1299e0c74832bbd9b1f029d"
+        }
+      },
+      "calibration_sha256": "67fff62ddec57f668b3bd027cb382b838f4288e172df19ba0c9366a0cbd9cb64",
+      "candidate_excluded_reachable_positions": 24,
+      "changed_decision_elements": 48,
+      "changed_discrete_tensors": {
+        "position.00001.dspark.ids": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00001.module.mtp.0.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00001.module.mtp.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 4,
+          "equal": false
+        },
+        "position.00002.dspark.ids": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00002.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00002.module.mtp.0.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00002.module.mtp.1.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 3,
+          "equal": false
+        },
+        "position.00002.module.mtp.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 4,
+          "equal": false
+        },
+        "position.00003.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00003.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00003.module.mtp.1.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00004.module.mtp.0.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00004.module.mtp.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 3,
+          "equal": false
+        },
+        "position.00005.dspark.ids": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00005.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00005.module.mtp.0.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 3,
+          "equal": false
+        },
+        "position.00005.module.mtp.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00006.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00006.module.mtp.0.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00006.module.mtp.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00007.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00007.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 3,
+          "equal": false
+        },
+        "position.00007.module.mtp.0.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 4,
+          "equal": false
+        },
+        "position.00007.module.mtp.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        }
+      },
+      "changed_encoded_bytes": 1624512,
+      "environment": {
+        "dependencies": {
+          "Pillow": "13.0.0",
+          "numpy": "2.5.5",
+          "safetensors": "0.8.0",
+          "sympy": "1.14.0",
+          "torch": "2.15.0"
+        },
+        "deterministic_algorithms": true,
+        "device": "cpu",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.18",
+        "threads": 1
+      },
+      "f32_for_bf16_deviations": [],
+      "implementation": {
+        "adr066_oracle/checkpoint.py": "e223ed7c2ad41622d02954cf8e3639de61badc2f7d7250cba166e7cd5c1e5120",
+        "adr066_oracle/evidence.py": "695349671fada388751fcf917ec6bb9996dc69b441425c93245e9afd9972e666",
+        "adr066_oracle/kernels.py": "46e52cec20a566d2f312475c81eccf44758e2eb6ad0e98d41923060bb2d78df3",
+        "adr066_oracle/reference.py": "3ed8f7244ed87012d99833d43a8fc5c31a803a5a45ff9e5198dc50141d75d377",
+        "adr066_oracle/runner.py": "385035afe2fc7196ad123332567c6153724d49dd8d896dcc1d44ff58ece03892",
+        "adr066_synthetic_oracle.py": "edce0c89db7687e8d5c72af6e7d77ad55b19cdb797834969f86d6fe3ff7b4e70"
+      },
+      "observed_envelope": {
+        "max_bf16_rounding_units": 129.84120667942838,
+        "max_per_position_kl": 0.016202585318770717,
+        "min_top1_agreement": 0.8636363636363636
+      },
+      "per_position": [
+        {
+          "kl": 0.0,
+          "row": 0,
+          "tensor": "position.00000.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.016202585318770717,
+          "row": 0,
+          "tensor": "position.00001.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.005760153694424094,
+          "row": 1,
+          "tensor": "position.00001.dspark.logits",
+          "top1_agrees": false
+        },
+        {
+          "kl": 0.000459730554207415,
+          "row": 0,
+          "tensor": "position.00001.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.009245391738608416,
+          "row": 0,
+          "tensor": "position.00002.dspark.logits",
+          "top1_agrees": false
+        },
+        {
+          "kl": 0.010262494381462504,
+          "row": 1,
+          "tensor": "position.00002.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.00041433435715624125,
+          "row": 0,
+          "tensor": "position.00002.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005589814559805437,
+          "row": 0,
+          "tensor": "position.00003.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0034005779146793315,
+          "row": 1,
+          "tensor": "position.00003.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.00042445186106742283,
+          "row": 0,
+          "tensor": "position.00003.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.003988518748338476,
+          "row": 0,
+          "tensor": "position.00004.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0008803388541182416,
+          "row": 1,
+          "tensor": "position.00004.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0004722376333877818,
+          "row": 0,
+          "tensor": "position.00004.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.003782283660932164,
+          "row": 0,
+          "tensor": "position.00005.dspark.logits",
+          "top1_agrees": false
+        },
+        {
+          "kl": 0.002748541885585498,
+          "row": 1,
+          "tensor": "position.00005.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0003404679912931587,
+          "row": 0,
+          "tensor": "position.00005.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.003651006661736968,
+          "row": 0,
+          "tensor": "position.00006.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005825243250986215,
+          "row": 1,
+          "tensor": "position.00006.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0006908748182224977,
+          "row": 0,
+          "tensor": "position.00006.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005080152548649053,
+          "row": 0,
+          "tensor": "position.00007.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.003690418230062109,
+          "row": 1,
+          "tensor": "position.00007.dspark.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005817745162309297,
+          "row": 0,
+          "tensor": "position.00007.logits",
+          "top1_agrees": true
+        }
+      ],
+      "recipe_sha256": "ff38c363be0f7714b4a19d6c5189ab070e0e4200ba6f11172c98c86def4a4668",
+      "required_semantic_complete": true,
+      "rounding_boundaries": [
+        {
+          "count": 24,
+          "operation": "aten.mean.dim",
+          "source": "model.py:1269"
+        },
+        {
+          "count": 341,
+          "operation": "aten.copy_.default",
+          "source": "model.py:405"
+        },
+        {
+          "count": 38,
+          "operation": "aten.mul.Tensor",
+          "source": "model.py:556"
+        },
+        {
+          "count": 38,
+          "operation": "aten.mul.Tensor",
+          "source": "model.py:558"
+        },
+        {
+          "count": 38,
+          "operation": "aten.sum.dim_IntList",
+          "source": "model.py:558"
+        }
+      ],
+      "source": {
+        "files": {
+          "config.json": {
+            "bytes": 1982,
+            "git_blob_sha1": "7a915cc69e21abbc6d7fb939cef5d09c72aa0d24",
+            "sha256": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
+          },
+          "convert.py": {
+            "bytes": 9458,
+            "git_blob_sha1": "61bd2943648920ce599c4c86dc9bf6316e152fe8",
+            "sha256": "035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76"
+          },
+          "engram.py": {
+            "bytes": 8138,
+            "git_blob_sha1": "a36bc6c6b8cbf2d3dbac850863c23b55a7ecb5c7",
+            "sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
+          },
+          "image_processor.py": {
+            "bytes": 7699,
+            "git_blob_sha1": "a50311ece615b72be2c9d4b649a05619c27681e7",
+            "sha256": "482759e3bcc4e9bb5ee582b244cc563f5d0e163d8b48dda91ebb7106e62f9272"
+          },
+          "kernel.py": {
+            "bytes": 23790,
+            "git_blob_sha1": "6fa7bd5aafbe1bc62887080963cc9fdd838d89f5",
+            "sha256": "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"
+          },
+          "model.py": {
+            "bytes": 61669,
+            "git_blob_sha1": "46cc8310bb64852f3c36c9cc5dd13d47acabf6ee",
+            "sha256": "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"
+          },
+          "vision.py": {
+            "bytes": 4457,
+            "git_blob_sha1": "77af0bdef9f4649edebac2876cd1df50a147ce98",
+            "sha256": "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c"
+          }
+        },
+        "inventory_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+        "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518"
+      },
+      "tensor_count": 16044,
+      "topology_accounting": {
+        "aligned_compatible_tensors": 15702,
+        "baseline_only": 342,
+        "baseline_tensors": 16044,
+        "conditional_policy": "only source-labelled routed-expert kernel diagnostics may be branch-dependent",
+        "incompatible_pairs": 0,
+        "perturbed_only": 270,
+        "perturbed_tensors": 15972
+      },
+      "two_isolated_runs_bit_identical": true
+    },
+    "main": {
+      "artifacts": {
+        "checkpoint/config.json": {
+          "bytes": 2769,
+          "sha256": "d32ebcba5054192e657701b04cc5d896df311ecd285ecd9861b4abce9afec980"
+        },
+        "checkpoint/model-00001-of-00011.safetensors": {
+          "bytes": 131200,
+          "sha256": "90155b1470790166195e39b714f04961302dbc64fd7e2b1b48897cfd3322e4df"
+        },
+        "checkpoint/model-00002-of-00011.safetensors": {
+          "bytes": 23261496,
+          "sha256": "d23391557d07df5f887306d442d30fbe4927f68cbc0e223e6111be0ce8ca1068"
+        },
+        "checkpoint/model-00003-of-00011.safetensors": {
+          "bytes": 23942968,
+          "sha256": "29fdb07ed38b43c6a12e4d9f027c219cef241f004bd94aa7cd02563ab8bf3d76"
+        },
+        "checkpoint/model-00004-of-00011.safetensors": {
+          "bytes": 26082304,
+          "sha256": "79d1ca1b21e5d10db22f3e05011ae2662ee4cf60808c586a1b9d2d93a8370b6d"
+        },
+        "checkpoint/model-00005-of-00011.safetensors": {
+          "bytes": 23261496,
+          "sha256": "86aa8fd5cc789584a097a868df6e13d772973d2e7721f8aacbe3c78e0f21789d"
+        },
+        "checkpoint/model-00006-of-00011.safetensors": {
+          "bytes": 23852208,
+          "sha256": "73f332feef8bc1e3b71aae3fea4da8c3ab80f1a1389b15a607bd8140c56132fb"
+        },
+        "checkpoint/model-00007-of-00011.safetensors": {
+          "bytes": 25715080,
+          "sha256": "80c572eecd0f29b1bebf453ceaefd89ac2e0e8f94d0936bdececf71ac47b0875"
+        },
+        "checkpoint/model-00008-of-00011.safetensors": {
+          "bytes": 23852208,
+          "sha256": "12656e0c58eb79eedb17ec720d74e5680b4a53e14ba07aafbe1b0e509e48faaf"
+        },
+        "checkpoint/model-00009-of-00011.safetensors": {
+          "bytes": 23852208,
+          "sha256": "5da46b59e3a7c2e6131ded9d4893d7adb9010ce6c41119e90acd9a06dcb9a608"
+        },
+        "checkpoint/model-00010-of-00011.safetensors": {
+          "bytes": 2168,
+          "sha256": "a280b0502ff87f1cadb6c74a348e6c9cc07192396478770abf6fd473a0b856cb"
+        },
+        "checkpoint/model-00011-of-00011.safetensors": {
+          "bytes": 131200,
+          "sha256": "a16fa076479c6130bc5ec96c28fb99721f161f305cd0c4780c7d8fa8bff7c3ad"
+        },
+        "checkpoint/model.safetensors.index.json": {
+          "bytes": 89554,
+          "sha256": "086438778d93487e8f8cd41f283c6b2645e3f5a929d4b0061188a3c9b52e4d13"
+        },
+        "checkpoint/oracle_model_args.json": {
+          "bytes": 1862,
+          "sha256": "4aa1c684be9d4cb28ec4a50e95cf0961bf79487fad2c0f380160400ab388628e"
+        },
+        "kernel-calls.json": {
+          "bytes": 1222938,
+          "sha256": "f6c2231ae2e89d13ddfa3fdb5899225015467be4e5f740d3eaedd14c05de4294"
+        },
+        "manifest.json": {
+          "bytes": 8325,
+          "sha256": "ead2734acea37296cdf6d676370f1a447722b97b76110533a834d26bd8d7e7fa"
+        },
+        "oracle.safetensors": {
+          "bytes": 41390596,
+          "sha256": "778dfe7eb7c9af4875c3b1da5bfe5b8438e1bfbf0b8419996506b954523dc55d"
+        },
+        "tensor-inventory.json": {
+          "bytes": 3303754,
+          "sha256": "63f779d9ce81ad201a9bb9f4a5808787ee238ec06a2e27a17c62e3cf481d5519"
+        }
+      },
+      "calibration_sha256": "8fb9d56c42f1b87c97a4719f561433297f3eb49873fc4edcc5bdaaf2cb4af3af",
+      "candidate_excluded_reachable_positions": 24,
+      "changed_decision_elements": 14,
+      "changed_discrete_tensors": {
+        "position.00002.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00003.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00003.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00005.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00006.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00007.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00007.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 3,
+          "equal": false
+        }
+      },
+      "changed_encoded_bytes": 897790,
+      "environment": {
+        "dependencies": {
+          "Pillow": "13.0.0",
+          "numpy": "2.5.5",
+          "safetensors": "0.8.0",
+          "sympy": "1.14.0",
+          "torch": "2.15.0"
+        },
+        "deterministic_algorithms": true,
+        "device": "cpu",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.18",
+        "threads": 1
+      },
+      "f32_for_bf16_deviations": [],
+      "implementation": {
+        "adr066_oracle/checkpoint.py": "e223ed7c2ad41622d02954cf8e3639de61badc2f7d7250cba166e7cd5c1e5120",
+        "adr066_oracle/evidence.py": "695349671fada388751fcf917ec6bb9996dc69b441425c93245e9afd9972e666",
+        "adr066_oracle/kernels.py": "46e52cec20a566d2f312475c81eccf44758e2eb6ad0e98d41923060bb2d78df3",
+        "adr066_oracle/reference.py": "3ed8f7244ed87012d99833d43a8fc5c31a803a5a45ff9e5198dc50141d75d377",
+        "adr066_oracle/runner.py": "385035afe2fc7196ad123332567c6153724d49dd8d896dcc1d44ff58ece03892",
+        "adr066_synthetic_oracle.py": "edce0c89db7687e8d5c72af6e7d77ad55b19cdb797834969f86d6fe3ff7b4e70"
+      },
+      "observed_envelope": {
+        "max_bf16_rounding_units": 117.38862109664093,
+        "max_per_position_kl": 0.0006908748182224977,
+        "min_top1_agreement": 1.0
+      },
+      "per_position": [
+        {
+          "kl": 0.0,
+          "row": 0,
+          "tensor": "position.00000.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.000459730554207415,
+          "row": 0,
+          "tensor": "position.00001.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.00041433435715624125,
+          "row": 0,
+          "tensor": "position.00002.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.00042445186106742283,
+          "row": 0,
+          "tensor": "position.00003.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0004722376333877818,
+          "row": 0,
+          "tensor": "position.00004.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0003404679912931587,
+          "row": 0,
+          "tensor": "position.00005.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0006908748182224977,
+          "row": 0,
+          "tensor": "position.00006.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005817745162309297,
+          "row": 0,
+          "tensor": "position.00007.logits",
+          "top1_agrees": true
+        }
+      ],
+      "recipe_sha256": "ff38c363be0f7714b4a19d6c5189ab070e0e4200ba6f11172c98c86def4a4668",
+      "required_semantic_complete": true,
+      "rounding_boundaries": [
+        {
+          "count": 254,
+          "operation": "aten.copy_.default",
+          "source": "model.py:405"
+        },
+        {
+          "count": 38,
+          "operation": "aten.mul.Tensor",
+          "source": "model.py:556"
+        },
+        {
+          "count": 38,
+          "operation": "aten.mul.Tensor",
+          "source": "model.py:558"
+        },
+        {
+          "count": 38,
+          "operation": "aten.sum.dim_IntList",
+          "source": "model.py:558"
+        }
+      ],
+      "source": {
+        "files": {
+          "config.json": {
+            "bytes": 1982,
+            "git_blob_sha1": "7a915cc69e21abbc6d7fb939cef5d09c72aa0d24",
+            "sha256": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
+          },
+          "convert.py": {
+            "bytes": 9458,
+            "git_blob_sha1": "61bd2943648920ce599c4c86dc9bf6316e152fe8",
+            "sha256": "035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76"
+          },
+          "engram.py": {
+            "bytes": 8138,
+            "git_blob_sha1": "a36bc6c6b8cbf2d3dbac850863c23b55a7ecb5c7",
+            "sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
+          },
+          "image_processor.py": {
+            "bytes": 7699,
+            "git_blob_sha1": "a50311ece615b72be2c9d4b649a05619c27681e7",
+            "sha256": "482759e3bcc4e9bb5ee582b244cc563f5d0e163d8b48dda91ebb7106e62f9272"
+          },
+          "kernel.py": {
+            "bytes": 23790,
+            "git_blob_sha1": "6fa7bd5aafbe1bc62887080963cc9fdd838d89f5",
+            "sha256": "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"
+          },
+          "model.py": {
+            "bytes": 61669,
+            "git_blob_sha1": "46cc8310bb64852f3c36c9cc5dd13d47acabf6ee",
+            "sha256": "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"
+          },
+          "vision.py": {
+            "bytes": 4457,
+            "git_blob_sha1": "77af0bdef9f4649edebac2876cd1df50a147ce98",
+            "sha256": "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c"
+          }
+        },
+        "inventory_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+        "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518"
+      },
+      "tensor_count": 12627,
+      "topology_accounting": {
+        "aligned_compatible_tensors": 12591,
+        "baseline_only": 36,
+        "baseline_tensors": 12627,
+        "conditional_policy": "only source-labelled routed-expert kernel diagnostics may be branch-dependent",
+        "incompatible_pairs": 0,
+        "perturbed_only": 36,
+        "perturbed_tensors": 12627
+      },
+      "two_isolated_runs_bit_identical": true
+    },
+    "vision": {
+      "artifacts": {
+        "checkpoint/config.json": {
+          "bytes": 2769,
+          "sha256": "68c1762ef7b92a882fe7c5ed03ba4003ec26ab4e9fd87ac7b7756dbab3d2448b"
+        },
+        "checkpoint/model-00001-of-00016.safetensors": {
+          "bytes": 2168,
+          "sha256": "8908b8d21643968e1d8bf49503f3f68537d99b6e8e3802469eb837fe4f7c47a3"
+        },
+        "checkpoint/model-00002-of-00016.safetensors": {
+          "bytes": 2168,
+          "sha256": "5d43eb2979fd855b3e7cd79c0f9aceb5d3b42e60fd72e6bd206bdc6484162514"
+        },
+        "checkpoint/model-00003-of-00016.safetensors": {
+          "bytes": 2168,
+          "sha256": "de18bd8535989bfe508f084ca84f4e601981edef7ee663960015644d1cacd24e"
+        },
+        "checkpoint/model-00004-of-00016.safetensors": {
+          "bytes": 131200,
+          "sha256": "90155b1470790166195e39b714f04961302dbc64fd7e2b1b48897cfd3322e4df"
+        },
+        "checkpoint/model-00005-of-00016.safetensors": {
+          "bytes": 23261672,
+          "sha256": "731121ad44a49521000bd899d4c9b5198de538920fd5a4c5f94b59e6e2e62e74"
+        },
+        "checkpoint/model-00006-of-00016.safetensors": {
+          "bytes": 23943144,
+          "sha256": "127b4b231ef478714baba957c89df464a442a00b52cfa0c5d7facaebe101661c"
+        },
+        "checkpoint/model-00007-of-00016.safetensors": {
+          "bytes": 26082480,
+          "sha256": "a9914417791f60a378a154f6d3066c49844adbae712e10807a7638b630af2624"
+        },
+        "checkpoint/model-00008-of-00016.safetensors": {
+          "bytes": 23261672,
+          "sha256": "40427374ebe4ebcb046d8446d15ad2b6c2b341704533de324aef88c75d286f4d"
+        },
+        "checkpoint/model-00009-of-00016.safetensors": {
+          "bytes": 23852384,
+          "sha256": "040f2c6ca7c79c1184fcc6bace2fb83bd03724952b3cdd951a9161bf868bed65"
+        },
+        "checkpoint/model-00010-of-00016.safetensors": {
+          "bytes": 25715256,
+          "sha256": "c3112903fca82e7167dafc13ff8dc3046f49c5ef6eaf0c6cb05c648daa429e08"
+        },
+        "checkpoint/model-00011-of-00016.safetensors": {
+          "bytes": 23852384,
+          "sha256": "803648d3e1f0d1d889c7158b0c2da078cc3aa00fee7098a2323f2d056cc0a286"
+        },
+        "checkpoint/model-00012-of-00016.safetensors": {
+          "bytes": 23852384,
+          "sha256": "0644e41c5a014cffbb9d265fcbd4029426108a1bb4f3a9c41a909f7706df86fb"
+        },
+        "checkpoint/model-00013-of-00016.safetensors": {
+          "bytes": 2168,
+          "sha256": "a280b0502ff87f1cadb6c74a348e6c9cc07192396478770abf6fd473a0b856cb"
+        },
+        "checkpoint/model-00014-of-00016.safetensors": {
+          "bytes": 131200,
+          "sha256": "a16fa076479c6130bc5ec96c28fb99721f161f305cd0c4780c7d8fa8bff7c3ad"
+        },
+        "checkpoint/model-00015-of-00016.safetensors": {
+          "bytes": 85984,
+          "sha256": "45586ec9590c190720e42dfe8bba0bca2e2573349cd47b6a9d51c3180e29882b"
+        },
+        "checkpoint/model-00016-of-00016.safetensors": {
+          "bytes": 2625936,
+          "sha256": "71df4949941c043f2050ba067896ef0213e2087a8f0e74f4821397ca015b8c8f"
+        },
+        "checkpoint/model.safetensors.index.json": {
+          "bytes": 91633,
+          "sha256": "394d6519fb4d62b62a3545e1697f28740da7ba341ced4e6da2504b19a1a92069"
+        },
+        "checkpoint/oracle_model_args.json": {
+          "bytes": 1862,
+          "sha256": "1f163259c37c4abc6ed8d72f544a859b284addd3bda68a6df1242f09bd82e325"
+        },
+        "kernel-calls.json": {
+          "bytes": 1240316,
+          "sha256": "6024eca54db8ba719fc7c0608085e0d3402fae967af14329cc9edb1de750b173"
+        },
+        "manifest.json": {
+          "bytes": 8832,
+          "sha256": "982cb391aea6420cd0824bf5ef25a358c39c79177ffc063dffdc9db5f3f186b5"
+        },
+        "oracle.safetensors": {
+          "bytes": 41411184,
+          "sha256": "d29c2eb2eb5fe952a1335ea7dc8f66aa6aac495d0483c0fd0ff3e886141983ec"
+        },
+        "tensor-inventory.json": {
+          "bytes": 3319443,
+          "sha256": "4aa3efd1db30819c8047c6c673aea401a0e994f3c33f9148563b8c0eb9909183"
+        }
+      },
+      "calibration_sha256": "59d4cd226d54d1483373eaf3c72d1802d63fa68f1b9a6813b3f80874b805b9ef",
+      "candidate_excluded_reachable_positions": 24,
+      "changed_decision_elements": 28,
+      "changed_discrete_tensors": {
+        "position.00001.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 3,
+          "equal": false
+        },
+        "position.00002.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00003.module.layers.4.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00003.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00004.greedy_ids": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00004.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00004.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00004.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00005.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00006.module.layers.4.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00006.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00007.module.layers.2.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00007.module.layers.5.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        },
+        "position.00007.module.layers.6.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 1,
+          "equal": false
+        },
+        "position.00007.module.layers.7.ffn.gate.call.0000.outputs.1": {
+          "different_elements": 2,
+          "equal": false
+        }
+      },
+      "changed_encoded_bytes": 920418,
+      "environment": {
+        "dependencies": {
+          "Pillow": "13.0.0",
+          "numpy": "2.5.5",
+          "safetensors": "0.8.0",
+          "sympy": "1.14.0",
+          "torch": "2.15.0"
+        },
+        "deterministic_algorithms": true,
+        "device": "cpu",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.18",
+        "threads": 1
+      },
+      "f32_for_bf16_deviations": [],
+      "implementation": {
+        "adr066_oracle/checkpoint.py": "e223ed7c2ad41622d02954cf8e3639de61badc2f7d7250cba166e7cd5c1e5120",
+        "adr066_oracle/evidence.py": "695349671fada388751fcf917ec6bb9996dc69b441425c93245e9afd9972e666",
+        "adr066_oracle/kernels.py": "46e52cec20a566d2f312475c81eccf44758e2eb6ad0e98d41923060bb2d78df3",
+        "adr066_oracle/reference.py": "3ed8f7244ed87012d99833d43a8fc5c31a803a5a45ff9e5198dc50141d75d377",
+        "adr066_oracle/runner.py": "385035afe2fc7196ad123332567c6153724d49dd8d896dcc1d44ff58ece03892",
+        "adr066_synthetic_oracle.py": "edce0c89db7687e8d5c72af6e7d77ad55b19cdb797834969f86d6fe3ff7b4e70"
+      },
+      "observed_envelope": {
+        "max_bf16_rounding_units": 90.94934099696155,
+        "max_per_position_kl": 0.0007342192673533182,
+        "min_top1_agreement": 0.875
+      },
+      "per_position": [
+        {
+          "kl": 0.0,
+          "row": 0,
+          "tensor": "position.00000.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0007342192673533182,
+          "row": 0,
+          "tensor": "position.00001.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.00044263920335407326,
+          "row": 0,
+          "tensor": "position.00002.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005735366083407297,
+          "row": 0,
+          "tensor": "position.00003.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005211296246532084,
+          "row": 0,
+          "tensor": "position.00004.logits",
+          "top1_agrees": false
+        },
+        {
+          "kl": 0.0003423769034717641,
+          "row": 0,
+          "tensor": "position.00005.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0003939787051865035,
+          "row": 0,
+          "tensor": "position.00006.logits",
+          "top1_agrees": true
+        },
+        {
+          "kl": 0.0005896308564432616,
+          "row": 0,
+          "tensor": "position.00007.logits",
+          "top1_agrees": true
+        }
+      ],
+      "recipe_sha256": "ff38c363be0f7714b4a19d6c5189ab070e0e4200ba6f11172c98c86def4a4668",
+      "required_semantic_complete": true,
+      "rounding_boundaries": [
+        {
+          "count": 254,
+          "operation": "aten.copy_.default",
+          "source": "model.py:405"
+        },
+        {
+          "count": 38,
+          "operation": "aten.mul.Tensor",
+          "source": "model.py:556"
+        },
+        {
+          "count": 38,
+          "operation": "aten.mul.Tensor",
+          "source": "model.py:558"
+        },
+        {
+          "count": 38,
+          "operation": "aten.sum.dim_IntList",
+          "source": "model.py:558"
+        },
+        {
+          "count": 1,
+          "operation": "aten.gelu.default",
+          "source": "vision.py:119"
+        },
+        {
+          "count": 1,
+          "operation": "aten.mul.Tensor",
+          "source": "vision.py:71"
+        },
+        {
+          "count": 1,
+          "operation": "aten.silu.default",
+          "source": "vision.py:71"
+        },
+        {
+          "count": 1,
+          "operation": "aten.add.Tensor",
+          "source": "vision.py:83"
+        },
+        {
+          "count": 1,
+          "operation": "aten.add.Tensor",
+          "source": "vision.py:84"
+        }
+      ],
+      "source": {
+        "files": {
+          "config.json": {
+            "bytes": 1982,
+            "git_blob_sha1": "7a915cc69e21abbc6d7fb939cef5d09c72aa0d24",
+            "sha256": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
+          },
+          "convert.py": {
+            "bytes": 9458,
+            "git_blob_sha1": "61bd2943648920ce599c4c86dc9bf6316e152fe8",
+            "sha256": "035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76"
+          },
+          "engram.py": {
+            "bytes": 8138,
+            "git_blob_sha1": "a36bc6c6b8cbf2d3dbac850863c23b55a7ecb5c7",
+            "sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
+          },
+          "image_processor.py": {
+            "bytes": 7699,
+            "git_blob_sha1": "a50311ece615b72be2c9d4b649a05619c27681e7",
+            "sha256": "482759e3bcc4e9bb5ee582b244cc563f5d0e163d8b48dda91ebb7106e62f9272"
+          },
+          "kernel.py": {
+            "bytes": 23790,
+            "git_blob_sha1": "6fa7bd5aafbe1bc62887080963cc9fdd838d89f5",
+            "sha256": "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"
+          },
+          "model.py": {
+            "bytes": 61669,
+            "git_blob_sha1": "46cc8310bb64852f3c36c9cc5dd13d47acabf6ee",
+            "sha256": "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"
+          },
+          "vision.py": {
+            "bytes": 4457,
+            "git_blob_sha1": "77af0bdef9f4649edebac2876cd1df50a147ce98",
+            "sha256": "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c"
+          }
+        },
+        "inventory_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+        "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518"
+      },
+      "tensor_count": 12702,
+      "topology_accounting": {
+        "aligned_compatible_tensors": 12648,
+        "baseline_only": 54,
+        "baseline_tensors": 12702,
+        "conditional_policy": "only source-labelled routed-expert kernel diagnostics may be branch-dependent",
+        "incompatible_pairs": 0,
+        "perturbed_only": 54,
+        "perturbed_tensors": 12702
+      },
+      "two_isolated_runs_bit_identical": true
+    }
+  }
+}

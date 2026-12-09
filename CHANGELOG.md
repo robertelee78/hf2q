@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A developer-only V4.1 CPU oracle runs the pinned official graph on reproducible synthetic main, DSpark and vision fixtures, retaining reduction-order calibration and every observed decision disagreement without qualifying serving or freezing numerical tolerances.
 - Experimental DeepSeek-V4.1 base-text conversion preserves its source configuration, Engram metadata and companion-exclusion counts without enabling a 0731 runtime fallback.
 - Test-only C2 acquisition registers request/native/selector obligations independently of lower hooks, derives exact extents before capture, and streams bounded strict Q1 stores. Typed cancellation, original saved-checkpoint rows, complete arm bundles, classification and input authority retain custody. Overlapping cache/anchor/state and prefix-observation RAM is bounded separately from disk payload. No inference default changes or real-model matrix/release qualification are claimed.
 - Offline C2 registration and complete-shard numeric review consume the compiled case/artifact catalog, reconcile required native/state/input/checkpoint evidence and preserve O1 sensitivity controls. Ordered before/after semantic digests bind every peer slot across restore. These tools do not admit model work or attest native-root, quality, performance or release qualification.
