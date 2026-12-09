@@ -47,6 +47,10 @@ and `encoding/test_encoding.py` at revision
 `08c8657f02291e11b6f6b63e0e16014f8e748518`:
 https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518
 
+The developer-only CPU oracle's six numerical kernel stand-ins in
+`scripts/adr066_oracle/kernels.py` are derived from `inference/kernel.py`
+at the same pinned revision and are covered by the following MIT notice.
+
 The upstream code and fixtures are distributed under the MIT License:
 
 ```

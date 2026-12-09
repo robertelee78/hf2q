@@ -1,0 +1,10 @@
+{
+  "schema": "hf2q.adr066-oracle-recipe.v1",
+  "seed": 660576,
+  "source_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+  "purpose": "Developer-only numerical oracle, never a production fallback",
+  "tokens": [0, 5, 7, 5, 11, 7, 13, 17, 19, 5, 23, 7, 29, 31, 5, 11],
+  "token_map": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
+  "vision": {"width": 4, "height": 4, "channels": 3, "byte_formula": "(index * 37 + 11) % 256"},
+  "artifact_policy": "Generate checkpoints, states, complete traces and numerical receipts outside the checkout. Commit only this recipe, generator, compact evidence and provenance."
+}
