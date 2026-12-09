@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native V4.1 tokenization distinguishes encoder-inserted controls from literal user and tool text without changing 0731 tokenization.
 - A developer-only V4.1 CPU oracle runs the pinned official graph on reproducible synthetic main, DSpark and vision fixtures, retaining reduction-order calibration and every observed decision disagreement without qualifying serving or freezing numerical tolerances.
 - Experimental DeepSeek-V4.1 base-text conversion preserves its source configuration, Engram metadata and companion-exclusion counts without enabling a 0731 runtime fallback.
 - Test-only C2 acquisition registers request/native/selector obligations independently of lower hooks, derives exact extents before capture, and streams bounded strict Q1 stores. Typed cancellation, original saved-checkpoint rows, complete arm bundles, classification and input authority retain custody. Overlapping cache/anchor/state and prefix-observation RAM is bounded separately from disk payload. No inference default changes or real-model matrix/release qualification are claimed.

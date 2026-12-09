@@ -9,6 +9,7 @@ mod parser;
 mod preprocess;
 #[cfg(test)]
 mod tests;
+mod tokenizer;
 mod types;
 
 pub use parser::{
@@ -16,6 +17,7 @@ pub use parser::{
     ParsedToolCallFunction,
 };
 pub use preprocess::{merge_tool_messages, parse_tagged_text};
+pub use tokenizer::V41PromptTokenizer;
 pub use types::{
     ConversationCase, EncodedPrompt, Message, OrderedValue, ReasoningEffort, ThinkingMode,
     ToolCall, ToolCallFunction, ToolDefinition,
@@ -36,7 +38,19 @@ pub const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 pub const CALLS_START: &str = "<｜DSML｜ calls>";
 pub const CALLS_END: &str = "</｜DSML｜ calls>";
 
-const TOOLS_HEAD: &str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+// Each DSML fragment below is inserted explicitly; schema/name/value text is always plain.
+const TOOLS_HEAD_PARTS: &[&str] = &[
+    "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<",
+    " calls>\" block like the following:\n\n<",
+    " calls>\n<",
+    " invoke name=\"$TOOL_NAME\">\n<",
+    " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</",
+    " parameter>\n...\n</",
+    " invoke>\n<",
+    " invoke name=\"$TOOL_NAME2\">\n...\n</",
+    " invoke>\n</",
+    " calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ",
+];
 const TOOLS_FOOT: &str = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +59,8 @@ pub enum EncodingError {
     Invalid(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("DeepSeek-V4.1 tokenization failed: {0}")]
+    Tokenization(String),
 }
 pub(super) fn invalid(detail: impl Into<String>) -> EncodingError {
     EncodingError::Invalid(detail.into())
@@ -79,7 +95,7 @@ pub fn encode_messages(
     messages: &[Message],
     options: EncodeOptions,
 ) -> Result<String, EncodingError> {
-    Ok(encode_impl(messages, &[], options, false)?.prompt)
+    Ok(encode_impl(messages, &[], options, false)?.into_text())
 }
 
 /// Context contributes protocol state but neither prompt bytes nor returned image records.
@@ -125,9 +141,9 @@ fn encode_impl(
             }
         }
     }
-    let mut prompt = String::new();
+    let mut prompt = EncodedPrompt::default();
     if context_len == 0 && options.add_default_bos_token {
-        prompt.push_str(BOS);
+        prompt.push_special(BOS);
     }
     for index in context_len..full.len() {
         render_into(
@@ -139,7 +155,8 @@ fn encode_impl(
             last_user,
         )?;
     }
-    Ok(EncodedPrompt { prompt, images })
+    prompt.images = images;
+    Ok(prompt)
 }
 
 /// Last real user turn; tool-result-only turns do not discard current reasoning.
@@ -169,7 +186,7 @@ pub fn render_message(
     if index >= messages.len() {
         return Err(invalid("message index out of range"));
     }
-    let mut out = String::new();
+    let mut out = EncodedPrompt::default();
     render_into(
         &mut out,
         index,
@@ -178,11 +195,11 @@ pub fn render_message(
         options.drop_thinking,
         find_last_user_index(messages),
     )?;
-    Ok(out)
+    Ok(out.into_text())
 }
 
 fn render_into(
-    out: &mut String,
+    out: &mut EncodedPrompt,
     index: usize,
     messages: &[Message],
     options: &EncodeOptions,
@@ -192,7 +209,7 @@ fn render_into(
     let message = &messages[index];
     let thinking = options.thinking_mode == ThinkingMode::Thinking;
     if index == 0 && (thinking || message.role == "system") {
-        out.push_str(SYSTEM);
+        out.push_special(SYSTEM);
     }
     if index == 0 && thinking {
         let _ = write!(out, "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough the reasoning)\n\n", options.reasoning_effort.budget());
@@ -200,15 +217,9 @@ fn render_into(
     match message.role.as_str() {
         "system" => {
             if index > 0 {
-                out.push_str(SYSTEM);
+                out.push_special(SYSTEM);
             }
-            out.push_str(
-                message
-                    .content
-                    .as_ref()
-                    .and_then(OrderedValue::text)
-                    .unwrap_or(""),
-            );
+            render_content(out, message, false);
             if !message.tools.is_empty() {
                 out.push_str("\n\n");
                 render_tools(out, &message.tools)?;
@@ -219,7 +230,7 @@ fn render_into(
             }
         }
         "user" => {
-            out.push_str(USER);
+            out.push_special(USER);
             if let Some(blocks) = message.content_blocks.as_ref().filter(|b| !b.is_empty()) {
                 for (i, block) in blocks.iter().enumerate() {
                     if i > 0 {
@@ -227,6 +238,7 @@ fn render_into(
                     }
                     match block.field("type") {
                         "text" => out.push_str(block.field("text")),
+                        "image" | "image_url" => out.push_special(IMAGE_PLACEHOLDER),
                         "tool_result" => {
                             out.push_str("<tool_result>");
                             if let Some(OrderedValue::Array(parts)) = block.get("content") {
@@ -236,6 +248,8 @@ fn render_into(
                                     }
                                     if part.field("type") == "text" {
                                         out.push_str(part.field("text"));
+                                    } else if matches!(part.field("type"), "image" | "image_url") {
+                                        out.push_special(IMAGE_PLACEHOLDER);
                                     } else {
                                         let _ = write!(out, "[Unsupported {}]", part.field("type"));
                                     }
@@ -251,41 +265,23 @@ fn render_into(
                     }
                 }
             } else {
-                out.push_str(
-                    message
-                        .content
-                        .as_ref()
-                        .and_then(OrderedValue::text)
-                        .unwrap_or(""),
-                );
+                render_content(out, message, false);
             }
         }
         "latest_reminder" => {
-            out.push_str(LATEST_REMINDER);
-            out.push_str(
-                message
-                    .content
-                    .as_ref()
-                    .and_then(OrderedValue::text)
-                    .unwrap_or(""),
-            );
+            out.push_special(LATEST_REMINDER);
+            render_content(out, message, false);
         }
         "assistant" => {
             let task_output = index > 0 && messages[index - 1].task.is_some();
             if thinking && !task_output && (!drop_thinking || last_user.is_none_or(|i| index > i)) {
-                out.push_str(message.reasoning_content.as_deref().unwrap_or(""));
-                out.push_str(THINK_END);
+                render_assistant_text(out, message.reasoning_content.as_deref().unwrap_or(""));
+                out.push_special(THINK_END);
             }
-            out.push_str(
-                message
-                    .content
-                    .as_ref()
-                    .and_then(OrderedValue::text)
-                    .unwrap_or(""),
-            );
+            render_content(out, message, true);
             render_tool_calls(out, &message.tool_calls)?;
             if !message.wo_eos {
-                out.push_str(EOS);
+                out.push_special(EOS);
             }
         }
         role => {
@@ -311,13 +307,13 @@ fn render_into(
             _ => return Err(invalid(format!("invalid task {task:?}"))),
         };
         if task == "action" {
-            out.push_str(ASSISTANT);
-            out.push_str(if thinking { THINK_START } else { THINK_END });
+            out.push_special(ASSISTANT);
+            out.push_special(if thinking { THINK_START } else { THINK_END });
         }
-        out.push_str(token);
+        out.push_special(token);
     } else if message.role == "user" || (message.role == "system" && index > 0) {
-        out.push_str(ASSISTANT);
-        out.push_str(
+        out.push_special(ASSISTANT);
+        out.push_special(
             if thinking && (!drop_thinking || last_user.is_none_or(|i| index >= i)) {
                 THINK_START
             } else {
@@ -326,6 +322,65 @@ fn render_into(
         );
     }
     Ok(())
+}
+
+fn render_content(out: &mut EncodedPrompt, message: &Message, assistant: bool) {
+    if let Some(text) = message.content.as_ref().and_then(OrderedValue::text) {
+        if assistant {
+            render_assistant_text(out, text);
+        } else {
+            out.push_str(text);
+        }
+    } else if let Some(blocks) = &message.content_blocks {
+        let mut first = true;
+        for block in blocks {
+            match block.field("type") {
+                "text" | "image" | "image_url" => {
+                    if !first {
+                        out.push_str("\n\n");
+                    }
+                    first = false;
+                    if block.field("type") == "text" {
+                        if assistant {
+                            render_assistant_text(out, block.field("text"));
+                        } else {
+                            out.push_str(block.field("text"));
+                        }
+                    } else {
+                        out.push_special(IMAGE_PLACEHOLDER);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// Recipe's assistant-only grounding whitelist is recognized on source content DURING
+// rendering, never by rescanning a completed prompt. Other control-looking text is plain.
+fn render_assistant_text(out: &mut EncodedPrompt, text: &str) {
+    const GROUNDING: &[&str] = &[
+        "<｜ref｜>",
+        "<｜/ref｜>",
+        "<｜box｜>",
+        "<｜/box｜>",
+        "<｜point｜>",
+        "<｜/point｜>",
+        "<｜polygon｜>",
+        "<｜/polygon｜>",
+    ];
+    let mut cursor = 0;
+    for (at, _) in text.match_indices('<') {
+        if let Some(token) = GROUNDING
+            .iter()
+            .find(|token| text[at..].starts_with(**token))
+        {
+            out.push_str(&text[cursor..at]);
+            out.push_special(token);
+            cursor = at + token.len();
+        }
+    }
+    out.push_str(&text[cursor..]);
 }
 
 pub(super) fn split_tool_name<'a>(
@@ -387,8 +442,21 @@ pub fn tools_from_openai_format(
         .collect()
 }
 
-fn render_tools(out: &mut String, tools: &[ToolDefinition]) -> Result<(), EncodingError> {
-    out.push_str(TOOLS_HEAD);
+fn render_tools(out: &mut EncodedPrompt, tools: &[ToolDefinition]) -> Result<(), EncodingError> {
+    for (index, part) in TOOLS_HEAD_PARTS.iter().enumerate() {
+        if index > 0 {
+            out.push_special(DSML);
+        }
+        out.push_str(part);
+    }
+    out.push_special(THINK_START);
+    out.push_str("), you MUST output your complete reasoning inside ");
+    out.push_special(THINK_START);
+    out.push_str("...");
+    out.push_special(THINK_END);
+    out.push_str(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
+    out.push_special(THINK_END);
+    out.push_str(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
     for (index, schema) in tools_from_openai_format(tools)?.iter().enumerate() {
         if index > 0 {
             out.push('\n');
@@ -399,12 +467,14 @@ fn render_tools(out: &mut String, tools: &[ToolDefinition]) -> Result<(), Encodi
     Ok(())
 }
 
-fn render_tool_calls(out: &mut String, calls: &[ToolCall]) -> Result<(), EncodingError> {
+fn render_tool_calls(out: &mut EncodedPrompt, calls: &[ToolCall]) -> Result<(), EncodingError> {
     if calls.is_empty() {
         return Ok(());
     }
     out.push_str("\n\n");
-    out.push_str(CALLS_START);
+    out.push('<');
+    out.push_special(DSML);
+    out.push_str(" calls>");
     out.push('\n');
     for (i, call) in calls.iter().enumerate() {
         if i > 0 {
@@ -416,7 +486,9 @@ fn render_tool_calls(out: &mut String, calls: &[ToolCall]) -> Result<(), Encodin
             .filter(|n| !n.is_empty())
             .or(call.function.namespace.as_deref());
         let (namespace, name) = split_tool_name(&call.function.name, namespace)?;
-        out.push_str("<｜DSML｜ invoke name=\"");
+        out.push('<');
+        out.push_special(DSML);
+        out.push_str(" invoke name=\"");
         if let Some(namespace) = namespace {
             out.push_str(namespace);
             out.push_str("::");
@@ -442,17 +514,23 @@ fn render_tool_calls(out: &mut String, calls: &[ToolCall]) -> Result<(), Encodin
         } else {
             render_parameter(out, "arguments", original);
         }
-        out.push_str("\n</｜DSML｜ invoke>");
+        out.push_str("\n</");
+        out.push_special(DSML);
+        out.push_str(" invoke>");
     }
     out.push('\n');
-    out.push_str(CALLS_END);
+    out.push_str("</");
+    out.push_special(DSML);
+    out.push_str(" calls>");
     Ok(())
 }
 
-fn render_parameter(out: &mut String, key: &str, value: &OrderedValue) {
+fn render_parameter(out: &mut EncodedPrompt, key: &str, value: &OrderedValue) {
+    out.push('<');
+    out.push_special(DSML);
     let _ = write!(
         out,
-        "<｜DSML｜ parameter name=\"{key}\" string=\"{}\">",
+        " parameter name=\"{key}\" string=\"{}\">",
         if matches!(value, OrderedValue::String(_)) {
             "true"
         } else {
@@ -464,7 +542,9 @@ fn render_parameter(out: &mut String, key: &str, value: &OrderedValue) {
     } else {
         out.push_str(&value.python_json());
     }
-    out.push_str("</｜DSML｜ parameter>");
+    out.push_str("</");
+    out.push_special(DSML);
+    out.push_str(" parameter>");
 }
 
 /// Load the reference's single-case, case-array or bare message-array JSON forms.

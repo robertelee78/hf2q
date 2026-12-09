@@ -58,12 +58,18 @@ The comparison-only Engram metadata prefix in
 checkpoint. Its bounded retrieval and original-byte identities are recorded
 in the adjacent `engram-reference.json`; it contains no tensor payload.
 
+The span-aware V4.1 prompt/tokenizer implementation is also derived from
+DeepSeek's MIT-licensed `deepseek-recipe` at
+`935817c66f5d6e64838f419692545f06787e485f`:
+https://github.com/deepseek-ai/deepseek-recipe/tree/935817c66f5d6e64838f419692545f06787e485f
+
 The upstream code and fixtures are distributed under the MIT License:
 
 ```
 MIT License
 
 Copyright (c) 2023 DeepSeek
+Copyright (c) 2026 DeepSeek
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

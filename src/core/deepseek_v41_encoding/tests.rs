@@ -38,7 +38,7 @@ fn v41_renders_images() {
     );
     let encoded = encode_messages_with_context(&history, &[], options(ThinkingMode::Chat)).unwrap();
     assert_eq!(
-        encoded.prompt,
+        encoded.as_str(),
         format!("{BOS}{USER}inspect\n\n{IMAGE_PLACEHOLDER}{ASSISTANT}{THINK_END}")
     );
     assert_eq!(
@@ -108,7 +108,7 @@ fn v41_tool_result_images_follow_prompt_order_all_four_input_formats() {
         let original = (current.clone(), context.clone());
         let encoded =
             encode_messages_with_context(&current, &context, options(ThinkingMode::Chat)).unwrap();
-        assert!(encoded.prompt.ends_with(&format!("{USER}<tool_result>result a\n\n{IMAGE_PLACEHOLDER}</tool_result>\n\n<tool_result>result b\n\n{IMAGE_PLACEHOLDER}</tool_result>{ASSISTANT}{THINK_END}")), "{input_format}");
+        assert!(encoded.as_str().ends_with(&format!("{USER}<tool_result>result a\n\n{IMAGE_PLACEHOLDER}</tool_result>\n\n<tool_result>result b\n\n{IMAGE_PLACEHOLDER}</tool_result>{ASSISTANT}{THINK_END}")), "{input_format}");
         let urls: Vec<_> = encoded
             .images
             .iter()
@@ -269,7 +269,7 @@ fn v41_parses_spaced_dsml_roundtrip() {
             options(ThinkingMode::Thinking)
         )
         .unwrap()
-        .prompt,
+        .as_str(),
         TOOL_OUTPUT
     );
 }
@@ -357,7 +357,7 @@ fn v41_namespaced_tool_calls_roundtrip_all_six_forms() {
                     options(mode.clone())
                 )
                 .unwrap()
-                .prompt,
+                .as_str(),
                 expected
             );
             assert_eq!(history, original);
@@ -491,7 +491,7 @@ macro_rules! golden {
             .unwrap();
             let actual = encode_case(&cases[0], ThinkingMode::Chat).unwrap();
             assert_eq!(
-                actual.prompt,
+                actual.as_str(),
                 include_str!(concat!(
                     "../../../tests/fixtures/deepseek_v41_encoding/",
                     $output
@@ -565,9 +565,11 @@ fn examples_harmony_cases_encode() {
     // The upstream assertion expects a calls block in the tools instructions, not an executed call.
     assert!(encode_case(&cases[2], ThinkingMode::Chat)
         .unwrap()
-        .prompt
+        .as_str()
         .contains(CALLS_START));
-    let prompt = encode_case(&cases[3], ThinkingMode::Chat).unwrap().prompt;
+    let prompt = encode_case(&cases[3], ThinkingMode::Chat)
+        .unwrap()
+        .into_text();
     assert!(prompt.contains("<｜System｜>Mid-conversation instruction update"));
     assert!(prompt.ends_with(&format!("{ASSISTANT}{THINK_END}")));
 }
@@ -659,9 +661,9 @@ fn context_and_empty_arguments_roundtrip_without_bos_or_effort_prefix() {
         options(ThinkingMode::Thinking),
     )
     .unwrap();
-    assert_eq!(result.prompt, format!("reason{THINK_END}\n\n{CALLS_START}\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n{CALLS_END}{EOS}"));
+    assert_eq!(result.as_str(), format!("reason{THINK_END}\n\n{CALLS_START}\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n{CALLS_END}{EOS}"));
     assert_eq!(
-        parse_completion(&result.prompt, ThinkingMode::Thinking)
+        parse_completion(result.as_str(), ThinkingMode::Thinking)
             .unwrap()
             .tool_calls[0]
             .function
@@ -760,7 +762,7 @@ fn tagged_text_and_images_reject_invalid_sources_without_file_access() {
 fn nullable_openai_fields_and_reference_context_remain_usable() {
     let cases = cases_from_json(r#"{"messages":[{"role":"assistant","content":"answer","tool_calls":null,"tools":null}],"context":null}"#).unwrap();
     assert_eq!(
-        encode_case(&cases[0], ThinkingMode::Chat).unwrap().prompt,
+        encode_case(&cases[0], ThinkingMode::Chat).unwrap().as_str(),
         format!("{BOS}answer{EOS}")
     );
 }
