@@ -1035,6 +1035,7 @@ impl Qwen35Model {
             glp: None,
             kv_graft: None,
             ggml_routing_policy: mlx_native::ggml_routing_policy_from_environment(),
+            q8_dflash2_mma_admitted: false,
             weight_device: Some(device),
             canonical_expert_storage_bytes: Default::default(),
             #[cfg(test)]

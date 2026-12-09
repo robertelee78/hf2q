@@ -1,7 +1,7 @@
 # ADR-068: Fastest correct automatic serving defaults
 
 - **Date:** 2026-12-04
-- **Status:** Accepted; defaults, cache/decoder continuity, ancestor-fork retention and bounded verifier-output reuse qualification; implementation and release evidence are separate
+- **Status:** Accepted; defaults, cache/decoder continuity, ancestor-fork retention, bounded verifier-output reuse and actual Q8 slowdown attribution; implementation and release evidence are separate
 - **Decider:** Robert E. Lee (product owner), 2026-12-04
 - **Updated:** 2026-12-07
 - **Amends:** [ADR-067 D6](ADR-067-family-neutral-dflash2.md#d6-promotion), [ADR-063 C1 publication policy](../research/adr063-anchor-state-contract.md#publication-and-restore-protocol)
@@ -380,6 +380,57 @@ qualification fails or required evidence is unavailable, retain the old default
 and leave promotion unaccepted. Independently accept the exact result before
 normal merge; do not call profiling alone a completed performance repair.
 
+### K: Attribute and repair the actual Q8 decode slowdown
+
+**Why:** J's matched Q4 consumer rates were flat. Neither its allocation reduction
+nor Q4 integration explains the reported Qwen3.8-27B Q8_0 thinking rate around
+21–22 tokens/s at approximately 37–40k retained tokens. The sampled target was
+executing DFlash2; a model-wide selected flag alone is not sufficient evidence.
+
+**Outcome:** identify the dominant cost per emitted token on the actual Q8 route
+and repair a demonstrated avoidable cause. Keep target verification, drafting,
+acceptance productivity, retained-history attention and GPU operating state
+separate; do not declare the slowdown fixed from a component or different model.
+
+**Design:** use existing asynchronous cycle timestamps and request-local records
+to join active lanes, selected/retained/emitted rows, history, replay and prefetch
+with target/draft GPU time, host time and observed GPU frequency. Distinguish
+first/cached turns and thinking/output without changing their sampling or limits.
+Use seconds-scale exact-shape Q8 and attention probes to test the measured
+mechanism, not a broad optimization campaign. Synchronous profiling is diagnostic,
+not ordinary-serving timing. Prefer local existing artifacts; do not download or
+copy full weights. Any in-place remote probe needs its own bounded, isolated,
+owned-process/resource frame and must not restart or reconfigure production.
+
+**Qualified default:** native, uniformly Q8_0 dense Qwen3.8 targets use the
+existing eight-row column-invariant MMA verifier for one active lane, including
+cached turns. Admission checks the complete target-matrix inventory and loaded
+numeric geometry, not the filename or tokenizer. Multiple lanes, other storage
+classes, Exact mode and an explicit serial-FFN override keep their existing
+routes. This introduces no weight conversion, new tuning switch or change to
+sampling, thinking limits or cache retention.
+
+The performance claim is the total serving-route effect on the qualified local
+M5 Max/128-GiB configuration, including observed frequency and proposal dynamics.
+It is not a width-only, matched-clock shader or thinking-only rate claim.
+
+**Acceptance:** preserve actual Q8 identity and raw results, including unfavorable
+or incomplete observations. Quantify cycle cost and output productivity before
+choosing a correction; source hypotheses and synthetic costs are not attribution
+of the reported turn. Independently review the demonstrated cause and bounded
+correction before changing dispatch, arithmetic or defaults. A correction needs
+focused canonical-output, cache/decoder-continuity and affected consumer proof,
+plus matched actual-Q8 evidence supporting its performance claim at the relevant
+history and operating state. Do not force unsupported prepared products, change
+sampling/thinking budgets, raise quotas or waive native ownership/publication.
+
+**Validation:** review measurement design and resource bounds before execution.
+Run only scoped checks and bounded probes; disclose instrumentation distortion,
+clock differences, missing counters and unavailable actual-artifact coverage.
+If tools cannot reach a required measurement, record the precise blocker and
+leave repair acceptance open rather than substitute Q4 evidence. Independently
+accept an exact correction before normal integration; publication is separate.
+
 ## Execution and delivery
 
 A and B have independent implementation/acceptance boundaries and may proceed
@@ -411,6 +462,12 @@ J is a separately authorized bounded follow-up to the operator's thinking-rate
 report. Its delivery boundary is accepted normal integration into main; a later
 publication retains C/G/I's exact-artifact obligations. It neither reopens H/I
 nor changes the scheduling or acceptance of the deferred optimization stories.
+
+K follows the operator's 2026-12-07 request to keep chasing the actual slowdown.
+Its product authorization does not establish a cause or approve a speculative
+kernel/default change. It does not reopen J/H/I, move deferred stories or create
+a release; any accepted repair has a normal merge boundary and retains the
+existing exact-artifact obligations before later publication.
 
 No decision in this ADR claims that every possible workload has one universally
 fastest route. New mechanisms or a wider optimization search require their own

@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Use the qualified eight-row MMA route for single-lane Qwen3.8 Q8_0 DFlash2 verification, including cached turns. Complete native target-matrix admission keeps mixed quantizations, other model geometries, multiple lanes, Exact mode and explicit serial-FFN overrides on their existing routes. Sampling, thinking limits and cache policy are unchanged.
 - IQ2 sign-parity correction preserves the peer's signed refinement comparison instead of wrapping a negative candidate level into a byte.
 - `--quant f32` keeps floating-point heads, embeddings and modality tensors in F32 instead of sending them through quantized promotion rules. Integer control tensors remain integer.
 - Qwen full-attention backing initially materializes at most 16,384 rows and grows transactionally fourfold without reducing logical context, physical slots, MTP or retained anchors. Kernels use actual backing strides; original producers and allocation/execution queues are drained before copying initialized high waters. Replacement attempts remain conservatively charged against the unchanged KV grant without drop-release credit. Separate anchor/live/readback/disk grants are unchanged. Full-profile physical behavior remains unmeasured; no physical fit, real-model correctness or release qualification is claimed.
