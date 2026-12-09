@@ -21,6 +21,7 @@ fn info(
         ggml_type,
         offset: 0,
         byte_len,
+        shard_index: 0,
     }
 }
 
