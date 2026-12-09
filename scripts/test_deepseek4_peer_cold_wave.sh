@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BASE_URL=${BASE_URL:-http://127.0.0.1:18080}
-MODEL=${MODEL:-Deepseek v4 Flash 0731 Source}
+MODEL=${MODEL:-DeepSeek V4 Flash 0731}
 AGENTS=${AGENTS:-4}
 WAVE_ID=${WAVE_ID:-peer-default}
 OUT_DIR=${OUT_DIR:-$(mktemp -d -t hf2q-deepseek-peer-wave.XXXXXX)}

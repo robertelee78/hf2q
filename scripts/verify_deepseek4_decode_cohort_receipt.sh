@@ -129,7 +129,7 @@ jq -e --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --slurpfile raw "$r
     and (.thermal_probe.compiler_version | type) == "string"
     and (.thermal_probe.compiler_version | length) > 0
     and (.thermal_probe.binary_sha256 | test("^[0-9a-f]{64}$"))
-    and .artifact_bytes == 107431343168 and .layers == 43 and .lanes == 4
+    and .artifact_bytes == 107431343264 and .layers == 43 and .lanes == 4
     and .parity == {
       prefix_rows:148,steps:132,final_position:280,final_mod_4:0,
       final_mod_128:24,physical_to_logical:[2,0,3,1],

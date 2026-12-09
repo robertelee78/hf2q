@@ -5979,7 +5979,7 @@ mod tests {
         let registration = find_for("DeepSeek-V4-Flash-0731").expect("DeepSeek registration");
         assert_eq!(registration.family, "deepseek4");
         assert_eq!(
-            find_for("Deepseek v4 Flash 0731 Source")
+            find_for("DeepSeek V4 Flash 0731")
                 .expect("converted general.name registration")
                 .family,
             "deepseek4"

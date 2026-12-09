@@ -52,7 +52,7 @@ jq -n --arg uuid "$run_uuid" --argjson pid "$producer_pid" '
       throttled_pages:0,wired_pages:1000,compressor_pages:2000,
       uncompressed_compressor_pages:3000,process_pageins:7};
   {
-    schema_version:3,status:"pass",artifact_bytes:107431343168,layers:43,lanes:4,
+    schema_version:3,status:"pass",artifact_bytes:107431343264,layers:43,lanes:4,
     parity:{prefix_rows:148,steps:132,final_position:280,final_mod_4:0,
       final_mod_128:24,physical_to_logical:[2,0,3,1],
       exact_state_logits_cache_recurrent:true},

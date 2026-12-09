@@ -737,7 +737,7 @@ host_contention_validate_thermal_alignment "$cooperative_settle_log" \
   "$cooperative_settle_contention_log"
 jq -e '
   .schema_version == 1 and .status == "pass"
-  and .artifact_bytes == 107431343168 and .layers == 43
+  and .artifact_bytes == 107431343264 and .layers == 43
   and .prefix_rows == 148 and .prefix_mod_128 == 20 and .prefix_mod_4 == 0
   and [.parity_shapes[] | [.sequences,.rows_per_lane,.aggregate_rows]]
     == [[2,1024,2048],[3,640,1920],[4,512,2048]]
@@ -1139,7 +1139,7 @@ deepseek_unequal_span_cohorts() {
 work_deepseek_process_a() {
   start_server deepseek process-a scripts/serve_deepseek4_opencode.sh \
     "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
-  BASE_URL="$current_url" MODEL="Deepseek v4 Flash 0731 Source" \
+  BASE_URL="$current_url" MODEL="DeepSeek V4 Flash 0731" \
   MODEL_PATH="$DEEPSEEK_MODEL" FIXTURE_JSON="$OUT_ROOT/fixtures/public-347.json" \
   SERVER_LOG="$current_log" SERVER_PID="$server_pid" \
   OUT_DIR="$OUT_ROOT/deepseek/interactive" BINARY_PATH="$HF2Q_BIN" \
@@ -1151,7 +1151,7 @@ work_deepseek_process_a() {
       2>"$OUT_ROOT/deepseek/interactive.stderr"
   verify_sha256_sidecar "$OUT_ROOT/deepseek/interactive/summary.json"
 
-  BASE_URL="$current_url" MODEL="Deepseek v4 Flash 0731 Source" \
+  BASE_URL="$current_url" MODEL="DeepSeek V4 Flash 0731" \
   SERVER_LOG="$current_log" SERVER_PID="$server_pid" \
   OUT_DIR="$OUT_ROOT/deepseek/cached-suffix" EXPECTED_PATH="$PWD/README.md" \
   OVERLAP_TOOL_RESULT_PATH="$PWD/README.md" \

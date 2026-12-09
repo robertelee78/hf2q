@@ -13,7 +13,7 @@ test_dir=$(mktemp -d -t hf2q-deepseek-cache-contract.XXXXXX)
 trap 'rm -rf "$test_dir"' EXIT
 
 jq -n '{
-  model: "Deepseek v4 Flash 0731 Source",
+  model: "DeepSeek V4 Flash 0731",
   messages: [
     {role: "system", content: "Use tools when required."},
     {role: "user", content: "Read the requested path."}

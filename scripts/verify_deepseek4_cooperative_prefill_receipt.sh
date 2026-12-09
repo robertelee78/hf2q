@@ -91,7 +91,7 @@ jq -e --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --slurpfile raw "$r
     and .schema_version == 2 and .status == "pass"
     and .source_sha == $source_sha and .model_sha256 == $model_sha256
     and .mlx_native_version == $mlx_native_version
-    and .artifact_bytes == 107431343168 and .layers == 43
+    and .artifact_bytes == 107431343264 and .layers == 43
     and .prefix_rows == 148 and .prefix_mod_128 == 20 and .prefix_mod_4 == 0
     and [.parity_shapes[] | [.sequences,.rows_per_lane,.aggregate_rows]]
       == [[2,1024,2048],[3,640,1920],[4,512,2048]]

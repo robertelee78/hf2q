@@ -10,10 +10,10 @@ and .serialization.path_schema_keys == ["type", "description"]
 and .serialization.token_id_digest_encoding == "hf2q-u32le-v1"
 and .serialization.expected_prompt_tokens == 6684
 and .serialization.legacy_rejected_prompt_tokens == 6685
-and .model.artifact_sha256 == "936a97e68fe1a04185df149fcb833c3e1462ca5923fbf4ef3e7296bd78c7ad0d"
-and .model.bytes == 107431343168
+and .model.artifact_sha256 == "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147"
+and .model.bytes == 107431343264
 and .model.source_revision == "7872f01b1d1fe23eabc4c98b48bffcef5a386062"
-and .request.model == "Deepseek v4 Flash 0731 Source"
+and .request.model == "DeepSeek V4 Flash 0731"
 and .request.expected_path == "/opt/hf2q-worktrees/full-context-slots/Cargo.toml"
 and .request.max_tokens == 128
 and .request.temperature == 0
@@ -61,7 +61,7 @@ and ([.agents[].sentinel] == [
   "HF2Q_DEEPSEEK4_AGENT_4_OK"
 ])
 and all(.agents[];
-  .request_bytes == 22955
+  .request_bytes == 22948
   and (.request_sha256 | sha256)
   and (.rendered_prompt_sha256 | sha256)
   and (.prompt_token_ids_sha256 | sha256)
@@ -71,10 +71,10 @@ and ([.agents[].request_sha256] | unique | length == 4)
 and ([.agents[].rendered_prompt_sha256] | unique | length == 4)
 and ([.agents[].prompt_token_ids_sha256] | unique | length == 4)
 and ([.agents[].request_sha256] == [
-  "f70f24bb875e0d99a8f1f6e3e15be3c8c69f55e09f9e0cc251a98dd24bf11f5e",
-  "6b6892f56dc256ebc4388d39be905fa6dcf7c1533a3c7b3c0f7e5315d8301693",
-  "0d7f2b983b24cdc1e7c634ba958d8ceba7dff8beb57f91e2b4b0bc1ccabafb0e",
-  "bec7e1161537279a7b85c9b7e28fd5546bdc048df650c1f53e2ed21b96dfd9d4"
+  "0532a962a1c310c78b99d8000a081ded0c5c5749a97b6d766961a2f4d71cf24b",
+  "f5317e4fd656bb06811333a61f6e05fdaf6404676c5a426374745ef39a72b0fb",
+  "7389c82e2e8834832ce0e7fc908189b018b72cd648abf18d45a99d8ce9e474a3",
+  "60356990a43f62fc2757dc4f0d0b16159342aa3fdb52acdec2c347382fa51ef4"
 ])
 and ([.agents[].rendered_prompt_sha256] == [
   "ff031a247908832feefec530813161aee4debd2f22c20641f8afd5d2c6bdb9c2",
