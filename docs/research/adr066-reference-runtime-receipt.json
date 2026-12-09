@@ -1,0 +1,315 @@
+{
+  "command": [
+    "mlx-serve",
+    "--model",
+    "artifact:lossless",
+    "--serve",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18091",
+    "--max-resident-models",
+    "1",
+    "--max-concurrent",
+    "4",
+    "--ctx-size",
+    "1048576",
+    "--no-plugins",
+    "--no-warmup-eager",
+    "--metrics",
+    "--log-level",
+    "debug",
+    "--log-file",
+    "off"
+  ],
+  "completion_request": {
+    "max_tokens": 1,
+    "messages": [
+      {
+        "content": " hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello",
+        "role": "user"
+      }
+    ],
+    "model": "DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless",
+    "seed": 0,
+    "stream": false,
+    "temperature": 0
+  },
+  "completion_response": {
+    "choices": [
+      {
+        "finish_reason": "length",
+        "index": 0,
+        "logprobs": null,
+        "message": {
+          "content": "",
+          "reasoning_content": "We",
+          "role": "assistant"
+        }
+      }
+    ],
+    "created": 1796790093,
+    "id": "chatcmpl-1796790093358",
+    "model": "DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless",
+    "object": "chat.completion",
+    "system_fingerprint": "mlx-serve",
+    "timings": {
+      "cached_n": 0,
+      "predicted_ms": 932.32,
+      "predicted_n": 1,
+      "predicted_per_second": 1.073,
+      "prompt_ms": 3491.923,
+      "prompt_n": 542,
+      "prompt_per_second": 155.215,
+      "tokenize_ms": 0.487
+    },
+    "usage": {
+      "completion_tokens": 1,
+      "completion_tokens_details": {
+        "reasoning_tokens": 1
+      },
+      "prompt_tokens": 542,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 543
+    }
+  },
+  "executable_sha256": "8d3d621fd48dface0b9bf6bf24294f6f55269eda12b53149362ad2ccc8213346",
+  "explicit_levers": {
+    "MLX_SERVE_DSV41_ATTN_F16": "1",
+    "MLX_SERVE_DSV41_CED": "1",
+    "MLX_SERVE_DSV41_EXACT": "0",
+    "MLX_SERVE_DSV41_FLASH_ATTN": "1",
+    "MLX_SERVE_DSV41_HEAD8": "1"
+  },
+  "finished_utc": "2026-12-09T04:21:36.330905+00:00",
+  "host_preflight": {
+    "contending_processes": false,
+    "free_reclaimable_bytes": 522019487744,
+    "memory_bytes": 549755813888,
+    "port_was_free": true
+  },
+  "listener_gone": true,
+  "lock_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+  "models": {
+    "data": [
+      {
+        "agent_budget": {
+          "compaction_reserve": 20000,
+          "context": 1048576,
+          "output": 65536,
+          "too_small_for": {}
+        },
+        "batched_decode": true,
+        "bytes_on_disk": null,
+        "bytes_resident": 309418456672,
+        "capabilities": [
+          "chat",
+          "tool_use",
+          "streaming",
+          "vision",
+          "reasoning",
+          "json_schema"
+        ],
+        "context_length": 1048576,
+        "created": 1796790088,
+        "engines": [
+          "mlx"
+        ],
+        "id": "DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless",
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "loaded": true,
+        "max_model_len": 1048576,
+        "meta": {
+          "architecture": "deepseek_v41",
+          "context_epoch": 0,
+          "context_length": 1048576,
+          "context_source": "launch_flag",
+          "context_state": "decided",
+          "drafter_loaded": false,
+          "drafter_path": null,
+          "embedding_max_length": null,
+          "engine": "mlx",
+          "gen_temperature": null,
+          "gen_top_k": null,
+          "gen_top_p": null,
+          "hidden_size": 5120,
+          "is_moe": true,
+          "kv_quant": "off",
+          "model_max_tokens": 1048576,
+          "mtp_available": false,
+          "mtp_loaded": false,
+          "num_layers": 40,
+          "quantization": null,
+          "spec_exact": false,
+          "vocab_size": 129280
+        },
+        "object": "model",
+        "owned_by": "mlx-serve",
+        "state": "ready"
+      }
+    ],
+    "machine": {
+      "free_mib": 207169,
+      "model": "Mac17,15",
+      "os": "macos",
+      "total_mib": 524288
+    },
+    "object": "list"
+  },
+  "observed_pid": 6432,
+  "pack_revision": "85002f89c120efa1bfa10afc497b253d6c90bc2f",
+  "process_stopped": true,
+  "profile": "fresh temporary HOME/TMPDIR; no operator settings or outside plugins",
+  "props": {
+    "batching": {
+      "max_group": 32,
+      "reason": "ok",
+      "supported": true
+    },
+    "cache_transfer": {
+      "enabled": false,
+      "http": false,
+      "rdma": false
+    },
+    "default_generation_settings": {
+      "model": "deepseek_v41",
+      "n_ctx": 1048576
+    },
+    "memory": {
+      "active_bytes": 307132801048,
+      "available_bytes": 217233080320,
+      "cache_bytes": 184714733,
+      "kv_cache_bytes": 0,
+      "max_safe_context": 1048576,
+      "peak_bytes": 307132801048,
+      "weights_bytes": 309418456672
+    },
+    "model_info": {
+      "head_dim": 512,
+      "hidden_size": 5120,
+      "max_position_embeddings": 1048576,
+      "num_attention_heads": 64,
+      "num_hidden_layers": 40,
+      "num_key_value_heads": 1,
+      "quantization_bits": 0,
+      "quantization_group_size": 64,
+      "vocab_size": 129280
+    },
+    "plugins": [],
+    "registry_generation": 3,
+    "server_version": "26.12.2",
+    "settings": {
+      "decode_attn_quant": false,
+      "drafter": "none",
+      "engine": "mlx",
+      "kv_attn_mode": "auto",
+      "kv_quant": "off",
+      "max_concurrent": 4,
+      "mtp": {
+        "acceptance": "exact",
+        "acceptance_param": null,
+        "adaptive": true,
+        "default_on": true,
+        "depth": 6,
+        "greedy_tail": false,
+        "loaded": true,
+        "max_ctx": 0
+      },
+      "pld": {
+        "default_on": true,
+        "draft_len": 5,
+        "key_len": 3
+      },
+      "prefill_chunk": 8192,
+      "prefill_decode_share": 0.25,
+      "prefix_cache": {
+        "disk_bytes": 0,
+        "mem_bytes": 2147483648,
+        "ram_enabled": true
+      },
+      "version": "26.12.2"
+    },
+    "total_slots": 1
+  },
+  "props_after_completion": {
+    "batching": {
+      "max_group": 32,
+      "reason": "ok",
+      "supported": true
+    },
+    "cache_transfer": {
+      "enabled": false,
+      "http": false,
+      "rdma": false
+    },
+    "default_generation_settings": {
+      "model": "deepseek_v41",
+      "n_ctx": 1048576
+    },
+    "memory": {
+      "active_bytes": 307154411668,
+      "available_bytes": 217086590976,
+      "cache_bytes": 0,
+      "kv_cache_bytes": 16863232,
+      "max_safe_context": 1048576,
+      "peak_bytes": 307928950372,
+      "weights_bytes": 309418456672
+    },
+    "model_info": {
+      "head_dim": 512,
+      "hidden_size": 5120,
+      "max_position_embeddings": 1048576,
+      "num_attention_heads": 64,
+      "num_hidden_layers": 40,
+      "num_key_value_heads": 1,
+      "quantization_bits": 0,
+      "quantization_group_size": 64,
+      "vocab_size": 129280
+    },
+    "plugins": [],
+    "registry_generation": 3,
+    "server_version": "26.12.2",
+    "settings": {
+      "decode_attn_quant": false,
+      "drafter": "none",
+      "engine": "mlx",
+      "kv_attn_mode": "auto",
+      "kv_quant": "off",
+      "max_concurrent": 4,
+      "mtp": {
+        "acceptance": "exact",
+        "acceptance_param": null,
+        "adaptive": true,
+        "default_on": true,
+        "depth": 6,
+        "greedy_tail": false,
+        "loaded": true,
+        "max_ctx": 0
+      },
+      "pld": {
+        "default_on": true,
+        "draft_len": 5,
+        "key_len": 3
+      },
+      "prefill_chunk": 8192,
+      "prefill_decode_share": 0.25,
+      "prefix_cache": {
+        "disk_bytes": 0,
+        "mem_bytes": 2147483648,
+        "ram_enabled": true
+      },
+      "version": "26.12.2"
+    },
+    "total_slots": 1
+  },
+  "purpose": "identity-and-effective-settings-only; no quality/performance claim",
+  "runtime_log": "[mem] MLX buffer-pool cap 8192 MB (was 498073 MB)\n[plugins] outside plugins off (--no-plugins)\nmlx-serve 26.12.2 (MLX 0.33.0)\n[args] model: artifact:lossless\n[args] drafter: <none>\n[args] serve: 127.0.0.1:18091, ctx-size=1048576, pld=on, no-vision=false, prevent-sleep=true\n[args] kv-quant: off\n[args] kv-attn-mode: auto\nMetal GPU: true\nModel: deepseek_v41 (40 layers, 5120-dim, head_dim=512, 64h/1kv, 0-bit affine quant)\nLoading tokenizer...\n  parsed tokenizer (6 MB) in 19ms\n  loaded 128000 vocab entries in 2ms\n  loaded 127741 merges in 3ms\nTokenizer loaded: 129280 vocab, 127741 merges, 1283 special tokens (byte-level BPE)\nchat: deepseek_v41 \u2014 using the embedded V4.1 transcription\n[registry] max_resident_models=1, max_resident_mem=480.0 GB\n[sleep] idle-sleep assertion held\n[preflight] weights ~288.17 GB, available 480.00 GB\nLoading model-00077-of-00080.safetensors...\nLoading model-00036-of-00080.safetensors...\nLoading model-00072-of-00080.safetensors...\nLoading model-00033-of-00080.safetensors...\nLoading model-00045-of-00080.safetensors...\nLoading model-00004-of-00080.safetensors...\nLoading model-00040-of-00080.safetensors...\nLoading model-00039-of-00080.safetensors...\nLoading model-00001-of-00080.safetensors...\nLoading model-00078-of-00080.safetensors...\nLoading model-00052-of-00080.safetensors...\nLoading model-00013-of-00080.safetensors...\nLoading model-00057-of-00080.safetensors...\nLoading model-00016-of-00080.safetensors...\nLoading model-00019-of-00080.safetensors...\nLoading model-00060-of-00080.safetensors...\nLoading model-00058-of-00080.safetensors...\nLoading model-00021-of-00080.safetensors...\nLoading model-00065-of-00080.safetensors...\nLoading model-00024-of-00080.safetensors...\nLoading model-00005-of-00080.safetensors...\nLoading model-00044-of-00080.safetensors...\nLoading model-00079-of-00080.safetensors...\nLoading model-00041-of-00080.safetensors...\nLoading model-00038-of-00080.safetensors...\nLoading model-00037-of-00080.safetensors...\nLoading model-00076-of-00080.safetensors...\nLoading model-00032-of-00080.safetensors...\nLoading model-00080-of-00080.safetensors...\nLoading model-00073-of-00080.safetensors...\nLoading model-00059-of-00080.safetensors...\nLoading model-00020-of-00080.safetensors...\nLoading model-00018-of-00080.safetensors...\nLoading model-00061-of-00080.safetensors...\nLoading model-00025-of-00080.safetensors...\nLoading model-00064-of-00080.safetensors...\nLoading model-00012-of-00080.safetensors...\nLoading model-00053-of-00080.safetensors...\nLoading model-00017-of-00080.safetensors...\nLoading model-00056-of-00080.safetensors...\nLoading model-00014-of-00080.safetensors...\nLoading model-00055-of-00080.safetensors...\nLoading model-00068-of-00080.safetensors...\nLoading model-00011-of-00080.safetensors...\nLoading model-00029-of-00080.safetensors...\nLoading model-00050-of-00080.safetensors...\nLoading model-00026-of-00080.safetensors...\nLoading model-00067-of-00080.safetensors...\nLoading model-00023-of-00080.safetensors...\nLoading model-00062-of-00080.safetensors...\nLoading model-00031-of-00080.safetensors...\nLoading model-00048-of-00080.safetensors...\nLoading model-00070-of-00080.safetensors...\nLoading model-00009-of-00080.safetensors...\nLoading model-00034-of-00080.safetensors...\nLoading model-00075-of-00080.safetensors...\nLoading model-00003-of-00080.safetensors...\nLoading model-00042-of-00080.safetensors...\nLoading model-00006-of-00080.safetensors...\nLoading model-00047-of-00080.safetensors...\nLoading model-00066-of-00080.safetensors...\nLoading model-00027-of-00080.safetensors...\nLoading model-00063-of-00080.safetensors...\nLoading model-00022-of-00080.safetensors...\nLoading model-00054-of-00080.safetensors...\nLoading model-00015-of-00080.safetensors...\nLoading model-00028-of-00080.safetensors...\nLoading model-00051-of-00080.safetensors...\nLoading model-00069-of-00080.safetensors...\nLoading model-00010-of-00080.safetensors...\nLoading model-00043-of-00080.safetensors...\nLoading model-00002-of-00080.safetensors...\nLoading model-00046-of-00080.safetensors...\nLoading model-00007-of-00080.safetensors...\nLoading model-00071-of-00080.safetensors...\nLoading model-00008-of-00080.safetensors...\nLoading model-00030-of-00080.safetensors...\nLoading model-00049-of-00080.safetensors...\nLoading model-00074-of-00080.safetensors...\nLoading model-00035-of-00080.safetensors...\nLoaded 1832 weights from 80 file(s)\ndeepseek_v41: lm head requantized to 8-bit (MLX_SERVE_DSV41_HEAD8=0 keeps it dense)\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[dsv41] the fused hc kernels run at 1024 threads a threadgroup\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\n[http] <- 503 Service Unavailable application/json body=91b\n[http] response body (91b):\n{\"error\":{\"message\":\"The model is still loading\",\"type\":\"loading\",\"param\":null,\"code\":503}}\ndeepseek_v41: the flash kernel (MLX_SERVE_DSV41_FLASH_ATTN) and its heads-region twin compiled at load, both query-tail texts\ndeepseek_v41: 40 layers, engram 2 layers, DSpark 3 stages\ndeepseek_v41: fused mxfp4 MoE decode kernels on\ndeepseek_v41: Markov chain: the confidence head's 5376 weights are 16-bit floats' values: its logit is the last kernel's\n[plugin] deepseek_v41 serves deepseek_v41 (40 layers)\nContext size of DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless: 1048576 tokens (launch_flag; model max 1048576; memory 32355328) [epoch 0]\n[suppress] 1228 of 1229 flagged specials masked from sampling (template + eos exempt); 0 padding rows past id 129280 of 129280\n[suppress] suppress_cjk ready: 38177 CJK tokens of 129280\n[wired] mode=max limit=491520 MB\nVision encoder: DeepSeek-V4.1 ViT (depth=32, hidden=1024, heads=16, patch=14, downsample=3)\nModel ready (loaded on inference thread).\n[sleep] idle-sleep assertion released\nPrometheus metrics: ENABLED \u2014 GET http://127.0.0.1:18091/metrics (live panel at GET /)\nHot prefix cache: ENABLED (capacity=32, mem-cap=2048.0 MB)\nConcurrency: --max-concurrent=4, batched decode on\nRequest timeout: 300s\nReasoning budget: unlimited\nPLD speculative decoding: ENABLED (draft_len=5, key_len=3; default for new requests)\n\nServer listening on http://127.0.0.1:18091\n  GET  /\n  GET  /health\n  GET  /props\n  GET  /v1/models\n  POST /v1/chat/completions\n  POST /v1/completions\n  POST /v1/embeddings\n  POST /v1/decisions, /v1/systemone (Laya, Kev, D1, Clef)\n  POST /v1/messages (Anthropic)\n  POST /v1/responses (OpenAI Responses)\n  POST /v1/responses/compact\n  GET  /v1/responses/{id}\n  DEL  /v1/responses/{id}\n  POST /tokenize\n  POST /detokenize\n\nRSS: 99.0G  Mem: 60%  CPU: 3%  GPU: 37%\n[http] -> GET /v1/models body=0b\nGET  /v1/models -> 200\n[http] <- 200 OK application/json body=1080b\n[http] response body (1080b):\n{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless\",\"object\":\"model\",\"created\":1796790088,\"owned_by\":\"mlx-serve\",\"loaded\":true,\"state\":\"ready\",\"bytes_resident\":309418456672,\"bytes_on_disk\":null,\"context_length\":1048576,\"max_model_len\":1048576,\"batched_decode\":true,\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"vision\",\"reasoning\",\"json_schema\"],\"input_modalities\":[\"text\",\"image\"],\"agent_budget\":{\"context\":1048576,\"output\":65536,\"compaction_reserve\":20000,\"too_small_for\":{}},\"engines\":[\"mlx\"],\"meta\":{\"architecture\":\"deepseek_v41\",\"engine\":\"mlx\",\"vocab_size\":129280,\"hidden_size\":5120,\"num_layers\":40,\"quantization\":null,\"context_length\":1048576,\"context_state\":\"decided\",\"context_source\":\"launch_flag\",\"context_epoch\":0,\"model_max_tokens\":1048576,\"embedding_max_length\":null,\"is_moe\":true,\"drafter_loaded\":false,\"drafter_path\":null,\"mtp_loaded\":false,\"mtp_available\":false,\"spec_exact\":false,\"kv_quant\":\"off\",\"gen_temperature\":null,\"gen_top_p\":null,\"gen_top_k\":null}}],\"machine\":{\"os\":\"macos\",\"model\":\"Mac17,15\",\"free_mib\":207169,\"total_mib\":524288}}\n[http] -> GET /props body=0b\nGET  /props -> 200\n[http] <- 200 OK application/json body=1160b\n[http] response body (1160b):\n{\"default_generation_settings\":{\"model\":\"deepseek_v41\",\"n_ctx\":1048576},\"total_slots\":1,\"model_info\":{\"vocab_size\":129280,\"hidden_size\":5120,\"num_hidden_layers\":40,\"num_attention_heads\":64,\"num_key_value_heads\":1,\"head_dim\":512,\"quantization_bits\":0,\"quantization_group_size\":64,\"max_position_embeddings\":1048576},\"memory\":{\"active_bytes\":307132801048,\"peak_bytes\":307132801048,\"available_bytes\":217233080320,\"max_safe_context\":1048576,\"cache_bytes\":184714733,\"weights_bytes\":309418456672,\"kv_cache_bytes\":0},\"batching\":{\"supported\":true,\"reason\":\"ok\",\"max_group\":32},\"settings\":{\"version\":\"26.12.2\",\"engine\":\"mlx\",\"kv_quant\":\"off\",\"kv_attn_mode\":\"auto\",\"decode_attn_quant\":false,\"prefill_chunk\":8192,\"mtp\":{\"loaded\":true,\"default_on\":true,\"acceptance\":\"exact\",\"acceptance_param\":null,\"greedy_tail\":false,\"depth\":6,\"adaptive\":true,\"max_ctx\":0},\"drafter\":\"none\",\"pld\":{\"default_on\":true,\"draft_len\":5,\"key_len\":3},\"max_concurrent\":4,\"prefill_decode_share\":0.25,\"prefix_cache\":{\"ram_enabled\":true,\"mem_bytes\":2147483648,\"disk_bytes\":0}},\"cache_transfer\":{\"enabled\":false,\"http\":false,\"rdma\":false},\"server_version\":\"26.12.2\",\"plugins\":[],\"registry_generation\":3}\n[http] -> POST /v1/chat/completions body=3238b\n[http] request body (3238b):\n{\"model\": \"DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless\", \"messages\": [{\"role\": \"user\", \"content\": \" hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello\"}], \"temperature\": 0, \"seed\": 0, \"max_tokens\": 1, \"stream\": false}\n  pld=enabled (draft_len=5, key_len=3)\n  prompt: 3242 chars -> 542 tokens\nPOST /v1/chat/completions (1 msgs, max_tokens=1, temp=0.00, top_p=1.00, top_k=0, stream=false, thinking=true, sys=0b, user=3072b, tools=0b, tool_msgs=0) \n  > \" hello hello hello hello hello hello hello hello hello hello hello hello hello h...\"\n[admission] needed=1058 MB available=198615 MB reclaimable=0 MB width=8192 verdict=admit\n  prompt=542 tokens, max_gen=1, ctx=1048576\n  spec-gate: ngram-score=0.032 (threshold=0.010)\n[sleep] idle-sleep assertion held\n[spec-wiring] mtp=false dflash=false drafter=false pld=false (slot: drafter_flag=false dflash_handle=false drafter_handle=false)\n  spec=dspark (deepseek_v41 native draft stages, block=5)\n[gather-nax] row map engaged: M=3246 E=384 N=4608 K=5120\n[gather-nax] engaged: db bm=64 bk=64 M=3246 E=384 N=5120 K=2304\n[dsv41] CED prefill: 413 rows encoder-only, replay 128 rows\n[dsv41] the chunk waited 0 ms on its Engram rows\n  [prefill-trace] tokens=542 chunks=1 chunk_size=8192 chunk_widths=8192..8192 chunked=2176ms eval=3ms last_token=1305ms total=3485ms\ndeepseek_v41: Markov chain: the confidence head's 5376 weights are 16-bit floats' values: its logit is the last kernel's\n  [spec-stats] mode=dspark attempts=1 accepts=0 avg_per_round=0.00 stage_rounds=1 copy_rounds=0 copy_drafted=0 copy_accepted=0 group_rounds=0\n  [spec-stats] dspark policy: plain_ticks=0 skipped=0 probes=0 plain_ms=17.70 acc_pos=0.00 rows_hist=4:1\n[short-gen] reason=length emitted=1 realized=1 ids=[2581] bytes=\"We\" path=dspark\n  [hot-cache] resident=8.04 / 2048.00 MB (1/32 entries)\n  [hot-cache] resident=16.08 / 2048.00 MB (2/32 entries)\n  [hot-cache] decode-end checkpoint at 543 (542 prompt + 1 generated)\n[sleep] idle-sleep assertion released\n  <- 542+1 tokens (4425ms) [prefill: 155.2 tok/s, decode: 1.1 tok/s] [length]\n[http] <- 200 OK application/json body=643b\n[http] response body (643b):\n{\"id\":\"chatcmpl-1796790093358\",\"object\":\"chat.completion\",\"created\":1796790093,\"model\":\"DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless\",\"system_fingerprint\":\"mlx-serve\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"We\"},\"logprobs\":null,\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":542,\"completion_tokens\":1,\"total_tokens\":543,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":1}},\"timings\":{\"prompt_n\":542,\"cached_n\":0,\"prompt_ms\":3491.923,\"prompt_per_second\":155.215,\"predicted_n\":1,\"predicted_ms\":932.320,\"predicted_per_second\":1.073,\"tokenize_ms\":0.487}}\n[sleep] idle-sleep assertion held\n[sleep] idle-sleep assertion released\n[http] -> GET /props body=0b\nGET  /props -> 200\n[http] <- 200 OK application/json body=1159b\n[http] response body (1159b):\n{\"default_generation_settings\":{\"model\":\"deepseek_v41\",\"n_ctx\":1048576},\"total_slots\":1,\"model_info\":{\"vocab_size\":129280,\"hidden_size\":5120,\"num_hidden_layers\":40,\"num_attention_heads\":64,\"num_key_value_heads\":1,\"head_dim\":512,\"quantization_bits\":0,\"quantization_group_size\":64,\"max_position_embeddings\":1048576},\"memory\":{\"active_bytes\":307154411668,\"peak_bytes\":307928950372,\"available_bytes\":217086590976,\"max_safe_context\":1048576,\"cache_bytes\":0,\"weights_bytes\":309418456672,\"kv_cache_bytes\":16863232},\"batching\":{\"supported\":true,\"reason\":\"ok\",\"max_group\":32},\"settings\":{\"version\":\"26.12.2\",\"engine\":\"mlx\",\"kv_quant\":\"off\",\"kv_attn_mode\":\"auto\",\"decode_attn_quant\":false,\"prefill_chunk\":8192,\"mtp\":{\"loaded\":true,\"default_on\":true,\"acceptance\":\"exact\",\"acceptance_param\":null,\"greedy_tail\":false,\"depth\":6,\"adaptive\":true,\"max_ctx\":0},\"drafter\":\"none\",\"pld\":{\"default_on\":true,\"draft_len\":5,\"key_len\":3},\"max_concurrent\":4,\"prefill_decode_share\":0.25,\"prefix_cache\":{\"ram_enabled\":true,\"mem_bytes\":2147483648,\"disk_bytes\":0}},\"cache_transfer\":{\"enabled\":false,\"http\":false,\"rdma\":false},\"server_version\":\"26.12.2\",\"plugins\":[],\"registry_generation\":3}\n\nShutting down gracefully...\n",
+  "schema": "hf2q.adr066-runtime-capture.v1",
+  "started_utc": "2026-12-09T04:20:51.562326+00:00",
+  "verified": true
+}

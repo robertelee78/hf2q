@@ -1,0 +1,293 @@
+# ADR-066 reference lock
+
+Authority: [accepted ADR-066, B2](../adr/ADR-066-deepseek-v41-flash.md#b2-pin-the-v41-reference-identities), approved at `c8a5fc8f9cf1479ed62f5f4c0bd987e13c86242a`.
+Implementation base: `5f3d488895aa47d2aad3e7f31a7cdfc62182bc1a`.
+
+The complete machine-readable lock is [adr066-reference-inventory.json](adr066-reference-inventory.json).
+It records **every** member, not a filename sample: byte size and Git blob SHA-1,
+plus LFS payload SHA-256 and LFS size where the Hub stores a pointer. A Git blob
+identity hashes `blob <size>\0<payload>`; it is not the plain payload SHA-1.
+Xet storage identifiers are not substituted for LFS payload digests. A revision
+change requires a reviewed lock update; the verifier neither resolves `main`
+nor rewrites expected identities.
+
+## Official checkpoint and prompt authority
+
+| Source | Immutable revision | Members |
+|---|---|---:|
+| [Official checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518) | `08c8657f02291e11b6f6b63e0e16014f8e748518` | 84 |
+| [Earlier checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170) | `1bae0e1088993b9b82de08f59de5be5a34e42170` | 83 |
+| [Unsloth artifacts](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/8a6ec9cf118e785a362ea94ee123c61c70553be6) | `8a6ec9cf118e785a362ea94ee123c61c70553be6` | 78 |
+| [Primary Lossless pack](https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless/tree/85002f89c120efa1bfa10afc497b253d6c90bc2f) | `85002f89c120efa1bfa10afc497b253d6c90bc2f` | 89 |
+
+All 83 previous members have identical size, Git blob identity and, where
+applicable, LFS identity in the latest official snapshot. Its sole addition is
+`chat_template.jinja`. This includes all **48 safetensors shards**, totaling
+510,296,708,312 bytes, configuration, tokenizer, inference source and encoding
+fixtures. This is an immutable upstream inventory relationship, not a claim
+that a locally retained official checkpoint has been freshly payload-hashed.
+
+`encoding/encoding.py` is 37,962 bytes, SHA-256
+`13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2`.
+The lock also binds `encoding/test_encoding.py`, all five JSON inputs and all
+five TXT expected outputs. Output SHA-256:
+
+| Golden | SHA-256 |
+|---|---|
+| 1 | `91f79aa955717b414a82aabfb38bcd83ab5a998bd47db89d2a26338e8d3de550` |
+| 2 | `9fa162587b73ab9b315be5c88d433f9e0e681b4b36926952f289099ed9bc1dab` |
+| 3 | `cf2b801d0738c88abb691bf4a096000c0e0737faab8a54a4ba5243c5513a3711` |
+| 4 | `94433b68370dcc69fa61efc5011b5d0e28685e4716fee1ee77fbbfc0c9935b54` |
+| 5 | `4d673091746553d1cb2e40a3fc01dc09a7c53c40627096a3e49c97a269a81f64` |
+
+`--goldens` downloads only pinned prompt files, validates their content before
+executing the developer oracle, and reproduces all five UTF-8 outputs byte for
+byte using the official `load_cases` / `encode_case(..., thinking_mode="chat")`
+route. It does not load images, tokenizers or model weights. Python, recipe and
+Jinja effort aliases remain distinct; the hf2q adapter is governed by the ADR.
+
+## Source engines and type tables
+
+The inventory binds the complete Git commit and root tree identities below.
+It additionally binds size, Git blob and payload SHA-256 for the peer and fork's
+`ggml/include/ggml.h`, `ggml/src/ggml-common.h` and `ggml/src/ggml.c`.
+
+| Reference | Full commit |
+|---|---|
+| [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe/tree/935817c66f5d6e64838f419692545f06787e485f) | `935817c66f5d6e64838f419692545f06787e485f` |
+| [Peer merge](https://github.com/ggml-org/llama.cpp/commit/74bca3950054eed1795f525cb9cf06bfe796492d) | `74bca3950054eed1795f525cb9cf06bfe796492d` |
+| [Peer comparison source](https://github.com/ggml-org/llama.cpp/tree/3c809f44383bcebc318b8cddd8c6d11aaa861e9b) | `3c809f44383bcebc318b8cddd8c6d11aaa861e9b` |
+| [Unsloth publication-compatible fork](https://github.com/unslothai/llama.cpp/tree/4c4de092d03c1be09101c03adde849b0d7a93a40) | `4c4de092d03c1be09101c03adde849b0d7a93a40` |
+| [ds4](https://github.com/antirez/ds4/tree/c97964b8aa77034a8e17afb10ca7a686c40ab511) | `c97964b8aa77034a8e17afb10ca7a686c40ab511` |
+| [Primary mlx-serve source](https://github.com/ddalcu/mlx-serve/tree/1932fe6be7bd002c77173ef3dd3729f78ae0acbe) | `1932fe6be7bd002c77173ef3dd3729f78ae0acbe` |
+
+The fork pin is the inspected `dsv41-all` revision whose enum assigns MXFP8 to
+43, not the current default branch. Later fork branches relocate MXFP8 (for
+example to 63); their type tables are not interchangeable with this lock.
+ds4's private V4.1 row representation is not an admitted artifact format.
+
+## Unsloth coverage and type-43 geometry
+
+All 78 members are locked, including UD-IQ1_M as an **excluded comparison**,
+every split member of each admissible quant, both DSpark companions, both
+projectors, the imatrix, all four interchangeable Engram files and the Engram
+restamping script. Inclusion in the identity inventory does not admit IQ1_M.
+
+The pinned [Engram guide](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/8a6ec9cf118e785a362ea94ee123c61c70553be6/engram/README.md)
+and ADR header audit give:
+
+| Quant | Engram type | Table shard / set count |
+|---|---|---|
+| UD-IQ1_S; UD-IQ1_M (excluded) | IQ4_NL | 5 / 5 |
+| UD-IQ2_XXS | Q5_K | 6 / 6 |
+| UD-Q2_K_XL | Q5_K | 7 / 7 |
+| UD-IQ3_XXS | Q6_K | 7 / 7 |
+| UD-IQ3_S | Q6_K | 8 / 8 |
+| UD-Q3_K_XL | fork MXFP8, wire 43 | 8 / 8 |
+| UD-Q4_K_XL; UD-Q8_K_XL | fork MXFP8, wire 43 | 8 / 9 |
+
+A bounded HTTP Range read of the published standalone MXFP8 table establishes
+GGUF v3, one tensor, name `per_layer_token_embd.weight`, shape
+256 × 768,022,850, wire type 43, tensor-relative offset zero and data start 192.
+The exact 192 header bytes are recorded in `type43_geometry` and re-read by
+`--geometry`; a server ignoring Range is rejected without reading its payload.
+
+The fork block is one E8M0 scale byte plus 32 E4M3 codes, **33 bytes / 32
+values**. A 256-wide row is 264 bytes. Therefore:
+
+```text
+768,022,850 × 264 + 192 = 202,758,032,592 bytes
+```
+
+This exactly matches the pinned member size. Upstream's wire 43 is unscaled
+F8_E4M3 (one byte/value): its 256-byte rows cannot account for that extent.
+The header and size establish layout, **not payload integrity or decoded-value
+parity**. Restamping a standalone table changes its content hash; such a local
+swap cannot retain the original Hub identity.
+
+## Primary served comparison artifact
+
+The Lossless inventory contains 80 root safetensors shards totaling
+309,150,021,216 bytes and two Engram safetensors shards totaling
+203,073,077,576 bytes. Including its seven non-weight members, all 89 members
+total **512,229,676,014 bytes**. No draft or vision shard is excluded.
+
+Both Engram members preserve the official checkpoint's size, Git blob and LFS
+payload identity under `engram/`:
+
+| Member suffix | Bytes | LFS SHA-256 |
+|---|---:|---|
+| `model-00047-of-00048.safetensors` | 101,535,150,936 | `76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5` |
+| `model-00048-of-00048.safetensors` | 101,537,926,640 | `9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd` |
+
+The official and served pack tokenizer identities also agree:
+
+| Member | Bytes | Git blob SHA-1 |
+|---|---:|---|
+| `tokenizer.json` | 6,367,257 | `6a15814dd25c934028034531da744c689f87ff21` |
+| `tokenizer_config.json` | 801 | `f3dad388a2bbfd6a8605bd02754acd86d9ca5112` |
+
+A retained Hugging Face tree-cache file is useful provenance, but is not the
+fresh local payload receipt. The verifier checks local bytes independently
+against the pinned live-API inventory; it never trusts cache metadata as proof.
+The inventory's `payload_evidence` and `runtime_evidence` describe evidence at
+initial metadata capture. Subsequent receipts, when present, are separate
+observations, bound to the SHA-256 of that immutable inventory.
+
+The [fresh local payload receipt](adr066-lossless-payload-receipt.json) verifies
+**all 89 members and 512,229,676,014 bytes**, including both Engram source
+shards and both tokenizer files, against the lock. The separate
+[metadata/source/golden receipt](adr066-reference-metadata-receipt.json) records
+the successful Hub, Git source, five-golden and header/extent checks. Both bind
+inventory SHA-256
+`02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b`.
+
+## Installed executable and effective runtime boundary
+
+The observed `command -v mlx-serve` entry is a symlink to the installed
+26.12.2 macOS arm64 distribution, not the retained source checkout's build
+output. The resolved executable is 41,488,944 bytes, SHA-256
+`8d3d621fd48dface0b9bf6bf24294f6f55269eda12b53149362ad2ccc8213346`;
+Mach-O UUID `962E6C09-300B-330D-9995-707EBDEAF70A`, minimum macOS 26.2,
+SDK 26.5. Its signature reports Developer ID Application: David Dalcu,
+team `S77TW432YG`, timestamp 2026-12-04 19:46:30. This is observed signature
+metadata, not an independently executed signature/notarization validation.
+
+`mlx-serve --version` (no model load) reports:
+
+```text
+mlx-serve 26.12.2 (fast)
+mlx 0.33.0
+mlx-c a26f2d584a14
+nax on (M5 neural accelerators)
+ggml 1.1.1 (171527522)
+llama.cpp b12774
+gguf 3
+ds4 9139e2a
+```
+
+`--version` does **not** report the mlx-serve source commit. The
+[installed-release receipt](adr066-installed-release-receipt.json) separately
+establishes byte identity between this executable and the executable streamed
+from the official [v26.12.2 release asset](https://github.com/ddalcu/mlx-serve/releases/tag/v26.12.2).
+That 99,060,437-byte archive has SHA-256
+`1a51266901f533323d1167437d9bbc1c26b1b83beb55b8c3347eee6b11c01689`;
+its exact tag commit is `c05df81c58d671a718e067b63ebba7e2d2f86f6d`.
+This proves official-release asset identity and its release-tag association,
+**not** a signed source attestation or reproducible build. The GitHub artifact
+attestation endpoint returned HTTP 404. The actual installed build must not be
+labelled `1932fe6`; that primary comparison-source pin is unchanged. Its embedded
+ds4 revision also differs from the standalone ds4 comparison-source pin above.
+
+Initially no running reference existed. The subsequently authorized
+[controlled runtime receipt](adr066-reference-runtime-receipt.json) binds one
+actual installed-release process to the freshly verified pack. It used a fresh
+temporary `HOME` and `TMPDIR`, an environment allowlist, no outside plugins,
+loopback only, context 1,048,576 and maximum concurrency 4. Before load, file
+identities matched the fresh streaming receipt, the binary digest matched,
+the port was free, no contending runtime/build existed and more than 360 GiB
+was free/reclaimable. No operator profile was read or changed.
+
+These five levers were **explicit process inputs**, not guessed defaults:
+`MLX_SERVE_DSV41_CED=1`, `MLX_SERVE_DSV41_ATTN_F16=1`,
+`MLX_SERVE_DSV41_HEAD8=1`, `MLX_SERVE_DSV41_FLASH_ATTN=1`,
+`MLX_SERVE_DSV41_EXACT=0`. They define this selected comparison profile,
+not an assertion about the owner's earlier unrecorded serving session.
+
+| Setting | Actual captured evidence |
+|---|---|
+| CED | One request logged 413 encoder-only rows plus 128 replay rows; CED was exercised, not merely enabled in source. |
+| Attention precision | Explicit process input selects F16 at loaded-model initialization in installed-release `deepseek_v41.zig:1984`; no dtype dump instrumented the individual attention kernels. |
+| Output head | Actual load log: head requantized to 8-bit. Installed-release source specifies group 64. Lossless pack identity does not imply an unchanged runtime head. |
+| Flash attention | Actual load log: flash and heads-region twin compiled; explicitly selected on. The log is not a per-kernel execution trace. |
+| Exact speculative rows | Explicitly selected off; `/v1/models` reports `spec_exact=false`. Do not confuse this with the separately reported MTP acceptance policy `exact`. |
+| Native DSpark | Load log: three stages; request log: `spec=dspark`, block 5, one stage round. `/props.settings.mtp`: loaded/on, adaptive, depth 6, exact acceptance, no context ceiling. |
+| Alternative drafter / PLD | `/props`: drafter none, PLD enabled with length 5 / key 3. The exercised request used DSpark, not PLD. |
+| KV / decode quantization | `/props`: KV off, attention mode auto, decode-attention quantization false. |
+| Prefix cache | `/props`: RAM enabled, budget 2,147,483,648 bytes, disk tier zero. Logs: capacity 32; decode-end checkpoint at token 543. No warm-reuse claim. |
+| Engram read cache | The request logged its Engram row wait without a “codes past the page cache” suffix; no independent row-cache-capacity or descriptor-state dump was exposed. |
+| Chunk / scheduling | `/props`: chunk 8,192, prefill/decode share 0.25, maximum concurrency 4. The endpoint also reports `total_slots=1`; no four-agent qualification is inferred. |
+| Sampling / context / TP | Exact request: temperature 0, seed 0, max_tokens 1, unary; context 1,048,576 from launch; no distributed launch. Top-p/top-k were omitted, and `/v1/models` reports generation defaults null: no independent resolved sampler-parameter dump was exposed. |
+
+The single completion materialized CED and DSpark only; it is **not a quality,
+performance, four-agent, vision, prefix-reuse or exact-recovery acceptance run**.
+The response's incidental timing counters are retained as raw evidence and are
+not a benchmark. `/v1/models` reports native `mtp_loaded=false` /
+`mtp_available=false` while `/props` reports loaded/on and the actual request
+uses DSpark. This observed reporting discrepancy is retained rather than
+silently choosing one endpoint as universal truth.
+
+The controlled process was terminated in `finally`, reaped, and its listener
+was confirmed gone; both cleanup facts are in the receipt. Scratch profile
+state was removed. Q1 owns the full host/resource receipt; this capture binds
+the model identifier, machine model, memory preflight and loaded settings but
+does not replace Q1. The installed-release association is proven separately;
+signed/reproducible source-build attestation, individual attention/flash kernel
+execution traces and the unexposed sampler/Engram internals remain unproven.
+B6 must explicitly adopt the selected profile and freeze its quality envelope.
+
+## Reproduction and receipt meaning
+
+From the repository root (Python standard library only):
+
+```sh
+python3 -m unittest discover -s scripts -p test_adr066_reference_lock.py -v
+python3 scripts/verify_adr066_reference_lock.py \
+  --hub --sources --goldens --geometry --receipt /tmp/adr066-reference-metadata.json
+```
+
+This re-derives every recorded Hub member's size and Git/LFS identity, checks
+exact resolved revisions and membership, checks source commits/root trees and
+inspected type-table bytes, reproduces the five goldens and checks published
+type-43 geometry. **`hub-metadata-only` is not local payload proof.**
+
+To reproduce installed executable/release association without running it, set
+`REFERENCE_BINARY` to the installed executable:
+
+```sh
+python3 scripts/verify_adr066_release_binary.py --binary "$REFERENCE_BINARY" \
+  --receipt /tmp/adr066-installed-release.json
+```
+
+This hashes the small executable, checks the exact release tag and published
+asset digest, then streams the archive without extracting it to disk. The
+executable inside it must match the installed executable byte for byte.
+
+Only in an integration-owner-reserved model/GPU window, with the same freshly
+verified file identities and more than 360 GiB free/reclaimable:
+
+```sh
+python3 scripts/capture_adr066_reference_runtime.py \
+  --binary "$REFERENCE_BINARY" --model "$MODEL_DIR" \
+  --payload-receipt /tmp/adr066-lossless-payload.json --port 18091 \
+  --receipt /tmp/adr066-reference-runtime.json \
+  --raw-log /tmp/adr066-reference-runtime.log --one-completion --reserved-host
+```
+
+The helper checks contention, binds a free private port, uses fresh supported
+HOME-based profile isolation and explicit environment, records `/props` and
+`/v1/models`, makes at most one seeded one-token completion, and guarantees
+process cleanup on success/failure. The raw log stays local; the checked-in
+receipt uses logical artifact/profile labels instead of personal paths.
+
+For a separately reserved disk-hash window, set `MODEL_DIR` to the retained
+Lossless pack directory and run:
+
+```sh
+python3 scripts/verify_adr066_reference_lock.py \
+  --pack lossless --local "$MODEL_DIR" --allow-large-payload \
+  --receipt /tmp/adr066-lossless-payload.json
+```
+
+The streaming pass uses one worker and one reusable 8 MiB buffer, reads every
+pack member including both Engram sources and tokenizer files, applies Darwin
+`F_NOCACHE`, and records fresh SHA-256 plus size and observed file identities.
+It never memory-maps, materializes or modifies shards. Missing members, wrong
+sizes, same-size corruption, changed files and escaping symlinks fail closed.
+Large hashing requires the explicit reservation flag. Receipts are emitted only
+after all requested operations pass; existing receipt paths are never overwritten.
+Extra local cache/download bookkeeping is not mistaken for a Hub member.
+
+Payload hashes prove retained-byte identity, not model quality, conversion
+value equivalence, runtime numerical modes or served performance. Official and
+Unsloth full payloads have not been downloaded or hashed by this work.
