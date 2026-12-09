@@ -124,7 +124,7 @@ The defaults below govern execution. Changing the accepted product or numerical 
 - **Structure.** V4.1 is a `Deepseek4Variant::{V4Flash0731, V41Flash1017}` inside `src/inference/models/deepseek4/`, resolved only from the exact `general.architecture` string; every divergent behaviour is an exhaustive `match`, and unknown strings still fail. A per-layer `LayerPlan` resolved once at load replaces the `ratio == 4/128` predicates. V4.1-only logic lives in new focused files. One binary serves both variants. Rationale: reuses the ADR-063 scheduler, joint-decode, cooperative-prefill, anchor and supervisor machinery (about 6,300 serve LOC and 673 `engine.rs` references typed on DeepSeek), follows the `Qwen35Variant` precedent and what both peers converged on (ds4 variant enum; the peer's subclass), and keeps AGENTS.md's explicit-family rule.
 - **Experimental gating until qualification.** `deepseek41` serving and `deepseek_v41` conversion require `HF2Q_UNSAFE_EXPERIMENTS=1` until E7b qualifies the primary profile through Q2a/Q3/Q4/Q5. Additional artifacts require their own Q2b/Q2c or section M evidence. No release advertises support merely because this ADR or an admission branch exists.
 - **First milestone.** Q2a proves `deepseek41-mxfp4-lossless` with the owned drafter and projector, followed by the Q3/Q4 matched served qualification and Q6 release. Q2b/Q2c, C9d and section M qualify additional artifacts independently; they do not gate the primary profile's release.
-- **Engram placement.** The table is never mapped as a Metal buffer, never joins the residency set and contributes zero resident bytes beyond a fixed staging buffer. Rows are read on the CPU with parallel `pread` on a dedicated descriptor, sorted and deduplicated per batch, decoded on the CPU into a BF16 staging buffer, and prefetched during prefill. `F_NOCACHE` is on provisionally; L3 measures it against buffered reads and keeps the faster one. No row cache in the first release, and no resident-table mode.
+- **Engram placement.** The table is never mapped as a Metal buffer, never joins the residency set and contributes zero resident bytes beyond a fixed staging buffer. Rows are read on the CPU with parallel `pread` on a dedicated descriptor, sorted and deduplicated per batch, decoded on the CPU into a BF16 staging buffer, and prefetched during prefill. `F_NOCACHE` is enabled: L3's paired 100 GB synthetic-table observations were faster than buffered reads for both decode and 2,048-token prefill; `docs/research/ADR-066-l3-engram-ssd-results.json` records the exact scope and source. No row cache in the first release, and no resident-table mode.
 - **Type 43.** mlx-native classifies a type-43 tensor by its byte extent, defined as the distance to the next tensor's offset or to end of file, less at most one alignment unit of padding: 264 bytes per 256-wide row is fork MXFP8, 256 bytes is upstream F8_E4M3. Exactly one layout MUST match; a tensor whose extent fits neither layout, or fits both (possible for tiny tensors within the padding tolerance), fails closed unless an explicit `deepseek41.engram.encoding` marker names the layout and the marker agrees with the extent. hf2q-written MXFP8 tables always carry `deepseek41.engram.encoding = "mxfp8_e4m3_e8m0_32"`. ds4's private row layout is not accepted.
 - **Shard sets.** A set is opened from its `-00001-of-NNNNN` path following the peer's validation rules (shard 0 first, `split.no` per shard, `split.count`, no duplicate tensors, `split.tensors.count` total), plus a check that no extra shard exists. The Engram shard is located by the tensor name `per_layer_token_embd.weight`. Hub-resolved sets MUST match the B2 lock's size and LFS SHA-256 per shard; a one-time SHA-256 per shard is recorded in the managed store and not repeated on every load. Local sets opened by path have no Hub identity: they load, and receipts label them `unverified-local`; this is how an unsloth Engram swap runs. Cache fingerprints include a content hash of the Engram shard, computed once per file identity, so a swapped table never reuses another table's cached state.
 - **Artifact identity.** V4.1 artifacts are identified by an explicit selector (an unsloth label such as `UD-Q4_K_XL` or an hf2q profile name) plus the shard-set identity, not by `general.file_type`.
@@ -662,6 +662,24 @@ Delivery boundary: Merged to main.
 Outcome: Engram contributions for any decode or prefill batch are produced from the table on disk, with bounded memory.
 
 Requirement: hf2q MUST produce, for each batch, the BF16 Engram rows the reference would gather, reading the table from disk as described under Defaults and decoding through N6.
+
+The owned `deepseek4::engram` consumer binds the serialized compressed-token
+hash geometry to the excluded table's retained descriptor. Each sequence keeps
+only its three-token lookback; failed reads and cancelled/dropped prefetches
+join every reader without publishing prepared hash history. Sorted, deduplicated
+parallel `pread` uses N6's resolved-layout BF16 decoder, not a second codec or a
+table mapping. A chunk is at most 2,048 tokens; its fixed staging/metadata and
+worker-stack charges are exposed separately from allocator/runtime bookkeeping.
+These primitives do not admit the V4.1 graph or certify a whole-model load.
+
+`scripts/generate_adr066_engram_hash_oracle.py` reproduces frozen hash IDs with
+the pinned official Torch forward and complete pinned metadata-only first shard.
+`scripts/generate_adr066_engram_io_fixture.py` writes the benchmark's 100 GB
+physical BF16 table (a smaller `--bytes` spike remains explicitly labelled).
+The ignored `materialized_table_decode_prefill_and_native_layer_overlap` case
+records paired buffered/`F_NOCACHE` observations, independent row-value checks,
+and completed physical reads during actual native BF16-weight linear layers.
+Its synthetic layer scope is not a trained-model or served-performance claim.
 
 Acceptance:
 

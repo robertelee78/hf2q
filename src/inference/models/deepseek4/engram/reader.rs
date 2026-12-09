@@ -1,0 +1,634 @@
+//! Bounded CPU-only Engram gathers from the parser's retained tensor descriptor.
+//!
+//! Exclude the table before creating any device mappings. This reader cannot
+//! revoke mappings that a caller has already made. Same-inode writes are not
+//! supported; replacing or unlinking the public pathname is safe.
+use half::bf16;
+use mlx_native::gguf::{GgufFile, GgufRowDecoder, GgufRowWorkspace, ENGRAM_ROW_WIDTH};
+use mlx_native::MlxError;
+use std::fs::File;
+use std::io;
+use std::mem::size_of;
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+
+pub const ENGRAM_TABLE_NAME: &str = "per_layer_token_embd.weight";
+const WORKER_STACK_BYTES: usize = 256 * 1024;
+const MAX_WORKERS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngramIoPolicy {
+    Buffered,
+    /// Darwin F_NOCACHE, explicitly refused on other platforms.
+    NoCache,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EngramReaderConfig {
+    pub max_selected_rows: usize,
+    pub workers: usize,
+    pub io_policy: EngramIoPolicy,
+}
+
+impl Default for EngramReaderConfig {
+    fn default() -> Self {
+        Self {
+            max_selected_rows: 2048 * 24,
+            workers: 4,
+            io_policy: EngramIoPolicy::NoCache,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngramReadError {
+    #[error("Engram table must be excluded before device mapping")]
+    TableNotExcluded,
+    #[error("invalid Engram reader configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("Engram selection has {selected} rows, capacity is {capacity}")]
+    Capacity { selected: usize, capacity: usize },
+    #[error("Engram row {row} at selection {index} exceeds row count {row_count}")]
+    RowOutOfRange {
+        index: usize,
+        row: u64,
+        row_count: u64,
+    },
+    #[error("F_NOCACHE is supported only on Darwin")]
+    NoCacheUnsupported,
+    #[error("Engram read cancelled")]
+    Cancelled,
+    #[error("Engram reader worker panicked")]
+    WorkerPanicked,
+    #[error(transparent)]
+    Native(#[from] MlxError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+type Result<T, E = EngramReadError> = std::result::Result<T, E>;
+
+/// Exact fixed application-owned storage, independent of table size and batch
+/// length. Includes both decoded staging and selection-order output, every
+/// index, native workspace, fixed handle slot and owner/control structure.
+/// Allocator and standard-library thread/Arc bookkeeping are not included.
+/// Thread stack reservations are reported separately; table residency is zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngramStagingAllocation {
+    pub selection_index_bytes: usize,
+    pub selected_output_bytes: usize,
+    pub worker_row_ids_bytes: usize,
+    pub worker_output_bytes: usize,
+    pub native_workspace_bytes: usize,
+    pub fixed_control_bytes: usize,
+    pub worker_stack_reservation_bytes: usize,
+}
+
+impl EngramStagingAllocation {
+    pub fn staging_bytes(self) -> usize {
+        self.selection_index_bytes
+            + self.selected_output_bytes
+            + self.worker_row_ids_bytes
+            + self.worker_output_bytes
+            + self.native_workspace_bytes
+            + self.fixed_control_bytes
+    }
+
+    pub fn including_worker_stacks_bytes(self) -> usize {
+        self.staging_bytes() + self.worker_stack_reservation_bytes
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Selection {
+    row: u64,
+    output_index: usize,
+}
+
+struct WorkerStaging {
+    rows: Box<[u64]>,
+    values: Box<[bf16]>,
+    row_count: usize,
+    workspace: GgufRowWorkspace,
+}
+
+struct Cancellation {
+    cancelled: AtomicBool,
+    #[cfg(test)]
+    hook: Option<Arc<ReadHook>>,
+    #[cfg(test)]
+    completed_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Cancellation {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            // The predicate and notification share this mutex, so cancellation
+            // cannot be lost between the hook's predicate check and its wait.
+            let _state = lock(&hook.state);
+            hook.changed.notify_all();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+// Also cancels peers on unwinding. The reader still owns and joins all handles.
+struct CancelOnFailure<'a> {
+    cancellation: &'a Cancellation,
+    succeeded: bool,
+}
+
+impl Drop for CancelOnFailure<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.cancellation.cancel();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A worker panic can poison its workspace, but the next batch overwrites
+    // its complete selected range. Retaining that allocation permits reuse.
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let no_cache = i32::from(policy == EngramIoPolicy::NoCache);
+        // F_NOCACHE affects the retained open file description; explicitly set
+        // either policy rather than assuming a cloned FD has fresh flags.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, no_cache) };
+        if result == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        match policy {
+            EngramIoPolicy::Buffered => Ok(()),
+            EngramIoPolicy::NoCache => Err(EngramReadError::NoCacheUnsupported),
+        }
+    }
+}
+
+/// Owns only a retained FD and capacity-bounded staging, never a table mapping,
+/// cache, pathname, or device object. Each batch starts at most `workers`
+/// dedicated threads, using disjoint sorted contiguous unique-row partitions.
+/// Every completion path joins all of those threads before exposing the reader.
+pub struct EngramReader {
+    file: Arc<File>,
+    decoder: GgufRowDecoder,
+    source_range: Range<u64>,
+    config: EngramReaderConfig,
+    allocation: EngramStagingAllocation,
+    selection: Box<[Selection]>,
+    output: Box<[bf16]>,
+    workers: Box<[Arc<Mutex<WorkerStaging>>]>,
+    handles: Box<[Option<JoinHandle<Result<()>>>]>,
+    cancellation: Arc<Cancellation>,
+    selected_rows: usize,
+}
+
+impl EngramReader {
+    pub fn new(gguf: &GgufFile, config: EngramReaderConfig) -> Result<Self> {
+        if !gguf.is_tensor_excluded(ENGRAM_TABLE_NAME) {
+            return Err(EngramReadError::TableNotExcluded);
+        }
+        if config.max_selected_rows == 0 {
+            return Err(EngramReadError::InvalidConfig("capacity must be positive"));
+        }
+        if config.workers == 0
+            || config.workers > MAX_WORKERS
+            || config.workers > config.max_selected_rows
+        {
+            return Err(EngramReadError::InvalidConfig(
+                "workers must be in 1..=min(32, capacity)",
+            ));
+        }
+        let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
+        let decoder = source.row_decoder()?;
+        let source_range = source.range();
+        let file = source.try_clone_file()?;
+        apply_policy(&file, config.io_policy)?;
+        let per_worker = config.max_selected_rows.div_ceil(config.workers);
+        let checked_product = |a: usize, b: usize| {
+            a.checked_mul(b).ok_or(EngramReadError::InvalidConfig(
+                "staging allocation size overflows usize",
+            ))
+        };
+        let output_values = checked_product(config.max_selected_rows, ENGRAM_ROW_WIDTH)?;
+        let worker_values = checked_product(per_worker, ENGRAM_ROW_WIDTH)?;
+        let total_worker_rows = checked_product(per_worker, config.workers)?;
+        let allocation = EngramStagingAllocation {
+            selection_index_bytes: checked_product(
+                config.max_selected_rows,
+                size_of::<Selection>(),
+            )?,
+            selected_output_bytes: checked_product(output_values, size_of::<bf16>())?,
+            worker_row_ids_bytes: checked_product(total_worker_rows, size_of::<u64>())?,
+            worker_output_bytes: checked_product(
+                checked_product(total_worker_rows, ENGRAM_ROW_WIDTH)?,
+                size_of::<bf16>(),
+            )?,
+            native_workspace_bytes: checked_product(config.workers, size_of::<GgufRowWorkspace>())?,
+            fixed_control_bytes: size_of::<Self>()
+                + size_of::<File>()
+                + size_of::<Cancellation>()
+                + checked_product(
+                    config.workers,
+                    size_of::<Arc<Mutex<WorkerStaging>>>()
+                        + size_of::<Option<JoinHandle<Result<()>>>>()
+                        + size_of::<Mutex<WorkerStaging>>()
+                        - size_of::<GgufRowWorkspace>(),
+                )?,
+            worker_stack_reservation_bytes: checked_product(config.workers, WORKER_STACK_BYTES)?,
+        };
+        let mut total = 0usize;
+        for bytes in [
+            allocation.selection_index_bytes,
+            allocation.selected_output_bytes,
+            allocation.worker_row_ids_bytes,
+            allocation.worker_output_bytes,
+            allocation.native_workspace_bytes,
+            allocation.fixed_control_bytes,
+            allocation.worker_stack_reservation_bytes,
+        ] {
+            total = total
+                .checked_add(bytes)
+                .ok_or(EngramReadError::InvalidConfig(
+                    "total staging allocation size overflows usize",
+                ))?;
+        }
+        // Rust allocations must individually fit isize, even on 64-bit hosts.
+        if total > isize::MAX as usize {
+            return Err(EngramReadError::InvalidConfig("staging exceeds isize::MAX"));
+        }
+        let mut workers = Vec::with_capacity(config.workers);
+        for _ in 0..config.workers {
+            workers.push(Arc::new(Mutex::new(WorkerStaging {
+                rows: vec![0; per_worker].into_boxed_slice(),
+                values: vec![bf16::ZERO; worker_values].into_boxed_slice(),
+                row_count: 0,
+                workspace: GgufRowWorkspace::default(),
+            })));
+        }
+        Ok(Self {
+            file: Arc::new(file),
+            decoder,
+            source_range,
+            config,
+            allocation,
+            selection: vec![
+                Selection {
+                    row: 0,
+                    output_index: 0
+                };
+                config.max_selected_rows
+            ]
+            .into_boxed_slice(),
+            output: vec![bf16::ZERO; output_values].into_boxed_slice(),
+            workers: workers.into_boxed_slice(),
+            handles: (0..config.workers)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            cancellation: Arc::new(Cancellation {
+                cancelled: AtomicBool::new(false),
+                #[cfg(test)]
+                hook: None,
+                #[cfg(test)]
+                completed_reads: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            selected_rows: 0,
+        })
+    }
+
+    pub fn config(&self) -> EngramReaderConfig {
+        self.config
+    }
+
+    pub fn row_count(&self) -> u64 {
+        self.decoder.row_count()
+    }
+
+    pub fn source_range(&self) -> Range<u64> {
+        self.source_range.clone()
+    }
+
+    pub fn staging_allocation(&self) -> EngramStagingAllocation {
+        self.allocation
+    }
+
+    pub fn gather(&mut self, rows: &[u64]) -> Result<&[bf16]> {
+        self.prefetch(rows)?.wait()
+    }
+
+    /// Copies only the bounded selection; the caller's slice need not outlive
+    /// this call. The returned guard exclusively borrows the reader, not the
+    /// independent layer computation with which this job may overlap.
+    pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
+        // Handles can remain only if a caller deliberately forgot its guard.
+        // Reclaim those before touching any staging or starting another job.
+        self.cancel_jobs()?;
+        if rows.len() > self.config.max_selected_rows {
+            return Err(EngramReadError::Capacity {
+                selected: rows.len(),
+                capacity: self.config.max_selected_rows,
+            });
+        }
+        for (index, &row) in rows.iter().enumerate() {
+            if row >= self.decoder.row_count() {
+                return Err(EngramReadError::RowOutOfRange {
+                    index,
+                    row,
+                    row_count: self.decoder.row_count(),
+                });
+            }
+        }
+        // Whole-selection validation above precedes all staging/output writes.
+        self.selected_rows = rows.len();
+        let selection = &mut self.selection[..rows.len()];
+        for (output_index, (&row, item)) in rows.iter().zip(selection.iter_mut()).enumerate() {
+            *item = Selection { row, output_index };
+        }
+        selection.sort_unstable_by_key(|item| item.row);
+        let unique_count = selection
+            .iter()
+            .enumerate()
+            .filter(|&(i, item)| i == 0 || selection[i - 1].row != item.row)
+            .count();
+        let partition = unique_count.div_ceil(self.config.workers).max(1);
+        let mut selection_index = 0;
+        for worker in self.workers.iter() {
+            let mut staging = lock(worker);
+            staging.row_count = 0;
+            while selection_index < selection.len() && staging.row_count < partition {
+                let row = selection[selection_index].row;
+                let index = staging.row_count;
+                staging.rows[index] = row;
+                staging.row_count += 1;
+                while selection_index < selection.len() && selection[selection_index].row == row {
+                    selection_index += 1;
+                }
+            }
+        }
+        self.cancellation.cancelled.store(false, Ordering::Release);
+        #[cfg(test)]
+        self.cancellation
+            .completed_reads
+            .store(0, Ordering::Release);
+        for worker_index in 0..self.workers.len() {
+            if lock(&self.workers[worker_index]).row_count == 0 {
+                continue;
+            }
+            let worker = Arc::clone(&self.workers[worker_index]);
+            let file = Arc::clone(&self.file);
+            let cancellation = Arc::clone(&self.cancellation);
+            let decoder = self.decoder;
+            let source_range = self.source_range.clone();
+            let handle = thread::Builder::new()
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || read_partition(worker, file, decoder, source_range, cancellation));
+            match handle {
+                Ok(handle) => self.handles[worker_index] = Some(handle),
+                Err(error) => {
+                    // Even a partial thread-start failure owns all earlier
+                    // handles until they have been cancelled and joined.
+                    let _ = self.cancel_jobs();
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(EngramPrefetch { reader: Some(self) })
+    }
+
+    fn join_jobs(&mut self, cancel: bool) -> Result<()> {
+        if cancel {
+            self.cancellation.cancel();
+        }
+        let mut failure = None;
+        let mut cancelled = false;
+        for slot in self.handles.iter_mut() {
+            let Some(handle) = slot.take() else {
+                continue;
+            };
+            let result = match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(EngramReadError::WorkerPanicked),
+            };
+            match result {
+                Ok(()) => {}
+                Err(EngramReadError::Cancelled) => cancelled = true,
+                Err(error) => {
+                    self.cancellation.cancel();
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            Err(error)
+        } else if cancelled || cancel {
+            Err(EngramReadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cancel_jobs(&mut self) -> Result<()> {
+        match self.join_jobs(true) {
+            Err(EngramReadError::Cancelled) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn finish(&mut self) -> Result<&[bf16]> {
+        self.join_jobs(false)?;
+        // Each unique row is read exactly once. Scatter its BF16 bits to every
+        // original selection position, preserving duplicates without decoding.
+        let mut index = 0;
+        for worker in self.workers.iter() {
+            let staging = lock(worker);
+            for row_index in 0..staging.row_count {
+                let row = staging.rows[row_index];
+                let values = &staging.values
+                    [row_index * ENGRAM_ROW_WIDTH..(row_index + 1) * ENGRAM_ROW_WIDTH];
+                while index < self.selected_rows && self.selection[index].row == row {
+                    let start = self.selection[index].output_index * ENGRAM_ROW_WIDTH;
+                    self.output[start..start + ENGRAM_ROW_WIDTH].copy_from_slice(values);
+                    index += 1;
+                }
+            }
+        }
+        Ok(&self.output[..self.selected_rows * ENGRAM_ROW_WIDTH])
+    }
+}
+
+impl Drop for EngramReader {
+    fn drop(&mut self) {
+        let _ = self.cancel_jobs();
+    }
+}
+
+/// Dropping a guard cancels and joins; `wait` and `cancel` also join on errors.
+#[must_use = "dropping the prefetch cancels and joins its readers"]
+pub struct EngramPrefetch<'a> {
+    reader: Option<&'a mut EngramReader>,
+}
+
+impl<'a> EngramPrefetch<'a> {
+    /// Test-only physical-read progress, without locking worker staging or
+    /// adding production observers. Counts only completed, successful preads.
+    #[cfg(test)]
+    pub(super) fn io_progress(&self) -> (usize, bool) {
+        let reader = self.reader.as_ref().expect("owned prefetch reader");
+        (
+            reader.cancellation.completed_reads.load(Ordering::Acquire),
+            reader
+                .handles
+                .iter()
+                .all(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished)),
+        )
+    }
+
+    pub fn wait(mut self) -> Result<&'a [bf16]> {
+        self.reader.take().expect("owned prefetch reader").finish()
+    }
+
+    pub fn cancel(mut self) -> Result<()> {
+        self.reader
+            .take()
+            .expect("owned prefetch reader")
+            .cancel_jobs()
+    }
+}
+
+impl Drop for EngramPrefetch<'_> {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.cancel_jobs();
+        }
+    }
+}
+
+fn read_partition(
+    worker: Arc<Mutex<WorkerStaging>>,
+    file: Arc<File>,
+    decoder: GgufRowDecoder,
+    source: Range<u64>,
+    cancellation: Arc<Cancellation>,
+) -> Result<()> {
+    let mut on_failure = CancelOnFailure {
+        cancellation: &cancellation,
+        succeeded: false,
+    };
+    let mut staging = lock(&worker);
+    let WorkerStaging {
+        rows,
+        values,
+        row_count,
+        workspace,
+    } = &mut *staging;
+    for index in 0..*row_count {
+        if cancellation.is_cancelled() {
+            return Err(EngramReadError::Cancelled);
+        }
+        let mut cancelled_at_boundary = false;
+        let result = decoder.read_at_bf16(
+            source.clone(),
+            |offset, bytes| {
+                #[cfg(test)]
+                if let Some(hook) = &cancellation.hook {
+                    hook.boundary(offset, &cancellation)?;
+                }
+                if cancellation.is_cancelled() {
+                    cancelled_at_boundary = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Engram cancelled",
+                    ));
+                }
+                file.read_exact_at(bytes, offset)?;
+                #[cfg(test)]
+                cancellation.completed_reads.fetch_add(1, Ordering::Release);
+                Ok(())
+            },
+            &rows[index..index + 1],
+            &mut values[index * ENGRAM_ROW_WIDTH..(index + 1) * ENGRAM_ROW_WIDTH],
+            workspace,
+        );
+        if cancelled_at_boundary {
+            return Err(EngramReadError::Cancelled);
+        }
+        result?;
+    }
+    on_failure.succeeded = true;
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ReadHook {
+    state: Mutex<ReadHookState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ReadHookState {
+    gate: bool,
+    entered: usize,
+    offsets: Vec<u64>,
+    fail_next: bool,
+    panic_next: bool,
+}
+
+#[cfg(test)]
+impl ReadHook {
+    fn boundary(&self, offset: u64, cancellation: &Cancellation) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        state.entered += 1;
+        self.changed.notify_all();
+        while state.gate && !cancellation.is_cancelled() {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if std::mem::take(&mut state.panic_next) {
+            // Do not poison the hook's mutex itself.
+            drop(state);
+            panic!("injected Engram read boundary panic");
+        }
+        if std::mem::take(&mut state.fail_next) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "injected read failure",
+            ));
+        }
+        state.offsets.push(offset);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod tests;

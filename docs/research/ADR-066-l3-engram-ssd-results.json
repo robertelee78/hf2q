@@ -1,0 +1,269 @@
+{
+  "schema": "hf2q.adr066-l3-io-benchmark.v1",
+  "profile": "full",
+  "source_candidate": "40e27b038e7d040794247b263364b295f8be5f44",
+  "native_version": "0.27.1",
+  "macos": [
+    "27.2.1",
+    "26B131"
+  ],
+  "fixture": {
+    "schema": "hf2q.adr066-l3-io-fixture.v1",
+    "purpose": "synthetic physical table; not trained-model or graph qualification",
+    "payload_bytes": 100000000000,
+    "rows": 195312500,
+    "columns": 256,
+    "wire_type": 30,
+    "payload_start": 96,
+    "bytes": 100000000096,
+    "allocated_bytes": 100011610112,
+    "streamed_sha256": "8d2584d3ac28139904332083aa7cbdad867db836d56dc318ee5ef5c8349448a1",
+    "recipe_sha256": "8d95726000fd23d0326c542931dfb1586766a02d93f0592d3a383b0ec208dfa2",
+    "value_bits": "0x3e00 + ((row % 1024) * 13 + column * 7) % 0x700",
+    "file_identity": {
+      "st_dev": 16777232,
+      "st_ino": 2657522,
+      "st_size": 100000000096,
+      "st_mtime_ns": 1796826876506635420,
+      "st_ctime_ns": 1796826876506635420
+    },
+    "creation_seconds": 34.26473337499192
+  },
+  "observations": [
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000715334,
+      "prefill_seconds": 0.845752542,
+      "prefill_tokens_per_second": 2421.5120833772203,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": true,
+      "pair": 0
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 9.0042e-05,
+      "prefill_seconds": 0.027517875,
+      "prefill_tokens_per_second": 74424.35144428848,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": true,
+      "pair": 0
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 0.000721334,
+      "prefill_seconds": 0.853923375,
+      "prefill_tokens_per_second": 2398.3416544839283,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 1
+    },
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000650958,
+      "prefill_seconds": 0.851508625,
+      "prefill_tokens_per_second": 2405.1429895968463,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 1
+    },
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000662,
+      "prefill_seconds": 0.841988834,
+      "prefill_tokens_per_second": 2432.336293903869,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 2
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 8.5791e-05,
+      "prefill_seconds": 0.033695875,
+      "prefill_tokens_per_second": 60778.9529133759,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 2
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 0.000719125,
+      "prefill_seconds": 0.843227,
+      "prefill_tokens_per_second": 2428.76473357708,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 3
+    },
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000637167,
+      "prefill_seconds": 0.829322,
+      "prefill_tokens_per_second": 2469.487123216314,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 3
+    },
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000650125,
+      "prefill_seconds": 0.823879583,
+      "prefill_tokens_per_second": 2485.800160919876,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 4
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 8.2958e-05,
+      "prefill_seconds": 0.02745625,
+      "prefill_tokens_per_second": 74591.39540177555,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 4
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 0.00074325,
+      "prefill_seconds": 0.834865791,
+      "prefill_tokens_per_second": 2453.088894140591,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 5
+    },
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000642625,
+      "prefill_seconds": 0.81076575,
+      "prefill_tokens_per_second": 2526.0070495084433,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 5
+    },
+    {
+      "policy": "Buffered",
+      "decode_seconds": 0.000626375,
+      "prefill_seconds": 0.809065334,
+      "prefill_tokens_per_second": 2531.3159691007104,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 6
+    },
+    {
+      "policy": "NoCache",
+      "decode_seconds": 8.1708e-05,
+      "prefill_seconds": 0.035075375,
+      "prefill_tokens_per_second": 58388.54181886865,
+      "selected_rows": 49152,
+      "staging_bytes": 51518036,
+      "including_worker_stacks_bytes": 52566612,
+      "physical_table_mapped_bytes": 0,
+      "all_bf16_rows_match_independent_pattern": true,
+      "warmup": false,
+      "pair": 6
+    }
+  ],
+  "summary": [
+    {
+      "policy": "Buffered",
+      "observations": 6,
+      "decode_median_seconds": 0.000646375,
+      "prefill_median_seconds": 0.8266007915
+    },
+    {
+      "policy": "NoCache",
+      "observations": 6,
+      "decode_median_seconds": 0.000402458,
+      "prefill_median_seconds": 0.434970583
+    }
+  ],
+  "overlap": {
+    "policy": "NoCache",
+    "completed_preads_before_layer": 1,
+    "completed_preads_after_layer": 79,
+    "native_linear_layers": 1,
+    "native_layer_scope_seconds": 0.001928834,
+    "prefetch_total_seconds": 0.82300375,
+    "layer_shape": [
+      2048,
+      512,
+      512
+    ],
+    "layer_weight_dtype": "BF16",
+    "layer_output_exact": true,
+    "row_output_exact": true,
+    "boundary": "successful physical preads during native GPU layer submission/wait; not a full V4.1 graph"
+  },
+  "claims_not_made": [
+    "trained-model performance",
+    "full V4.1 graph admission",
+    "served quality",
+    "Metal table residency",
+    "B6 threshold freeze"
+  ],
+  "validation": {
+    "engram_tests_passed": 25,
+    "config_tests_passed": 7,
+    "oracle_sha256": "3c466095d25fe85c26f45eacaee7e57f84440885cfb93a9b7771706231697cae",
+    "oracle_expected_ids": 2688,
+    "commands": [
+      "cargo check --locked --bin hf2q",
+      "cargo test --locked --bin hf2q inference::models::deepseek4::engram:: -- --test-threads=1",
+      "cargo test --locked --bin hf2q inference::models::deepseek4::config::tests -- --test-threads=1",
+      "python3 scripts/generate_adr066_engram_io_fixture.py --output FRESH_TABLE",
+      "GIT_COMMIT_SHA=SOURCE HF2Q_ENGRAM_IO_FIXTURE=FRESH_TABLE HF2Q_ENGRAM_IO_REPORT=FRESH_REPORT HF2Q_ENGRAM_IO_PROFILE=full cargo test --release --locked --bin hf2q materialized_table_decode_prefill_and_native_layer_overlap -- --ignored --nocapture --test-threads=1"
+    ]
+  },
+  "io_limits": "Materialized extents and successful pread completion are observed. Neither F_NOCACHE nor these counters establish cold physical-media reads; no global purge or device-counter evidence is claimed.",
+  "selected_policy": "NoCache: lower paired six-observation decode and prefill medians on this host and synthetic workload."
+}
