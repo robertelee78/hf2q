@@ -1,0 +1,143 @@
+{
+  "schema": "hf2q.adr066-c2-engram-parity.v1",
+  "purpose": "Comparison-only fixture; production conversion derives metadata from the official tokenizer and never reads this reference.",
+  "inventory": {
+    "repository": "robertelee78/hf2q",
+    "path": "docs/research/adr066-reference-inventory.json",
+    "sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b"
+  },
+  "source": {
+    "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+    "revision": "8a6ec9cf118e785a362ea94ee123c61c70553be6",
+    "member": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf",
+    "inventory_identity": {
+      "git_blob_sha1": "a3c7245497e84a76d3612cefff8f2dedf00a984d",
+      "lfs_sha256": "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f",
+      "lfs_size": 5780589,
+      "size": 5780589
+    },
+    "identity_scope": "Inventory association only. The full GGUF payload was neither downloaded nor hashed.",
+    "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/8a6ec9cf118e785a362ea94ee123c61c70553be6/UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf"
+  },
+  "retrieval": {
+    "method": "HTTP GET with bounded Range and Accept-Encoding: identity; reject non-206 or mismatched Content-Range before reading the body",
+    "ranges": [
+      {
+        "range": "bytes=0-23",
+        "status": 206,
+        "content_range": "bytes 0-23/5780589",
+        "sha256": "3ec6a8f58f690eebb3c2bd63d98493f4e6c0580f62e98747c03dc7109721b7c8"
+      },
+      {
+        "range": "bytes=24-65535",
+        "status": 206,
+        "content_range": "bytes 24-65535/5780589",
+        "sha256": "8aa8dc53f1f31b9a8a715c5bfe087bfc9d52b692e52451428f744acf9e48643b"
+      },
+      {
+        "range": "bytes=4577-521696",
+        "status": 206,
+        "content_range": "bytes 4577-521696/5780589",
+        "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"
+      }
+    ],
+    "requested_bytes": 582656,
+    "tensor_payload_bytes": 0,
+    "complete_member_downloaded": false
+  },
+  "reference_fixture": {
+    "file": "engram-shard1.gguf-prefix",
+    "size": 521697,
+    "sha256": "f0be22d11dbde5b6f92624dc1c1ef61e60236697df82715f5911ac494b190ee1",
+    "source_byte_range_inclusive": [
+      0,
+      521696
+    ],
+    "original_metadata_count": 92,
+    "complete_prefix_metadata_count": 63,
+    "note": "Exact original bytes through the end of engram.token_map. Not a complete GGUF. Tests alter only the metadata count in a temporary copy and add alignment padding so the production reader can inspect the 63 complete records.",
+    "metadata_record_spans": {
+      "deepseek41.ple.layers": {
+        "start": 3145,
+        "end_exclusive": 3198,
+        "gguf_type": 9
+      },
+      "deepseek41.ple.ngram_size": {
+        "start": 3198,
+        "end_exclusive": 3239,
+        "gguf_type": 4
+      },
+      "deepseek41.ple.heads_per_ngram": {
+        "start": 3239,
+        "end_exclusive": 3285,
+        "gguf_type": 4
+      },
+      "deepseek41.ple.layer_multipliers": {
+        "start": 3344,
+        "end_exclusive": 3464,
+        "gguf_type": 9
+      },
+      "deepseek41.ple.head_offsets": {
+        "start": 3464,
+        "end_exclusive": 3899,
+        "gguf_type": 9
+      },
+      "deepseek41.ple.head_vocab_sizes": {
+        "start": 3899,
+        "end_exclusive": 4338,
+        "gguf_type": 9
+      },
+      "deepseek41.engram.vocab_size": {
+        "start": 4381,
+        "end_exclusive": 4425,
+        "gguf_type": 4
+      },
+      "deepseek41.engram.pad_token_id": {
+        "start": 4425,
+        "end_exclusive": 4471,
+        "gguf_type": 4
+      },
+      "deepseek41.engram.compressed_vocab_size": {
+        "start": 4471,
+        "end_exclusive": 4526,
+        "gguf_type": 4
+      },
+      "deepseek41.engram.token_map": {
+        "start": 4526,
+        "end_exclusive": 521697,
+        "gguf_type": 9
+      }
+    }
+  },
+  "acceptance": {
+    "head_vocab_sizes": 48,
+    "head_offsets": 48,
+    "layer_multipliers": 8,
+    "token_map_entries": 129280,
+    "compressed_classes": 99092
+  },
+  "tokenizer": {
+    "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "member": "tokenizer.json",
+    "size": 6367257,
+    "git_blob_sha1": "6a15814dd25c934028034531da744c689f87ff21",
+    "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+    "fixture_file": "tokenizer.json.gz",
+    "gzip_mtime": 0,
+    "gzip_size": 1868514,
+    "gzip_sha256": "d0a53c1a5e7f998a5f42b4f428888da70ed47ad33eb2a8afe32294f39f17ef5a"
+  },
+  "config": {
+    "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "member": "config.json",
+    "git_blob_sha1": "09917a9139b22d5bf8be52132787f435147b1020",
+    "size": 3311
+  },
+  "algorithm_reference": {
+    "repository": "ggml-org/llama.cpp",
+    "revision": "3c809f44383bcebc318b8cddd8c6d11aaa861e9b",
+    "member": "conversion/deepseek41.py"
+  }
+}

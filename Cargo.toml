@@ -44,7 +44,8 @@ exclude = [
     "!tests/lcp_registry_unit.rs",
     "!tests/fixtures/deepseek_v4_encoding/**",
     "!tests/fixtures/deepseek_v41_encoding/**",
-    "!tests/fixtures/deepseek41/**",
+    # Full-tokenizer parity fixtures are repository-only integration inputs.
+    "!tests/fixtures/deepseek41/config.json",
     "!tests/fixtures/ggml_quants/**",
     "!tests/fixtures/hf2q-0.1.24-normalized-cargo.toml",
     "!tests/fixtures/qwen38/**",
@@ -294,6 +295,7 @@ predicates = "3"
 criterion = "0.5"
 regex = "1"
 tower = { version = "0.4", features = ["util"] }
+flate2 = "1"
 
 # 2026-05-02 — H1 structural-audit integration test, item (b) of the
 # decode-test-gap dossier (docs/research/decode-test-gap-2026-05-02.md).
