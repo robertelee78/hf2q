@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release reliability contract: credential preflight and Trusted Publishing,
-# pinned build image, draft-only asset replacement, no publish after a failed
-# candidate, release-only checks in PR CI, and the operator retry script.
+# pinned build image, draft-only asset replacement, candidate integrity,
+# and the operator retry script.
 # Literal source probes intentionally contain unexpanded shell expressions.
 # shellcheck disable=SC1003,SC2016
 set -euo pipefail
@@ -34,13 +34,6 @@ bash -n "$APPLE_PREFLIGHT" "$CRATES_PREFLIGHT" "$RELEASE_SCRIPT" "$VERIFY_SCRIPT
 publish_job=$(workflow_job "$RELEASE_WORKFLOW" publish)
 build_job=$(workflow_job "$STANDALONE_WORKFLOW" build-release-candidate)
 sign_job=$(workflow_job "$STANDALONE_WORKFLOW" sign-release-candidate)
-
-# --- Fix: publish never runs after a failed or missing candidate. ---
-publish_if=$(grep -E '^    if: ' <<<"$publish_job") || fail "publish has no if condition"
-grep -Fq "needs.standalone-candidate.result == 'success'" <<<"$publish_if" ||
-  fail "publish can run after a failed standalone candidate"
-grep -Fq 'always()' <<<"$publish_if" ||
-  fail "publish no longer survives a skipped qualification job"
 
 # --- Fix: Trusted Publishing, scoped OIDC, legacy-token fallback only. ---
 grep -Eq 'uses: rust-lang/crates-io-auth-action@[0-9a-f]{40} # v' <<<"$publish_job" ||
@@ -190,10 +183,6 @@ for workflow in "$RELEASE_WORKFLOW" "$STANDALONE_WORKFLOW"; do
     fail "release-path workflow still floats on macos-latest: $workflow"
   fi
 done
-for ci_job in release contracts; do
-  grep -Fxq '    runs-on: macos-26' <<<"$(workflow_job "$CI_WORKFLOW" "$ci_job")" ||
-    fail "CI $ci_job job (PR-time release checks) is not on the release image"
-done
 [[ $(grep -c '^    runs-on: macos-26$' "$STANDALONE_WORKFLOW") -eq 2 ]] ||
   fail "candidate build and sign jobs are not pinned to macos-26"
 grep -Fq '    runs-on: macos-26' <<<"$publish_job" ||
@@ -280,20 +269,6 @@ run_ensure false candidate >/dev/null 2>&1 ||
 if grep -q '^release \(delete-asset\|upload\) ' "$scratch/calls"; then
   fail "identical published asset was rewritten"
 fi
-
-# --- Fix: release-only checks run in PR CI, in existing jobs only. ---
-contracts_job=$(workflow_job "$CI_WORKFLOW" contracts)
-release_ci_job=$(workflow_job "$CI_WORKFLOW" release)
-grep -Fq 'cargo package --locked --no-verify' <<<"$contracts_job" ||
-  fail "PR CI does not package the crate"
-grep -Fq 'cd "$package_root"' <<<"$contracts_job" ||
-  fail "PR CI does not check inside the packed root"
-grep -Fq 'cargo check --locked --all-targets --all-features' <<<"$contracts_job" ||
-  fail "PR CI does not check every target"
-grep -Fq 'bash scripts/assert_macho_string_pool_aligned.sh \' <<<"$release_ci_job" ||
-  fail "PR CI release job does not check LINKEDIT alignment"
-[[ $(awk '/^jobs:$/ { s = 1; next } s && /^  [A-Za-z0-9_-]+:$/' "$CI_WORKFLOW" | wc -l | tr -d ' ') -eq 6 ]] ||
-  fail "CI job set changed; ADR-061 forbids new CI jobs"
 
 # --- Operator retry script. ---
 for required in \

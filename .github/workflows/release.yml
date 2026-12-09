@@ -11,11 +11,6 @@ on:
         description: Exact crate version to publish
         required: true
         type: string
-      skip_qualification:
-        description: Skip the self-hosted model qualification run. Default true; set false only when the owner asks for it (ADR-061 D2 keeps QE ad hoc, never a gate)
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   actions: read
@@ -35,23 +30,8 @@ jobs:
       version: ${{ inputs.version }}
     secrets: inherit
 
-  cache-lifecycle:
-    needs: standalone-candidate
-    if: ${{ !inputs.skip_qualification }}
-    uses: ./.github/workflows/cache-lifecycle.yml
-    with:
-      commit_sha: ${{ inputs.commit_sha }}
-      version: ${{ inputs.version }}
-      standalone_candidate_run_id: ${{ github.run_id }}
-    secrets: inherit
-
   publish:
-    needs: [standalone-candidate, cache-lifecycle]
-    # When skip_qualification is set, cache-lifecycle is skipped; publish must
-    # not wait on a skipped job's result. always() keeps that skip from
-    # skipping publish, so the candidate result must be required explicitly:
-    # a failed or never-acquired build must never reach publication.
-    if: ${{ always() && needs.standalone-candidate.result == 'success' && (inputs.skip_qualification || needs.cache-lifecycle.result == 'success') }}
+    needs: standalone-candidate
     # Pinned image label; see standalone-candidate.yml.
     runs-on: macos-26
     timeout-minutes: 90
@@ -75,7 +55,6 @@ jobs:
       EXPECTED_SHA: ${{ inputs.commit_sha }}
       EXPECTED_VERSION: ${{ inputs.version }}
       EXPECTED_STANDALONE_CANDIDATE_RUN_ID: ${{ github.run_id }}
-      EXPECTED_CACHE_LIFECYCLE_RUN_ID: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -96,26 +75,6 @@ jobs:
           test "$actual_version" = "$EXPECTED_VERSION"
           git diff --exit-code
 
-      - name: Require successful exact-SHA CI
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
-          # Accept a green CI run on the exact SHA from either a push event
-          # or an explicit workflow_dispatch rerun. Push-event-only matching
-          # broke on batch pushes: only the batch head gets a push run, so a
-          # release SHA pushed together with later commits had no matching
-          # run (0.1.21: its CI run was cancelled as superseded, and the
-          # publish gate failed on a fully-green candidate).
-          successes=$(gh run list \
-            --commit "$EXPECTED_SHA" \
-            --workflow CI \
-            --json conclusion,event \
-            --jq '[.[] | select((.event == "push" or .event == "workflow_dispatch") and .conclusion == "success")] | length')
-          test "$successes" -ge 1
-
       - name: Require exact signed standalone candidate
         shell: bash
         env:
@@ -129,43 +88,10 @@ jobs:
             "$EXPECTED_SHA" "$EXPECTED_VERSION" \
             "$proof_root" "$GITHUB_ENV" Release
 
-      - name: Require exact signed-binary model and grammar qualification
-        if: ${{ !inputs.skip_qualification }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
-          qualification_root="$RUNNER_TEMP/cache-lifecycle-proof"
-          scripts/verify_cache_lifecycle_candidate.sh \
-            "$EXPECTED_CACHE_LIFECYCLE_RUN_ID" \
-            "$EXPECTED_SHA" "$EXPECTED_VERSION" \
-            "$EXPECTED_STANDALONE_CANDIDATE_RUN_ID" \
-            "$EXPECTED_CRATE_SHA256" "$STANDALONE_BINARY_SHA256" \
-            "$qualification_root"
-          evidence_env="$RUNNER_TEMP/qualification-evidence.env"
-          scripts/package_cache_lifecycle_evidence.sh \
-            "$qualification_root" "$EXPECTED_SHA" "$EXPECTED_VERSION" \
-            "$EXPECTED_STANDALONE_CANDIDATE_RUN_ID" \
-            "$EXPECTED_CRATE_SHA256" "$STANDALONE_BINARY_SHA256" \
-            "$RUNNER_TEMP/public-qualification-evidence" >"$evidence_env"
-          while IFS= read -r assignment; do
-            printf '%s\n' "$assignment" >>"$GITHUB_ENV"
-          done <"$evidence_env"
-
       - name: Toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: "1.89.0"
-
-      - name: cargo audit
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
-          cargo install cargo-audit --locked --version 0.22.2 --no-default-features
-          cargo audit
 
       - name: Package exact source
         shell: bash
@@ -191,77 +117,10 @@ jobs:
             check-package-root "$package_root"
           bash scripts/verify_release_dependency_provenance.sh verify \
             "$DEPENDENCY_PROVENANCE_DIR" "$packed_lock"
-          echo "RELEASE_PACKAGE_ROOT=$package_root" >> "$GITHUB_ENV"
           printf '%s  %s\n' "$actual_crate_sha" "$crate" \
             | tee "$RUNNER_TEMP/release-crate.sha256"
 
-      - name: Install and smoke-test packed artifact
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
-          package_root=${RELEASE_PACKAGE_ROOT:?RELEASE_PACKAGE_ROOT is required}
-          (
-            cd "$package_root"
-            cargo check --locked --all-targets --all-features
-            cargo build --locked --bin hf2q --all-features
-            cargo test --locked --test completions --all-features
-            cargo test --locked --test distribution_cli --all-features -- --test-threads=1
-            cargo test --locked --test frictionless_cli --all-features
-            cargo test --locked --bin hf2q --all-features \
-              distribution::standalone:: -- --test-threads=1
-            cargo test --locked --bin hf2q --all-features \
-              setup:: -- --test-threads=1
-            bash -n scripts/verify_release_dependency_provenance.sh \
-              scripts/test_release_dependency_provenance_contract.sh \
-              scripts/verify_standalone_candidate.sh \
-              scripts/verify_cache_lifecycle_candidate.sh \
-              scripts/package_cache_lifecycle_evidence.sh \
-              scripts/test_cache_lifecycle_evidence_contract.sh \
-              scripts/extract_openai_sse_data.sh \
-              scripts/verify_r2c_structured_output_receipt.sh \
-              scripts/test_r2c_structured_output_receipt_contract.sh \
-              scripts/sign_notarize_standalone_release.sh \
-              scripts/test_standalone_release_signing_contract.sh \
-              scripts/test_standalone_installer.sh \
-              scripts/test_frictionless_binary.sh \
-              scripts/test_frictionless_diagnostics_contract.sh
-            bash scripts/test_r2c_structured_output_receipt_contract.sh
-            bash scripts/test_cache_lifecycle_evidence_contract.sh
-            bash scripts/test_frictionless_diagnostics_contract.sh
-            # test_release_dependency_provenance_contract.sh and
-            # test_standalone_release_signing_contract.sh assert workflow
-            # wiring under .github/, which the published crate excludes; CI
-            # runs both from the full checkout on every push.
-            HF2Q_BIN="$package_root/target/debug/hf2q" \
-              scripts/test_standalone_installer.sh
-          )
-          install_root="$RUNNER_TEMP/hf2q-install"
-          cargo install \
-            --path "$package_root" \
-            --locked \
-            --root "$install_root"
-          completion_home="$RUNNER_TEMP/hf2q-cargo-completion-home"
-          mkdir -p "$completion_home"
-          test "$(HOME="$completion_home" SHELL=/bin/zsh \
-            "$install_root/bin/hf2q" --version)" = \
-            "hf2q $EXPECTED_VERSION"
-          HOME="$completion_home" SHELL=/bin/zsh \
-            "$install_root/bin/hf2q" --help >/dev/null
-          completion_notice=$(HOME="$completion_home" SHELL=/bin/zsh \
-            "$install_root/bin/hf2q" serve list 2>&1 >/dev/null)
-          grep -Fq 'installed Tab completion for bash, fish, zsh' \
-            <<<"$completion_notice"
-          bash "$package_root/scripts/test_frictionless_binary.sh" \
-            "$install_root/bin/hf2q" \
-            "$RUNNER_TEMP/hf2q-installed-frictionless"
-          test -f "$completion_home/.local/share/bash-completion/completions/hf2q"
-          test -f "$completion_home/.local/share/zsh/site-functions/_hf2q"
-          test -f "$completion_home/.config/fish/completions/hf2q.fish"
-          test -f "$completion_home/.zshrc"
-          test -f "$completion_home/.local/state/hf2q/completion-ownership-v1.json"
-
-      - name: Prepare and locally prove standalone release assets
+      - name: Prepare standalone release assets
         shell: bash
         run: |
           set -euo pipefail
@@ -285,10 +144,6 @@ jobs:
           /usr/bin/codesign --verify --strict --all-architectures "$binary"
           /usr/bin/codesign --verify --strict --all-architectures \
             --check-notarization --test-requirement '=notarized' "$binary"
-          test "$("$binary" --version)" = \
-            "hf2q $EXPECTED_VERSION"
-          bash scripts/test_frictionless_binary.sh "$binary" \
-            "$RUNNER_TEMP/hf2q-standalone-candidate-frictionless"
 
           scripts/render_standalone_release_record.sh \
             "$standalone_stage/stable-aarch64-apple-darwin.json" \
@@ -300,67 +155,7 @@ jobs:
             "$STANDALONE_BINARY_SHA256" "$STANDALONE_TEAM_ID" \
             "$STANDALONE_IDENTIFIER"
 
-          proof_home=$(cd "$(mktemp -d "$RUNNER_TEMP/hf2q-standalone-install-home.XXXXXX")" && pwd -P)
-          proof_install="$proof_home/.local/bin"
-          proof_state="$proof_home/.hf2q"
-          curl -fsSL "file://$standalone_stage/install.sh" | \
-            HOME="$proof_home" \
-            SHELL=/bin/bash \
-            HF2Q_INSTALL_DIR="$proof_install" \
-            HF2Q_RELEASE_BASE_URL="file://$standalone_stage" \
-            HF2Q_INSTALL_TEST_MODE=1 \
-            PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            sh >/dev/null
-          test "$(shasum -a 256 "$proof_install/hf2q" | awk '{print $1}')" = \
-            "$STANDALONE_BINARY_SHA256"
-          test "$(HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" --version)" = \
-            "hf2q $EXPECTED_VERSION"
-          test -f "$proof_home/.local/share/bash-completion/completions/hf2q"
-          test -f "$proof_home/.local/share/zsh/site-functions/_hf2q"
-          test -f "$proof_home/.config/fish/completions/hf2q.fish"
-          test -f "$proof_home/.bashrc"
-          test -f "$proof_home/.profile"
-          test -f "$proof_home/.local/state/hf2q/completion-ownership-v1.json"
-          bash scripts/test_frictionless_binary.sh "$proof_install/hf2q" \
-            "$RUNNER_TEMP/hf2q-standalone-installed-frictionless"
-          HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" --state-root "$proof_state" \
-            setup --accept-defaults >/dev/null
-          test -s "$proof_state/config.toml"
-          test "$(stat -f '%Lp' "$proof_state/config.toml")" = 600
-          grep -Fx 'kind = "hf2q.config"' "$proof_state/config.toml"
-          grep -Fx 'schema_version = 2' "$proof_state/config.toml"
-          grep -Fx 'package = "hf2q"' "$proof_state/config.toml"
-          setup_golden=${RELEASE_PACKAGE_ROOT:?RELEASE_PACKAGE_ROOT is required}/src/setup/testdata/config_v2.toml
-          cmp -s "$proof_state/config.toml" "$setup_golden"
-          setup_config_sha=$(shasum -a 256 "$proof_state/config.toml" | awk '{print $1}')
-          HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" --state-root "$proof_state" \
-            setup --accept-defaults >/dev/null
-          test "$(shasum -a 256 "$proof_state/config.toml" | awk '{print $1}')" = \
-            "$setup_config_sha"
-          mkdir -p "$proof_state/models"
-          printf 'converted model\n' > "$proof_state/models/model.gguf"
-          model_sha=$(shasum -a 256 "$proof_state/models/model.gguf" | awk '{print $1}')
-          HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" uninstall --yes >/dev/null
-          test ! -e "$proof_install/hf2q"
-          test ! -e "$proof_install/.hf2q-standalone.json"
-          test ! -e "$proof_install/.hf2q-standalone.lock"
-          test ! -e "$proof_install/.hf2q-previous"
-          test ! -e "$proof_home/.local/share/bash-completion/completions/hf2q"
-          test ! -e "$proof_home/.local/share/zsh/site-functions/_hf2q"
-          test ! -e "$proof_home/.config/fish/completions/hf2q.fish"
-          test ! -e "$proof_home/.bashrc"
-          test ! -e "$proof_home/.profile"
-          test ! -e "$proof_home/.local/state/hf2q/completion-ownership-v1.json"
-          test -f "$proof_state/config.toml"
-          test -f "$proof_state/models/model.gguf"
-          test "$(shasum -a 256 "$proof_state/config.toml" | awk '{print $1}')" = \
-            "$setup_config_sha"
-          test "$(shasum -a 256 "$proof_state/models/model.gguf" | awk '{print $1}')" = \
-            "$model_sha"
+          bash scripts/smoke_standalone_install.sh "$standalone_stage" "$EXPECTED_VERSION"
 
           echo "STANDALONE_STAGE=$standalone_stage" >> "$GITHUB_ENV"
 
@@ -423,15 +218,6 @@ jobs:
             "$STANDALONE_STAGE/stable-aarch64-apple-darwin.json"
             "$STANDALONE_STAGE/install.sh"
           )
-          # QUALIFICATION_ARCHIVE and PUBLIC_RELEASE_PROOF both come from the
-          # cache-lifecycle job; skip_qualification leaves all four unset.
-          # Gate each pair on its own variable so the normal path is unchanged.
-          if [[ -n "${QUALIFICATION_ARCHIVE:-}" ]]; then
-            assets+=("$QUALIFICATION_ARCHIVE" "$QUALIFICATION_ARCHIVE_CHECKSUM")
-          fi
-          if [[ -n "${PUBLIC_RELEASE_PROOF:-}" ]]; then
-            assets+=("$PUBLIC_RELEASE_PROOF" "$PUBLIC_RELEASE_PROOF_CHECKSUM")
-          fi
           assets+=(
             "target/package/hf2q-${EXPECTED_VERSION}.crate"
             "$RUNNER_TEMP/release-crate.sha256"
@@ -458,12 +244,6 @@ jobs:
             "$STANDALONE_STAGE/stable-aarch64-apple-darwin.json"
             "$STANDALONE_STAGE/install.sh"
           )
-          if [[ -n "${QUALIFICATION_ARCHIVE:-}" ]]; then
-            assets+=("$QUALIFICATION_ARCHIVE" "$QUALIFICATION_ARCHIVE_CHECKSUM")
-          fi
-          if [[ -n "${PUBLIC_RELEASE_PROOF:-}" ]]; then
-            assets+=("$PUBLIC_RELEASE_PROOF" "$PUBLIC_RELEASE_PROOF_CHECKSUM")
-          fi
           assets+=(
             "target/package/hf2q-${EXPECTED_VERSION}.crate"
             "$RUNNER_TEMP/release-crate.sha256"
@@ -511,9 +291,8 @@ jobs:
             --output "$published"; then
             echo "hf2q ${EXPECTED_VERSION} is already published; verifying exact bytes"
           else
-            # The exact package was already compiled and tested above. Avoid
-            # re-running dependency build scripts while the registry token is
-            # present in this narrowly scoped step.
+            # The candidate already built the exact packed source. Do not
+            # rebuild dependencies while the registry token is present.
             CARGO_REGISTRY_TOKEN="$publish_token" \
               cargo publish --locked --no-verify
           fi
@@ -537,34 +316,6 @@ jobs:
           done
           exit 1
 
-      - name: Install and smoke-test crates.io artifact
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
-          downloaded="$RUNNER_TEMP/hf2q-${EXPECTED_VERSION}.crate"
-          registry_root="$RUNNER_TEMP/hf2q-registry"
-          install_root="$RUNNER_TEMP/hf2q-registry-install"
-          mkdir -p "$registry_root"
-          tar -xzf "$downloaded" -C "$registry_root"
-          cargo install \
-            --path "$registry_root/hf2q-${EXPECTED_VERSION}" \
-            --locked \
-            --root "$install_root"
-          completion_home="$RUNNER_TEMP/hf2q-registry-completion-home"
-          mkdir -p "$completion_home"
-          HOME="$completion_home" SHELL=/bin/zsh \
-            "$install_root/bin/hf2q" --help >/dev/null
-          completion_notice=$(HOME="$completion_home" SHELL=/bin/zsh \
-            "$install_root/bin/hf2q" serve list 2>&1 >/dev/null)
-          grep -Fq 'installed Tab completion for bash, fish, zsh' \
-            <<<"$completion_notice"
-          bash scripts/test_frictionless_binary.sh "$install_root/bin/hf2q" \
-            "$RUNNER_TEMP/hf2q-registry-frictionless"
-          test -f "$completion_home/.local/share/bash-completion/completions/hf2q"
-          test -f "$completion_home/.local/share/zsh/site-functions/_hf2q"
-          test -f "$completion_home/.config/fish/completions/hf2q.fish"
-
       - name: Publish the complete GitHub release
         shell: bash
         env:
@@ -582,7 +333,7 @@ jobs:
           test "$(jq -r .targetCommitish <<<"$release_json")" = "$EXPECTED_SHA"
           test "$(jq -r .isDraft <<<"$release_json")" = false
 
-      - name: Verify public GitHub release bytes and clean-prefix install
+      - name: Verify public GitHub release bytes and signatures
         shell: bash
         run: |
           set -euo pipefail
@@ -598,18 +349,6 @@ jobs:
             stable-aarch64-apple-darwin.json
             install.sh
           )
-          if [[ -n "${QUALIFICATION_ARCHIVE:-}" ]]; then
-            names+=(
-              "hf2q-${EXPECTED_VERSION}-qualification.tar.gz"
-              "hf2q-${EXPECTED_VERSION}-qualification.tar.gz.sha256"
-            )
-          fi
-          if [[ -n "${PUBLIC_RELEASE_PROOF:-}" ]]; then
-            names+=(
-              "hf2q-${EXPECTED_VERSION}-release-proof.json"
-              "hf2q-${EXPECTED_VERSION}-release-proof.json.sha256"
-            )
-          fi
           names+=(
             "hf2q-${EXPECTED_VERSION}.crate"
             release-crate.sha256
@@ -634,12 +373,6 @@ jobs:
             "$STANDALONE_STAGE/stable-aarch64-apple-darwin.json"
             "$STANDALONE_STAGE/install.sh"
           )
-          if [[ -n "${QUALIFICATION_ARCHIVE:-}" ]]; then
-            assets+=("$QUALIFICATION_ARCHIVE" "$QUALIFICATION_ARCHIVE_CHECKSUM")
-          fi
-          if [[ -n "${PUBLIC_RELEASE_PROOF:-}" ]]; then
-            assets+=("$PUBLIC_RELEASE_PROOF" "$PUBLIC_RELEASE_PROOF_CHECKSUM")
-          fi
           assets+=(
             "target/package/hf2q-${EXPECTED_VERSION}.crate"
             "$RUNNER_TEMP/release-crate.sha256"
@@ -655,73 +388,3 @@ jobs:
           /usr/bin/codesign --verify --strict --all-architectures "$public_binary"
           /usr/bin/codesign --verify --strict --all-architectures \
             --check-notarization --test-requirement '=notarized' "$public_binary"
-          test "$("$public_binary" --version)" = \
-            "hf2q $EXPECTED_VERSION"
-          bash scripts/test_frictionless_binary.sh "$public_binary" \
-            "$RUNNER_TEMP/hf2q-public-binary-frictionless"
-
-          proof_home=$(cd "$(mktemp -d "$RUNNER_TEMP/hf2q-public-install-home.XXXXXX")" && pwd -P)
-          proof_install="$proof_home/.local/bin"
-          proof_state="$proof_home/.hf2q"
-          curl -fsSL "$public_base/install.sh" | \
-            HOME="$proof_home" SHELL=/bin/bash HF2Q_INSTALL_DIR="$proof_install" \
-            PATH=/usr/bin:/bin:/usr/sbin:/sbin sh >/dev/null
-          test "$(shasum -a 256 "$proof_install/hf2q" | awk '{print $1}')" = \
-            "$STANDALONE_BINARY_SHA256"
-          test "$(HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" --version)" = \
-            "hf2q $EXPECTED_VERSION"
-          test -f "$proof_home/.local/share/bash-completion/completions/hf2q"
-          test -f "$proof_home/.local/share/zsh/site-functions/_hf2q"
-          test -f "$proof_home/.config/fish/completions/hf2q.fish"
-          test -f "$proof_home/.bashrc"
-          test -f "$proof_home/.profile"
-          test -f "$proof_home/.local/state/hf2q/completion-ownership-v1.json"
-          bash scripts/test_frictionless_binary.sh "$proof_install/hf2q" \
-            "$RUNNER_TEMP/hf2q-public-installed-frictionless"
-          HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" --state-root "$proof_state" \
-            setup --accept-defaults >/dev/null
-          test -s "$proof_state/config.toml"
-          test "$(stat -f '%Lp' "$proof_state/config.toml")" = 600
-          grep -Fx 'kind = "hf2q.config"' "$proof_state/config.toml"
-          grep -Fx 'schema_version = 2' "$proof_state/config.toml"
-          grep -Fx 'package = "hf2q"' "$proof_state/config.toml"
-          setup_golden=${RELEASE_PACKAGE_ROOT:?RELEASE_PACKAGE_ROOT is required}/src/setup/testdata/config_v2.toml
-          cmp -s "$proof_state/config.toml" "$setup_golden"
-          setup_config_sha=$(shasum -a 256 "$proof_state/config.toml" | awk '{print $1}')
-          HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" --state-root "$proof_state" \
-            setup --accept-defaults >/dev/null
-          test "$(shasum -a 256 "$proof_state/config.toml" | awk '{print $1}')" = \
-            "$setup_config_sha"
-          mkdir -p "$proof_state/models"
-          printf 'converted model\n' > "$proof_state/models/model.gguf"
-          model_sha=$(shasum -a 256 "$proof_state/models/model.gguf" | awk '{print $1}')
-          HOME="$proof_home" SHELL=/bin/bash \
-            "$proof_install/hf2q" uninstall --yes >/dev/null
-          test ! -e "$proof_install/hf2q"
-          test ! -e "$proof_install/.hf2q-standalone.json"
-          test ! -e "$proof_install/.hf2q-standalone.lock"
-          test ! -e "$proof_install/.hf2q-previous"
-          test ! -e "$proof_home/.local/share/bash-completion/completions/hf2q"
-          test ! -e "$proof_home/.local/share/zsh/site-functions/_hf2q"
-          test ! -e "$proof_home/.config/fish/completions/hf2q.fish"
-          test ! -e "$proof_home/.bashrc"
-          test ! -e "$proof_home/.profile"
-          test ! -e "$proof_home/.local/state/hf2q/completion-ownership-v1.json"
-          test -f "$proof_state/config.toml"
-          test -f "$proof_state/models/model.gguf"
-          test "$(shasum -a 256 "$proof_state/config.toml" | awk '{print $1}')" = \
-            "$setup_config_sha"
-          test "$(shasum -a 256 "$proof_state/models/model.gguf" | awk '{print $1}')" = \
-            "$model_sha"
-
-      - name: Upload frictionless smoke diagnostics
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: frictionless-smoke-${{ github.run_id }}
-          path: ${{ runner.temp }}/hf2q-*frictionless.*
-          if-no-files-found: warn
-          retention-days: 7

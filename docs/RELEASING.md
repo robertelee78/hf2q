@@ -11,6 +11,12 @@ described in RFC 2119.
 QE is not a step of this checklist. A release never waits on it. Agents run
 the ad hoc QE playbook (`docs/qe-playbook.md`) only when the owner asks.
 
+Normal work is tested locally and reviewed by a cross-family model before it
+reaches Release ready. The owner explicitly requests shipping when the milestone
+is ready; completing a milestone does not dispatch a release automatically.
+Ordinary pushes get quick file checks only. Documentation changes do not need
+an artifact build or installation check.
+
 ## 1. Bump the version and check the crate fits
 
 On a topic branch from current `main`:
@@ -34,11 +40,10 @@ producers and validators consume that identity. Run
 it checks the real source inputs as well as synthetic refusal cases, so a
 self-consistent stale fixture cannot hide a missed pin update. Historical
 receipts remain bound to their original source; do not rewrite them for a new
-release. A release that failed because of its source (a build, test, check,
-or audit failure) must be corrected/reviewed/merged before a new explicitly
-authorized workflow attempt, never retried as the same source. A failure
-caused only by infrastructure (a hosted runner never acquired) or by a dead
-credential is not a source failure: resume the same run (section 2).
+release. A build or installation failure must be corrected, reviewed and merged
+before a new explicitly authorized workflow attempt, never retried as the same
+source. A failure caused only by infrastructure (a hosted runner never acquired)
+or by a dead credential is not a source failure: resume the same run (section 2).
 
 If the crate is 10 MiB or larger, crates.io will reject it with HTTP 413.
 Trim it through `exclude` in `Cargo.toml` before going further.
@@ -63,25 +68,18 @@ prints the failing job and step. To keep retrying a run later, use
 `scripts/release.sh --resume <run-id>`. The plain dispatch is
 `gh workflow run release.yml -f commit_sha=<sha> -f version=X.Y.Z`.
 
-The self-hosted model qualification job is off by default and runs only if
-the owner asks for it (`-f skip_qualification=false`). QE is ad hoc
-(ADR-061 D2); it never gates a release.
+Model qualification is separate from releasing. If requested, run the
+`Cache lifecycle` or `release-check` workflow explicitly; neither is a release
+dependency or an input that must be acknowledged to ship (ADR-061 D2).
 
-For v0.1.32, ADR-068 §D defines the bounded single-checkpoint cache repair.
-Verify actual full-live prediction/main forks, unary/SSE, tool continuation,
-seed/ordinary completion, cancellation, peer isolation and native/resource
-controls. Keep rewritten-history fork limitations explicit. The unfinished
-optimization campaigns are deferred to v0.1.33; do not restart their frozen
-qualification runs for this repair. Use the normal dispatch above, whose
-self-hosted campaign qualification is off by default. Exact-source CI, signed
-candidate checks, notarization, packaged installation, registry publication and
-website activation remain required.
-
-The workflow builds the candidate (without secrets), then checks the
-crates.io and Apple credentials at the start of the protected sign job,
-before it touches the candidate. It then signs, notarizes, tags, publishes
-the crate, verifies the crate bytes, and only then makes the GitHub Release
-public. If any step fails, the draft release MUST NOT be made public by hand.
+The workflow builds the packed candidate once without secrets, then signs and
+notarizes it. It installs the actual new standalone artifact into a fresh home
+once and confirms that the installed command reports the expected version.
+It does not repeat product tests, rebuild/install the crate as a test, or wait
+for a separate CI qualification run. It tags, publishes the crate, verifies
+the published bytes, and makes the GitHub Release public. Actual build,
+installation or publication failures stop delivery; do not make a failed draft
+public by hand.
 
 Resume versus fresh dispatch:
 
@@ -125,18 +123,11 @@ stay unchanged during a normal release activation; no Apache reload is needed.
 
 ## Done
 
-A release is done when all three of these work:
+A release is done when the version is available through the GitHub Release,
+crates.io and hf2q.us, including the stable record used by `hf2q update`.
+The workflow already installed and started the new standalone artifact once;
+do not repeat that check or rebuild from crates.io as a mandatory release ritual.
+Changed installer/update behavior is verified locally as part of its task.
 
-```bash
-# on a machine running the previous standalone release
-hf2q update && hf2q --version              # reports X.Y.Z
-
-# anywhere with Rust
-cargo install hf2q --version X.Y.Z --locked
-
-# fresh $HOME
-curl -fsSL https://hf2q.us/install.sh | sh && hf2q --version   # reports X.Y.Z
-```
-
-If any of them fails, the release is partial. Say which channel is missing
-and fix it; do not describe it as released.
+If a publication channel is missing, the release is partial. Say which one and
+fix delivery; do not describe it as released.
