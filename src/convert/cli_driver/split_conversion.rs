@@ -26,6 +26,8 @@ pub(super) struct SplitContext {
     projector_digest: Option<String>,
     projector_bytes: u64,
     projector_peak: Option<PeakChunkBoundReceipt>,
+    drafter: Option<(HfModelSource, dspark::DrafterPlan)>,
+    drafter_bytes: u64,
 }
 
 impl SplitContext {
@@ -73,6 +75,15 @@ impl SplitContext {
             .as_ref()
             .map(RemoteConversionSource::source_sha256);
         let planned_generation = "00000000-0000-0000-0000-000000000000";
+        let drafter = if source.excluded_mtp_tensor_count() > 0 {
+            let source = HfModelSource::open_dspark(&args.hf_dir)?;
+            let plan = dspark::DrafterPlan::new(&source, args)?;
+            Some((source, plan))
+        } else {
+            None
+        };
+        let drafter_bytes = drafter.as_ref()
+            .map(|(_, plan)| plan.planned_bytes(planned_generation)).transpose()?.unwrap_or(0);
         let projector_bytes = projector_plan
             .as_ref()
             .map(|plan| plan.planned_output_bytes(source_sha, Some(planned_generation)))
@@ -88,6 +99,8 @@ impl SplitContext {
                     .or_else(|| planning_binding.projector_sha256.map(str::to_owned)),
                 projector_bytes,
                 projector_peak: None,
+                drafter,
+                drafter_bytes,
             });
         }
         if args.no_clobber && std::fs::symlink_metadata(&args.output).is_ok() {
@@ -136,6 +149,8 @@ impl SplitContext {
             projector_digest,
             projector_bytes,
             projector_peak,
+            drafter,
+            drafter_bytes,
         })
     }
 
@@ -162,6 +177,7 @@ impl SplitContext {
         let planned_output_bytes = prepared
             .total_output_bytes()
             .checked_add(self.projector_bytes)
+            .and_then(|bytes| bytes.checked_add(self.drafter_bytes))
             .ok_or_else(|| error("complete-set output size overflow"))?;
         let workspace = match self.workspace {
             Some(workspace) => workspace,
@@ -179,7 +195,8 @@ impl SplitContext {
         crate::input::hf_download::check_conversion_output_preflight(
             "DeepSeek-V4.1 complete split set",
             &args.output,
-            prepared.total_output_bytes(),
+            prepared.total_output_bytes().checked_add(self.drafter_bytes)
+                .ok_or_else(|| error("complete-set storage bound overflow"))?,
         )
         .map_err(ConvertError::HfDownload)?;
         let member_names: Vec<_> = prepared
@@ -287,7 +304,7 @@ impl SplitContext {
             .map(|member| member.record().clone())
             .collect();
         let identity_sha256 = text_set_identity(&shards).map_err(error)?;
-        let companions = self
+        let mut companions: Vec<_> = self
             .projector
             .as_ref()
             .map(|member| SplitCompanionRecord {
@@ -302,7 +319,43 @@ impl SplitContext {
         if let Some(projector) = self.projector {
             members.push(projector);
         }
+        let mut drafter_lineage = None;
+        if let Some((source, plan)) = self.drafter {
+            let path = workspace.staged_path(dspark::DRAFTER).map_err(error)?;
+            let (mut lineage, raw_receipt) = plan.write(&source, &path, &self.generation, args)?;
+            let member = workspace.seal_member(dspark::DRAFTER).map_err(error)?;
+            if member.record().bytes != self.drafter_bytes || member.record().sha256 != lineage.drafter_sha256 {
+                return Err(error("drafter exact size/sealed identity differs"));
+            }
+            lineage.target_text_identity_sha256 = identity_sha256.clone();
+            companions.push(SplitCompanionRecord {
+                role: SplitCompanionRole::DsparkDrafter,
+                architecture: "dflash".into(), embedding_length,
+                file: member.record().clone(), target_identity_sha256: identity_sha256.clone(),
+            });
+            members.push(member);
+            stage_tensor_conversion_receipt(raw_receipt,
+                &workspace.staged_path(dspark::RAW_RECEIPT).map_err(error)?).map_err(error)?;
+            let raw_member = workspace.seal_member(dspark::RAW_RECEIPT).map_err(error)?;
+            lineage.expert_receipt_sha256 = raw_member.record().sha256.clone();
+            drafter_lineage = Some((lineage, raw_member));
+        }
         let mut evidence = Vec::new();
+        if let Some((lineage, raw_member)) = drafter_lineage {
+            peak_chunk_bound.max_chunk_elements = peak_chunk_bound.max_chunk_elements.max(lineage.peak_chunk_bound.max_chunk_elements);
+            peak_chunk_bound.max_input_f32_bytes = peak_chunk_bound.max_input_f32_bytes.max(lineage.peak_chunk_bound.max_input_f32_bytes);
+            peak_chunk_bound.max_quantized_payload_bytes = peak_chunk_bound.max_quantized_payload_bytes.max(lineage.peak_chunk_bound.max_quantized_payload_bytes);
+            peak_chunk_bound.max_working_vec_bytes = peak_chunk_bound.max_working_vec_bytes.max(lineage.peak_chunk_bound.max_working_vec_bytes);
+            let path = workspace.staged_path(dspark::LINEAGE).map_err(error)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            serde_json::to_writer_pretty(&mut file, &lineage).map_err(error)?;
+            file.sync_all()?;
+            let member = workspace.seal_member(dspark::LINEAGE).map_err(error)?;
+            evidence.push(raw_member.record().clone());
+            evidence.push(member.record().clone());
+            members.push(raw_member);
+            members.push(member);
+        }
         if let Some(receipt) = stored_receipt {
             stage_tensor_conversion_receipt(
                 receipt,

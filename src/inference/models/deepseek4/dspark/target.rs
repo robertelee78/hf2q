@@ -175,7 +175,6 @@ pub(super) fn validate_target(
     let role = ArtifactRole::Target;
     let c = &contract.config;
     expect_string(gguf, role, "general.architecture", "deepseek41")?;
-    expect_string(gguf, role, "general.version", "1017")?;
     for (key, expected) in [
         ("block_count", contract.target.layers),
         ("context_length", c.context_length),

@@ -100,6 +100,7 @@ mod deepseek41_tests;
 mod deepseek41_projector;
 mod split_transaction;
 mod split_conversion;
+mod dspark;
 mod streaming;
 
 // ============================================================================
@@ -677,7 +678,7 @@ fn run_convert_internal(
         tracing::warn!(
             target: "convert",
             excluded = excluded_dspark_count,
-            "DeepSeek-V4 MTP/DSpark tensors excluded from base GGUF; separate draft artifact remains required"
+            "DeepSeek MTP tensors excluded from base tensor namespace; V4.1 emits its separate owned drafter companion"
         );
     }
 

@@ -505,7 +505,8 @@ impl GenerationWorkspace {
             projector: prepared
                 .manifest
                 .companions
-                .first()
+                .iter()
+                .find(|c| c.role == crate::core::split_artifact::SplitCompanionRole::VisionProjector)
                 .map(|c| self.final_path.join(&c.file.name)),
             receipt: conversion_receipt
                 .as_ref()

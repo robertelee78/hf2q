@@ -46,6 +46,7 @@ use crate::quantize::ggml_quants::SourceDtype;
 
 mod deepseek41;
 mod bytes;
+mod dspark;
 pub use bytes::RawSourceBytes;
 pub use deepseek41::{RawScaleView, RawSourceTensorView};
 
@@ -134,6 +135,7 @@ pub struct HfModelSource {
     deepseek_v4: bool,
     deepseek_v41: bool,
     projector_only: bool,
+    dspark_only: bool,
     /// Explicitly excluded companion namespaces.
     excluded_mtp_tensors: usize,
     excluded_vision_tensors: usize,
@@ -167,7 +169,7 @@ fn is_deepseek_hash_route(name: &str) -> bool {
 }
 
 fn is_deepseek_expert_weight(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("layers.") else {
+    let Some(rest) = name.strip_prefix("layers.").or_else(|| name.strip_prefix("mtp.")) else {
         return false;
     };
     let Some((_layer, rest)) = rest.split_once(".ffn.experts.") else {
@@ -429,17 +431,29 @@ impl HfModelSource {
             model_dir,
             std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
             true,
+            false,
         )
     }
 
     pub(crate) fn open_with_experiments(model_dir: &Path, unsafe_experiments: bool) -> Result<Self, SourceError> {
-        Self::open_namespace(model_dir, unsafe_experiments, false)
+        Self::open_namespace(model_dir, unsafe_experiments, false, false)
+    }
+
+    /// Index the separate drafter namespace without admitting it into the base.
+    pub(crate) fn open_dspark(model_dir: &Path) -> Result<Self, SourceError> {
+        Self::open_namespace(
+            model_dir,
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+            false,
+            true,
+        )
     }
 
     fn open_namespace(
         model_dir: &Path,
         unsafe_experiments: bool,
         projector_only: bool,
+        dspark_only: bool,
     ) -> Result<Self, SourceError> {
         // ----- config.json --------------------------------------------------
         let config_path = model_dir.join("config.json");
@@ -456,9 +470,9 @@ impl HfModelSource {
         if deepseek_v41 && !unsafe_experiments {
             return Err(SourceError::UnsafeExperimentsRequired { architecture: "deepseek_v41" });
         }
-        if projector_only && !deepseek_v41 {
+        if (projector_only || dspark_only) && !deepseek_v41 {
             return Err(SourceError::InvalidDeepseek41(
-                "projector namespace requires deepseek_v41".into(),
+                "companion namespace requires deepseek_v41".into(),
             ));
         }
         if deepseek_v41 {
@@ -556,14 +570,17 @@ impl HfModelSource {
                 // dtype check. Mirrors canonical's per-class
                 // `filter_tensors` override.
                 let vision = super::arch::deepseek41::is_vision_tensor(&name);
+                if dspark_only && !name.starts_with("mtp.") {
+                    continue;
+                }
                 if projector_only && !vision {
                     if name.starts_with("mtp.") {
                         excluded_mtp_tensors += 1;
                     }
                     continue;
                 }
-                if (!projector_only && deepseek_v41 && (name.starts_with("mtp.") || vision))
-                    || (!projector_only && super::arch::should_drop_source_tensor(&model_type, &name))
+                if (!dspark_only && !projector_only && deepseek_v41 && (name.starts_with("mtp.") || vision))
+                    || (!dspark_only && !projector_only && super::arch::should_drop_source_tensor(&model_type, &name))
                 {
                     if deepseek_v4 && name.starts_with("mtp.") {
                         excluded_mtp_tensors += 1;
@@ -656,6 +673,7 @@ impl HfModelSource {
             deepseek_v4,
             deepseek_v41,
             projector_only,
+            dspark_only,
             excluded_mtp_tensors,
             excluded_vision_tensors,
             by_name,
@@ -679,7 +697,7 @@ impl HfModelSource {
         let deepseek_v4 = self.deepseek_v4;
         self.metas.iter().filter(move |m| {
             self.projector_only ||
-            !(fp8_active && m.name.ends_with(".weight_scale_inv"))
+            !(fp8_active && !self.dspark_only && m.name.ends_with(".weight_scale_inv"))
                 && !(deepseek_v4 && m.name.ends_with(".scale"))
                 && !(self.deepseek_v41 && m.name.ends_with(".engram.k_weight"))
         })

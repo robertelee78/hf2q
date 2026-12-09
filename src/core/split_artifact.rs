@@ -73,6 +73,8 @@ pub(crate) struct SplitTextSetRecord {
 pub(crate) enum SplitCompanionRole {
     #[serde(rename = "vision-projector")]
     VisionProjector,
+    #[serde(rename = "dspark-drafter")]
+    DsparkDrafter,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -211,7 +213,7 @@ impl SplitBundleManifest {
         validate_embedding(self.text.embedding_length)?;
         if self.text.shards.len() < 2
             || self.text.shards.len() > MAX_GGUF_MEMBERS
-            || self.companions.len() > 1
+            || self.companions.len() > 2
             || self.evidence.len() > 64
             || self
                 .text
@@ -248,16 +250,22 @@ impl SplitBundleManifest {
                 ));
             }
         }
+        let mut roles = HashSet::new();
         for companion in &self.companions {
             validate_label(&companion.architecture)?;
             validate_embedding(companion.embedding_length)?;
-            if companion.embedding_length != self.text.embedding_length
+            let (role, name, architecture) = match companion.role {
+                SplitCompanionRole::VisionProjector => (0, "mmproj.gguf", "deepseek41v"),
+                SplitCompanionRole::DsparkDrafter => (1, "dspark.gguf", "dflash"),
+            };
+            if !roles.insert(role)
+                || companion.embedding_length != self.text.embedding_length
                 || companion.target_identity_sha256 != self.text.identity_sha256
-                || companion.file.name != "mmproj.gguf"
+                || companion.file.name != name
+                || (companion.role == SplitCompanionRole::DsparkDrafter
+                    && (companion.architecture != architecture || self.text.architecture != "deepseek41"))
             {
-                return Err(invalid(
-                    "vision projector must bind the whole text set and its embedding geometry",
-                ));
+                return Err(invalid("companion role/name/geometry must uniquely bind the whole text set"));
             }
         }
         let mut names = HashSet::with_capacity(self.text.shards.len() + self.evidence.len() + 4);

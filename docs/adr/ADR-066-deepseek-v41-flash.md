@@ -1525,6 +1525,10 @@ Priority: High.
 
 Delivery boundary: Merged to main.
 
+Implementation evidence: runtime source `eaa00318cd6989e10ff5b07eeabb10f3ed4d79bf`, published native `0.27.2`, automatically publishes the complete 78-tensor native drafter when V4.1 base conversion has `mtp.*`, including `--text-only` (which omits vision, not drafting). Original expert FP4 bytes and all dense decoded values are preserved in the separately identified `dspark-bf16-mxfp4-lossless` companion, with source/stored lineage and atomic C5 binding. The full synthetic B3 conversion loads through D1a in native BF16/MXFP4 form; a separately labelled Q8 control also loads. Unaligned FP8 row chunks preserve global scale tiles without expanding the 64K-element input bound. Padded Engram table capacities remain distinct from prime hash-bucket extents; legacy unpadded hashes are unchanged.
+
+The runtime passed 139 focused conversion/publication/hash/native-loader/catalog checks, 16 actual CLI conversion integration checks and locked production checking. Target `general.version` is cosmetic name-derived metadata, not compatibility authority; exact target architecture, geometry, tokenizer identities, selected tensors and ranges remain enforced. The drafter's fixed semantic contract is unchanged. Only the drafter is lossless here: the existing base selectors retain their declared reduced precision. This does not qualify the complete production Lossless bundle, trained-model forward/serving, quality or performance.
+
 ### D2. Run the DSpark forward pass
 
 Outcome: DSpark stages produce reference-correct draft blocks.
