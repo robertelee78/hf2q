@@ -258,9 +258,16 @@ Outcome: The 0731 release gate runs against one canonical artifact.
 
 Requirement: The integration owner MUST reconcile the 0731 artifact identity and the broken gate step.
 
+The guard reads the actual `pmset -g live` representation: one tri-state
+`powermode` (0/1/2), or one binary `lowpowermode` (0/1) on an active source
+without High Power Mode. This follows [Apple's pmset implementation](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmset/pmset.m#L1135-L1144).
+The approved admission policy is unchanged: AC automatic/high or battery
+high; never low power. Missing, mixed, duplicate, malformed, unknown or
+command-failed observations remain a refusal, not an inferred default.
+
 Acceptance:
 
-- One canonical artifact is named: today the host artifact is SHA-256 `50df7e3d…` (107,431,343,264 B) while `scripts/run_agentic_cache_release_gate.sh:508-511` pins `936a97e6…` (107,431,343,168 B).
+- One canonical artifact is named: independently verified SHA-256 `90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147` (107,431,343,264 B), produced by the owned Rust converter from the pinned official 0731 source. Historical runtime receipts for earlier artifact hashes do not qualify this regenerated artifact.
 - The Actions variables (`vars.DEEPSEEK4_MODEL_SHA256` and path), the prompt-contract fixture and the provenance comment in `forward_support.rs` agree with it.
 - The gate's call to a missing test (`:812`) is fixed and the gate passes.
 

@@ -819,12 +819,17 @@ qwen36_read_power_source() {
 qwen36_read_power_mode_code() {
   local mode
   mode=$(pmset -g live | awk '
-    $1 == "powermode" && $2 ~ /^[0-9]+$/ && NF == 2 {
+    # Apple pmset displays one tri-state key when High Power Mode is
+    # supported on the active source, otherwise one binary low-power key.
+    $1 == "powermode" || $1 == "lowpowermode" {
+      key = $1
       value = $2
       matches++
+      if (NF != 2 || $2 !~ /^[0-9]+$/) invalid = 1
     }
     END {
-      if (matches != 1) exit 1
+      if (matches != 1 || invalid) exit 1
+      if (key == "lowpowermode" && value != "0" && value != "1") exit 1
       print value
     }
   ') || {

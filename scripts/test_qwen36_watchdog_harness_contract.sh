@@ -318,7 +318,14 @@ unset -f pmset
 pmset() {
   case "$*" in
     '-g batt') printf "Now drawing from '%s Power'\n" "${TEST_POWER_SOURCE:-Battery}" ;;
-    '-g live') printf ' powermode            %s\n' "${TEST_POWER_MODE:-2}" ;;
+    '-g live')
+      if [[ ${TEST_POWER_LIVE+x} ]]; then
+        printf '%s\n' "$TEST_POWER_LIVE"
+      else
+        printf ' %s            %s\n' "${TEST_POWER_KEY:-powermode}" "${TEST_POWER_MODE:-2}"
+      fi
+      return "${TEST_POWER_LIVE_STATUS:-0}"
+      ;;
     *) return 1 ;;
   esac
 }
@@ -337,6 +344,28 @@ TEST_POWER_SOURCE=AC TEST_POWER_MODE=1 \
 QWEN36_EXPECTED_POWER_MODE_CODE=2
 TEST_POWER_SOURCE=AC TEST_POWER_MODE=0 \
   expect_fail qwen36_validate_release_power_policy
+TEST_POWER_SOURCE=AC TEST_POWER_KEY=lowpowermode TEST_POWER_MODE=0 \
+  expect_fail qwen36_validate_release_power_policy
+unset QWEN36_EXPECTED_POWER_MODE_CODE
+TEST_POWER_SOURCE=AC TEST_POWER_KEY=lowpowermode TEST_POWER_MODE=0 \
+  qwen36_validate_release_power_policy
+[[ "$QWEN36_POWER_SOURCE" == ac && "$QWEN36_POWER_MODE_CODE" == 0 &&
+   "$QWEN36_POWER_MODE_NAME" == automatic ]]
+TEST_POWER_SOURCE=AC TEST_POWER_KEY=lowpowermode TEST_POWER_MODE=1 \
+  expect_fail qwen36_validate_release_power_policy
+TEST_POWER_SOURCE=Battery TEST_POWER_KEY=lowpowermode TEST_POWER_MODE=0 \
+  expect_fail qwen36_validate_release_power_policy
+for invalid_live in \
+  '' 'lowpowermode 2' 'powermode 3' 'powermode -1' \
+  'powermode unknown' 'lowpowermode unknown' \
+  'powermode' 'lowpowermode' 'powermode 0 extra' 'lowpowermode 0 extra' \
+  $'powermode 0\npowermode 0' $'lowpowermode 0\nlowpowermode 0' \
+  $'powermode 0\nlowpowermode 0' $'powermode unknown\nlowpowermode 0'; do
+  TEST_POWER_LIVE="$invalid_live" expect_fail qwen36_read_power_mode_code
+done
+TEST_POWER_SOURCE=AC TEST_POWER_MODE=0 TEST_POWER_LIVE_STATUS=1 \
+  expect_fail qwen36_validate_release_power_policy
+unset invalid_live TEST_POWER_LIVE TEST_POWER_KEY TEST_POWER_LIVE_STATUS
 unset QWEN36_EXPECTED_POWER_MODE_CODE TEST_POWER_SOURCE TEST_POWER_MODE
 unset -f pmset
 
