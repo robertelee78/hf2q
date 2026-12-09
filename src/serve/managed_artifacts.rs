@@ -6,6 +6,7 @@ mod materialize;
 mod projector;
 mod resolution;
 mod storage;
+pub(crate) mod sets;
 
 pub(crate) use inventory::print_inventory;
 use inventory::{find_matching_loose, scan_roots, visit_files};
@@ -158,6 +159,43 @@ pub(crate) struct ResolvedManagedModel {
     pub(crate) activation_authority: Option<crate::core::bounded_file::StableRegularFile>,
     pub(crate) mmproj_sha256: Option<String>,
     pub(crate) mmproj_activation_authority: Option<crate::core::bounded_file::StableRegularFile>,
+}
+
+pub(crate) enum ResolvedRepositoryArtifact {
+    Single(ResolvedManagedModel),
+    CatalogSet(crate::input::hf_download::gguf_set::HubGgufSet),
+    Set(sets::ResolvedManagedSet),
+}
+
+impl ResolvedRepositoryArtifact {
+    /// Explicit complete payload preparation. Runtime eligibility is separate:
+    /// serve must reject a known-unqualified catalog before invoking this.
+    pub(crate) fn materialize(
+        self, output: Option<&Path>, cache_root: &Path, progress: &mut StartupProgress<'_>,
+    ) -> Result<Self> {
+        match self {
+            Self::CatalogSet(set) => sets::materialize_hub(&set, output, cache_root, progress).map(Self::Set),
+            Self::Set(set) => sets::relocate(set, output).map(Self::Set),
+            single @ Self::Single(_) => Ok(single),
+        }
+    }
+
+    /// Resolution and payload authentication are not architecture admission.
+    /// L6/M5, not selector support, own V4.1 serving qualification.
+    pub(crate) fn into_runtime(self) -> Result<ResolvedManagedModel> {
+        match self {
+            Self::Single(model) => Ok(model),
+            Self::CatalogSet(set) => bail!(
+                "resolved complete catalog {}:{}@{} ({} ordered members, catalog membership SHA-256 {}): [{}]; catalog-only resolution, no payload verification/materialization performed; split-set runtime admission is not qualified in this build (no bulk transfer)",
+                set.repository, set.selector, set.revision, set.members.len(), set.identity_sha256,
+                set.members.iter().map(|member| member.filename.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+            Self::Set(set) => bail!(
+                "resolved complete artifact {} ({} ordered members, pool identity {}, KV namespace {}, at {}); split-set runtime admission is not qualified in this build",
+                set.selector, set.member_count(), set.pool_identity(), set.kv_fingerprint().short_hex(), set.first_shard.display()
+            ),
+        }
+    }
 }
 
 type StartupProgress<'a> = dyn FnMut(StartupEvent) + 'a;

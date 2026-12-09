@@ -35,6 +35,7 @@ exclude = [
     "!tests/distribution_cli.rs",
     "!tests/frictionless_cli.rs",
     "!tests/info_integration.rs",
+    "!tests/hub_fetch.rs",
     "!tests/common/gguf_split.rs",
     "!tests/common/split_publication.rs",
     "!tests/lcp_partial_prefill_byte_identity.rs",
@@ -64,7 +65,9 @@ exclude = [
     "docs/wave*.md",
     "docs/perf-traces/",
     "docs/phase0-*.json",
-    "docs/research/",
+    "docs/research/**",
+    # Runtime authority for pinned ADR-066 Hub split-set catalog membership.
+    "!docs/research/adr066-reference-inventory.json",
     "archive/",
     "docs/reference-lock.md",
     # Per-runbook docs that ship at the URL via repository link.

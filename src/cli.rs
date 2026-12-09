@@ -99,8 +99,8 @@ pub enum Command {
     #[command(name = "__standalone-install", hide = true)]
     StandaloneInstall(StandaloneInstallArgs),
 
-    /// Internal request-cancellable boundary for one authenticated hosted
-    /// GGUF transfer selected by the diagnostic control plane.
+    /// Internal request-cancellable authenticated hosted artifact retrieval.
+    /// A complete set is preparation only, never runtime admission.
     #[command(name = "__fetch-hub-gguf", hide = true)]
     FetchHubGguf(FetchHubGgufArgs),
 
@@ -205,18 +205,24 @@ pub enum Command {
 
 #[derive(clap::Args, Debug)]
 pub struct FetchHubGgufArgs {
-    #[arg(long)]
-    pub repository: String,
-    #[arg(long)]
-    pub revision: String,
-    #[arg(long)]
-    pub artifact: String,
-    #[arg(long)]
-    pub bytes: u64,
-    #[arg(long)]
-    pub sha256: String,
-    #[arg(long)]
-    pub quant: String,
+    #[arg(long, required_unless_present = "set_stdin", conflicts_with = "set_stdin")]
+    pub repository: Option<String>,
+    #[arg(long, required_unless_present = "set_stdin", conflicts_with = "set_stdin")]
+    pub revision: Option<String>,
+    #[arg(long, required_unless_present = "set_stdin", conflicts_with = "set_stdin")]
+    pub artifact: Option<String>,
+    #[arg(long, required_unless_present = "set_stdin", conflicts_with = "set_stdin")]
+    pub bytes: Option<u64>,
+    #[arg(long, required_unless_present = "set_stdin", conflicts_with = "set_stdin")]
+    pub sha256: Option<String>,
+    #[arg(long, required_unless_present = "set_stdin", conflicts_with = "set_stdin")]
+    pub quant: Option<String>,
+    /// Read one bounded closed complete-set descriptor from stdin.
+    #[arg(long, requires = "cache_root")]
+    pub set_stdin: bool,
+    /// Explicit private managed-publication root for complete-set retrieval.
+    #[arg(long, requires = "set_stdin")]
+    pub cache_root: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]

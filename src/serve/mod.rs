@@ -4825,7 +4825,7 @@ pub fn cmd_serve(
             args.mmproj.is_none(),
             configured_quant,
             &mut report,
-        )?;
+        )?.into_runtime()?;
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {
@@ -6899,6 +6899,35 @@ fn cmd_cache_kv_clear(
     };
 
     let kv_root = cache_ops::resolve_kv_root(kv_path)?;
+    let spec = crate::model_spec::parse_repository_spec(repo)?;
+    anyhow::ensure!(quant.zip(spec.requested_selector()).is_none_or(|(explicit, suffix)| explicit.eq_ignore_ascii_case(suffix)),
+        "--quant conflicts with the model selector");
+    let quant = quant.or(spec.requested_selector());
+    let repo = spec.repository.as_str();
+    if let Some(label) = quant { crate::model_spec::parse_repository_spec(&format!("{repo}:{label}"))?; }
+    let entries = managed_artifacts::sets::list(&cache::default_root()?, Some(repo))?;
+    let mut matched = false;
+    let mut cleared = std::collections::BTreeSet::new();
+    for entry in entries.into_iter().filter(|entry| entry.repository == repo && quant.is_none_or(|label| entry.matches_selector(label))) {
+        matched = true;
+        cleared.insert(entry.identity.request_model(&entry.repository, &entry.revision, &entry.selector));
+        let outcome = cache_ops::clear_set_namespace(&kv_root, &entry.repository, &entry.revision, &entry.selector, &entry.identity, force)?;
+        println!("hf2q kv-cache: {} {}:{} (fp_short={}, {} bytes freed)", if outcome.existed { "cleared" } else { "nothing to clear for" }, entry.repository, entry.selector, outcome.fp_short, outcome.bytes_freed);
+    }
+    let catalog_spec = crate::model_spec::RepositoryModelSpec {
+        repository: repo.to_owned(), quant: None, selector: quant.map(str::to_owned),
+    };
+    for set in managed_artifacts::sets::list_catalogs(&cache::default_root()?, Some(repo))? {
+        if quant.is_some() && !set.matches(&catalog_spec) { continue; }
+        if !cleared.insert(set.request_model()) { continue; }
+        matched = true;
+        let outcome = cache_ops::clear_catalog_namespace(&kv_root, &set, force)?;
+        println!("hf2q kv-cache: {} {}:{} (fp_short={}, {} bytes freed)", if outcome.existed { "cleared" } else { "nothing to clear for" }, set.repository, set.selector, outcome.fp_short, outcome.bytes_freed);
+    }
+    if quant.is_some_and(|label| QuantType::from_canonical_str(label).is_err()) {
+        anyhow::ensure!(matched, "no locally bound complete set matches {repo}; resolve its exact selector before addressing a set KV namespace");
+        return Ok(());
+    }
 
     if let Some(q_str) = quant {
         let q =
@@ -6962,7 +6991,9 @@ fn cmd_cache_kv_clear(
 
 fn cmd_cache_list(cache: &cache::ModelCache) -> Result<()> {
     let entries: Vec<_> = cache.iter_entries().collect();
-    if entries.is_empty() {
+    let set_entries = managed_artifacts::sets::list(cache.root(), None)?;
+    let catalog_entries = managed_artifacts::sets::list_catalogs(cache.root(), None)?;
+    if entries.is_empty() && set_entries.is_empty() && catalog_entries.is_empty() {
         println!("(cache empty — root: {})", cache.root().display());
         return Ok(());
     }
@@ -6989,6 +7020,18 @@ fn cmd_cache_list(cache: &cache::ModelCache) -> Result<()> {
             );
         }
     }
+    if !set_entries.is_empty() {
+        println!("COMPLETE ARTIFACT SETS\nMODEL\tSELECTOR\tLOGICAL_BYTES\tIDENTITY");
+        for entry in set_entries {
+            println!("{}\t{}\t{}\t{}", entry.repository, entry.selector, entry.bytes, entry.identity.key(&entry.selector));
+        }
+    }
+    if !catalog_entries.is_empty() {
+        println!("CATALOG MEMBERSHIP ONLY (payloads not verified)\nMODEL\tSELECTOR\tMEMBERS\tCATALOG_SHA256");
+        for set in catalog_entries {
+            println!("{}\t{}\t{}\t{}", set.repository, set.selector, set.members.len(), set.identity_sha256);
+        }
+    }
     Ok(())
 }
 
@@ -7000,6 +7043,9 @@ fn cmd_cache_size(cache: &cache::ModelCache) -> Result<()> {
         total,
         total as f64 / (1u64 << 30) as f64,
     );
+    let set_bytes = managed_artifacts::sets::list(cache.root(), None)?.iter()
+        .try_fold(0_u64, |sum, entry| sum.checked_add(entry.bytes).context("complete set byte sum overflow"))?;
+    if set_bytes > 0 { println!("complete set logical payloads: {set_bytes} bytes (payloads remain in their source stores)"); }
     Ok(())
 }
 
@@ -7036,7 +7082,8 @@ fn cmd_cache_clear(
                 cache.root().display()
             ));
         }
-        let freed = cache.purge().context("purge cache")?;
+        let set_metadata = managed_artifacts::sets::clear(cache.root(), None, None)?;
+        let freed = cache.purge().context("purge cache")?.saturating_add(set_metadata);
         println!(
             "hf2q cache: purged ({} bytes / {:.2} GiB freed)",
             freed,
@@ -7047,12 +7094,24 @@ fn cmd_cache_clear(
 
     // --model is set (validated above).  --quant optional.
     let repo = model.expect("validated above");
-    if let Some(q_str) = quant {
+    let spec = crate::model_spec::parse_repository_spec(&repo)?;
+    anyhow::ensure!(quant.as_deref().zip(spec.requested_selector()).is_none_or(|(explicit, suffix)| explicit.eq_ignore_ascii_case(suffix)),
+        "--quant conflicts with the model selector");
+    let selector = quant.as_deref().or(spec.requested_selector());
+    let repo = spec.repository.as_str();
+    if let Some(label) = selector { crate::model_spec::parse_repository_spec(&format!("{repo}:{label}"))?; }
+    if selector.is_some_and(|label| QuantType::from_canonical_str(label).is_err()) {
+        let freed = managed_artifacts::sets::clear(cache.root(), Some(repo), selector)?;
+        println!("hf2q cache: cleared {}:{} ({} metadata bytes freed; source payloads retained)", repo, selector.unwrap_or(""), freed);
+        return Ok(());
+    }
+    let set_metadata = managed_artifacts::sets::clear(cache.root(), Some(repo), selector)?;
+    if let Some(q_str) = selector {
         let q =
-            QuantType::from_canonical_str(&q_str).map_err(|e| anyhow::anyhow!("--quant: {}", e))?;
+            QuantType::from_canonical_str(q_str).map_err(|e| anyhow::anyhow!("--quant: {}", e))?;
         let freed = cache
-            .invalidate(&repo, q)
-            .with_context(|| format!("clear {}@{}", repo, q.as_str()))?;
+            .invalidate(repo, q)
+            .with_context(|| format!("clear {}@{}", repo, q.as_str()))?.saturating_add(set_metadata);
         println!(
             "hf2q cache: cleared {}@{} ({} bytes freed)",
             repo,
@@ -7061,8 +7120,8 @@ fn cmd_cache_clear(
         );
     } else {
         let freed = cache
-            .invalidate_repo(&repo)
-            .with_context(|| format!("clear {} (all quants)", repo))?;
+            .invalidate_repo(repo)
+            .with_context(|| format!("clear {} (all quants)", repo))?.saturating_add(set_metadata);
         println!(
             "hf2q cache: cleared {} (all quants — {} bytes freed)",
             repo, freed

@@ -967,12 +967,17 @@ impl Deepseek4LoadedModel {
         // load with a clear message instead of silently serving without
         // persistence; per-FILE problems later only warn and fall back to
         // a cold prefill.
+        let anchor_quant_identity = if opts.kv_persist_dir.is_some() {
+            crate::serve::managed_artifacts::sets::anchor_quant_identity(
+                &gguf, &opts.model_path, quant_type.as_deref(),
+            )?
+        } else { None };
         let disk_persistor = match opts.kv_persist_dir.as_ref() {
             Some(cache_dir) => Some(Arc::new(
                 Deepseek4DiskPersistor::new(
                     cache_dir,
                     &model.cfg,
-                    quant_type.as_deref(),
+                    anchor_quant_identity.as_deref(),
                     opts.kv_persist_budget_bytes,
                 )
                 .context("DeepSeek-V4 --kv-persist: recovery-anchor persistence unavailable")?,

@@ -88,6 +88,10 @@ pub struct ArtifactCandidateView {
     pub role: String,
     pub selectable: bool,
     pub unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) members: Vec<crate::core::provenance::artifact_identity::set::SetMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) catalog_identity_sha256: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -136,6 +140,8 @@ impl ArtifactCatalogCoordinator {
         &self,
         catalog: HubGgufCatalog,
     ) -> Result<ArtifactCatalogView, CatalogError> {
+        let sets = crate::input::hf_download::gguf_set::catalog_choices(&catalog)
+            .map_err(|_| CatalogError::State)?;
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| CatalogError::State)?;
         state
@@ -154,6 +160,9 @@ impl ArtifactCatalogCoordinator {
         }
         let mut candidates = Vec::with_capacity(catalog.artifacts.len());
         for artifact in catalog.artifacts {
+            if crate::input::hf_download::gguf_set::split_name(&artifact.filename).is_some() {
+                continue;
+            }
             let candidate_id = if artifact.selectable {
                 let id = uuid::Uuid::new_v4().to_string();
                 state.candidates.insert(
@@ -175,6 +184,22 @@ impl ArtifactCatalogCoordinator {
                 role: artifact.role,
                 selectable: artifact.selectable,
                 unavailable_reason: artifact.unavailable_reason,
+                members: Vec::new(),
+                catalog_identity_sha256: None,
+            });
+        }
+        for choice in sets {
+            let set = choice.set();
+            candidates.push(ArtifactCandidateView {
+                candidate_id: None,
+                filename: set.members[0].filename.clone(),
+                bytes: set.bytes().map_err(|_| CatalogError::State)?,
+                quant_hint: Some(set.selector.clone()),
+                role: "text_model_set".into(),
+                selectable: false,
+                unavailable_reason: Some(choice.unavailable_reason.clone().unwrap_or_else(|| "complete set resolved; split-set runtime admission is not qualified in this build".into())),
+                members: set.members.clone(),
+                catalog_identity_sha256: choice.unavailable_reason.is_none().then(|| set.identity_sha256.clone()),
             });
         }
         Ok(ArtifactCatalogView {

@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
 
+pub(crate) mod set;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentityKind {
     FileSha256,

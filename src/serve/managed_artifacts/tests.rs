@@ -758,7 +758,7 @@ fn in_place_markerless_structural_match_prepares_exact_catalog_projector() {
         &mut |event| events.push(event),
         |_| Ok(catalog.take().expect("catalog resolver is called once")),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert_eq!(resolved.gguf_path, text.canonicalize().unwrap());
     let prepared_projector = model.path().join("mmproj-qwen36-F16.gguf");
@@ -965,7 +965,7 @@ fn in_place_manual_structural_match_reuses_present_sibling_mmproj() {
         &mut |_| {},
         |_| Ok(catalog.take().unwrap()),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert_eq!(
         resolved.mmproj_path.as_deref(),
@@ -1041,7 +1041,7 @@ fn direct_file_symlink_pair_is_discovered_and_retained_in_place() {
         &mut |_| {},
         |_| Ok(catalog.take().unwrap()),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert_eq!(resolved.gguf_path, text);
     assert_eq!(resolved.mmproj_path.as_deref(), Some(projector.as_path()));
@@ -1129,7 +1129,7 @@ fn symlinked_conversion_receipt_wins_without_hosted_gguf_artifacts() {
         &mut |event| events.push(event),
         |_| panic!("successfully used receipt-bound symlink must not query Hub metadata"),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert_eq!(resolved.gguf_path, text);
     assert_eq!(resolved.mmproj_path.as_deref(), Some(projector.as_path()));
@@ -1263,7 +1263,7 @@ fn symlinked_conversion_receipt_explicit_output_clears_source_identity() {
         &mut |event| events.push(event),
         |_| Ok(catalog.take().unwrap()),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert_eq!(resolved.gguf_path, output);
     assert_eq!(resolved.origin, "local_adoption");
@@ -2129,7 +2129,7 @@ fn structurally_valid_wrong_local_sibling_falls_through_to_exact_hosted_projecto
         &mut |_| {},
         |_| Ok(catalog.take().unwrap()),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     let prepared = model.path().join("exact-hosted-mmproj.gguf");
     assert_eq!(
@@ -2241,7 +2241,7 @@ fn disappearing_automatic_sibling_mmproj_degrades_to_text_only() {
         &mut |_| {},
         |_| Ok(catalog.take().unwrap()),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert!(resolved.mmproj_path.is_none());
     assert!(resolved.mmproj_sha256.is_none());
@@ -2324,7 +2324,7 @@ fn same_size_projector_replacement_after_hash_admission_degrades_to_text_only() 
         &mut |_| {},
         |_| Ok(catalog.take().unwrap()),
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert!(resolved.mmproj_path.is_none());
     assert!(resolved.mmproj_sha256.is_none());
@@ -4523,7 +4523,7 @@ fn successfully_used_managed_pair_returns_before_hub_download_or_native_conversi
             panic!("a successfully-used verified pair must not query Hub metadata")
         },
     )
-    .unwrap();
+    .unwrap().into_runtime().unwrap();
 
     assert_eq!(resolved.gguf_path, text);
     assert_eq!(resolved.mmproj_path.as_deref(), Some(projector.as_path()));

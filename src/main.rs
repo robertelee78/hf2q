@@ -448,20 +448,120 @@ fn run(cli: Cli) -> Result<(), AppError> {
 }
 
 fn cmd_fetch_hub_gguf(args: cli::FetchHubGgufArgs) -> Result<(), AppError> {
+    fetch_hub_gguf_with_io(
+        args, std::io::stdin().lock(), std::io::stdout().lock(),
+        input::hf_download::download_hub_gguf, resolve_fetch_set_catalog,
+    )
+}
+
+fn resolve_fetch_set_catalog(
+    reference: input::hf_reference::HfModelReference,
+) -> Result<input::hf_download::HubGgufCatalog, input::hf_download::DownloadError> {
+    if std::env::var("HF_HUB_OFFLINE").is_ok_and(|value|
+        ["1", "true", "yes", "on"].iter().any(|truth| value.eq_ignore_ascii_case(truth)))
+    {
+        return Err(input::hf_download::DownloadError::DownloadFailed {
+            reason: "cannot authenticate a generic complete-set descriptor against canonical immutable Hub metadata while HF_HUB_OFFLINE is enabled".into(),
+        });
+    }
+    input::hf_download::resolve_hub_gguf_catalog(reference)
+}
+
+#[derive(serde::Serialize)]
+struct HubSetTransferMember {
+    filename: String,
+    bytes: u64,
+    sha256: String,
+    path: PathBuf,
+}
+
+#[derive(serde::Serialize)]
+struct HubSetTransferReceipt {
+    schema_version: &'static str,
+    repository: String,
+    revision: String,
+    selector: String,
+    identity: core::provenance::artifact_identity::set::SetIdentity,
+    directory: PathBuf,
+    members: Vec<HubSetTransferMember>,
+}
+
+fn fetch_hub_gguf_with_io(
+    args: cli::FetchHubGgufArgs,
+    input: impl std::io::Read,
+    mut output: impl std::io::Write,
+    fetch_single: impl FnOnce(&input::hf_download::HubGgufArtifact)
+        -> Result<PathBuf, input::hf_download::DownloadError>,
+    resolve_catalog: impl FnOnce(input::hf_reference::HfModelReference)
+        -> Result<input::hf_download::HubGgufCatalog, input::hf_download::DownloadError>,
+) -> Result<(), AppError> {
+    use std::io::Read;
+    if args.set_stdin {
+        let cache_root = args.cache_root.expect("clap requires --cache-root with --set-stdin");
+        if !cache_root.is_absolute() {
+            return Err(AppError::Input(anyhow::anyhow!("complete-set cache root must be absolute")));
+        }
+        let limit = core::split_artifact::MAX_MANIFEST_BYTES;
+        let mut bytes = Vec::new();
+        input.take(limit + 1).read_to_end(&mut bytes)
+            .map_err(|error| AppError::Input(error.into()))?;
+        if bytes.len() as u64 > limit {
+            return Err(AppError::Input(anyhow::anyhow!("complete-set descriptor exceeds {limit} bytes")));
+        }
+        let catalog: input::hf_download::gguf_set::HubGgufSet = serde_json::from_slice(&bytes)
+            .map_err(|error| AppError::Input(error.into()))?;
+        catalog.validate().map_err(AppError::Input)?;
+        if catalog.repository != input::hf_download::gguf_set::B2_REPOSITORY {
+            let reference = input::hf_reference::HfModelReference::parse(&catalog.repository, Some(&catalog.revision))
+                .map_err(|error| AppError::Input(error.into()))?;
+            let authenticated = resolve_catalog(reference)
+                .map_err(|error| AppError::Conversion(error.into()))?;
+            let spec = model_spec::parse_repository_spec(&format!("{}:{}", catalog.repository, catalog.selector))
+                .map_err(AppError::Input)?;
+            let selected = input::hf_download::gguf_set::select_set(&authenticated, &spec)
+                .map_err(AppError::Input)?;
+            if selected.as_ref() != Some(&catalog) {
+                return Err(AppError::Input(anyhow::anyhow!(
+                    "complete-set descriptor does not match the canonical immutable Hub catalog"
+                )));
+            }
+        }
+        let mut silent = |_| {};
+        let resolved = serve::managed_artifacts::ResolvedRepositoryArtifact::CatalogSet(catalog.clone())
+            .materialize(None, &cache_root, &mut silent).map_err(AppError::Conversion)?;
+        let serve::managed_artifacts::ResolvedRepositoryArtifact::Set(set) = resolved else {
+            unreachable!("complete-set materialization returns a verified set");
+        };
+        let directory = set.first_shard.parent().expect("managed set has a generation directory").to_path_buf();
+        let members = catalog.members.into_iter().map(|member| {
+            let path = directory.join(member.filename.rsplit('/').next().expect("validated member filename"));
+            HubSetTransferMember { filename: member.filename, bytes: member.bytes, sha256: member.sha256, path }
+        }).collect();
+        let receipt = HubSetTransferReceipt {
+            schema_version: "hf2q.hub-gguf-set-transfer.v1",
+            repository: set.repository, revision: set.revision, selector: set.selector,
+            identity: set.identity, directory, members,
+        };
+        serde_json::to_writer(&mut output, &receipt)
+            .map_err(|error| AppError::Conversion(error.into()))?;
+        writeln!(output).map_err(|error| AppError::Conversion(error.into()))?;
+        return Ok(());
+    }
     let artifact = input::hf_download::HubGgufArtifact {
-        repository: args.repository,
-        revision: args.revision,
-        filename: args.artifact,
-        bytes: args.bytes,
-        sha256: args.sha256,
-        quant_hint: Some(args.quant),
+        repository: args.repository.expect("clap requires --repository in single mode"),
+        revision: args.revision.expect("clap requires --revision in single mode"),
+        filename: args.artifact.expect("clap requires --artifact in single mode"),
+        bytes: args.bytes.expect("clap requires --bytes in single mode"),
+        sha256: args.sha256.expect("clap requires --sha256 in single mode"),
+        quant_hint: Some(args.quant.expect("clap requires --quant in single mode")),
         role: "text_model".to_owned(),
         selectable: true,
         unavailable_reason: None,
     };
-    let path = input::hf_download::download_hub_gguf(&artifact)
+    let path = fetch_single(&artifact)
         .map_err(|error| AppError::Conversion(anyhow::Error::from(error)))?;
-    println!("{}", path.display());
+    writeln!(output, "{}", path.display())
+        .map_err(|error| AppError::Conversion(error.into()))?;
     Ok(())
 }
 
