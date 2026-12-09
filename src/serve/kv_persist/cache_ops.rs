@@ -87,6 +87,52 @@ pub fn fp_short_for(repo: &str, quant: QuantType) -> String {
     compute_model_fingerprint(repo, quant.as_str(), "", "", "").short_hex()
 }
 
+pub(crate) fn clear_set_namespace(
+    kv_root: &Path,
+    repository: &str,
+    revision: &str,
+    selector: &str,
+    identity: &crate::core::provenance::artifact_identity::set::SetIdentity,
+    force: bool,
+) -> std::result::Result<ClearOutcome, ClearRefusalErr> {
+    let fp_short = compute_model_fingerprint(
+        &identity.request_model(repository, revision, selector),
+        selector,
+        "",
+        "",
+        "",
+    )
+    .short_hex();
+    clear_fingerprint_namespace(kv_root, fp_short, force)
+}
+
+/// Catalog commitments suffice to address/delete a namespace; this grants no
+/// payload verification or activation authority.
+pub(crate) fn clear_catalog_namespace(
+    kv_root: &Path,
+    catalog: &crate::input::hf_download::gguf_set::HubGgufSet,
+    force: bool,
+) -> Result<ClearOutcome> {
+    catalog.validate()?;
+    let fp_short = compute_model_fingerprint(&catalog.request_model(), &catalog.selector, "", "", "").short_hex();
+    clear_fingerprint_namespace(kv_root, fp_short, force).map_err(Into::into)
+}
+
+fn clear_fingerprint_namespace(
+    kv_root: &Path, fp_short: String, force: bool,
+) -> std::result::Result<ClearOutcome, ClearRefusalErr> {
+    let _guard = if force { None } else {
+        Some(active_serve_guard(kv_root).map_err(|error| ClearRefusalErr::Locked(error.to_string()))?)
+    };
+    let target = kv_root.join("models").join(&fp_short);
+    let existed = target.exists();
+    let bytes_freed = if existed { dir_total_bytes(&target) } else { 0 };
+    if existed {
+        fs::remove_dir_all(&target).map_err(|error| ClearRefusalErr::Io(error.to_string()))?;
+    }
+    Ok(ClearOutcome { fp_short, bytes_freed, existed })
+}
+
 /// One row of `cache --kv-namespace list` output. Per-`<fp_short>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvNamespaceEntry {

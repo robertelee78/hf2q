@@ -45,6 +45,7 @@ impl RepositoryModelSpec {
         else {
             return false;
         };
+        let stem = crate::inference::gguf_storage::model_name(stem);
         stem.to_ascii_lowercase()
             .ends_with(&format!("-{}", selector.to_ascii_lowercase()))
     }

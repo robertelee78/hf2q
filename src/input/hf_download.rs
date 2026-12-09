@@ -77,6 +77,8 @@ struct HubMetadataResponse {
 
 mod gguf_probe;
 mod resolution;
+pub(crate) mod gguf_set;
+mod catalog_wire;
 
 use resolution::resolve_repository_info;
 #[cfg(test)]
@@ -278,7 +280,7 @@ impl HubGgufArtifact {
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
 pub struct HubGgufCatalog {
     pub schema_version: String,
     pub repository: String,
@@ -708,32 +710,38 @@ pub fn resolve_hub_gguf_catalog(
     let repo = hub_model_repo(&api, resolved.repo_id());
     let requires_projector =
         resolve_repository_projector_requirement_best_effort(&api, &repo, &resolved, &inventory);
+    let locked = gguf_set::locked_catalog_records(resolved.repo_id(), resolved.revision(), &inventory)
+        .map_err(download_failed)?;
     let mut artifacts = Vec::new();
-    let gguf_filenames = inventory
-        .iter()
+    let gguf_filenames = inventory.iter()
         .filter(|filename| filename.to_ascii_lowercase().ends_with(".gguf"))
         .collect::<Vec<_>>();
-    if gguf_filenames.len() > 128 {
+    // Bound choices, not physical members. A complete native split set is
+    // one artifact; increasing the diagnostic quota cannot repair selection.
+    let choices = gguf_filenames.iter().map(|name| {
+        gguf_set::split_name(name).map(|(prefix, _, _)| prefix).unwrap_or(name.as_str())
+    }).collect::<BTreeSet<_>>();
+    if choices.len() > 128 {
         return Err(DownloadError::InvalidRepositoryInventory {
-            reason: format!(
-                "repository exposes {} GGUF entries; diagnostic catalog limit is 128",
-                gguf_filenames.len()
-            ),
+            reason: format!("repository exposes {} GGUF choices; diagnostic catalog limit is 128", choices.len()),
         });
     }
     for filename in gguf_filenames {
-        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
-        let sha256 = record
-            .sha256
-            .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
-                reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
-            })?;
+        let (bytes, sha256) = match locked.as_ref().and_then(|files| files.get(filename)) {
+            Some(member) => (member.bytes, member.sha256.clone()),
+            None => {
+                let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+                (record.bytes, record.sha256.ok_or_else(|| DownloadError::InvalidRepositoryInventory {
+                    reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
+                })?)
+            }
+        };
         let (role, quant_hint, unavailable_reason) = classify_hub_gguf(filename);
         artifacts.push(HubGgufArtifact {
             repository: resolved.repo_id().to_owned(),
             revision: resolved.revision().to_owned(),
             filename: filename.clone(),
-            bytes: record.bytes,
+            bytes,
             sha256,
             quant_hint,
             role: role.to_owned(),
@@ -742,7 +750,7 @@ pub fn resolve_hub_gguf_catalog(
         });
     }
     artifacts.sort_by(|left, right| left.filename.cmp(&right.filename));
-    Ok(HubGgufCatalog {
+    let catalog = HubGgufCatalog {
         schema_version: "hf2q.hub-gguf-catalog.v2".to_owned(),
         repository: resolved.repo_id().to_owned(),
         revision: resolved.revision().to_owned(),
@@ -752,7 +760,9 @@ pub fn resolve_hub_gguf_catalog(
         source_weight_bytes: None,
         source_uncached_weight_bytes: None,
         artifacts,
-    })
+    };
+    gguf_set::catalog_sets(&catalog).map_err(download_failed)?;
+    Ok(catalog)
 }
 
 pub fn resolve_native_source_plan(
@@ -2630,7 +2640,7 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     None
 }
 
-fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>, Option<String>) {
+pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>, Option<String>) {
     let lower = filename.to_ascii_lowercase();
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
     if basename.starts_with("mmproj") || basename.contains("-mmproj") {
@@ -2651,7 +2661,7 @@ fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>, Option<St
         return (
             "text_model",
             infer_filename_quant(stem),
-            Some("split GGUF sets are not supported by the current loader".to_owned()),
+            Some("complete split-set member; individual members are not selectable".to_owned()),
         );
     }
     let quant_hint = infer_filename_quant(stem);
@@ -3335,6 +3345,8 @@ pub(super) fn metadata_size_cap(filename: &str) -> Option<u64> {
 pub(super) fn default_revision_for(repo_id: &str) -> &'static str {
     if repo_id == QWEN38_REPOSITORY_ID {
         QWEN38_ACCEPTED_REVISION
+    } else if repo_id == gguf_set::B2_REPOSITORY {
+        gguf_set::B2_REVISION
     } else {
         DEFAULT_HF_REVISION
     }
@@ -5079,7 +5091,8 @@ pub(crate) mod tests {
         assert!(bf16.1.is_none());
         assert!(bf16.2.is_none(), "filename alone grants no storage capability");
         let split = classify_hub_gguf("model-q6_k-00001-of-00002.gguf");
-        assert!(split.2.unwrap().contains("split GGUF"));
+        assert_eq!(split.0, "text_model");
+        assert!(split.2.is_some(), "an individual member is not a selectable artifact");
     }
 
     #[test]

@@ -243,7 +243,7 @@ pub(crate) fn resolve_repository(
         prepare_projector,
         configured_quant,
         &mut silent,
-    )
+    )?.into_runtime()
 }
 
 pub(crate) fn resolve_repository_with_progress(
@@ -255,20 +255,55 @@ pub(crate) fn resolve_repository_with_progress(
     prepare_projector: bool,
     configured_quant: Option<&str>,
     progress: &mut StartupProgress<'_>,
-) -> Result<ResolvedManagedModel> {
-    resolve_repository_with_progress_and_catalog(
-        spec,
-        explicit_output,
-        model_dirs,
-        cache,
-        hardware,
-        prepare_projector,
-        configured_quant,
-        progress,
-        resolve_hub_gguf_catalog,
+) -> Result<ResolvedRepositoryArtifact> {
+    resolve_repository_operand_with_catalog(
+        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
+        configured_quant, progress, resolve_hub_gguf_catalog,
     )
 }
 
+pub(super) fn resolve_repository_operand_with_catalog(
+    spec: &RepositoryModelSpec,
+    explicit_output: Option<&Path>,
+    model_dirs: &[PathBuf],
+    cache: &mut ModelCache,
+    hardware: &HardwareProfile,
+    prepare_projector: bool,
+    configured_quant: Option<&str>,
+    progress: &mut StartupProgress<'_>,
+    resolve_catalog: impl FnMut(HfModelReference) -> Result<HubGgufCatalog, DownloadError>,
+) -> Result<ResolvedRepositoryArtifact> {
+    resolve_repository_operand_with_sources(
+        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
+        configured_quant, progress, resolve_catalog, sets::catalog::prepare,
+    )
+}
+
+pub(super) fn resolve_repository_operand_with_sources(
+    spec: &RepositoryModelSpec,
+    explicit_output: Option<&Path>,
+    model_dirs: &[PathBuf],
+    cache: &mut ModelCache,
+    hardware: &HardwareProfile,
+    prepare_projector: bool,
+    configured_quant: Option<&str>,
+    progress: &mut StartupProgress<'_>,
+    resolve_catalog: impl FnMut(HfModelReference) -> Result<HubGgufCatalog, DownloadError>,
+    prepare_set: impl FnMut(&crate::input::hf_download::gguf_set::HubGgufSet, Option<&Path>, &Path, &mut StartupProgress<'_>) -> Result<ResolvedRepositoryArtifact>,
+) -> Result<ResolvedRepositoryArtifact> {
+    if let Some(set) = sets::find_local(spec, model_dirs, cache.root())? {
+        return Ok(ResolvedRepositoryArtifact::Set(sets::relocate(set, explicit_output)?));
+    }
+    if let Some(set) = sets::catalog::find(spec, cache.root())? {
+        return Ok(ResolvedRepositoryArtifact::CatalogSet(set));
+    }
+    resolve_repository_core_with_sources(
+        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
+        configured_quant, progress, resolve_catalog, prepare_set,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn resolve_repository_with_progress_and_catalog(
     spec: &RepositoryModelSpec,
     explicit_output: Option<&Path>,
@@ -278,8 +313,26 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
     prepare_projector: bool,
     configured_quant: Option<&str>,
     progress: &mut StartupProgress<'_>,
+    resolve_catalog: impl FnMut(HfModelReference) -> Result<HubGgufCatalog, DownloadError>,
+) -> Result<ResolvedRepositoryArtifact> {
+    resolve_repository_core_with_sources(
+        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
+        configured_quant, progress, resolve_catalog, sets::catalog::prepare,
+    )
+}
+
+fn resolve_repository_core_with_sources(
+    spec: &RepositoryModelSpec,
+    explicit_output: Option<&Path>,
+    model_dirs: &[PathBuf],
+    cache: &mut ModelCache,
+    hardware: &HardwareProfile,
+    prepare_projector: bool,
+    configured_quant: Option<&str>,
+    progress: &mut StartupProgress<'_>,
     mut resolve_catalog: impl FnMut(HfModelReference) -> Result<HubGgufCatalog, DownloadError>,
-) -> Result<ResolvedManagedModel> {
+    mut prepare_set: impl FnMut(&crate::input::hf_download::gguf_set::HubGgufSet, Option<&Path>, &Path, &mut StartupProgress<'_>) -> Result<ResolvedRepositoryArtifact>,
+) -> Result<ResolvedRepositoryArtifact> {
     progress(StartupEvent::LocalSearch {
         repository: spec.repository.clone(),
         requested_quant: spec.requested_selector().map(str::to_owned),
@@ -341,7 +394,7 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
                 report_local_ready(&candidate, progress);
                 drop(local_lock);
                 let authority = explicit_output.is_none().then_some(authority);
-                return candidate.into_resolved(mmproj, warnings, authority);
+                return candidate.into_resolved(mmproj, warnings, authority).map(ResolvedRepositoryArtifact::Single);
             }
         }
         Some((candidate, authority, lock)) => {
@@ -394,9 +447,14 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
             };
             report_local_ready(&candidate, progress);
             let authority = explicit_output.is_none().then_some(authority);
-            return candidate.into_resolved(mmproj, warnings, authority);
+            return candidate.into_resolved(mmproj, warnings, authority).map(ResolvedRepositoryArtifact::Single);
         }
     };
+    if initial_local.is_none() && spec.requested_selector().is_some() {
+        if let Some(set) = crate::input::hf_download::gguf_set::select_set(&catalog, spec)? {
+            return prepare_set(&set, explicit_output, cache.root(), progress);
+        }
+    }
     let selectable = catalog
         .artifacts
         .iter()
@@ -505,7 +563,7 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
                 )?;
                 report_local_ready(&candidate, progress);
                 let authority = explicit_output.is_none().then_some(authority);
-                return candidate.into_resolved(mmproj, warnings, authority);
+                return candidate.into_resolved(mmproj, warnings, authority).map(ResolvedRepositoryArtifact::Single);
             }
         }
     }
@@ -636,7 +694,7 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
             )?;
             report_local_ready(&candidate, progress);
             let authority = explicit_output.is_none().then_some(authority);
-            return candidate.into_resolved(mmproj, warnings, authority);
+            return candidate.into_resolved(mmproj, warnings, authority).map(ResolvedRepositoryArtifact::Single);
         }
     }
     if loose.is_some() && explicit_output.is_none() {
@@ -747,7 +805,7 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
             None => (None, None),
         };
         report_local_ready(&candidate, progress);
-        return Ok(ResolvedManagedModel {
+        return Ok(ResolvedRepositoryArtifact::Single(ResolvedManagedModel {
             pool_identity: candidate.pool_identity(),
             gguf_path: candidate.path,
             mmproj_path: mmproj,
@@ -760,7 +818,7 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
             activation_authority: Some(loose.retained),
             mmproj_sha256,
             mmproj_activation_authority,
-        });
+        }));
     }
     // Publication is different from serving in place: before copying bytes
     // to an explicit destination, bind their complete immutable Hub digest.
@@ -1114,7 +1172,7 @@ pub(super) fn resolve_repository_with_progress_and_catalog(
     } else {
         report_local_ready(&candidate, progress);
     }
-    candidate.into_resolved(mmproj, warnings, None)
+    candidate.into_resolved(mmproj, warnings, None).map(ResolvedRepositoryArtifact::Single)
 }
 
 fn plan_native_quant_products(

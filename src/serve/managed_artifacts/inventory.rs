@@ -67,6 +67,13 @@ pub(crate) fn print_inventory(model_dirs: &[PathBuf]) -> Result<()> {
     let managed = scan_bindings(model_dirs, None)?;
     println!("REPOSITORY\tREVISION\tQUANT\tORIGIN\tLAST_USED\tMMPROJ\tPATH");
     let mut paths = BTreeSet::new();
+    for entry in sets::list(&cache_root, None)? {
+        println!("{}", inventory_row([
+            entry.repository, short_revision(&entry.revision).to_owned(),
+            entry.selector, entry.identity.domain().to_owned(), "-".into(), "no".into(),
+            entry.directory.join(entry.first_filename.rsplit('/').next().expect("validated set filename")).to_string_lossy().into_owned(),
+        ]));
+    }
     for candidate in managed {
         if is_projector_path(&candidate.path) {
             paths.insert(candidate.path);
