@@ -94,6 +94,8 @@ pub enum ArchName {
     MiniMaxM2,
     /// DeepSeek-V4 hybrid-compressed-attention MoE decoder.
     Deepseek4,
+    /// DeepSeek-V4.1 text converter; runtime admission remains separate.
+    Deepseek41,
 
     // --- C-fidelity placeholders for `target_for` (no convert support yet) ---
     /// Falcon — explicitly checked in 6 places inside
@@ -118,6 +120,7 @@ impl ArchName {
             ArchName::Llama3 => "llama",
             ArchName::MiniMaxM2 => "minimax-m2",
             ArchName::Deepseek4 => "deepseek4",
+            ArchName::Deepseek41 => "deepseek41",
             ArchName::Falcon => "falcon",
         }
     }
@@ -156,6 +159,7 @@ impl ArchName {
             "llama" => Some(ArchName::Llama3),
             "minimax-m2" => Some(ArchName::MiniMaxM2),
             "deepseek4" => Some(ArchName::Deepseek4),
+            "deepseek41" => Some(ArchName::Deepseek41),
             "falcon" => Some(ArchName::Falcon),
             _ => None,
         }

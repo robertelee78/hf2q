@@ -93,6 +93,11 @@ pub(crate) use stored_evidence::{
 #[cfg(test)]
 #[path = "cli_driver/stored_evidence_tests.rs"]
 mod stored_evidence_tests;
+#[path = "cli_driver/deepseek41.rs"]
+mod deepseek41;
+#[cfg(test)]
+#[path = "cli_driver/deepseek41_tests.rs"]
+mod deepseek41_tests;
 
 // ============================================================================
 // Public API
@@ -642,6 +647,7 @@ fn run_convert_internal(
         .map(|source| &source.config)
         .unwrap_or(&src.config);
     let excluded_dspark_count = src.excluded_mtp_tensor_count();
+    let excluded_vision_count = src.excluded_vision_tensor_count();
     if excluded_dspark_count > 0 {
         tracing::warn!(
             target: "convert",
@@ -728,6 +734,7 @@ fn run_convert_internal(
                 &converter_git_commit,
                 "f16-mmproj",
                 excluded_dspark_count,
+                excluded_vision_count,
                 peak,
             )?;
             if args.no_clobber {
@@ -992,17 +999,17 @@ fn run_convert_internal(
     } else {
         None
     };
-    let arch_metadata = build_metadata_for_arch(
-        arch,
-        config,
-        ftype_u32,
-        model_card.as_ref(),
-        size_label.as_deref(),
-        sampling.as_ref(),
-        dir_basename.as_deref(),
-        bert_pooling_override,
-        qwen3vl_n_deepstack,
-    );
+    let arch_metadata = if arch == ArchName::Deepseek41 {
+        crate::convert::arch::deepseek41::metadata::build_metadata(
+            config, &args.hf_dir, ftype_u32, model_card.as_ref(), sampling.as_ref(),
+            dir_basename.as_deref(),
+        ).map_err(|detail| ConvertError::Source(SourceError::InvalidDeepseek41(detail)))?
+    } else {
+        build_metadata_for_arch(
+            arch, config, ftype_u32, model_card.as_ref(), size_label.as_deref(),
+            sampling.as_ref(), dir_basename.as_deref(), bert_pooling_override, qwen3vl_n_deepstack,
+        )
+    };
 
     // Canonical emits `general.quantization_version` and
     // `general.file_type` AFTER the tokenizer block (positions 50-51 of
@@ -1223,6 +1230,22 @@ fn run_convert_internal(
             continue;
         }
         match step {
+            PlanStep::Concatenated { member_hf_names, .. } => {
+                sw.begin_tensor_chunks(idx)?;
+                for name in member_hf_names {
+                    let raw = src.raw_source_tensor(name)?;
+                    let rows = raw.logical_shape[0];
+                    let width = raw.logical_shape[1];
+                    // Bound F32 source materialization independently of the
+                    // number of Engram layers and table rows.
+                    let rows_per_chunk = (4 * 1024 * 1024 / (width * 4)).max(1);
+                    for start in (0..rows).step_by(rows_per_chunk) {
+                        let data = src.materialize_tensor_rows(name, start..rows.min(start + rows_per_chunk))?;
+                        sw.stream_tensor_chunk(idx, &data)?;
+                    }
+                }
+                peak_chunk_bound.observe(sw.finish_tensor_chunks(idx)?);
+            }
             PlanStep::Fused {
                 gguf_name,
                 member_hf_names,
@@ -1363,6 +1386,7 @@ fn run_convert_internal(
                 commit,
                 &quant_selector,
                 excluded_dspark_count,
+                excluded_vision_count,
                 peak_chunk_bound,
             )
         })
@@ -2009,6 +2033,7 @@ fn build_metadata_for_arch(
             sampling,
             model_dir_basename,
         ),
+        ArchName::Deepseek41 => unreachable!("V4.1 metadata requires source tokenizer and is built above"),
         // Falcon is a placeholder in ArchName for target_for's branch
         // expression; it is NOT a convert-v2 supported arch. Reaching
         // this arm means detect_arch returned Falcon, which it
@@ -2274,6 +2299,7 @@ fn map_tensor(
         },
         ArchName::MiniMaxM2 => lift_minimax_mapped(minimax_m2::map_tensor_name(hf_name)),
         ArchName::Deepseek4 => lift_qwen_mapped(deepseek4::map_tensor_name(hf_name)),
+        ArchName::Deepseek41 => lift_qwen_mapped(crate::convert::arch::deepseek41::map_tensor_name(hf_name)),
         ArchName::Falcon => MapOutcome::Unmapped,
     }
 }
@@ -2608,6 +2634,14 @@ enum PlanStep {
         source_dtype: SourceDtype,
         layer_index: Option<usize>,
     },
+    /// Engram tables concatenated in configured layer order, streamed by rows.
+    Concatenated {
+        gguf_name: String,
+        gguf_shape: Vec<usize>,
+        source_dtype: SourceDtype,
+        layer_index: Option<usize>,
+        member_hf_names: Vec<String>,
+    },
     /// A synthesized tensor (currently only Gemma 4's `rope_freqs.weight`).
     /// `synth_idx` indexes into the synthesized tensor list passed to
     /// `PlanStep::materialize`.
@@ -2625,6 +2659,13 @@ impl PlanStep {
     fn plan_entry(&self) -> PlanEntry {
         match self {
             PlanStep::Direct {
+                gguf_name,
+                gguf_shape,
+                source_dtype,
+                layer_index,
+                ..
+            }
+            | PlanStep::Concatenated {
                 gguf_name,
                 gguf_shape,
                 source_dtype,
@@ -2682,6 +2723,11 @@ impl PlanStep {
                     }),
                 }
             }
+            PlanStep::Concatenated { gguf_name, .. } => Err(
+                ConvertError::Source(SourceError::Safetensors(format!(
+                    "concatenated table `{gguf_name}` must use row streaming"
+                )))
+            ),
             PlanStep::Fused { gguf_name, .. } => {
                 Err(ConvertError::Source(SourceError::Safetensors(format!(
                     "fused tensor `{gguf_name}` must use bounded chunk streaming"
@@ -2864,8 +2910,13 @@ fn build_convert_plan<'a>(
     let mut direct_steps: Vec<PlanStep> = Vec::new();
     let mut moe_accum: HashMap<(usize, ExpertKindKey), MoePlanGroup> = HashMap::new();
     let mut dropped_source_names = Vec::new();
+    let mut engram_tables = Vec::new();
 
     for meta in tensor_metas {
+        if arch == ArchName::Deepseek41 && crate::convert::arch::deepseek41::is_engram_table(&meta.name) {
+            deepseek41::collect_table(&mut engram_tables, meta)?;
+            continue;
+        }
         match map_tensor(
             arch,
             &meta.name,
@@ -3028,6 +3079,11 @@ fn build_convert_plan<'a>(
                     arch: arch.name().to_string(),
                 });
             }
+        }
+    }
+    if arch == ArchName::Deepseek41 {
+        if let Some(table) = deepseek41::table_plan(config, engram_tables)? {
+            direct_steps.push(table);
         }
     }
 
@@ -3218,6 +3274,7 @@ fn build_convert_plan<'a>(
                     PlanStep::Direct { hf_name, .. } => hf_name.clone(),
                     PlanStep::Fused { gguf_name, .. } => gguf_name.clone(),
                     PlanStep::Synthesized { gguf_name, .. } => gguf_name.clone(),
+                    PlanStep::Concatenated { gguf_name, .. } => gguf_name.clone(),
                 }
             };
             key_of(a).cmp(&key_of(b))

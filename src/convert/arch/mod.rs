@@ -17,6 +17,7 @@ pub mod bake;
 pub mod bert;
 pub mod deepseek4;
 pub mod deepseek4_metadata;
+pub mod deepseek41;
 pub mod gemma4;
 pub mod gemma4_mmproj;
 pub mod gemma4_vision_mmproj;
@@ -85,6 +86,9 @@ pub fn should_drop_source_tensor(model_type: &str, hf_name: &str) -> bool {
             {
                 return true;
             }
+        }
+        "deepseek_v41" => {
+            return hf_name.starts_with("mtp.") || deepseek41::is_vision_tensor(hf_name);
         }
         "deepseek_v4" => {
             // Base conversion deliberately excludes the separately

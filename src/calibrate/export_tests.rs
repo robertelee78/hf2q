@@ -71,6 +71,7 @@ fn model_fixture(path: &PathBuf, with_receipt: bool) {
             tensor_count: 0,
             status: "none_detected".into(),
         },
+        excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
     };
     std::fs::write(receipt_path(path), serde_json::to_vec(&receipt).unwrap()).unwrap();

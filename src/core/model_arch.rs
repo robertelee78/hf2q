@@ -32,6 +32,7 @@ pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, Unsuppo
             "qwen3_vl" | "qwen3_vl_moe" | "qwen3_vl_text" => Some(ArchName::Qwen3VlText),
             "minimax_m2" => Some(ArchName::MiniMaxM2),
             "deepseek_v4" => Some(ArchName::Deepseek4),
+            "deepseek_v41" => Some(ArchName::Deepseek41),
             _ => None,
         };
         if let Some(arch) = arch {
@@ -61,6 +62,7 @@ pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, Unsuppo
             | "Qwen3VLTextForCausalLM" => Some(ArchName::Qwen3VlText),
             "MiniMaxM2ForCausalLM" => Some(ArchName::MiniMaxM2),
             "DeepseekV4ForCausalLM" => Some(ArchName::Deepseek4),
+            "DeepseekV41ForCausalLM" => Some(ArchName::Deepseek41),
             _ => None,
         };
         if let Some(arch) = arch {

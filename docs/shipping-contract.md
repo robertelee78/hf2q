@@ -366,6 +366,11 @@ good operator UX merely because a release script exports it.
 Documented knobs for controlled measurement. Activating them requires
 an explicit acknowledgment: `HF2Q_UNSAFE_EXPERIMENTS=1`.
 
+DeepSeek-V4.1 source conversion (`deepseek_v41` → `deepseek41`) is
+experimental under this acknowledgment. It emits a base text artifact and
+records excluded vision and DSpark tensors. This does not admit native
+generation or serving, and never selects the 0731 loader as a fallback.
+
 | Var | Unsafe-ack | Purpose |
 |---|---|---|
 | `HF2Q_QWEN_POOL_GROWTH_PROFILE=adr063-24g-v1` | **required** | Optional fixed Qwen native scratch-pool creation quota; default legacy unchanged. Requested invalid/unacknowledged/unsupported startup fails rather than serving uncapped. Text/tools only, 1–4 SlotAware slots, one worker/generation. Sticky refusal prevents ordinary replay/reuse. This is an enforcing domain policy, not whole-memory/model/performance admission; see operator-env-vars.md. |
