@@ -115,6 +115,8 @@ pub enum ProjectorType {
     /// `is_supported()` true when `compute_vision_embeddings_gpu_qwen3vl`
     /// lands at `vit_gpu.rs:2412`.
     Qwen3VlMerger,
+    /// Exact V4.1 catalog/native loading only; no vision forward path yet.
+    Deepseek41v,
     /// Other / unknown projector shape — forward pass cannot run.
     /// Listable via `/v1/models` but rejected by `validate_tensor_set`
     /// at serve startup so the server never advertises a forward path
@@ -137,6 +139,7 @@ impl ProjectorType {
             // Wedge-4b: parse-only; the runtime forward path is still
             // queued under Wedge-4c.
             "qwen3vl_merger" => ProjectorType::Qwen3VlMerger,
+            "deepseek41v" => ProjectorType::Deepseek41v,
             other => ProjectorType::Other(other.to_string()),
         }
     }
@@ -146,6 +149,7 @@ impl ProjectorType {
             ProjectorType::Resampler => "resampler",
             ProjectorType::Gemma4v => "gemma4v",
             ProjectorType::Qwen3VlMerger => "qwen3vl_merger",
+            ProjectorType::Deepseek41v => "deepseek41v",
             ProjectorType::Other(s) => s.as_str(),
         }
     }
@@ -316,6 +320,14 @@ impl MmprojConfig {
                 "mmproj GGUF architecture is '{}', expected 'clip'",
                 arch
             ));
+        }
+        if gguf.metadata_string("clip.projector_type") == Some(super::deepseek41::PROJECTOR) {
+            return super::deepseek41::parse_config(gguf);
+        }
+        if gguf.tensor_info("v.token_embd.img_start").is_some()
+            || gguf.tensor_info("v.token_embd.img_end").is_some()
+        {
+            return Err(anyhow!("DeepSeek sentinel tensors require exact deepseek41v metadata; no CLIP-family fallback"));
         }
         let u32_key = |k: &str| -> Result<u32> {
             gguf.metadata_u32(k)
@@ -716,6 +728,11 @@ pub fn detect_arch_profile_with_projector(
     projector: &ProjectorType,
     actual_names: &[&str],
 ) -> ArchProfile {
+    if matches!(projector, ProjectorType::Deepseek41v) {
+        // Catalog availability is not forward availability. Never probe a
+        // DeepSeek tower's fused-QKV/ln1 tensors as a legacy family.
+        return ArchProfile::Unknown;
+    }
     if matches!(projector, ProjectorType::Qwen3VlMerger) {
         return ArchProfile::Qwen3VlSiglip;
     }
@@ -774,6 +791,12 @@ pub fn detect_arch_profile_with_projector(
 /// this iter, so a tensor-complete Qwen3-VL mmproj passes the gate
 /// rather than surfacing the old "not yet supported" reject.
 pub fn validate_tensor_set(cfg: &MmprojConfig, actual_names: &[&str]) -> Result<()> {
+    if cfg.projector == ProjectorType::Deepseek41v {
+        return Err(anyhow!(
+            "deepseek41v catalog/native loading is available through deepseek41::ValidatedProjector; \
+             its vision forward pass is not yet supported"
+        ));
+    }
     let actual_set: std::collections::HashSet<&str> = actual_names.iter().copied().collect();
     let mut missing: Vec<String> = Vec::new();
 

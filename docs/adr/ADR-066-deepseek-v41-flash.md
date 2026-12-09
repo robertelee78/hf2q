@@ -1562,6 +1562,14 @@ Acceptance:
 
 - Both unsloth projector files validate; a projector paired with a mismatched text model is refused.
 
+Loading boundary: the exact 298-tensor catalog preserves native BF16/F16
+storage, including the BF16 artifact's F32 patch stem and the catalog's F32
+biases, normalization scales and image sentinels. Managed-pair validation
+requires the exact `deepseek41` text architecture and projected width 5120;
+equal hidden size alone does not establish compatibility. Catalog loading
+does not admit a vision forward graph or serving: V1b, N8 and V2 remain
+separate gates.
+
 Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.

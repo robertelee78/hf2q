@@ -594,6 +594,12 @@ impl PairReadGuard {
                 ));
             }
         }
+        if projector_gguf.metadata_string("clip.projector_type")
+            == Some(crate::inference::vision::deepseek41::PROJECTOR)
+        {
+            crate::inference::vision::deepseek41::validate_text_pair(text_gguf, projector_gguf)
+                .map_err(|error| PairArtifactError::Invalid(error.to_string()))?;
+        }
         Ok(())
     }
 }

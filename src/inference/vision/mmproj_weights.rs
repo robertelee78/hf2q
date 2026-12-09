@@ -1,10 +1,8 @@
 //! mmproj GGUF weight loader (ADR-005 Phase 2c, Task #15 iter 31).
 //!
-//! Reads every required tensor from a parsed `GgufFile` onto the Metal
-//! device as F32 buffers, dequantizing Q-type tensors on the CPU first
-//! via `mlx_native::gguf::GgufFile::load_tensor_f32`. The produced
-//! `LoadedMmprojWeights` holds one `MlxBuffer` per tensor keyed by its
-//! GGUF name (e.g. `"v.patch_embd.weight"`).
+//! Loads required GGUF tensors into mlx-native buffers. F16 storage stays F16;
+//! validated deepseek41v BF16 storage stays BF16. Legacy non-F16 tensors retain
+//! their F32 dequantization path. Source shapes and tensor names are preserved.
 //!
 //! # Sequencing vs iter 30's validator
 //!
@@ -44,41 +42,20 @@ use anyhow::{anyhow, Result};
 use mlx_native::gguf::GgufFile;
 use mlx_native::{MlxBuffer, MlxDevice};
 
-// W59 ADR-005 Phase 2c iter-128: route F16-stored mmproj tensors through
-// `gguf.load_tensor` (native dtype-preserving) instead of
-// `gguf.load_tensor_f32` (CPU-dequant to F32). Every Gemma 4 ViT weight
-// is GGML F16 in storage; pre-iter-128 the load path dequantized to F32
-// at upload, then `vit_linear_gpu` re-cast F32→BF16 inside the matmul,
-// costing 8x the per-element rounding budget vs peer's F16 staging
-// (W58 iter-127 numerical bisect, ADR-005 iter-127 entry).
-//
-// This module uses `mlx_native::gguf::tensor_info(name).ggml_type` to
-// gate the load branch — F16 tensors keep their native `DType::F16`
-// MlxBuffer, every other type still dequants to F32 (norms, embeddings,
-// scalars, and any non-F16 weight a future producer might emit).
-//
-// `vit_linear_gpu` reads the resulting buffer's `dtype()` and dispatches
-// the matching tensor-core kernel:
-//   - DType::F16  -> mlx_native::dense_matmul_f16_f32_tensor (NEW, 0.4.8)
-//   - DType::BF16 -> existing dense_matmul_bf16_f32_tensor
-//   - DType::F32  -> existing F32->BF16 cast + BF16 matmul (legacy path,
-//                    kept for non-F16-stored weight types).
-//
-// Dispatch is determined by the buffer's storage dtype — natural,
-// deterministic, no env-gated fallback (per the iter-128 prompt
-// constraint and `feedback_no_shortcuts.md`).
+// Keep the legacy F16-native policy. Only the explicitly validated V4.1
+// family additionally preserves BF16: no F32 round-trip before its future
+// graph. This storage contract does not enable any forward/serving path.
 use mlx_native::GgmlType;
 
 use super::mmproj::{vit_layer_tensor, MmprojConfig};
 
-/// Collection of mmproj tensors loaded onto a Metal device as F32.
+/// Collection of mmproj tensors in their family's validated loading dtype.
 ///
 /// Cheap to move; cloning requires the caller to pay the GPU-alloc
 /// cost again (not implemented here — if a use case needs cheap
 /// cloning, wrap in `Arc` at the call site).
 pub struct LoadedMmprojWeights {
-    /// Keyed by the tensor's GGUF name. Values are F32 `MlxBuffer`s
-    /// with shape preserved from the source GGUF.
+    /// Keyed by original GGUF name, with source shape and loading dtype.
     tensors: HashMap<String, MlxBuffer>,
     /// Device handle kept alive for the lifetime of the buffers.
     /// Held for RAII even though public accessors go through `tensors`.
@@ -94,48 +71,22 @@ impl std::fmt::Debug for LoadedMmprojWeights {
 }
 
 impl LoadedMmprojWeights {
-    /// Load every tensor from the GGUF file onto the supplied device
-    /// as F32. Arch-agnostic — walks `gguf.tensor_names()` and doesn't
-    /// assume a particular naming convention, so it transparently
-    /// handles both Gemma 4's SigLIP-style tower AND classic CLIP
-    /// producers. Callers should run `validate_tensor_set` + detect
-    /// `ArchProfile` first to know what the forward-pass dispatch
-    /// branch needs.
+    /// Load the catalog onto the supplied device. Legacy F16 tensors retain
+    /// native storage; other legacy types use F32 dequantization. DeepSeek
+    /// additionally retains native BF16 and its original fused-QKV catalog.
     ///
-    /// `_cfg` is accepted but currently unused — kept in the signature
-    /// because a future lazy/tiered loader will partition tensor loads
-    /// by cfg (e.g., load only stem + first few blocks on cold start,
-    /// lazy-load remaining blocks on first request).
+    /// DeepSeek inputs are validated against the exact catalog before the
+    /// first tensor allocation. Catalog loading does not admit vision serving.
     pub fn load(gguf: &GgufFile, cfg: &MmprojConfig, device: MlxDevice) -> Result<Self> {
+        super::deepseek41::validate_load(gguf, cfg)?;
+        Self::load_validated(gguf, cfg, device)
+    }
+
+    fn load_validated(gguf: &GgufFile, cfg: &MmprojConfig, device: MlxDevice) -> Result<Self> {
         let names = gguf.tensor_names();
         let mut tensors = HashMap::with_capacity(names.len());
         for name in &names {
-            // W59 ADR-005 Phase 2c iter-128: route F16-stored tensors
-            // through `load_tensor` (native F16 MlxBuffer, no CPU
-            // dequant) so the downstream matmul can dispatch the
-            // matching mlx-native 0.4.8 F16 tensor-core kernel without
-            // a lossy F16 -> F32 -> BF16 round-trip. Every other ggml
-            // type (F32, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, I16) keeps the
-            // legacy F32-dequant path — those are non-weight tensors
-            // (norms, embeddings, scalars) where F32 is the right
-            // intermediate, OR weight types this loader doesn't yet
-            // wire to a non-BF16 kernel.
-            //
-            // GGUF tensor_info() returns None only when the lookup name
-            // doesn't exist — but we're iterating gguf.tensor_names() so
-            // every name is guaranteed present. The else-branch on
-            // tensor_info absence is defensive only; falls back to the
-            // F32 dequant path so a future GGUF format change can't
-            // silently break the loader.
-            let info = gguf.tensor_info(*name);
-            let is_f16 = info.map(|i| i.ggml_type == GgmlType::F16).unwrap_or(false);
-            let buf = if is_f16 {
-                gguf.load_tensor(*name, &device)
-                    .map_err(|e| anyhow!("mmproj load_tensor (F16-native) '{}': {e}", name))?
-            } else {
-                gguf.load_tensor_f32(*name, &device)
-                    .map_err(|e| anyhow!("mmproj load_tensor_f32 '{}': {e}", name))?
-            };
+            let buf = Self::load_weight(gguf, name, &cfg.projector, &device)?;
             tensors.insert((*name).to_string(), buf);
         }
 
@@ -165,12 +116,37 @@ impl LoadedMmprojWeights {
         // because the validator's mixed-state check would have already
         // rejected at startup; this is a defensive guard against a future
         // caller that bypasses the validator.
-        Self::install_fused_attn_qkv_slice_views(&mut tensors, cfg)?;
+        if cfg.projector != super::mmproj::ProjectorType::Deepseek41v {
+            Self::install_fused_attn_qkv_slice_views(&mut tensors, cfg)?;
+        }
 
         Ok(Self {
             tensors,
             _device: device,
         })
+    }
+
+    /// Native upload primitive shared by the catalog loader and bounded dtype
+    /// proofs. BF16 is enabled only for the explicitly validated V4.1 family;
+    /// every legacy family's storage behavior is unchanged.
+    pub(super) fn load_weight(
+        gguf: &GgufFile,
+        name: &str,
+        projector: &super::mmproj::ProjectorType,
+        device: &MlxDevice,
+    ) -> Result<MlxBuffer> {
+        let info = gguf.tensor_info(name)
+            .ok_or_else(|| anyhow!("mmproj catalog lost tensor '{name}'"))?;
+        let native = info.ggml_type == GgmlType::F16
+            || (*projector == super::mmproj::ProjectorType::Deepseek41v
+                && info.ggml_type == GgmlType::BF16);
+        if native {
+            gguf.load_tensor(name, device)
+                .map_err(|e| anyhow!("mmproj load_tensor (native) '{name}': {e}"))
+        } else {
+            gguf.load_tensor_f32(name, device)
+                .map_err(|e| anyhow!("mmproj load_tensor_f32 '{name}': {e}"))
+        }
     }
 
     /// Detect fused `v.blk.{N}.attn_qkv.{weight,bias}` per block and
@@ -284,9 +260,28 @@ impl LoadedMmprojWeights {
     pub fn load_from_path(path: &Path, cfg: &MmprojConfig) -> Result<Self> {
         let gguf = GgufFile::open(path)
             .map_err(|e| anyhow!("open mmproj GGUF {}: {e}", path.display()))?;
+        super::deepseek41::validate_load(&gguf, cfg)?;
         let device =
             MlxDevice::new().map_err(|e| anyhow!("create MlxDevice for mmproj load: {e}"))?;
-        Self::load(&gguf, cfg, device)
+        Self::load_validated(&gguf, cfg, device)
+    }
+
+    /// Load an explicitly compatible text/projector pair without opening any
+    /// forward/serving gate. Pair generation/hash checks remain the caller's
+    /// existing core::paired_artifact transaction contract.
+    pub fn load_from_path_for_text(path: &Path, text: &GgufFile) -> Result<Self> {
+        let gguf = GgufFile::open(path)
+            .map_err(|e| anyhow!("open mmproj GGUF {}: {e}", path.display()))?;
+        let cfg = if gguf.metadata_string("clip.projector_type") == Some(super::deepseek41::PROJECTOR) {
+            let validated = super::deepseek41::ValidatedProjector::new(&gguf)?;
+            validated.validate_text(text)?;
+            validated.config().clone()
+        } else {
+            MmprojConfig::from_gguf(&gguf)?
+        };
+        let device = MlxDevice::new()
+            .map_err(|e| anyhow!("create MlxDevice for mmproj load: {e}"))?;
+        Self::load_validated(&gguf, &cfg, device)
     }
 
     /// Look up a tensor by its GGUF name. `None` when absent (optional
@@ -307,9 +302,8 @@ impl LoadedMmprojWeights {
     /// L2 distance, etc.) must explicitly convert. This helper performs
     /// the float-narrowing only when needed; for an F32 buffer it
     /// allocates and copies, for an F16 buffer it widens via `half::f16`.
-    /// Returns `Err` for non-{F32,F16} dtypes (caller must handle
-    /// quant/U8 storage, which currently doesn't appear on the mmproj
-    /// load path).
+    /// BF16 is widened exactly with `half::bf16`; unsupported storage returns
+    /// an error rather than reinterpreting its bytes.
     ///
     /// Cost: O(N) heap alloc + per-element widen. The Gemma 4 mmproj's
     /// largest single tensor is `v.patch_embd.weight` at 884,736 f16
@@ -337,8 +331,13 @@ impl LoadedMmprojWeights {
                     .map(|&u| half::f16::from_bits(u).to_f32())
                     .collect())
             }
+            DType::BF16 => {
+                let raw = buf.as_slice::<u16>()
+                    .map_err(|e| anyhow!("tensor_as_f32_owned (BF16 u16 view): {e}"))?;
+                Ok(raw.iter().map(|&u| half::bf16::from_bits(u).to_f32()).collect())
+            }
             other => Err(anyhow!(
-                "tensor_as_f32_owned: unsupported dtype {other:?} (only F32/F16)"
+                "tensor_as_f32_owned: unsupported dtype {other:?} (only F32/F16/BF16)"
             )),
         }
     }
