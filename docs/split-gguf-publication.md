@@ -8,7 +8,7 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert ./DeepSeek-V4.1-Flash-1017 \
 hf2q info --model ./v41.hf2q.json
 ```
 
-Text/default V4.1 outputs end in `.hf2q.json`. This is a regular JSON publication descriptor, not a GGUF with a misleading extension. The default includes the real vision projector; `--text-only` intentionally omits it. `--mmproj` still emits a standalone projector GGUF. `--mmproj-output` is rejected for a split bundle: its companion belongs to the selected immutable generation. Other model families retain their ordinary GGUF outputs.
+Text/default V4.1 outputs end in `.hf2q.json`. This is a regular JSON publication descriptor, not a GGUF with a misleading extension. The default includes the real vision projector; `--text-only` intentionally omits vision but still converts the DSpark companion when the source includes `mtp.*`. `--mmproj` still emits a standalone projector GGUF. `--mmproj-output` is rejected for a split bundle: its companion belongs to the selected immutable generation. Other model families retain their ordinary GGUF outputs.
 
 ## Complete generations
 
@@ -18,6 +18,8 @@ The descriptor selects one UUID generation below `.hf2q-split-generations/<logic
 - whole-tensor body members, each at most 50,000,000,000 bytes including headers and alignment;
 - the Engram tensor alone in the final member, exempt from that body cap;
 - `mmproj.gguf` for paired output, with the exact catalog, text geometry, generation and embedded text-side projector digest validated;
+- `dspark.gguf` when the source includes `mtp.*`, with original expert FP4 and lossless BF16/F32 dense values, bound to the same text generation;
+- `dspark.source-receipt.json` and `dspark.gguf.tensor-conversion.json`, binding decoded dense values, original packed experts, validated text-only bias disposition and stored payloads;
 - `manifest.hf2q.json`, listing the ordered text set, companion roles/compatibility and evidence files;
 - optional `conversion.tensor-receipt.json` with observed original/stored bytes and member-local tensor destinations;
 - an optional canonical `manifest.hf2q.json.receipt.json` when the source has a verified remote conversion identity.
@@ -38,4 +40,4 @@ Discovery explicitly excludes `.hf2q-split-generations/` and `.hf2q-split-transa
 
 Discovery checks bounded manifest/receipt bindings and each member's stable identity and size. It does not rehash model weights. Declared set digests remain **unverified-local** membership, never legacy file-SHA or managed activation authority. Converter publication uses actual opaque full-file seals; later runtime/cache fingerprints retain their separate complete-set content-hashing contract. A modified or swapped Engram table cannot inherit a first-shard digest as cache identity.
 
-No DSpark placeholder is emitted. The separately governed native drafter work must add a real compatible companion before the complete production Lossless profile can qualify.
+The DSpark companion is separately identified as `dspark-bf16-mxfp4-lossless`; that label does not make a reduced-precision text set lossless. Complete production Lossless qualification, DSpark generation and V4.1 serving remain separate gates.
