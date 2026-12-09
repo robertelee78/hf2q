@@ -198,7 +198,7 @@ def make_evidence(root: Path) -> dict:
         receipt = {"schema_version": 1, "path": model_path, "sha256": model_sha,
                    "file_snapshot": "1:2:2048:10:10", "content_hash_verified": True}
         put(root / family / "model-verification.json", receipt)
-        put(root / family / "model-info.txt", f"Architecture: {architecture}\n")
+        put(root / family / "model-info.txt", f"Architecture: {architecture} (model-free fixture label)\n")
         put(root / family / "model.sha256", f"{model_sha}  {model_path}\n")
         models[family] = {"path": model_path, "sha256": model_sha, "bytes": 2048,
                           "architecture": architecture, "file_snapshot": {"device": 1, "inode": 2, "bytes": 2048,
@@ -397,7 +397,7 @@ class PortableEvidenceTests(unittest.TestCase):
         put(self.root / gate.STATE / "raw" / "manual-pass.json", {"status": "pass"})
         self.rejects()
 
-    def test_live_model_stat_drift_is_detected_without_inference(self):
+    def _live_model_environment(self):
         environment = {}
         for family, (prefix, _) in gate.FAMILIES.items():
             path = Path(self.temp.name) / f"{family}.gguf"
@@ -409,11 +409,47 @@ class PortableEvidenceTests(unittest.TestCase):
             put(self.root / family / "model-verification.json", {
                 "schema_version": 1, "path": str(path), "sha256": digest, "content_hash_verified": True,
                 "file_snapshot": f"{st.st_dev}:{st.st_ino}:{st.st_size}:{int(st.st_mtime)}:{int(st.st_ctime)}"})
+        return environment
+
+    def test_live_model_stat_drift_is_detected_without_inference(self):
+        environment = self._live_model_environment()
         with mock.patch.dict(os.environ, environment):
             gate.model_inputs(self.root)
             put(Path(environment["DEEPSEEK_MODEL"]), "replacement with a different size")
             with self.assertRaisesRegex(gate.Refusal, "model stat changed"):
                 gate.model_inputs(self.root)
+
+    def test_model_inputs_accepts_raw_identifiers_with_or_without_display_labels(self):
+        environment = self._live_model_environment()
+        with mock.patch.dict(os.environ, environment):
+            for label in ("", " (DeepSeek V4 Flash / human-readable display)"):
+                for family, (_, architecture) in gate.FAMILIES.items():
+                    put(self.root / family / "model-info.txt", f"Architecture: {architecture}{label}\n")
+                models = gate.model_inputs(self.root)
+                self.assertEqual(
+                    {family: model["architecture"] for family, model in models.items()},
+                    {family: architecture for family, (_, architecture) in gate.FAMILIES.items()})
+
+    def test_model_inputs_refuses_wrong_ambiguous_or_malformed_architecture_reports(self):
+        environment = self._live_model_environment()
+        valid = "Architecture: deepseek4 (DeepSeek V4 Flash)\n"
+        invalid = (
+            "Model Information\n",
+            "Architecture: deepseek41 (DeepSeek V4 Flash)\n",
+            "Architecture: deepseek4evil (DeepSeek V4 Flash)\n",
+            valid + valid,
+            valid + "Architecture: deepseek41\n",
+            valid + "Architecture:deepseek4\n",
+            "Architecture:deepseek4\n",
+            "Architecture: deepseek4 (unterminated\n",
+            "Architecture: deepseek4 (DeepSeek V4 Flash) extra\n",
+        )
+        with mock.patch.dict(os.environ, environment):
+            for report in invalid:
+                with self.subTest(report=report):
+                    put(self.root / "deepseek" / "model-info.txt", report)
+                    with self.assertRaisesRegex(gate.Refusal, "model architecture mismatch"):
+                        gate.model_inputs(self.root)
 
     def test_cancelled_driver_cannot_finalize(self):
         gate.exclusive(self.root / gate.STATE / "cancel.json", {"signal": 15})

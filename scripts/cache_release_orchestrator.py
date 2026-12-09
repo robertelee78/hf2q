@@ -375,8 +375,11 @@ def model_inputs(root: Path) -> dict:
         expected = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{int(st.st_mtime)}:{int(st.st_ctime)}"
         require(receipt.get("file_snapshot") == expected, f"{family}: model stat changed since hashing")
         info = root / family / "model-info.txt"
-        rows = [line for line in info.read_text().splitlines() if line.startswith("Architecture: ")]
-        require(rows == [f"Architecture: {architecture}"], f"{family}: model architecture mismatch")
+        rows = [line for line in info.read_text().splitlines() if line.startswith("Architecture:")]
+        # info names the raw GGUF identifier first; its parenthesized display
+        # label is presentation, not model identity.
+        match = re.fullmatch(r"Architecture: ([a-z][a-z0-9_]*)(?: \([^\r\n()]+\))?", rows[0]) if len(rows) == 1 else None
+        require(match is not None and match.group(1) == architecture, f"{family}: model architecture mismatch")
         result[family] = {"path": str(path), "sha256": digest, "bytes": snap["bytes"],
                           "architecture": architecture, "file_snapshot": snap,
                           "verification": descriptor(receipt_path), "info": descriptor(info),
