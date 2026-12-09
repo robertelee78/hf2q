@@ -165,28 +165,15 @@ pub(super) fn process_images(
                 message.content_blocks = Some(blocks);
             }
         }
-        if let Some(blocks) = message.content_blocks.as_mut().filter(|b| !b.is_empty()) {
+        if let Some(blocks) = message.content_blocks.as_ref().filter(|b| !b.is_empty()) {
             process_blocks(blocks, &mut images, collect)?;
-            if message
-                .content
-                .as_ref()
-                .and_then(OrderedValue::text)
-                .is_none()
-            {
-                let texts: Vec<_> = blocks
-                    .iter()
-                    .filter(|b| b.field("type") == "text")
-                    .map(|b| b.field("text"))
-                    .collect();
-                message.content = Some(OrderedValue::String(texts.join("\n\n")));
-            }
         }
     }
     Ok(images)
 }
 
 fn process_blocks(
-    blocks: &mut [OrderedValue],
+    blocks: &[OrderedValue],
     images: &mut Vec<OrderedValue>,
     collect: bool,
 ) -> Result<(), EncodingError> {
@@ -225,13 +212,14 @@ fn process_blocks(
                     }
                     images.push(record);
                 }
-                *block = text_block(IMAGE_PLACEHOLDER.into());
+                // Keep the image's structural origin until rendering. Converting it
+                // to a text placeholder here would lose the trust boundary.
             }
             "tool_result" => {
                 if block.field("content").contains(IMAGE_PLACEHOLDER) {
                     return Err(invalid("literal image control token in tool result text"));
                 }
-                if let Some(OrderedValue::Array(nested)) = block.get_mut("content") {
+                if let Some(OrderedValue::Array(nested)) = block.get("content") {
                     process_blocks(nested, images, collect)?;
                 }
             }

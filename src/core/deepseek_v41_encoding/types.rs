@@ -113,13 +113,6 @@ impl OrderedValue {
             None
         }
     }
-    pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut Self> {
-        if let Self::Object(v) = self {
-            v.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
-        } else {
-            None
-        }
-    }
     pub(super) fn set(&mut self, key: &str, value: Self) {
         if let Self::Object(v) = self {
             if let Some((_, old)) = v.iter_mut().find(|(k, _)| k == key) {
@@ -329,11 +322,52 @@ pub struct ConversationCase {
     pub reasoning_effort: OrderedValue,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Native V4.1 rendering. Text and trusted spans cannot be mutated independently.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct EncodedPrompt {
-    pub prompt: String,
+    pub(super) prompt: String,
+    pub(super) special_ranges: Vec<std::ops::Range<usize>>,
     /// Current-message images only, in rendered prompt order. Context images are excluded.
     pub images: Vec<OrderedValue>,
+}
+
+impl EncodedPrompt {
+    pub fn as_str(&self) -> &str {
+        &self.prompt
+    }
+
+    /// Ascending, disjoint UTF-8 byte ranges recorded when protocol tokens are inserted.
+    /// Adjacent controls retain separate ranges. Source text is plain except for
+    /// the pinned recipe's assistant-only grounding whitelist.
+    pub fn special_ranges(&self) -> &[std::ops::Range<usize>] {
+        &self.special_ranges
+    }
+
+    /// Discard span information for text-only consumers; do not re-tokenize this string.
+    pub fn into_text(self) -> String {
+        self.prompt
+    }
+
+    pub(super) fn push_special(&mut self, token: &str) {
+        let start = self.prompt.len();
+        self.prompt.push_str(token);
+        self.special_ranges.push(start..self.prompt.len());
+    }
+
+    pub(super) fn push_str(&mut self, text: &str) {
+        self.prompt.push_str(text);
+    }
+
+    pub(super) fn push(&mut self, ch: char) {
+        self.prompt.push(ch);
+    }
+}
+
+impl fmt::Write for EncodedPrompt {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
 }
 
 pub(super) fn text_block(text: String) -> OrderedValue {
