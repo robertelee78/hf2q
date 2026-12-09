@@ -5,10 +5,10 @@
 //! ggml-common.h 0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c,
 //! ggml-impl.h 43564db0238aebb7ed68501e346c194866b5dac218d1d37b26baff9f458c00d3.
 use super::*;
-use crate::convert::tensor_lineage::{
-    tensor_conversion_receipt_path, RawMxfp4ConversionReceipt, RawMxfp4SourceIdentity,
-    RAW_MXFP4_SCOPE,
+use super::split_test_support::{
+    assert_file_record, evidence_path, stored_evidence, stored_payload,
 };
+use crate::convert::tensor_lineage::{tensor_conversion_receipt_path, RawMxfp4SourceIdentity};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::FileExt;
 
@@ -57,7 +57,7 @@ fn args(dir: &Path, selector: &str, remote: bool) -> ConvertArgs {
     ConvertArgs {
         hf_dir: dir.into(),
         selector: QuantSelector::from_name(selector).unwrap(),
-        output: dir.join("raw.gguf"),
+        output: dir.join("raw.hf2q.json"),
         no_clobber: false,
         dry_run: false,
         imatrix: None,
@@ -130,41 +130,40 @@ fn raw_mxfp4_production_conversion_preserves_all_codes_scales_and_receipts() {
         write_tokenizer(dir.path());
         let args = args(dir.path(), "mxfp4_moe", remote);
         let output = args.output.clone();
-        for path in [
-            &output,
-            &tensor_conversion_receipt_path(&output),
-            &crate::convert::receipt::receipt_path(&output),
-        ] {
-            std::fs::write(path, b"prior-artifact-or-proof").unwrap();
-        }
+        convert(args.clone()).unwrap();
+        let (previous_bundle, previous_native) = open_split(&output);
+        let previous_manifest = std::fs::read(previous_bundle.manifest_path()).unwrap();
+        let previous_proof = std::fs::read(evidence_path(&previous_bundle)).unwrap();
         convert(args).unwrap();
-        let gguf = GgufFile::open(&output).unwrap();
-        let receipt: RawMxfp4ConversionReceipt = serde_json::from_slice(
-            &std::fs::read(tensor_conversion_receipt_path(&output)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(receipt.scope, RAW_MXFP4_SCOPE);
-        assert_eq!(receipt.schema_version, 1);
+        let (bundle, gguf) = open_split(&output);
+        assert_ne!(bundle.generation_dir(), previous_bundle.generation_dir());
         assert_eq!(
-            receipt.output_sha256,
-            digest(&std::fs::read(&output).unwrap())
+            std::fs::read(previous_bundle.manifest_path()).unwrap(),
+            previous_manifest
         );
-        assert_eq!(
-            receipt.output_bytes,
-            std::fs::metadata(&output).unwrap().len()
-        );
-        assert_eq!(receipt.experts.len(), 6);
-        assert_eq!(
-            crate::convert::receipt::receipt_path(&output).exists(),
-            remote
-        );
+        assert_eq!(std::fs::read(evidence_path(&previous_bundle)).unwrap(), previous_proof);
+        for shard in &previous_bundle.manifest().text.shards {
+            assert_file_record(&previous_bundle.generation_dir().join(&shard.name), shard);
+        }
+        let reopened_previous = crate::core::split_artifact::resolve_split_bundle(
+            previous_bundle.manifest_path(),
+        ).unwrap().unwrap();
+        assert_eq!(reopened_previous.first_shard_path(), previous_bundle.first_shard_path());
         if remote {
-            let remote_receipt: crate::convert::receipt::ConversionReceipt =
-                serde_json::from_slice(
-                    &std::fs::read(crate::convert::receipt::receipt_path(&output)).unwrap(),
-                )
-                .unwrap();
-            assert_eq!(remote_receipt.output.sha256, receipt.output_sha256);
+            canonical_receipt(&previous_bundle);
+        }
+        let receipt = stored_evidence(&bundle);
+        assert_eq!(receipt.experts.len(), 6);
+        let claimed: std::collections::BTreeSet<_> = receipt.experts.iter()
+            .map(|stored| stored.original.source_tensor_name.as_str()).collect();
+        let expected: std::collections::BTreeSet<_> = tensors.iter()
+            .filter(|tensor| tensor.0.contains(".experts.") && tensor.0.ends_with(".weight"))
+            .map(|tensor| tensor.0.as_str()).collect();
+        assert_eq!(claimed, expected);
+        assert!(receipt.engram.is_empty());
+        assert_eq!(bundle.conversion_receipt_path().is_some(), remote);
+        if remote {
+            let remote_receipt = canonical_receipt(&bundle);
             assert_eq!(
                 remote_receipt.peak_chunk_bound.max_chunk_elements,
                 4096 * 32
@@ -198,7 +197,6 @@ fn raw_mxfp4_production_conversion_preserves_all_codes_scales_and_receipts() {
             gguf.metadata_u32("general.file_type"),
             Some(GgufFtype::MostlyMXFP4_MOE as u32)
         );
-        let file = std::fs::File::open(&output).unwrap();
         let source_file = std::fs::File::open(dir.path().join("model.safetensors")).unwrap();
         for stored in &receipt.experts {
             let evidence = &stored.original;
@@ -232,16 +230,17 @@ fn raw_mxfp4_production_conversion_preserves_all_codes_scales_and_receipts() {
             assert_eq!(info.byte_len, rows * 2 * 17 * 2);
             assert_eq!(info.offset % 32, 0);
             let per_expert_bytes = rows * 2 * 17;
+            assert_eq!(evidence.output_payload_bytes, per_expert_bytes);
             assert_eq!(
-                stored.absolute_payload_offset,
-                gguf.tensor_data_offset()
+                stored.destination.absolute_payload_offset,
+                gguf.shard_info(info.shard_index).unwrap().tensor_data_offset
                     + info.offset
                     + (evidence.expert_index * per_expert_bytes) as u64
             );
-            let mut wire = vec![0; per_expert_bytes];
-            file.read_exact_at(&mut wire, stored.absolute_payload_offset)
-                .unwrap();
-            assert_eq!(evidence.output_payload_sha256, digest(&wire));
+            let wire = stored_payload(
+                &bundle, &gguf, &evidence.tensor_name, &stored.destination,
+                per_expert_bytes, &evidence.output_payload_sha256,
+            );
             // Read each logical nibble from the independent canonical wire
             // layout, including code 8 (whose sign is lost by float roundtrips).
             for (block, packed) in codes.chunks_exact(16).enumerate() {
@@ -272,23 +271,42 @@ fn raw_mxfp4_production_conversion_preserves_all_codes_scales_and_receipts() {
                 "native CPU decode: {name}"
             );
         }
+        let previous_values = previous_native
+            .read_tensor_f32_host("blk.1.ffn_gate_exps.weight").unwrap();
+        assert_eq!(
+            previous_values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            gguf.read_tensor_f32_host("blk.1.ffn_gate_exps.weight").unwrap()
+                .iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        let reopened_native = GgufFile::open(reopened_previous.first_shard_path()).unwrap();
+        assert_eq!(
+            reopened_native.read_tensor_f32_host("blk.1.ffn_gate_exps.weight").unwrap()
+                .iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            previous_values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
         // Tensor extents and every alignment byte agree with the wire header.
-        let mut previous_end = gguf.tensor_data_offset();
-        let mut names = gguf.tensor_names();
-        names.sort_by_key(|name| gguf.tensor_info(name).unwrap().offset);
-        for name in names {
-            let info = gguf.tensor_info(name).unwrap();
-            let absolute = gguf.tensor_data_offset() + info.offset;
-            assert!(absolute >= previous_end && absolute % 32 == 0);
-            let mut padding = vec![0; (absolute - previous_end) as usize];
-            file.read_exact_at(&mut padding, previous_end).unwrap();
-            assert!(padding.iter().all(|&byte| byte == 0));
-            previous_end = absolute + info.byte_len as u64;
+        for (index, shard) in receipt.shards.iter().enumerate() {
+            let file = std::fs::File::open(bundle.generation_dir().join(&shard.name)).unwrap();
+            let data_offset = gguf.shard_info(index).unwrap().tensor_data_offset;
+            let mut previous_end = data_offset;
+            let mut names: Vec<_> = gguf.tensor_names().into_iter()
+                .filter(|name| gguf.tensor_info(name).unwrap().shard_index == index)
+                .collect();
+            names.sort_by_key(|name| gguf.tensor_info(name).unwrap().offset);
+            for name in names {
+                let info = gguf.tensor_info(name).unwrap();
+                let absolute = data_offset + info.offset;
+                assert!(absolute >= previous_end && absolute % 32 == 0);
+                let mut padding = vec![0; (absolute - previous_end) as usize];
+                file.read_exact_at(&mut padding, previous_end).unwrap();
+                assert!(padding.iter().all(|&byte| byte == 0));
+                previous_end = absolute + info.byte_len as u64;
+            }
+            let mut tail = vec![0; (shard.bytes - previous_end) as usize];
+            file.read_exact_at(&mut tail, previous_end).unwrap();
+            assert!(tail.iter().all(|&byte| byte == 0));
+            assert_eq!(shard.bytes % 32, 0);
         }
-        let mut tail = vec![0; (receipt.output_bytes - previous_end) as usize];
-        file.read_exact_at(&mut tail, previous_end).unwrap();
-        assert!(tail.iter().all(|&byte| byte == 0));
-        assert_eq!(receipt.output_bytes % 32, 0);
     }
 }
 
@@ -297,24 +315,24 @@ fn raw_mxfp4_reserved_scale_refusal_preserves_existing_artifact_and_proofs() {
     for remote in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut tensors = raw_source(2050);
+        write_source(dir.path(), &raw_config(), &tensors);
+        write_tokenizer(dir.path());
+        let args = args(dir.path(), "mxfp4_moe", remote);
+        convert(args.clone()).unwrap();
+        let (bundle, _) = open_split(&args.output);
+        let mut paths = vec![
+            args.output.clone(), bundle.manifest_path().to_path_buf(), evidence_path(&bundle),
+        ];
+        paths.extend(bundle.conversion_receipt_path().map(Path::to_path_buf));
+        let before: Vec<_> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
         // Last block of expert 1: a previous expert and stream chunk have
-        // already been written to the private temporary artifact.
+        // already been written to a private, unpublished generation.
         let bad = tensors
             .iter_mut()
             .find(|t| t.0 == "layers.1.ffn.experts.1.w3.scale")
             .unwrap();
         *bad.3.last_mut().unwrap() = 0xff;
         write_source(dir.path(), &raw_config(), &tensors);
-        write_tokenizer(dir.path());
-        let args = args(dir.path(), "mxfp4_moe", remote);
-        let paths = [
-            args.output.clone(),
-            tensor_conversion_receipt_path(&args.output),
-            crate::convert::receipt::receipt_path(&args.output),
-        ];
-        for path in &paths {
-            std::fs::write(path, b"prior-user-output").unwrap();
-        }
         let error = convert(args).err().unwrap();
         assert!(matches!(
             error,
@@ -325,9 +343,14 @@ fn raw_mxfp4_reserved_scale_refusal_preserves_existing_artifact_and_proofs() {
                 ..
             }))
         ));
-        for path in paths {
-            assert_eq!(std::fs::read(path).unwrap(), b"prior-user-output");
+        for (path, bytes) in paths.iter().zip(before) {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
+        for shard in &bundle.manifest().text.shards {
+            assert_file_record(&bundle.generation_dir().join(&shard.name), shard);
+        }
+        let (still_current, _) = open_split(&paths[0]);
+        assert_eq!(still_current.generation_dir(), bundle.generation_dir());
     }
 }
 
@@ -347,7 +370,7 @@ fn raw_mxfp4_non_mxfp4_selectors_keep_legacy_targets() {
         let args = args(dir.path(), selector, false);
         let output = args.output.clone();
         convert(args).unwrap();
-        let gguf = GgufFile::open(&output).unwrap();
+        let (bundle, gguf) = open_split(&output);
         for role in ["gate", "down", "up"] {
             let info = gguf
                 .tensor_info(&format!("blk.1.ffn_{role}_exps.weight"))
@@ -357,7 +380,7 @@ fn raw_mxfp4_non_mxfp4_selectors_keep_legacy_targets() {
                 expected
             );
         }
-        assert!(!tensor_conversion_receipt_path(&output).exists());
+        assert!(bundle.manifest().evidence.is_empty());
     }
 }
 
@@ -463,15 +486,15 @@ fn raw_mxfp4_malformed_source_and_float_inputs_fail_before_publication() {
 }
 
 #[test]
-fn raw_mxfp4_receipt_destination_failure_rolls_back_prior_output() {
+fn raw_mxfp4_unrelated_descriptor_and_sidecar_directory_are_never_replaced() {
     let dir = tempfile::tempdir().unwrap();
     write_source(dir.path(), &raw_config(), &raw_source(2));
     write_tokenizer(dir.path());
     let args = args(dir.path(), "mxfp4_moe", false);
     let output = args.output.clone();
     std::fs::write(&output, b"prior").unwrap();
-    // A user-owned directory at the canonical proof destination cannot be
-    // replaced. Transaction preflight must preserve the old text artifact.
+    // A malformed user-owned endpoint is not an owned split descriptor.
+    // An unrelated legacy-sidecar directory is not a generation evidence path.
     let proof = tensor_conversion_receipt_path(&output);
     std::fs::create_dir(&proof).unwrap();
     assert!(convert(args).is_err());
@@ -480,20 +503,27 @@ fn raw_mxfp4_receipt_destination_failure_rolls_back_prior_output() {
 }
 
 #[test]
-fn raw_mxfp4_no_clobber_publishes_both_members_and_preserves_them_on_conflict() {
+fn raw_mxfp4_no_clobber_preserves_the_complete_published_generation_on_conflict() {
     let dir = tempfile::tempdir().unwrap();
     write_source(dir.path(), &raw_config(), &raw_source(2));
     write_tokenizer(dir.path());
-    let mut args = args(dir.path(), "mxfp4_moe", false);
+    let mut args = args(dir.path(), "mxfp4_moe", true);
     args.no_clobber = true;
     let output = args.output.clone();
     convert(args.clone()).unwrap();
-    let before_output = std::fs::read(&output).unwrap();
-    let proof = tensor_conversion_receipt_path(&output);
-    let before_proof = std::fs::read(&proof).unwrap();
+    let (bundle, _) = open_split(&output);
+    let paths = [
+        output.clone(), bundle.manifest_path().to_path_buf(), evidence_path(&bundle),
+        bundle.conversion_receipt_path().unwrap().to_path_buf(),
+    ];
+    let before: Vec<_> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
     assert!(convert(args).is_err());
-    assert_eq!(std::fs::read(output).unwrap(), before_output);
-    assert_eq!(std::fs::read(proof).unwrap(), before_proof);
+    for (path, bytes) in paths.iter().zip(before) {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    let (current, _) = open_split(&output);
+    assert_eq!(current.generation_dir(), bundle.generation_dir());
+    canonical_receipt(&current);
 }
 
 #[test]
@@ -558,26 +588,25 @@ fn raw_mxfp4_stored_byte_corruption_cannot_mint_a_replacement_proof() {
     let args = args(dir.path(), "mxfp4_moe", false);
     let output = args.output.clone();
     convert(args).unwrap();
-    let proof = tensor_conversion_receipt_path(&output);
+    let (bundle, _) = open_split(&output);
+    let proof = evidence_path(&bundle);
     let previous_proof = std::fs::read(&proof).unwrap();
-    let receipt: RawMxfp4ConversionReceipt = serde_json::from_slice(&previous_proof).unwrap();
+    let receipt = stored_evidence(&bundle);
+    let destination = &receipt.experts[0].destination;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&output)
+        .open(bundle.generation_dir().join(&destination.member_name))
         .unwrap();
-    let offset = receipt.experts[0].absolute_payload_offset + 1;
+    let offset = destination.absolute_payload_offset + 1;
     let mut byte = [0];
     file.read_exact_at(&mut byte, offset).unwrap();
     byte[0] ^= 1;
     file.write_all_at(&byte, offset).unwrap();
-    let original: Vec<_> = receipt
-        .experts
-        .into_iter()
-        .map(|stored| stored.original)
-        .collect();
-    assert!(crate::convert::tensor_lineage::prepare_raw_mxfp4_receipt(
-        &output, &file, &original, &[], "mxfp4_moe", None,
+    let original: Vec<_> = receipt.experts.into_iter().map(|stored| stored.original).collect();
+    assert!(crate::convert::tensor_lineage::prepare_split_raw_mxfp4_receipt(
+        &bundle.generation_dir().join("conversion"), bundle.first_shard_path(),
+        &original, &[], "mxfp4_moe", None,
     )
     .is_err());
     assert_eq!(std::fs::read(proof).unwrap(), previous_proof);

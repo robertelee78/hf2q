@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 mod mxfp4_tests;
 #[path = "deepseek41_engram_tests.rs"]
 mod engram_tests;
+#[path = "deepseek41_split_test_support.rs"]
+mod split_test_support;
+use split_test_support::{canonical_receipt, open_split};
 
 fn fixture_config() -> Value {
     let mut config: Value = serde_json::from_str(include_str!(
@@ -242,7 +245,7 @@ fn deepseek41_owned_synthetic_conversion_matches_upstream_directory_metadata_and
     let config = fixture_config();
     write_source(dir.path(), &config, &synthetic_source());
     write_tokenizer(dir.path());
-    let output = dir.path().join("deepseek41-f32.gguf");
+    let output = dir.path().join("deepseek41-f32.hf2q.json");
     run_convert(ConvertArgs {
         hf_dir: dir.path().into(),
         selector: QuantSelector::Standard(GgufFtype::AllF32),
@@ -263,7 +266,7 @@ fn deepseek41_owned_synthetic_conversion_matches_upstream_directory_metadata_and
         )),
     })
     .unwrap();
-    let gguf = GgufFile::open(&output).unwrap();
+    let (bundle, gguf) = open_split(&output);
     let mut expected = vec![
         ("token_embd.weight", vec![32, 8]),
         ("output.weight", vec![32, 8]),
@@ -472,10 +475,7 @@ fn deepseek41_owned_synthetic_conversion_matches_upstream_directory_metadata_and
             .count(),
         0
     );
-    let receipt: crate::convert::receipt::ConversionReceipt = serde_json::from_slice(
-        &std::fs::read(crate::convert::receipt::receipt_path(&output)).unwrap(),
-    )
-    .unwrap();
+    let receipt = canonical_receipt(&bundle);
     assert_eq!(receipt.excluded_dspark.tensor_count, 1);
     assert_eq!(receipt.excluded_vision.tensor_count, 3);
     assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
@@ -887,7 +887,10 @@ fn deepseek41_engram_table_plan_concatenates_distinct_layer_extents_and_refuses_
             "layers.1.engram.embed.weight"
         ]
     );
-    let output = dir.path().join("tables.gguf");
+    // Keep the explicit one-row streaming boundary independently of the
+    // production caller, but exercise the real split sink rather than a
+    // V4.1 single-file writer.
+    let streamed = tempfile::tempdir().unwrap();
     let mut orchestrator = ConvertOrchestrator::new(
         GgufFtype::AllF32,
         ArchName::Deepseek41,
@@ -902,9 +905,11 @@ fn deepseek41_engram_table_plan_concatenates_distinct_layer_extents_and_refuses_
     orchestrator
         .plan_tensors(plan.steps.iter().map(PlanStep::plan_entry).collect())
         .unwrap();
-    let mut writer = orchestrator
-        .begin_write(std::fs::File::create(&output).unwrap())
+    let prepared = orchestrator
+        .prepare_split_write("table-rows", 50_000_000_000)
         .unwrap();
+    let first_shard = streamed.path().join(prepared.members()[0].name());
+    let mut writer = prepared.begin_write(streamed.path()).unwrap();
     writer.begin_tensor_chunks(0).unwrap();
     for name in member_hf_names {
         let rows = source.raw_source_tensor(name).unwrap().logical_shape[0];
@@ -920,7 +925,27 @@ fn deepseek41_engram_table_plan_concatenates_distinct_layer_extents_and_refuses_
     let stats = writer.finish_tensor_chunks(0).unwrap();
     writer.finalize().unwrap();
     assert_eq!(stats.max_chunk_elements, 32);
-    let gguf = GgufFile::open(&output).unwrap();
+    let streamed_values = GgufFile::open(&first_shard).unwrap()
+        .read_tensor_f32_host("per_layer_token_embd.weight").unwrap();
+    assert_eq!(&streamed_values[..96], vec![1.0; 96]);
+    assert_eq!(&streamed_values[96..], vec![1.0 / 512.0; 160]);
+    write_tokenizer(dir.path());
+    let output = dir.path().join("tables.hf2q.json");
+    run_convert(ConvertArgs {
+        hf_dir: dir.path().into(),
+        selector: QuantSelector::Standard(GgufFtype::AllF32),
+        output: output.clone(),
+        no_clobber: false,
+        dry_run: false,
+        imatrix: None,
+        imatrix_corpus: None,
+        imatrix_out: None,
+        imatrix_n_ctx: None,
+        mode: ConvertMode::TextOnly,
+        remote_source: None,
+    })
+    .unwrap();
+    let (_, gguf) = open_split(&output);
     let values = gguf
         .read_tensor_f32_host("per_layer_token_embd.weight")
         .unwrap();

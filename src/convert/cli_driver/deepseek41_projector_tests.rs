@@ -1,12 +1,16 @@
 //! Independent official-shaped source fixtures. No production conversion helper
 //! generates the oracle inventory, source bytes, or expected output mapping.
 use super::*;
+use crate::core::split_artifact::{
+    resolve_split_bundle, ResolvedSplitBundle, SplitBundlePublication, SplitCompanionRole,
+};
 use crate::convert::receipt::{receipt_path, ConversionReceipt};
 use crate::convert::tensor_lineage::tensor_conversion_receipt_path;
 use mlx_native::gguf::GgufFile;
 use serde_json::{json, Value};
 use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::PathBuf;
 
 // Frozen before implementation: source bytes include signed zero, subnormals,
 // and finite values beyond F16. These hashes are independent byte oracles.
@@ -283,6 +287,80 @@ fn args(dir: &Path, output: &Path, mode: ConvertMode) -> ConvertArgs {
     }
 }
 
+fn assert_manifest_receipt(output: &Path, snapshot: &ResolvedSplitBundle) -> ConversionReceipt {
+    let publication: SplitBundlePublication =
+        serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    assert_eq!(publication.generation, snapshot.manifest().generation);
+    let receipt_path = snapshot.conversion_receipt_path().unwrap();
+    for (record, path) in [
+        (&publication.manifest, snapshot.manifest_path()),
+        (publication.conversion_receipt.as_ref().unwrap(), receipt_path),
+    ] {
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), record.name);
+        assert_eq!(fs::metadata(path).unwrap().len(), record.bytes);
+        assert_eq!(
+            crate::core::sha256::compute_file_sha256(path).unwrap(),
+            record.sha256
+        );
+    }
+    let receipt: ConversionReceipt =
+        serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+    assert_eq!(
+        receipt.output.path,
+        snapshot.manifest_path().display().to_string()
+    );
+    assert_eq!(receipt.output.size, publication.manifest.bytes);
+    assert_eq!(receipt.output.sha256, publication.manifest.sha256);
+    receipt
+}
+
+fn committed_files(snapshot: &ResolvedSplitBundle) -> Vec<(PathBuf, fs::Metadata)> {
+    let manifest = snapshot.manifest();
+    manifest
+        .text
+        .shards
+        .iter()
+        .chain(manifest.companions.iter().map(|companion| &companion.file))
+        .chain(&manifest.evidence)
+        .map(|record| snapshot.generation_dir().join(&record.name))
+        .chain(std::iter::once(snapshot.manifest_path().to_path_buf()))
+        .chain(snapshot.conversion_receipt_path().map(Path::to_path_buf))
+        .map(|path| {
+            let metadata = fs::metadata(&path).unwrap();
+            (path, metadata)
+        })
+        .collect()
+}
+
+fn assert_publication_unchanged(
+    output: &Path,
+    descriptor: &[u8],
+    snapshot: &ResolvedSplitBundle,
+    files: &[(PathBuf, fs::Metadata)],
+) {
+    assert_eq!(fs::read(output).unwrap(), descriptor);
+    let current = resolve_split_bundle(output).unwrap().unwrap();
+    assert_eq!(current.manifest(), snapshot.manifest());
+    assert_eq!(current.generation_dir(), snapshot.generation_dir());
+    for (path, before) in files {
+        let after = fs::metadata(path).unwrap();
+        // Preserve the retained inodes and their exact content-change identity
+        // without repeatedly hashing the full projector for every refusal.
+        let identity = |metadata: &fs::Metadata| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        };
+        assert_eq!(identity(&after), identity(before), "{}", path.display());
+    }
+}
+
 fn assert_values(output: &Path, inputs: &[Input], dense: &str) {
     let gguf = GgufFile::open(output).unwrap();
     let validated = ValidatedProjector::new(&gguf).unwrap();
@@ -420,8 +498,7 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
     let inputs = official_inputs("BF16");
     write_source(source.path(), &config(), &inputs, true);
     tokenizer(source.path());
-    let output = dest.path().join("model.gguf");
-    let projector = dest.path().join("model-mmproj.gguf");
+    let output = dest.path().join("model.hf2q.json");
     let args = args(
         source.path(),
         &output,
@@ -430,9 +507,33 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
         },
     );
     run_convert(args.clone()).unwrap();
-    assert_values(&projector, &inputs, "BF16");
-    let text = GgufFile::open(&output).unwrap();
-    let projected = GgufFile::open(&projector).unwrap();
+    let snapshot = resolve_split_bundle(&output).unwrap().unwrap();
+    let projector = snapshot.projector_path().unwrap();
+    assert_eq!(projector, snapshot.generation_dir().join("mmproj.gguf"));
+    assert_eq!(inputs.len(), 266);
+    assert_eq!(inputs.iter().map(|input| input.outputs.len()).sum::<usize>(), 298);
+    assert_values(projector, &inputs, "BF16");
+    let text = GgufFile::open(snapshot.first_shard_path()).unwrap();
+    assert_eq!(text.shard_count(), snapshot.manifest().text.shards.len());
+    assert!(text.shard_count() > 1);
+    let mut first_tensor_count = [0; 8];
+    File::open(snapshot.first_shard_path())
+        .unwrap()
+        .read_exact_at(&mut first_tensor_count, 8)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(first_tensor_count), 0);
+    for name in ["token_embd.weight", "output.weight", "output_norm.weight"] {
+        assert!(text.tensor_info(name).is_some(), "native complete-set tensor {name}");
+    }
+    for record in &snapshot.manifest().text.shards {
+        let path = snapshot.generation_dir().join(&record.name);
+        assert_eq!(fs::metadata(&path).unwrap().len(), record.bytes);
+        assert_eq!(
+            crate::core::sha256::compute_file_sha256(&path).unwrap(),
+            record.sha256
+        );
+    }
+    let projected = GgufFile::open(projector).unwrap();
     catalog::validate_text_pair(&text, &projected).unwrap();
     let original = HfModelSource::open_projector(source.path()).unwrap();
     for (source_name, stored_name) in [
@@ -454,52 +555,73 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
         );
     }
     drop(original);
-    let hash = crate::core::sha256::compute_file_sha256(&projector).unwrap();
+    let hash = crate::core::sha256::compute_file_sha256(projector).unwrap();
+    let companion = &snapshot.manifest().companions[0];
+    assert_eq!(snapshot.manifest().companions.len(), 1);
+    assert_eq!(companion.role, SplitCompanionRole::VisionProjector);
+    assert_eq!(companion.architecture, "deepseek41v");
+    assert_eq!(companion.embedding_length, 5120);
+    assert_eq!(companion.file.sha256, hash);
+    assert_eq!(companion.file.bytes, fs::metadata(projector).unwrap().len());
+    assert_eq!(
+        companion.target_identity_sha256,
+        snapshot.manifest().text.identity_sha256
+    );
     assert_eq!(text.metadata_string(KEY_MMPROJ_SHA256), Some(hash.as_str()));
     assert_eq!(
         text.metadata_string(KEY_PAIR_GENERATION),
         projected.metadata_string(KEY_PAIR_GENERATION)
     );
     assert_eq!(
+        text.metadata_string(KEY_PAIR_GENERATION),
+        Some(snapshot.manifest().generation.as_str())
+    );
+    assert_eq!(
         text.metadata_string(KEY_SOURCE_SHA256),
         projected.metadata_string(KEY_SOURCE_SHA256)
     );
-    let text_receipt: ConversionReceipt =
-        serde_json::from_slice(&fs::read(receipt_path(&output)).unwrap()).unwrap();
-    let projector_receipt: ConversionReceipt =
-        serde_json::from_slice(&fs::read(receipt_path(&projector)).unwrap()).unwrap();
-    assert_eq!(text_receipt.source, projector_receipt.source);
-    assert_eq!(projector_receipt.quant_selector, "bf16-mmproj");
-    assert_eq!(projector_receipt.output.sha256, hash);
+    let receipt = assert_manifest_receipt(&output, &snapshot);
     assert_eq!(
-        projector_receipt
-            .peak_chunk_bound
-            .max_f16_roundtrip_f32_bytes,
-        0
+        text.metadata_string(KEY_SOURCE_SHA256),
+        Some(receipt.source.bundle_sha256.as_str())
     );
-    assert_eq!(
-        projector_receipt.peak_chunk_bound.max_working_vec_bytes,
-        CHUNK_BYTES * 3
-    );
-    let text_bytes = fs::read(&output).unwrap();
-    let receipt_bytes = fs::read(receipt_path(&projector)).unwrap();
+    assert_eq!(receipt.quant_selector, args.selector.receipt_name());
+    assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
+    let descriptor = fs::read(&output).unwrap();
+    let files = committed_files(&snapshot);
     let mut no_clobber = args.clone();
     no_clobber.no_clobber = true;
     assert!(run_convert(no_clobber).is_err());
-    assert_eq!(fs::read(&output).unwrap(), text_bytes);
-    assert_eq!(fs::read(receipt_path(&projector)).unwrap(), receipt_bytes);
-    // A source mismatch cannot promote either member or replace a proof.
+    assert_publication_unchanged(&output, &descriptor, &snapshot, &files);
+    // A source mismatch cannot replace the committed generation or its proof.
     let mut broken = inputs.clone();
     broken.retain(|input| input.name != "image_end");
     write_source(source.path(), &config(), &broken, true);
     assert!(run_convert(args).is_err());
-    assert_eq!(fs::read(&output).unwrap(), text_bytes);
-    assert_eq!(
-        crate::core::sha256::compute_file_sha256(&projector).unwrap(),
-        hash
-    );
-    assert_eq!(fs::read(receipt_path(&projector)).unwrap(), receipt_bytes);
-    assert!(!output.with_extension("gguf.pair.txn.json").exists());
+    assert_publication_unchanged(&output, &descriptor, &snapshot, &files);
+}
+
+#[test]
+fn deepseek41_projector_external_paired_override_is_refused_before_output_side_effects() {
+    assert_eq!(std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref(), Ok("1"));
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    write_source(source.path(), &config(), &official_inputs("BF16"), true);
+    tokenizer(source.path());
+    let output = dest.path().join("bundle/model.hf2q.json");
+    let external = dest.path().join("external/projector.gguf");
+    let error = run_convert(args(
+        source.path(),
+        &output,
+        ConvertMode::Paired {
+            projector_output: Some(external),
+        },
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("--mmproj-output"), "{error}");
+    assert!(error.contains("immutable split generations"), "{error}");
+    assert!(fs::read_dir(dest.path()).unwrap().next().is_none());
 }
 
 #[test]
@@ -521,6 +643,21 @@ fn deepseek41_projector_malformed_missing_cross_family_and_mixed_dtypes_never_pu
     assert_eq!(std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("refused.gguf");
+    let dest = tempfile::tempdir().unwrap();
+    let paired_output = dest.path().join("committed.hf2q.json");
+    write_source(dir.path(), &config(), &official_inputs("BF16"), true);
+    tokenizer(dir.path());
+    let paired_args = args(
+        dir.path(),
+        &paired_output,
+        ConvertMode::Paired {
+            projector_output: None,
+        },
+    );
+    run_convert(paired_args.clone()).unwrap();
+    let snapshot = resolve_split_bundle(&paired_output).unwrap().unwrap();
+    let descriptor = fs::read(&paired_output).unwrap();
+    let files = committed_files(&snapshot);
     for case in 0..14 {
         let mut inputs = official_inputs("BF16");
         let mut config = config();
@@ -563,6 +700,12 @@ fn deepseek41_projector_malformed_missing_cross_family_and_mixed_dtypes_never_pu
         assert!(!output.exists());
         assert!(!receipt_path(&output).exists());
         assert!(!tensor_conversion_receipt_path(&output).exists());
+        write_source(dir.path(), &config, &inputs, true);
+        assert!(
+            run_convert(paired_args.clone()).is_err(),
+            "malformed paired case {case}"
+        );
+        assert_publication_unchanged(&paired_output, &descriptor, &snapshot, &files);
     }
     let mut config = config();
     config["model_type"] = json!("deepseek_v4");
@@ -583,19 +726,22 @@ fn deepseek41_projector_text_only_keeps_explicit_exclusion_and_dry_run_writes_no
     assert!(source
         .tensor_metas()
         .all(|meta| !crate::convert::arch::deepseek41::is_vision_tensor(&meta.name)));
-    let output = dir.path().join("text.gguf");
+    let output = dir.path().join("text.hf2q.json");
     run_convert(args(dir.path(), &output, ConvertMode::TextOnly)).unwrap();
-    let gguf = GgufFile::open(&output).unwrap();
+    let snapshot = resolve_split_bundle(&output).unwrap().unwrap();
+    let gguf = GgufFile::open(snapshot.first_shard_path()).unwrap();
     assert_eq!(
         gguf.metadata_string("general.architecture"),
         Some("deepseek41")
     );
     assert!(gguf.metadata(KEY_MMPROJ_SHA256).is_none());
-    assert!(!dir.path().join("text-mmproj.gguf").exists());
-    let receipt: ConversionReceipt =
-        serde_json::from_slice(&fs::read(receipt_path(&output)).unwrap()).unwrap();
+    assert!(snapshot.projector_path().is_none());
+    assert!(snapshot.manifest().companions.is_empty());
+    assert!(!snapshot.generation_dir().join("mmproj.gguf").exists());
+    let receipt = assert_manifest_receipt(&output, &snapshot);
     assert_eq!(receipt.excluded_vision.tensor_count, 266);
-    let dry = dir.path().join("dry.gguf");
+    let dry_dest = tempfile::tempdir().unwrap();
+    let dry = dry_dest.path().join("dry.hf2q.json");
     let mut dry_args = args(
         dir.path(),
         &dry,
@@ -605,19 +751,21 @@ fn deepseek41_projector_text_only_keeps_explicit_exclusion_and_dry_run_writes_no
     );
     dry_args.dry_run = true;
     run_convert(dry_args).unwrap();
-    assert!(!dry.exists());
-    assert!(!dir.path().join("dry-mmproj.gguf").exists());
+    assert!(fs::read_dir(dry_dest.path()).unwrap().next().is_none());
     drop(source);
     let mut malformed_vision = inputs;
     malformed_vision[0].dtype = "I16";
     write_source(dir.path(), &config(), &malformed_vision, true);
-    let explicit_text = dir.path().join("explicit-text.gguf");
+    let explicit_text = dir.path().join("explicit-text.hf2q.json");
     run_convert(args(dir.path(), &explicit_text, ConvertMode::TextOnly)).unwrap();
-    assert!(GgufFile::open(&explicit_text)
+    let explicit_snapshot = resolve_split_bundle(&explicit_text).unwrap().unwrap();
+    assert!(GgufFile::open(explicit_snapshot.first_shard_path())
         .unwrap()
         .metadata(KEY_MMPROJ_SHA256)
         .is_none());
-    assert!(!dir.path().join("explicit-text-mmproj.gguf").exists());
+    assert!(explicit_snapshot.projector_path().is_none());
+    assert!(explicit_snapshot.manifest().companions.is_empty());
+    assert!(!explicit_snapshot.generation_dir().join("mmproj.gguf").exists());
 }
 
 #[test]

@@ -611,6 +611,9 @@ pub(super) fn select_local_with_progress(
         let Some(quant) = artifact.quant else {
             continue;
         };
+        let Some(sha256) = artifact.sha256 else {
+            continue;
+        };
         let (last_used, projector) = cache_manifest
             .models
             .get(&artifact.repository)
@@ -646,7 +649,7 @@ pub(super) fn select_local_with_progress(
             path: artifact.path,
             root: artifact.root,
             bytes: artifact.bytes,
-            sha256: artifact.sha256,
+            sha256,
             hub_filename: None,
             quant,
             origin: artifact.provenance.as_str().to_owned(),

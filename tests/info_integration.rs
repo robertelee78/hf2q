@@ -5,6 +5,8 @@ use predicates::prelude::*;
 
 #[path = "common/gguf_split.rs"]
 mod gguf_split;
+#[path = "common/split_publication.rs"]
+mod split_publication;
 
 #[test]
 fn info_requires_an_explicit_local_model() {
@@ -251,4 +253,45 @@ fn info_inspects_complete_pinned_unsloth_shard1_metadata() {
         .unwrap().parse().unwrap();
     assert!(resident > 0 && resident < bytes.len() as u64, "metadata shard is not a resident floor");
     assert!(report.contains("inference graph is not qualified or admitted"), "{report}");
+}
+
+#[test]
+fn info_resolves_public_and_portable_split_documents_without_serving_authority() {
+    for publication in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let document = split_publication::split_document(directory.path(), publication,
+            |root| gguf_split::split_set(root, "local-lossless"));
+        let output = split_info(&document);
+        assert!(!output.status.success(), "split membership must not admit the V4.1 graph");
+        assert!(output.stderr.is_empty());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(&format!("Split document: {}", document.display())), "{report}");
+        assert!(report.contains("Split authority: unverified-local membership; payloads not authenticated"), "{report}");
+        assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
+        assert!(report.contains("Shard 4:") && report.contains("Metal not initialized"), "{report}");
+        assert!(report.trim_end().lines().last().unwrap().starts_with(
+            "Serve support: rejected — DeepSeek V4.1 metadata/storage inspection only"), "{report}");
+    }
+}
+
+#[test]
+fn info_split_documents_refuse_traversal_and_changed_member_size_before_admission() {
+    for malformed in ["traversal", "changed-size"] {
+        let directory = tempfile::tempdir().unwrap();
+        let document = split_publication::split_document(directory.path(), false,
+            |root| gguf_split::split_set(root, "local-lossless"));
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&document).unwrap()).unwrap();
+        if malformed == "traversal" {
+            manifest["text"]["shards"][1]["name"] = "../outside.gguf".into();
+            std::fs::write(&document, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        } else {
+            let member = directory.path().join(manifest["text"]["shards"][1]["name"].as_str().unwrap());
+            std::fs::OpenOptions::new().write(true).open(member).unwrap().set_len(1).unwrap();
+        }
+        let output = split_info(&document);
+        assert!(!output.status.success());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(!report.contains("Resident body bytes:"), "{malformed}: {report}");
+        assert!(report.trim_end().lines().last().unwrap().starts_with("Serve support: rejected —"), "{malformed}: {report}");
+    }
 }

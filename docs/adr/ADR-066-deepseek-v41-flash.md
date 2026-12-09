@@ -1249,6 +1249,8 @@ Outcome: hf2q writes Hub-uploadable split sets and identified companions as one 
 
 Requirement: hf2q MUST write split sets as defined under Defaults and MUST define a multi-file commit protocol covering the text set, paired `deepseek41v` projector (ADR-004 automatic pairing, `hf2q.mmproj_sha256`) and, when D1b lands, the native DSpark companion. Record each companion's role, content digest and exact target compatibility; neither the `dflash` file label nor a shared `model_type` establishes drafter architecture.
 
+Publication protocol: V4.1 text/default conversion writes a regular `.hf2q.json` descriptor selecting an immutable generation, with a portable complete-membership manifest and one atomic descriptor commit after durable payloads/companions/evidence. Body-member caps include the header and alignment; Engram alone is the final member. A canonical conversion receipt binds the actual manifest file, never a metadata-only first-shard SHA as whole-set authority. Recovery preserves unknown identities and potentially committed generations; discovery prunes both reserved stores before recursion and exposes one unverified-local artifact. The exact layout, compatibility bindings, no-clobber behavior and portability rules are specified in [V4.1 split conversion outputs](../split-gguf-publication.md). This protocol does not open V4.1 serving or emit a placeholder drafter.
+
 Acceptance:
 
 - L1's validation accepts the output.

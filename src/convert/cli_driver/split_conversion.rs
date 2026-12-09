@@ -1,0 +1,373 @@
+//! V4.1 complete-set conversion: one public descriptor, immutable payloads.
+use std::fs::OpenOptions;
+
+use super::split_transaction::{GenerationWorkspace, SealedBundleMember};
+use super::*;
+use crate::core::split_artifact::{
+    is_split_document_path, text_set_identity, SplitBundleManifest, SplitCompanionRecord,
+    SplitCompanionRole, SplitTextSetRecord, MANIFEST_KIND, SPLIT_CONVERSION_RECEIPT_FILE,
+    SPLIT_MANIFEST_FILE,
+};
+
+const PROJECTOR: &str = "mmproj.gguf";
+const STORED_EVIDENCE: &str = "conversion.tensor-receipt.json";
+const MAX_MEMBER_BYTES: u64 = 50_000_000_000;
+
+fn error(detail: impl std::fmt::Display) -> ConvertError {
+    ConvertError::Pair {
+        detail: format!("V4.1 split conversion: {detail}"),
+    }
+}
+
+pub(super) struct SplitContext {
+    workspace: Option<GenerationWorkspace>,
+    generation: String,
+    projector: Option<SealedBundleMember>,
+    projector_digest: Option<String>,
+    projector_bytes: u64,
+    projector_peak: Option<PeakChunkBoundReceipt>,
+}
+
+impl SplitContext {
+    pub(super) fn prepare(
+        args: &ConvertArgs,
+        source: &HfModelSource,
+        planning_binding: PairBinding<'_>,
+    ) -> Result<Self, ConvertError> {
+        if !is_split_document_path(&args.output) {
+            return Err(error(
+                "text/default output must end in .hf2q.json; --mmproj remains a single GGUF",
+            ));
+        }
+        let paired = match &args.mode {
+            ConvertMode::TextOnly => false,
+            ConvertMode::Paired {
+                projector_output: None,
+            } => true,
+            ConvertMode::Paired {
+                projector_output: Some(_),
+            } => {
+                return Err(error("--mmproj-output is incompatible with immutable split generations; the paired projector is generation/mmproj.gguf"));
+            }
+            ConvertMode::ProjectorOnly => {
+                return Err(error(
+                    "projector-only conversion must use its native projector writer",
+                ))
+            }
+        };
+        if paired
+            && (source.config.get("vision_config").is_none()
+                || source.excluded_vision_tensor_count() == 0)
+        {
+            return Err(error("default conversion requires real vision_config and projector tensors; use --text-only only for intentional omission"));
+        }
+        let projector_source = paired
+            .then(|| HfModelSource::open_projector(&args.hf_dir))
+            .transpose()?;
+        let projector_plan = projector_source
+            .as_ref()
+            .map(deepseek41_projector::ProjectorPlan::new)
+            .transpose()?;
+        let source_sha = args
+            .remote_source
+            .as_ref()
+            .map(RemoteConversionSource::source_sha256);
+        let planned_generation = "00000000-0000-0000-0000-000000000000";
+        let projector_bytes = projector_plan
+            .as_ref()
+            .map(|plan| plan.planned_output_bytes(source_sha, Some(planned_generation)))
+            .transpose()?
+            .unwrap_or(0);
+        if args.dry_run {
+            return Ok(Self {
+                workspace: None,
+                generation: planned_generation.into(),
+                projector: None,
+                projector_digest: paired
+                    .then(|| "0".repeat(64))
+                    .or_else(|| planning_binding.projector_sha256.map(str::to_owned)),
+                projector_bytes,
+                projector_peak: None,
+            });
+        }
+        if args.no_clobber && std::fs::symlink_metadata(&args.output).is_ok() {
+            return Err(error(format!(
+                "no-clobber destination exists: {}",
+                args.output.display()
+            )));
+        }
+        ensure_output_parent(&args.output)?;
+        crate::input::hf_download::check_conversion_output_preflight(
+            "DeepSeek-V4.1 split projector",
+            &args.output,
+            projector_bytes,
+        )
+        .map_err(ConvertError::HfDownload)?;
+        let workspace = GenerationWorkspace::create(&args.output).map_err(error)?;
+        let generation = workspace.transaction_id().to_owned();
+        let (projector, projector_peak) = if let (Some(source), Some(plan)) =
+            (projector_source, projector_plan)
+        {
+            let path = workspace.staged_path(PROJECTOR).map_err(error)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            let peak = plan.write(&source, file.try_clone()?, source_sha, Some(&generation))?;
+            file.sync_all()?;
+            if file.metadata()?.len() != projector_bytes {
+                return Err(error("projector size differs from the exact plan"));
+            }
+            let gguf = mlx_native::gguf::GgufFile::from_file(file).map_err(error)?;
+            crate::inference::vision::deepseek41::ValidatedProjector::new(&gguf).map_err(error)?;
+            let member = workspace.seal_member(PROJECTOR).map_err(error)?;
+            (Some(member), Some(peak))
+        } else {
+            (None, None)
+        };
+        let projector_digest = projector
+            .as_ref()
+            .map(|member| member.record().sha256.clone());
+        Ok(Self {
+            workspace: Some(workspace),
+            generation,
+            projector,
+            projector_digest,
+            projector_bytes,
+            projector_peak,
+        })
+    }
+
+    pub(super) fn binding(&self) -> PairBinding<'_> {
+        PairBinding {
+            projector_sha256: self.projector_digest.as_deref(),
+            generation: Some(&self.generation),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish(
+        self,
+        args: &ConvertArgs,
+        orchestrator: ConvertOrchestrator,
+        source: &HfModelSource,
+        plan: &ConvertPlan,
+        synthesized: &[HfTensor],
+        excluded_dspark_count: usize,
+        excluded_vision_count: usize,
+        emit_summary: bool,
+    ) -> Result<ConvertRunOutcome, ConvertError> {
+        let prepared = orchestrator.prepare_split_write("model", MAX_MEMBER_BYTES)?;
+        let planned_output_bytes = prepared
+            .total_output_bytes()
+            .checked_add(self.projector_bytes)
+            .ok_or_else(|| error("complete-set output size overflow"))?;
+        let workspace = match self.workspace {
+            Some(workspace) => workspace,
+            None => {
+                if emit_summary {
+                    eprintln!("hf2q convert dry-run: selector={} split-members={} paired-projector={} output={} bytes (descriptor .hf2q.json)",
+                        args.selector.receipt_name(), prepared.members().len(), self.projector_digest.is_some(), planned_output_bytes);
+                }
+                return Ok(ConvertRunOutcome {
+                    verified_conversion: None,
+                    planned_output_bytes,
+                });
+            }
+        };
+        crate::input::hf_download::check_conversion_output_preflight(
+            "DeepSeek-V4.1 complete split set",
+            &args.output,
+            prepared.total_output_bytes(),
+        )
+        .map_err(ConvertError::HfDownload)?;
+        let member_names: Vec<_> = prepared
+            .members()
+            .iter()
+            .map(|member| member.name().to_owned())
+            .collect();
+        let expected_bytes: Vec<_> = prepared
+            .members()
+            .iter()
+            .map(|member| member.expected_bytes())
+            .collect();
+        let first_shard = workspace.staged_path(&member_names[0]).map_err(error)?;
+        let mut writer = prepared.begin_write(workspace.staged_dir())?;
+        let streaming::StreamedTensors {
+            mut peak_chunk_bound,
+            raw_mxfp4_evidence,
+            engram_evidence,
+            ..
+        } = streaming::stream_plan(&mut writer, source, plan, synthesized, None, None)?;
+        writer.finalize()?;
+        // The text stream and projector execute sequentially, so the maximum,
+        // not the sum, bounds live conversion scratch across both phases.
+        if let Some(peak) = self.projector_peak {
+            peak_chunk_bound.max_chunk_elements = peak_chunk_bound
+                .max_chunk_elements
+                .max(peak.max_chunk_elements);
+            peak_chunk_bound.max_input_f32_bytes = peak_chunk_bound
+                .max_input_f32_bytes
+                .max(peak.max_input_f32_bytes);
+            peak_chunk_bound.max_f16_roundtrip_f32_bytes = peak_chunk_bound
+                .max_f16_roundtrip_f32_bytes
+                .max(peak.max_f16_roundtrip_f32_bytes);
+            peak_chunk_bound.max_quantized_payload_bytes = peak_chunk_bound
+                .max_quantized_payload_bytes
+                .max(peak.max_quantized_payload_bytes);
+            peak_chunk_bound.max_working_vec_bytes = peak_chunk_bound
+                .max_working_vec_bytes
+                .max(peak.max_working_vec_bytes);
+        }
+        let native = mlx_native::gguf::GgufFile::open(&first_shard).map_err(error)?;
+        if native.shard_count() != member_names.len()
+            || native.metadata_string("general.architecture") != Some("deepseek41")
+            || native.metadata_string(KEY_PAIR_GENERATION) != Some(self.generation.as_str())
+        {
+            return Err(error(
+                "native complete set architecture, generation or member count mismatch",
+            ));
+        }
+        let embedding_length = native
+            .metadata_u32("deepseek41.embedding_length")
+            .filter(|value| *value > 0)
+            .ok_or_else(|| error("native text embedding length missing"))?
+            as u64;
+        if let Some(projector) = &self.projector {
+            let gguf =
+                mlx_native::gguf::GgufFile::open(&workspace.staged_path(PROJECTOR).map_err(error)?)
+                    .map_err(error)?;
+            crate::inference::vision::deepseek41::validate_text_pair(&native, &gguf)
+                .map_err(error)?;
+            if gguf.metadata_string(KEY_PAIR_GENERATION) != Some(self.generation.as_str())
+                || native.metadata_string(KEY_MMPROJ_SHA256)
+                    != Some(projector.record().sha256.as_str())
+            {
+                return Err(error(
+                    "projector generation or embedded actual digest mismatch",
+                ));
+            }
+        }
+        let (stored_receipt, seals) = if raw_mxfp4_evidence.is_empty() && engram_evidence.is_empty()
+        {
+            (None, Vec::new())
+        } else {
+            let (receipt, seals) = crate::convert::tensor_lineage::prepare_split_raw_mxfp4_receipt(
+                &workspace.staged_path("conversion").map_err(error)?,
+                &first_shard,
+                &raw_mxfp4_evidence,
+                &engram_evidence,
+                &args.selector.receipt_name(),
+                args.remote_source.as_ref(),
+            )
+            .map_err(error)?;
+            (Some(receipt), seals)
+        };
+        let mut members = Vec::with_capacity(member_names.len() + 2);
+        if seals.is_empty() {
+            for name in &member_names {
+                members.push(workspace.seal_member(name).map_err(error)?);
+            }
+        } else {
+            if seals.len() != member_names.len() {
+                return Err(error("stored evidence omitted split member seals"));
+            }
+            for (name, seal) in member_names.iter().zip(seals) {
+                members.push(workspace.adopt_sealed_member(name, seal).map_err(error)?);
+            }
+        }
+        for (member, expected) in members.iter().zip(expected_bytes) {
+            if member.record().bytes != expected {
+                return Err(error("stored shard length differs from exact plan"));
+            }
+        }
+        let shards: Vec<_> = members
+            .iter()
+            .map(|member| member.record().clone())
+            .collect();
+        let identity_sha256 = text_set_identity(&shards).map_err(error)?;
+        let companions = self
+            .projector
+            .as_ref()
+            .map(|member| SplitCompanionRecord {
+                role: SplitCompanionRole::VisionProjector,
+                architecture: "deepseek41v".into(),
+                embedding_length,
+                file: member.record().clone(),
+                target_identity_sha256: identity_sha256.clone(),
+            })
+            .into_iter()
+            .collect();
+        if let Some(projector) = self.projector {
+            members.push(projector);
+        }
+        let mut evidence = Vec::new();
+        if let Some(receipt) = stored_receipt {
+            stage_tensor_conversion_receipt(
+                receipt,
+                &workspace.staged_path(STORED_EVIDENCE).map_err(error)?,
+            )
+            .map_err(error)?;
+            let member = workspace.seal_member(STORED_EVIDENCE).map_err(error)?;
+            evidence.push(member.record().clone());
+            members.push(member);
+        }
+        let manifest = workspace
+            .prepare_manifest(SplitBundleManifest {
+                schema_version: 1,
+                kind: MANIFEST_KIND.into(),
+                generation: self.generation,
+                profile: args.selector.receipt_name(),
+                text: SplitTextSetRecord {
+                    architecture: "deepseek41".into(),
+                    embedding_length,
+                    identity_sha256,
+                    shards,
+                },
+                companions,
+                evidence,
+            })
+            .map_err(error)?;
+        let conversion_receipt = args
+            .remote_source
+            .as_ref()
+            .map(|remote| -> Result<_, ConvertError> {
+                let stage_manifest = workspace.staged_path(SPLIT_MANIFEST_FILE).map_err(error)?;
+                let final_manifest = workspace.final_path(SPLIT_MANIFEST_FILE).map_err(error)?;
+                let stage_receipt = workspace
+                    .staged_path(SPLIT_CONVERSION_RECEIPT_FILE)
+                    .map_err(error)?;
+                let prepared = crate::convert::receipt::prepare_success_receipt_at(
+                    &stage_manifest,
+                    &final_manifest,
+                    &stage_receipt,
+                    remote,
+                    &require_converter_git_commit()?,
+                    &args.selector.receipt_name(),
+                    excluded_dspark_count,
+                    excluded_vision_count,
+                    peak_chunk_bound,
+                    Some(manifest.sealed_output()),
+                )?;
+                stage_success_receipt(prepared, &stage_receipt)?;
+                workspace
+                    .seal_member(SPLIT_CONVERSION_RECEIPT_FILE)
+                    .map_err(error)
+            })
+            .transpose()?;
+        let published = workspace
+            .publish(manifest, members, conversion_receipt, args.no_clobber)
+            .map_err(error)?;
+        tracing::info!(target: "convert", output = %published.descriptor_path().display(),
+            manifest = %published.manifest_path().display(), text_identity = published.text_set_identity(),
+            first_shard = %published.first_shard_path().display(),
+            projector = ?published.projector_path(), receipt = ?published.conversion_receipt_path(),
+            generation = %published.generation_dir().display(),
+            "published complete immutable V4.1 split generation (unverified-local discovery; no serving admission)");
+        Ok(ConvertRunOutcome {
+            verified_conversion: None,
+            planned_output_bytes,
+        })
+    }
+}

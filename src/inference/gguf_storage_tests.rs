@@ -3,6 +3,8 @@ use super::*;
 #[path = "../../tests/common/gguf_split.rs"]
 mod fixtures;
 
+#[path = "../../tests/common/split_publication.rs"]
+mod split_publication;
 #[test]
 fn split_body_plan_excludes_only_exact_engram_and_accounts_every_body_shard() {
     let directory = tempfile::tempdir().unwrap();
@@ -261,4 +263,20 @@ fn single_file_runtime_fingerprint_preserves_sha_bytes_without_reopening_its_pat
         mlx_native::gguf::GgufFile::from_file(std::fs::File::open(&path).unwrap()).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(fingerprint(&parsed, &path).unwrap(), expected);
+}
+
+#[test]
+fn descriptor_and_portable_paths_open_the_actual_complete_excluded_set() {
+    for publication in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let document = split_publication::split_document(root.path(), publication,
+            |directory| fixtures::split_set(directory, "local-lossless"));
+        let native = open(&document).unwrap();
+        assert_eq!(native.shard_count(), 4);
+        assert!(native.is_tensor_excluded(ENGRAM_TENSOR));
+        assert_eq!(plan(&native).unwrap().storage_plan().excluded_byte_len(), 65_536);
+        if publication {
+            assert_eq!(path_model_id(&document).as_deref(), Some("local-lossless"));
+        }
+    }
 }

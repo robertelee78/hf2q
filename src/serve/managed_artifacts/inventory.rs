@@ -1,4 +1,8 @@
 use super::*;
+use crate::core::split_artifact::is_private_split_directory;
+use crate::serve::api::local_artifacts::{
+    is_nonfirst_split_shard, is_private_split_path, split_directory_artifacts,
+};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -87,31 +91,52 @@ pub(crate) fn print_inventory(model_dirs: &[PathBuf]) -> Result<()> {
         );
     }
     for artifact in local.artifacts {
+        if let Some(bundle) = &artifact.split_bundle {
+            if !paths.insert(
+                crate::serve::api::local_artifacts::split_bundle_inventory_key(bundle)
+                    .to_path_buf(),
+            ) {
+                continue;
+            }
+        }
         if is_projector_path(&artifact.path) {
             paths.insert(artifact.path);
             continue;
         }
         if paths.insert(artifact.path.clone()) {
-            let last_used = cache_manifest
-                .as_ref()
-                .and_then(|manifest| manifest.models.get(&artifact.repository))
-                .and_then(|model| model.quantizations.get(&artifact.quant_hint))
-                .map_or(0, |entry| entry.last_used_at_secs);
-            let cached_projector = cache_manifest
-                .as_ref()
-                .and_then(|manifest| manifest.models.get(&artifact.repository))
-                .and_then(|model| model.quantizations.get(&artifact.quant_hint))
-                .and_then(|entry| entry.mmproj_path.as_ref())
-                .and_then(|path| {
-                    projector_authority_from_receipt(path, &artifact.repository, &artifact.revision)
+            let (last_used, projector_present) = if let Some(bundle) = &artifact.split_bundle {
+                (0, bundle.projector_path().is_some())
+            } else {
+                let last_used = cache_manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.models.get(&artifact.repository))
+                    .and_then(|model| model.quantizations.get(&artifact.quant_hint))
+                    .map_or(0, |entry| entry.last_used_at_secs);
+                let cached_projector = cache_manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.models.get(&artifact.repository))
+                    .and_then(|model| model.quantizations.get(&artifact.quant_hint))
+                    .and_then(|entry| entry.mmproj_path.as_ref())
+                    .and_then(|path| {
+                        projector_authority_from_receipt(
+                            path,
+                            &artifact.repository,
+                            &artifact.revision,
+                        )
                         .ok()
                         .flatten()
-                });
-            let receipt_projector = paired_projector_path(&artifact.path).and_then(|path| {
-                projector_authority_from_receipt(&path, &artifact.repository, &artifact.revision)
+                    });
+                let receipt_projector = paired_projector_path(&artifact.path).and_then(|path| {
+                    projector_authority_from_receipt(
+                        &path,
+                        &artifact.repository,
+                        &artifact.revision,
+                    )
                     .ok()
                     .flatten()
-            });
+                });
+                (last_used, cached_projector.or(receipt_projector).is_some())
+            };
             println!(
                 "{}",
                 inventory_row([
@@ -120,7 +145,7 @@ pub(crate) fn print_inventory(model_dirs: &[PathBuf]) -> Result<()> {
                     artifact.quant_hint,
                     artifact.provenance.as_str().to_owned(),
                     display_timestamp(last_used),
-                    if cached_projector.or(receipt_projector).is_some() {
+                    if projector_present {
                         "yes".to_owned()
                     } else {
                         "no".to_owned()
@@ -132,7 +157,20 @@ pub(crate) fn print_inventory(model_dirs: &[PathBuf]) -> Result<()> {
     }
     print_hub_cache_inventory(&mut paths)?;
     for root in scan_roots(model_dirs)? {
+        let canonical_root = root.path.canonicalize()?;
         visit_files(&root, |path, _, file| {
+            if crate::core::split_artifact::is_split_document_path(path) {
+                if let Some(document) = file.canonical_path_for_identity()? {
+                    if let Ok(Some(bundle)) =
+                        crate::core::split_artifact::resolve_split_bundle(&document)
+                    {
+                        if bundle.manifest_path().starts_with(&canonical_root) {
+                            print_split_inventory(&bundle, &mut paths);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if paths.contains(path)
                 || is_projector_path(path)
                 || path
@@ -347,6 +385,10 @@ fn print_hub_snapshot_inventory_from_authority(
     )]);
     while let Some((directory, relative_directory, directory_fd, depth)) = queue.pop_front() {
         before_directory(&directory);
+        let split = split_directory_artifacts(&directory);
+        for (_, bundle) in &split.bundles {
+            print_split_inventory(bundle, paths);
+        }
         let mut entries = match rustix::fs::Dir::read_from(&directory_fd) {
             Ok(entries) => entries
                 .filter_map(std::result::Result::ok)
@@ -359,11 +401,17 @@ fn print_hub_snapshot_inventory_from_authority(
         };
         entries.sort();
         for name in entries {
+            if is_private_split_directory(&name) {
+                continue;
+            }
             *visited += 1;
             if *visited > MAX_SCAN_ENTRIES {
                 return Ok(());
             }
             let display_path = directory.join(&name);
+            if split.governs(&display_path) || is_nonfirst_split_shard(&display_path) {
+                continue;
+            }
             let relative_path = relative_directory.join(&name);
             let gguf_name = display_path
                 .extension()
@@ -965,6 +1013,126 @@ mod inventory_output_tests {
         .unwrap();
         assert!(paths.is_empty());
     }
+
+    #[test]
+    fn managed_walk_prunes_both_private_stores_including_operator_links() {
+        use crate::core::split_artifact::{SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR};
+        use crate::serve::api::local_artifacts::split_tests::{
+            write_test_receipt, write_tiny_gguf,
+        };
+        let root = tempfile::tempdir().unwrap();
+        for reserved in [SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR] {
+            let directory = root.path().join(reserved).join("stage");
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("partial.gguf");
+            write_tiny_gguf(&path);
+            write_test_receipt(&path, "owner/model");
+        }
+        let hidden = root.path().join(SPLIT_GENERATIONS_DIR).join("stage");
+        symlink(&hidden, root.path().join("private-directory-alias")).unwrap();
+        symlink(
+            hidden.join("partial.gguf"),
+            root.path().join("private-file-alias.gguf"),
+        )
+        .unwrap();
+        let roots = scan_roots(&[root.path().to_path_buf()]).unwrap();
+        assert!(!roots.iter().any(|entry| entry.path.starts_with(&hidden)));
+        let scan = roots
+            .iter()
+            .find(|entry| entry.path == root.path())
+            .unwrap();
+        let mut paths = Vec::new();
+        visit_files(scan, |path, _, _| {
+            paths.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(paths.is_empty());
+
+        let legacy = root.path().join("nested-legacy");
+        fs::create_dir(&legacy).unwrap();
+        write_tiny_gguf(&legacy.join("model.gguf"));
+        write_test_receipt(&legacy.join("model.gguf"), "owner/model");
+        let bound =
+            super::super::storage::scan_bindings(&[root.path().to_path_buf()], Some("owner/model"))
+                .unwrap();
+        let local = bound
+            .iter()
+            .filter(|entry| entry.path.starts_with(root.path()))
+            .collect::<Vec<_>>();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].path, legacy.join("model.gguf"));
+    }
+
+    #[test]
+    fn managed_walk_never_promotes_portable_members_or_their_receipts() {
+        use crate::serve::api::local_artifacts::split_tests::{
+            write_portable_set, write_test_receipt, write_tiny_gguf, GENERATION_A,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_portable_set(root.path(), 2, true, GENERATION_A);
+        write_test_receipt(&manifest, "owner/model");
+        for name in [
+            "model-00001-of-00002.gguf",
+            "model-00002-of-00002.gguf",
+            "mmproj.gguf",
+        ] {
+            write_test_receipt(&root.path().join(name), "owner/model");
+        }
+        let legacy = root.path().join("legacy.gguf");
+        write_tiny_gguf(&legacy);
+        write_test_receipt(&legacy, "owner/model");
+        let bound =
+            super::super::storage::scan_bindings(&[root.path().to_path_buf()], Some("owner/model"))
+                .unwrap();
+        let local = bound
+            .iter()
+            .filter(|entry| entry.path.starts_with(root.path()))
+            .collect::<Vec<_>>();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].path, legacy);
+        fs::write(&manifest, b"{").unwrap();
+        let invalid =
+            super::super::storage::scan_bindings(&[root.path().to_path_buf()], Some("owner/model"))
+                .unwrap();
+        let local = invalid
+            .iter()
+            .filter(|entry| entry.path.starts_with(root.path()))
+            .collect::<Vec<_>>();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].path, legacy);
+    }
+
+    #[test]
+    fn hub_snapshot_inventory_prunes_private_stores_before_descent() {
+        use crate::core::split_artifact::{SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR};
+        let repository = tempfile::tempdir().unwrap();
+        let revision = "a".repeat(40);
+        let snapshot = repository.path().join("snapshots").join(&revision);
+        fs::create_dir_all(&snapshot).unwrap();
+        for reserved in [SPLIT_GENERATIONS_DIR, SPLIT_TRANSACTIONS_DIR] {
+            let directory = snapshot.join(reserved).join("stage");
+            fs::create_dir_all(&directory).unwrap();
+            write_quant_gguf(&directory.join("partial.gguf"), 15);
+        }
+        let legacy = snapshot.join("legacy.gguf");
+        write_quant_gguf(&legacy, 15);
+        let mut paths = BTreeSet::new();
+        let mut visited = 0;
+        print_hub_snapshot_inventory_with_hooks(
+            repository.path(),
+            &snapshot,
+            None,
+            "owner/model",
+            &revision,
+            &mut paths,
+            &mut visited,
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(paths, BTreeSet::from([legacy]));
+    }
 }
 
 pub(super) fn scan_roots(model_dirs: &[PathBuf]) -> Result<Vec<ScanRoot>> {
@@ -985,6 +1153,14 @@ pub(super) fn scan_roots(model_dirs: &[PathBuf]) -> Result<Vec<ScanRoot>> {
     let mut identities = BTreeSet::new();
     let mut configured_roots = Vec::new();
     for root in configured {
+        if is_private_split_path(&root)
+            || root
+                .canonicalize()
+                .ok()
+                .is_some_and(|path| is_private_split_path(&path))
+        {
+            continue;
+        }
         let Ok(directory) = rustix::fs::open(
             &root,
             OFlags::RDONLY
@@ -1031,6 +1207,9 @@ pub(super) fn scan_roots(model_dirs: &[PathBuf]) -> Result<Vec<ScanRoot>> {
             .collect::<Vec<_>>();
         names.sort();
         for name in names {
+            if is_private_split_directory(&name) {
+                continue;
+            }
             if linked >= MAX_LINKED_MODEL_ROOTS {
                 break;
             }
@@ -1051,6 +1230,9 @@ pub(super) fn scan_roots(model_dirs: &[PathBuf]) -> Result<Vec<ScanRoot>> {
             let Ok(target) = link_path.canonicalize() else {
                 continue;
             };
+            if is_private_split_path(&target) {
+                continue;
+            }
             let Ok(target_metadata) = fs::metadata(&target) else {
                 continue;
             };
@@ -1092,6 +1274,9 @@ fn visit_files_with_directory_hook(
 ) -> Result<()> {
     use rustix::fs::{Mode, OFlags};
 
+    if is_private_split_path(&root.path) {
+        return Ok(());
+    }
     let root_fd = root.directory.try_clone()?;
     let root_authority = root_fd.try_clone()?;
     let root_path = root.path.clone();
@@ -1100,6 +1285,7 @@ fn visit_files_with_directory_hook(
     let mut visited = 0usize;
     while let Some((directory, relative_directory, directory_fd, depth)) = queue.pop_front() {
         before_directory(&directory);
+        let split = split_directory_artifacts(&directory);
         let mut entries = match rustix::fs::Dir::read_from(&directory_fd) {
             Ok(entries) => entries
                 .filter_map(std::result::Result::ok)
@@ -1112,6 +1298,13 @@ fn visit_files_with_directory_hook(
         };
         entries.sort();
         for name in entries {
+            if is_private_split_directory(&name) {
+                continue;
+            }
+            let display_path = directory.join(&name);
+            if split.governs(&display_path) || is_nonfirst_split_shard(&display_path) {
+                continue;
+            }
             visited += 1;
             if visited > MAX_SCAN_ENTRIES {
                 return Ok(());
@@ -1137,6 +1330,17 @@ fn visit_files_with_directory_hook(
                     else {
                         continue;
                     };
+                    let Some(target) = stable.canonical_path_for_identity()? else {
+                        continue;
+                    };
+                    if is_private_split_path(&target)
+                        || is_nonfirst_split_shard(&target)
+                        || target.parent().is_some_and(|directory| {
+                            split_directory_artifacts(directory).governs(&target)
+                        })
+                    {
+                        continue;
+                    }
                     let metadata = stable.try_clone()?.metadata()?;
                     visit(&path, &metadata, stable)?;
                     continue;
@@ -1167,4 +1371,35 @@ fn visit_files_with_directory_hook(
         }
     }
     Ok(())
+}
+
+fn print_split_inventory(
+    bundle: &crate::core::split_artifact::ResolvedSplitBundle,
+    paths: &mut BTreeSet<PathBuf>,
+) {
+    if !paths.insert(
+        crate::serve::api::local_artifacts::split_bundle_inventory_key(bundle).to_path_buf(),
+    ) {
+        return;
+    }
+    if !paths.insert(bundle.first_shard_path().to_path_buf()) {
+        return;
+    }
+    println!(
+        "{}",
+        inventory_row([
+            "?".to_owned(),
+            "?".to_owned(),
+            bundle.manifest().profile.clone(),
+            "unverified-local".to_owned(),
+            "-".to_owned(),
+            if bundle.projector_path().is_some() {
+                "yes"
+            } else {
+                "no"
+            }
+            .to_owned(),
+            bundle.first_shard_path().to_string_lossy().into_owned(),
+        ])
+    );
 }

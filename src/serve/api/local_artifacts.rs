@@ -1,17 +1,21 @@
 //! Bounded local hf2q artifact discovery for diagnostic chat.
 //!
-//! A filename is not provenance. This inventory accepts only hf2q-owned
-//! schema-v3 conversion receipts and canonical `ModelCache` entries. Paths
-//! and digests remain server-private; activation revalidates the selected
-//! artifact in a cancellable direct child before the loader is invoked.
+//! Receipt/cache entries retain their existing digest authority. Split documents
+//! describe only unverified local membership: their declared hashes never
+//! become payload authentication, cache identity, or diagnostic activation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
 use crate::convert::receipt::{ConversionReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION};
+use crate::core::split_artifact::{
+    is_private_split_directory, is_split_document_path, resolve_split_bundle, ResolvedSplitBundle,
+    SPLIT_MANIFEST_FILE,
+};
 use crate::serve::cache::{cache_model_path, CacheManifest, ModelEntry, QuantEntry};
 use crate::serve::quant_select::QuantType;
 
@@ -33,6 +37,7 @@ const MAX_PUBLIC_NAME_CHARS: usize = 255;
 pub enum LocalArtifactProvenance {
     ConversionReceipt,
     ManagedCache,
+    UnverifiedSplit,
 }
 
 impl LocalArtifactProvenance {
@@ -40,6 +45,7 @@ impl LocalArtifactProvenance {
         match self {
             Self::ConversionReceipt => "local_receipt",
             Self::ManagedCache => "local_cache",
+            Self::UnverifiedSplit => "unverified-local",
         }
     }
 
@@ -47,11 +53,12 @@ impl LocalArtifactProvenance {
         match self {
             Self::ConversionReceipt => 0,
             Self::ManagedCache => 1,
+            Self::UnverifiedSplit => 2,
         }
     }
 }
 
-/// Exact server-side authority. `path` and `sha256` must never be serialized.
+/// Server-private paths and digest authority. Split entries have no file SHA.
 #[derive(Clone, Debug)]
 pub struct LocalGgufArtifact {
     pub repository: String,
@@ -60,12 +67,13 @@ pub struct LocalGgufArtifact {
     pub root: PathBuf,
     pub path: PathBuf,
     pub bytes: u64,
-    pub sha256: String,
+    pub sha256: Option<String>,
     pub quant_hint: String,
     pub quant: Option<QuantType>,
     pub selectable: bool,
     pub unavailable_reason: Option<String>,
     pub provenance: LocalArtifactProvenance,
+    pub(crate) split_bundle: Option<Arc<ResolvedSplitBundle>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -229,6 +237,209 @@ fn canonical_scan_root(root: &LocalArtifactRoot) -> Option<PathBuf> {
     }
     root.path.canonicalize().ok()
 }
+/// Discovery-only classification shared by cache, inventory, and completion.
+/// No declared digest is promoted into an authenticated file identity.
+#[derive(Default)]
+pub(crate) struct SplitDirectoryArtifacts {
+    pub(crate) bundles: Vec<(PathBuf, Arc<ResolvedSplitBundle>)>,
+    governed: BTreeSet<PathBuf>,
+    manifest_claimed: bool,
+}
+
+impl SplitDirectoryArtifacts {
+    pub(crate) fn governs(&self, path: &Path) -> bool {
+        let payload = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                name.strip_suffix(".receipt.json")
+                    .or_else(|| name.strip_suffix(".hf2q.json"))
+            })
+            .map(|name| path.with_file_name(name));
+        self.governed.contains(path)
+            || payload.as_ref().is_some_and(|path| self.governed.contains(path))
+            // A broken claimed portable set must not expose its partial native
+            // members. Do not use any unvalidated document-provided filenames.
+            || (self.manifest_claimed
+                && (canonical_split_shard(path).is_some()
+                    || payload.as_deref().is_some_and(|path| canonical_split_shard(path).is_some())
+                    || path.file_name().is_some_and(|name| name == "mmproj.gguf")
+                    || payload.as_deref().and_then(Path::file_name).is_some_and(|name| name == "mmproj.gguf")))
+    }
+}
+
+pub(crate) fn is_private_split_path(path: &Path) -> bool {
+    path.components()
+        .any(|component| is_private_split_directory(component.as_os_str()))
+}
+
+fn canonical_split_shard(path: &Path) -> Option<u32> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
+    let (prefix, count) = stem.rsplit_once("-of-")?;
+    let (name, ordinal) = prefix.rsplit_once('-')?;
+    if name.is_empty()
+        || ordinal.len() != 5
+        || count.len() != 5
+        || !ordinal
+            .bytes()
+            .chain(count.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let ordinal = ordinal.parse::<u32>().ok()?;
+    let count = count.parse::<u32>().ok()?;
+    (ordinal > 0 && ordinal <= count && count <= 65535).then_some(ordinal)
+}
+
+pub(crate) fn is_nonfirst_split_shard(path: &Path) -> bool {
+    canonical_split_shard(path).is_some_and(|ordinal| ordinal > 1)
+}
+
+pub(crate) fn split_directory_artifacts(directory: &Path) -> SplitDirectoryArtifacts {
+    let mut result = SplitDirectoryArtifacts::default();
+    if is_private_split_path(directory) {
+        return result;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return result;
+    };
+    let mut documents = entries
+        .take(MAX_DIRECTORY_ENTRIES)
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| is_split_document_path(path))
+        .collect::<Vec<_>>();
+    let portable_manifest = directory.join(SPLIT_MANIFEST_FILE);
+    result.manifest_claimed = fs::symlink_metadata(&portable_manifest).is_ok();
+    // A complete set can contain more members than the directory scan limit.
+    // Its canonical manifest must govern them regardless of enumeration order.
+    if result.manifest_claimed && !documents.contains(&portable_manifest) {
+        documents.push(portable_manifest);
+    }
+    documents.sort();
+    let mut manifests = BTreeSet::new();
+    for document in documents {
+        let Ok(Some(bundle)) = resolve_split_bundle(&document) else {
+            continue;
+        };
+        if !manifests.insert(bundle.manifest_path().to_path_buf()) {
+            continue;
+        }
+        let parent = bundle.generation_dir();
+        for shard in &bundle.manifest().text.shards {
+            result.governed.insert(parent.join(&shard.name));
+        }
+        for companion in &bundle.manifest().companions {
+            result.governed.insert(parent.join(&companion.file.name));
+        }
+        for evidence in &bundle.manifest().evidence {
+            result.governed.insert(parent.join(&evidence.name));
+        }
+        if let Some(receipt) = bundle.conversion_receipt_path() {
+            result.governed.insert(receipt.to_path_buf());
+        }
+        result.bundles.push((document, Arc::new(bundle)));
+    }
+    result
+}
+
+/// Stable discovery identity across descriptor replacement or portable member
+/// count changes. This is a local endpoint key, never a content digest.
+pub(crate) fn split_bundle_inventory_key(bundle: &ResolvedSplitBundle) -> &Path {
+    match bundle.generation_dir().parent() {
+        Some(logical)
+            if logical
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == crate::core::split_artifact::SPLIT_GENERATIONS_DIR) =>
+        {
+            logical
+        }
+        _ => bundle.manifest_path(),
+    }
+}
+
+fn inspect_split_bundle(
+    root: &Path,
+    document: &Path,
+    bundle: Arc<ResolvedSplitBundle>,
+    expected_repository: Option<&str>,
+) -> Result<Option<LocalGgufArtifact>> {
+    if !bundle.manifest_path().starts_with(root) {
+        bail!("split artifact escapes configured model root");
+    }
+    let receipt = bundle
+        .conversion_receipt_path()
+        .map(|path| -> Result<ConversionReceipt> {
+            let bytes =
+                crate::core::bounded_file::read_bounded_regular_nofollow(path, MAX_RECEIPT_BYTES)?
+                    .context("split conversion receipt is not a bounded regular file")?;
+            let receipt: ConversionReceipt = serde_json::from_slice(&bytes)?;
+            validate_receipt_identity(&receipt)?;
+            if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION {
+                bail!("unsupported split conversion receipt schema");
+            }
+            let manifest_bytes = crate::core::bounded_file::read_bounded_regular_nofollow(
+                bundle.manifest_path(),
+                crate::core::split_artifact::MAX_MANIFEST_BYTES,
+            )?
+            .context("split manifest changed after discovery")?;
+            let current_manifest: crate::core::split_artifact::SplitBundleManifest =
+                serde_json::from_slice(&manifest_bytes)?;
+            use sha2::{Digest, Sha256};
+            if &current_manifest != bundle.manifest()
+                || receipt.output.size != manifest_bytes.len() as u64
+                || receipt.output.sha256 != hex::encode(Sha256::digest(&manifest_bytes))
+            {
+                bail!("split conversion receipt no longer binds the selected manifest");
+            }
+            Ok(receipt)
+        })
+        .transpose()?;
+    if expected_repository.is_some_and(|expected| {
+        receipt
+            .as_ref()
+            .is_none_or(|receipt| receipt.source.repository_id != expected)
+    }) {
+        return Ok(None);
+    }
+    let bytes = bundle
+        .manifest()
+        .text
+        .shards
+        .iter()
+        .try_fold(0_u64, |total, shard| {
+            total
+                .checked_add(shard.bytes)
+                .context("split model size overflow")
+        })?;
+    let filename = document
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("split document filename is not UTF-8")?
+        .to_owned();
+    let (repository, revision) = receipt
+        .map(|receipt| (receipt.source.repository_id, receipt.source.revision))
+        .unwrap_or_else(|| ("?".into(), "?".into()));
+    Ok(Some(LocalGgufArtifact {
+        repository,
+        revision,
+        filename,
+        root: root.to_path_buf(),
+        path: bundle.first_shard_path().to_path_buf(),
+        bytes,
+        sha256: None,
+        quant_hint: bundle.manifest().profile.clone(),
+        quant: None,
+        selectable: false,
+        unavailable_reason: Some(
+            "Unverified local split GGUF; diagnostic serving is not supported".into(),
+        ),
+        provenance: LocalArtifactProvenance::UnverifiedSplit,
+        split_bundle: Some(bundle),
+    }))
+}
 
 fn discover_receipts(
     root: &LocalArtifactRoot,
@@ -240,6 +451,9 @@ fn discover_receipts(
     let Some(canonical_root) = canonical_scan_root(root) else {
         return;
     };
+    if is_private_split_path(&canonical_root) {
+        return;
+    }
     let mut queue = VecDeque::from([(canonical_root.clone(), 0usize)]);
     let mut visited = 0usize;
     let mut receipts = 0usize;
@@ -255,7 +469,24 @@ fn discover_receipts(
             .filter_map(std::result::Result::ok)
             .collect::<Vec<_>>();
         entries.sort_by_key(|entry| entry.file_name());
+        let split = split_directory_artifacts(&directory);
+        for (document, bundle) in &split.bundles {
+            if artifacts.len() >= MAX_CANDIDATES {
+                push_warning(warnings, "local artifact candidate limit reached");
+                return;
+            }
+            match inspect_split_bundle(&canonical_root, document, Arc::clone(bundle), repository) {
+                Ok(Some(artifact)) => insert_artifact(artifacts, conflicts, artifact, warnings),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "ignored invalid split artifact receipt");
+                }
+            }
+        }
         for entry in entries {
+            if is_private_split_directory(&entry.file_name()) {
+                continue;
+            }
             visited += 1;
             if visited > MAX_DIRECTORY_ENTRIES {
                 break;
@@ -270,6 +501,16 @@ fn discover_receipts(
                 if depth < MAX_SCAN_DEPTH {
                     queue.push_back((entry.path(), depth + 1));
                 }
+                continue;
+            }
+            if split.governs(&entry.path())
+                || entry
+                    .path()
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".receipt.json"))
+                    .is_some_and(|name| is_nonfirst_split_shard(Path::new(name)))
+            {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -371,12 +612,13 @@ fn inspect_receipt(
         root: root.to_path_buf(),
         path: canonical,
         bytes: receipt.output.size,
-        sha256: receipt.output.sha256.to_ascii_lowercase(),
+        sha256: Some(receipt.output.sha256.to_ascii_lowercase()),
         quant_hint,
         quant,
         selectable,
         unavailable_reason,
         provenance: LocalArtifactProvenance::ConversionReceipt,
+        split_bundle: None,
     }))
 }
 
@@ -412,6 +654,9 @@ fn discover_cache_model(
     let Ok(canonical_root) = cache_root.canonicalize() else {
         return;
     };
+    if is_private_split_path(&canonical_root) {
+        return;
+    }
     for (quant_name, entry) in &model.quantizations {
         let Ok(quant) = QuantType::from_canonical_str(quant_name) else {
             continue;
@@ -478,12 +723,13 @@ fn discover_cache_model(
                 root: canonical_root.clone(),
                 path: canonical,
                 bytes: entry.bytes,
-                sha256: entry.sha256.to_ascii_lowercase(),
+                sha256: Some(entry.sha256.to_ascii_lowercase()),
                 quant_hint: quant.as_str().to_owned(),
                 quant: Some(quant),
                 selectable: true,
                 unavailable_reason: None,
                 provenance: LocalArtifactProvenance::ManagedCache,
+                split_bundle: None,
             },
             warnings,
         );
@@ -530,11 +776,29 @@ fn insert_artifact(
     artifact: LocalGgufArtifact,
     warnings: &mut Vec<String>,
 ) {
-    let key = format!("{}\0{}", artifact.repository, artifact.sha256);
+    let key = if let Some(bundle) = &artifact.split_bundle {
+        format!(
+            "split\0{}",
+            hex::encode(
+                split_bundle_inventory_key(bundle)
+                    .as_os_str()
+                    .as_encoded_bytes()
+            )
+        )
+    } else if let Some(sha256) = artifact.sha256.as_deref() {
+        format!("{}\0{}", artifact.repository, sha256)
+    } else {
+        return;
+    };
     if conflicts.contains(&key) {
         return;
     }
     if let Some(existing) = artifacts.get(&key) {
+        if existing.split_bundle.is_some() && artifact.split_bundle.is_some() {
+            // Retain the first complete snapshot of this logical artifact;
+            // an overlapping scan root may observe a newer generation.
+            return;
+        }
         if existing.bytes != artifact.bytes || existing.quant != artifact.quant {
             artifacts.remove(&key);
             conflicts.insert(key);
@@ -596,3 +860,6 @@ pub(super) fn quant_from_file_type(file_type: u32) -> Option<QuantType> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod split_tests;

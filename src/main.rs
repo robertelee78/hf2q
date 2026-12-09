@@ -782,17 +782,38 @@ fn cmd_convert(
     let implicit_output = args.output.is_none();
     let no_clobber = implicit_output || args.no_clobber;
     let mut remote_conversion_lease = None;
-    if source_repo.is_none() {
-        if let ConvertInput::Remote { reference, .. } = &input {
+    let (hf_dir, mut remote_source, output_kind) = match input {
+        ConvertInput::Local(path) => {
+            let kind = conversion_output_kind(&path, args.mmproj)?;
+            validate_conversion_output_options(
+                kind,
+                args.output.as_deref(),
+                args.mmproj_output.as_deref(),
+            )
+            .map_err(AppError::Input)?;
+            (path, None, kind)
+        }
+        ConvertInput::Remote { reference, .. } => {
+            let prepared =
+                crate::input::hf_download::prepare_native_planning_source(reference.clone())
+                    .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
+            let source_plan = prepared.source_plan();
+            let output_kind = conversion_output_kind(prepared.path(), args.mmproj)?;
+            let planning_reference = crate::input::hf_reference::HfModelReference::parse(
+                &source_plan.repository,
+                Some(&source_plan.revision),
+            )
+            .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?;
             match prepare_remote_conversion_lease(
-                reference,
+                &planning_reference,
                 &quant_name,
                 args.output.as_deref(),
                 no_clobber,
-                implicit_output,
+                output_kind,
                 args.text_only,
                 args.mmproj,
                 args.mmproj_output.as_deref(),
+                args.dry_run,
             )? {
                 RemoteConversionDecision::Reuse(output) => {
                     println!(
@@ -803,35 +824,15 @@ fn cmd_convert(
                 }
                 RemoteConversionDecision::Proceed(lease) => remote_conversion_lease = Some(lease),
             }
-        }
-    }
-    let (hf_dir, mut remote_source) = match input {
-        ConvertInput::Local(path) => (path, None),
-        ConvertInput::Remote { reference, .. } => {
-            let prepared =
-                crate::input::hf_download::prepare_native_planning_source(reference.clone())
-                    .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
-            let source_plan = prepared.source_plan();
             let lease = remote_conversion_lease.as_ref().ok_or_else(|| {
                 AppError::Conversion(anyhow::anyhow!(
                     "remote conversion reached source planning without its operation lease"
                 ))
             })?;
-            if source_plan.repository != reference.repo_id()
-                || !source_plan.revision.eq_ignore_ascii_case(&lease.revision)
-            {
-                return Err(AppError::Conversion(anyhow::anyhow!(
-                    "remote conversion source revision changed after operation-lock planning"
-                )));
-            }
             let planned_output = lease.output.clone();
-            let planning_reference = crate::input::hf_reference::HfModelReference::parse(
-                &source_plan.repository,
-                Some(&source_plan.revision),
-            )
-            .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?
-            .resolve(&source_plan.revision)
-            .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?;
+            let planning_reference = planning_reference
+                .resolve(&lease.revision)
+                .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?;
             let planned_output_bytes = plan_remote_native_product_bytes(
                 prepared.path(),
                 &selector,
@@ -892,7 +893,12 @@ fn cmd_convert(
                     )));
                 }
             }
-            (path, Some(source))
+            if conversion_output_kind(&path, args.mmproj)? != output_kind {
+                return Err(AppError::Conversion(anyhow::anyhow!(
+                    "native conversion output family changed after source download"
+                )));
+            }
+            (path, Some(source), output_kind)
         }
     };
 
@@ -937,41 +943,47 @@ fn cmd_convert(
                     &quant_name,
                 )
                 .map_err(AppError::Input)?;
-                crate::model_spec::resolve_output_path(args.output.as_deref(), default)
+                resolve_conversion_output(
+                    args.output.as_deref(),
+                    default,
+                    output_kind,
+                    args.mmproj_output.as_deref(),
+                )
                     .map_err(AppError::Input)?
             }
         },
-        None => {
-            let explicit = args.output.ok_or_else(|| {
-                AppError::Input(anyhow::anyhow!(
-                    "convert of a local source directory requires --output FILE_OR_DIR"
-                ))
-            })?;
-            if explicit.is_dir() {
-                let source_name = hf_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| {
-                        AppError::Input(anyhow::anyhow!(
-                            "local source directory has no UTF-8 model name"
-                        ))
-                    })?;
-                explicit.join(format!(
-                    "{source_name}-hf2q-{}.gguf",
-                    quant_name.to_ascii_lowercase()
-                ))
-            } else {
-                explicit
-            }
-        }
+        None => local_conversion_output(
+            &hf_dir,
+            args.output.as_deref(),
+            &quant_name,
+            output_kind,
+            args.mmproj_output.as_deref(),
+        )
+        .map_err(AppError::Input)?,
     };
+    if output_kind == ConversionOutputKind::Split && no_clobber {
+        if let Some(conflict) = first_conversion_destination_conflict(
+            output_kind,
+            &output,
+            args.text_only,
+            args.mmproj,
+            args.mmproj_output.as_deref(),
+        )
+        .map_err(AppError::Input)?
+        {
+            return Err(AppError::Input(anyhow::anyhow!(
+                "no-clobber conversion destination already exists: {}",
+                conflict.display()
+            )));
+        }
+    }
 
     if let Some(source) = remote_source.as_ref() {
-        if no_clobber {
+        if no_clobber && !args.dry_run && output_kind != ConversionOutputKind::Split {
             crate::convert::recover_conversion_publication(&output)
                 .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
         }
-        if remote_conversion_lease.is_none() {
+        if remote_conversion_lease.is_none() && output_kind != ConversionOutputKind::Split {
             if let Some(snapshot) = verified_conversion_snapshot_matches(
                 &output,
                 source.reference().repo_id(),
@@ -998,6 +1010,7 @@ fn cmd_convert(
         }
         if no_clobber {
             if let Some(conflict) = first_conversion_destination_conflict(
+                output_kind,
                 &output,
                 args.text_only,
                 args.mmproj,
@@ -1284,10 +1297,107 @@ fn verified_conversion_snapshot_matches(
     .then_some(snapshot))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConversionOutputKind {
+    Single,
+    Split,
+}
+
+fn conversion_output_kind(
+    hf_dir: &std::path::Path,
+    projector_only: bool,
+) -> Result<ConversionOutputKind, AppError> {
+    let config: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(hf_dir.join("config.json")).map_err(|error| {
+            AppError::Input(anyhow::anyhow!("read source config.json: {error}"))
+        })?,
+    )
+    .map_err(|error| AppError::Input(anyhow::anyhow!("parse source config.json: {error}")))?;
+    let arch = crate::core::model_arch::detect_model_arch(&config).map_err(|error| {
+        AppError::Input(anyhow::anyhow!(
+            "unsupported conversion architecture: {}",
+            error.observed
+        ))
+    })?;
+    Ok(
+        if arch == crate::quantize::ggml_quants::ArchName::Deepseek41 && !projector_only {
+            ConversionOutputKind::Split
+        } else {
+            ConversionOutputKind::Single
+        },
+    )
+}
+
+fn validate_conversion_output_options(
+    kind: ConversionOutputKind,
+    output: Option<&std::path::Path>,
+    projector_override: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    if kind == ConversionOutputKind::Split {
+        if projector_override.is_some() {
+            anyhow::bail!(
+                "DeepSeek-V4.1 split conversion does not accept --mmproj-output; the paired projector is generation/mmproj.gguf"
+            );
+        }
+        if let Some(output) = output.filter(|path| !path.is_dir()) {
+            if !crate::core::split_artifact::is_split_document_path(output) {
+                anyhow::bail!(
+                    "DeepSeek-V4.1 text output must end in .hf2q.json (or name an existing directory); --mmproj alone still writes one GGUF"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_conversion_output(
+    explicit: Option<&std::path::Path>,
+    default: PathBuf,
+    kind: ConversionOutputKind,
+    projector_override: Option<&std::path::Path>,
+) -> anyhow::Result<PathBuf> {
+    validate_conversion_output_options(kind, explicit, projector_override)?;
+    let default = match kind {
+        ConversionOutputKind::Single => default,
+        ConversionOutputKind::Split => default.with_extension("hf2q.json"),
+    };
+    crate::model_spec::resolve_output_path(explicit, default)
+}
+
+fn local_conversion_output(
+    hf_dir: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+    quant_name: &str,
+    kind: ConversionOutputKind,
+    projector_override: Option<&std::path::Path>,
+) -> anyhow::Result<PathBuf> {
+    let explicit = explicit
+        .context("convert of a local source directory requires --output FILE_OR_DIR")?;
+    // An exact filename needs no model-name derivation.
+    if !explicit.is_dir() {
+        validate_conversion_output_options(kind, Some(explicit), projector_override)?;
+        return Ok(explicit.to_path_buf());
+    }
+    let source_name = hf_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("local source directory has no UTF-8 model name")?;
+    resolve_conversion_output(
+        Some(explicit),
+        PathBuf::from(format!(
+            "{source_name}-hf2q-{}.gguf",
+            quant_name.to_ascii_lowercase()
+        )),
+        kind,
+        projector_override,
+    )
+}
+
 fn remote_conversion_output_for_noop(
     reference: &crate::input::hf_reference::HfModelReference,
     quant_name: &str,
     explicit_output: Option<&std::path::Path>,
+    output_kind: ConversionOutputKind,
 ) -> anyhow::Result<(PathBuf, String)> {
     let revision = match reference.requested_revision() {
         Some(requested)
@@ -1307,7 +1417,7 @@ fn remote_conversion_output_for_noop(
         quant_name,
     )?;
     Ok((
-        crate::model_spec::resolve_output_path(explicit_output, default)?,
+        resolve_conversion_output(explicit_output, default, output_kind, None)?,
         revision,
     ))
 }
@@ -1315,7 +1425,7 @@ fn remote_conversion_output_for_noop(
 struct RemoteConversionLease {
     output: PathBuf,
     revision: String,
-    _locks: crate::core::paired_artifact::ConversionOperationLocks,
+    _locks: Option<crate::core::paired_artifact::ConversionOperationLocks>,
 }
 
 enum RemoteConversionDecision {
@@ -1329,15 +1439,36 @@ fn prepare_remote_conversion_lease(
     quant_name: &str,
     explicit_output: Option<&std::path::Path>,
     no_clobber: bool,
-    _implicit_output: bool,
+    output_kind: ConversionOutputKind,
     text_only: bool,
     projector_only: bool,
     projector_override: Option<&std::path::Path>,
+    dry_run: bool,
 ) -> Result<RemoteConversionDecision, AppError> {
+    validate_conversion_output_options(output_kind, explicit_output, projector_override)
+        .map_err(AppError::Input)?;
     let (output, revision) =
-        remote_conversion_output_for_noop(reference, quant_name, explicit_output)
-            .map_err(AppError::Conversion)?;
-    let projector = if !text_only && !projector_only {
+        remote_conversion_output_for_noop(reference, quant_name, explicit_output, output_kind)
+            .map_err(AppError::Input)?;
+    // A split descriptor has no standalone projector or receipt endpoints.
+    // Refuse an existing descriptor without inventing legacy receipt authority.
+    if output_kind == ConversionOutputKind::Split && no_clobber {
+        if let Some(conflict) = first_conversion_destination_conflict(
+            output_kind,
+            &output,
+            text_only,
+            projector_only,
+            projector_override,
+        )
+        .map_err(AppError::Input)?
+        {
+            return Err(AppError::Input(anyhow::anyhow!(
+                "no-clobber conversion destination already exists: {}",
+                conflict.display()
+            )));
+        }
+    }
+    let projector = if output_kind != ConversionOutputKind::Split && !text_only && !projector_only {
         match projector_override
             .map(std::path::Path::to_path_buf)
             .or_else(|| default_conversion_projector_output(&output).ok())
@@ -1351,17 +1482,26 @@ fn prepare_remote_conversion_lease(
     } else {
         None
     };
-    let locks = crate::core::paired_artifact::ConversionOperationLocks::exclusive(
-        std::iter::once(output.clone()).chain(projector),
-    )
-    .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
-    if no_clobber {
+    let locks = if dry_run {
+        None
+    } else {
+        Some(
+            crate::core::paired_artifact::ConversionOperationLocks::exclusive(
+                std::iter::once(output.clone()).chain(projector),
+            )
+            .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?,
+        )
+    };
+    if no_clobber && !dry_run && output_kind != ConversionOutputKind::Split {
         crate::convert::recover_conversion_publication(&output)
             .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
     }
-    let matching_snapshot =
+    let matching_snapshot = if output_kind == ConversionOutputKind::Split {
+        None
+    } else {
         verified_conversion_snapshot_matches(&output, reference.repo_id(), &revision, quant_name)
-            .map_err(AppError::Conversion)?;
+            .map_err(AppError::Conversion)?
+    };
     if let Some(snapshot) = matching_snapshot.as_ref() {
         if existing_conversion_mode_complete(
             snapshot,
@@ -1376,6 +1516,7 @@ fn prepare_remote_conversion_lease(
     }
     if no_clobber {
         if let Some(conflict) = first_conversion_destination_conflict(
+            output_kind,
             &output,
             text_only,
             projector_only,
@@ -1655,11 +1796,19 @@ fn validate_remote_pair_output_paths(
 }
 
 fn first_conversion_destination_conflict(
+    output_kind: ConversionOutputKind,
     output: &std::path::Path,
     text_only: bool,
     projector_only: bool,
     projector_override: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<PathBuf>> {
+    if output_kind == ConversionOutputKind::Split {
+        return match std::fs::symlink_metadata(output) {
+            Ok(_) => Ok(Some(output.to_path_buf())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        };
+    }
     let mut artifacts = vec![output.to_path_buf()];
     if !text_only && !projector_only {
         if let Some(projector) = projector_override
@@ -1777,6 +1926,236 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::os::unix::fs::PermissionsExt;
+    fn source_config(root: &std::path::Path, name: &str, config: serde_json::Value) -> PathBuf {
+        let source = root.join(name);
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        source
+    }
+
+    #[test]
+    fn conversion_defaults_follow_detected_config_not_source_or_repository_names() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let reference = crate::input::hf_reference::HfModelReference::parse(
+            "owner/ordinary-model",
+            Some(revision),
+        )
+        .unwrap();
+        for (name, config, projector_only, expected_suffix) in [
+            ("ordinary", serde_json::json!({"model_type": "deepseek_v41"}), false, "hf2q.json"),
+            ("architecture", serde_json::json!({"architectures": ["DeepseekV41ForCausalLM"]}), false, "hf2q.json"),
+            ("projector", serde_json::json!({"model_type": "deepseek_v41"}), true, "gguf"),
+            ("DeepSeek-V4.1-Flash", serde_json::json!({"model_type": "llama"}), false, "gguf"),
+            ("0731", serde_json::json!({"model_type": "deepseek_v4"}), false, "gguf"),
+        ] {
+            let source = source_config(root.path(), name, config);
+            let kind = conversion_output_kind(&source, projector_only).unwrap();
+            assert_eq!(
+                local_conversion_output(
+                    &source, Some(destination.path()), "Q6_K", kind, None,
+                ).unwrap(),
+                destination.path().join(format!("{name}-hf2q-q6_k.{expected_suffix}"))
+            );
+            let (remote, actual_revision) = remote_conversion_output_for_noop(
+                &reference, "Q6_K", Some(destination.path()), kind,
+            ).unwrap();
+            assert_eq!(actual_revision, revision);
+            assert_eq!(remote, destination.path().join(format!(
+                "ordinary-model-hf2q-q6_k.{expected_suffix}"
+            )));
+            let (managed, actual_revision) = remote_conversion_output_for_noop(
+                &reference, "Q6_K", None, kind,
+            ).unwrap();
+            assert_eq!(actual_revision, revision);
+            assert!(managed.ends_with(format!(
+                "owner/ordinary-model/{revision}/ordinary-model-hf2q-q6_k.{expected_suffix}"
+            )));
+        }
+        let unknown = source_config(root.path(), "unknown", serde_json::json!({
+            "model_type": "unrecognized"
+        }));
+        assert!(matches!(conversion_output_kind(&unknown, false), Err(AppError::Input(_))));
+    }
+
+    #[test]
+    fn split_exact_output_and_single_file_output_contracts_remain_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let source = source_config(root.path(), "model", serde_json::json!({
+            "model_type": "deepseek_v41"
+        }));
+        let descriptor = root.path().join("not-created").join("custom.hf2q.json");
+        assert_eq!(
+            local_conversion_output(
+                &source, Some(&descriptor), "q6_k", ConversionOutputKind::Split, None,
+            ).unwrap(),
+            descriptor
+        );
+        let reference = crate::input::hf_reference::HfModelReference::parse(
+            "owner/model", Some("0123456789abcdef0123456789abcdef01234567"),
+        ).unwrap();
+        assert_eq!(
+            remote_conversion_output_for_noop(
+                &reference, "q6_k", Some(&descriptor), ConversionOutputKind::Split,
+            ).unwrap().0,
+            descriptor
+        );
+        for path in ["text.gguf", "text.GGUF", "text.json", "text.hf2q.JSON", "text"] {
+            let output = root.path().join("not-created").join(path);
+            assert!(local_conversion_output(
+                &source, Some(&output), "q6_k", ConversionOutputKind::Split, None,
+            ).unwrap_err().to_string().contains(".hf2q.json"));
+            assert_eq!(local_conversion_output(
+                &source, Some(&output), "q6_k", ConversionOutputKind::Single, None,
+            ).unwrap(), output);
+        }
+        assert!(!descriptor.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn split_cli_rejects_wrong_suffix_before_output_side_effects_in_every_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let source = source_config(root.path(), "model", serde_json::json!({
+            "model_type": "deepseek_v41"
+        }));
+        let output_parent = root.path().join("uncreated");
+        let output = output_parent.join("model.gguf");
+        for text_only in [false, true] {
+            for dry_run in [false, true] {
+                for no_clobber in [false, true] {
+                    let mut argv = vec![
+                        "hf2q", "convert", source.to_str().unwrap(),
+                        "--quant", "q6_k", "--output", output.to_str().unwrap(),
+                    ];
+                    if text_only { argv.push("--text-only"); }
+                    if dry_run { argv.push("--dry-run"); }
+                    if no_clobber { argv.push("--no-clobber"); }
+                    let Command::Convert(args) = Cli::try_parse_from(argv).unwrap().command else {
+                        unreachable!()
+                    };
+                    let error = cmd_convert(args, None).unwrap_err();
+                    assert!(matches!(error, AppError::Input(_)));
+                    assert!(error.to_string().contains(".hf2q.json"));
+                    assert!(!output_parent.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_cli_rejects_projector_override_before_output_side_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let source = source_config(root.path(), "model", serde_json::json!({
+            "model_type": "deepseek_v41"
+        }));
+        let output_parent = root.path().join("uncreated");
+        let output = output_parent.join("model.hf2q.json");
+        let projector = root.path().join("elsewhere").join("mmproj.gguf");
+        for dry_run in [false, true] {
+            let mut argv = vec![
+                "hf2q", "convert", source.to_str().unwrap(), "--quant", "q6_k",
+                "--output", output.to_str().unwrap(),
+                "--mmproj-output", projector.to_str().unwrap(),
+            ];
+            if dry_run { argv.push("--dry-run"); }
+            let Command::Convert(args) = Cli::try_parse_from(argv).unwrap().command else {
+                unreachable!()
+            };
+            let error = cmd_convert(args, None).unwrap_err().to_string();
+            assert!(error.contains("--mmproj-output"), "{error}");
+            assert!(error.contains("generation/mmproj.gguf"), "{error}");
+            assert!(!output_parent.exists());
+            assert!(!projector.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn split_no_clobber_preserves_existing_descriptor_without_creating_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let source = source_config(root.path(), "model", serde_json::json!({
+            "model_type": "deepseek_v41"
+        }));
+        let destination = tempfile::tempdir().unwrap();
+        let output = destination.path().join("model.hf2q.json");
+        std::fs::write(&output, b"operator descriptor").unwrap();
+        let Command::Convert(args) = Cli::try_parse_from([
+            "hf2q", "convert", source.to_str().unwrap(), "--quant", "q6_k",
+            "--output", output.to_str().unwrap(), "--no-clobber",
+        ]).unwrap().command else { unreachable!() };
+        let error = cmd_convert(args, None).unwrap_err().to_string();
+        assert!(error.contains("no-clobber"), "{error}");
+        let reference = crate::input::hf_reference::HfModelReference::parse(
+            "owner/model", Some("0123456789abcdef0123456789abcdef01234567"),
+        ).unwrap();
+        let error = prepare_remote_conversion_lease(
+            &reference, "q6_k", Some(&output), true, ConversionOutputKind::Split,
+            false, false, None, false,
+        ).err().expect("an existing split descriptor must refuse").to_string();
+        assert!(error.contains("no-clobber"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"operator descriptor");
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn remote_split_dry_run_keeps_exact_revision_without_output_directories_or_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let source = source_config(root.path(), "model", serde_json::json!({
+            "model_type": "deepseek_v41"
+        }));
+        let kind = conversion_output_kind(&source, false).unwrap();
+        let output_parent = root.path().join("uncreated");
+        let output = output_parent.join("model.hf2q.json");
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let reference = crate::input::hf_reference::HfModelReference::parse(
+            "owner/model", Some(revision),
+        ).unwrap();
+        for text_only in [false, true] {
+            let decision = prepare_remote_conversion_lease(
+                &reference, "q6_k", Some(&output), true, kind,
+                text_only, false, None, true,
+            ).unwrap();
+            let RemoteConversionDecision::Proceed(lease) = decision else {
+                panic!("dry-run must plan instead of reusing or publishing")
+            };
+            assert_eq!(lease.output, output);
+            assert_eq!(lease.revision, revision);
+            assert!(!output_parent.exists());
+        }
+        for (bad_output, override_path, expected) in [
+            (output_parent.join("model.gguf"), None, ".hf2q.json"),
+            (output.clone(), Some(output_parent.join("projector.gguf")), "--mmproj-output"),
+        ] {
+            let error = prepare_remote_conversion_lease(
+                &reference, "q6_k", Some(&bad_output), true, kind,
+                false, false, override_path.as_deref(), false,
+            ).err().expect("invalid remote output must refuse before acquiring a lease").to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!output_parent.exists());
+        }
+    }
+
+    #[test]
+    fn split_preflight_has_no_separate_projector_or_receipt_endpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("model.hf2q.json");
+        std::fs::write(root.path().join("model-mmproj.gguf"), b"unrelated").unwrap();
+        std::fs::write(crate::convert::receipt::receipt_path(&output), b"unrelated").unwrap();
+        assert_eq!(
+            first_conversion_destination_conflict(
+                ConversionOutputKind::Split, &output, false, false, None,
+            ).unwrap(),
+            None
+        );
+        assert_eq!(
+            conversion_operation_lock_destinations(
+                &output,
+                &crate::convert::ConvertMode::Paired { projector_output: None },
+            ),
+            vec![output]
+        );
+    }
+
 
     #[test]
     fn source_ref_spellings_parse_to_bounded_references() {
@@ -1935,8 +2314,13 @@ mod tests {
         )
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let (output, revision) =
-            remote_conversion_output_for_noop(&reference, "q6_k", Some(directory.path())).unwrap();
+        let (output, revision) = remote_conversion_output_for_noop(
+            &reference,
+            "q6_k",
+            Some(directory.path()),
+            ConversionOutputKind::Single,
+        )
+        .unwrap();
         assert_eq!(revision, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(output, directory.path().join("model-hf2q-q6_k.gguf"));
     }
@@ -2063,10 +2447,11 @@ mod tests {
                     "q4_k_m",
                     Some(&first_output),
                     true,
-                    false,
+                    ConversionOutputKind::Single,
                     true,
                     false,
                     None,
+                    false,
                 )
                 .unwrap();
                 let RemoteConversionDecision::Proceed(lease) = decision else {
@@ -2090,10 +2475,11 @@ mod tests {
                     "q4_k_m",
                     Some(&second_output),
                     true,
-                    false,
+                    ConversionOutputKind::Single,
                     true,
                     false,
                     None,
+                    false,
                 )
                 .unwrap()
                 {
@@ -2222,13 +2608,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("operator-output");
         assert!(
-            first_conversion_destination_conflict(&output, false, false, None)
+            first_conversion_destination_conflict(ConversionOutputKind::Single, &output, false, false, None)
                 .unwrap()
                 .is_none()
         );
         std::fs::write(&output, b"operator bytes").unwrap();
         assert_eq!(
-            first_conversion_destination_conflict(&output, false, false, None).unwrap(),
+            first_conversion_destination_conflict(ConversionOutputKind::Single, &output, false, false, None).unwrap(),
             Some(output)
         );
     }
@@ -2240,14 +2626,14 @@ mod tests {
         let projector = default_conversion_projector_output(&text).unwrap();
         std::fs::write(&projector, b"operator-projector").unwrap();
         assert_eq!(
-            first_conversion_destination_conflict(&text, false, false, None).unwrap(),
+            first_conversion_destination_conflict(ConversionOutputKind::Single, &text, false, false, None).unwrap(),
             Some(projector.clone())
         );
         std::fs::remove_file(&projector).unwrap();
         let receipt = crate::convert::receipt::receipt_path(&projector);
         std::fs::write(&receipt, b"operator-receipt").unwrap();
         assert_eq!(
-            first_conversion_destination_conflict(&text, false, false, None).unwrap(),
+            first_conversion_destination_conflict(ConversionOutputKind::Single, &text, false, false, None).unwrap(),
             Some(receipt)
         );
         std::fs::remove_file(crate::convert::receipt::receipt_path(&projector)).unwrap();
@@ -2255,7 +2641,7 @@ mod tests {
             crate::convert::tensor_lineage::tensor_conversion_receipt_path(&projector);
         std::fs::write(&tensor_receipt, b"operator-tensor-receipt").unwrap();
         assert_eq!(
-            first_conversion_destination_conflict(&text, false, false, None).unwrap(),
+            first_conversion_destination_conflict(ConversionOutputKind::Single, &text, false, false, None).unwrap(),
             Some(tensor_receipt)
         );
         assert!(!text.exists());
@@ -2281,10 +2667,11 @@ mod tests {
             "q4_k_m",
             Some(&text),
             true,
-            false,
+            ConversionOutputKind::Single,
             false,
             false,
             None,
+            false,
         )
         .err()
         .expect("explicit no-clobber projector conflict must refuse")

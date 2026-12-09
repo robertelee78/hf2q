@@ -98,6 +98,9 @@ mod deepseek41;
 mod deepseek41_tests;
 #[path = "cli_driver/deepseek41_projector.rs"]
 mod deepseek41_projector;
+mod split_transaction;
+mod split_conversion;
+mod streaming;
 
 // ============================================================================
 // Public API
@@ -503,7 +506,7 @@ pub(crate) fn plan_standard_text_output_bytes(
         ConvertArgs {
             hf_dir: hf_dir.to_path_buf(),
             selector: QuantSelector::Standard(ftype),
-            output: hf_dir.join("unused-planning-output.gguf"),
+            output: hf_dir.join("unused-planning-output.hf2q.json"),
             no_clobber: true,
             dry_run: true,
             imatrix: None,
@@ -602,9 +605,15 @@ pub(crate) fn recover_conversion_publication(output: &Path) -> Result<(), Conver
     if !parent.exists() {
         return Ok(());
     }
-    paired_transaction::recover_pending(output).map_err(|error| ConvertError::Pair {
-        detail: format!("recover conversion publication: {error}"),
-    })
+    if crate::core::split_artifact::is_split_document_path(output) {
+        split_transaction::recover_pending(output).map_err(|error| ConvertError::Pair {
+            detail: format!("recover split publication: {error}"),
+        })
+    } else {
+        paired_transaction::recover_pending(output).map_err(|error| ConvertError::Pair {
+            detail: format!("recover conversion publication: {error}"),
+        })
+    }
 }
 
 struct StoredEvidenceRequest {
@@ -681,6 +690,15 @@ fn run_convert_internal(
             ),
         });
     }
+    let split_context = if detected_arch == ArchName::Deepseek41 {
+        Some(split_conversion::SplitContext::prepare(&args, &src, pair_binding)?)
+    } else {
+        None
+    };
+    let pair_binding = split_context
+        .as_ref()
+        .map(split_conversion::SplitContext::binding)
+        .unwrap_or(pair_binding);
     if matches!(args.mode, ConvertMode::ProjectorOnly)
         && matches!(
             detected_arch,
@@ -1188,6 +1206,12 @@ fn run_convert_internal(
     // payload bytes.
     let plan_entries: Vec<PlanEntry> = plan.steps.iter().map(|s| s.plan_entry()).collect();
     orch.plan_tensors(plan_entries)?;
+    if let Some(context) = split_context {
+        return context.finish(
+            &args, orch, &src, &plan, &synthesized,
+            excluded_dspark_count, excluded_vision_count, emit_dry_run_summary,
+        );
+    }
 
     let planned_output_bytes = orch.planned_output_bytes()?;
     if args.dry_run {
@@ -1251,113 +1275,11 @@ fn run_convert_internal(
     } else {
         orch.begin_write(bw)?
     };
-    let mut peak_chunk_bound = PeakChunkBoundReceipt::default();
-
-    // 5c. Stream every tensor's data in plan order. A fused MoE tensor
-    // is emitted one expert at a time: decode → F16 roundtrip → quantize
-    // → exact payload chunk. The expert Vec drops before the next source
-    // tensor is opened, so 256-expert models never allocate the 3-D F32
-    // stack.
-    let mut materialized_evidence = Vec::new();
-    let mut raw_mxfp4_evidence = Vec::new();
-    let mut engram_evidence = Vec::new();
-    for (idx, step) in plan.steps.iter().enumerate() {
-        if let (Some(source), Some(request)) = (evidence_source.as_ref(), evidence_request.as_ref())
-        {
-            let materialized = step.materialize_with_evidence(idx, source, &request.context)?;
-            let MaterializedDirectTensorEvidence { data, record } = materialized;
-            let stats = sw.stream_tensor(idx, &data)?;
-            peak_chunk_bound.observe(stats);
-            drop(data);
-            materialized_evidence.push(record);
-            continue;
-        }
-        match step {
-            PlanStep::Concatenated { member_hf_names, .. } => {
-                if sw.records_engram(idx) {
-                    sw.begin_engram_chunks(idx)?;
-                    for name in member_hf_names {
-                        engram_evidence.push(sw.stream_engram_table(idx, name, src.raw_source_tensor(name)?)?);
-                    }
-                    peak_chunk_bound.observe(sw.finish_tensor_chunks(idx)?);
-                    continue;
-                }
-                sw.begin_tensor_chunks(idx)?;
-                for name in member_hf_names {
-                    let raw = src.raw_source_tensor(name)?;
-                    let rows = raw.logical_shape[0];
-                    let width = raw.logical_shape[1];
-                    // Bound F32 source materialization independently of the
-                    // number of Engram layers and table rows.
-                    let rows_per_chunk = (4 * 1024 * 1024 / (width * 4)).max(1);
-                    for start in (0..rows).step_by(rows_per_chunk) {
-                        let data = src.materialize_tensor_rows(name, start..rows.min(start + rows_per_chunk))?;
-                        sw.stream_tensor_chunk(idx, &data)?;
-                    }
-                }
-                peak_chunk_bound.observe(sw.finish_tensor_chunks(idx)?);
-            }
-            PlanStep::Fused {
-                gguf_name,
-                member_hf_names,
-                per_expert_py_shape,
-                ..
-            } => {
-                if sw.uses_raw_mxfp4(idx) {
-                    sw.begin_mxfp4_chunks(idx)?;
-                    for name in member_hf_names {
-                        let raw = src.raw_source_tensor(name)?;
-                        if raw.logical_shape != per_expert_py_shape {
-                            return Err(ConvertError::Source(SourceError::Safetensors(
-                                format!("{name}: raw expert shape differs from conversion plan")
-                            )));
-                        }
-                        raw_mxfp4_evidence.push(sw.stream_mxfp4_expert(idx, name, raw)?);
-                    }
-                    peak_chunk_bound.observe(sw.finish_tensor_chunks(idx)?);
-                    continue;
-                }
-                let per_expert_elems = per_expert_py_shape.iter().try_fold(
-                    1usize,
-                    |n, &d| n.checked_mul(d),
-                ).ok_or_else(|| {
-                    ConvertError::Source(SourceError::Safetensors(format!(
-                        "fused expert tensor `{gguf_name}` shape product overflow: {per_expert_py_shape:?}"
-                    )))
-                })?;
-                sw.begin_tensor_chunks(idx)?;
-                for name in member_hf_names {
-                    let ht = src.materialize_tensor(name)?;
-                    if ht.shape != *per_expert_py_shape || ht.data.len() != per_expert_elems {
-                        return Err(ConvertError::Source(SourceError::Safetensors(format!(
-                            "fused expert slice `{name}`: shape {:?} / data len {} != expected {:?} / {}",
-                            ht.shape,
-                            ht.data.len(),
-                            per_expert_py_shape,
-                            per_expert_elems
-                        ))));
-                    }
-                    sw.stream_tensor_chunk(idx, &ht.data)?;
-                }
-                let stats = sw.finish_tensor_chunks(idx)?;
-                peak_chunk_bound.observe(stats);
-                debug_assert_eq!(stats.chunk_count, member_hf_names.len());
-                debug_assert_eq!(stats.max_chunk_elements, per_expert_elems);
-                tracing::debug!(
-                    target: "convert",
-                    tensor = gguf_name,
-                    experts = stats.chunk_count,
-                    max_live_f32_elements = stats.max_chunk_elements,
-                    "streamed fused expert tensor with bounded input chunks"
-                );
-            }
-            _ => {
-                let data: Vec<f32> = step.materialize(&src, &synthesized)?;
-                let stats = sw.stream_tensor(idx, &data)?;
-                peak_chunk_bound.observe(stats);
-            }
-        }
-    }
+    let streaming::StreamedTensors {
+        peak_chunk_bound, materialized_evidence, raw_mxfp4_evidence, engram_evidence,
+    } = streaming::stream_plan(
+        &mut sw, &src, &plan, &synthesized, evidence_source.as_ref(), evidence_request.as_ref(),
+    )?;
 
     // 5d. Finalize — seek-back to fill tensor offsets, flush, durably sync,
     // and atomically promote the complete file. Any failure before artifact

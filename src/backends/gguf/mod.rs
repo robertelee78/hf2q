@@ -7,3 +7,4 @@
 
 pub mod types;
 pub mod writer;
+pub mod split_writer;

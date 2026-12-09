@@ -27,6 +27,19 @@ pub struct SealedConversionOutput {
 
 impl SealedConversionOutput {
     pub(crate) fn sha256(&self) -> &str { &self.sha256 }
+
+    pub(crate) fn size(&self) -> u64 { self.size }
+
+    pub(crate) fn verify_metadata(&self, metadata: &fs::Metadata) -> Result<(), ReceiptError> {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.len() != self.size || metadata.dev() != self.device || metadata.ino() != self.inode
+            || metadata.modified()? != self.modified
+            || (metadata.ctime(), metadata.ctime_nsec()) != self.changed
+        {
+            return Err(std::io::Error::other("sealed conversion output inode changed").into());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn seal_conversion_output(file: &fs::File, before: &fs::Metadata) -> Result<SealedConversionOutput, ReceiptError> {
@@ -309,7 +322,7 @@ pub fn prepare_success_receipt(
     )
 }
 
-fn prepare_success_receipt_at(
+pub(crate) fn prepare_success_receipt_at(
     artifact: &Path,
     output: &Path,
     destination: &Path,
@@ -333,11 +346,7 @@ fn prepare_success_receipt_at(
     }
     let output_meta = fs::metadata(artifact)?;
     let output_sha256 = if let Some(sealed) = sealed_output {
-        use std::os::unix::fs::MetadataExt;
-        if output_meta.len() != sealed.size || output_meta.dev() != sealed.device || output_meta.ino() != sealed.inode
-            || output_meta.modified()? != sealed.modified || (output_meta.ctime(), output_meta.ctime_nsec()) != sealed.changed {
-            return Err(std::io::Error::other("sealed conversion output inode changed").into());
-        }
+        sealed.verify_metadata(&output_meta)?;
         sealed.sha256.clone()
     } else {
         compute_file_sha256(artifact)?

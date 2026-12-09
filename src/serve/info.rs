@@ -58,11 +58,33 @@ pub(super) struct StaticInspection {
 }
 
 pub fn cmd_info(
-    args: cli::InfoArgs,
+    mut args: cli::InfoArgs,
     operator_defaults: Option<&ServeDefaultsV2>,
     report_rejection: bool,
 ) -> Result<()> {
-    match inspect(&args, operator_defaults) {
+    let requested_model = args.model.clone();
+    let inspected = (|| {
+        let snapshot = crate::core::split_artifact::resolve_split_bundle(&requested_model)?;
+        if let Some(snapshot) = snapshot.as_ref() {
+            if let Some(explicit) = args.mmproj.as_deref() {
+                let selected = std::fs::canonicalize(explicit)?;
+                anyhow::ensure!(
+                    snapshot.projector_path().map(std::fs::canonicalize).transpose()?.as_deref()
+                        == Some(selected.as_path()),
+                    "explicit projector differs from the selected immutable split generation",
+                );
+            }
+            args.model = snapshot.first_shard_path().to_owned();
+            args.mmproj = snapshot.projector_path().map(Path::to_owned);
+        }
+        let report = inspect(&args, operator_defaults)?;
+        if snapshot.is_some() {
+            println!("Split document: {}", requested_model.display());
+            println!("Split authority: unverified-local membership; payloads not authenticated");
+        }
+        Ok::<_, anyhow::Error>(report)
+    })();
+    match inspected {
         Ok(report) => {
             super::info_report::print_report(&report);
             match report.support {
@@ -72,7 +94,7 @@ pub fn cmd_info(
         }
         Err(error) => {
             if report_rejection {
-                print_early_rejection(&args.model, &format!("{error:#}"));
+                print_early_rejection(&requested_model, &format!("{error:#}"));
             }
             Err(error)
         }
