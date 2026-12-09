@@ -648,6 +648,17 @@ def require_fresh_outputs(root: Path, work: str) -> None:
 
 
 
+def power_mode_code(live: str) -> str:
+    # Match the canonical shell guard: one tri-state powermode or one binary
+    # lowpowermode record, never an ambiguous or malformed combination.
+    records = [fields for line in live.splitlines()
+               if (fields := line.split()) and fields[0] in ("powermode", "lowpowermode")]
+    if len(records) != 1 or len(records[0]) != 2:
+        return "unknown"
+    key, value = records[0]
+    return value if value in ("0", "1") or (key == "powermode" and value == "2") else "unknown"
+
+
 def telemetry_sample(root: Path, work: str, output) -> dict:
     probe = load(root / "build" / "inventory.json")["thermal_probe"]
     thermal = subprocess.check_output([probe["path"]], text=True, timeout=2).strip()
@@ -655,9 +666,8 @@ def telemetry_sample(root: Path, work: str, output) -> dict:
     live = subprocess.check_output(["pmset", "-g", "live"], text=True, timeout=2)
     source = "ac" if "Now drawing from 'AC Power'" in battery else (
         "battery" if "Now drawing from 'Battery Power'" in battery else "unknown")
-    modes = re.findall(r"^\s*powermode\s+([012])\s*$", live, re.MULTILINE)
     sample = {"at_ns": time.time_ns(), "thermal": thermal, "source": source,
-              "mode_code": modes[0] if len(modes) == 1 else "unknown",
+              "mode_code": power_mode_code(live),
               "pmset_battery": battery, "pmset_live": live}
     output.write(canonical(sample))
     output.flush()
@@ -876,7 +886,8 @@ def supervise(root: Path, work: str, script: Path, start: dict, began: int, mono
         coverage_check(work, artifacts)
     except (Refusal, OSError) as error:
         artifacts = {}
-        status, reason = "failed", str(error)
+        status = "failed"
+        reason = f"{reason}; evidence sealing: {error}" if reason else str(error)
     ended = time.time_ns()
     if ended > began + deadline * 10**9:
         status, reason = "deadline", "evidence sealing exceeded ticket deadline"

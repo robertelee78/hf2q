@@ -608,6 +608,59 @@ class ProcessOwnershipTests(unittest.TestCase):
 
 
 
+class PowerTelemetryTests(unittest.TestCase):
+    def test_live_power_records_enforce_the_canonical_policy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            put(root / "build/inventory.json", {"thermal_probe": {"path": "/thermal-probe"}})
+            for live, source, expected, allowed in (
+                (" powermode 0\n", "AC", 0, True),
+                (" powermode 2\n", "AC", 2, True),
+                (" lowpowermode 0\n", "AC", 0, True),
+                (" lowpowermode 1\n", "AC", 1, False),
+                (" powermode 2\n", "Battery", 2, True),
+                (" powermode 0\n", "Battery", 0, False),
+                (" lowpowermode 2\n", "AC", 2, False),
+                (" powermode 0\n lowpowermode 0\n", "AC", 0, False),
+                (" lowpowermode 0\n lowpowermode 0\n", "AC", 0, False),
+                (" powermode 02\n", "AC", 2, False),
+                (" powermode 0 extra\n", "AC", 0, False),
+                (" unrelated 0\n", "AC", 0, False),
+                (" powermode 0\n", "AC", 2, False),
+            ):
+                with self.subTest(live=live, source=source, expected=expected):
+                    put(root / "build/power-policy.json", {"mode_code": expected})
+                    output = io.BytesIO()
+                    with mock.patch.object(gate.subprocess, "check_output", side_effect=(
+                        "nominal\n", f"Now drawing from '{source} Power'\n", live
+                    )):
+                        if allowed:
+                            sample = gate.telemetry_sample(root, gate.PHASES[0], output)
+                            self.assertEqual(sample["mode_code"], str(expected))
+                        else:
+                            with self.assertRaisesRegex(gate.Refusal, "independent power guard"):
+                                gate.telemetry_sample(root, gate.PHASES[0], output)
+                    self.assertEqual(json.loads(output.getvalue())["pmset_live"], live)
+
+    def test_prelaunch_guard_failure_survives_missing_child_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = gate.PHASES[0]
+            put(gate.attempt_path(root, work, "start"), {})
+            start = {"plan_sha256": None, "driver": gate.process_identity(os.getpid())}
+            with mock.patch.object(gate, "conflicts", return_value=[]), \
+                 mock.patch.object(gate, "telemetry_sample",
+                                   side_effect=gate.Refusal("independent power guard rejected policy change")):
+                result = gate.supervise(root, work, Path(gate.__file__), start,
+                                        time.time_ns(), time.monotonic())
+            self.assertEqual(result, 1)
+            end = gate.load(gate.attempt_path(root, work, "end"))
+            self.assertIn("independent power guard rejected policy change", end["reason"])
+            self.assertIn("missing child-produced output coverage", end["reason"])
+            self.assertIsNone(end["child_started_ns"])
+            self.assertTrue(end["cleanup"]["clean"])
+
+
 def isolated_lease_fixture(root: Path, scenario: str, work: str) -> None:
     """Test-only short clocks and fault injection, in a disposable process."""
     gate.WALL_SECONDS, gate.TERM_SECONDS, gate.KILL_SECONDS = 3, 0.8, 1.4
