@@ -834,20 +834,17 @@ pub trait ModelLoader<E>: Send + Sync {
     /// as a load-failure and does NOT admit a partial entry.
     fn load(&self, path: &Path, config: &EngineConfig) -> anyhow::Result<E>;
 
-    /// Bytes an engine loaded from `path` will hold resident beside its KV
-    /// budget, when the loader knows more than the file size: the model
-    /// file plus whatever its routes keep resident (a drafter, prepared
-    /// planes, retained scratch). The pool admits and accounts the load
-    /// with this figure before the loader allocates anything. `None` (the
-    /// default) is the GGUF file size. `config` is `None` when a plan is
-    /// asked for without one.
+    /// Total startup ownership beside the KV budget, including planned body
+    /// storage and any drafter, prepared planes or retained scratch. The pool
+    /// enforces the native body-storage floor before allocating anything.
+    /// `None` uses that storage plan alone. `config` is `None` for bare plans.
     fn admission_bytes(&self, _path: &Path, _config: Option<&EngineConfig>) -> Option<u64> {
         None
     }
 
     /// Source-free retained ownership after a successful load, when startup
     /// had a disjoint preparation peak. `None` preserves the admitted charge.
-    /// A result must not exceed the startup bound and never lowers the file floor.
+    /// A result must not exceed the startup bound or lower the body-storage floor.
     fn retained_bytes(&self, _engine: &E) -> Option<u64> {
         None
     }
@@ -1468,24 +1465,24 @@ impl<E> HotSwapManager<E> {
         })
     }
 
-    /// What the pool charges an engine loaded from `gguf_path`: the loader's
-    /// figure when it has one (the file plus what its routes keep resident),
-    /// never less than the GGUF file size.
+    /// Charge loader-owned startup storage, never less than the native body's
+    /// planned physical storage. Excluded Engram bytes are not resident.
     fn resident_bytes_for(
         &self,
         gguf_path: &Path,
         config: Option<&EngineConfig>,
     ) -> Result<u64, HotSwapError> {
-        let file_bytes = std::fs::metadata(gguf_path)
+        std::fs::metadata(gguf_path)
             .map_err(|source| HotSwapError::FileSize {
                 path: gguf_path.to_path_buf(),
                 source,
-            })?
-            .len();
+            })?;
+        let body_bytes = crate::inference::gguf_storage::resident_bytes(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
         Ok(self
             .loader
             .admission_bytes(gguf_path, config)
-            .map_or(file_bytes, |bytes| bytes.max(file_bytes)))
+            .map_or(body_bytes, |bytes| bytes.max(body_bytes)))
     }
 
     fn retained_bytes_for(
@@ -1497,10 +1494,9 @@ impl<E> HotSwapManager<E> {
         let Some(retained) = self.loader.retained_bytes(engine) else {
             return Ok(startup_bytes);
         };
-        let file_bytes = std::fs::metadata(path)
-            .map_err(|source| HotSwapError::FileSize { path: path.to_path_buf(), source })?
-            .len();
-        let retained = retained.max(file_bytes);
+        let body_bytes = crate::inference::gguf_storage::resident_bytes(path)
+            .map_err(HotSwapError::LoaderFailed)?;
+        let retained = retained.max(body_bytes);
         if retained > startup_bytes {
             return Err(HotSwapError::LoaderFailed(anyhow::anyhow!(
                 "retained model ownership {retained} exceeds admitted startup bound {startup_bytes}"
@@ -1509,7 +1505,7 @@ impl<E> HotSwapManager<E> {
         Ok(retained)
     }
 
-    /// Read the GGUF-size estimate and calculate admission without loading.
+    /// Read the native body-storage plan and calculate admission without loading.
     pub fn plan_path(
         &self,
         repo: &str,
@@ -2289,6 +2285,10 @@ mod tests {
     }
 
     impl ModelLoader<MockEngine> for MockLoader {
+        fn admission_bytes(&self, path: &Path, _config: Option<&EngineConfig>) -> Option<u64> {
+            // Synthetic engines own a byte arena, not GGUF tensor mappings.
+            Some(std::fs::metadata(path).unwrap().len())
+        }
         fn load(&self, _path: &Path, _config: &EngineConfig) -> anyhow::Result<MockEngine> {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             if self.fail_on_call == Some(n) {
@@ -2298,23 +2298,17 @@ mod tests {
         }
     }
 
-    /// Make a temp GGUF-shaped fixture file of `size` bytes.  The
-    /// manager reads the file size for budget accounting; the loader
-    /// is a mock so the bytes' content doesn't matter.  Returns a
-    /// `tempfile::NamedTempFile` so the file lives until the test
-    /// function returns.
+    /// Header-valid empty GGUF; mock engine arena size is supplied separately
+    /// by MockLoader. Real storage-floor coverage uses populated split sets.
     fn synthetic_gguf(size: usize) -> tempfile::NamedTempFile {
         use std::io::Write;
         let mut f = tempfile::NamedTempFile::new().expect("temp file");
-        // Write `size` zero bytes — the manager only cares about
-        // `metadata().len()`, not the content.
-        let chunk = vec![0u8; 4096.min(size)];
-        let mut remaining = size;
-        while remaining > 0 {
-            let n = remaining.min(chunk.len());
-            f.write_all(&chunk[..n]).expect("write");
-            remaining -= n;
-        }
+        assert!(size >= 32);
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3_u32.to_le_bytes()).unwrap();
+        f.write_all(&0_u64.to_le_bytes()).unwrap();
+        f.write_all(&0_u64.to_le_bytes()).unwrap();
+        f.as_file().set_len(size as u64).unwrap();
         f.flush().expect("flush");
         f
     }
@@ -2356,7 +2350,7 @@ mod tests {
             let file = std::fs::metadata(path).ok()?.len();
             // A plan asked for without a configuration gets the same bound.
             let _ = config;
-            Some(if file == 500 { file + 300 } else { file / 2 })
+            Some(if file == 500 { file + 300 } else { file })
         }
     }
 
@@ -2366,7 +2360,7 @@ mod tests {
         let mut mgr = HotSwapManager::<MockEngine>::new(pool, Arc::new(RouteLoader));
         let first = synthetic_gguf(400);
         let second = synthetic_gguf(500);
-        // Never less than the file, whatever the loader answers.
+        // The first mock engine owns a 400-byte arena.
         mgr.load_or_get("a/1", QuantType::Q4_K_M, first.path(), &empty_config())
             .unwrap();
         assert_eq!(mgr.pool_stats().total_resident_bytes, 400);
@@ -2450,7 +2444,7 @@ mod tests {
         let loaded = manager.load_or_get(
             "a/1", QuantType::Q4_K_M, file.path(), &empty_config(),
         ).unwrap();
-        assert_eq!(loaded.bytes_resident, 100, "source-free metadata never lowers the file floor");
+        assert_eq!(loaded.bytes_resident, 1, "empty GGUF headers are not a resident-body floor");
     }
 
     #[test]
@@ -2592,6 +2586,9 @@ mod tests {
     fn retained_activation_path_loads_bytes_but_publishes_operator_path() {
         struct PathLoader(std::sync::Mutex<Option<(PathBuf, Option<PathBuf>)>>);
         impl ModelLoader<MockEngine> for PathLoader {
+            fn admission_bytes(&self, path: &Path, _config: Option<&EngineConfig>) -> Option<u64> {
+                Some(std::fs::metadata(path).unwrap().len())
+            }
             fn load(&self, path: &Path, config: &EngineConfig) -> anyhow::Result<MockEngine> {
                 *self.0.lock().unwrap() =
                     Some((path.to_path_buf(), config.operator_model_path.clone()));

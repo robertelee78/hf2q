@@ -2769,9 +2769,7 @@ fn operator_model_id_for_retained_path(
     if !filename_fallback {
         return None;
     }
-    logical_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
+    crate::inference::gguf_storage::path_model_id(logical_path)
 }
 
 /// Generation-affecting parameters that must all match for a cache hit.
@@ -3421,7 +3419,7 @@ impl LoadedModel {
         let gguf = crate::adr063_invariance::acquisition::open_model(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         #[cfg(not(test))]
-        let gguf = mlx_native::gguf::GgufFile::open(model_path)
+        let gguf = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         let arch = gguf
             .metadata_string("general.architecture")
@@ -3530,7 +3528,7 @@ impl GemmaLoadedModel {
         let gguf = crate::adr063_invariance::acquisition::open_model(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         #[cfg(not(test))]
-        let gguf = mlx_native::gguf::GgufFile::open(model_path)
+        let gguf = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         if load_timing {
             tracing::info!(
@@ -3567,13 +3565,9 @@ impl GemmaLoadedModel {
         // Extract model id: prefer general.name, fall back to file stem.
         let model_id = gguf
             .metadata_string("general.name")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                model_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "unknown".to_string())
-            });
+            .map(|name| crate::inference::gguf_storage::model_name(name).to_owned())
+            .or_else(|| crate::inference::gguf_storage::path_model_id(model_path))
+            .unwrap_or_else(|| "unknown".to_string());
 
         // Context length: arch-prefixed metadata key.
         let arch = gguf.metadata_string("general.architecture").unwrap_or("");
@@ -3844,7 +3838,7 @@ impl GemmaLoadedModel {
         }
 
         // #738: the batched-prefill route budget is fixed here, once, from
-        // host constants (total physical memory, this model's file size) —
+        // host constants (total physical memory, this model's resident body) —
         // never from free memory per request, which made the route and its
         // arithmetic depend on ambient host state. Other models the serve
         // pool keeps resident are not reserved (operator decision); such
@@ -3853,16 +3847,14 @@ impl GemmaLoadedModel {
             let mut sys = sysinfo::System::new();
             sys.refresh_memory();
             let total_physical_bytes = sys.total_memory();
-            let model_file_bytes = std::fs::metadata(model_path)
-                .with_context(|| format!("stat model file {}", model_path.display()))?
-                .len();
+            let model_body_bytes = crate::inference::gguf_storage::body_bytes(&gguf)?;
             let budget = crate::serve::forward_prefill_batched::gemma_batched_route_scratch_budget(
                 total_physical_bytes,
-                model_file_bytes,
+                model_body_bytes,
             );
             tracing::info!(
                 total_physical_bytes,
-                model_file_bytes,
+                model_body_bytes,
                 batched_route_scratch_budget_bytes = budget,
                 "Gemma batched prefill route budget fixed at load"
             );
@@ -4396,7 +4388,7 @@ impl Engine {
             };
 
         let kv_spill_active = kv_spill_descriptor.is_some();
-        let gguf = mlx_native::gguf::GgufFile::open(loaded.model_path())
+        let gguf = crate::inference::gguf_storage::open(loaded.model_path())
             .expect("re-open loaded GGUF for Engine load-info snapshot");
         let info = Arc::new(loaded.build_load_info(
             &gguf,
@@ -5022,7 +5014,7 @@ impl Engine {
             };
 
         let kv_spill_active = kv_spill_descriptor.is_some();
-        let gguf = mlx_native::gguf::GgufFile::open(loaded.model_path())
+        let gguf = crate::inference::gguf_storage::open(loaded.model_path())
             .expect("re-open loaded GGUF for SlotAware Engine load-info snapshot");
         let info = Arc::new(loaded.build_load_info(
             &gguf,

@@ -308,7 +308,7 @@ impl Qwen3VlTextLoadedModel {
         // dispatcher-level open in `LoadedModel::load`; the cost is a
         // memory-mapped header parse, small relative to the full
         // weights load below).
-        let gguf = mlx_native::gguf::GgufFile::open(model_path)
+        let gguf = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         let provenance = provenance::detect(&gguf);
 
@@ -378,13 +378,9 @@ impl Qwen3VlTextLoadedModel {
         // ---- model_id ----
         let model_id = gguf
             .metadata_string("general.name")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                model_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "qwen3vl-text-model".to_string())
-            });
+            .map(|name| crate::inference::gguf_storage::model_name(name).to_owned())
+            .or_else(|| crate::inference::gguf_storage::path_model_id(model_path))
+            .unwrap_or_else(|| "qwen3vl-text-model".to_string());
 
         // ---- Surface fields from cfg ----
         let hidden_size = model.cfg.hidden_size as usize;

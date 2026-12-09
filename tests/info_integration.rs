@@ -3,6 +3,9 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+#[path = "common/gguf_split.rs"]
+mod gguf_split;
+
 #[test]
 fn info_requires_an_explicit_local_model() {
     Command::cargo_bin("hf2q")
@@ -131,4 +134,121 @@ fn generate_kv_bits_is_a_typed_setting_not_an_environment_warning() {
         .stderr(predicate::str::contains("Model not found"))
         .stderr(predicate::str::contains("investigation-only environment variables").not())
         .stderr(predicate::str::contains("HF2Q_TQ_CODEBOOK_BITS").not());
+}
+
+fn split_info(model: &std::path::Path) -> std::process::Output {
+    let state = tempfile::tempdir().unwrap();
+    Command::cargo_bin("hf2q").unwrap()
+        .args(["--state-root", state.path().to_str().unwrap(), "info", "--model"])
+        .arg(model)
+        .output().unwrap()
+}
+
+#[test]
+fn info_reports_all_local_shards_but_never_admits_the_v41_graph() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "local-lossless");
+    let output = split_info(&paths[0]);
+    assert!(!output.status.success(), "metadata inspection is not serving qualification");
+    assert!(output.stderr.is_empty());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Model ID: local-lossless\n"), "{report}");
+    let total: u64 = paths.iter().map(|path| std::fs::metadata(path).unwrap().len()).sum();
+    assert!(report.contains(&format!("Model storage bytes: {total}\n")), "{report}");
+    // Host-page rounding belongs to body mappings, not to excluded Engram or
+    // the metadata-only first shard. There are two populated body shards.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    assert!(report.contains(&format!("Resident body bytes: {}\n", 2 * page)), "{report}");
+    assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
+    for shard in 1..=4 {
+        assert!(report.contains(&format!("Shard {shard}:")), "{report}");
+    }
+    assert!(report.contains("Engram range [") && report.contains("Body range ["), "{report}");
+    assert!(report.contains("local identity unverified-local"), "{report}");
+    assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(report.trim_end().lines().last().unwrap().starts_with(
+        "Serve support: rejected — DeepSeek V4.1 metadata/storage inspection only"
+    ), "{report}");
+}
+
+#[test]
+fn info_rejects_malformed_local_split_sets_before_storage_admission() {
+    for malformed in ["missing", "non-first", "duplicate", "mismatched"] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = gguf_split::split_set(directory.path(), "invalid");
+        let mut entry = paths[0].clone();
+        match malformed {
+            "missing" => std::fs::remove_file(&paths[2]).unwrap(),
+            "non-first" => entry = paths[1].clone(),
+            "duplicate" => gguf_split::write_file(&paths[3], Some((3, 4, 4)), &[("body.weight", 64), ("other", 32)]),
+            "mismatched" => gguf_split::write_file(&paths[2], Some((2, 5, 4)), &[("body.weight", 64)]),
+            _ => unreachable!(),
+        }
+        let output = split_info(&entry);
+        assert!(!output.status.success(), "accepted {malformed}");
+        assert!(output.stderr.is_empty());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(!report.contains("Resident body bytes:"), "{malformed}: {report}");
+        assert!(report.trim_end().lines().last().unwrap().starts_with(
+            "Serve support: rejected — GGUF header parse failed:"
+        ), "{malformed}: {report}");
+    }
+}
+
+#[test]
+fn info_reports_pinned_unsloth_shard1_metadata_with_synthetic_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = gguf_split::official_metadata_set(directory.path());
+    let output = split_info(&entry);
+    assert!(!output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Architecture: deepseek41 (DeepSeek V4.1 Flash (metadata only))"), "{report}");
+    assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
+    assert!(report.contains("Shard 1:") && report.contains("Body range ["), "{report}");
+    assert!(report.contains("inference graph is not qualified or admitted"), "{report}");
+}
+
+/// Parent stages only the pinned 5.8 MB metadata-only first member. All body
+/// members here are synthetic: this is full-header evidence, not weight proof.
+#[test]
+#[ignore = "requires parent-staged HF2Q_L2_UNSLOTH_SHARD1 metadata-only member"]
+fn info_inspects_complete_pinned_unsloth_shard1_metadata() {
+    use sha2::{Digest, Sha256};
+    let source = std::path::PathBuf::from(std::env::var_os("HF2Q_L2_UNSLOTH_SHARD1")
+        .expect("stage the pinned metadata-only Unsloth first member"));
+    assert_eq!(std::fs::metadata(&source).unwrap().len(), 5_780_589);
+    let bytes = std::fs::read(&source).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&bytes)),
+        "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f");
+    let header = mlx_native::gguf::GgufFile::from_file(std::fs::File::open(&source).unwrap()).unwrap();
+    assert_eq!(header.tensor_count(), 0);
+    assert_eq!(header.metadata_count(), 92);
+    assert_eq!(header.metadata_string("general.architecture"), Some("deepseek41"));
+    let count = header.metadata_u32("split.count").unwrap() as usize;
+    let total = header.metadata_u32("split.tensors.count").unwrap() as usize;
+    assert_eq!((count, total), (9, 1043));
+    let directory = tempfile::tempdir().unwrap();
+    let entry = gguf_split::member(directory.path(), "pinned", 1, count);
+    std::fs::write(&entry, &bytes).unwrap();
+    let names: Vec<_> = (0..total - 1).map(|i| format!("body.{i}.weight")).collect();
+    let body: Vec<_> = names.iter().map(|name| (name.as_str(), 64)).collect();
+    let engram = [(gguf_split::ENGRAM, 65_536)];
+    for index in 1..count {
+        let path = gguf_split::member(directory.path(), "pinned", index + 1, count);
+        let tensors = if index == 1 { engram.as_slice() }
+            else if index == count - 1 { body.as_slice() } else { &[] };
+        gguf_split::write_file(&path, Some((index, count, total)), tensors);
+    }
+    let output = split_info(&entry);
+    assert!(!output.status.success(), "full metadata remains no graph qualification");
+    assert!(output.stderr.is_empty());
+    let report = String::from_utf8(output.stdout).unwrap();
+    println!("{report}");
+    assert!(report.contains("1043 tensors"), "{report}");
+    assert!(report.contains("Shard 9:") && report.contains("tensor data empty"), "{report}");
+    assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
+    let resident: u64 = report.lines().find_map(|line| line.strip_prefix("Resident body bytes: "))
+        .unwrap().parse().unwrap();
+    assert!(resident > 0 && resident < bytes.len() as u64, "metadata shard is not a resident floor");
+    assert!(report.contains("inference graph is not qualified or admitted"), "{report}");
 }

@@ -796,7 +796,7 @@ impl Deepseek4LoadedModel {
         effective_context: Option<u32>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let gguf = GgufFile::open(&opts.model_path)
+        let gguf = crate::inference::gguf_storage::open(&opts.model_path)
             .map_err(|error| anyhow::anyhow!("GGUF open: {error}"))?;
         let tokenizer = if let Some(path) = opts.tokenizer_path.as_deref() {
             Tokenizer::from_file(path)
@@ -806,9 +806,7 @@ impl Deepseek4LoadedModel {
                 .context("build DeepSeek-V4 tokenizer from GGUF metadata")?
         };
         let path_model_id = || {
-            opts.model_path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
+            crate::inference::gguf_storage::path_model_id(&opts.model_path)
                 .unwrap_or_else(|| "DeepSeek-V4-Flash-0731".to_string())
         };
         let model_id = gguf
@@ -816,7 +814,7 @@ impl Deepseek4LoadedModel {
             // The accepted artifact's name is its source SHA. Prefer a
             // descriptive value or the stable GGUF stem exposed by models.
             .filter(|name| name.to_ascii_lowercase().contains("deepseek"))
-            .map(ToOwned::to_owned)
+            .map(|name| crate::inference::gguf_storage::model_name(name).to_owned())
             .unwrap_or_else(path_model_id);
         let quant_type = load_info::infer_quant_label(&gguf);
         let provenance = crate::core::provenance::detect(&gguf);

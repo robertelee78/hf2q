@@ -345,8 +345,11 @@ fn inspect_receipt(
     let quant_hint = bounded_quant_hint(&receipt.quant_selector)?;
     let (quant, selectable, unavailable_reason) = match receipt_quant {
         Some(expected) => {
-            let header = mlx_native::gguf::GgufFile::open(&canonical)
+            let header = crate::inference::gguf_storage::open(&canonical)
                 .context("cannot parse supported GGUF header")?;
+            crate::core::provenance::artifact_identity::require_file_authority(&header)?;
+            crate::inference::gguf_storage::plan(&header)
+                .context("cannot plan supported GGUF storage")?;
             let actual = header
                 .metadata_u32("general.file_type")
                 .and_then(quant_from_file_type);
@@ -447,9 +450,17 @@ fn discover_cache_model(
             );
             continue;
         }
-        let Ok(header) = mlx_native::gguf::GgufFile::open(&canonical) else {
+        let Ok(header) = crate::inference::gguf_storage::open(&canonical) else {
             continue;
         };
+        if crate::core::provenance::artifact_identity::require_file_authority(&header).is_err() {
+            push_warning(warnings, "ignored a split set without whole-set managed authority");
+            continue;
+        }
+        if crate::inference::gguf_storage::plan(&header).is_err() {
+            push_warning(warnings, "ignored a managed-cache artifact with invalid storage");
+            continue;
+        }
         if header
             .metadata_u32("general.file_type")
             .and_then(quant_from_file_type)

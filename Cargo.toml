@@ -40,6 +40,7 @@ exclude = [
     "!tests/distribution_cli.rs",
     "!tests/frictionless_cli.rs",
     "!tests/info_integration.rs",
+    "!tests/common/gguf_split.rs",
     "!tests/lcp_partial_prefill_byte_identity.rs",
     "!tests/lcp_registry_unit.rs",
     "!tests/fixtures/deepseek_v4_encoding/**",
@@ -188,7 +189,7 @@ thiserror = "2"
 # direct packed Q5_K/Q6_K embedding gathers and deterministic lowest-index
 # argmax tie handling, native BF16 GGUF/dense/expert execution, and sticky
 # expert-ID validation and optional deduplicated pool checkpoints use the
-# published mlx-native 0.27.1 contract (optional measurement observers default off;
+# published mlx-native 0.27.2 contract (optional measurement observers default off;
 # compact expert-matmul tile schedule with schedule reuse, ADR-063 Q4-GEMMA-PREFILL-MOE;
 # tile-fastest mm_id, grouped GeGLU decode and GQA vec-hybrid attention, opt-in SIMD MoE top-k;
 # row-exact few-row mat-vecs, DeepSeek rows kernels, tensor prefill flash attention,
@@ -218,7 +219,8 @@ thiserror = "2"
 # V4.1 MXFP4 experts, activation quantization, bounded Engram row decoding and
 # owning-shard GGUF sources/exclusions do not open model-family serving.
 # V4.1 vision producer/layout primitives remain separate from graph admission.
-mlx-native = "=0.27.1"
+# Retained shard clones bind runtime fingerprints to the exact loaded sources.
+mlx-native = "=0.27.2"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 # Transitive via tokenizers but we consume it directly to construct
 # the WordPiece builder's AHashMap vocab (tokenizers 0.22 requires it).

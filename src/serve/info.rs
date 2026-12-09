@@ -34,6 +34,10 @@ pub(super) struct StaticInspection {
     pub(super) family: &'static str,
     pub(super) quant: String,
     pub(super) file_bytes: u64,
+    pub(super) body_bytes: u64,
+    pub(super) engram_bytes: u64,
+    pub(super) storage_ranges: Vec<String>,
+    pub(super) storage_page_size: usize,
     pub(super) metadata_count: usize,
     pub(super) tensor_count: usize,
     pub(super) context: ResolvedContext,
@@ -113,7 +117,7 @@ fn inspect(
                 .map_err(|error| anyhow::anyhow!(error))
         })
         .transpose()?;
-    let gguf = GgufFile::open(&args.model)
+    let gguf = crate::inference::gguf_storage::open(&args.model)
         .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
     let architecture = gguf
         .metadata_string("general.architecture")
@@ -122,7 +126,7 @@ fn inspect(
         .to_owned();
     if !matches!(
         architecture.as_str(),
-        "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"
+        "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"
     ) {
         anyhow::bail!(
             "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, and deepseek4"
@@ -177,7 +181,40 @@ fn inspect(
     )
     .map_err(anyhow::Error::msg)?;
 
-    let file_bytes = validate_tensor_headers(&gguf, &args.model)?;
+    validate_tensor_headers(&gguf)?;
+    let storage = crate::inference::gguf_storage::plan(&gguf)?;
+    let file_bytes = crate::inference::gguf_storage::file_bytes(&gguf)?;
+    let body_bytes = u64::try_from(storage.storage_plan().physical_byte_len())?;
+    let engram_bytes = u64::try_from(storage.storage_plan().excluded_byte_len())?;
+    let storage_page_size = storage.assumed_page_size();
+    let mut storage_ranges = Vec::new();
+    for index in 0..gguf.shard_count() {
+        let shard = gguf.shard_info(index).expect("native shard index");
+        storage_ranges.push(if shard.tensor_data_offset >= shard.file_len {
+            format!("Shard {}: {} ({} bytes; tensor data empty)",
+                index + 1, shard.path.as_deref().unwrap_or(&args.model).display(), shard.file_len)
+        } else {
+            format!(
+                "Shard {}: {} ({} bytes; tensor data [{}, {}))",
+                index + 1, shard.path.as_deref().unwrap_or(&args.model).display(),
+                shard.file_len, shard.tensor_data_offset, shard.file_len
+            )
+        });
+        for segment in storage.segments().iter().filter(|segment| segment.shard_index() == index) {
+            storage_ranges.push(format!(
+                "  Body range [{}, {}); registered pages [{}, {}) ({} bytes)",
+                segment.file_start(), segment.file_end(),
+                segment.registered_file_start(), segment.registered_file_end(),
+                segment.root_byte_len()
+            ));
+        }
+        for tensor in storage.excluded_tensors().iter().filter(|tensor| tensor.shard_index() == index) {
+            storage_ranges.push(format!(
+                "  Engram range [{}, {}) ({} bytes; excluded from Metal)",
+                tensor.file_start(), tensor.file_end(), tensor.logical_bytes()
+            ));
+        }
+    }
 
     let mut support = scheduler_support;
     let (family, kv_bytes_per_token, kv_fixed_bytes_per_slot, vision_contract) = match architecture
@@ -259,6 +296,12 @@ fn inspect(
                 None,
             )
         }
+        "deepseek41" => {
+            support = Err(
+                "DeepSeek V4.1 metadata/storage inspection only; the deepseek41 inference graph is not qualified or admitted by this build".to_owned()
+            );
+            ("DeepSeek V4.1 Flash (metadata only)", 0, 0, None)
+        }
         "qwen3_vl" | "qwen3vl" => {
             support = Err(format!(
                     "Qwen3-VL architecture {architecture:?} is recognized, but the serve engine seam is not wired (ADR-041 iter-9b); serving would reject this model before tensor loading"
@@ -315,12 +358,8 @@ fn inspect(
         .filter(|name| {
             architecture != "deepseek4" || name.to_ascii_lowercase().contains("deepseek")
         })
-        .map(str::to_owned)
-        .or_else(|| {
-            args.model
-                .file_stem()
-                .map(|value| value.to_string_lossy().into_owned())
-        })
+        .map(|name| crate::inference::gguf_storage::model_name(name).to_owned())
+        .or_else(|| crate::inference::gguf_storage::path_model_id(&args.model))
         .unwrap_or_else(|| "unknown".to_owned());
     let quant =
         super::load_info::infer_quant_label(&gguf).unwrap_or_else(|| "unknown/mixed".to_owned());
@@ -339,6 +378,10 @@ fn inspect(
         family,
         quant,
         file_bytes,
+        body_bytes,
+        engram_bytes,
+        storage_ranges,
+        storage_page_size,
         metadata_count: gguf.metadata_count(),
         tensor_count: gguf.tensor_count(),
         context,
@@ -384,9 +427,10 @@ fn validate_projector(
     pair_guard: &crate::core::paired_artifact::PairReadGuard,
 ) -> Result<()> {
     anyhow::ensure!(path.is_file(), "mmproj GGUF not found: {}", path.display());
-    let gguf = GgufFile::open(path)
+    let gguf = crate::inference::gguf_storage::open(path)
         .map_err(|error| anyhow::anyhow!("mmproj GGUF header parse failed: {error}"))?;
-    validate_tensor_headers(&gguf, path).context("mmproj tensor directory validation failed")?;
+    crate::core::provenance::artifact_identity::validate_pair_authority(text_gguf, &gguf)?;
+    validate_tensor_headers(&gguf).context("mmproj tensor directory validation failed")?;
     let cfg = MmprojConfig::from_gguf(&gguf).context("mmproj config validation failed")?;
     let names = gguf.tensor_names();
     mmproj::validate_tensor_set(&cfg, &names).context("mmproj tensor-set validation failed")?;
@@ -421,3 +465,7 @@ fn validate_projector(
         artifact_hash.as_deref(),
     )
 }
+
+#[cfg(test)]
+#[path = "info_tests.rs"]
+mod tests;

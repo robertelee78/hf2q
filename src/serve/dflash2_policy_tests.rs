@@ -2488,11 +2488,10 @@ fn pinned_geometry_is_the_gate_artifacts() {
         let gguf = open(path.as_ref());
         let facts = TargetFacts::read(
             &gguf,
-            Path::new(path),
             EngineMode::SlotAware { max_slots: 4 },
             false,
             None,
-        );
+        ).expect("target storage plan");
         let selection = decided(&facts, &[], &Store::cached()).expect("auto");
         eprintln!(
             "[SAME_SHAPE] {path} selected={} reason={} target_source={} withheld={}",

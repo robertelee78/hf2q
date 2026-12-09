@@ -332,6 +332,7 @@ fn validate_retained_local_runtime_tensor_layout(
     retained: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<()> {
     let gguf = mlx_native::gguf::GgufFile::from_file(retained.try_clone()?)?;
+    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
     let arch = gguf.metadata_string("general.architecture").unwrap_or("");
     for name in gguf.tensor_names() {
         let info = gguf
@@ -389,6 +390,7 @@ fn verify_candidate_projector_with_progress(
         Ok(gguf) => gguf,
         Err(_) => return Ok(None),
     };
+    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
     if gguf.tensor_names().is_empty() || !retained.is_stable()? {
         return Ok(None);
     }
@@ -790,6 +792,11 @@ fn resolve_local_path_projector_required_with_expected(
             Ok(metadata) if metadata.is_file() => metadata,
             _ => continue,
         };
+        // A split projector is one candidate entered through shard 1, not a
+        // competing candidate for each physical member.
+        if crate::inference::gguf_storage::open(&candidate).is_err() {
+            continue;
+        }
         candidates.push((candidate, metadata.len()));
     }
     candidates.sort_by(|left, right| left.0.cmp(&right.0));
@@ -799,6 +806,8 @@ fn resolve_local_path_projector_required_with_expected(
             if crate::core::bounded_file::sha256_operator_path_exact(&candidate, bytes)?
                 .is_some_and(|digest| digest.eq_ignore_ascii_case(expected))
             {
+                let header = crate::inference::gguf_storage::open(&candidate)?;
+                crate::core::provenance::artifact_identity::require_file_authority(&header)?;
                 return Ok(Some(candidate));
             }
         }
@@ -840,6 +849,7 @@ fn retained_text_projector_contract(
     authority: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<(bool, Option<String>)> {
     let gguf = mlx_native::gguf::GgufFile::from_file(authority.try_clone()?)?;
+    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
     let required = text_gguf_requires_projector(&gguf);
     let expected =
         crate::core::provenance::projector_sha256(&gguf).map_err(|error| anyhow!(error))?;

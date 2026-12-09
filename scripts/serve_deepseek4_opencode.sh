@@ -191,7 +191,26 @@ if [[ -n "$RUNTIME_PIDS" ]]; then
     exit 1
 fi
 
-MODEL_BYTES=$(stat -f '%z' "$MODEL" 2>/dev/null || stat -c '%s' "$MODEL")
+# The native header-only preflight validates the entire shard set and computes
+# the body mapping plan. Never infer residency from shard 1 (often metadata
+# only), sum file sizes as RAM, or assume the Engram shard is last.
+if ! MODEL_PREFLIGHT=$("$HF2Q_BIN" info \
+    --model "$MODEL" \
+    --ctx "$CONTEXT_TOKENS" \
+    --scheduler inflight-batched \
+    --max-slots "$MAX_SLOTS" \
+    --kv-cache-budget "$KV_CACHE_BUDGET_BYTES"); then
+    printf '%s\n' "$MODEL_PREFLIGHT"
+    exit 3
+fi
+MODEL_STORAGE_BYTES=$(printf '%s\n' "$MODEL_PREFLIGHT" | awk '/^Model storage bytes: [0-9]+$/ { print $4 }')
+MODEL_BYTES=$(printf '%s\n' "$MODEL_PREFLIGHT" | awk '/^Resident body bytes: [0-9]+$/ { print $4 }')
+if ! [[ "$MODEL_STORAGE_BYTES" =~ ^[0-9]+$ && "$MODEL_BYTES" =~ ^[0-9]+$ ]]; then
+    echo "hf2q info did not return a valid native storage plan; update HF2Q_BIN" >&2
+    exit 3
+fi
+printf 'hf2q storage preflight: storage_bytes=%s resident_body_bytes=%s (Engram excluded)\n' \
+    "$MODEL_STORAGE_BYTES" "$MODEL_BYTES"
 if (( MODEL_BYTES >= LARGE_MODEL_BYTES )); then
     PAGE_BYTES=$(vm_stat | awk -F'of ' '/page size of/ {
         gsub(/[^0-9]/, "", $2); print $2; exit
@@ -245,7 +264,7 @@ if (( MODEL_BYTES >= LARGE_MODEL_BYTES )); then
         fi
     done < <(ps -axo pid=,rss=,comm=)
 
-    printf 'hf2q memory preflight: model=%.2f GiB swap_used=%.2f GiB compressor=%.2f GiB largest_process=%.2f GiB (%s pid %s, %s)\n' \
+    printf 'hf2q memory preflight: resident_body=%.2f GiB swap_used=%.2f GiB compressor=%.2f GiB largest_process=%.2f GiB (%s pid %s, %s)\n' \
         "$(awk -v bytes="$MODEL_BYTES" 'BEGIN { print bytes / 1073741824 }')" \
         "$(awk -v bytes="$SWAP_USED_BYTES" 'BEGIN { print bytes / 1073741824 }')" \
         "$(awk -v bytes="$COMPRESSOR_BYTES" 'BEGIN { print bytes / 1073741824 }')" \
@@ -275,12 +294,7 @@ if (( MODEL_BYTES >= LARGE_MODEL_BYTES )); then
 fi
 
 if (( CHECK_ONLY == 1 )); then
-    "$HF2Q_BIN" info \
-        --model "$MODEL" \
-        --ctx "$CONTEXT_TOKENS" \
-        --scheduler inflight-batched \
-        --max-slots "$MAX_SLOTS" \
-        --kv-cache-budget "$KV_CACHE_BUDGET_BYTES"
+    printf '%s\n' "$MODEL_PREFLIGHT"
     echo "hf2q DeepSeek-V4 host and static serving preflight passed; no tensor payload was loaded"
     exit 0
 fi

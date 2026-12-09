@@ -186,7 +186,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         bail!("--pairs must be at least 1");
     }
     eprintln!("[calibrate] loading {} …", cfg.model.display());
-    let gguf = mlx_native::gguf::GgufFile::open(&cfg.model)
+    let gguf = crate::inference::gguf_storage::open(&cfg.model)
         .with_context(|| format!("open {}", cfg.model.display()))?;
     // Per-family dispatch (#300): the config-only facts probe refuses
     // unsupported architectures and validates the requested site/layer

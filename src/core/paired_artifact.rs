@@ -34,6 +34,8 @@ pub(crate) enum PairArtifactError {
     Invalid(String),
     #[error("parse pair transaction journal: {0}")]
     Journal(#[from] serde_json::Error),
+    #[error(transparent)]
+    IdentityKindMismatch(#[from] crate::core::provenance::artifact_identity::IdentityKindMismatch),
 }
 
 fn io(path: &Path, source: std::io::Error) -> PairArtifactError {
@@ -561,6 +563,7 @@ impl PairReadGuard {
         projector_gguf: &GgufFile,
         projector_sha256: Option<&str>,
     ) -> Result<(), PairArtifactError> {
+        crate::core::provenance::artifact_identity::validate_pair_authority(text_gguf, projector_gguf)?;
         let text_generation = metadata_nonempty(text_gguf, KEY_PAIR_GENERATION);
         let projector_generation = metadata_nonempty(projector_gguf, KEY_PAIR_GENERATION);
         let text_schema = metadata_nonempty(text_gguf, KEY_PAIR_SCHEMA_VERSION);

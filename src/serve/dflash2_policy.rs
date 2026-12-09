@@ -232,11 +232,10 @@ impl TargetFacts {
     /// Read the facts from the GGUF header and the engine configuration.
     pub(crate) fn read(
         gguf: &GgufFile,
-        path: &Path,
         engine_mode: EngineMode,
         dwq_overlay: bool,
         requested_context: Option<crate::serve::operator_settings::RequestedContext>,
-    ) -> Self {
+    ) -> Result<Self> {
         let architecture = gguf
             .metadata_string("general.architecture")
             .unwrap_or_default()
@@ -261,7 +260,7 @@ impl TargetFacts {
         let geometry = qwen_config
             .as_ref()
             .and_then(|config| read_geometry(gguf, config));
-        Self {
+        Ok(Self {
             provenance: crate::core::provenance::detect(gguf),
             slots: match engine_mode {
                 EngineMode::SlotAware { max_slots } => Some(max_slots),
@@ -274,14 +273,14 @@ impl TargetFacts {
             )
             .ok()
             .map(|context| context.effective_tokens as usize),
-            model_file_bytes: std::fs::metadata(path).map_or(0, |metadata| metadata.len()),
+            model_file_bytes: crate::inference::gguf_storage::body_bytes(gguf)?,
             tensors,
             geometry,
             qwen_config,
             dwq_overlay,
             chunk_scan_prefill: crate::debug::INVESTIGATION_ENV.chunk_scan_prefill,
             architecture,
-        }
+        })
     }
 
     /// The target's own source identity, for the audit record.
@@ -728,7 +727,7 @@ impl Selection {
             "profile": self.profile_label(),
             "switches": switches,
             "memory": {
-                "model_file_bytes": self.commitment.model_file_bytes,
+                "model_body_bytes": self.commitment.model_file_bytes,
                 "kv_budget_bytes": self.commitment.kv_budget_bytes,
                 "drafter_bytes": self.commitment.drafter_bytes,
                 "drafter_load_peak_with_mapping_extent_bytes":
@@ -1893,16 +1892,15 @@ pub(crate) fn admission_bytes(
     path: &Path,
     config: Option<&crate::serve::multi_model::EngineConfig>,
 ) -> Option<u64> {
-    let gguf = GgufFile::open(path).ok()?;
+    let gguf = crate::inference::gguf_storage::open(path).ok()?;
     let facts = TargetFacts::read(
         &gguf,
-        path,
         config.map_or(EngineMode::SlotAware { max_slots: 4 }, |config| {
             config.engine_mode
         }),
         config.is_some_and(|config| config.dwq_overlay_path.is_some()),
         config.and_then(|config| config.requested_context),
-    );
+    ).ok()?;
     let env = route_profile::process_value;
     let host = host_routes();
     Some(
@@ -1990,15 +1988,14 @@ pub(crate) fn resolve_for_load(
     resident_bytes: u64,
 ) -> Result<Selection> {
     let facts = {
-        let gguf = GgufFile::open(path)
+        let gguf = crate::inference::gguf_storage::open(path)
             .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
         TargetFacts::read(
             &gguf,
-            path,
             config.engine_mode,
             config.dwq_overlay_path.is_some(),
             config.requested_context,
-        )
+        )?
     };
     // Asking the host here also seeds the process's host answers before any
     // prefill scope or drafter load reads them.

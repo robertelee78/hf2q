@@ -407,7 +407,7 @@ impl Qwen35LoadedModel {
         let gguf = crate::adr063_invariance::acquisition::open_model(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         #[cfg(not(test))]
-        let gguf = mlx_native::gguf::GgufFile::open(model_path)
+        let gguf = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
         let provenance = provenance::detect(&gguf);
         let expected_projector_sha256 = provenance::projector_sha256(&gguf)
@@ -656,13 +656,9 @@ impl Qwen35LoadedModel {
         // when auto_pipeline returns `repo_id: None`).
         let model_id = gguf
             .metadata_string("general.name")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                model_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "qwen35-model".to_string())
-            });
+            .map(|name| crate::inference::gguf_storage::model_name(name).to_owned())
+            .or_else(|| crate::inference::gguf_storage::path_model_id(model_path))
+            .unwrap_or_else(|| "qwen35-model".to_string());
 
         // ---- Surface fields from cfg ----
         let hidden_size = model.cfg.hidden_size as usize;

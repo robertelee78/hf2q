@@ -1,9 +1,7 @@
 //! Header-only family/context and tensor-directory validation shared by
 //! `hf2q info` and the pre-load serve path.
 
-use std::path::Path;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use mlx_native::gguf::GgufFile;
 
 use crate::inference::models::qwen35::{Qwen35Config, Qwen35LayerKind};
@@ -32,11 +30,8 @@ pub(crate) fn validate_family_context_floor(
     Ok(())
 }
 
-pub(super) fn validate_tensor_headers(gguf: &GgufFile, path: &Path) -> Result<u64> {
+pub(super) fn validate_tensor_headers(gguf: &GgufFile) -> Result<()> {
     anyhow::ensure!(gguf.tensor_count() > 0, "GGUF tensor directory is empty");
-    let file_bytes = std::fs::metadata(path)
-        .with_context(|| format!("read GGUF size for {}", path.display()))?
-        .len();
     for name in gguf.tensor_names() {
         let info = gguf
             .tensor_info(name)
@@ -49,19 +44,19 @@ pub(super) fn validate_tensor_headers(gguf: &GgufFile, path: &Path) -> Result<u6
         anyhow::ensure!(info.byte_len > 0, "tensor {name:?} has zero encoded bytes");
         let encoded_bytes = u64::try_from(info.byte_len)
             .map_err(|_| anyhow::anyhow!("tensor {name:?} byte length exceeds u64"))?;
-        let absolute_end = gguf
-            .tensor_data_offset()
+        let shard = gguf.shard_info(info.shard_index)
+            .ok_or_else(|| anyhow::anyhow!("tensor {name:?} references a missing shard"))?;
+        let absolute_end = shard.tensor_data_offset
             .checked_add(info.offset)
             .and_then(|start| start.checked_add(encoded_bytes))
             .ok_or_else(|| anyhow::anyhow!("tensor {name:?} file range overflows u64"))?;
         anyhow::ensure!(
-            absolute_end <= file_bytes,
-            "tensor {name:?} ends at byte {absolute_end}, beyond the {}-byte GGUF",
-            file_bytes
+            absolute_end <= shard.file_len,
+            "tensor {name:?} ends at byte {absolute_end}, beyond shard {} ({} bytes)",
+            info.shard_index + 1, shard.file_len
         );
-        let _parsed_type = info.ggml_type;
     }
-    Ok(file_bytes)
+    Ok(())
 }
 
 fn require_tensor(gguf: &GgufFile, name: &str) -> Result<()> {
