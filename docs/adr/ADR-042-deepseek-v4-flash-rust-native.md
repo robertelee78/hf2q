@@ -91,6 +91,12 @@ content, or structured tool-call event. Prefill completion alone is not TTFT:
 DSML text is intentionally withheld until a complete tool block can be parsed,
 so the metric includes that silent decode interval.
 
+The cached-suffix liveness probe explicitly disables thinking only for its
+long-output SSE peer. That peer must produce nonempty `delta.content` within
+the unchanged 512-token budget; a reasoning-only completion does not satisfy
+the probe. Tool-result, cancellation, recovery, and agentic reasoning requests
+retain their existing controls and bounds.
+
 Serving stays quiet at the default warning log filter. With `-v`, the native
 worker reports a content-free request identifier, cache action, prompt/cached/
 suffix counts, throttled prefill and decode progress, first semantic stream
