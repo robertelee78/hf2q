@@ -112,6 +112,23 @@ A multimodal dry run names both planned outputs but creates neither.
 
 **Decision:** Generate `rope_freqs.weight` as `[1.0]*n_rot + [1e30]*n_unrot` (matching llama.cpp's converter).
 
+### 11. Explicit DeepSeek-V4.1 MXFP8 interoperability exception
+
+ADR-066 C4 admits explicitly selected MXFP8 Engram storage only with
+`deepseek41.engram.encoding = "mxfp8_e4m3_e8m0_32"`.
+Its fork wire type 43 is one E8M0 scale followed by 32 original E4M3
+codes (33 bytes), not upstream's unscaled F8_E4M3 type 43 (32 bytes).
+hf2q's native reader and the Unsloth fork support this table layout;
+the upstream peer silently misreads it. The ordinary upstream compatibility
+claim does not apply to MXFP8-Engram artifacts.
+
+The experimental `mxfp4_moe-engram-{q8_0,q6_k,q5_k,mxfp8}` selectors pin
+the table encoding without shape fallback; bare `mxfp4_moe` retains Q8_0.
+The selected profile and table encoding are recorded in metadata and
+receipts. MXFP8 is mandatory for the separately selected full lossless
+profile, never an implicit substitute for a reduced profile's table.
+
+
 ## Results
 
 - GGUF loads in llama.cpp with correct, coherent text output

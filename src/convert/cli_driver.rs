@@ -837,8 +837,25 @@ fn run_convert_internal(
     let hparams = build_hparams(config)?;
     let (mut orch, ftype_for_metadata) = match &args.selector {
         QuantSelector::Standard(ftype) => {
-            let orch = ConvertOrchestrator::new(*ftype, arch, hparams);
+            let mut orch = ConvertOrchestrator::new(*ftype, arch, hparams);
+            if arch == ArchName::Deepseek41
+                && *ftype == crate::quantize::ggml_quants::GgufFtype::MostlyMXFP4_MOE
+                && src.tensor_metas().any(|meta| crate::convert::arch::deepseek41::is_engram_table(&meta.name))
+            {
+                orch = orch.with_engram_encoding(
+                    crate::convert::quant_selector::EngramEncoding::Q8_0,
+                );
+            }
             (orch, *ftype)
+        }
+        QuantSelector::Deepseek41Engram(encoding) => {
+            if arch != ArchName::Deepseek41 {
+                return Err(ConvertError::UnsupportedArch {
+                    arch_name: format!("--quant {} requires deepseek_v41", encoding.selector()),
+                });
+            }
+            let ftype = crate::quantize::ggml_quants::GgufFtype::MostlyMXFP4_MOE;
+            (ConvertOrchestrator::new(ftype, arch, hparams).with_engram_encoding(*encoding), ftype)
         }
         QuantSelector::Deepseek4AgenticQ2 => {
             if arch != ArchName::Deepseek4 {
@@ -1076,6 +1093,12 @@ fn run_convert_internal(
             MetaValue::String(DEEPSEEK4_AGENTIC_Q2_NAME.to_string()),
         );
     }
+    if arch == ArchName::Deepseek41 {
+        orch.add_metadata(
+            "hf2q.quantization.profile".into(),
+            MetaValue::String(args.selector.receipt_name()),
+        );
+    }
     if let Some(remote) = args.remote_source.as_ref() {
         orch.add_metadata(
             KEY_PRODUCER_VERSION.to_string(),
@@ -1219,6 +1242,7 @@ fn run_convert_internal(
     // stack.
     let mut materialized_evidence = Vec::new();
     let mut raw_mxfp4_evidence = Vec::new();
+    let mut engram_evidence = Vec::new();
     for (idx, step) in plan.steps.iter().enumerate() {
         if let (Some(source), Some(request)) = (evidence_source.as_ref(), evidence_request.as_ref())
         {
@@ -1232,6 +1256,14 @@ fn run_convert_internal(
         }
         match step {
             PlanStep::Concatenated { member_hf_names, .. } => {
+                if sw.records_engram(idx) {
+                    sw.begin_engram_chunks(idx)?;
+                    for name in member_hf_names {
+                        engram_evidence.push(sw.stream_engram_table(idx, name, src.raw_source_tensor(name)?)?);
+                    }
+                    peak_chunk_bound.observe(sw.finish_tensor_chunks(idx)?);
+                    continue;
+                }
                 sw.begin_tensor_chunks(idx)?;
                 for name in member_hf_names {
                     let raw = src.raw_source_tensor(name)?;
@@ -1393,7 +1425,7 @@ fn run_convert_internal(
                 "prepare stored conversion receipt failed: {error}"
             )))
         })?;
-    let (prepared_tensor_receipt, sealed_raw_output) = if raw_mxfp4_evidence.is_empty() {
+    let (prepared_tensor_receipt, sealed_raw_output) = if raw_mxfp4_evidence.is_empty() && engram_evidence.is_empty() {
         (prepared_tensor_receipt, None)
     } else {
         if prepared_tensor_receipt.is_some() {
@@ -1403,6 +1435,7 @@ fn run_convert_internal(
         }
         let (prepared, sealed) = crate::convert::tensor_lineage::prepare_raw_mxfp4_receipt(
             &args.output, temporary_output.as_file(), &raw_mxfp4_evidence,
+            &engram_evidence, &args.selector.receipt_name(),
             args.remote_source.as_ref(),
         ).map_err(|error| ConvertError::Source(SourceError::Safetensors(
             format!("prepare raw MXFP4 tensor receipt failed: {error}")
@@ -1432,7 +1465,7 @@ fn run_convert_internal(
             )
         })
         .transpose()?;
-    if args.no_clobber || !raw_mxfp4_evidence.is_empty() {
+    if args.no_clobber || !raw_mxfp4_evidence.is_empty() || !engram_evidence.is_empty() {
         if args.no_clobber {
             ensure_conversion_destinations_absent(&args.output)?;
         }

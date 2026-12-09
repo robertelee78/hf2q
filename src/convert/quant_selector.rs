@@ -30,6 +30,47 @@ use std::path::PathBuf;
 use crate::quantize::ggml_quants::apex::{ApexTier, SUPPORTED_APEX_TIERS};
 use crate::quantize::ggml_quants::{GgufFtype, DEEPSEEK4_AGENTIC_Q2_NAME};
 
+/// Explicit Engram storage selection. MXFP8 preserves original source bytes;
+/// it is not a float quantizer or a declaration of whole-model losslessness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(non_camel_case_types)]
+pub enum EngramEncoding {
+    Q8_0,
+    Q6_K,
+    Q5_K,
+    Mxfp8,
+}
+
+impl EngramEncoding {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "q8_0",
+            Self::Q6_K => "q6_k",
+            Self::Q5_K => "q5_k",
+            Self::Mxfp8 => "mxfp8_e4m3_e8m0_32",
+        }
+    }
+
+    pub const fn ggml_type(self) -> crate::quantize::ggml_quants::GgmlType {
+        use crate::quantize::ggml_quants::GgmlType;
+        match self {
+            Self::Q8_0 => GgmlType::Q8_0,
+            Self::Q6_K => GgmlType::Q6_K,
+            Self::Q5_K => GgmlType::Q5_K,
+            Self::Mxfp8 => GgmlType::MXFP8,
+        }
+    }
+
+    pub const fn selector(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "mxfp4_moe-engram-q8_0",
+            Self::Q6_K => "mxfp4_moe-engram-q6_k",
+            Self::Q5_K => "mxfp4_moe-engram-q5_k",
+            Self::Mxfp8 => "mxfp4_moe-engram-mxfp8",
+        }
+    }
+}
+
 /// One resolved `--quant <name>` selector.
 ///
 /// The CLI layer parses the operator-supplied string into this enum via
@@ -45,6 +86,8 @@ pub enum QuantSelector {
     /// DeepSeek-V4 agent profile: a standard Q2_K expert body with Q3_K
     /// down projections and Q8_0 context-discrimination tensors.
     Deepseek4AgenticQ2,
+    /// Original MXFP4 expert body, with explicitly chosen Engram storage.
+    Deepseek41Engram(EngramEncoding),
     /// Apex algorithmic tier. The driver builds an `ApexPolicy { tier,
     /// n_layers, n_expert }` from the source model's `config.json`.
     /// `general.file_type` carries the closest standard GgufFtype
@@ -151,6 +194,10 @@ impl QuantSelector {
         "apex-i-compact",
         "apex-mini",
         DEEPSEEK4_AGENTIC_Q2_NAME,
+        "mxfp4_moe-engram-q8_0",
+        "mxfp4_moe-engram-q6_k",
+        "mxfp4_moe-engram-q5_k",
+        "mxfp4_moe-engram-mxfp8",
     ];
 
     /// Canonical spelling persisted in conversion receipts.
@@ -158,6 +205,7 @@ impl QuantSelector {
         match self {
             QuantSelector::Standard(ftype) => ftype.name().to_string(),
             QuantSelector::Deepseek4AgenticQ2 => DEEPSEEK4_AGENTIC_Q2_NAME.to_string(),
+            QuantSelector::Deepseek41Engram(encoding) => encoding.selector().into(),
             QuantSelector::Apex(tier) => format!("apex-{}", tier.cli_name()),
             QuantSelector::ApexCustom(path) => format!("apex-custom:{}", path.display()),
         }
@@ -175,6 +223,14 @@ impl QuantSelector {
     /// Per [[feedback-no-backwards-compat-2026-05-18]]: no compat aliases
     /// for legacy `--quant` values.
     pub fn from_name(s: &str) -> Result<Self, QuantSelectorError> {
+        for encoding in [
+            EngramEncoding::Q8_0, EngramEncoding::Q6_K,
+            EngramEncoding::Q5_K, EngramEncoding::Mxfp8,
+        ] {
+            if s == encoding.selector() {
+                return Ok(Self::Deepseek41Engram(encoding));
+            }
+        }
         if s == DEEPSEEK4_AGENTIC_Q2_NAME {
             return Ok(QuantSelector::Deepseek4AgenticQ2);
         }

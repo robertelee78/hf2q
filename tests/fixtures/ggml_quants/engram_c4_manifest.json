@@ -1,0 +1,30 @@
+{
+  "schema": "hf2q-engram-c4-fixtures-v1",
+  "peer_pin": "74bca3950054eed1795f525cb9cf06bfe796492d",
+  "peer_archive_sha256": "45adef6b27c4c4b4691e456810554fbb6914555fed13047e4df3e55d011e2ff0",
+  "license": "MIT",
+  "n_per_row": 256,
+  "source_layers_and_rows": [[0, 3], [1, 5]],
+  "source_specification": "local i=row*256+column; code=(i*37+layer*53)%254, increment if >=127; scale=120+((floor(i/32)*5+layer*3)%15)",
+  "source_codes_sha256": "5415f49a4022338c637a0ffd761292f14fa473c792499ed72864f1920b31aaf1",
+  "source_scales_sha256": "6bf71cd3032aa43d4f0ae2fe7566a4e26bfdb9c846d29344355ba797d2933dc8",
+  "generator": "scripts/ggml_quants_harness/gen.c",
+  "generator_source_sha256": "69a7bfe9d6b53930c82bd8eca816b3de8cb84bbab0d9dcb689260304c589cb4c",
+  "generator_binary_sha256": "c217e9e58c5bf71134f1d264d04b9d56bc438e5cc26dca4ae6667ec0b5c3e3ba",
+  "generator_arguments": "<q8_0|q6_k|q5_k> 256 8 engram-c4 none engram_c4_input.bin engram_c4_<type>_expected.bin",
+  "generator_flags": ["-O2", "-std=c11", "-Wall", "-Wextra"],
+  "reference_libraries_sha256": {
+    "libggml.dylib": "edb5036b2ffebf655f60527df967521bedbb09dc7247ae37eda7b142e2f9f8d5",
+    "libggml-cpu.dylib": "a4f6669a6d69dc44957a4e51d6762f6f18b78dd56ca96eaf120b179a6edbdeb6",
+    "libggml-base.dylib": "b8c67e5a3081cf15589649828a307e00a3ab84529f87844ff2db7f20a16e7309"
+  },
+  "mxfp8_oracle": "Independent normative Python interleave: each original E8M0 byte followed by its 32 original E4M3 codes, layer 0 then layer 1. No decoding or requantization.",
+  "independent_c_and_python_decoded_input_identical": true,
+  "fixtures": {
+    "engram_c4_input.bin": {"bytes": 8192, "sha256": "6e1b25ea1234b5313ac2665680bc1e8a4fd1f4283230a143abb64e540596fc00"},
+    "engram_c4_q8_0_expected.bin": {"bytes": 2176, "sha256": "2dac4ac088ba98885eadfe92a8fe0365fe73d3229f2d7e7ac1af0349b910ac35"},
+    "engram_c4_q6_k_expected.bin": {"bytes": 1680, "sha256": "77d153a5d0651341e3e4649c0705db93b35be754d81a6b6c6dcee98d48e0f566"},
+    "engram_c4_q5_k_expected.bin": {"bytes": 1408, "sha256": "af6ab6c79f7ba6eacd30fa4e1fe5d77f81ff73a2209c266466da6a1b41e4f31d"},
+    "engram_c4_mxfp8_expected.bin": {"bytes": 2112, "sha256": "ca9a05eb07fda385e6c675a4630f3a9ab39cf2be063b3c2927de28f8921ba39b"}
+  }
+}

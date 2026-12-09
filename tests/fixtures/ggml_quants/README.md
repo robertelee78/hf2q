@@ -58,3 +58,19 @@ static uint32_t mulberry32_step(uint32_t *state) {
     return t ^ (t >> 14);
 }
 ```
+
+## ADR-066 C4 Engram rows
+
+`engram_c4_manifest.json` binds eight 256-wide original FP8/E8M0 rows,
+configured as layer 0 (three rows) then layer 1 (five rows). Their source
+codes/scales are specified independently of hf2q; C and Python independently
+decode the same F32 input. The pinned ggml `ggml_quantize_chunk` produces the
+Q8_0/Q6_K/Q5_K expected bytes. MXFP8 expected bytes are an independent
+normative interleave of original codes/scales, with no float encoder.
+
+The existing `gen.c` accepts `engram-c4` instead of a numeric input seed:
+`gen <type> 256 8 engram-c4 none engram_c4_input.bin engram_c4_<type>_expected.bin`.
+The manifest records frozen input/output, generator and reference-library
+hashes. The conversion tests consume those bytes; hf2q output never
+regenerates expectations.
+

@@ -55,6 +55,8 @@ use crate::quantize::ggml_quants::{
 
 mod raw_mxfp4;
 pub(crate) use raw_mxfp4::RawMxfp4ExpertEvidence;
+mod engram;
+pub(crate) use engram::EngramTableEvidence;
 
 /// Errors raised by [`ConvertOrchestrator::plan_tensors`] /
 /// [`ConvertOrchestrator::begin_write`] /
@@ -358,6 +360,7 @@ pub struct ConvertOrchestrator {
     /// Mutually exclusive with `apex_policy`; its base policy is standard
     /// `MostlyQ2_K`, so expert down projections receive Q3_K.
     deepseek4_agentic_q2: bool,
+    engram_encoding: Option<crate::convert::quant_selector::EngramEncoding>,
     metadata: Vec<(String, MetaValue)>,
     /// Populated by `plan_tensors`. Empty before planning, in plan order
     /// during/after planning. Drained slot-by-slot during streaming.
@@ -386,6 +389,7 @@ impl ConvertOrchestrator {
             hparams,
             apex_policy: None,
             deepseek4_agentic_q2: false,
+            engram_encoding: None,
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
@@ -414,6 +418,7 @@ impl ConvertOrchestrator {
             hparams,
             apex_policy: Some(apex_policy),
             deepseek4_agentic_q2: false,
+            engram_encoding: None,
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
@@ -435,6 +440,7 @@ impl ConvertOrchestrator {
             hparams,
             apex_policy: None,
             deepseek4_agentic_q2: true,
+            engram_encoding: None,
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
@@ -455,6 +461,15 @@ impl ConvertOrchestrator {
     /// `[[project-adr033-p4b-unimplemented-2026-05-22]]`.
     pub fn with_imatrix(mut self, imatrix: Option<crate::quantize::imatrix::ImatrixData>) -> Self {
         self.imatrix = imatrix;
+        self
+    }
+
+    /// Explicit storage pin: no shape fallback or profile substitution.
+    pub fn with_engram_encoding(
+        mut self,
+        encoding: crate::convert::quant_selector::EngramEncoding,
+    ) -> Self {
+        self.engram_encoding = Some(encoding);
         self
     }
 
@@ -613,7 +628,24 @@ impl ConvertOrchestrator {
                     e.name, e.source_dtype
                 )));
             }
-            let ggml_type = if matches!(e.source_dtype, SourceDtype::I32 | SourceDtype::I64) {
+            let ggml_type = if self.arch == ArchName::Deepseek41
+                && e.name == "per_layer_token_embd.weight"
+                && self.engram_encoding.is_some()
+            {
+                let encoding = self.engram_encoding.expect("explicit encoding");
+                let ty = encoding.ggml_type();
+                if e.shape.len() != 2 || n_per_row % ty.block_size() != 0 {
+                    return Err(QuantizeError::NotBlockAligned {
+                        ggml_type: ty, n_per_row, block_size: ty.block_size(),
+                    }.into());
+                }
+                if ty == GgmlType::MXFP8 && e.source_dtype != SourceDtype::Fp8E4M3 {
+                    return Err(crate::convert::source_reader::SourceError::InvalidDeepseek41(
+                        "MXFP8 Engram output requires original FP8 E4M3/E8M0 source".into(),
+                    ).into());
+                }
+                ty
+            } else if matches!(e.source_dtype, SourceDtype::I32 | SourceDtype::I64) {
                 // Hash routing is a lookup table, not a float weight.
                 GgmlType::I32
             } else if self.ftype == GgufFtype::AllF32 && self.apex_policy.is_none() {
@@ -701,6 +733,13 @@ impl ConvertOrchestrator {
                 raw_mxfp4: ggml_type == GgmlType::MXFP4,
             });
         }
+        if self.engram_encoding.is_some()
+            && !entries.iter().any(|entry| entry.name == "per_layer_token_embd.weight")
+        {
+            return Err(crate::convert::source_reader::SourceError::InvalidDeepseek41(
+                "explicit Engram selector requires configured source tables".into(),
+            ).into());
+        }
 
         // Every orig_idx in 0..entries.len() appears in canonical_order
         // exactly once (it's a permutation), so every slot is Some.
@@ -708,6 +747,17 @@ impl ConvertOrchestrator {
             .into_iter()
             .map(|p| p.expect("permutation covers all indices"))
             .collect();
+        if let Some(table) = self.planned.iter().find(|entry|
+            entry.name == "per_layer_token_embd.weight"
+                && matches!(entry.ggml_type, GgmlType::MXFP8 | GgmlType::Q8_0 | GgmlType::Q6_K | GgmlType::Q5_K))
+        {
+            let encoding = if table.ggml_type == GgmlType::MXFP8 {
+                "mxfp8_e4m3_e8m0_32"
+            } else {
+                table.ggml_type.name()
+            };
+            self.metadata.push(("deepseek41.engram.encoding".into(), MetaValue::String(encoding.into())));
+        }
         Ok(())
     }
 
@@ -1150,9 +1200,10 @@ impl<W: Write + Seek> StreamingWriter<W> {
         }
 
         let p = &self.planned[tensor_idx];
-        if p.raw_mxfp4 != raw_mxfp4 || (raw_mxfp4 && self.completed_tensor_evidence.is_some()) {
+        let raw_payload = p.raw_mxfp4 || p.ggml_type == GgmlType::MXFP8;
+        if raw_payload != raw_mxfp4 || (raw_payload && self.completed_tensor_evidence.is_some()) {
             return Err(OrchestratorError::StreamProtocol(format!(
-                "tensor `{}`: raw MXFP4 and F32 evidence/stream lanes cannot be mixed", p.name
+                "tensor `{}`: original-byte and F32 evidence/stream lanes cannot be mixed", p.name
             )));
         }
         let quantized = !raw_mxfp4 && !matches!(

@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 #[path = "deepseek41_mxfp4_tests.rs"]
 mod mxfp4_tests;
+#[path = "deepseek41_engram_tests.rs"]
+mod engram_tests;
 
 fn fixture_config() -> Value {
     let mut config: Value = serde_json::from_str(include_str!(

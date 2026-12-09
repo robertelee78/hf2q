@@ -577,7 +577,7 @@ fn raw_mxfp4_stored_byte_corruption_cannot_mint_a_replacement_proof() {
         .map(|stored| stored.original)
         .collect();
     assert!(crate::convert::tensor_lineage::prepare_raw_mxfp4_receipt(
-        &output, &file, &original, None,
+        &output, &file, &original, &[], "mxfp4_moe", None,
     )
     .is_err());
     assert_eq!(std::fs::read(proof).unwrap(), previous_proof);
