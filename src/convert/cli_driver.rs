@@ -8,11 +8,9 @@
 //! First operator-facing entry point for the ADR-033 convert pipeline.
 //! Composes [`HfModelSource::open`] → per-arch `map_tensor_name` +
 //! `build_metadata` → [`ConvertOrchestrator`] into a single end-to-end
-//! run. Streaming throughout: the source reader mmaps each safetensors
-//! shard and yields F32 tensors lazily; the orchestrator quantizes +
-//! writes one tensor at a time. Per ADR-033 §"Open Issues / Real-Model
-//! Findings" 2026-05-18, this fixed the 4× SIGKILL-137 on a 26B-param
-//! real-model convert.
+//! run. Streaming throughout: source descriptors retain no payload mappings;
+//! float tensors decode lazily, while original MXFP4 experts pass through
+//! bounded raw byte chunks without a floating-point intermediate.
 //!
 //! Per ADR-033 §P0-§P3: this driver does NOT introduce any new
 //! quantization or write logic — every byte emitted comes from the
@@ -736,14 +734,16 @@ fn run_convert_internal(
                 excluded_dspark_count,
                 excluded_vision_count,
                 peak,
+                None,
             )?;
             if args.no_clobber {
                 ensure_conversion_destinations_absent(&args.output)?;
-                publish_fresh_conversion_transaction(
+                publish_conversion_transaction(
                     temporary_output,
                     &args.output,
                     Some(prepared),
                     None,
+                    true,
                 )?;
             } else {
                 clear_stale_conversion_receipts_before_replacement(&args.output)?;
@@ -1218,6 +1218,7 @@ fn run_convert_internal(
     // tensor is opened, so 256-expert models never allocate the 3-D F32
     // stack.
     let mut materialized_evidence = Vec::new();
+    let mut raw_mxfp4_evidence = Vec::new();
     for (idx, step) in plan.steps.iter().enumerate() {
         if let (Some(source), Some(request)) = (evidence_source.as_ref(), evidence_request.as_ref())
         {
@@ -1252,6 +1253,20 @@ fn run_convert_internal(
                 per_expert_py_shape,
                 ..
             } => {
+                if sw.uses_raw_mxfp4(idx) {
+                    sw.begin_mxfp4_chunks(idx)?;
+                    for name in member_hf_names {
+                        let raw = src.raw_source_tensor(name)?;
+                        if raw.logical_shape != per_expert_py_shape {
+                            return Err(ConvertError::Source(SourceError::Safetensors(
+                                format!("{name}: raw expert shape differs from conversion plan")
+                            )));
+                        }
+                        raw_mxfp4_evidence.push(sw.stream_mxfp4_expert(idx, name, raw)?);
+                    }
+                    peak_chunk_bound.observe(sw.finish_tensor_chunks(idx)?);
+                    continue;
+                }
                 let per_expert_elems = per_expert_py_shape.iter().try_fold(
                     1usize,
                     |n, &d| n.checked_mul(d),
@@ -1369,6 +1384,31 @@ fn run_convert_internal(
             })?,
         );
     }
+    let prepared_tensor_receipt = verified_conversion
+        .as_ref()
+        .map(|verified| prepare_tensor_conversion_receipt(&args.output, verified))
+        .transpose()
+        .map_err(|error| {
+            ConvertError::Source(SourceError::Safetensors(format!(
+                "prepare stored conversion receipt failed: {error}"
+            )))
+        })?;
+    let (prepared_tensor_receipt, sealed_raw_output) = if raw_mxfp4_evidence.is_empty() {
+        (prepared_tensor_receipt, None)
+    } else {
+        if prepared_tensor_receipt.is_some() {
+            return Err(ConvertError::Source(SourceError::Safetensors(
+                "raw MXFP4 and dense-Qwen tensor evidence scopes cannot be combined".into(),
+            )));
+        }
+        let (prepared, sealed) = crate::convert::tensor_lineage::prepare_raw_mxfp4_receipt(
+            &args.output, temporary_output.as_file(), &raw_mxfp4_evidence,
+            args.remote_source.as_ref(),
+        ).map_err(|error| ConvertError::Source(SourceError::Safetensors(
+            format!("prepare raw MXFP4 tensor receipt failed: {error}")
+        )))?;
+        (Some(prepared), Some(sealed))
+    };
     let prepared_receipt = args
         .remote_source
         .as_ref()
@@ -1388,25 +1428,20 @@ fn run_convert_internal(
                 excluded_dspark_count,
                 excluded_vision_count,
                 peak_chunk_bound,
+                sealed_raw_output.as_ref(),
             )
         })
         .transpose()?;
-    let prepared_tensor_receipt = verified_conversion
-        .as_ref()
-        .map(|verified| prepare_tensor_conversion_receipt(&args.output, verified))
-        .transpose()
-        .map_err(|error| {
-            ConvertError::Source(SourceError::Safetensors(format!(
-                "prepare stored conversion receipt failed: {error}"
-            )))
-        })?;
-    if args.no_clobber {
-        ensure_conversion_destinations_absent(&args.output)?;
-        publish_fresh_conversion_transaction(
+    if args.no_clobber || !raw_mxfp4_evidence.is_empty() {
+        if args.no_clobber {
+            ensure_conversion_destinations_absent(&args.output)?;
+        }
+        publish_conversion_transaction(
             temporary_output,
             &args.output,
             prepared_receipt,
             prepared_tensor_receipt,
+            args.no_clobber,
         )?;
         if let Some(catalog) = stored_catalog.as_ref() {
             if let Err(error) = verify_promoted_stored_catalog(&args.output, catalog) {
@@ -1485,11 +1520,12 @@ fn ensure_conversion_destinations_absent(output: &Path) -> Result<(), ConvertErr
     Ok(())
 }
 
-fn publish_fresh_conversion_transaction(
+fn publish_conversion_transaction(
     temporary_output: tempfile::NamedTempFile,
     output: &Path,
     success_receipt: Option<crate::convert::receipt::PreparedSuccessReceipt>,
     tensor_receipt: Option<crate::convert::tensor_lineage::PreparedTensorConversionReceipt>,
+    no_clobber: bool,
 ) -> Result<(), ConvertError> {
     let workspace = PairWorkspace::create(output).map_err(|error| ConvertError::Pair {
         detail: format!("create conversion publication transaction: {error}"),
@@ -1503,10 +1539,6 @@ fn publish_fresh_conversion_transaction(
         let mut destinations = Vec::new();
         if let Some(receipt) = success_receipt {
             stage_success_receipt(receipt, &workspace.staged_path(PairMemberRole::TextReceipt))?;
-            destinations.push((
-                PairMemberRole::TextReceipt,
-                crate::convert::receipt::receipt_path(output),
-            ));
         }
         if let Some(receipt) = tensor_receipt {
             stage_tensor_conversion_receipt(
@@ -1518,14 +1550,18 @@ fn publish_fresh_conversion_transaction(
                     "stage stored conversion receipt failed: {error}"
                 )))
             })?;
-            destinations.push((
-                PairMemberRole::TextTensorReceipt,
-                crate::convert::tensor_lineage::tensor_conversion_receipt_path(output),
-            ));
         }
+        // Missing optional staged members are transactional removals of stale
+        // proofs. The text artifact remains the final commit marker.
+        destinations.push((PairMemberRole::TextReceipt, crate::convert::receipt::receipt_path(output)));
+        destinations.push((PairMemberRole::TextTensorReceipt, crate::convert::tensor_lineage::tensor_conversion_receipt_path(output)));
         destinations.push((PairMemberRole::Text, output.to_path_buf()));
-        workspace
-            .publish_no_clobber(&destinations)
+        let publish = if no_clobber {
+            workspace.publish_no_clobber(&destinations)
+        } else {
+            workspace.publish(&destinations)
+        };
+        publish
             .map_err(|error| ConvertError::Pair {
                 detail: format!("publish conversion transaction: {error}"),
             })

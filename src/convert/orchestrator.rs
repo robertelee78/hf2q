@@ -53,6 +53,9 @@ use crate::quantize::ggml_quants::{
     Deepseek4AgenticQ2Policy, GgmlType, GgufFtype, QuantizeError, SourceDtype, TensorRef,
 };
 
+mod raw_mxfp4;
+pub(crate) use raw_mxfp4::RawMxfp4ExpertEvidence;
+
 /// Errors raised by [`ConvertOrchestrator::plan_tensors`] /
 /// [`ConvertOrchestrator::begin_write`] /
 /// [`StreamingWriter::stream_tensor`] / [`StreamingWriter::finalize`].
@@ -74,6 +77,7 @@ pub enum OrchestratorError {
     /// Underlying `GgufWriter` failure (I/O, payload-size mismatch,
     /// duplicate / missing tensor payload). Propagated unmodified.
     Writer(WriterError),
+    Source(crate::convert::source_reader::SourceError),
 
     /// Caller violated the streaming protocol — e.g. called
     /// `stream_tensor` with an out-of-bounds plan index, or in the
@@ -97,6 +101,7 @@ impl std::fmt::Display for OrchestratorError {
             OrchestratorError::Quantize(e) => write!(f, "convert/quantize: {e}"),
             OrchestratorError::Apex(e) => write!(f, "convert/apex: {e}"),
             OrchestratorError::Writer(e) => write!(f, "convert/writer: {e}"),
+            OrchestratorError::Source(e) => write!(f, "convert/source: {e}"),
             OrchestratorError::StreamProtocol(s) => write!(f, "convert/stream-protocol: {s}"),
             OrchestratorError::Imatrix(e) => write!(f, "convert/imatrix: {e}"),
         }
@@ -109,6 +114,7 @@ impl std::error::Error for OrchestratorError {
             OrchestratorError::Quantize(e) => Some(e),
             OrchestratorError::Apex(e) => Some(e),
             OrchestratorError::Writer(e) => Some(e),
+            OrchestratorError::Source(e) => Some(e),
             OrchestratorError::StreamProtocol(_) => None,
             OrchestratorError::Imatrix(e) => Some(e),
         }
@@ -136,6 +142,12 @@ impl From<ApexError> for OrchestratorError {
 impl From<WriterError> for OrchestratorError {
     fn from(e: WriterError) -> Self {
         OrchestratorError::Writer(e)
+    }
+}
+
+impl From<crate::convert::source_reader::SourceError> for OrchestratorError {
+    fn from(error: crate::convert::source_reader::SourceError) -> Self {
+        Self::Source(error)
     }
 }
 
@@ -172,6 +184,8 @@ struct PlannedTensor {
     n_per_row: usize,
     /// V4.1 bypasses the legacy F16 intermediate before quantization.
     f32_intermediate: bool,
+    /// Only original packed sources may use the MXFP4 raw lane.
+    raw_mxfp4: bool,
 }
 
 fn encode_planned_tensor_payload(
@@ -588,6 +602,17 @@ impl ConvertOrchestrator {
                 && (e.name.contains("ffn_gate_inp.weight")
                     || e.name.contains("ffn_gate_inp_shexp.weight"));
 
+            if self.ftype == GgufFtype::MostlyMXFP4_MOE
+                && self.apex_policy.is_none()
+                && e.name.ends_with("_exps.weight")
+                && e.shape.len() == 3 && e.shape[2] > 1
+                && e.source_dtype != SourceDtype::Mxfp4E2M1
+            {
+                return Err(OrchestratorError::StreamProtocol(format!(
+                    "tensor `{}`: MXFP4 routed experts require original packed E2M1/E8M0, not {:?}",
+                    e.name, e.source_dtype
+                )));
+            }
             let ggml_type = if matches!(e.source_dtype, SourceDtype::I32 | SourceDtype::I64) {
                 // Hash routing is a lookup table, not a float weight.
                 GgmlType::I32
@@ -659,6 +684,12 @@ impl ConvertOrchestrator {
                     }
                 }
             };
+            if ggml_type == GgmlType::MXFP4 && e.source_dtype != SourceDtype::Mxfp4E2M1 {
+                return Err(OrchestratorError::StreamProtocol(format!(
+                    "tensor `{}`: MXFP4 output requires original packed E2M1/E8M0 source; float MXFP4 encoding is unsupported",
+                    e.name
+                )));
+            }
 
             planned[orig_idx] = Some(PlannedTensor {
                 name: e.name.clone(),
@@ -667,6 +698,7 @@ impl ConvertOrchestrator {
                 expected_numel,
                 n_per_row,
                 f32_intermediate: self.arch == ArchName::Deepseek41,
+                raw_mxfp4: ggml_type == GgmlType::MXFP4,
             });
         }
 
@@ -953,6 +985,7 @@ struct ActiveTensorChunks {
     max_f16_roundtrip_f32_bytes: usize,
     max_quantized_payload_bytes: usize,
     max_working_vec_bytes: usize,
+    raw_mxfp4: bool,
     converted_f32_bytes_hasher: Option<Sha256>,
     converted_logical_f32_hasher: Option<LogicalF32Hasher>,
     f16_roundtrip_f32_bytes_hasher: Option<Sha256>,
@@ -1076,6 +1109,10 @@ impl<W: Write + Seek> StreamingWriter<W> {
         self.planned.len()
     }
 
+    pub(crate) fn uses_raw_mxfp4(&self, tensor_idx: usize) -> bool {
+        self.planned[tensor_idx].raw_mxfp4
+    }
+
     fn validate_next_tensor(
         &self,
         tensor_idx: usize,
@@ -1100,6 +1137,10 @@ impl<W: Write + Seek> StreamingWriter<W> {
     /// At most one tensor may be active and tensors remain strictly in
     /// plan order.
     pub fn begin_tensor_chunks(&mut self, tensor_idx: usize) -> Result<(), OrchestratorError> {
+        self.begin_chunks(tensor_idx, false)
+    }
+
+    fn begin_chunks(&mut self, tensor_idx: usize, raw_mxfp4: bool) -> Result<(), OrchestratorError> {
         self.validate_next_tensor(tensor_idx, "begin_tensor_chunks")?;
         if let Some(active) = self.active_chunks.as_ref() {
             return Err(OrchestratorError::StreamProtocol(format!(
@@ -1109,7 +1150,12 @@ impl<W: Write + Seek> StreamingWriter<W> {
         }
 
         let p = &self.planned[tensor_idx];
-        let quantized = !matches!(
+        if p.raw_mxfp4 != raw_mxfp4 || (raw_mxfp4 && self.completed_tensor_evidence.is_some()) {
+            return Err(OrchestratorError::StreamProtocol(format!(
+                "tensor `{}`: raw MXFP4 and F32 evidence/stream lanes cannot be mixed", p.name
+            )));
+        }
+        let quantized = !raw_mxfp4 && !matches!(
             p.ggml_type,
             GgmlType::F16 | GgmlType::BF16 | GgmlType::F32 | GgmlType::I32
         );
@@ -1168,6 +1214,7 @@ impl<W: Write + Seek> StreamingWriter<W> {
             max_f16_roundtrip_f32_bytes: 0,
             max_quantized_payload_bytes: 0,
             max_working_vec_bytes: 0,
+            raw_mxfp4,
             converted_f32_bytes_hasher: capture_evidence.then(Sha256::new),
             converted_logical_f32_hasher,
             f16_roundtrip_f32_bytes_hasher: (quantized && capture_evidence).then(Sha256::new),
@@ -1197,6 +1244,11 @@ impl<W: Write + Seek> StreamingWriter<W> {
                 "stream_tensor_chunk: tensor {tensor_idx} does not match active tensor {}",
                 active.tensor_idx
             )));
+        }
+        if active.raw_mxfp4 {
+            return Err(OrchestratorError::StreamProtocol(
+                "F32 chunks cannot enter the raw MXFP4 lane".into(),
+            ));
         }
         if data.is_empty() {
             return Err(OrchestratorError::StreamProtocol(format!(

@@ -2,8 +2,8 @@
 //!
 //! Each source byte stores two E2M1 values (low nibble first), while
 //! one unsigned E8M0 exponent byte scales every 32 logical values.
-//! Conversion expands this source representation to F32 in-process;
-//! the selected GGUF quantizer then owns the destination encoding.
+//! Explicit non-MXFP4 destinations decode these values to F32. The raw
+//! conversion lane instead repacks nibbles without changing codes or scales.
 
 use std::fmt;
 
@@ -33,6 +33,8 @@ pub enum Mxfp4Error {
         expected: usize,
         got: usize,
     },
+    ShapeOverflow,
+    NonFiniteScale { block_index: usize },
 }
 
 impl fmt::Display for Mxfp4Error {
@@ -56,6 +58,8 @@ impl fmt::Display for Mxfp4Error {
             Self::ScaleLengthMismatch { expected, got } => {
                 write!(f, "mxfp4/scale: expected {expected} E8M0 bytes, got {got}")
             }
+            Self::ShapeOverflow => write!(f, "mxfp4/shape: element count overflow"),
+            Self::NonFiniteScale { block_index } => write!(f, "mxfp4/scale: reserved E8M0 0xff at block {block_index}"),
         }
     }
 }
@@ -68,6 +72,60 @@ impl std::error::Error for Mxfp4Error {}
 #[inline]
 pub fn decode_e8m0(bits: u8) -> f32 {
     (bits as f32 - 127.0).exp2()
+}
+
+/// Validate the logical source geometry without reading tensor payloads.
+pub(crate) fn validate_layout(
+    logical_shape: &[usize], payload_len: usize, scale_shape: &[usize], scale_len: usize,
+) -> Result<usize, Mxfp4Error> {
+    if logical_shape.len() != 2 || logical_shape.contains(&0) {
+        return Err(Mxfp4Error::InvalidShape { shape: logical_shape.to_vec() });
+    }
+    let cols = logical_shape[1];
+    if cols % 32 != 0 {
+        return Err(Mxfp4Error::LogicalRowNotBlockAligned { logical_cols: cols });
+    }
+    let elements = logical_shape[0].checked_mul(cols).ok_or(Mxfp4Error::ShapeOverflow)?;
+    if payload_len != elements / 2 {
+        return Err(Mxfp4Error::PayloadLengthMismatch { expected: elements / 2, got: payload_len });
+    }
+    let expected_shape = vec![logical_shape[0], cols / 32];
+    if scale_shape != expected_shape {
+        return Err(Mxfp4Error::ScaleShapeMismatch { expected: expected_shape, got: scale_shape.to_vec() });
+    }
+    if scale_len != elements / 32 {
+        return Err(Mxfp4Error::ScaleLengthMismatch { expected: elements / 32, got: scale_len });
+    }
+    Ok(elements)
+}
+
+/// Repack source low-even/high-odd nibbles to GGML's low-first-half,
+/// high-second-half layout. No floating-point intermediate exists here.
+pub(crate) fn repack_blocks(
+    payload: &[u8], scales: &[u8], out: &mut [u8],
+) -> Result<(), Mxfp4Error> {
+    use crate::quantize::ggml_quants::GgmlType;
+    let block_bytes = GgmlType::MXFP4.type_size();
+    let expected = scales.len().checked_mul(16).ok_or(Mxfp4Error::ShapeOverflow)?;
+    if payload.len() != expected {
+        return Err(Mxfp4Error::PayloadLengthMismatch { expected, got: payload.len() });
+    }
+    let expected = scales.len().checked_mul(block_bytes).ok_or(Mxfp4Error::ShapeOverflow)?;
+    if out.len() != expected {
+        return Err(Mxfp4Error::PayloadLengthMismatch { expected, got: out.len() });
+    }
+    if let Some(block_index) = scales.iter().position(|&scale| scale == 0xff) {
+        return Err(Mxfp4Error::NonFiniteScale { block_index });
+    }
+    for ((source, &scale), target) in payload.chunks_exact(16).zip(scales).zip(out.chunks_exact_mut(block_bytes)) {
+        target[0] = scale;
+        for j in 0..16 {
+            let shift = (j % 2) * 4;
+            target[j + 1] = ((source[j / 2] >> shift) & 15)
+                | (((source[8 + j / 2] >> shift) & 15) << 4);
+        }
+    }
+    Ok(())
 }
 
 /// Expand packed E2M1 routed-expert weights to row-major F32.

@@ -15,15 +15,10 @@
 //! The new streaming reader sits between the disk layout and the
 //! `ConvertOrchestrator`, doing three jobs in two stages:
 //!
-//! 1. **open** — discover shards (single file or sharded via
-//!    `model.safetensors.index.json`), mmap them, parse each shard's
-//!    safetensors header, and record a flat `Vec<TensorMeta>` index of
-//!    `(name, shape, source_dtype, shard_idx, byte_offset, byte_len)`.
-//!    Cheap: ~hundreds of MB of mmap'd headers, no payload bytes resident.
-//! 2. **iter_tensors** — lazily walk the index, slicing each tensor's
-//!    bytes directly out of its shard mmap and dequantizing to F32. One
-//!    `HfTensor` allocated at a time; the previous tensor drops before
-//!    the next one materializes.
+//! 1. **open** — discover shards, parse each header through a temporary
+//!    mapping, and retain file descriptors plus a metadata-only tensor index.
+//! 2. **iter_tensors** — map and decode one tensor at a time, then unmap
+//!    its source pages. Raw consumers instead read fixed-size byte chunks.
 //! 3. **dequantize FP8** when the config opts in
 //!    (`quantization_config.quant_method == "fp8"`) — the
 //!    `<name>.weight_scale_inv` sibling is looked up across shards by
@@ -50,6 +45,8 @@ use crate::core::mlx_safetensors_loader::{discover_shards, read_floats_to_f32};
 use crate::quantize::ggml_quants::SourceDtype;
 
 mod deepseek41;
+mod bytes;
+pub use bytes::RawSourceBytes;
 pub use deepseek41::{RawScaleView, RawSourceTensorView};
 
 /// One safetensors-side tensor, dequantized to F32 row-major.
@@ -73,7 +70,7 @@ pub struct HfTensor {
     pub(crate) raw_source: Option<RawSourceTensorEvidence>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct RawSourceTensorEvidence {
     pub(crate) artifact_id: String,
     pub(crate) absolute_byte_offset: u64,
@@ -117,22 +114,14 @@ impl TensorMeta {
     }
 }
 
-/// Whole-model bundle: per-shard mmaps + a flat tensor index + the raw
-/// `config.json`. Tensors are kept ON DISK (mmap'd, not heap-resident)
-/// until iterated.
-///
-/// Memory bound: peak resident set during convert is now
-/// `O(largest_single_tensor_F32_size + quantized_payload + GGUF_header)`.
-/// For Gemma 4 26B with `ffn_down` at `[2112, 2560]` BF16 source →
-/// 20 MB F32 dequant + ~13 MB Q5_K_M payload ≈ 35 MB peak instead of the
-/// previous ~104 GB. See ADR-033 §"Open Issues / Real-Model Findings".
+/// Whole-model metadata and retained read-only shard descriptors.
+/// No payload mappings are retained between materializations. Raw expert
+/// and Engram row consumers read bounded ranges into reusable buffers.
 pub struct HfModelSource {
     /// Parsed `config.json` (mandatory at the model directory root).
     pub config: serde_json::Value,
-    /// Per-shard mmap handles, indexed by `TensorMeta::shard_idx`.
-    /// Held for the lifetime of `Self` so that streaming reads can slice
-    /// directly without re-opening files.
-    shards: Vec<ShardMmap>,
+    /// File descriptors, never shard-wide retained payload mappings.
+    shards: Vec<ShardSource>,
     /// Flat tensor index in safetensors-file order across all shards
     /// (FP8 `*_scale_inv` siblings excluded when `fp8_cfg.is_some()`;
     /// surfaced via cross-shard lookup during dequant, not in the
@@ -165,13 +154,10 @@ impl std::fmt::Debug for HfModelSource {
     }
 }
 
-/// Per-shard mmap + the safetensors header byte length, so we can
-/// compute payload-region offsets without re-parsing.
-struct ShardMmap {
-    mmap: Mmap,
-    /// Byte length of `<u64 header_size_prefix><header_json>`. Tensor
-    /// payload bytes start at `header_byte_len` and are addressed by
-    /// `TensorInfo::data_offsets` relative to that origin.
+/// A retained descriptor and the origin of its validated payload region.
+struct ShardSource {
+    file: File,
+    artifact_id: String,
     header_byte_len: usize,
 }
 
@@ -192,11 +178,18 @@ fn is_deepseek_expert_weight(name: &str) -> bool {
     matches!(projection, "w1.weight" | "w2.weight" | "w3.weight")
 }
 
-impl ShardMmap {
-    /// Slice the raw bytes for a tensor at `(off_start, off_end)`
-    /// (relative to the post-header data region).
-    fn tensor_bytes(&self, off_start: usize, off_end: usize) -> &[u8] {
-        &self.mmap[self.header_byte_len + off_start..self.header_byte_len + off_end]
+impl ShardSource {
+    fn tensor_span(&self, off_start: usize, off_end: usize) -> RawSourceBytes<'_> {
+        RawSourceBytes {
+            file: &self.file,
+            artifact_id: &self.artifact_id,
+            offset: (self.header_byte_len + off_start) as u64,
+            len: off_end - off_start,
+        }
+    }
+
+    fn tensor_bytes(&self, off_start: usize, off_end: usize) -> Result<bytes::TensorBytes, SourceError> {
+        self.tensor_span(off_start, off_end).map()
     }
 }
 
@@ -231,6 +224,8 @@ pub enum SourceError {
         tensor: String,
         error: mxfp4::Mxfp4Error,
     },
+    /// Original packed-source validation or raw conversion failed.
+    Mxfp4Source { tensor: String, error: mxfp4::Mxfp4Error },
     /// Hash route cannot be preserved in canonical GGML I32.
     InvalidHashRoute { tensor: String, value: i64 },
     /// FP8 config field is malformed (e.g. `weight_block_size` not a
@@ -264,6 +259,9 @@ impl std::fmt::Display for SourceError {
             }
             SourceError::Mxfp4Dequant { tensor, error } => {
                 write!(f, "source/mxfp4: dequant `{tensor}`: {error}")
+            }
+            SourceError::Mxfp4Source { tensor, error } => {
+                write!(f, "source/mxfp4: original `{tensor}`: {error}")
             }
             SourceError::InvalidHashRoute { tensor, value } => write!(
                 f,
@@ -404,9 +402,8 @@ impl Fp8Config {
 }
 
 impl HfModelSource {
-    /// Open a HuggingFace model directory **without** loading any tensor
-    /// payload bytes into the heap. The mmap files are page-cached by
-    /// the OS but do not count against process RSS until iterated.
+    /// Open a HuggingFace model directory using temporary header mappings.
+    /// Payloads are neither scanned nor retained as shard-wide mappings.
     ///
     /// The directory layout follows HuggingFace's convention:
     /// - `<model_dir>/config.json` — model config (mandatory).
@@ -481,8 +478,8 @@ impl HfModelSource {
         shard_paths.sort();
         shard_paths.dedup();
 
-        // ----- First pass: mmap each shard + read its header -----
-        let mut shards: Vec<ShardMmap> = Vec::with_capacity(shard_paths.len());
+        // ----- First pass: temporary header mapping; retain only files -----
+        let mut shards: Vec<ShardSource> = Vec::with_capacity(shard_paths.len());
         let mut metas: Vec<TensorMeta> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         let mut excluded_mtp_tensors = 0usize;
@@ -495,10 +492,8 @@ impl HfModelSource {
                     format!("open {}: {e}", shard_path.display()),
                 ))
             })?;
-            // SAFETY: the file is opened read-only and the Mmap is held
-            // for `Self`'s lifetime. We do not mutate the underlying
-            // file. Concurrent external mutation of safetensors shards
-            // during convert is out of contract.
+            // SAFETY: source files are immutable during conversion. This
+            // temporary mapping is dropped after indexing this header.
             let mmap = unsafe { Mmap::map(&f) }.map_err(|e| {
                 SourceError::Io(std::io::Error::new(
                     e.kind(),
@@ -608,8 +603,10 @@ impl HfModelSource {
                 }
             }
 
-            shards.push(ShardMmap {
-                mmap,
+            drop(mmap);
+            shards.push(ShardSource {
+                file: f,
+                artifact_id: shard_path.file_name().unwrap().to_string_lossy().into_owned(),
                 header_byte_len,
             });
         }
@@ -748,7 +745,8 @@ impl<'a> Iterator for TensorStream<'a> {
 /// `*_scale_inv` F32 table by name across shards.
 fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, SourceError> {
     let shard = &src.shards[m.shard_idx];
-    let raw_bytes = shard.tensor_bytes(m.data_off_start, m.data_off_end);
+    let raw_mapping = shard.tensor_bytes(m.data_off_start, m.data_off_end)?;
+    let raw_bytes: &[u8] = &raw_mapping;
 
     let (source_dtype, data) = match m.source_dtype {
         SourceDtype::F32 => (
@@ -823,8 +821,9 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
                 )));
             }
             let scale_shard = &src.shards[scale_meta.shard_idx];
-            let scale_bytes =
-                scale_shard.tensor_bytes(scale_meta.data_off_start, scale_meta.data_off_end);
+            let scale_mapping =
+                scale_shard.tensor_bytes(scale_meta.data_off_start, scale_meta.data_off_end)?;
+            let scale_bytes: &[u8] = &scale_mapping;
             if src.deepseek_v41 {
                 deepseek41::validate_fp8_exponents(scale_bytes, &scale_name)?;
             }
@@ -877,8 +876,9 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
                 )));
             }
             let scale_shard = &src.shards[scale_meta.shard_idx];
-            let scale_bytes =
-                scale_shard.tensor_bytes(scale_meta.data_off_start, scale_meta.data_off_end);
+            let scale_mapping =
+                scale_shard.tensor_bytes(scale_meta.data_off_start, scale_meta.data_off_end)?;
+            let scale_bytes: &[u8] = &scale_mapping;
             let packed_shape = [m.shape[0], m.shape[1] / 2];
             let data =
                 mxfp4::dequantize_e2m1(raw_bytes, &packed_shape, scale_bytes, &scale_meta.shape)

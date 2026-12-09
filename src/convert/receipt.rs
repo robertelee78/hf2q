@@ -14,6 +14,49 @@ use crate::input::integrity::VerifiedSourceManifest;
 
 pub const CONVERSION_RECEIPT_SCHEMA_VERSION: u32 = 3;
 
+/// Hash of one finalized, retained conversion inode. Only the conversion
+/// verifier can construct this; callers cannot supply a digest echo.
+pub struct SealedConversionOutput {
+    size: u64,
+    sha256: String,
+    device: u64,
+    inode: u64,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+}
+
+impl SealedConversionOutput {
+    pub(crate) fn sha256(&self) -> &str { &self.sha256 }
+}
+
+pub(crate) fn seal_conversion_output(file: &fs::File, before: &fs::Metadata) -> Result<SealedConversionOutput, ReceiptError> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    use sha2::{Digest, Sha256};
+    let metadata = before;
+    let mut hash = Sha256::new();
+    let mut scratch = vec![0; 1024 * 1024];
+    let mut position = 0;
+    while position < metadata.len() {
+        let count = (metadata.len() - position).min(scratch.len() as u64) as usize;
+        file.read_exact_at(&mut scratch[..count], position)?;
+        hash.update(&scratch[..count]);
+        position += count as u64;
+    }
+    let after = file.metadata()?;
+    if after.len() != metadata.len()
+        || after.dev() != metadata.dev() || after.ino() != metadata.ino()
+        || after.modified()? != metadata.modified()?
+        || (after.ctime(), after.ctime_nsec()) != (metadata.ctime(), metadata.ctime_nsec()) {
+        return Err(std::io::Error::other("conversion output changed while sealing").into());
+    }
+    Ok(SealedConversionOutput {
+        size: metadata.len(), sha256: hex::encode(hash.finalize()),
+        device: metadata.dev(), inode: metadata.ino(),
+        modified: metadata.modified()?,
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiptError {
     #[error("receipt I/O: {0}")]
@@ -250,6 +293,7 @@ pub fn prepare_success_receipt(
     excluded_dspark_count: usize,
     excluded_vision_count: usize,
     peak_chunk_bound: PeakChunkBoundReceipt,
+    sealed_output: Option<&SealedConversionOutput>,
 ) -> Result<PreparedSuccessReceipt, ReceiptError> {
     prepare_success_receipt_at(
         artifact,
@@ -261,6 +305,7 @@ pub fn prepare_success_receipt(
         excluded_dspark_count,
         excluded_vision_count,
         peak_chunk_bound,
+        sealed_output,
     )
 }
 
@@ -274,6 +319,7 @@ fn prepare_success_receipt_at(
     excluded_dspark_count: usize,
     excluded_vision_count: usize,
     peak_chunk_bound: PeakChunkBoundReceipt,
+    sealed_output: Option<&SealedConversionOutput>,
 ) -> Result<PreparedSuccessReceipt, ReceiptError> {
     if destination == output || destination == artifact {
         return Err(ReceiptError::InvalidDestination);
@@ -286,6 +332,16 @@ fn prepare_success_receipt_at(
         return Err(ReceiptError::ConverterCommitUnavailable);
     }
     let output_meta = fs::metadata(artifact)?;
+    let output_sha256 = if let Some(sealed) = sealed_output {
+        use std::os::unix::fs::MetadataExt;
+        if output_meta.len() != sealed.size || output_meta.dev() != sealed.device || output_meta.ino() != sealed.inode
+            || output_meta.modified()? != sealed.modified || (output_meta.ctime(), output_meta.ctime_nsec()) != sealed.changed {
+            return Err(std::io::Error::other("sealed conversion output inode changed").into());
+        }
+        sealed.sha256.clone()
+    } else {
+        compute_file_sha256(artifact)?
+    };
     let receipt = ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
         source: SourceReceipt {
@@ -307,7 +363,7 @@ fn prepare_success_receipt_at(
         output: OutputReceipt {
             path: output.display().to_string(),
             size: output_meta.len(),
-            sha256: compute_file_sha256(artifact)?,
+            sha256: output_sha256,
         },
         excluded_dspark: ExcludedDsparkReceipt {
             tensor_count: excluded_dspark_count,
@@ -553,6 +609,7 @@ mod tests {
                 0,
                 0,
                 PeakChunkBoundReceipt::default(),
+                None,
             )
             .unwrap();
             let path = promote_success_receipt(prepared, false).unwrap();
@@ -676,6 +733,7 @@ mod tests {
                 max_quantized_payload_bytes: 16,
                 max_working_vec_bytes: 80,
             },
+            None,
         )
         .unwrap();
         let path = promote_success_receipt(prepared, false).unwrap();
@@ -721,6 +779,7 @@ mod tests {
             0,
             0,
             PeakChunkBoundReceipt::default(),
+            None,
         )
         .err()
         .expect("malformed converter commit must fail closed");
@@ -742,6 +801,7 @@ mod tests {
             0,
             0,
             PeakChunkBoundReceipt::default(),
+            None,
         )
         .err()
         .expect("artifact path must not be accepted as a receipt destination");
