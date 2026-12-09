@@ -10,7 +10,7 @@
 use super::engine::{
     render_chat_prompt_with_tools, render_chat_prompt_with_tools_generation_prompt,
 };
-use super::schema::{ChatMessage, MessageContent, Tool, ToolFunction};
+use super::schema::{ChatCompletionRequest, ChatMessage, MessageContent, Tool, ToolFunction};
 use crate::inference::models::qwen35::tokenizer::build_tokenizer_from_gguf;
 use mlx_native::gguf::GgufFile;
 use serde_json::{json, Value};
@@ -193,6 +193,13 @@ fn canonical_json(value: &Value) -> Vec<u8> {
     serde_json::to_vec(&sort_keys(value)).expect("serialize canonical fixture JSON")
 }
 
+// The harness sends canonical JSON, not the insertion-ordered builder values.
+// Replay those exact bytes through the same typed boundary as serving before
+// rendering: preserved parameter-key order is part of the template input.
+fn fixture_wire_request(request: &Value) -> ChatCompletionRequest {
+    serde_json::from_slice(&canonical_json(request)).expect("parse canonical fixture request")
+}
+
 fn sha256_json(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical_json(value)))
 }
@@ -286,10 +293,16 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
     let tools = fixture_tools();
 
     let token_count = |repetitions: usize| {
-        let messages = fixture_messages(repetitions);
-        let rendered =
-            render_chat_prompt_with_tools(template, &messages, Some(&tools), false, None)
-                .expect("render fixture through production template");
+        let request = fixture_request(&fixture_messages(repetitions), &tools);
+        let wire = fixture_wire_request(&request);
+        let rendered = render_chat_prompt_with_tools(
+            template,
+            &wire.messages,
+            wire.tools.as_deref(),
+            false,
+            None,
+        )
+        .expect("render canonical fixture through production template");
         tokenizer
             .encode(rendered, false)
             .expect("tokenize fixture through production tokenizer")
@@ -312,10 +325,12 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
     );
 
     let messages = fixture_messages(repetitions);
+    let request = fixture_request(&messages, &tools);
+    let wire = fixture_wire_request(&request);
     let full = render_chat_prompt_with_tools_generation_prompt(
         template,
-        &messages,
-        Some(&tools),
+        &wire.messages,
+        wire.tools.as_deref(),
         false,
         None,
         true,
@@ -323,8 +338,8 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
     .expect("render full Qwen fixture");
     let stable = render_chat_prompt_with_tools_generation_prompt(
         template,
-        &messages,
-        Some(&tools),
+        &wire.messages,
+        wire.tools.as_deref(),
         false,
         None,
         false,
@@ -345,6 +360,21 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
     assert_eq!(stable_tokens.len(), STABLE_PROMPT_TOKENS);
     assert_eq!(common_prefix_tokens, STABLE_PROMPT_TOKENS);
     assert!(full_tokens.get_ids().starts_with(stable_tokens.get_ids()));
+    let mut runtime_request = request.clone();
+    runtime_request["max_tokens"] = json!(64);
+    let runtime_wire = fixture_wire_request(&runtime_request);
+    let runtime_prompt = render_chat_prompt_with_tools(
+        template,
+        &runtime_wire.messages,
+        runtime_wire.tools.as_deref(),
+        false,
+        None,
+    )
+    .expect("render canonical runtime fixture");
+    let runtime_tokens = tokenizer
+        .encode(runtime_prompt, false)
+        .expect("tokenize canonical runtime fixture");
+    assert_eq!(runtime_tokens.get_ids(), full_tokens.get_ids());
     eprintln!(
         "Qwen fixture stable layout: full={} without_cue={} common_prefix={}",
         full_tokens.len(),
@@ -353,15 +383,21 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
     );
 
     let tools_value = serde_json::to_value(&tools).expect("serialize tools");
-    let request = fixture_request(&messages, &tools);
     if let Some(output) = std::env::var_os(OUTPUT_ENV) {
         std::fs::write(&output, canonical_json(&request)).expect("write fixture request JSON");
     }
 
     let short_token_count = |repetitions: usize| {
-        let messages = short_fixture_messages(repetitions);
-        let rendered = render_chat_prompt_with_tools(template, &messages, None, false, None)
-            .expect("render short fixture through production template");
+        let request = short_fixture_request(&short_fixture_messages(repetitions));
+        let wire = fixture_wire_request(&request);
+        let rendered = render_chat_prompt_with_tools(
+            template,
+            &wire.messages,
+            wire.tools.as_deref(),
+            false,
+            None,
+        )
+        .expect("render canonical short fixture through production template");
         tokenizer
             .encode(rendered, false)
             .expect("tokenize short fixture through production tokenizer")
