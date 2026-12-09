@@ -1160,6 +1160,15 @@ Outcome: Routed experts reach the GGUF as value-exact MXFP4 blocks.
 
 Requirement: hf2q MUST add a raw-payload lane that repacks E2M1 nibbles and E8M0 scales into `block_mxfp4`, streamed per expert, with evidence over raw bytes.
 
+The existing `mxfp4_moe` selector preserves original MXFP4 expert codes and
+scales; float-source experts cannot satisfy that raw-payload contract. The
+canonical `.tensor-conversion.json` uses a distinct
+`raw_mxfp4_original_bytes_to_stored_v1` scope binding original source spans
+and independently verified stored regions to the sealed output digest.
+Local identity is unverified and remote identity is declared, not newly
+authenticated. Other tensors and later lossless-bundle qualification do not
+inherit this expert-only lineage claim.
+
 Acceptance:
 
 - Every repacked block decodes to the same values as the source; an E8M0 byte of 0xFF fails closed.

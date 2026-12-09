@@ -454,15 +454,25 @@ pub(crate) fn prepare_tensor_conversion_receipt(
     verified: &VerifiedSourceToStoredConversion,
 ) -> Result<PreparedTensorConversionReceipt> {
     validate_stored_tensor_conversion_receipt(verified.receipt())?;
+    prepare_tensor_receipt_payload(output, verified.receipt(), MAX_STORED_TENSOR_CONVERSION_RECEIPT_BYTES)
+}
+
+/// Shared serialization and staging boundary; scope-specific validation runs
+/// before calling this helper. Existing dense-Qwen receipt bytes are unchanged.
+pub(super) fn prepare_tensor_receipt_payload(
+    output: &Path,
+    receipt: &impl Serialize,
+    max_receipt_bytes: u64,
+) -> Result<PreparedTensorConversionReceipt> {
     let path = tensor_conversion_receipt_path(output);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, verified.receipt())?;
+    serde_json::to_writer_pretty(&mut temporary, receipt)?;
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
     let receipt_bytes = temporary.as_file().metadata()?.len();
-    if receipt_bytes == 0 || receipt_bytes > MAX_STORED_TENSOR_CONVERSION_RECEIPT_BYTES {
+    if receipt_bytes == 0 || receipt_bytes > max_receipt_bytes {
         bail!("stored conversion receipt serialized size exceeds the v1 bound");
     }
     Ok(PreparedTensorConversionReceipt { temporary, path })
