@@ -65,13 +65,18 @@ STRUCTURED_SCHEMA = {
     "required": ["sum", "parity"],
 }
 STRUCTURED_EXPECTED = {"sum": 42, "parity": "even"}
-IMAGE_EXPECTED = 'red 2x2'
+IMAGE_EXPECTED = 'red blue'
+IMAGE_PROMPT = (
+    'Inspect the supplied image. Name the basic color of the LEFT half, then the RIGHT half. '
+    'Reply with exactly two lowercase color names separated by one space; no dimensions or prose.'
+)
 
 def _png() -> bytes:
     def chunk(kind: bytes, body: bytes) -> bytes:
         return struct.pack('!I', len(body)) + kind + body + struct.pack('!I', zlib.crc32(kind + body))
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!2I5B', 2, 2, 8, 2, 0, 0, 0))
-            + chunk(b'IDAT', zlib.compress(b'\x00\xff\x00\x00\xff\x00\x00' * 2)) + chunk(b'IEND', b''))
+    row = b'\x00' + b'\xff\x00\x00' * 64 + b'\x00\x00\xff' * 64
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!2I5B', 128, 64, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(row * 64)) + chunk(b'IEND', b''))
 IMAGE_DATA_URL = 'data:image/png;base64,' + base64.b64encode(_png()).decode('ascii')
 
 

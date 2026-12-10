@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from adr066_reference_task_fixture import (expected_call, final_content, bootstrap_content, STRUCTURED_SCHEMA,
-    STRUCTURED_EXPECTED, IMAGE_DATA_URL, IMAGE_EXPECTED)
+    STRUCTURED_EXPECTED, IMAGE_DATA_URL, IMAGE_EXPECTED, IMAGE_PROMPT)
 from capture_adr066_reference_baseline import ARMS, SAMPLING
 from adr066_reference_wire import digest, encode, replay, timing_rates, usage_counts
 from verify_adr066_reference_lock import require
@@ -255,7 +255,11 @@ def validate_direct(root, manifest, source_requests):
         else:
             images = [part["image_url"]["url"] for m in body["messages"] if isinstance(m.get("content"), list) for part in m["content"] if part.get("type") == "image_url"]
             require(images == [IMAGE_DATA_URL], "vision request differs from actual fixture image")
-            require(text.strip() == expected, "semantically wrong image result")
+            require(body["messages"] == [{"role": "user", "content": [
+                {"type": "text", "text": IMAGE_PROMPT},
+                {"type": "image_url", "image_url": {"url": IMAGE_DATA_URL}}]}],
+                "vision prompt differs from frozen visible-content task")
+            require(text == expected, "semantically wrong image result")
     require(len(observations) == len(replays) + 2, "unknown direct observation")
 
 

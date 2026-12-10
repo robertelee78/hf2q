@@ -17,7 +17,7 @@ import signal
 import subprocess
 
 from adr066_reference_task_client import PIN, prepare_client, run_turn, verify_client
-from adr066_reference_task_fixture import verify_fixture, STRUCTURED_SCHEMA, IMAGE_DATA_URL
+from adr066_reference_task_fixture import verify_fixture, STRUCTURED_SCHEMA, IMAGE_DATA_URL, IMAGE_PROMPT
 from adr066_reference_task_proxy import RecordingProxy
 from adr066_reference_task_validate import SCHEMA, request_body, validate_run
 from adr066_reference_wire import digest, encode, exchange
@@ -142,7 +142,7 @@ def direct_observations(plan, upstream, output, records, clients):
     requests = {
         "structured": {**settings, "messages": [{"role": "user", "content": "Compute the sum of 17 and 25 and identify its parity. Return the required schema."}],
                        "response_format": {"type": "json_schema", "json_schema": {"name": "arithmetic", "strict": True, "schema": STRUCTURED_SCHEMA}}},
-        "image": {**settings, "messages": [{"role": "user", "content": [{"type": "text", "text": "Inspect the supplied image. Reply exactly COLOR WIDTHxHEIGHT, using its actual dominant color and dimensions; no prose."},
+        "image": {**settings, "messages": [{"role": "user", "content": [{"type": "text", "text": IMAGE_PROMPT},
                                                                           {"type": "image_url", "image_url": {"url": IMAGE_DATA_URL}}]}]},
     }
     for kind, body in requests.items():

@@ -150,7 +150,7 @@ class ScriptedService:
             value = {'sum': 41, 'parity': 'odd'} if self.fault == 'wrong_structured' else STRUCTURED_EXPECTED
             message['content'] = json.dumps(value)
         elif image:
-            message['content'] = 'blue 2x2' if self.fault == 'wrong_image' else IMAGE_EXPECTED
+            message['content'] = {'wrong_image': 'green blue', 'swapped_image': 'blue red'}.get(self.fault, IMAGE_EXPECTED)
         elif _task(body)[0] == -1:
             _, sentinel, _, _ = _task(body)
             message['content'] = bootstrap_content(sentinel)
@@ -413,7 +413,7 @@ for fault in ('http_error', 'partial_stream', 'missing_tool', 'unknown_tool', 'b
               'malformed_arguments', 'duplicate_tool', 'duplicate_id', 'missing_tool_id',
               'malformed_sse', 'missing_done', 'duplicate_done', 'inconsistent_finish',
               'cross_sentinel', 'marker', 'missing_reasoning', 'length_finish',
-              'wrong_structured', 'wrong_image'):
+              'wrong_structured', 'wrong_image', 'swapped_image'):
     setattr(ActualOmpConsumerTests, 'test_rejects_' + fault, rejection_case(fault))
 
 
