@@ -71,6 +71,8 @@ short_request="$OUT_DIR/short.request.json"
 long_request="$OUT_DIR/long.request.json"
 short_sse="$OUT_DIR/short.sse"
 long_sse="$OUT_DIR/long.sse"
+# This lane measures visible content progress, not reasoning quality. Match the
+# cached-suffix liveness peer's explicit mode without changing server defaults.
 jq -n --arg model "$MODEL" '{
   model: $model,
   messages: [
@@ -78,6 +80,7 @@ jq -n --arg model "$MODEL" '{
     {role:"assistant", content:"Ready."},
     {role:"user", content: (([range(0; 450) | "x"] | join(" ")) + "\nWrite the integers one through sixty-four in words, separated by spaces, then write DONE.")}
   ],
+  hf2q_enable_thinking: false,
   temperature: 0,
   max_tokens: 128,
   stream: true,
@@ -231,16 +234,21 @@ qwen36_assert_power_guard
 
 long_prompt_tokens=$(sed -n 's/.*DeepSeek-V4 request started.*request_id='"$long_request_id"'.*prompt_tokens=\([0-9][0-9]*\).*/\1/p' \
   "$OUT_DIR/server.delta.log" | head -1)
+short_prompt_tokens=$(sed -n 's/.*DeepSeek-V4 request started.*request_id='"$short_request_id"'.*prompt_tokens=\([0-9][0-9]*\).*/\1/p' \
+  "$OUT_DIR/server.delta.log" | head -1)
+[[ "$short_prompt_tokens" =~ ^[1-9][0-9]*$ ]] || exit 1
 summary="$OUT_DIR/summary.json"
 jq -n \
   --arg binary_sha256 "$BINARY_SHA256" --arg model_sha256 "$MODEL_SHA256" \
   --arg fixture_sha256 "$CANONICAL_FIXTURE_SHA256" \
+  --arg short_request_sha256 "$(sha256_file "$short_request")" \
   --arg short_sse_sha256 "$(sha256_file "$short_sse")" \
   --arg long_sse_sha256 "$(sha256_file "$long_sse")" \
   --arg server_delta_sha256 "$(sha256_file "$OUT_DIR/server.delta.log")" \
   --argjson server_pid "$SERVER_PID" --argjson max_slots "$MAX_SLOTS" \
   --argjson short_request_id "$short_request_id" --argjson long_request_id "$long_request_id" \
   --argjson long_prompt_tokens "$long_prompt_tokens" \
+  --argjson short_prompt_tokens "$short_prompt_tokens" \
   --argjson first_long_processed "$first_long_processed" \
   --argjson first_mixed_chunk_tokens "$first_mixed_chunk_tokens" \
   --argjson first_mixed_window_cap "$first_mixed_window_cap" \
@@ -258,6 +266,9 @@ jq -n \
     short_request_id:$short_request_id,
     long_request_id:$long_request_id,
     long_prompt_tokens:$long_prompt_tokens,
+    short_prompt_tokens:$short_prompt_tokens,
+    short_request_sha256:$short_request_sha256,
+    short_thinking_enabled:false,
     first_long_prefill_report_tokens:$first_long_processed,
     first_mixed_prefill_chunk_tokens:$first_mixed_chunk_tokens,
     first_mixed_prefill_window_cap:$first_mixed_window_cap,
