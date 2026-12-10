@@ -339,6 +339,11 @@ wire bytes; it is not model-quality acceptance. The small ASCII adapter does
 not claim omp/tool/vision task coverage, teacher-forced layer parity, complete
 DSpark transaction/cost attribution, or a B6 threshold freeze.
 
+Readiness retains loading HTTP 503 probes as failed HTTP evidence and polls
+only the pinned loading-error envelopes within the declared readiness
+deadline. Malformed or unexpected responses remain fatal; generation is
+never retried.
+
 ### Independently scheduled context cells
 
 `run-cell` uses the same immutable full plan but collects exactly one declared

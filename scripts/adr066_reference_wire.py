@@ -162,6 +162,13 @@ def timing_rates(usage, timings):
             "boundary": "installed slot counters: prefill includes cache lookup/restore, excludes interleaved decode; decode charges each slot the full participating tick; not additive aggregate throughput"}
 
 
+class HTTPStatusError(ValueError):
+    """A fully framed non-200 response, never a successful completion."""
+    def __init__(self, status, body, headers):
+        self.status, self.body, self.headers = status, bytes(body), headers
+        super().__init__(f"HTTP status {status}: {self.body!r}")
+
+
 class HTTP:
     """Framing of the pinned release, deliberately refusing uninspected encodings."""
     def __init__(self, consumer=None):
@@ -212,10 +219,11 @@ class HTTP:
     def finish(self):
         require(self.headers is not None, "missing HTTP headers")
         require(self.length is None or self.body_bytes == self.length, "truncated HTTP body")
-        require(self.status == 200, f"HTTP status {self.status}: {self.body!r}")
+        if self.status != 200:
+            raise HTTPStatusError(self.status, self.body, self.headers)
 
 
-def exchange(port, route, value, directory, timeout, max_bytes, stream=False, barrier=None):
+def exchange(port, route, value, directory, timeout, max_bytes, stream=False, barrier=None, *, deadline=None):
     """One request, no retry. Retains exact HTTP bytes and read-boundary timestamps on failure too."""
     directory = Path(directory)
     directory.mkdir()
@@ -229,11 +237,16 @@ def exchange(port, route, value, directory, timeout, max_bytes, stream=False, ba
     parser = HTTP(sse)
     record = {"route": route, "started_ns": None, "send_finished_ns": None, "reads": [], "complete": False}
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
+        connect_timeout = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        require(connect_timeout > 0, "HTTP total deadline exceeded")
+        with socket.create_connection(("127.0.0.1", port), timeout=connect_timeout) as connection:
             if barrier is not None:
                 barrier.wait(timeout=timeout)
             record["started_ns"] = time.monotonic_ns()
-            deadline = time.monotonic() + timeout
+            deadline = min(time.monotonic() + timeout, deadline) if deadline is not None else time.monotonic() + timeout
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "HTTP total deadline exceeded")
+            connection.settimeout(remaining)
             connection.sendall(request)
             record["send_finished_ns"] = time.monotonic_ns()
             total = 0
@@ -261,6 +274,7 @@ def exchange(port, route, value, directory, timeout, max_bytes, stream=False, ba
             barrier.abort()
         raise
     finally:
+        record["http_status"] = parser.status
         (directory / "transport.json").write_bytes(encode(record) + b"\n")
 
 
