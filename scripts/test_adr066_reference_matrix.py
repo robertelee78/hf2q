@@ -98,8 +98,8 @@ def event(model, delta=None, finish=None, usage=None, timings=None):
         "usage": usage, "timings": timings}) + b"\n\n"
 
 
-def loading_payload(message="Registry not ready"):
-    return encode({"error": {"message": message, "type": "internal_error", "param": None, "code": 503}})
+def loading_payload(message="Registry not ready", error_type="internal_error"):
+    return encode({"error": {"message": message, "type": error_type, "param": None, "code": 503}})
 
 
 class SimulationHandler(BaseHTTPRequestHandler):
@@ -156,8 +156,8 @@ class SimulationHandler(BaseHTTPRequestHandler):
         mode = server.readiness
         if mode == "slow503":
             time.sleep(2)
-        if mode == "sequence" and attempt > 2 or mode == "immediate":
-            loaded = mode == "immediate" or attempt > 3
+        if mode == "sequence" and attempt > 3 or mode == "immediate":
+            loaded = mode == "immediate" or attempt > 4
             self.send_payload(encode({"data": [{"id": MODEL, "loaded": loaded,
                 "state": "ready" if loaded else "loading",
                 "meta": {"architecture": "SIMULATION-NOT-deepseek"}}]}), "application/json")
@@ -165,13 +165,20 @@ class SimulationHandler(BaseHTTPRequestHandler):
         if mode == "malformed200":
             self.send_payload(encode({"data": False}), "application/json")
             return
-        payload = loading_payload("Server not ready" if mode == "sequence" and attempt == 1 else "Registry not ready")
+        if mode == "sequence" and attempt == 1:
+            payload = loading_payload("The model is still loading", "loading")
+        else:
+            payload = loading_payload("Server not ready" if mode == "sequence" and attempt == 2 else "Registry not ready")
         if mode == "malformed503":
             payload = b'{"error":'
         elif mode == "duplicate503":
             payload = b'{"error":{"message":"ignored","message":"Registry not ready","type":"internal_error","param":null,"code":503}}'
         elif mode == "wrong503":
             payload = encode({"error": {"message": "Registry not ready", "type": "server_error", "param": None, "code": 503}})
+        elif mode == "mismatched-loading503":
+            payload = loading_payload("The model is still loading")
+        elif mode == "mismatched-registry503":
+            payload = loading_payload("Registry not ready", "loading")
         self.send_payload(payload, "text/plain" if mode == "content-type503" else "application/json",
                           429 if mode == "unexpected-status" else 503, 7 if mode == "truncated503" else 0)
 
@@ -593,19 +600,19 @@ class ReadinessSocketTests(unittest.TestCase):
                         2, 65536, True)
 
     def test_loading_then_notready_then_ready_admits_only_afterward(self):
-        with self.owned("sequence", timeout=4.5) as (root, capture, process):
+        with self.owned("sequence", timeout=6) as (root, capture, process):
             models, ready = baseline.await_models_ready(process, capture)
             self.assertEqual([m["id"] for m in ready], [MODEL])
             self.assertEqual(models["data"], ready)
             receipts = [json.loads(p.read_bytes()) for p in sorted(root.glob("*-ready-models/transport.json"))]
-            self.assertEqual([r["http_status"] for r in receipts], [503, 503, 200, 200])
-            self.assertEqual([r["complete"] for r in receipts], [False, False, True, True])
+            self.assertEqual([r["http_status"] for r in receipts], [503, 503, 503, 200, 200])
+            self.assertEqual([r["complete"] for r in receipts], [False, False, False, True, True])
             stream, _ = self.generation(capture, root)
             body = baseline.read_body(root / "generation")
             observed = stream.finish_stream(len(baseline.render(body["messages"][0]["content"])), 16, MODEL)
             self.assertIn("B6_READY_END", observed["content"])
             metrics = capture.json("/metrics.json", None, "admitted-metrics")
-            self.assertEqual(metrics["models_requests"], 4)
+            self.assertEqual(metrics["models_requests"], 5)
             self.assertEqual(metrics["generation_requests"], 1)
 
     def test_persistent_loading_deadline_reaps_owned_runtime(self):
@@ -626,7 +633,7 @@ class ReadinessSocketTests(unittest.TestCase):
 
     def test_malformed_unexpected_or_non_source_loading_is_fatal(self):
         for mode in ("malformed503", "truncated503", "unexpected-status", "wrong503",
-                     "duplicate503", "content-type503", "malformed200"):
+                     "mismatched-loading503", "mismatched-registry503", "duplicate503", "content-type503", "malformed200"):
             with self.subTest(mode=mode), self.owned(mode) as (root, capture, process):
                 with self.assertRaises(ValueError) as failure:
                     baseline.await_models_ready(process, capture)
@@ -670,7 +677,7 @@ if __name__ == "__main__":
         parser.add_argument("--foreign", default="")
         parser.add_argument("--readiness", choices=("immediate", "sequence", "persistent503", "slow503",
             "malformed503", "truncated503", "unexpected-status", "wrong503", "duplicate503",
-            "content-type503", "malformed200", "early-exit"), default="immediate")
+            "mismatched-loading503", "mismatched-registry503", "content-type503", "malformed200", "early-exit"), default="immediate")
         serve(parser.parse_args())
     else:
         unittest.main()
