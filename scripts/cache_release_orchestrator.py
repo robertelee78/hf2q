@@ -35,7 +35,8 @@ TERM_SECONDS = 520
 KILL_SECONDS = 525
 PHASES = (
     "deepseek-cooperative", "deepseek-decode", "deepseek-wave1", "deepseek-wave2",
-    "deepseek-process-a", "gemma-process-a", "gemma-process-b", "gemma-parity-n4",
+    "deepseek-interactive", "deepseek-cached-suffix", "deepseek-lifecycle", "deepseek-structured",
+    "gemma-process-a", "gemma-process-b", "gemma-parity-n4",
     "gemma-parity-n8", "gemma-parity-n8-seed-budget", "gemma-parity-n8-tiny-hybrid",
     "gemma-parity-n8-tiny-full-tq", "gemma-parity-boundary-tail",
     "gemma-parity-long-resume", "qwen-process-a", "qwen-process-b",
@@ -49,8 +50,9 @@ COVERAGE = {
     "deepseek-decode": ["deepseek/decode-cohort"],
     "deepseek-wave1": ["deepseek/full-context-1", "deepseek/process-wave-1"],
     "deepseek-wave2": ["deepseek/full-context-2", "deepseek/process-wave-2"],
-    "deepseek-process-a": ["deepseek/" + p for p in
-        ("process-a", "interactive", "cached-suffix", "lifecycle", "r2c-structured")],
+    **{f"deepseek-{phase}": [f"deepseek/process-{phase}", f"deepseek/{output}"]
+       for phase, output in (("interactive", "interactive"), ("cached-suffix", "cached-suffix"),
+                             ("lifecycle", "lifecycle"), ("structured", "r2c-structured"))},
     "gemma-process-a": ["gemma/" + p for p in
         ("process-a", "wave1", "wave2", "overlap", "lifecycle", "r2c-structured",
          "heap-summary.json", "transactions-four-slots.json", "transactions-four-slots.rows")]
