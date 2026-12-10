@@ -12,7 +12,7 @@ use super::*;
 use crate::backends::gguf::{types::MetaValue, writer::GgufWriter};
 use crate::convert::receipt::{
     receipt_path, ConversionReceipt, ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt,
-    PeakChunkBoundReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
+    PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
 };
 use crate::inference::glp::{validate_glp_for_model, Compatibility, GlpResidualSite};
 use mlx_native::gguf::GgufFile;
@@ -46,7 +46,7 @@ fn model_fixture(path: &PathBuf, with_receipt: bool) {
     }
     let receipt = ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
+        source: SourceReceipt::Remote(RemoteSourceReceipt {
             original_reference: "example/Example-Finetune".into(),
             repository_id: "example/Example-Finetune".into(),
             repository_type: "model".into(),
@@ -55,7 +55,7 @@ fn model_fixture(path: &PathBuf, with_receipt: bool) {
             filename: None,
             bundle_sha256: "d".repeat(64),
             files: vec![],
-        },
+        }),
         converter: ConverterReceipt {
             package: "hf2q".into(),
             version: "test".into(),
@@ -73,6 +73,7 @@ fn model_fixture(path: &PathBuf, with_receipt: bool) {
         },
         excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
+        imatrix: None,
     };
     std::fs::write(receipt_path(path), serde_json::to_vec(&receipt).unwrap()).unwrap();
 }

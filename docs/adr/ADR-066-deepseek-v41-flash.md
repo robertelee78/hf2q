@@ -1310,6 +1310,17 @@ Outcome: Interim IQ artifacts can use the unsloth imatrix with full provenance.
 
 Requirement: hf2q MUST accept the unsloth imatrix only through an explicit operator flag, verified against the B2 lock, and MUST record its SHA-256, origin URL and dataset in the receipt and GGUF metadata; it MUST never be selected automatically.
 
+The operator selects the file with `--imatrix <path>` for both local-source
+and Hub-source conversions. V4.1 file inputs must match the B2-pinned Unsloth
+payload; other families retain their generic owned imatrix input. Local
+receipts identify a hashed local source snapshot, never an inferred Hub
+revision. Every imported tensor is checked against the owned conversion
+plan. Concatenated Engram tables retain separate source-layer calibration
+over their actual output row spans, without averaging. Receipts and GGUF
+metadata distinguish applied calibration from codecs that do not consume
+importance weights. None of this admits an IQ serving profile or qualifies
+the full checkpoint.
+
 Acceptance:
 
 - Tensor-name and shape compatibility with hf2q V4.1 names verified; mismatches fail closed.

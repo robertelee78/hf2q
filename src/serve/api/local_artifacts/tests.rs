@@ -2,7 +2,7 @@ use super::*;
 
 use crate::convert::receipt::{
     ConversionReceipt, ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt,
-    PeakChunkBoundReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
+    PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
 };
 use crate::core::sha256::compute_file_sha256;
 use crate::serve::cache::{CacheManifest, ModelEntry, QuantEntry};
@@ -31,7 +31,7 @@ fn write_q4_k_m_gguf(path: &Path) {
 pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceipt {
     ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
+        source: SourceReceipt::Remote(RemoteSourceReceipt {
             original_reference: repository.into(),
             repository_id: repository.into(),
             repository_type: "model".into(),
@@ -40,7 +40,7 @@ pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceip
             filename: None,
             bundle_sha256: "b".repeat(64),
             files: Vec::new(),
-        },
+        }),
         converter: ConverterReceipt {
             package: "hf2q".into(),
             version: "0.1.7".into(),
@@ -58,6 +58,7 @@ pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceip
         },
         excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
+        imatrix: None,
     }
 }
 
@@ -308,7 +309,10 @@ fn malformed_receipt_authorities_fail_closed() {
         match case {
             "schema" => receipt.schema_version += 1,
             "converter" => receipt.converter.package = "not-hf2q".into(),
-            "revision" => receipt.source.revision = "mutable-main".into(),
+            "revision" => {
+                let SourceReceipt::Remote(source) = &mut receipt.source else { unreachable!() };
+                source.revision = "mutable-main".into();
+            }
             "digest" => receipt.output.sha256 = "not-a-digest".into(),
             "quant" => receipt.quant_selector = "../../Q4_K_M\u{1b}".into(),
             _ => unreachable!(),
@@ -442,7 +446,7 @@ fn portable_manifest_governs_member_receipts_and_uses_only_its_bound_source_meta
     let catalog = inventory.discover(Some("owner/model"), None);
     assert_eq!(catalog.artifacts.len(), 1);
     assert_eq!(catalog.artifacts[0].repository, "owner/model");
-    assert_eq!(catalog.artifacts[0].revision, receipt.source.revision);
+    assert_eq!(catalog.artifacts[0].revision, receipt.source.as_remote().unwrap().revision);
     assert!(catalog.artifacts[0].sha256.is_none());
     assert!(!catalog.artifacts[0].selectable);
     assert!(inventory.discover(Some("other/model"), None).artifacts.is_empty());
@@ -486,4 +490,114 @@ fn malformed_portable_documents_never_reclassify_partials_as_receipt_candidates(
     let catalog = inventory.discover(None, None);
     assert_eq!(catalog.artifacts.len(), 1);
     assert_eq!(catalog.artifacts[0].filename, "legacy.gguf");
+}
+
+#[test]
+fn local_snapshot_receipts_do_not_authorize_hub_artifact_selection() {
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("config.json"), b"{}").unwrap();
+    fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let artifact = root.path().join("model-q4_k_m.gguf");
+    write_q4_k_m_gguf(&artifact);
+    let mut receipt = receipt_for(&artifact, "owner/model");
+    receipt.source = SourceReceipt::from_local_directory(source.path()).unwrap();
+    assert!(validate_receipt_identity(&receipt).is_err());
+    write_receipt(&artifact, &receipt);
+    let sidecar = crate::convert::receipt::receipt_path(&artifact);
+    assert!(inspect_receipt(root.path(), &sidecar, None).unwrap().is_none());
+    assert!(inspect_receipt(root.path(), &sidecar, Some("owner/model")).unwrap().is_none());
+
+    let mut mixed = serde_json::to_value(receipt).unwrap();
+    mixed["source"]["repository_id"] = serde_json::json!("owner/model");
+    fs::write(&sidecar, serde_json::to_vec(&mixed).unwrap()).unwrap();
+    assert!(inspect_receipt(root.path(), &sidecar, Some("owner/model")).is_err());
+}
+
+#[test]
+fn calibrated_local_split_receipts_remain_visible_without_hub_or_selection_authority() {
+    use super::split_tests::{write_portable_set, write_publication, GENERATION_A};
+    use crate::core::split_artifact::{BundleFileRecord, SplitBundlePublication};
+
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("config.json"), b"{}").unwrap();
+    fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    let local_source = SourceReceipt::from_local_directory(source.path()).unwrap();
+    for published in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let document = if published {
+            write_publication(root.path(), "local.hf2q.json", 2, true, GENERATION_A)
+        } else {
+            write_portable_set(root.path(), 2, true, GENERATION_A)
+        };
+        let bundle = resolve_split_bundle(&document).unwrap().unwrap();
+        let manifest = bundle.manifest_path();
+        let mut receipt = receipt_for(manifest, "owner/model");
+        receipt.source = local_source.clone();
+        receipt.imatrix = Some(serde_json::from_value(serde_json::json!({
+            "sha256": "e".repeat(64), "bytes": 123,
+            "origin_url": "fixture://local-calibration", "datasets": ["fixture"],
+            "reference_lock_sha256": "f".repeat(64)
+        })).unwrap());
+        write_receipt(manifest, &receipt);
+        if published {
+            let receipt_path = crate::convert::receipt::receipt_path(manifest);
+            let mut publication: SplitBundlePublication =
+                serde_json::from_slice(&fs::read(&document).unwrap()).unwrap();
+            publication.conversion_receipt = Some(BundleFileRecord {
+                name: receipt_path.file_name().unwrap().to_str().unwrap().into(),
+                bytes: fs::metadata(&receipt_path).unwrap().len(),
+                sha256: compute_file_sha256(&receipt_path).unwrap(),
+            });
+            fs::write(&document, serde_json::to_vec(&publication).unwrap()).unwrap();
+        }
+
+        let inventory = LocalArtifactInventory::for_test(vec![root.path().to_path_buf()]);
+        let catalog = inventory.discover(None, None);
+        assert_eq!(catalog.artifacts.len(), 1, "published={published}");
+        let artifact = &catalog.artifacts[0];
+        assert_eq!(artifact.path, bundle.first_shard_path());
+        assert_eq!(artifact.repository, "?");
+        assert_eq!(artifact.revision, "?");
+        assert_eq!(artifact.provenance, LocalArtifactProvenance::UnverifiedSplit);
+        assert!(!artifact.selectable);
+        assert!(artifact.quant.is_none());
+        assert!(artifact.sha256.is_none());
+        assert!(artifact.unavailable_reason.as_deref().unwrap().contains("Unverified"));
+        assert!(inventory.discover(Some("owner/model"), None).artifacts.is_empty());
+        assert!(inventory.discover(Some("?"), None).artifacts.is_empty());
+        assert!(validate_receipt_identity(&receipt).is_err());
+    }
+}
+
+#[test]
+fn local_and_remote_split_receipts_keep_converter_and_manifest_binding_checks() {
+    use super::split_tests::{write_portable_set, GENERATION_A};
+
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("config.json"), b"{}").unwrap();
+    fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    let local_source = SourceReceipt::from_local_directory(source.path()).unwrap();
+    for local in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_portable_set(root.path(), 2, true, GENERATION_A);
+        let inventory = LocalArtifactInventory::for_test(vec![root.path().to_path_buf()]);
+        for case in ["schema", "converter", "commit", "digest", "size", "manifest"] {
+            let mut receipt = receipt_for(&manifest, "owner/model");
+            if local {
+                receipt.source = local_source.clone();
+            }
+            match case {
+                "schema" => receipt.schema_version += 1,
+                "converter" => receipt.converter.package = "not-hf2q".into(),
+                "commit" => receipt.converter.git_commit = "unknown".into(),
+                "digest" => receipt.output.sha256 = "not-a-digest".into(),
+                "size" => receipt.output.size += 1,
+                "manifest" => receipt.output.sha256 = "f".repeat(64),
+                _ => unreachable!(),
+            }
+            write_receipt(&manifest, &receipt);
+            assert!(inventory.discover(None, None).artifacts.is_empty(), "local={local}, {case}");
+        }
+    }
 }

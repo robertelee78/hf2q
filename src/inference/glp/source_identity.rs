@@ -47,26 +47,30 @@ pub(super) fn from_conversion_receipt(
     if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION {
         bail!("GLP target conversion receipt has an unsupported schema version");
     }
+    // Local snapshots bind conversion inputs, not a Hub checkpoint revision.
+    let Some(source) = receipt.source.as_remote() else {
+        return Ok(None);
+    };
     crate::serve::api::local_artifacts::validate_receipt_identity(&receipt)?;
-    let original = HfModelReference::parse(&receipt.source.original_reference, None)?;
-    if original.repo_id() != receipt.source.repository_id
-        || original.filename() != receipt.source.filename.as_deref()
+    let original = HfModelReference::parse(&source.original_reference, None)?;
+    if original.repo_id() != source.repository_id
+        || original.filename() != source.filename.as_deref()
     {
         bail!("conversion receipt original reference does not identify its source repository/file");
     }
-    let reference = HfModelReference::parse(&receipt.source.canonical_url, None)?;
-    if reference.repo_id() != receipt.source.repository_id
+    let reference = HfModelReference::parse(&source.canonical_url, None)?;
+    if reference.repo_id() != source.repository_id
         || reference.requested_revision().is_some()
         || reference.filename().is_some()
     {
         bail!("conversion receipt canonical URL does not identify its source repository");
     }
-    let reference = reference.resolve(&receipt.source.revision)?;
+    let reference = reference.resolve(&source.revision)?;
     if receipt.output.size != std::fs::metadata(model_path)?.len() {
         bail!("GLP target model size does not match its conversion receipt");
     }
     if let Some(bundle) = model.metadata_string(crate::core::provenance::KEY_SOURCE_SHA256) {
-        if !bundle.eq_ignore_ascii_case(&receipt.source.bundle_sha256) {
+        if !bundle.eq_ignore_ascii_case(&source.bundle_sha256) {
             bail!("GLP target source-bundle metadata contradicts its conversion receipt");
         }
     }

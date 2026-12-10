@@ -256,6 +256,9 @@ pub(super) fn conversion_authority(path: &Path) -> Result<Option<Candidate>> {
     let Some(receipt) = read_conversion_receipt(&receipt_path(path))? else {
         return Ok(None);
     };
+    let Some(source) = receipt.source.as_remote() else {
+        return Ok(None);
+    };
     if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION
         || crate::serve::api::local_artifacts::validate_receipt_identity(&receipt).is_err()
         || receipt.output.size != artifact_metadata.len()
@@ -273,15 +276,15 @@ pub(super) fn conversion_authority(path: &Path) -> Result<Option<Candidate>> {
     let projector = paired_projector_path(path).and_then(|projector| {
         projector_authority_from_receipt(
             &projector,
-            &receipt.source.repository_id,
-            &receipt.source.revision,
+            &source.repository_id,
+            &source.revision,
         )
         .ok()
         .flatten()
     });
     Ok(Some(Candidate {
-        repository: receipt.source.repository_id,
-        revision: receipt.source.revision,
+        repository: source.repository_id.clone(),
+        revision: source.revision.clone(),
         path: path.to_path_buf(),
         root,
         bytes: receipt.output.size,
@@ -316,13 +319,13 @@ pub(super) fn projector_authority_from_receipt(
     let Some(receipt) = read_conversion_receipt(&receipt_path(path))? else {
         return Ok(None);
     };
+    let Some(source) = receipt.source.as_remote() else {
+        return Ok(None);
+    };
     if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION
         || crate::serve::api::local_artifacts::validate_receipt_identity(&receipt).is_err()
-        || receipt.source.repository_id != expected_repository
-        || !receipt
-            .source
-            .revision
-            .eq_ignore_ascii_case(expected_revision)
+        || source.repository_id != expected_repository
+        || !source.revision.eq_ignore_ascii_case(expected_revision)
         || !receipt.quant_selector.eq_ignore_ascii_case("f16-mmproj")
         || receipt.output.size != metadata.len()
     {

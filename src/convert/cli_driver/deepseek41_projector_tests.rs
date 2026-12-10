@@ -583,7 +583,7 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
     let receipt = assert_manifest_receipt(&output, &snapshot);
     assert_eq!(
         text.metadata_string(KEY_SOURCE_SHA256),
-        Some(receipt.source.bundle_sha256.as_str())
+        Some(receipt.source.as_remote().unwrap().bundle_sha256.as_str())
     );
     assert_eq!(receipt.quant_selector, args.selector.receipt_name());
     assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);

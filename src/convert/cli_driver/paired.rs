@@ -490,11 +490,14 @@ fn validate_receipt_pair(
         .map_err(|error| pair_error(format!("parse staged text receipt: {error}")))?;
     let projector: ConversionReceipt = serde_json::from_slice(&fs::read(projector_path)?)
         .map_err(|error| pair_error(format!("parse staged projector receipt: {error}")))?;
+    let source = text.source.as_remote().ok_or_else(|| pair_error(
+        "remote text artifact has a local source receipt",
+    ))?;
     if text.source != projector.source
         || text.converter != projector.converter
-        || text.source.repository_id != remote.reference().repo_id()
-        || text.source.revision != remote.reference().revision()
-        || text.source.bundle_sha256 != remote.source_sha256()
+        || source.repository_id != remote.reference().repo_id()
+        || source.revision != remote.reference().revision()
+        || source.bundle_sha256 != remote.source_sha256()
         || projector.quant_selector != projector_quant
     {
         return Err(pair_error(
@@ -547,16 +550,7 @@ mod tests {
         let remote = args.remote_source.as_ref().unwrap();
         ConversionReceipt {
             schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-            source: SourceReceipt {
-                original_reference: remote.reference().original().into(),
-                repository_id: remote.reference().repo_id().into(),
-                repository_type: remote.reference().repository_type().as_str().into(),
-                canonical_url: remote.reference().canonical_url().into(),
-                revision: remote.reference().revision().into(),
-                filename: remote.reference().filename().map(str::to_owned),
-                bundle_sha256: remote.source_sha256().into(),
-                files: Vec::new(),
-            },
+            source: SourceReceipt::from_remote(remote),
             converter: ConverterReceipt {
                 package: "hf2q".into(),
                 version: "0.1.7".into(),
@@ -574,6 +568,7 @@ mod tests {
             },
             excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
             peak_chunk_bound: PeakChunkBoundReceipt::default(),
+            imatrix: None,
         }
     }
 
@@ -629,7 +624,8 @@ mod tests {
         .unwrap();
 
         let mut mismatched = remote_test_receipt(&args, "f16-mmproj");
-        mismatched.source.bundle_sha256 = "e".repeat(64);
+        let SourceReceipt::Remote(source) = &mut mismatched.source else { unreachable!() };
+        source.bundle_sha256 = "e".repeat(64);
         write_receipt(&projector_receipt_path, &mismatched);
         assert!(validate_receipt_pair(
             &args,
@@ -647,5 +643,25 @@ mod tests {
             "f16-mmproj",
         )
         .is_err());
+    }
+
+    #[test]
+    fn remote_pair_refuses_matching_honest_local_source_receipts() {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("config.json"), b"{}").unwrap();
+        fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let args = remote_test_args(output.path().join("model.gguf"));
+        let text_path = output.path().join("text.receipt.json");
+        let projector_path = output.path().join("projector.receipt.json");
+        let mut text = remote_test_receipt(&args, "q8_0");
+        text.source = SourceReceipt::from_local_directory(source.path()).unwrap();
+        let mut projector = remote_test_receipt(&args, "f16-mmproj");
+        projector.source = text.source.clone();
+        write_receipt(&text_path, &text);
+        write_receipt(&projector_path, &projector);
+        assert!(validate_receipt_pair(
+            &args, Some(&text_path), Some(&projector_path), "f16-mmproj",
+        ).is_err());
     }
 }

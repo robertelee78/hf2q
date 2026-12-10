@@ -2,7 +2,7 @@ use super::*;
 use crate::backends::gguf::types::MetaValue;
 use crate::backends::gguf::writer::GgufWriter;
 use crate::convert::receipt::{
-    ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt, PeakChunkBoundReceipt, SourceReceipt,
+    ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt, PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt,
 };
 
 fn converted_fixture(path: &Path) {
@@ -37,7 +37,7 @@ fn converted_fixture(path: &Path) {
 fn receipt(path: &Path) -> ConversionReceipt {
     ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
+        source: SourceReceipt::Remote(RemoteSourceReceipt {
             original_reference: "example/Example-Finetune".into(),
             repository_id: "example/Example-Finetune".into(),
             repository_type: "model".into(),
@@ -46,7 +46,7 @@ fn receipt(path: &Path) -> ConversionReceipt {
             filename: None,
             bundle_sha256: "d".repeat(64),
             files: vec![],
-        },
+        }),
         converter: ConverterReceipt {
             package: "hf2q".into(),
             version: "test".into(),
@@ -65,6 +65,7 @@ fn receipt(path: &Path) -> ConversionReceipt {
         },
         excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
+        imatrix: None,
     }
 }
 
@@ -136,8 +137,14 @@ fn corrupt_output_receipt_or_source_bundle_cannot_supply_checkpoint_identity() {
         match kind {
             "output_sha" => record.output.sha256 = "0".repeat(64),
             "output_size" => record.output.size += 1,
-            "bundle" => record.source.bundle_sha256 = "f".repeat(64),
-            "repository" => record.source.repository_id = "different/Example-Finetune".into(),
+            "bundle" => {
+                let SourceReceipt::Remote(source) = &mut record.source else { unreachable!() };
+                source.bundle_sha256 = "f".repeat(64);
+            }
+            "repository" => {
+                let SourceReceipt::Remote(source) = &mut record.source else { unreachable!() };
+                source.repository_id = "different/Example-Finetune".into();
+            }
             "schema" => record.schema_version += 1,
             _ => unreachable!(),
         }
@@ -173,5 +180,30 @@ fn a_malformed_adjacent_receipt_is_not_silently_ignored() {
     converted_fixture(&path);
     std::fs::write(receipt_path(&path), b"{bad-json").unwrap();
     let model = GgufFile::open(&path).unwrap();
+    assert!(CheckpointIdentity::for_model_path(&path, &model).is_err());
+}
+
+#[test]
+fn honest_local_receipt_never_supplies_hub_checkpoint_identity() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("config.json"), b"{}").unwrap();
+    std::fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let path = output.path().join("model.gguf");
+    converted_fixture(&path);
+    let mut record = receipt(&path);
+    record.source = SourceReceipt::from_local_directory(source.path()).unwrap();
+    save_receipt(&path, &record);
+    let model = GgufFile::open(&path).unwrap();
+    let actual = CheckpointIdentity::for_model_path(&path, &model).unwrap();
+    assert_eq!(actual.name.as_deref(), Some("Example Finetune"));
+    assert!(actual.repository.is_none());
+    assert!(actual.revision.is_none());
+
+    // Mixing a fabricated revision into the local variant is corruption, not
+    // permission to reinterpret that snapshot as a remote checkpoint.
+    let mut mixed = serde_json::to_value(record).unwrap();
+    mixed["source"]["revision"] = serde_json::json!("a".repeat(40));
+    std::fs::write(receipt_path(&path), serde_json::to_vec(&mixed).unwrap()).unwrap();
     assert!(CheckpointIdentity::for_model_path(&path, &model).is_err());
 }

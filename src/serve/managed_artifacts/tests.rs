@@ -101,12 +101,12 @@ fn conversion_receipt(
 ) -> crate::convert::receipt::ConversionReceipt {
     use crate::convert::receipt::{
         ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt, PeakChunkBoundReceipt,
-        SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
+        RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
     };
 
     crate::convert::receipt::ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
+        source: SourceReceipt::Remote(RemoteSourceReceipt {
             original_reference: repository.into(),
             repository_id: repository.into(),
             repository_type: "model".into(),
@@ -115,7 +115,7 @@ fn conversion_receipt(
             filename: None,
             bundle_sha256: "d".repeat(64),
             files: Vec::new(),
-        },
+        }),
         converter: ConverterReceipt {
             package: "hf2q".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -133,6 +133,7 @@ fn conversion_receipt(
         },
         excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
+        imatrix: None,
     }
 }
 
@@ -1404,8 +1405,14 @@ fn receipt_bridge_rejects_non_model_and_malformed_schema_v3_identities() {
         write_quant_gguf(&target, 15);
         let mut receipt = conversion_receipt(&target, "owner/model", &"a".repeat(40), "q4_k_m");
         match mutate {
-            0 => receipt.source.repository_type = "dataset".into(),
-            1 => receipt.source.bundle_sha256 = "not-a-digest".into(),
+            0 => {
+                let crate::convert::receipt::SourceReceipt::Remote(source) = &mut receipt.source else { unreachable!() };
+                source.repository_type = "dataset".into();
+            }
+            1 => {
+                let crate::convert::receipt::SourceReceipt::Remote(source) = &mut receipt.source else { unreachable!() };
+                source.bundle_sha256 = "not-a-digest".into();
+            }
             2 => receipt.converter.git_commit = "not-a-commit".into(),
             _ => unreachable!(),
         }
@@ -3938,7 +3945,8 @@ fn projector_receipt_and_text_digest_mismatches_fail_closed() {
             .is_none()
     );
 
-    receipt.source.repository_id = "owner/model".into();
+    let crate::convert::receipt::SourceReceipt::Remote(source) = &mut receipt.source else { unreachable!() };
+    source.repository_id = "owner/model".into();
     write_conversion_receipt(&projector, &receipt);
     let candidate = Candidate {
         hub_filename: None,
@@ -4846,4 +4854,22 @@ fn hosted_resolution_kata_literal_label_ambiguity_spans_runtime_quants() {
     assert!(error.to_string().contains("multiple compatible hosted artifacts"));
     assert!(error.to_string().contains(&choices[0].filename));
     assert!(error.to_string().contains(&choices[1].filename));
+}
+
+#[test]
+fn local_source_receipts_never_authorize_managed_hub_artifacts_or_projectors() {
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("config.json"), b"{}").unwrap();
+    fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let artifact = output.path().join("local.gguf");
+    write_quant_gguf(&artifact, 15);
+    let revision = "a".repeat(40);
+    let mut receipt = conversion_receipt(&artifact, "owner/model", &revision, "q4_k_m");
+    receipt.source = crate::convert::receipt::SourceReceipt::from_local_directory(source.path()).unwrap();
+    write_conversion_receipt(&artifact, &receipt);
+    assert!(conversion_authority(&artifact).unwrap().is_none());
+    receipt.quant_selector = "f16-mmproj".into();
+    write_conversion_receipt(&artifact, &receipt);
+    assert!(projector_authority_from_receipt(&artifact, "owner/model", &revision).unwrap().is_none());
 }
