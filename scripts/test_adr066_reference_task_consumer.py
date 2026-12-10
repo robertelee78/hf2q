@@ -143,7 +143,14 @@ class ScriptedService:
                     for part in message['content'])
         thinking = body.get('enable_thinking') is True
         message = {'role': 'assistant', 'content': ''}
-        if thinking and self.fault != 'missing_reasoning':
+        traced = thinking and self.fault != 'missing_reasoning'
+        if self.fault in ('bootstrap_reasoning_only', 'missing_one_client_reasoning'):
+            traced = traced and bool(body.get('stream')) and not structured and not image
+            if traced:
+                task_turn, sentinel, _, _ = _task(body)
+                traced = task_turn == -1 and not (
+                    self.fault == 'missing_one_client_reasoning' and sentinel.endswith('_CLIENT_3'))
+        if traced:
             message['reasoning_content'] = 'Checking the requested isolated fixture operation.'
         finish = 'stop'
         if structured:
@@ -228,7 +235,7 @@ class ScriptedService:
                     raise ValueError('bounded blocked response expired')
         usage = {'prompt_tokens': 512 + len(body['messages']) * 16, 'completion_tokens': 64,
                  'prompt_tokens_details': {'cached_tokens': 0},
-                 'completion_tokens_details': {'reasoning_tokens': 8 if thinking else 0}}
+                 'completion_tokens_details': {'reasoning_tokens': 8 if traced else 0}}
         usage['total_tokens'] = usage['prompt_tokens'] + usage['completion_tokens']
         common = {'id': 'chatcmpl-b6-scripted', 'object': 'chat.completion', 'created': 1, 'model': body['model']}
         if not body.get('stream'):
@@ -310,6 +317,22 @@ class ActualOmpConsumerTests(unittest.TestCase):
                         self.assertTrue(receipt['cleanup']['process_group_absent'])
                         self.assertIn('--resume', receipt['argv'])
                         self.assertNotIn('--session-id', receipt['argv'])
+                self.assertEqual(len(result['direct_observations']), clients * 13 + 2)
+                for observation in result['observations'] + result['direct_observations']:
+                    trace = observation['reasoning_observation']
+                    self.assertEqual(trace['requested_enable_thinking'], thinking != 'off')
+                    self.assertEqual(trace['requested_effort'], thinking if thinking != 'off' else None)
+                if fault == 'bootstrap_reasoning_only':
+                    for session in result['sessions']:
+                        self.assertEqual(session['reasoning_responses'], 1)
+                        self.assertGreater(session['reasoning_characters'], 0)
+                    for observation in result['observations']:
+                        trace = observation['reasoning_observation']
+                        self.assertEqual(trace['reasoning_present'], observation['turn'] == 'bootstrap')
+                        if observation['turn'] != 'bootstrap':
+                            self.assertEqual(trace['reasoning_characters'], 0)
+                    self.assertTrue(all(not o['reasoning_observation']['reasoning_present']
+                                        for o in result['direct_observations']))
             self.assertTrue(service.cleanup['complete'])
             with self.assertRaises(OSError):
                 socket.create_connection(('127.0.0.1', service.port), timeout=0.2)
@@ -319,6 +342,12 @@ class ActualOmpConsumerTests(unittest.TestCase):
 
     def test_four_actual_clients_isolated_with_reasoning(self):
         self.run_collection(4, 'high')
+
+    def test_high_clients_allow_empty_tool_final_and_unary_traces(self):
+        self.run_collection(4, 'high', 'bootstrap_reasoning_only')
+
+    def test_one_high_client_without_sse_evidence_fails_without_pooling(self):
+        self.reject_fault('missing_one_client_reasoning', clients=4)
 
     def test_actual_tools_cannot_read_or_write_outside_client_root(self):
         for fault in ('escape_read', 'escape_write'):
@@ -339,15 +368,21 @@ class ActualOmpConsumerTests(unittest.TestCase):
                 events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
                 self.assertTrue(any(e.get('type') == 'tool_execution_end' and e.get('isError') for e in events))
 
-    def reject_fault(self, fault):
+    def reject_fault(self, fault, clients=1):
         with proof_directory(prefix=f'b6-actual-negative-{fault}-') as temporary:
             output = Path(temporary) / 'evidence'
             with ScriptedService(fault) as service:
-                with self.assertRaises(ValueError):
-                    collect(consumer_plan(1, 'high'), self.binary, service.port, output,
+                with self.assertRaises(ValueError) as rejected:
+                    collect(consumer_plan(clients, 'high'), self.binary, service.port, output,
                             reference_identity={'boundary': 'simulated-external-service', 'fault': fault})
             manifest = json.loads((output / 'manifest.json').read_text())
             self.assertTrue(manifest['proxy_records'])
+            if fault in ('missing_reasoning', 'missing_one_client_reasoning'):
+                self.assertIn('lacks nonempty SSE reasoning evidence', str(rejected.exception))
+                self.assertTrue(manifest['collected'])
+                self.assertEqual(len(manifest['proxy_records']), clients * 13)
+                if clients == 4:
+                    self.assertIn('CLIENT_3', str(rejected.exception))
             for client in manifest['clients']:
                 for receipt in Path(client['root']).glob('turns/*/receipt.json'):
                     self.assertTrue(json.loads(receipt.read_text())['cleanup']['process_group_absent'])

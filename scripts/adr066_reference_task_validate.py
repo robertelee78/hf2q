@@ -177,7 +177,13 @@ def validate_settings(body, plan):
     require(body.get("max_tokens", body.get("max_completion_tokens")) == plan["output_tokens"], "output budget changed")
 
 
-def validate_stream(directory, body, thinking):
+def reasoning_observation(body, trace):
+    return {"requested_enable_thinking": body.get("enable_thinking"),
+            "requested_effort": body.get("reasoning_effort"),
+            "reasoning_present": bool(trace.strip()), "reasoning_characters": len(trace)}
+
+
+def validate_stream(directory, body):
     stream, transport = replay(directory, True)
     require(transport["complete"] and not transport.get("error"), "incomplete/error transaction")
     for filename, field in (("request.http", "request_sha256"), ("response.http", "response_sha256")):
@@ -187,7 +193,7 @@ def validate_stream(directory, body, thinking):
     budget = body.get("max_tokens", body.get("max_completion_tokens"))
     require(type(budget) is int and budget > 0, "missing explicit output budget")
     observed = stream.finish_stream(p, budget, body["model"])
-    require(not thinking or bool(observed["reasoning"].strip()), "thinking mode lacks reasoning deltas")
+    observed["reasoning_observation"] = reasoning_observation(body, observed["reasoning"])
     calls = assemble_calls(observed["tool_fragments"])
     require((observed["finish_reason"] == "tool_calls") == bool(calls), "tool finish_reason inconsistent")
     if observed["finish_reason"] == "length":
@@ -200,14 +206,17 @@ def validate_stream(directory, body, thinking):
     return observed, transport
 
 
-def validate_unary(value, body, thinking, expected=None, expected_text=None):
+def validate_unary(value, body, expected=None, expected_text=None):
     require(value.get("model") == body["model"] and len(value["choices"]) == 1, "unary identity/choices differ")
     choice = value["choices"][0]
     require(choice.get("index") == 0, "wrong unary choice index")
     message = choice["message"]
-    content = message.get("content") or ""
-    require(isinstance(content, str) and not any(marker in content for marker in MARKERS), "unary content control markers")
-    require(not thinking or bool((message.get("reasoning_content") or "").strip()), "unary thinking lacks reasoning")
+    require(isinstance(message, dict) and message.get("role") == "assistant", "invalid unary message channel")
+    for field in ("content", "reasoning_content"):
+        require(message.get(field) is None or isinstance(message[field], str), "non-text unary " + field)
+    content = message.get("content") if message.get("content") is not None else ""
+    trace = message.get("reasoning_content") if message.get("reasoning_content") is not None else ""
+    require(not any(marker in content for marker in MARKERS), "unary content control markers")
     usage_counts(value["usage"])
     timing_rates(value["usage"], value.get("timings"))
     raw_calls = message.get("tool_calls") or []
@@ -218,7 +227,7 @@ def validate_unary(value, body, thinking, expected=None, expected_text=None):
         validate_call(calls, body, expected)
     elif expected_text is not None:
         require(not calls and content.strip() == expected_text, "unary semantic task mismatch")
-    return content
+    return {"content": content, "reasoning_observation": reasoning_observation(body, trace)}
 
 
 def validate_direct(root, manifest, source_requests):
@@ -226,6 +235,7 @@ def validate_direct(root, manifest, source_requests):
     replays = [row for row in observations if row["kind"] == "unary-replay"]
     require(len(replays) == len(source_requests), "missing unary replay observations")
     seen = set()
+    summaries = []
     for row in replays:
         key = row["source"]
         require(key in source_requests and key not in seen, "duplicate/unknown replay association")
@@ -236,7 +246,9 @@ def validate_direct(root, manifest, source_requests):
         wanted.pop("stream_options", None)
         require(body == wanted and row["source_body_sha256"] == hashlib.sha256(encode(original)).hexdigest(), "unary replay changed matched settings/body")
         value, _ = replay(inside(root, row["wire"]))
-        validate_unary(value, body, manifest["plan"]["thinking"] != "off", expected, expected_text)
+        validate_settings(body, manifest["plan"])
+        observed = validate_unary(value, body, expected, expected_text)
+        summaries.append({**row, "reasoning_observation": observed["reasoning_observation"]})
     for kind, expected in (("structured", STRUCTURED_EXPECTED), ("image", IMAGE_EXPECTED)):
         rows = [r for r in observations if r["kind"] == kind]
         require(len(rows) == 1 and rows[0]["surface"] == "direct-api-not-omp", "direct observation surface mislabeled/missing")
@@ -245,7 +257,9 @@ def validate_direct(root, manifest, source_requests):
         require(body["stream"] is False and body["model"] == manifest["plan"]["model"], "direct request model/mode differs")
         validate_settings(body, manifest["plan"])
         value, _ = replay(wire)
-        text = validate_unary(value, body, manifest["plan"]["thinking"] != "off")
+        observed = validate_unary(value, body)
+        text = observed["content"]
+        summaries.append({**rows[0], "reasoning_observation": observed["reasoning_observation"]})
         if kind == "structured":
             require(body.get("response_format", {}).get("type") == "json_schema", "no structured schema requested")
             require(body["response_format"]["json_schema"]["schema"] == STRUCTURED_SCHEMA, "structured schema differs from fixture")
@@ -261,6 +275,7 @@ def validate_direct(root, manifest, source_requests):
                 "vision prompt differs from frozen visible-content task")
             require(text == expected, "semantically wrong image result")
     require(len(observations) == len(replays) + 2, "unknown direct observation")
+    return summaries
 
 
 def validate_reference(root, manifest):
@@ -300,7 +315,7 @@ def validate_run(root):
     clients = manifest["clients"]
     for field in ("session_id", "root", "workspace", "session_dir", "sentinel"):
         require(len({c[field] for c in clients}) == len(clients), "shared conversation state roots")
-    source_requests, summaries = {}, []
+    source_requests, summaries, sessions = {}, [], []
     all_sentinels = {c["sentinel"] for c in clients}
     for client in clients:
         require(client["thinking"] == plan["thinking"] and len(client["turns"]) == 6, "effort/resumed turn count changed")
@@ -333,13 +348,17 @@ def validate_run(root):
         require(initial_body["model"] == plan["model"] and initial_body["stream"] is True, "bootstrap model/mode differs")
         validate_settings(initial_body, plan)
         require(not any(s in encode(initial_body).decode() for s in all_sentinels - {client["sentinel"]}), "bootstrap leaked another client state")
-        initial_observed, _ = validate_stream(inside(root, bootstrap_records[0]), initial_body, plan["thinking"] != "off")
+        initial_observed, _ = validate_stream(inside(root, bootstrap_records[0]), initial_body)
         require(not initial_observed["calls"] and initial_observed["content"].strip() == bootstrap_content(client["sentinel"]), "bootstrap semantic outcome differs")
         validate_prompt(initial_body["messages"][-1], client["bootstrap_prompt"], client["workspace"], 0)
         source_requests[bootstrap_records[0]] = (initial_body, None, bootstrap_content(client["sentinel"]))
         summaries.append({"wire": bootstrap_records[0], "client": client["sentinel"], "session_id": client["session_id"],
                           "client_pid": bootstrap["pid"], "turn": "bootstrap", "usage": initial_observed["usage"],
-                          "rates": initial_observed["rates"], "semantic_ttft_ms": initial_observed["semantic_ttft_ms"]})
+                          "rates": initial_observed["rates"], "semantic_ttft_ms": initial_observed["semantic_ttft_ms"],
+                          "reasoning_observation": initial_observed["reasoning_observation"]})
+        reasoning_responses = int(initial_observed["reasoning_observation"]["reasoning_present"])
+        reasoning_characters = initial_observed["reasoning_observation"]["reasoning_characters"]
+        response_count = 1
         prior = initial_body["messages"]
         seen_ids = set()
         for turn, receipt in enumerate(client["turns"]):
@@ -365,7 +384,7 @@ def validate_run(root):
                     require(len(extension) == 2 and extension[0].get("role") == "assistant"
                             and text_content(extension[0]).strip() == (bootstrap_content(client["sentinel"]) if turn == 0 else final_content(turn - 1, client["sentinel"])),
                             "previous assistant final was not resumed")
-                observed, transport = validate_stream(wire, body, plan["thinking"] != "off")
+                observed, transport = validate_stream(wire, body)
                 require(transport.get("client_id") == client["sentinel"], "proxy/client association differs")
                 require(transport.get("pid") in (None, receipt["pid"]), "proxy/client PID association differs")
                 require(not any(s in encode(body).decode() + observed["content"] for s in all_sentinels - {client["sentinel"]}), "foreign client sentinel leaked")
@@ -373,10 +392,14 @@ def validate_run(root):
                 allowed = seen_ids if not entries else seen_ids | {call["id"] for call in entries[0][1]["calls"]}
                 require(history_calls.keys() == allowed, "unobserved/injected historical tool call")
                 summaries.append({"wire": name, "client": client["sentinel"], "session_id": client["session_id"], "client_pid": receipt["pid"], "turn": turn, "usage": observed["usage"], "rates": observed["rates"], "semantic_ttft_ms": observed["semantic_ttft_ms"],
+                                  "reasoning_observation": observed["reasoning_observation"],
                                   "common_prefix_messages": len(prior) if prior else 0,
                                   "common_prefix_tokens": {"status": "required-not-collected", "reason": "general omp/tool template tokens not exposed; JSON/message prefix is not a token ledger"}})
                 entries.append((body, observed))
                 prior = body["messages"]
+                reasoning_responses += int(observed["reasoning_observation"]["reasoning_present"])
+                reasoning_characters += observed["reasoning_observation"]["reasoning_characters"]
+                response_count += 1
             expected = expected_call(turn, Path(client["workspace"]), client["sentinel"])
             call = validate_call(entries[0][1]["calls"], entries[0][0], expected)
             require(call["id"] not in seen_ids, "reused tool id across turns")
@@ -392,9 +415,16 @@ def validate_run(root):
             source_requests[records[0]] = (entries[0][0], expected, None)
             source_requests[records[1]] = (entries[1][0], None, final_content(turn, client["sentinel"]))
         require(len(seen_ids) == 6, "incomplete tools")
+        require(plan["thinking"] == "off" or reasoning_responses > 0,
+                f'client {client["sentinel"]} lacks nonempty SSE reasoning evidence')
+        sessions.append({"client": client["sentinel"], "session_id": client["session_id"],
+                         "requested_mode": client["thinking"], "sse_responses": response_count,
+                         "reasoning_responses": reasoning_responses,
+                         "reasoning_characters": reasoning_characters})
     require(len(source_requests) == len(manifest["proxy_records"]), "orphan proxy transactions")
     require(manifest["cleanup"].get("verified") is True, "owned proxy/client cleanup incomplete")
-    validate_direct(root, manifest, source_requests)
+    direct_summaries = validate_direct(root, manifest, source_requests)
     require(manifest["required_not_collected"], "remaining B6 gaps erased")
     return {"verified": True, "meaning": "captured client/tool/wire consistency, NOT B6 threshold freeze or model acceptance", "purpose": manifest["purpose"], "observations": summaries,
+            "sessions": sessions, "direct_observations": direct_summaries,
             "required_not_collected": manifest["required_not_collected"]}
