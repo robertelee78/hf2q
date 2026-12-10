@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.request
 
-from adr066_reference_wire import digest, encode, exchange, replay, usage_counts
+from adr066_reference_wire import HTTPStatusError, digest, encode, exchange, replay, usage_counts
 from capture_adr066_reference_runtime import LEVERS, listening, now
 from verify_adr066_reference_lock import DEFAULT_LOCK, file_identity, require
 from verify_adr066_release_binary import BINARY_SHA256, BINARY_SIZE, hash_stream
@@ -214,11 +214,11 @@ class Capture:
         self.tail = None
         self.corpus_tokens = None
 
-    def json(self, route, body, label):
+    def json(self, route, body, label, *, deadline=None):
         self.sequence += 1
         result, _ = exchange(self.plan["port"], route, body,
                              self.root / f"{self.sequence:05d}-{label}", self.plan["request_timeout_s"],
-                             self.plan["max_response_bytes"])
+                             self.plan["max_response_bytes"], deadline=deadline)
         return result
 
     def prepare_tokenizer(self, model):
@@ -367,9 +367,134 @@ def observe(plan, output, metadata, barrier, all_sentinels):
     return result
 
 
+def collect_cells(plan, capture, model, expected_settings, cells, observations, abort):
+    """Shared network executor; real callers validate the full plan and runtime first."""
+    capture.prepare_tokenizer(model)
+    all_sentinels = sorted({sentinel_for(cell, repeat, client) for cell in plan["cells"]
+                            for repeat in range(plan["warmups"] + plan["repeats"])
+                            for client in range(cell["clients"])})
+    last_arm = cells[0]["arm"]
+    for cell in cells:
+        if cell["arm"] != last_arm:
+            reset_props = reset_model(capture, model)
+            require(reset_props["settings"] == expected_settings
+                    and reset_props["default_generation_settings"]["n_ctx"] == CONTEXT,
+                    "effective reference settings changed on reload")
+            last_arm = cell["arm"]
+        for repeat in range(plan["warmups"] + plan["repeats"]):
+            prepared = []
+            sentinels = [sentinel_for(cell, repeat, client) for client in range(cell["clients"])]
+            for client, sentinel in enumerate(sentinels):
+                key = f"{cell['id']}-r{repeat}-c{client}"
+                prefix = f"Session {sentinel}. Begin your answer with exactly {sentinel}; then summarize the following data.\n"
+                cold, cold_ids, cold_probe = capture.exact_content(prefix, cell["cold_prompt_tokens"], model, key + "-cold")
+                warm, warm_ids, warm_probe = capture.exact_content(cold, cell["warm_prompt_tokens"], model, key + "-warm", cell["cold_prompt_tokens"])
+                common = next((i for i, (a, b) in enumerate(zip(cold_ids, warm_ids)) if a != b),
+                              min(len(cold_ids), len(warm_ids)))
+                prepared.append((cold, warm, common, cold_probe, warm_probe))
+            manifest = []
+            for phase in ("cold", "warm"):
+                for client, (cold, warm, common, cold_probe, warm_probe) in enumerate(prepared):
+                    key = f"{cell['label']}-{cell['clients']}-r{repeat}-c{client}"
+                    manifest.append({"cell": cell["id"], "phase": phase, "repeat": repeat,
+                                     "warmup": repeat < plan["warmups"], "client": client,
+                                     "sentinel": sentinels[client], "common_prefix_tokens": common,
+                                     "previous_prompt_tokens": cell["cold_prompt_tokens"],
+                                     "prompt_tokens": cell[phase + "_prompt_tokens"],
+                                     "tokenization_directory": cold_probe if phase == "cold" else warm_probe,
+                                     "body": request_body(cold if phase == "cold" else warm, model, cell["arm"], key, plan)})
+            # Freeze every cohort body before any generation; failures never retry.
+            put_json(capture.root / f"{cell['id']}-r{repeat}-requests.json", manifest)
+            for phase in ("cold", "warm"):
+                props = capture.json("/props", None, cell["id"] + f"-r{repeat}-{phase}-props-before")
+                require(props["settings"] == expected_settings
+                        and props["default_generation_settings"]["n_ctx"] == CONTEXT,
+                        "effective reference settings changed before cohort")
+                capture.json("/metrics.json", None, cell["id"] + f"-r{repeat}-{phase}-metrics-before")
+                cohort = [m for m in manifest if m["phase"] == phase]
+                barrier = threading.Barrier(len(cohort))
+                with ThreadPoolExecutor(max_workers=len(cohort)) as pool:
+                    futures = [pool.submit(observe, plan, capture.root / f"stream-{cell['id']}-r{repeat}-{phase}-c{m['client']}", m, barrier, all_sentinels) for m in cohort]
+                    try:
+                        rows = [future.result() for future in as_completed(futures)]
+                    except BaseException:
+                        abort()  # Stop the owned runtime BEFORE waiting for sibling readers.
+                        raise
+                rows.sort(key=lambda o: o["metadata"]["client"])
+                for row in rows:
+                    cached = usage_counts(row["usage"])[1]
+                    row["cache_observation"] = {"cached_tokens": cached,
+                        "cold_zero_reuse": cached == 0 if phase == "cold" else None,
+                        "warm_reuse_slack_tokens": max(0, row["metadata"]["common_prefix_tokens"] - cached) if phase == "warm" else None}
+                observations.extend(rows)
+                props = capture.json("/props", None, cell["id"] + f"-r{repeat}-{phase}-props-after")
+                require(props["settings"] == expected_settings
+                        and props["default_generation_settings"]["n_ctx"] == CONTEXT,
+                        "effective reference settings changed after cohort")
+                capture.json("/metrics.json", None, cell["id"] + f"-r{repeat}-{phase}-metrics-after")
+
+
+def _readiness_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate readiness JSON field")
+        result[key] = value
+    return result
+
+
+def await_models_ready(process, capture):
+    """Only the freshly owned runtime's discovery endpoint may report loading."""
+    plan = capture.plan
+    deadline = time.monotonic() + plan["ready_timeout_s"]
+    while True:
+        require(process.poll() is None, "reference exited before ready")
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "reference ready deadline exceeded")
+        with socket.socket() as probe:
+            probe.settimeout(min(.2, remaining))
+            available = probe.connect_ex(("127.0.0.1", plan["port"])) == 0
+        if available:
+            ready = []
+            try:
+                models = capture.json("/v1/models", None, "ready-models", deadline=deadline)
+            except HTTPStatusError as error:
+                # Pinned models.zig:527-529/router.zig, errors.zig:437-460.
+                # This is not a generation retry or a general 503 exemption.
+                if error.status != 503 or error.headers.get("content-type", "").split(";")[0] != "application/json":
+                    raise
+                body = json.loads(error.body, object_pairs_hook=_readiness_fields)
+                details = body.get("error") if isinstance(body, dict) else None
+                if not (isinstance(body, dict) and body.keys() == {"error"}
+                        and isinstance(details, dict) and details.keys() == {"message", "type", "param", "code"}
+                        and details["message"] in ("Registry not ready", "Server not ready")
+                        and details["type"] == "internal_error" and details["param"] is None
+                        and type(details["code"]) is int and details["code"] == 503):
+                    raise
+            else:
+                require(isinstance(models, dict) and isinstance(models.get("data"), list), "malformed readiness models body")
+                for model in models["data"]:
+                    require(isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"]
+                            and type(model.get("loaded")) is bool and isinstance(model.get("state"), str),
+                            "malformed readiness model entry")
+                    if model["loaded"] and model["state"] == "ready":
+                        ready.append(model)
+                require(len(ready) <= 1, "more than one loaded model")
+            require(process.poll() is None, "reference exited before ready")
+            if ready:
+                require(time.monotonic() < deadline, "reference ready deadline exceeded")
+                return models, ready
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+
+
 def run(args):
     plan = json.loads(args.plan.read_bytes())
     validate_plan(plan)
+    require(getattr(args, "reserved_host", False), "explicit reserved-host authorization required")
+    cell_id = getattr(args, "cell", None)
+    cells = plan["cells"] if cell_id is None else [c for c in plan["cells"] if c["id"] == cell_id]
+    require(cell_id is None or len(cells) == 1, "unknown declared matrix cell")
     binding = preflight(args, plan)
     args.output.mkdir()
     # These input receipts are small. Copy no shard/model content.
@@ -380,6 +505,10 @@ def run(args):
               "purpose": "reference measurement only; NOT B6 freeze/quality qualification", "binding": binding,
               "required_not_collected": {k: {"status": "required-not-collected", "reason": v} for k, v in REQUIRED.items()},
               "observations": [], "cleanup": {"process_stopped": False, "listener_gone": False}}
+    if cell_id is not None:
+        result["schema"] = "hf2q.adr066-reference-baseline-cell.v1"
+        result["unit"] = {"cell_id": cell_id, "full_plan_sha256": digest(args.plan),
+                          "runtime_starts": 0, "prefix_state": "fresh-owned-runtime"}
     process = None
     home = None
     capture = Capture(plan, args.output)
@@ -393,20 +522,9 @@ def run(args):
                 with (args.output / "runtime.log").open("xb") as log:
                     process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
                     result["pid"] = process.pid
-                    # Readiness polling is bounded and explicitly recorded. Generation requests NEVER retry.
-                    deadline = time.monotonic() + plan["ready_timeout_s"]
-                    models = None
-                    while time.monotonic() < deadline:
-                        require(process.poll() is None, "reference exited before ready")
-                        if listening(plan["port"]):
-                            models = capture.json("/v1/models", None, "ready-models")
-                            ready = [m for m in models.get("data", []) if m.get("loaded") and m.get("state") == "ready"]
-                            if ready:
-                                require(len(ready) == 1, "more than one loaded model")
-                                break
-                        time.sleep(1)
-                    else:
-                        raise ValueError("reference ready deadline exceeded")
+                    if cell_id is not None:
+                        result["unit"]["runtime_starts"] = 1
+                    models, ready = await_models_ready(process, capture)
                     model = ready[0]["id"]
                     result["model_id"] = model
                     props = capture.json("/props", None, "props-ready")
@@ -419,70 +537,11 @@ def run(args):
                     require(expected_settings == plan["server_profile"], "effective reference fast settings differ")
                     require(ready[0]["meta"]["architecture"] == "deepseek_v41"
                             and ready[0]["meta"]["spec_exact"] is False, "wrong loaded model/exact-row mode")
-                    capture.prepare_tokenizer(model)
-                    all_sentinels = sorted({sentinel_for(cell, repeat, client) for cell in plan["cells"]
-                                            for repeat in range(plan["warmups"] + plan["repeats"])
-                                            for client in range(cell["clients"])})
-                    last_arm = next(iter(ARMS))
-                    for cell in plan["cells"]:
-                        if cell["arm"] != last_arm:
-                            reset_props = reset_model(capture, model)
-                            require(reset_props["settings"] == expected_settings
-                                    and reset_props["default_generation_settings"]["n_ctx"] == CONTEXT,
-                                    "effective reference settings changed on reload")
-                            last_arm = cell["arm"]
-                        for repeat in range(plan["warmups"] + plan["repeats"]):
-                            prepared = []
-                            sentinels = [sentinel_for(cell, repeat, client) for client in range(cell["clients"])]
-                            for client, sentinel in enumerate(sentinels):
-                                key = f"{cell['id']}-r{repeat}-c{client}"
-                                prefix = f"Session {sentinel}. Begin your answer with exactly {sentinel}; then summarize the following data.\n"
-                                cold, cold_ids, cold_probe = capture.exact_content(prefix, cell["cold_prompt_tokens"], model, key + "-cold")
-                                warm, warm_ids, warm_probe = capture.exact_content(cold, cell["warm_prompt_tokens"], model, key + "-warm", cell["cold_prompt_tokens"])
-                                common = 0
-                                for a, b in zip(cold_ids, warm_ids):
-                                    if a != b:
-                                        break
-                                    common += 1
-                                prepared.append((cold, warm, common, cold_probe, warm_probe))
-                            # Every exact request for this cohort is written BEFORE any of its generation calls.
-                            # The retained bodies are the candidate's matched-input authority.
-                            manifest = []
-                            for phase in ("cold", "warm"):
-                                for client, (cold, warm, common, cold_probe, warm_probe) in enumerate(prepared):
-                                    key = f"{cell['label']}-{cell['clients']}-r{repeat}-c{client}"
-                                    manifest.append({"cell": cell["id"], "phase": phase, "repeat": repeat,
-                                                     "warmup": repeat < plan["warmups"], "client": client,
-                                                     "sentinel": sentinels[client], "common_prefix_tokens": common,
-                                                     "previous_prompt_tokens": cell["cold_prompt_tokens"],
-                                                     "prompt_tokens": cell[phase + "_prompt_tokens"],
-                                                     "tokenization_directory": cold_probe if phase == "cold" else warm_probe,
-                                                     "body": request_body(cold if phase == "cold" else warm, model, cell["arm"], key, plan)})
-                            put_json(args.output / f"{cell['id']}-r{repeat}-requests.json", manifest)
-                            for phase in ("cold", "warm"):
-                                capture.json("/props", None, cell["id"] + f"-r{repeat}-{phase}-props-before")
-                                capture.json("/metrics.json", None, cell["id"] + f"-r{repeat}-{phase}-metrics-before")
-                                cohort = [m for m in manifest if m["phase"] == phase]
-                                barrier = threading.Barrier(len(cohort))
-                                with ThreadPoolExecutor(max_workers=len(cohort)) as pool:
-                                    futures = [pool.submit(observe, plan, args.output / f"stream-{cell['id']}-r{repeat}-{phase}-c{m['client']}", m, barrier, all_sentinels) for m in cohort]
-                                    try:
-                                        observations = [future.result() for future in as_completed(futures)]
-                                    except BaseException:
-                                        # Stop owned inference before the executor waits for other readers.
-                                        # Their sockets then reach EOF; no hours-long sibling ghost request.
-                                        stop(process, plan["port"])
-                                        raise
-                                observations.sort(key=lambda o: o["metadata"]["client"])
-                                # Preserve unexpected reuse instead of relabelling a contaminated cold run.
-                                for observation in observations:
-                                    p, cached, _ = usage_counts(observation["usage"])
-                                    observation["cache_observation"] = {"cached_tokens": cached,
-                                        "cold_zero_reuse": cached == 0 if phase == "cold" else None,
-                                        "warm_reuse_slack_tokens": max(0, observation["metadata"]["common_prefix_tokens"] - cached) if phase == "warm" else None}
-                                result["observations"].extend(observations)
-                                capture.json("/props", None, cell["id"] + f"-r{repeat}-{phase}-props-after")
-                                capture.json("/metrics.json", None, cell["id"] + f"-r{repeat}-{phase}-metrics-after")
+                    collect_cells(plan, capture, model, expected_settings, cells,
+                                  result["observations"], lambda: stop(process, plan["port"]))
+                    if cell_id is not None:
+                        require(not any(o["foreign_sentinels"] for o in result["observations"]),
+                                "foreign sentinel in independent cell")
                     result["collection_complete"] = True
             finally:
                 result["cleanup"] = stop(process, plan["port"])
@@ -511,10 +570,13 @@ def run(args):
     require(result["verified"], "reference collection/cleanup incomplete")
 
 
-def validate(directory):
+def validate_bundle(directory):
+    directory = Path(directory)
     receipt = json.loads((directory / "receipt.json").read_bytes())
-    require(receipt["schema"] == "hf2q.adr066-reference-baseline.v1" and receipt["verified"], "incomplete measurement receipt")
+    require(receipt["schema"] in ("hf2q.adr066-reference-baseline.v1", "hf2q.adr066-reference-baseline-cell.v1")
+            and receipt["verified"], "incomplete measurement receipt")
     require(all(receipt["cleanup"][k] for k in ("process_stopped", "listener_gone", "scratch_home_removed")), "cleanup not proven")
+    require(receipt.get("collection_complete") is True, "declared collection incomplete")
     plan = json.loads((directory / "plan.json").read_bytes())
     validate_plan(plan)
     for name, expected in receipt["files"].items():
@@ -530,44 +592,102 @@ def validate(directory):
     for key, name in (("payload_receipt", "payload-receipt.json"), ("release_receipt", "release-receipt.json"), ("host_receipt", "host-receipt.json")):
         require(receipt["binding"]["inputs"][key] == digest(directory / name), "input receipt binding differs")
     require(receipt["binding"]["inputs"]["plan"] == digest(directory / "plan.json"), "plan binding differs")
-    expected_count = sum(c["clients"] * 2 * (plan["repeats"] + plan["warmups"]) for c in plan["cells"])
-    require(len(receipt["observations"]) == expected_count, "missing matrix observations")
+    unit = receipt.get("unit")
+    cells = plan["cells"]
+    if receipt["schema"] == "hf2q.adr066-reference-baseline-cell.v1":
+        require(isinstance(unit, dict), "independent cell identity missing")
+        cells = [c for c in plan["cells"] if c["id"] == unit.get("cell_id")]
+        require(type(unit.get("runtime_starts")) is int, "independent runtime start count must be an integer")
+        require(len(cells) == 1 and unit == {
+            "cell_id": cells[0]["id"], "full_plan_sha256": digest(directory / "plan.json"),
+            "runtime_starts": 1, "prefix_state": "fresh-owned-runtime"}, "independent cell/full-plan binding differs")
+        require(type(receipt.get("pid")) is int and receipt["pid"] > 0, "owned cell process identity missing")
+        require(receipt["props_ready"]["settings"] == plan["server_profile"]
+                and receipt["props_ready"]["default_generation_settings"]["n_ctx"] == CONTEXT,
+                "independent cell effective profile differs")
+    else:
+        require(unit is None, "monolithic receipt relabelled as cell")
+    summaries = replay_observations(directory, plan, receipt, cells)
+    if unit is not None:
+        require(not any(o["foreign_sentinels"] for o in receipt["observations"]), "foreign sentinel in independent cell")
+    return {"verified": True, "scope": "cell" if unit else "matrix", "unit": unit,
+            "meaning": "wire/receipt consistency only; NOT B6 acceptance or freeze",
+            "observed_spread": summaries, "required_not_collected": receipt["required_not_collected"]}
+
+
+def replay_observations(directory, plan, receipt, cells):
+    """One raw-wire authority for full, selected-cell and explicitly simulated observations."""
+    root = directory.resolve()
+    def captured_wire(name):
+        require(isinstance(name, str) and name not in ("", ".", "..")
+                and Path(name).name == name, "wire reference must name an owned capture directory")
+        path = directory / name
+        require(path.resolve().is_relative_to(root), "wire reference escapes captured bundle")
+        require(all(f"{name}/{part}" in receipt["files"]
+                    for part in ("request.http", "response.http", "transport.json")),
+                "wire reference lacks retained digest coverage")
+        return path
+    snapshots = {}
+    for name in receipt["files"]:
+        directory_name = Path(name).parent.name
+        if name.endswith("/response.http") and re.fullmatch(r"\d{5}-.+-props-(before|after)", directory_name):
+            label = directory_name.split("-", 1)[1]
+            require(label not in snapshots, "duplicate cohort profile snapshot")
+            snapshots[label] = directory_name
+    expected_snapshots = {f"{c['id']}-r{r}-{phase}-props-{point}" for c in cells
+                          for r in range(plan["warmups"] + plan["repeats"])
+                          for phase in ("cold", "warm") for point in ("before", "after")}
+    require(snapshots.keys() == expected_snapshots, "missing/extra cohort profile snapshots")
+    for name in snapshots.values():
+        props, transport = replay(captured_wire(name))
+        require(transport["route"] == "/props" and props["settings"] == plan["server_profile"]
+                and props["default_generation_settings"]["n_ctx"] == CONTEXT,
+                "captured cohort profile differs")
+    expected_identities = {(c["id"], r, phase, client) for c in cells
+                           for r in range(plan["warmups"] + plan["repeats"])
+                           for phase in ("cold", "warm") for client in range(c["clients"])}
+    require(len(receipt["observations"]) == len(expected_identities), "missing matrix observations")
+    sentinels = {sentinel_for(c, r, client) for c in plan["cells"]
+                 for r in range(plan["warmups"] + plan["repeats"]) for client in range(c["clients"])}
     seen = set()
     for observation in receipt["observations"]:
         m = observation["metadata"]
         identity = (m["cell"], m["repeat"], m["phase"], m["client"])
+        require(type(m["repeat"]) is int and type(m["client"]) is int
+                and identity in expected_identities, "invalid selected cohort identity")
         require(identity not in seen, "duplicate observation")
         seen.add(identity)
-        cell = next(c for c in plan["cells"] if c["id"] == m["cell"])
+        cell = next(c for c in cells if c["id"] == m["cell"])
         require(0 <= m["repeat"] < plan["repeats"] + plan["warmups"] and 0 <= m["client"] < cell["clients"], "invalid cohort identity")
-        require(m["warmup"] == (m["repeat"] < plan["warmups"]), "warmup relabelled")
+        require(type(m["warmup"]) is bool and m["warmup"] == (m["repeat"] < plan["warmups"]), "warmup relabelled")
+        require(m["previous_prompt_tokens"] == cell["cold_prompt_tokens"], "previous prompt count differs")
         require(m["phase"] in ("cold", "warm") and m["prompt_tokens"] == cell[m["phase"] + "_prompt_tokens"], "wrong phase/token budget")
         expected_sentinel = sentinel_for(cell, m["repeat"], m["client"])
         require(m["sentinel"] == expected_sentinel, "client sentinel differs")
         manifest = json.loads((directory / f"{cell['id']}-r{m['repeat']}-requests.json").read_bytes())
         entry = next(e for e in manifest if e["phase"] == m["phase"] and e["client"] == m["client"])
         require({k: v for k, v in entry.items() if k != "body"} == m, "cohort manifest differs")
-        require(read_body(directory / observation["wire_directory"]) == entry["body"], "request wire differs from frozen cohort")
+        wire = captured_wire(observation["wire_directory"])
+        require(read_body(wire) == entry["body"], "request wire differs from frozen cohort")
         content = entry["body"]["messages"][0]["content"]
         expected_request = request_body(content, receipt["model_id"], cell["arm"], f"{cell['label']}-{cell['clients']}-r{m['repeat']}-c{m['client']}", plan)
         require(entry["body"] == expected_request, "request settings differ from plan")
-        tokens, _ = replay(directory / m["tokenization_directory"])
+        tokenization = captured_wire(m["tokenization_directory"])
+        tokens, _ = replay(tokenization)
         require(len(tokens["tokens"]) == m["prompt_tokens"], "token ledger count differs")
-        require(read_body(directory / m["tokenization_directory"]) == {"model": receipt["model_id"], "content": render(content)}, "token ledger is not the measured prompt")
+        require(read_body(tokenization) == {"model": receipt["model_id"], "content": render(content)}, "token ledger is not the measured prompt")
         cold_entry = next(e for e in manifest if e["phase"] == "cold" and e["client"] == m["client"])
         warm_entry = next(e for e in manifest if e["phase"] == "warm" and e["client"] == m["client"])
         require(warm_entry["body"]["messages"][0]["content"].startswith(cold_entry["body"]["messages"][0]["content"]), "warm request is not a suffix extension")
-        cold_ids = replay(directory / cold_entry["tokenization_directory"])[0]["tokens"]
-        warm_ids = replay(directory / warm_entry["tokenization_directory"])[0]["tokens"]
+        cold_ids = replay(captured_wire(cold_entry["tokenization_directory"]))[0]["tokens"]
+        warm_ids = replay(captured_wire(warm_entry["tokenization_directory"]))[0]["tokens"]
         common = next((i for i, (a, b) in enumerate(zip(cold_ids, warm_ids)) if a != b), min(len(cold_ids), len(warm_ids)))
         require(m["common_prefix_tokens"] == common, "warm prefix ledger differs")
-        wire = directory / observation["wire_directory"]
         stream, transport = replay(wire, True)
         actual = stream.finish_stream(m["prompt_tokens"], plan["output_tokens"], receipt["model_id"])
         for key in ("usage", "timings", "rates", "first_ns", "content", "reasoning", "tool_fragments", "response_id", "finish_reason", "finish_details", "done_count"):
             require(actual[key] == observation[key], f"receipt does not match raw wire: {key}")
         require((actual["first_ns"]["semantic"] - transport["started_ns"]) / 1e6 == observation["ttft_semantic_ms"], "TTFT is not bound to wire reads")
-        sentinels = {sentinel_for(c, r, client) for c in plan["cells"] for r in range(plan["warmups"] + plan["repeats"]) for client in range(c["clients"])}
         foreign = sorted(s for s in sentinels if s != expected_sentinel and s in actual["content"])
         own = expected_sentinel in actual["content"]
         require(observation["foreign_sentinels"] == foreign and observation["own_sentinel_seen"] == own, "isolation receipt differs")
@@ -576,9 +696,10 @@ def validate(directory):
         require(observation["cache_observation"] == {"cached_tokens": cached,
                 "cold_zero_reuse": cached == 0 if m["phase"] == "cold" else None,
                 "warm_reuse_slack_tokens": max(0, common - cached) if m["phase"] == "warm" else None}, "cache observation differs")
+    require(seen == expected_identities, "incomplete cohort identity set")
     # Observed spread only: never choose Metal/quality tolerances or certify a task.
     summaries = {}
-    for cell in plan["cells"]:
+    for cell in cells:
         for phase in ("cold", "warm"):
             for client in range(cell["clients"]):
                 rows = [o for o in receipt["observations"] if o["metadata"]["cell"] == cell["id"]
@@ -595,8 +716,11 @@ def validate(directory):
                     "metrics": {name: {"values": values, "median": statistics.median(values), "min": min(values), "max": max(values)}
                                 if all(v is not None and math.isfinite(v) for v in values)
                                 else {"values": values, "status": "required-not-collected"} for name, values in metrics.items()}}
-    print(json.dumps({"verified": True, "meaning": "wire/receipt consistency only; NOT B6 acceptance or freeze", "observed_spread": summaries,
-                      "required_not_collected": receipt["required_not_collected"]}, indent=2))
+    return summaries
+
+
+def validate(directory):
+    print(json.dumps(validate_bundle(directory), indent=2))
 
 
 def main():
@@ -609,10 +733,19 @@ def main():
     plan.add_argument("--output", type=Path, required=True)
     for name in ("output-tokens", "suffix-tokens", "repeats", "warmups", "port", "ready-timeout", "request-timeout", "stall-timeout", "wire-bytes"):
         plan.add_argument("--" + name, type=int, required=True)
-    execute = commands.add_parser("run", help="parent-reserved real model window ONLY; one process, no generation retry")
-    for name in ("plan", "binary", "model", "payload-receipt", "release-receipt", "host-receipt", "sources", "output"):
-        execute.add_argument("--" + name, type=Path, required=True)
-    execute.add_argument("--reserved-host", action="store_true", required=True)
+    for command in ("run", "run-cell"):
+        execute = commands.add_parser(command, help="parent-reserved owned model window ONLY; no generation retry")
+        for name in ("plan", "binary", "model", "payload-receipt", "release-receipt", "host-receipt", "sources", "output"):
+            execute.add_argument("--" + name, type=Path, required=True)
+        execute.add_argument("--reserved-host", action="store_true", required=True)
+        if command == "run-cell":
+            execute.add_argument("--cell", required=True, help="exact declared full-plan cell id")
+    aggregate = commands.add_parser("aggregate", help="strict offline aggregation of exactly all declared independent cells")
+    aggregate.add_argument("--plan", type=Path, required=True)
+    aggregate.add_argument("--unit", type=Path, action="append", required=True)
+    aggregate.add_argument("--output", type=Path, required=True)
+    aggregate_check = commands.add_parser("validate-aggregate", help="replay explicit aggregate unit inputs; never select attempts")
+    aggregate_check.add_argument("--input", type=Path, required=True)
     check = commands.add_parser("validate", help="offline raw-wire/receipt validation, NOT acceptance")
     check.add_argument("--input", type=Path, required=True)
     args = parser.parse_args()
@@ -622,6 +755,12 @@ def main():
         make_plan(args)
     elif args.command == "validate":
         validate(args.input)
+    elif args.command == "aggregate":
+        from adr066_reference_matrix import aggregate
+        print(json.dumps(aggregate(args.plan, args.unit, args.output), indent=2))
+    elif args.command == "validate-aggregate":
+        from adr066_reference_matrix import validate_aggregate
+        print(json.dumps(validate_aggregate(args.input), indent=2))
     else:
         def interrupted(signum, frame):
             raise InterruptedError(f"capture interrupted by signal {signum}")
