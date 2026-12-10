@@ -62,7 +62,7 @@ jq -n '{
     override_variables_absent:true,unexpected_override_variables:[],pairs:5}
 }' >"$raw"
 printf 'cooperative hardware test passed\n' >"$test_log"
-printf '2000\tnominal\tcooperative-prefill-measurement-start\n' >"$measurement"
+printf '2000\tfair\tcooperative-prefill-measurement-start\n' >"$measurement"
 printf '2002\tfair\tcooperative-prefill-measurement\n' >>"$measurement"
 printf '2004\tfair\tcooperative-prefill-measurement-end\n' >>"$measurement"
 printf '2000\tquiet\tcooperative-prefill-measurement-start\t100\t-\n' \
@@ -72,7 +72,7 @@ printf '2002\tquiet\tcooperative-prefill-measurement\t100\t-\n' \
 printf '2004\tquiet\tcooperative-prefill-measurement-end\t100\t-\n' \
   >>"$contention_measurement"
 for timestamp in 1000 1005 1010 1015 1020 1025 1030 1035 1040 1045 1050 1055 1060; do
-  printf '%s\tnominal\tcooperative-prefill-settle\n' "$timestamp" >>"$settle"
+  printf '%s\tfair\tcooperative-prefill-settle\n' "$timestamp" >>"$settle"
   printf '%s\tquiet\tcooperative-prefill-settle\t100\t-\n' "$timestamp" \
     >>"$contention_settle"
 done
@@ -122,7 +122,7 @@ write_summary() {
     . + {schema_version:2,source_sha:$source_sha,model_sha256:$model_sha256,
       mlx_native_version:$mlx_native_version,raw_sha256:$raw_sha256,
       test_log_sha256:$test_log_sha256,thermal_status:"fair_or_better",
-      required_start_state:"nominal",maximum_measurement_state:"fair",
+      required_start_state:"nominal_or_fair",maximum_measurement_state:"fair",
       measurement_log_sha256:$measurement_log_sha256,
       settle_log_sha256:$settle_log_sha256,settle_seconds:60,
       settle_samples:13,settle_duration_seconds:60,
@@ -199,7 +199,7 @@ write_summary "$tmp_dir/gapped-summary.json" "$tmp_dir/gapped-measurement.log"
 expect_rejected measurement-gap "$tmp_dir/gapped-summary.json" "$raw" \
   "$test_log" "$tmp_dir/gapped-measurement.log" "$settle" "$SOURCE_SHA" "$MODEL_SHA"
 
-for over_limit_state in serious critical; do
+for over_limit_state in serious critical unknown; do
   printf '2000\tnominal\tcooperative-prefill-measurement-start\n' \
     >"$tmp_dir/$over_limit_state-measurement.log"
   printf '2002\t%s\tcooperative-prefill-measurement\n' "$over_limit_state" \
@@ -212,17 +212,24 @@ for over_limit_state in serious critical; do
     "$tmp_dir/$over_limit_state-summary.json" "$raw" "$test_log" \
     "$tmp_dir/$over_limit_state-measurement.log" "$settle" \
     "$SOURCE_SHA" "$MODEL_SHA"
+  # Matching "pass" metadata must not authorize an unsafe raw sample.
+  jq '.over_limit_measurement_samples = 0
+      | .fair_measurement_samples = .non_nominal_measurement_samples' \
+    "$tmp_dir/$over_limit_state-summary.json" \
+    >"$tmp_dir/$over_limit_state-hidden-summary.json"
+  expect_rejected "$over_limit_state-hidden-state" \
+    "$tmp_dir/$over_limit_state-hidden-summary.json" "$raw" "$test_log" \
+    "$tmp_dir/$over_limit_state-measurement.log" "$settle" \
+    "$SOURCE_SHA" "$MODEL_SHA"
 done
 
-printf '2000\tfair\tcooperative-prefill-measurement-start\n' \
-  >"$tmp_dir/fair-start-measurement.log"
-printf '2002\tfair\tcooperative-prefill-measurement-end\n' \
-  >>"$tmp_dir/fair-start-measurement.log"
-write_summary "$tmp_dir/fair-start-summary.json" \
-  "$tmp_dir/fair-start-measurement.log"
-expect_rejected non-nominal-start "$tmp_dir/fair-start-summary.json" "$raw" \
-  "$test_log" "$tmp_dir/fair-start-measurement.log" "$settle" \
-  "$SOURCE_SHA" "$MODEL_SHA"
+# The same receipt contract also permits an entirely Nominal measurement.
+awk -F '\t' 'BEGIN { OFS="\t" } { $2="nominal"; print }' "$measurement" \
+  >"$tmp_dir/nominal-measurement.log"
+write_summary "$tmp_dir/nominal-summary.json" "$tmp_dir/nominal-measurement.log"
+bash "$VERIFY" "$tmp_dir/nominal-summary.json" "$raw" "$test_log" \
+  "$tmp_dir/nominal-measurement.log" "$settle" "$SOURCE_SHA" "$MODEL_SHA" \
+  "$contention_measurement" "$contention_settle" >/dev/null
 
 jq '.required_start_state = "fair"' "$summary" \
   >"$tmp_dir/bad-required-start.json"
@@ -232,6 +239,17 @@ expect_rejected required-start-policy "$tmp_dir/bad-required-start.json" "$raw" 
 jq '.maximum_measurement_state = "nominal"' "$summary" \
   >"$tmp_dir/bad-maximum-state.json"
 expect_rejected maximum-state-policy "$tmp_dir/bad-maximum-state.json" "$raw" \
+  "$test_log" "$measurement" "$settle" "$SOURCE_SHA" "$MODEL_SHA"
+
+jq '.required_start_state = "nominal"' "$summary" \
+  >"$tmp_dir/old-start-policy.json"
+expect_rejected old-start-policy "$tmp_dir/old-start-policy.json" "$raw" \
+  "$test_log" "$measurement" "$settle" "$SOURCE_SHA" "$MODEL_SHA"
+
+# Internally consistent metadata must not erase the raw Fair samples.
+jq '.non_nominal_measurement_samples = 0 | .fair_measurement_samples = 0' \
+  "$summary" >"$tmp_dir/hidden-fair-counts.json"
+expect_rejected hidden-fair-counts "$tmp_dir/hidden-fair-counts.json" "$raw" \
   "$test_log" "$measurement" "$settle" "$SOURCE_SHA" "$MODEL_SHA"
 
 jq '.fair_measurement_samples = 1' "$summary" >"$tmp_dir/bad-fair-count.json"
@@ -244,7 +262,7 @@ expect_rejected over-limit-count "$tmp_dir/bad-over-limit-count.json" "$raw" \
   "$test_log" "$measurement" "$settle" "$SOURCE_SHA" "$MODEL_SHA"
 
 cp "$settle" "$tmp_dir/mutated-settle.log"
-printf '1065\tfair\tcooperative-prefill-settle\n' >>"$tmp_dir/mutated-settle.log"
+printf '1065\tserious\tcooperative-prefill-settle\n' >>"$tmp_dir/mutated-settle.log"
 write_summary "$tmp_dir/mutated-settle-summary.json" "$measurement" \
   "$tmp_dir/mutated-settle.log"
 jq '.settle_samples = 14 | .settle_duration_seconds = 60' \

@@ -108,7 +108,7 @@ jq -n --arg uuid "$run_uuid" --argjson pid "$producer_pid" '
 ' >"$raw"
 jq -cS '.phase_contract.markers[]' "$raw" >"$phase_log"
 
-printf '2000\tnominal\tdecode-cohort-measurement-start\n' >"$measurement"
+printf '2000\tfair\tdecode-cohort-measurement-start\n' >"$measurement"
 printf '2002\tfair\tdecode-cohort-measurement\n' >>"$measurement"
 printf '2004\tfair\tdecode-cohort-measurement-end\n' >>"$measurement"
 printf '2000\tquiet\tdecode-cohort-measurement-start\t100\t-\n' \
@@ -122,8 +122,7 @@ for timestamp in $(seq 1940 2 2000); do
   phase=decode-cohort-loaded-setup
   [[ "$timestamp" == 1940 ]] && phase=decode-cohort-loaded-setup-start
   [[ "$timestamp" == 2000 ]] && phase=decode-cohort-loaded-setup-end
-  state=nominal
-  ((timestamp >= 1950 && timestamp < 1970)) && state=fair
+  state=fair
   printf '%s\t%s\t%s\n' "$timestamp" "$state" "$phase" >>"$setup_thermal"
   printf '%s\tquiet\t%s\t100\t-\n' "$timestamp" "$phase" \
     >>"$setup_contention"
@@ -156,7 +155,7 @@ memory_row 2004 2 8 decode-cohort-measurement-end 10005 30 505 102 20 440 330 20
   >>"$memory_log"
 
 for timestamp in $(seq 1000 5 1060); do
-  printf '%s\tnominal\tdecode-cohort-settle\n' "$timestamp" >>"$settle"
+  printf '%s\tfair\tdecode-cohort-settle\n' "$timestamp" >>"$settle"
   printf '%s\tquiet\tdecode-cohort-settle\t100\t-\n' "$timestamp" \
     >>"$contention_settle"
 done
@@ -203,7 +202,7 @@ write_summary() {
   local setup_fair=$THERMAL_LOG_FAIR_SAMPLES
   local setup_gaps=$THERMAL_LOG_GAPS
   thermal_validate_settle_log "$setup_thermal_path" 0 5 || return 1
-  local setup_nominal_tail=$THERMAL_LOG_DURATION_SECONDS
+  local setup_workload_tail=$THERMAL_LOG_DURATION_SECONDS
   memory_validate_warning_log "$setup_memory_path" 5 1 || return 1
   local setup_memory_json
   setup_memory_json=$(memory_log_summary_json)
@@ -242,7 +241,7 @@ write_summary() {
     --argjson setup_samples "$setup_samples" \
     --argjson setup_duration "$setup_duration" \
     --argjson setup_fair "$setup_fair" --argjson setup_gaps "$setup_gaps" \
-    --argjson setup_nominal_tail "$setup_nominal_tail" \
+    --argjson setup_workload_tail "$setup_workload_tail" \
     --argjson setup_memory_json "$setup_memory_json" \
     --argjson loaded_idle_memory_json "$loaded_idle_memory_json" \
     --argjson measurement_memory_json "$measurement_memory_json" '
@@ -251,7 +250,7 @@ write_summary() {
       test_log_sha256:$test_log_sha256,
       phase_evidence:{policy:"fsynced-run-bound-markers-v1",run_uuid:$run_uuid,
         producer_pid:$producer_pid,test_spawned_at:1940,log_sha256:$phase_log_sha256},
-      thermal_status:"fair_or_better",required_start_state:"nominal",
+      thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
       maximum_measurement_state:"fair",measurement_log_sha256:$measurement_log_sha256,
       settle_log_sha256:$settle_log_sha256,settle_seconds:60,
       thermal_probe:{implementation:"compiled-foundation-helper",
@@ -264,9 +263,9 @@ write_summary() {
       loaded_setup:{thermal:{log_sha256:$setup_thermal_log_sha256,
           samples:$setup_samples,duration_seconds:$setup_duration,
           fair_samples:$setup_fair,telemetry_gaps:$setup_gaps,
-          required_nominal_tail_seconds:30,
-          nominal_tail_seconds:$setup_nominal_tail,
-          nominal_wait_timeout_seconds:240},
+          required_workload_tail_seconds:30,
+          workload_tail_seconds:$setup_workload_tail,
+          workload_wait_timeout_seconds:240},
         host_contention:{log_sha256:$setup_contention_sha,samples:$setup_samples,
           duration_seconds:$setup_duration,contended_samples:0,telemetry_gaps:0}},
       measurement_samples:$measurement_samples,
@@ -337,11 +336,15 @@ for mutation in \
   '.memory_pressure.policy = "darwin25-normal-no-swapout-v1"' \
   'del(.memory_pressure.loaded_idle)' \
   '.required_start_state = "fair"' \
+  '.required_start_state = "nominal"' \
+  '.non_nominal_measurement_samples = 0 | .fair_measurement_samples = 0' \
+  '.fair_measurement_samples += 1' \
+  '.over_limit_measurement_samples = 1' \
   '.maximum_measurement_state = "nominal"' \
-  '.loaded_setup.thermal.nominal_tail_seconds += 1' \
-  '.loaded_setup.thermal.required_nominal_tail_seconds = 20' \
-  '.loaded_setup.thermal.nominal_wait_timeout_seconds = 300' \
-  'del(.loaded_setup.thermal.nominal_tail_seconds)' \
+  '.loaded_setup.thermal.workload_tail_seconds += 1' \
+  '.loaded_setup.thermal.required_workload_tail_seconds = 20' \
+  '.loaded_setup.thermal.workload_wait_timeout_seconds = 300' \
+  'del(.loaded_setup.thermal.workload_tail_seconds)' \
   '.thermal_probe.source_sha256 = ("0" * 64)' \
   'del(.thermal_probe.binary_sha256)'; do
   label=$(printf '%s' "$mutation" | shasum | cut -c1-8)
@@ -512,37 +515,50 @@ write_summary "$tmp_dir/missing-test-name-summary.json" "$raw" "$phase_log" \
 expect_reject missing-test-name "$tmp_dir/missing-test-name-summary.json" \
   "$raw" "$tmp_dir/missing-test-name.log"
 
-awk -F '\t' 'BEGIN { OFS="\t" } NR == 1 { $2="fair" } { print }' \
-  "$setup_thermal" >"$tmp_dir/fair-setup-start.log"
-write_summary "$tmp_dir/fair-setup-start-summary.json" "$raw" "$phase_log" \
-  "$test_log" "$measurement" "$memory_log" "$setup_memory" \
-  "$tmp_dir/fair-setup-start.log"
-expect_reject fair-setup-start "$tmp_dir/fair-setup-start-summary.json" \
-  "$raw" "$test_log" "$measurement" "$memory_log" "$phase_log" \
-  "$setup_memory" "$tmp_dir/fair-setup-start.log"
+# Fully Fair setup, measurement and settle logs above are a passing workload.
+# Revalidated raw telemetry still rejects unsafe states and missing, malformed,
+# backwards or gapped measurement samples even with self-consistent counters.
+for state in serious critical unknown; do
+  awk -F '\t' -v state="$state" 'BEGIN { OFS="\t" }
+    NR == 2 { $2=state } { print }' "$measurement" \
+    >"$tmp_dir/$state-thermal.log"
+  jq --arg sha "$(sha256_file "$tmp_dir/$state-thermal.log")" \
+    '.measurement_log_sha256 = $sha' "$summary" \
+    >"$tmp_dir/$state-thermal-summary.json"
+  expect_reject "$state-thermal" "$tmp_dir/$state-thermal-summary.json" \
+    "$raw" "$test_log" "$tmp_dir/$state-thermal.log"
+done
 
-awk -F '\t' 'BEGIN { OFS="\t" } NR == 1 { $2="fair" } { print }' \
-  "$measurement" >"$tmp_dir/fair-measurement-start.log"
-write_summary "$tmp_dir/fair-measurement-start-summary.json" "$raw" \
-  "$phase_log" "$test_log" "$tmp_dir/fair-measurement-start.log"
-expect_reject fair-measurement-start \
-  "$tmp_dir/fair-measurement-start-summary.json" "$raw" "$test_log" \
-  "$tmp_dir/fair-measurement-start.log"
+for mutation in backwards gap malformed; do
+  case "$mutation" in
+    backwards) filter='NR == 2 { $1=1999 } { print }' ;;
+    gap) filter='NR == 2 { $1=2010 } { print }' ;;
+    malformed) filter='NR == 2 { NF=2 } { print }' ;;
+  esac
+  awk -F '\t' 'BEGIN { OFS="\t" } '"$filter" "$measurement" \
+    >"$tmp_dir/$mutation-thermal.log"
+  jq --arg sha "$(sha256_file "$tmp_dir/$mutation-thermal.log")" \
+    '.measurement_log_sha256 = $sha' "$summary" \
+    >"$tmp_dir/$mutation-thermal-summary.json"
+  expect_reject "$mutation-thermal" "$tmp_dir/$mutation-thermal-summary.json" \
+    "$raw" "$test_log" "$tmp_dir/$mutation-thermal.log"
+done
 
-# A nominal start sample alone is insufficient. The loaded producer must be
-# held at the readiness barrier until the setup log proves a continuously
-# nominal 30-second tail immediately before measurement is armed.
-awk -F '\t' 'BEGIN { OFS="\t" } $1 == 1980 { $2="fair" } { print }' \
-  "$setup_thermal" >"$tmp_dir/short-loaded-nominal-tail.log"
-write_summary "$tmp_dir/short-loaded-nominal-tail-summary.json" "$raw" \
+# A readiness sample alone is insufficient: retain the continuous 30s
+# workload-ready tail requirement immediately before measurement is armed.
+awk -F '\t' 'BEGIN { OFS="\t" } $1 >= 1980 {
+  if ($1 == 1980) $3="decode-cohort-loaded-setup-start"
+  print
+}' "$setup_thermal" >"$tmp_dir/short-loaded-workload-tail.log"
+write_summary "$tmp_dir/short-loaded-workload-tail-summary.json" "$raw" \
   "$phase_log" "$test_log" "$measurement" "$memory_log" "$setup_memory" \
-  "$tmp_dir/short-loaded-nominal-tail.log"
-expect_reject short-loaded-nominal-tail \
-  "$tmp_dir/short-loaded-nominal-tail-summary.json" "$raw" "$test_log" \
+  "$tmp_dir/short-loaded-workload-tail.log"
+expect_reject short-loaded-workload-tail \
+  "$tmp_dir/short-loaded-workload-tail-summary.json" "$raw" "$test_log" \
   "$measurement" "$memory_log" "$phase_log" "$setup_memory" \
-  "$tmp_dir/short-loaded-nominal-tail.log"
+  "$tmp_dir/short-loaded-workload-tail.log"
 
-# Even a valid 30-second nominal tail is not the same run if it is separated
+# Even a valid 30-second workload tail is not the same run if it is separated
 # from measurement arming by an unobserved telemetry gap.
 awk -F '\t' 'BEGIN { OFS="\t" } { $1 += 6; print }' "$measurement" \
   >"$tmp_dir/delayed-measurement.log"
@@ -563,7 +579,7 @@ if bash "$VERIFY" "$tmp_dir/delayed-summary.json" "$raw" "$test_log" \
     "$setup_thermal" "$setup_contention" "$setup_memory" \
     "$loaded_idle_memory" \
     >/dev/null 2>&1; then
-  echo "decode-cohort verifier accepted a detached loaded nominal tail" >&2
+  echo "decode-cohort verifier accepted a detached loaded workload tail" >&2
   exit 1
 fi
 

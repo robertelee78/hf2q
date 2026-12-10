@@ -426,13 +426,13 @@ jq -n --arg run_id "$RUN_ID" --argjson agent "$AGENT_INDEX" '{
 }'
 EOF
 chmod +x "$aggregate_root/scripts/test_deepseek4_agentic.sh"
-thermal_read_state() { THERMAL_STATE=nominal; }
+thermal_read_state() { THERMAL_STATE=fair; }
 mkdir -p "$aggregate_root/receipts"
 FAMILY=deepseek4 AGENTS=4 OUT_DIR="$aggregate_root/receipts" \
   bash "$aggregate_root/scripts/test_full_context_agent_slots.sh" \
   >"$aggregate_root/summary.json" &
 aggregate_pid=$!
-thermal_monitor_nominal_until_cold_receipts \
+thermal_monitor_fair_or_better_until_cold_receipts \
   "$aggregate_root/cold-measurement.log" fixture-cold \
   "$aggregate_root/receipts" 4 0 5 "$aggregate_pid"
 if ! kill -0 "$aggregate_pid" 2>/dev/null; then
@@ -442,6 +442,7 @@ fi
 wait "$aggregate_pid"
 test "$(tail -1 "$aggregate_root/cold-measurement.log" \
   | awk -F '\t' '{print $3}')" = fixture-cold-end
+awk -F '\t' '$2 != "fair" { exit 1 }' "$aggregate_root/cold-measurement.log"
 jq -e '
   .status == "pass"
   and .concurrent_agents == 4

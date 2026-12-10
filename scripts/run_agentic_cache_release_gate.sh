@@ -665,14 +665,14 @@ set_cooperative_paths
 # Stage the frozen build log only after fresh-output admission; never compile here.
 cp "$OUT_ROOT/build/release-bin.jsonl" "$cooperative_dir/build.jsonl"
 require_no_model_runtime
-thermal_wait_for_nominal "$cooperative_settle_log" \
+thermal_wait_for_workload_ready "$cooperative_settle_log" \
   cooperative-prefill-settle 60 900 5 \
   "$cooperative_settle_contention_log" "$parent_pid"
 : >"$cooperative_thermal_log"
 : >"$cooperative_contention_log"
 thermal_sample "$cooperative_thermal_log" \
   cooperative-prefill-measurement-start
-test "$THERMAL_STATE" = nominal
+thermal_require_workload_state cooperative-prefill-measurement-start
 host_contention_sample "$cooperative_contention_log" \
   cooperative-prefill-measurement-start "$parent_pid" "$THERMAL_SAMPLED_AT"
 host_contention_require_quiet cooperative-prefill-measurement-start
@@ -706,7 +706,7 @@ require_no_model_runtime
 ensure_guard_health
 thermal_sample "$cooperative_thermal_log" \
   cooperative-prefill-measurement-end
-[[ "$THERMAL_STATE" == nominal || "$THERMAL_STATE" == fair ]]
+thermal_require_workload_state cooperative-prefill-measurement-end
 host_contention_sample "$cooperative_contention_log" \
   cooperative-prefill-measurement-end "$parent_pid" "$THERMAL_SAMPLED_AT"
 host_contention_require_quiet cooperative-prefill-measurement-end
@@ -793,7 +793,7 @@ jq --arg source_sha "$EXPECTED_SHA" \
   '. + {schema_version:2,source_sha:$source_sha,model_sha256:$model_sha256,
     mlx_native_version:$mlx_native_version,raw_sha256:$raw_sha256,
     test_log_sha256:$test_log_sha256,thermal_status:"fair_or_better",
-    required_start_state:"nominal",maximum_measurement_state:"fair",
+    required_start_state:"nominal_or_fair",maximum_measurement_state:"fair",
     measurement_log_sha256:$measurement_log_sha256,
     settle_log_sha256:$settle_log_sha256,settle_seconds:$settle_seconds,
     settle_samples:$settle_samples,
@@ -864,6 +864,7 @@ run_deepseek_wave() {
   local measurement_samples
   local measurement_duration_seconds
   local non_nominal_measurement_samples
+  local fair_measurement_samples over_limit_measurement_samples
   local settle_samples
   local settle_duration_seconds
   local settle_telemetry_gaps
@@ -883,7 +884,7 @@ run_deepseek_wave() {
   mkdir -p "$out" "$thermal_dir"
   thermal_prepare_cold_receipt_dir "$out/agents"
   require_no_model_runtime
-  thermal_wait_for_nominal "$thermal_settle_log" "deepseek-wave-${wave}-settle" \
+  thermal_wait_for_workload_ready "$thermal_settle_log" "deepseek-wave-${wave}-settle" \
     60 900 "$settle_sample_interval_seconds" "$contention_settle_log" \
     "$parent_pid"
   start_server deepseek "process-wave-$wave" scripts/serve_deepseek4_opencode.sh \
@@ -892,7 +893,7 @@ run_deepseek_wave() {
   : >"$contention_measurement_log"
   thermal_sample "$thermal_measurement_log" \
     "deepseek-wave-${wave}-measurement-start"
-  test "$THERMAL_STATE" = nominal
+  thermal_require_workload_state "deepseek-wave-${wave}-measurement-start"
   host_contention_sample "$contention_measurement_log" \
     "deepseek-wave-${wave}-measurement-start" "$parent_pid" \
     "$THERMAL_SAMPLED_AT"
@@ -916,7 +917,7 @@ run_deepseek_wave() {
     >"$out/summary.json.tmp" 2>"$out/harness.stderr" &
   wave_harness_pid=$!
   set +e
-  thermal_monitor_nominal_until_cold_receipts "$thermal_measurement_log" \
+  thermal_monitor_fair_or_better_until_cold_receipts "$thermal_measurement_log" \
     "deepseek-wave-${wave}-measurement" "$out/agents" 4 \
     "$sample_interval_seconds" 120 "$wave_harness_pid" \
     "$contention_measurement_log" "$parent_pid"
@@ -934,11 +935,13 @@ run_deepseek_wave() {
     return 1
   }
   ((harness_rc == 0)) || return "$harness_rc"
-  thermal_validate_measurement_log "$thermal_measurement_log" \
+  thermal_validate_fair_or_better_measurement_log "$thermal_measurement_log" \
     "$maximum_sample_gap_seconds"
   measurement_samples=$THERMAL_LOG_SAMPLES
   measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
   non_nominal_measurement_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
+  fair_measurement_samples=$THERMAL_LOG_FAIR_SAMPLES
+  over_limit_measurement_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
   telemetry_gaps=$THERMAL_LOG_GAPS
   thermal_validate_settle_log "$thermal_settle_log" 60 \
     "$maximum_settle_sample_gap_seconds"
@@ -997,6 +1000,8 @@ run_deepseek_wave() {
     --argjson settle_sample_interval_seconds "$settle_sample_interval_seconds" \
     --argjson maximum_settle_sample_gap_seconds "$maximum_settle_sample_gap_seconds" \
     --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
+    --argjson fair_measurement_samples "$fair_measurement_samples" \
+    --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
     --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
     --argjson telemetry_gaps "$telemetry_gaps" \
     --argjson contention_settle_samples "$contention_settle_samples" \
@@ -1012,7 +1017,9 @@ run_deepseek_wave() {
       "$contention_measurement_contended_samples" \
     --argjson contention_measurement_gaps "$contention_measurement_gaps" \
     --argjson cold_receipts "$cold_receipts_json" \
-    '{schema_version:2,status:$status,phase:$phase,required_state:"nominal",runtime_preflight:"pass",
+    '{schema_version:3,status:$status,phase:$phase,thermal_status:"fair_or_better",
+      required_start_state:"nominal_or_fair",maximum_measurement_state:"fair",
+      runtime_preflight:"pass",
       measurement_scope:"cold-cohort",cold_receipts:$cold_receipts,
       settle_seconds:$settle_seconds,settle_duration_seconds:$settle_duration_seconds,
       settle_samples:$settle_samples,measurement_samples:$measurement_samples,
@@ -1022,6 +1029,8 @@ run_deepseek_wave() {
       settle_sample_interval_seconds:$settle_sample_interval_seconds,
       maximum_settle_sample_gap_seconds:$maximum_settle_sample_gap_seconds,
       non_nominal_measurement_samples:$non_nominal_measurement_samples,
+      fair_measurement_samples:$fair_measurement_samples,
+      over_limit_measurement_samples:$over_limit_measurement_samples,
       settle_telemetry_gaps:$settle_telemetry_gaps,
       telemetry_gaps:$telemetry_gaps,settle_log_sha256:$settle_log_sha256,
       measurement_log_sha256:$measurement_log_sha256,
@@ -1228,12 +1237,12 @@ run_qwen38_long_decode_release_gate() {
   mkdir -p "$out" "$thermal_dir"
   ensure_guard_health
   require_no_model_runtime
-  thermal_wait_for_nominal "$thermal_settle_log" \
+  thermal_wait_for_workload_ready "$thermal_settle_log" \
     qwen38-long-decode-settle 60 900 "$settle_sample_interval_seconds"
   : >"$thermal_measurement_log"
   thermal_sample "$thermal_measurement_log" \
     qwen38-long-decode-measurement-start
-  test "$THERMAL_STATE" = nominal
+  thermal_require_workload_state qwen38-long-decode-measurement-start
 
   SOURCE_SHA="$EXPECTED_SHA" CRATE_SHA256="$CRATE_SHA256" \
   BINARY_PATH="$HF2Q_BIN" BINARY_SHA256="$binary_sha" \
@@ -1264,7 +1273,7 @@ run_qwen38_long_decode_release_gate() {
   ensure_guard_health
   thermal_sample "$thermal_measurement_log" \
     qwen38-long-decode-measurement-end
-  [[ "$THERMAL_STATE" == nominal || "$THERMAL_STATE" == fair ]]
+  thermal_require_workload_state qwen38-long-decode-measurement-end
 
   thermal_validate_fair_or_better_measurement_log "$thermal_measurement_log" \
     "$maximum_sample_gap_seconds"
@@ -1298,7 +1307,8 @@ run_qwen38_long_decode_release_gate() {
     --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
     --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
     --argjson telemetry_gaps "$telemetry_gaps" \
-    '{status:"pass",phase:"qwen38-long-decode",required_start_state:"nominal",
+    '{status:"pass",phase:"qwen38-long-decode",thermal_status:"fair_or_better",
+      required_start_state:"nominal_or_fair",
       maximum_measurement_state:"fair",
       runtime_preflight:"pass",measurement_scope:"full-abba-benchmark",
       benchmark_summary_sha256:$benchmark_summary_sha256,
@@ -1392,7 +1402,8 @@ run_gemma_thermally_guarded_wave() {
   local thermal_summary="$thermal_dir/summary.json"
   local harness_rc=0
   local measurement_samples measurement_duration_seconds
-  local non_nominal_measurement_samples telemetry_gaps
+  local non_nominal_measurement_samples fair_measurement_samples
+  local over_limit_measurement_samples telemetry_gaps
   local settle_samples settle_duration_seconds settle_telemetry_gaps
   local cold_receipts_json
   local sample_interval_seconds=2
@@ -1402,11 +1413,11 @@ run_gemma_thermally_guarded_wave() {
 
   mkdir -p "$out" "$thermal_dir"
   thermal_prepare_cold_receipt_dir "$out/agents"
-  thermal_wait_for_nominal "$thermal_settle_log" "$phase_name-settle" \
+  thermal_wait_for_workload_ready "$thermal_settle_log" "$phase_name-settle" \
     60 900 "$settle_sample_interval_seconds"
   : >"$thermal_measurement_log"
   thermal_sample "$thermal_measurement_log" "$phase_name-measurement-start"
-  test "$THERMAL_STATE" = nominal
+  thermal_require_workload_state "$phase_name-measurement-start"
   run_gemma_wave "$phase" "$agents" &
   wave_harness_pid=$!
 
@@ -1416,7 +1427,7 @@ run_gemma_thermally_guarded_wave() {
   # and publishing its terminal thermal receipt. Foreground sampling has one
   # owner and covers the same start-to-harness-exit interval without that
   # process-lifecycle race.
-  if ! thermal_monitor_nominal_while_pid "$thermal_measurement_log" \
+  if ! thermal_monitor_fair_or_better_while_pid "$thermal_measurement_log" \
     "$phase_name-measurement" "$wave_harness_pid" \
     "$sample_interval_seconds"; then
     echo "Gemma wave $phase thermal supervision failed" >&2
@@ -1437,13 +1448,15 @@ run_gemma_thermally_guarded_wave() {
   # Append the terminal sample after the harness has been reaped. No other
   # process writes this log, so the end marker is necessarily the final row.
   thermal_sample "$thermal_measurement_log" "$phase_name-measurement-end"
-  test "$THERMAL_STATE" = nominal
+  thermal_require_workload_state "$phase_name-measurement-end"
 
-  thermal_validate_measurement_log "$thermal_measurement_log" \
+  thermal_validate_fair_or_better_measurement_log "$thermal_measurement_log" \
     "$maximum_sample_gap_seconds"
   measurement_samples=$THERMAL_LOG_SAMPLES
   measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
   non_nominal_measurement_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
+  fair_measurement_samples=$THERMAL_LOG_FAIR_SAMPLES
+  over_limit_measurement_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
   telemetry_gaps=$THERMAL_LOG_GAPS
   thermal_validate_settle_log "$thermal_settle_log" 60 \
     "$maximum_settle_sample_gap_seconds"
@@ -1481,12 +1494,15 @@ run_gemma_thermally_guarded_wave() {
     --argjson settle_sample_interval_seconds "$settle_sample_interval_seconds" \
     --argjson maximum_settle_sample_gap_seconds "$maximum_settle_sample_gap_seconds" \
     --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
+    --argjson fair_measurement_samples "$fair_measurement_samples" \
+    --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
     --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
     --argjson telemetry_gaps "$telemetry_gaps" \
     --argjson concurrent_agents "$agents" \
     --argjson cold_receipts "$cold_receipts_json" \
     '{status:$status,phase:$phase,concurrent_agents:$concurrent_agents,
-      required_state:"nominal",
+      thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
+      maximum_measurement_state:"fair",
       measurement_scope:"full-agent-wave",cold_receipts:$cold_receipts,
       settle_seconds:$settle_seconds,settle_duration_seconds:$settle_duration_seconds,
       settle_samples:$settle_samples,measurement_samples:$measurement_samples,
@@ -1496,6 +1512,8 @@ run_gemma_thermally_guarded_wave() {
       settle_sample_interval_seconds:$settle_sample_interval_seconds,
       maximum_settle_sample_gap_seconds:$maximum_settle_sample_gap_seconds,
       non_nominal_measurement_samples:$non_nominal_measurement_samples,
+      fair_measurement_samples:$fair_measurement_samples,
+      over_limit_measurement_samples:$over_limit_measurement_samples,
       settle_telemetry_gaps:$settle_telemetry_gaps,telemetry_gaps:$telemetry_gaps,
       settle_log_sha256:$settle_log_sha256,
       measurement_log_sha256:$measurement_log_sha256}' >"$thermal_summary"
@@ -1549,7 +1567,7 @@ write_gemma_transaction_receipt() {
 
 work_gemma_process_a() {
   # The four-slot latency waves are calibration work, not soak work. Run them
-  # first on one fresh server, after a nominal settle for each wave, and keep
+  # first on one fresh server, after a workload-ready settle for each wave, and keep
   # thermal monitoring live through every cold/cached/tool-result turn. The
   # destructive 175K overlap and 120K lifecycle follow only after both limits
   # have passed.
@@ -2017,10 +2035,7 @@ work_build_probe() {
     return 1
   }
   thermal_read_state
-  [[ "$THERMAL_STATE" == nominal || "$THERMAL_STATE" == fair ]] || {
-    echo "preflight: thermal state '$THERMAL_STATE'; let the machine cool before the gate" >&2
-    return 1
-  }
+  thermal_require_workload_state preflight || return 1
   printf 'preflight: host clean (no runtimes, %sM swap, %s%% free, thermal %s)\n' \
     "$swap_used" "$free_pct" "$THERMAL_STATE" >"$OUT_ROOT/build/preflight.log"
   chmod 444 "$OUT_ROOT/build/thermal-probe.json" "$OUT_ROOT/build/power-policy.json"

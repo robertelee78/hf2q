@@ -313,7 +313,7 @@ run_trial() {
   cp "$OUT_DIR/short-request.json" "$trial_dir/short-request.json"
   printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\n' \
     "$mode" >"$trial_dir/environment.txt"
-  thermal_wait_for_nominal "$trial_dir/settle.log" \
+  thermal_wait_for_workload_ready "$trial_dir/settle.log" \
     "qwen38-trial-${trial_index}-${mode}-settle" \
     "$TRIAL_SETTLE_SECONDS" 900 5
   record_phase "$trial_index" "$mode" trial-start

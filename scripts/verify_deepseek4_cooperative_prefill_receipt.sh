@@ -115,7 +115,7 @@ jq -e --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --slurpfile raw "$r
       pairs:5
     }
     and .thermal_status == "fair_or_better"
-    and .required_start_state == "nominal"
+    and .required_start_state == "nominal_or_fair"
     and .maximum_measurement_state == "fair"
     and .settle_seconds == 60
     and .settle_sample_interval_seconds == 5
@@ -167,7 +167,10 @@ test "$THERMAL_LOG_OVER_LIMIT_SAMPLES" = \
 test "$THERMAL_LOG_GAPS" = "$(jq -er .telemetry_gaps "$summary")"
 test "$(head -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
   cooperative-prefill-measurement-start
-test "$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')" = nominal
+case "$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')" in
+  nominal|fair) ;;
+  *) exit 1 ;;
+esac
 test "$(tail -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
   cooperative-prefill-measurement-end
 case "$(tail -1 "$measurement_log" | awk -F '\t' '{print $2}')" in

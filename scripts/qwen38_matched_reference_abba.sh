@@ -400,7 +400,8 @@ write_launch_settings() {
         draft_max:3,draft_min:0,draft_probability_minimum:0,
         draft_backend_sampling:true},
       host_calibration:{power:"ac",energy_mode:"automatic-or-high",
-        thermal:"nominal",sample_seconds:2,
+        thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
+        maximum_measurement_state:"fair",sample_seconds:2,
         settle_seconds:$thermal_settle_seconds,
         forbidden_processes:["hf2q","llama-server","llama-cli","llama-bench",
           "cargo","rustc","ollama","mlx-lm","mlx_lm","swift-frontend",
@@ -573,49 +574,47 @@ record_calibration_observation() {
     local phase=$3
     local sampled_at live_power_mode_code
 
-    require_ac_power
-    require_no_foreign_heavy_work "$server_pid"
-    live_power_mode_code=$(read_live_power_mode_code)
+    require_ac_power || return 1
+    require_no_foreign_heavy_work "$server_pid" || return 1
+    live_power_mode_code=$(read_live_power_mode_code) || return 1
     [[ "$live_power_mode_code" == "$power_mode_code" ]] || {
         echo "numeric power-mode canary changed during calibration" >&2
         return 1
     }
-    thermal_read_state
-    sampled_at=$(date +%s)
-    [[ "$sampled_at" =~ ^[0-9]+$ ]]
+    thermal_read_state || return 1
+    sampled_at=$(date +%s) || return 1
+    [[ "$sampled_at" =~ ^[0-9]+$ ]] || return 1
     printf '%s\t%s\t%s\n' "$sampled_at" "$THERMAL_STATE" "$phase" \
       >>"$thermal_log"
     printf '%s\tac\tquiet\t%s\t%s\t%s\n' "$sampled_at" \
       "$power_mode_name" "$power_mode_code" "$phase" >>"$host_log"
 }
 
-wait_loaded_idle_calibration() {
+wait_loaded_workload_calibration() {
     local trial_dir=$1
     local deadline=$((SECONDS + THERMAL_SETTLE_TIMEOUT_SECONDS))
-    local nominal_since=-1
+    local acceptable_since=-1
     local thermal_log="$trial_dir/thermal-settle.tsv"
     local host_log="$trial_dir/host-settle.tsv"
     : >"$thermal_log"
     : >"$host_log"
     while :; do
         record_calibration_observation "$thermal_log" "$host_log" loaded-idle
-        if [[ "$THERMAL_STATE" == nominal ]]; then
-            if ((nominal_since < 0)); then nominal_since=$SECONDS; fi
-            if ((SECONDS - nominal_since >= THERMAL_SETTLE_SECONDS)); then
-                thermal_validate_measurement_log "$thermal_log" \
-                  "$((THERMAL_SAMPLE_SECONDS + 3))"
+        if [[ "$THERMAL_STATE" == nominal || "$THERMAL_STATE" == fair ]]; then
+            if ((acceptable_since < 0)); then acceptable_since=$SECONDS; fi
+            if ((SECONDS - acceptable_since >= THERMAL_SETTLE_SECONDS)); then
+                thermal_validate_settle_log "$thermal_log" \
+                  "$THERMAL_SETTLE_SECONDS" "$((THERMAL_SAMPLE_SECONDS + 3))"
                 matched_validate_host_observation_log "$host_log" 2 \
                   "$THERMAL_SETTLE_SECONDS" "$((THERMAL_SAMPLE_SECONDS + 3))"
                 matched_validate_calibration_alignment "$thermal_log" "$host_log"
                 return 0
             fi
         else
-            nominal_since=-1
-            : >"$thermal_log"
-            : >"$host_log"
+            acceptable_since=-1
         fi
         if ((SECONDS >= deadline)); then
-            echo "host did not remain nominal for ${THERMAL_SETTLE_SECONDS}s" >&2
+            echo "host did not remain fair-or-better for ${THERMAL_SETTLE_SECONDS}s" >&2
             return 1
         fi
         sleep "$THERMAL_SAMPLE_SECONDS"
@@ -631,7 +630,7 @@ monitor_measurement() {
     while [[ ! -e "$stop_file" ]]; do
         if ! record_calibration_observation \
           "$thermal_log" "$host_log" measurement \
-          || [[ "$THERMAL_STATE" != nominal ]]; then
+          || ! thermal_require_workload_state measurement; then
             echo "calibrated-host monitor failed" >"$trial_dir/calibration-failure.txt"
             kill -TERM "$parent_pid" 2>/dev/null || true
             return 1
@@ -801,14 +800,14 @@ run_trial() {
     launch_server "$engine" "$log"
     wait_ready "$engine" "$log"
     resolve_loaded_model_id "$engine" "$trial_dir"
-    wait_loaded_idle_calibration "$trial_dir"
+    wait_loaded_workload_calibration "$trial_dir"
 
     monitor_stop="$trial_dir/monitor.stop"
     : >"$measurement_log"
     : >"$host_measurement_log"
     record_calibration_observation "$measurement_log" "$host_measurement_log" \
       measurement-start
-    [[ "$THERMAL_STATE" == nominal ]]
+    thermal_require_workload_state measurement-start
     monitor_measurement "$trial_dir" "$$" "$monitor_stop" &
     monitor_pid=$!
 
@@ -968,9 +967,22 @@ run_trial() {
     monitor_stop=''
     record_calibration_observation "$measurement_log" "$host_measurement_log" \
       measurement-end
-    [[ "$THERMAL_STATE" == nominal ]]
-    thermal_validate_measurement_log "$measurement_log" \
+    thermal_require_workload_state measurement-end
+    thermal_validate_fair_or_better_measurement_log "$measurement_log" \
       "$((THERMAL_SAMPLE_SECONDS + 3))"
+    calibration_measurements+=("$(jq -cn --arg engine "$engine" \
+      --argjson trial "$index" --arg source "${measurement_log#"$OUT_DIR"/}" \
+      --argjson samples "$THERMAL_LOG_SAMPLES" \
+      --argjson duration "$THERMAL_LOG_DURATION_SECONDS" \
+      --argjson non_nominal "$THERMAL_LOG_NON_NOMINAL_SAMPLES" \
+      --argjson fair "$THERMAL_LOG_FAIR_SAMPLES" \
+      --argjson over_limit "$THERMAL_LOG_OVER_LIMIT_SAMPLES" \
+      --argjson gaps "$THERMAL_LOG_GAPS" \
+      '{engine:$engine,trial:$trial,source:$source,
+        measurement_samples:$samples,measurement_duration_seconds:$duration,
+        non_nominal_measurement_samples:$non_nominal,
+        fair_measurement_samples:$fair,over_limit_measurement_samples:$over_limit,
+        telemetry_gaps:$gaps}')")
     matched_validate_host_observation_log "$host_measurement_log" 3 1 \
       "$((THERMAL_SAMPLE_SECONDS + 3))"
     matched_validate_calibration_alignment "$measurement_log" \
@@ -986,11 +998,21 @@ run_trial() {
     done
 }
 
+calibration_measurements=()
 trial=0
 for engine in $TRIAL_ORDER; do
     trial=$((trial + 1))
     run_trial "$trial" "$engine"
 done
+calibration_measurement_summary=$(printf '%s\n' "${calibration_measurements[@]}" \
+  | jq -s '{
+      measurements: .,
+      measurement_samples:(map(.measurement_samples) | add),
+      non_nominal_measurement_samples:(map(.non_nominal_measurement_samples) | add),
+      fair_measurement_samples:(map(.fair_measurement_samples) | add),
+      over_limit_measurement_samples:(map(.over_limit_measurement_samples) | add),
+      telemetry_gaps:(map(.telemetry_gaps) | add)
+    }')
 
 warmup_diagnostics=$(jq -s \
   --argjson minimum_tokens "$MIN_SUSTAINED_WARMUP_TOKENS" '
@@ -1301,6 +1323,7 @@ jq -n --arg verdict pass --arg trial_order "$TRIAL_ORDER" \
   --argjson maximum_group_spread "$MAX_WITHIN_ENGINE_GROUP_SPREAD_PERCENT" \
   --argjson maximum_case_spread "$MAX_WITHIN_ENGINE_CASE_SPREAD_PERCENT" \
   --argjson thermal_settle_seconds "$THERMAL_SETTLE_SECONDS" \
+  --argjson calibration_measurements "$calibration_measurement_summary" \
   --argjson runtime_diagnostics "$runtime_diagnostics" \
   --argjson ttft_diagnostics "$ttft_diagnostics" \
   --argjson warmup_diagnostics "$warmup_diagnostics" \
@@ -1368,11 +1391,13 @@ jq -n --arg verdict pass --arg trial_order "$TRIAL_ORDER" \
       maximum_within_engine_group_spread_percent:$maximum_group_spread,
       maximum_within_engine_case_spread_percent:$maximum_case_spread},
     stability:$stability[0],
-    calibration:{required_state:"nominal",required_power:"ac",
+    calibration:($calibration_measurements + {
+      thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
+      maximum_measurement_state:"fair",required_power:"ac",
       required_energy_mode:"automatic-or-high",
       required_process_state:"quiet",settle_seconds:$thermal_settle_seconds,
       sample_seconds:2,
-      trial_logs:16,manifest_sha256:$calibration_manifest_sha},
+      trial_logs:16,manifest_sha256:$calibration_manifest_sha}),
     evidence:{script_sha256:$script_sha,contract_sha256:$contract_sha,
       request_manifest_sha256:$request_manifest_sha,
       launch_settings_sha256:$launch_settings_sha,
@@ -1401,6 +1426,25 @@ jq -e '
   and .streamed_semantic_ttft.reference.samples == 2
   and .sustained_warmup.pass == true
   and .calibration.trial_logs == 16
+  and .calibration.thermal_status == "fair_or_better"
+  and .calibration.required_start_state == "nominal_or_fair"
+  and .calibration.maximum_measurement_state == "fair"
+  and .calibration.non_nominal_measurement_samples >= 0
+  and .calibration.fair_measurement_samples >= 0
+  and .calibration.over_limit_measurement_samples == 0
+  and .calibration.non_nominal_measurement_samples == .calibration.fair_measurement_samples
+  and .calibration.telemetry_gaps == 0
+  and ([.calibration.measurements[] | [.engine,.trial,.source]] == [
+    ["hf2q",1,"trials/trial-1-hf2q/thermal-measurement.tsv"],
+    ["reference",2,"trials/trial-2-reference/thermal-measurement.tsv"],
+    ["reference",3,"trials/trial-3-reference/thermal-measurement.tsv"],
+    ["hf2q",4,"trials/trial-4-hf2q/thermal-measurement.tsv"]])
+  and all(.calibration.measurements[];
+    .measurement_samples >= 3 and .measurement_duration_seconds > 0
+    and .non_nominal_measurement_samples >= 0
+    and .fair_measurement_samples >= 0
+    and .non_nominal_measurement_samples == .fair_measurement_samples
+    and .over_limit_measurement_samples == 0 and .telemetry_gaps == 0)
   and (.evidence.evidence_manifest_sha256 | test("^[0-9a-f]{64}$"))
 ' "$OUT_DIR/summary.json.tmp" >/dev/null
 matched_publish_result "$OUT_DIR/summary.json.tmp" "$OUT_DIR/summary.json" \

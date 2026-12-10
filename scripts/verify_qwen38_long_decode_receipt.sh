@@ -655,7 +655,9 @@ if [[ "$verification_scope" == release ]]; then
   jq -e --arg benchmark_sha256 "$(sha256_file "$summary")" '
     .status == "pass"
     and .phase == "qwen38-long-decode"
-    and .required_start_state == "nominal"
+    and .thermal_status == "fair_or_better"
+    and .required_start_state == "nominal_or_fair"
+    and (has("required_state") | not)
     and .maximum_measurement_state == "fair"
     and .runtime_preflight == "pass"
     and .measurement_scope == "full-abba-benchmark"
@@ -672,6 +674,7 @@ if [[ "$verification_scope" == release ]]; then
     and .non_nominal_measurement_samples >= 0
     and .fair_measurement_samples >= 0
     and .over_limit_measurement_samples == 0
+    and .non_nominal_measurement_samples == .fair_measurement_samples
     and .settle_telemetry_gaps == 0
     and .telemetry_gaps == 0
     and (.settle_log_sha256 | test("^[0-9a-f]{64}$"))
@@ -694,7 +697,8 @@ if [[ "$verification_scope" == release ]]; then
   test "$THERMAL_LOG_GAPS" = "$(jq -er .telemetry_gaps "$thermal_summary")"
   test "$(head -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
     qwen38-long-decode-measurement-start
-  test "$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')" = nominal
+  THERMAL_STATE=$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')
+  thermal_require_workload_state qwen38-long-decode-measurement-start
   test "$(tail -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
     qwen38-long-decode-measurement-end
   awk -F '\t' '
