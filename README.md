@@ -859,20 +859,22 @@ resolving published `mlx-native 0.11.2`:
   inherit private history. Run it once per process; never co-reside the large
   family artifacts on a 128 GiB host.
 - `scripts/run_agentic_cache_release_gate.sh` is the model-qualification wrapper
-  used by the protected `Cache lifecycle` job, both standalone and inside the
-  Release workflow. It consumes the exact signed
+  used by the explicitly dispatched `Cache lifecycle` workflow. Model
+  qualification is separate from publication: neither ordinary CI nor the
+  Release workflow depends on this gate (see [Releasing](docs/RELEASING.md)).
+  It consumes the exact signed
   standalone candidate, runs DeepSeek, Gemma, Qwen, and the Qwen3.8 short/long
   decode discriminator sequentially under continuous AC and
   `caffeinate` guards, verifies each GGUF against a protected SHA-256, and
-  emits a source/crate/binary/model-bound qualification manifest. The protected
-  release workflow consumes and independently verifies that manifest before
-  publication. Its calibrated four-slot Gemma waves run
+  emits a source/crate/binary/model-bound qualification manifest for independent
+  verification. Its calibrated four-slot Gemma waves run
   before the long overlap/lifecycle soak, retain the default latency limits,
-  and bind continuous Nominal thermal telemetry across every cold, cached,
-  automatic-tool, and tool-result turn.
+  and bind continuous Nominal/Fair thermal telemetry across every cold, cached,
+  automatic-tool, and tool-result turn; Serious/Critical and invalid telemetry
+  remain outside qualification.
   Invoke it with `run` and an executable `CACHE_RELEASE_HOSTQ` queue adapter;
   the workflow reads that adapter from the same-named repository variable.
-  Five separate build tickets precede an immutable plan and eighteen serial
+  Five separate build tickets precede an immutable plan and twenty-one serial
   model phases. Every build, model phase, and finalization uses a hostq lease
   with one 540-second clock started before path resolution or authorization.
   An independent guardian owns preflight (including signature/hash/inventory
