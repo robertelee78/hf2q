@@ -20,7 +20,7 @@ OVERLAP_TOOL_RESULT_PATH=${OVERLAP_TOOL_RESULT_PATH:-$EXPECTED_PATH}
 CANCEL_TOOL_RESULT_PATH=${CANCEL_TOOL_RESULT_PATH:-$ROOT_DIR/docs/adr/ADR-042-deepseek-v4-flash-rust-native.md}
 CURL_CONNECT_TIMEOUT_SECONDS=${CURL_CONNECT_TIMEOUT_SECONDS:-5}
 CURL_MAX_TIME_SECONDS=${CURL_MAX_TIME_SECONDS:-180}
-# Required-tool reasoning plus wrapper/arguments; continuation budgets stay fixed.
+# Cache liveness measures tool/content progress, not hidden reasoning quality.
 MAX_TOKENS=${MAX_TOKENS:-128}
 PEER_MAX_TOKENS=${PEER_MAX_TOKENS:-512}
 PREFILL_CHUNKS_BEFORE_CANCEL=${PREFILL_CHUNKS_BEFORE_CANCEL:-3}
@@ -177,6 +177,7 @@ build_base_request() {
         parameters: {type: "object", properties: {path: {type: "string"}}, required: ["path"], additionalProperties: false}
       }}],
       tool_choice: "required",
+      hf2q_enable_thinking: false,
       temperature: 0,
       max_tokens: $max_tokens,
       stream: false
