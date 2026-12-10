@@ -58,9 +58,17 @@ COVERAGE = {
          "heap-summary.json", "transactions-four-slots.json", "transactions-four-slots.rows")]
         + [f"gemma/heap-{p}.{ext}" for p in
            ("baseline", "post-wave1", "post-wave2", "post-overlap", "post-lifecycle")
-           for ext in ("txt", "json")],
+           for ext in ("txt", "json")]
+        + [f"gemma/joint-tool-four-slots/{name}" for name in
+           ("summary.json", "server-log-baseline.json", "server-log-delta.log")]
+        + [f"gemma/joint-tool-four-slots/{kind}-{client}.json"
+           for client in range(4) for kind in ("request", "response")],
     "gemma-process-b": ["gemma/" + p for p in
-        ("process-b", "eight-slots", "transactions-eight-slots.json", "transactions-eight-slots.rows")],
+        ("process-b", "eight-slots", "transactions-eight-slots.json", "transactions-eight-slots.rows")]
+        + [f"gemma/joint-tool-eight-slots/{name}" for name in
+           ("summary.json", "server-log-baseline.json", "server-log-delta.log")]
+        + [f"gemma/joint-tool-eight-slots/{kind}-{client}.json"
+           for client in range(8) for kind in ("request", "response")],
     **{f"gemma-parity-{p}": [f"gemma/parity/{p}.log"] for p in
        ("n4", "n8", "n8-seed-budget", "n8-tiny-hybrid", "n8-tiny-full-tq", "boundary-tail", "long-resume")},
     "qwen-process-a": ["qwen/" + p for p in ("process-a", "cumulative", "lifecycle", "r2c-structured")],

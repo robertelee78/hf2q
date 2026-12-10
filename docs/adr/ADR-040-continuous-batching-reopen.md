@@ -1375,6 +1375,19 @@ planner rather than claim an independent helper-side limit. This prevents the
 serving path from multiplying the transaction by `max_slots` (16,384 rows at
 the canonical four slots or 32,768 at the supported maximum eight).
 
+Qualification receipts distinguish per-slot bounded work, installed aggregate
+work and ADR-063 cold-stable joint admission. Scalar completion rows never
+prove multi-request execution. A cold-stable completion's boundary-plus-cue
+sum is the conservative source-admission bound, not an independently measured
+Metal-forward size. Both four- and eight-slot processes run a synchronized
+cold source-tool cohort after their measured workloads. Its byte-exact tool
+results and positive joint completion must be retained in the cohort's own
+append-only log interval, bound to the original prefix, byte offset and raw
+request/response hashes. An earlier unrelated joint event cannot substitute.
+The 4,096-row cap, non-cap-sized transaction requirement, existing workloads,
+route defaults and supervision deadlines remain unchanged. Focused harness
+proof does not replace fresh exact-signed-artifact qualification.
+
 Gemma's persistent HB, hybrid, dense, and MLX sequence cursors previously were
 not a production transaction ledger. The candidate prevalidates every engaged
 cursor, performs the GPU forward, then commits all cursor rows together before

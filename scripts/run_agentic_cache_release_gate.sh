@@ -1515,31 +1515,30 @@ capture_gemma_heap() {
     "$OUT_ROOT/gemma/heap-$phase.txt" "$OUT_ROOT/gemma/heap-$phase.json"
 }
 
+run_gemma_joint_tool_cohort() {
+  local phase=$1
+  local clients=$2
+  local model
+  ensure_guard_health
+  model=$(curl --fail-with-body --silent --show-error --max-time 10 \
+    "$current_url/v1/models" | jq -er \
+    '[.data[] | select((.arch // "") != "")] | if length == 1 then .[0].id else error("expected one model") end')
+  python3 "$script_dir/gemma_joint_tool_cohort.py" \
+    --base-url "$current_url" --model "$model" --clients "$clients" \
+    --phase "$phase" --server-log "$current_log" \
+    --output "$OUT_ROOT/gemma/joint-tool-$phase"
+  ensure_guard_health
+}
+
 write_gemma_transaction_receipt() {
   local phase=$1
   local log=$2
-  local out="$OUT_ROOT/gemma/transactions-$phase.json"
-  local rows="$OUT_ROOT/gemma/transactions-$phase.rows"
-  local max_rows multi_slot nonaligned
-  rg 'Gemma4 (bounded prefill transaction complete|installed prefills advanced in one aggregate-bounded transaction)' \
-    "$log" >"$rows"
-  [[ -s "$rows" ]] || return 1
-  max_rows=$(sed -n -E 's/.*advanced_tokens=([0-9]+).*/\1/p' "$rows" |
-    sort -n | tail -1)
-  [[ "$max_rows" =~ ^[0-9]+$ ]] && ((max_rows <= 4096)) || return 1
-  multi_slot=$(rg -c 'requests=([2-9]|[1-9][0-9]+)( |$)' "$rows" || true)
-  ((multi_slot > 0)) || return 1
-  nonaligned=$(sed -n -E 's/.*advanced_tokens=([0-9]+).*/\1/p' "$rows" |
-    awk '$1 > 0 && $1 < 4096 {count++} END {print count + 0}')
-  ((nonaligned > 0)) || return 1
-  jq -n --arg status pass --arg phase "$phase" --arg rows_sha256 "$(sha256_file "$rows")" \
-    --argjson max_transaction_rows "$max_rows" --argjson multi_slot_transactions "$multi_slot" \
-    --argjson nonaligned_transactions "$nonaligned" \
-    '{status:$status,phase:$phase,transaction_cap_rows:4096,max_transaction_rows:$max_transaction_rows,multi_slot_transactions:$multi_slot_transactions,nonaligned_transactions:$nonaligned_transactions,rows_sha256:$rows_sha256}' \
-    >"$out.tmp"
-  jq -e '.status == "pass" and .max_transaction_rows <= .transaction_cap_rows and .multi_slot_transactions > 0 and .nonaligned_transactions > 0' \
-    "$out.tmp" >/dev/null
-  mv "$out.tmp" "$out"
+  python3 "$script_dir/gemma_transaction_receipt.py" \
+    --phase "$phase" --log "$log" \
+    --rows "$OUT_ROOT/gemma/transactions-$phase.rows" \
+    --witness-log "$OUT_ROOT/gemma/joint-tool-$phase/server-log-delta.log" \
+    --witness-receipt "$OUT_ROOT/gemma/joint-tool-$phase/summary.json" \
+    --output "$OUT_ROOT/gemma/transactions-$phase.json"
 }
 
 work_gemma_process_a() {
@@ -1567,6 +1566,9 @@ work_gemma_process_a() {
   capture_gemma_heap post-overlap
   run_lifecycle gemma 2800
   run_r2c_structured_outputs gemma
+  # This designated cold witness follows all measured workloads; incidental
+  # batching earlier in the process cannot substitute for its own log delta.
+  run_gemma_joint_tool_cohort four-slots 4
   capture_gemma_heap post-lifecycle
   jq -e -s '
     length == 5
@@ -1610,6 +1612,7 @@ work_gemma_process_b() {
   # four-slot soak, so it gets its own independent Nominal settle and
   # continuous full-wave receipt rather than inheriting the prior host state.
   run_gemma_thermally_guarded_wave eight-slots 8
+  run_gemma_joint_tool_cohort eight-slots 8
   finish_server_phase
   write_gemma_transaction_receipt eight-slots "$current_log"
 }
@@ -1779,6 +1782,8 @@ jq -n \
   --arg gemma_wave8_thermal_sha "$(sha256_file "$OUT_ROOT/gemma/eight-slots/thermal/summary.json")" \
   --arg gemma_transactions4_sha "$(sha256_file "$OUT_ROOT/gemma/transactions-four-slots.json")" \
   --arg gemma_transactions8_sha "$(sha256_file "$OUT_ROOT/gemma/transactions-eight-slots.json")" \
+  --arg gemma_joint_tool4_sha "$(sha256_file "$OUT_ROOT/gemma/joint-tool-four-slots/summary.json")" \
+  --arg gemma_joint_tool8_sha "$(sha256_file "$OUT_ROOT/gemma/joint-tool-eight-slots/summary.json")" \
   --arg gemma_parity_sha "$(sha256_file "$OUT_ROOT/gemma/parity/summary.json")" \
   --arg gemma_heap_sha "$(sha256_file "$OUT_ROOT/gemma/heap-summary.json")" \
   --arg qwen_lifecycle_sha "$(sha256_file "$OUT_ROOT/qwen/lifecycle/summary.json")" \
@@ -1810,6 +1815,8 @@ jq -n \
   --slurpfile gemma_wave8 "$OUT_ROOT/gemma/eight-slots/summary.json" \
   --slurpfile gemma_transactions4 "$OUT_ROOT/gemma/transactions-four-slots.json" \
   --slurpfile gemma_transactions8 "$OUT_ROOT/gemma/transactions-eight-slots.json" \
+  --slurpfile gemma_joint_tool4 "$OUT_ROOT/gemma/joint-tool-four-slots/summary.json" \
+  --slurpfile gemma_joint_tool8 "$OUT_ROOT/gemma/joint-tool-eight-slots/summary.json" \
   --slurpfile gemma_parity "$OUT_ROOT/gemma/parity/summary.json" \
   --slurpfile gemma_heap "$OUT_ROOT/gemma/heap-summary.json" \
   --slurpfile qwen_lifecycle "$OUT_ROOT/qwen/lifecycle/summary.json" \
@@ -1865,14 +1872,14 @@ jq -n \
     },
     receipt_sha256: {
       deepseek:{lifecycle:$deepseek_lifecycle_sha,structured_outputs:$deepseek_r2c_sha,interactive:$deepseek_interactive_sha,cached_suffix:$deepseek_cached_sha,cooperative_prefill:$deepseek_cooperative_sha,decode_cohort:$deepseek_decode_cohort_sha,wave1:$deepseek_wave1_sha,wave2:$deepseek_wave2_sha,wave1_thermal:$deepseek_wave1_thermal_sha,wave2_thermal:$deepseek_wave2_thermal_sha,prompt_provenance:$deepseek_prompt_provenance_sha},
-      gemma:{lifecycle:$gemma_lifecycle_sha,structured_outputs:$gemma_r2c_sha,overlap:$gemma_overlap_sha,wave1:$gemma_wave1_sha,wave2:$gemma_wave2_sha,wave1_thermal:$gemma_wave1_thermal_sha,wave2_thermal:$gemma_wave2_thermal_sha,eight_slots:$gemma_wave8_sha,eight_slots_thermal:$gemma_wave8_thermal_sha,transactions4:$gemma_transactions4_sha,transactions8:$gemma_transactions8_sha,parity:$gemma_parity_sha,heap:$gemma_heap_sha},
+      gemma:{lifecycle:$gemma_lifecycle_sha,structured_outputs:$gemma_r2c_sha,overlap:$gemma_overlap_sha,wave1:$gemma_wave1_sha,wave2:$gemma_wave2_sha,wave1_thermal:$gemma_wave1_thermal_sha,wave2_thermal:$gemma_wave2_thermal_sha,eight_slots:$gemma_wave8_sha,eight_slots_thermal:$gemma_wave8_thermal_sha,transactions4:$gemma_transactions4_sha,transactions8:$gemma_transactions8_sha,joint_tool4:$gemma_joint_tool4_sha,joint_tool8:$gemma_joint_tool8_sha,parity:$gemma_parity_sha,heap:$gemma_heap_sha},
       qwen:{lifecycle:$qwen_lifecycle_sha,structured_outputs:$qwen_r2c_sha,cumulative:$qwen_cumulative_sha,cancellation:$qwen_cancellation_sha},
       qwen38:{structured_outputs:$qwen38_r2c_sha,long_decode:$qwen38_long_decode_sha},
       provenance:{dependency:$dependency_provenance_receipt_sha}
     },
     families: {
       deepseek: {status:"pass",structured_outputs:$deepseek_r2c[0],prompt_provenance:$deepseek_prompt_provenance[0],cooperative_prefill:$deepseek_cooperative[0],decode_cohort:$deepseek_decode_cohort[0],lifecycle:$deepseek_lifecycle[0],interactive_overlap:$deepseek_interactive[0],cached_suffix:$deepseek_cached[0],full_context_waves:[$deepseek_wave1[0],$deepseek_wave2[0]]},
-      gemma: {status:"pass",structured_outputs:$gemma_r2c[0],lifecycle:$gemma_lifecycle[0],overlap_and_cancellation:$gemma_overlap[0],agent_waves:[$gemma_wave1[0],$gemma_wave2[0],$gemma_wave8[0]],transactions:[$gemma_transactions4[0],$gemma_transactions8[0]],parity:$gemma_parity[0],heap:$gemma_heap[0]},
+      gemma: {status:"pass",structured_outputs:$gemma_r2c[0],lifecycle:$gemma_lifecycle[0],overlap_and_cancellation:$gemma_overlap[0],agent_waves:[$gemma_wave1[0],$gemma_wave2[0],$gemma_wave8[0]],transactions:[$gemma_transactions4[0],$gemma_transactions8[0]],joint_tool_cohorts:[$gemma_joint_tool4[0],$gemma_joint_tool8[0]],parity:$gemma_parity[0],heap:$gemma_heap[0]},
       qwen: {status:"pass",structured_outputs:$qwen_r2c[0],lifecycle:$qwen_lifecycle[0],cumulative:$qwen_cumulative[0],cancellation:$qwen_cancellation[0]},
       qwen38: {status:"pass",structured_outputs:$qwen38_r2c[0],long_decode:$qwen38_long_decode[0]}
     }
