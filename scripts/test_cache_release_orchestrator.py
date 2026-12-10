@@ -349,6 +349,21 @@ class PortableEvidenceTests(unittest.TestCase):
         self.change_end(gate.PHASES[0], lambda row: row["artifacts"].clear())
         self.rejects()
 
+    def test_each_deepseek_consumer_needs_its_own_payload_not_only_server_evidence(self):
+        outputs = {"deepseek-interactive": "interactive",
+                   "deepseek-cached-suffix": "cached-suffix",
+                   "deepseek-lifecycle": "lifecycle",
+                   "deepseek-structured": "r2c-structured"}
+        for phase, output in outputs.items():
+            with self.subTest(phase=phase):
+                prefix = f"deepseek/{output}/"
+                self.change_end(phase, lambda row: row.update(artifacts={
+                    name: desc for name, desc in row["artifacts"].items()
+                    if not name.startswith(prefix)}))
+                plan_sha = gate.load(gate.attempt_path(self.root, phase, "start"))["plan_sha256"]
+                with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage"):
+                    gate.verify_record(self.root, phase, plan_sha, {})
+
     def test_duplicate_phase_record_rejected(self):
         put(self.root / gate.STATE / "attempts" / "deepseek-cooperative.retry.end.json", {"status": "pass"})
         self.rejects()

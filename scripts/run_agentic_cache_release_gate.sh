@@ -36,7 +36,8 @@ python3 "$script_dir/cache_release_orchestrator.py" authorize "$OUT_ROOT" "$work
 cd "$script_dir/.."
 case "$work_id" in
   build-probe|build-debug|build-release|build-lcp|build-fixtures|finalize|\
-  deepseek-cooperative|deepseek-decode|deepseek-wave1|deepseek-wave2|deepseek-process-a|\
+  deepseek-cooperative|deepseek-decode|deepseek-wave1|deepseek-wave2|\
+  deepseek-interactive|deepseek-cached-suffix|deepseek-lifecycle|deepseek-structured|\
   gemma-process-a|gemma-process-b|gemma-parity-n4|gemma-parity-n8|\
   gemma-parity-n8-seed-budget|gemma-parity-n8-tiny-hybrid|\
   gemma-parity-n8-tiny-full-tq|gemma-parity-boundary-tail|gemma-parity-long-resume|\
@@ -1146,8 +1147,8 @@ deepseek_unequal_span_cohorts() {
     END { print count + 0 }'
 }
 
-work_deepseek_process_a() {
-  start_server deepseek process-a scripts/serve_deepseek4_opencode.sh \
+work_deepseek_interactive() {
+  start_server deepseek process-interactive scripts/serve_deepseek4_opencode.sh \
     "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
   BASE_URL="$current_url" MODEL="DeepSeek V4 Flash 0731" \
   MODEL_PATH="$DEEPSEEK_MODEL" FIXTURE_JSON="$OUT_ROOT/fixtures/public-347.json" \
@@ -1160,6 +1161,12 @@ work_deepseek_process_a() {
       >"$OUT_ROOT/deepseek/interactive.stdout" \
       2>"$OUT_ROOT/deepseek/interactive.stderr"
   verify_sha256_sidecar "$OUT_ROOT/deepseek/interactive/summary.json"
+  finish_server_phase
+}
+
+work_deepseek_cached_suffix() {
+  start_server deepseek process-cached-suffix scripts/serve_deepseek4_opencode.sh \
+    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
 
   BASE_URL="$current_url" MODEL="DeepSeek V4 Flash 0731" \
   SERVER_LOG="$current_log" SERVER_PID="$server_pid" \
@@ -1172,7 +1179,19 @@ work_deepseek_process_a() {
       >"$OUT_ROOT/deepseek/cached-suffix.stdout" \
       2>"$OUT_ROOT/deepseek/cached-suffix.stderr"
   verify_sha256_sidecar "$OUT_ROOT/deepseek/cached-suffix/summary.json"
+  finish_server_phase
+}
+
+work_deepseek_lifecycle() {
+  start_server deepseek process-lifecycle scripts/serve_deepseek4_opencode.sh \
+    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
   run_lifecycle deepseek 3230
+  finish_server_phase
+}
+
+work_deepseek_structured() {
+  start_server deepseek process-structured scripts/serve_deepseek4_opencode.sh \
+    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
   run_r2c_structured_outputs deepseek
   finish_server_phase
 }
@@ -2141,7 +2160,10 @@ case "$work_id" in
   deepseek-decode) work_deepseek_decode ;;
   deepseek-wave1) run_deepseek_wave 1 ;;
   deepseek-wave2) run_deepseek_wave 2 ;;
-  deepseek-process-a) work_deepseek_process_a ;;
+  deepseek-interactive) work_deepseek_interactive ;;
+  deepseek-cached-suffix) work_deepseek_cached_suffix ;;
+  deepseek-lifecycle) work_deepseek_lifecycle ;;
+  deepseek-structured) work_deepseek_structured ;;
   gemma-process-a) work_gemma_process_a ;;
   gemma-process-b) work_gemma_process_b ;;
   gemma-parity-n4) work_gemma_parity_n4 ;;

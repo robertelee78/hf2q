@@ -345,6 +345,13 @@ offline-verifiable receipt and must match the thermal sample timestamps and
 phases exactly. This is an evidence-integrity gate, not a load-average
 threshold or a latency rebaseline.
 
+DeepSeek interactive overlap, cached-suffix recovery, cache lifecycle and
+structured outputs each run in a separate mandatory ticket and fresh server
+process. Every ticket retains the 520-second TERM and 540-second wall bounds,
+owned cleanup, independent telemetry and its own required raw receipts. All
+four must pass; splitting the work does not relax any request-level latency,
+token, tool, cache or cancellation assertion.
+
 | Family | Candidate artifact gate |
 |---|---|
 | Gemma 4 | Fresh-versus-reused bounded output parity at the 4,096 boundary and the non-aligned 8,193-token tail; aggregate cross-slot and installed-state transaction rows remain <=4,096 at both four and eight configured slots; short-SSE/long-prefill overlap; transaction cancellation; existing agentic/cache gate; bounded native object populations. The two four-slot calibrated waves retain the default latency limits, run before the destructive 175K/120K soak, and each require a trailing 60 seconds within Nominal/Fair plus fail-closed two-second sampling through the complete cold/cached/tool-result sequence. The experimental eight-slot correctness/aggregate-cap wave is not a latency SLO, but its 40-second TTFT, 60-second whole-response, and 30-second tool-result functional ceilings are accepted only after the already-loaded eight-slot process receives its own trailing 60-second Nominal/Fair settle and continuous full-wave thermal receipt binding all eight cold requests. The transaction cap is not accepted until this passes. |
