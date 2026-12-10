@@ -11,6 +11,7 @@ pub mod config;
 mod deepseek4_cli;
 pub(crate) mod dflash2_policy;
 pub(crate) mod resident_memory;
+pub(crate) mod load_resource_admission;
 #[cfg(test)]
 mod engine_memory_lifecycle_tests;
 pub(crate) mod discovery;
@@ -4152,6 +4153,11 @@ fn load_and_spawn_on_route(
     let mut loaded = api::engine::LoadedModel::load_with_context(
         &load_opts,
         Some(resolved_context.effective_tokens),
+        Some(load_resource_admission::ServingAdmission {
+            config,
+            reservation: reservation.as_ref().context("serving load lost its resident reservation")?,
+            commitment: &mut selection.commitment,
+        }),
     )?;
     if let api::engine::LoadedModel::Qwen35(q) = &loaded {
         let bytes = q.model.canonical_expert_storage_bytes();

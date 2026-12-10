@@ -351,7 +351,7 @@ fn q1_gemma_actual_stage_localizer() {
         kv_graft_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
-    let loaded = LoadedModel::load_with_context(&options, Some(packet.configured_context))
+    let loaded = LoadedModel::load_with_context(&options, Some(packet.configured_context), None)
         .expect("actual production family loader");
     let LoadedModel::Gemma(mut model) = loaded else {
         panic!("explicit Gemma artifact required, no family fallback")

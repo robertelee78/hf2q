@@ -12,11 +12,15 @@ pub(super) fn print_report(report: &StaticInspection) {
         EngineMode::SerialFifo => "fifo-serial",
         EngineMode::SlotAware { .. } => "inflight-batched",
     };
-    let one_slot = report
-        .kv_bytes_per_token
-        .saturating_mul(u64::from(report.context.effective_tokens))
-        .saturating_add(report.kv_fixed_bytes_per_slot);
-    let worst_case = one_slot.saturating_mul(u64::from(max_slots));
+    let (one_slot, worst_case) = if report.resource_report.is_none() {
+        let one_slot = report.kv_bytes_per_token
+            .saturating_mul(u64::from(report.context.effective_tokens))
+            .saturating_add(report.kv_fixed_bytes_per_slot);
+        (one_slot, one_slot.saturating_mul(u64::from(max_slots)))
+    } else {
+        // DeepSeek's shared plan below owns exact context/slot accounting.
+        (0, 0)
+    };
 
     println!("Model Information");
     println!("Model: {}", report.model_path.display());
@@ -126,43 +130,48 @@ pub(super) fn print_report(report: &StaticInspection) {
             }
         }
     }
-    if report.kv_bytes_per_token > 0 {
-        println!(
-            "Estimated KV cache: {}/token; {} for one full slot; {} for {max_slots} full slot(s) worst-case",
-            format_bytes(report.kv_bytes_per_token),
-            format_bytes(one_slot),
-            format_bytes(worst_case)
-        );
-        println!(
-            "Estimated resident body + worst-case KV: {} (before runtime scratch and allocator overhead)",
-            format_bytes(report.body_bytes.saturating_add(worst_case))
-        );
+    if let Some(resource_report) = &report.resource_report {
+        // Includes shared-KV ceiling warnings from the exact ResourcePlan.
+        print!("{resource_report}");
     } else {
-        println!("Estimated KV cache: unavailable for this rejected architecture");
-    }
-    if let Ok(hardware) = crate::core::hardware::HardwareProfiler::detect() {
-        println!(
-            "Host memory: {} total, {} currently available",
-            format_bytes(hardware.total_memory_bytes),
-            format_bytes(hardware.available_memory_bytes)
-        );
-        let planned_residency = report.body_bytes.saturating_add(worst_case);
-        if report.kv_bytes_per_token > 0 && planned_residency > hardware.available_memory_bytes {
+        if report.kv_bytes_per_token > 0 {
             println!(
-                "Warning: resident body + worst-case KV estimate exceeds currently available host memory by {}, before runtime overhead",
-                format_bytes(planned_residency.saturating_sub(hardware.available_memory_bytes))
+                "Estimated KV cache: {}/token; {} for one full slot; {} for {max_slots} full slot(s) worst-case",
+                format_bytes(report.kv_bytes_per_token),
+                format_bytes(one_slot),
+                format_bytes(worst_case)
             );
+            println!(
+                "Estimated resident body + worst-case KV: {} (before runtime scratch and allocator overhead)",
+                format_bytes(report.body_bytes.saturating_add(worst_case))
+            );
+        } else {
+            println!("Estimated KV cache: unavailable for this rejected architecture");
         }
-    }
-    if let Some(bytes) = report.kv_budget.bytes {
-        if one_slot > bytes {
+        if let Ok(hardware) = crate::core::hardware::HardwareProfiler::detect() {
             println!(
-                "Warning: one full-context slot is estimated to exceed the shared KV-cache budget"
+                "Host memory: {} total, {} currently available",
+                format_bytes(hardware.total_memory_bytes),
+                format_bytes(hardware.available_memory_bytes)
             );
-        } else if worst_case > bytes {
-            println!(
-                "Warning: all {max_slots} slots at full context are estimated to exceed the shared KV-cache budget; admission remains demand-based"
-            );
+            let planned_residency = report.body_bytes.saturating_add(worst_case);
+            if report.kv_bytes_per_token > 0 && planned_residency > hardware.available_memory_bytes {
+                println!(
+                    "Warning: resident body + worst-case KV estimate exceeds currently available host memory by {}, before runtime overhead",
+                    format_bytes(planned_residency.saturating_sub(hardware.available_memory_bytes))
+                );
+            }
+        }
+        if let Some(bytes) = report.kv_budget.bytes {
+            if one_slot > bytes {
+                println!(
+                    "Warning: one full-context slot is estimated to exceed the shared KV-cache budget"
+                );
+            } else if worst_case > bytes {
+                println!(
+                    "Warning: all {max_slots} slots at full context are estimated to exceed the shared KV-cache budget; admission remains demand-based"
+                );
+            }
         }
     }
     println!("Vision: {}", report.vision);

@@ -42,6 +42,44 @@ pub struct Deepseek4Model {
     routes: super::route_defaults::DefaultRoutes,
 }
 
+/// Parsed configuration and route defaults bound to the same GGUF that will
+/// supply the weights. Preparation neither reads tensor payloads nor creates
+/// Metal state.
+pub(crate) struct PreparedDeepseek4Model<'g> {
+    gguf: &'g GgufFile,
+    cfg: Deepseek4Config,
+    routes: super::route_defaults::DefaultRoutes,
+}
+
+impl PreparedDeepseek4Model<'_> {
+    pub(crate) fn config(&self) -> &Deepseek4Config {
+        &self.cfg
+    }
+
+    /// Validate the exact verifier catalog and map its weights on the supplied
+    /// context's device, retaining that exact context for model execution.
+    pub(crate) fn map(self, ctx: GpuContext) -> Result<Deepseek4Model> {
+        let Self { gguf, cfg, routes } = self;
+        let mut weights = Deepseek4Weights::load_from_gguf(gguf, &cfg, ctx.device().clone())
+            .context("Deepseek4Weights::load_from_gguf")?;
+        weights.set_matvec_kernels(routes.matvec.value);
+        let joint_route_unproven = super::joint_decode_routes::unproven_joint_route(&cfg, &weights);
+        let model = Deepseek4Model {
+            cfg,
+            weights,
+            ctx,
+            glp: None,
+            kv_graft: None,
+            joint_route_unproven,
+            tail_rows_step: routes.tail_rows_step.value,
+            attn_cores: routes.attn_cores.value,
+            routes,
+        };
+        routes.log(model.joint_decode_unavailable_reason().as_deref());
+        Ok(model)
+    }
+}
+
 impl Deepseek4Model {
     /// The bound graft's splice length — the reserved leading compressed
     /// rows per covered layer. Zero = ungrafted.
@@ -78,28 +116,19 @@ impl Deepseek4Model {
     /// runnable model bundle. DSpark draft tensors are rejected by the exact
     /// verifier catalog and belong in their own artifact.
     pub fn load_from_gguf(gguf: &GgufFile) -> Result<Self> {
-        let cfg = Deepseek4Config::from_gguf(gguf).context("Deepseek4Config::from_gguf")?;
-        // An invalid switch refuses the load before any allocation.
-        let routes = super::route_defaults::DefaultRoutes::from_env()?;
+        let prepared = Self::prepare_from_gguf(gguf)?;
         let ctx = GpuContext::new()
             .map_err(|source| anyhow::anyhow!("DeepSeek-V4 Metal initialization: {source}"))?;
-        let mut weights = Deepseek4Weights::load_from_gguf(gguf, &cfg, ctx.device().clone())
-            .context("Deepseek4Weights::load_from_gguf")?;
-        weights.set_matvec_kernels(routes.matvec.value);
-        let joint_route_unproven = super::joint_decode_routes::unproven_joint_route(&cfg, &weights);
-        let model = Self {
-            cfg,
-            weights,
-            ctx,
-            glp: None,
-            kv_graft: None,
-            joint_route_unproven,
-            tail_rows_step: routes.tail_rows_step.value,
-            attn_cores: routes.attn_cores.value,
-            routes,
-        };
-        routes.log(model.joint_decode_unavailable_reason().as_deref());
-        Ok(model)
+        prepared.map(ctx)
+    }
+
+    /// Validate architecture metadata and resolve route defaults before device
+    /// creation, retaining the borrowed GGUF for mapping on a caller's context.
+    pub(crate) fn prepare_from_gguf(gguf: &GgufFile) -> Result<PreparedDeepseek4Model<'_>> {
+        let cfg = Deepseek4Config::from_gguf(gguf).context("Deepseek4Config::from_gguf")?;
+        // An invalid switch refuses the load before any device allocation.
+        let routes = super::route_defaults::DefaultRoutes::from_env()?;
+        Ok(PreparedDeepseek4Model { gguf, cfg, routes })
     }
 
     /// The default-on routes resolved at load, each with its source (load

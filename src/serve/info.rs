@@ -38,6 +38,8 @@ pub(super) struct StaticInspection {
     pub(super) engram_bytes: u64,
     pub(super) storage_ranges: Vec<String>,
     pub(super) storage_page_size: usize,
+    /// Shared named-term pre-mapping report; no Metal device is initialized.
+    pub(super) resource_report: Option<String>,
     pub(super) metadata_count: usize,
     pub(super) tensor_count: usize,
     pub(super) context: ResolvedContext,
@@ -238,6 +240,24 @@ fn inspect(
         }
     }
 
+    let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
+        use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
+        let report = (|| -> Result<String> {
+            let capacity = CapacitySnapshot::for_info();
+            super::load_resource_admission::plan(
+                &gguf, context.effective_tokens, engine_mode,
+                super::load_resource_admission::AllocationProfile {
+                    persistence: args.planning.kv_persist_path.is_some(),
+                    ..Default::default()
+                },
+                capacity.physical_memory_bytes()?,
+            )?.report(&capacity, kv_budget.bytes)
+        })();
+        Some(report.unwrap_or_else(|error| format!("Resource admission: unavailable — {error:#}\n")))
+    } else {
+        None
+    };
+
     let mut support = scheduler_support;
     let (family, kv_bytes_per_token, kv_fixed_bytes_per_slot, vision_contract) = match architecture
         .as_str()
@@ -404,6 +424,7 @@ fn inspect(
         engram_bytes,
         storage_ranges,
         storage_page_size,
+        resource_report,
         metadata_count: gguf.metadata_count(),
         tensor_count: gguf.tensor_count(),
         context,

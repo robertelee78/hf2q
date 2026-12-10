@@ -443,6 +443,54 @@ impl Reservation {
         }
     }
 
+    /// Recheck an active loading claim and atomically preserve or grow its
+    /// complete promise, excluding only this reservation from the charged sum.
+    ///
+    /// `decide` runs under the ledger lock. It may only take a cheap actual-device
+    /// and physical-memory snapshot and perform checked resource arithmetic:
+    /// no model, disk, network or other slow work, and no reentry into the ledger.
+    /// Errors leave the promise unchanged; only canonical promotion may grant credit.
+    pub(crate) fn revalidate_loading_commitment(
+        &self,
+        decide: impl FnOnce(u64, Commitment) -> anyhow::Result<Commitment>,
+    ) -> anyhow::Result<Commitment> {
+        let mut entries = self.ledger.entries();
+        let entry = entries.reserved.get(&self.id)
+            .ok_or_else(|| anyhow::anyhow!("loading reservation no longer exists"))?;
+        anyhow::ensure!(
+            entry.loading_claim
+                && !entry.stranded
+                && !entry.owner_released
+                && !entry.tearing_down
+                && !entry.canonical_promoted,
+            "loading reservation is not owned by an active unpromoted load"
+        );
+        let current = entry.commitment;
+        let other_bytes = entries.reserved.iter()
+            .filter(|(id, _)| **id != self.id)
+            .try_fold(0_u64, |total, (_, entry)| {
+                total.checked_add(entry.charged_bytes())
+                    .ok_or_else(|| anyhow::anyhow!("other resident commitments overflow"))
+            })?;
+        let commitment = decide(other_bytes, current)?;
+        anyhow::ensure!(
+            commitment.model_file_bytes >= current.model_file_bytes
+                && commitment.kv_budget_bytes >= current.kv_budget_bytes
+                && commitment.drafter_bytes >= current.drafter_bytes
+                && commitment.plane_bytes >= current.plane_bytes
+                && commitment.scratch_bytes >= current.scratch_bytes,
+            "loading revalidation cannot reduce a committed component"
+        );
+        anyhow::ensure!(
+            commitment.canonical == current.canonical,
+            "loading revalidation cannot change the canonical phase plan"
+        );
+        entries.reserved.get_mut(&self.id)
+            .expect("the ledger lock retains the active loading reservation")
+            .commitment = commitment;
+        Ok(commitment)
+    }
+
     /// Accept only the completed producer's actual metadata, before KV,
     /// drafter or GPU-cache provisioning. A mismatch leaves the full startup
     /// charge intact; callers fail the load rather than borrowing early credit.
@@ -712,6 +760,232 @@ mod tests {
             scratch_bytes: 0,
             canonical: CanonicalCommitment::default(),
         }
+    }
+
+    #[test]
+    fn loading_revalidation_excludes_only_its_id_and_counts_every_other_charge() {
+        let ledger = Ledger::new();
+        let original = canonical_commitment();
+        let loading = ledger.reserve(Path::new("/same.gguf"), original);
+        let claim = loading.loading_claim();
+        let same_path = commitment(20, 10);
+        let other = ledger.reserve(Path::new("/same.gguf"), same_path);
+        let other_claim = other.loading_claim();
+        let stranded = commitment(4, 2);
+        ledger.reserve(Path::new("/stranded.gguf"), stranded).strand("cleanup failed");
+        let tearing_down = commitment(6, 3);
+        let teardown = ledger.reserve(Path::new("/teardown.gguf"), tearing_down);
+        teardown.teardown_marker().begin();
+        let promoted = ledger.reserve(Path::new("/materialized.gguf"), canonical_commitment());
+        let materialized = promoted.promote_canonical(80, 82).unwrap();
+        let expected_other = same_path.total() + stranded.total()
+            + tearing_down.total() + materialized.retained_total();
+        let upgraded = Commitment {
+            model_file_bytes: original.model_file_bytes + 1,
+            kv_budget_bytes: original.kv_budget_bytes + 2,
+            drafter_bytes: original.drafter_bytes + 3,
+            plane_bytes: original.plane_bytes + 4,
+            scratch_bytes: original.scratch_bytes + 5,
+            ..original
+        };
+
+        assert_eq!(
+            loading.revalidate_loading_commitment(|other_bytes, current| {
+                assert!(matches!(
+                    ledger.entries.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ), "the decision retains the ledger lock");
+                assert_eq!(other_bytes, expected_other);
+                assert_eq!(current, original);
+                Ok(upgraded)
+            }).unwrap(),
+            upgraded
+        );
+        assert_eq!(ledger.total(), expected_other + upgraded.total());
+        loading.revalidate_loading_commitment(|other_bytes, current| {
+            assert_eq!(other_bytes, expected_other, "the own claim is excluded exactly once");
+            assert_eq!(current, upgraded, "the full upgrade was installed");
+            Ok(current)
+        }).unwrap();
+        claim.conclude(Ok(()));
+        other_claim.conclude(Ok(()));
+    }
+
+    #[test]
+    fn loading_revalidation_does_not_subtract_its_claim_from_a_saturated_total() {
+        let ledger = Ledger::new();
+        let loading = ledger.reserve(Path::new("/large.gguf"), Commitment {
+            model_file_bytes: u64::MAX,
+            ..Commitment::default()
+        });
+        let claim = loading.loading_claim();
+        let _other = ledger.reserve(Path::new("/other.gguf"), Commitment {
+            scratch_bytes: 7,
+            ..Commitment::default()
+        });
+        loading.revalidate_loading_commitment(|other_bytes, current| {
+            assert_eq!(other_bytes, 7);
+            Ok(current)
+        }).unwrap();
+        claim.conclude(Ok(()));
+    }
+
+    #[test]
+    fn loading_revalidation_errors_preserve_every_component_and_canonical_plan() {
+        let ledger = Ledger::new();
+        let original = canonical_commitment();
+        let loading = ledger.reserve(Path::new("/a.gguf"), original);
+        let claim = loading.loading_claim();
+        let error = loading.revalidate_loading_commitment(|_, current| {
+            assert_eq!(current, original);
+            anyhow::bail!("actual device does not fit")
+        }).unwrap_err();
+        assert!(error.to_string().contains("actual device does not fit"));
+        assert_eq!(ledger.entries().reserved[&loading.id].commitment, original);
+
+        // Each rejected change grows the aggregate promise, so a total-only
+        // comparison would silently lose a disjoint component or phase bound.
+        let grown = Commitment { scratch_bytes: original.scratch_bytes + 1_000, ..original };
+        for reduced in [
+            Commitment { model_file_bytes: original.model_file_bytes - 1, ..grown },
+            Commitment { kv_budget_bytes: original.kv_budget_bytes - 1, ..grown },
+            Commitment { drafter_bytes: original.drafter_bytes - 1, ..grown },
+            Commitment { plane_bytes: original.plane_bytes - 1, ..grown },
+            Commitment {
+                model_file_bytes: original.model_file_bytes + 1_000,
+                scratch_bytes: original.scratch_bytes - 1,
+                ..original
+            },
+            Commitment {
+                canonical: CanonicalCommitment {
+                    raw_bytes: original.canonical.raw_bytes - 1,
+                    ..original.canonical
+                },
+                ..grown
+            },
+            Commitment {
+                canonical: CanonicalCommitment {
+                    startup_prepared_bytes: original.canonical.startup_prepared_bytes + 1,
+                    ..original.canonical
+                },
+                ..grown
+            },
+        ] {
+            assert!(loading.revalidate_loading_commitment(|_, current| {
+                assert_eq!(current, original);
+                Ok(reduced)
+            }).is_err());
+            assert_eq!(ledger.entries().reserved[&loading.id].commitment, original);
+        }
+        claim.conclude(Ok(()));
+    }
+
+    #[test]
+    fn overflowing_other_charges_refuse_revalidation_before_the_callback() {
+        let ledger = Ledger::new();
+        let original = canonical_commitment();
+        let loading = ledger.reserve(Path::new("/a.gguf"), original);
+        let claim = loading.loading_claim();
+        let _large = ledger.reserve(Path::new("/large.gguf"), Commitment {
+            model_file_bytes: u64::MAX,
+            ..Commitment::default()
+        });
+        let _extra = ledger.reserve(Path::new("/extra.gguf"), Commitment {
+            scratch_bytes: 1,
+            ..Commitment::default()
+        });
+        let error = loading.revalidate_loading_commitment(|_, _| {
+            panic!("an overflowing charged sum cannot reach the decision")
+        }).unwrap_err();
+        assert!(error.to_string().contains("overflow"));
+        assert_eq!(ledger.entries().reserved[&loading.id].commitment, original);
+        claim.conclude(Ok(()));
+    }
+
+    #[test]
+    fn loading_revalidation_requires_an_active_unpromoted_loading_claim() {
+        let ledger = Ledger::new();
+        let rejected = |reservation: &Reservation| {
+            let before = ledger.entries().reserved.get(&reservation.id).map(|entry| entry.commitment);
+            assert!(reservation.revalidate_loading_commitment(|_, _| {
+                panic!("an inactive loading claim cannot reach the decision")
+            }).is_err());
+            assert_eq!(
+                ledger.entries().reserved.get(&reservation.id).map(|entry| entry.commitment),
+                before
+            );
+        };
+
+        let loading = ledger.reserve(Path::new("/a.gguf"), canonical_commitment());
+        rejected(&loading);
+        let claim = loading.loading_claim();
+        loading.teardown_marker().begin();
+        rejected(&loading);
+        drop(loading);
+        claim.conclude(Ok(()));
+
+        let stranded = ledger.reserve(Path::new("/a.gguf"), canonical_commitment());
+        let claim = stranded.loading_claim();
+        ledger.entries().strand(stranded.id, "cleanup failed");
+        rejected(&stranded);
+        claim.conclude(Ok(()));
+
+        let promoted = ledger.reserve(Path::new("/a.gguf"), canonical_commitment());
+        let claim = promoted.loading_claim();
+        promoted.promote_canonical(80, 82).unwrap();
+        rejected(&promoted);
+        claim.conclude(Ok(()));
+
+        // Retain a test-only stale handle to exercise the ownership guards;
+        // production never duplicates a Reservation.
+        let released = ledger.reserve(Path::new("/a.gguf"), canonical_commitment());
+        let stale = Reservation { ledger: Arc::clone(&ledger), id: released.id };
+        let claim = released.loading_claim();
+        drop(released);
+        rejected(&stale);
+        claim.conclude(Ok(()));
+        rejected(&stale);
+    }
+
+    #[test]
+    fn a_loading_upgrade_makes_a_concurrent_stale_admission_retry() {
+        let ledger = Ledger::new();
+        let original = Commitment { model_file_bytes: 10, ..Commitment::default() };
+        let loading = ledger.reserve(Path::new("/a.gguf"), original);
+        let claim = loading.loading_claim();
+        let (started, decision_started) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let concurrent_ledger = Arc::clone(&ledger);
+        let admission = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let (planes, reservation) = concurrent_ledger.admit(Path::new("/b.gguf"), |resident| {
+                if seen.is_empty() {
+                    started.send(resident).unwrap();
+                    resumed.recv().unwrap();
+                }
+                seen.push(resident);
+                let planes = if resident + 5 + 20 <= 40 { 20 } else { 0 };
+                Ok::<_, ()>((planes, Commitment {
+                    model_file_bytes: 5,
+                    plane_bytes: planes,
+                    ..Commitment::default()
+                }))
+            }).unwrap();
+            (seen, planes, reservation)
+        });
+        assert_eq!(decision_started.recv().unwrap(), 10);
+        let upgraded = Commitment { scratch_bytes: 20, ..original };
+        loading.revalidate_loading_commitment(|other_bytes, current| {
+            assert_eq!(other_bytes, 0, "the undecided admission is not reserved yet");
+            assert_eq!(current, original);
+            Ok(upgraded)
+        }).unwrap();
+        resume.send(()).unwrap();
+        let (seen, planes, _reservation) = admission.join().unwrap();
+        assert_eq!(seen, vec![10, 30]);
+        assert_eq!(planes, 0, "the stale decision cannot take the planes");
+        assert_eq!(ledger.total(), 35);
+        claim.conclude(Ok(()));
     }
 
     #[test]
