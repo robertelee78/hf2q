@@ -84,10 +84,12 @@ def _outcomes(receipt):
             for row in receipt["observations"]]
 
 
-def _collect(plan_path, entries, output_dir, *, purpose, plan_validator, unit_validator):
+def _collect(plan_path, entries, output_dir, *, purpose, plan_validator, unit_validator,
+             _compatibility=None):
     _, cell_schema = _mode(purpose, plan_validator, unit_validator)
     plan_bytes = plan_path.read_bytes()
-    plan = json.loads(plan_bytes)
+    load_json = json.loads if _compatibility is None else _compatibility.load_json
+    plan = load_json(plan_bytes)
     plan_validator(plan)
     if purpose == SIMULATION_PURPOSE:
         require(plan["schema"] == SIMULATION_PLAN_SCHEMA, "explicit simulation plan required")
@@ -111,12 +113,15 @@ def _collect(plan_path, entries, output_dir, *, purpose, plan_validator, unit_va
         directory = (output_dir / entry["path"]).resolve()
         require(directory not in seen_directories, "duplicate supplied bundle path")
         seen_directories.add(directory)
+        if _compatibility is not None:
+            plan_path, plan = _compatibility.select(entry)
+            plan_bytes, plan_hash = plan_path.read_bytes(), digest(plan_path)
         require(digest(directory / "receipt.json") == entry["receipt_sha256"],
                 "supplied unit receipt digest differs")
         require(entry["plan_sha256"] == plan_hash and digest(directory / "plan.json") == plan_hash,
                 "supplied unit full-plan digest differs")
         require((directory / "plan.json").read_bytes() == plan_bytes, "supplied unit plan bytes differ")
-        receipt = json.loads((directory / "receipt.json").read_bytes())
+        receipt = load_json((directory / "receipt.json").read_bytes())
         require(receipt["schema"] == cell_schema and receipt["verified"] is True,
                 "incomplete, monolithic or wrong-purpose unit receipt")
         expected_purpose = (SIMULATION_PURPOSE if purpose == SIMULATION_PURPOSE else
@@ -141,6 +146,8 @@ def _collect(plan_path, entries, output_dir, *, purpose, plan_validator, unit_va
         identity = _shared_identity(receipt)
         require(identity["server_profile"] == plan["server_profile"]
                 and identity["effective_context"] == plan["context"], "unit effective profile differs")
+        if _compatibility is not None:
+            identity = _compatibility.identity(receipt, entry, identity)
         if shared is None:
             shared = identity
         else:
@@ -171,13 +178,17 @@ def _collect(plan_path, entries, output_dir, *, purpose, plan_validator, unit_va
                        for phase in ("cold", "warm") for client in range(cell["clients"])}
     require(spread.keys() == expected_spread, "incomplete matrix summary identity set")
     require(generation_requests == plan["generation_requests"], "matrix generation budget differs")
-    return {"scope": "matrix", "unit": None, "full_plan_sha256": plan_hash,
-            "shared_identity": shared, "unit_count": len(entries), "runtime_starts": len(entries),
-            "monolithic_model_loads": plan["model_loads"],
-            "generation_requests": generation_requests,
-            "max_generated_tokens": plan["max_generated_tokens"],
-            "observed_spread": spread, "observed_outcomes": outcomes,
-            "unit_windows": windows, "required_not_collected": gaps}
+    result = {"scope": "matrix", "unit": None, "full_plan_sha256": plan_hash,
+              "shared_identity": shared, "unit_count": len(entries), "runtime_starts": len(entries),
+              "monolithic_model_loads": plan["model_loads"],
+              "generation_requests": generation_requests,
+              "max_generated_tokens": plan["max_generated_tokens"],
+              "observed_spread": spread, "observed_outcomes": outcomes,
+              "unit_windows": windows, "required_not_collected": gaps}
+    if _compatibility is not None:
+        del result["full_plan_sha256"], result["shared_identity"]
+        result.update(_compatibility.result(shared))
+    return result
 
 
 def _aggregate(plan_path, unit_dirs, output_dir, *, purpose, plan_validator, unit_validator):
@@ -240,3 +251,52 @@ def validate_aggregate(output_dir):
     return _validate_aggregate(output_dir, purpose=REAL_PURPOSE,
                                plan_validator=baseline.validate_plan,
                                unit_validator=baseline.validate_bundle)
+
+
+def _aggregate_compatible(contract_path, unit_dirs, output_dir, *, purpose, plan_validator,
+                          unit_validator):
+    """Private shared contract: simulation callbacks require explicit simulation labelling."""
+    from adr066_reference_compatible_matrix import _aggregate_compatible as collect
+    return collect(contract_path, unit_dirs, output_dir, purpose=purpose,
+                   plan_validator=plan_validator, unit_validator=unit_validator)
+
+
+def _validate_compatible(output_dir, *, purpose, plan_validator, unit_validator):
+    """Private shared contract for deterministic, explicitly labelled consumer simulations."""
+    from adr066_reference_compatible_matrix import _validate_compatible as replay
+    return replay(output_dir, purpose=purpose, plan_validator=plan_validator,
+                  unit_validator=unit_validator)
+
+
+def aggregate_compatible(contract_path, unit_dirs, output_dir):
+    """Production-only explicit two-plan compatibility aggregation."""
+    return _aggregate_compatible(contract_path, unit_dirs, output_dir, purpose=REAL_PURPOSE,
+                                 plan_validator=baseline.validate_plan,
+                                 unit_validator=baseline.validate_bundle)
+
+
+def validate_compatible(output_dir):
+    """Production-only portable replay; never promote simulation evidence."""
+    return _validate_compatible(output_dir, purpose=REAL_PURPOSE,
+                                plan_validator=baseline.validate_plan,
+                                unit_validator=baseline.validate_bundle)
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    collect = commands.add_parser("aggregate-compatible", help="offline explicit two-plan collection")
+    collect.add_argument("--contract", type=Path, required=True)
+    collect.add_argument("--unit", type=Path, action="append", required=True)
+    collect.add_argument("--output", type=Path, required=True)
+    replay = commands.add_parser("validate-compatible", help="portable raw-unit and provenance replay")
+    replay.add_argument("--input", type=Path, required=True)
+    args = parser.parse_args()
+    result = (aggregate_compatible(args.contract, args.unit, args.output)
+              if args.command == "aggregate-compatible" else validate_compatible(args.input))
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
