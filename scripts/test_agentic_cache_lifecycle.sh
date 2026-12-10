@@ -113,6 +113,9 @@ jq -n --rawfile context "$context_file" --arg model "$MODEL" --arg run "$RUN_ID"
   }],
   tool_choice: "required",
   temperature: 0,
+  # This is a cache-liveness probe, not a reasoning-quality campaign.
+  # `none` is also the supported no-op on families without thinking.
+  reasoning_effort: "none",
   max_tokens: 128,
   stream: false
 }' >"$base_request"
@@ -165,6 +168,7 @@ jq -n --slurpfile request "$base_request" --slurpfile response "$base_response" 
   # legitimately invalidate the otherwise unchanged long prefix.
   tool_choice: "auto",
   temperature: 0,
+  reasoning_effort: "none",
   max_tokens: 64,
   stream: false
 }' >"$seed_request"
@@ -195,6 +199,7 @@ jq -n --slurpfile seed "$seed_request" --argjson max_tokens "$ACTIVE_MAX_TOKENS"
   tools: $seed[0].tools,
   tool_choice: "auto",
   temperature: 0,
+  reasoning_effort: "none",
   max_tokens: $max_tokens,
   stream: true,
   stream_options: {include_usage: true}
@@ -216,8 +221,9 @@ jq -e -s '
   and .[0].tools == .[1].tools
   and .[1].tools == .[2].tools
   and .[2].tools == .[3].tools
+  and all(.[]; .reasoning_effort == "none")
 ' "$base_request" "$seed_request" "$active_request" "$sibling_request" >/dev/null || {
-  echo "cache lifecycle gate misconfigured: tool surface changed across the agentic turn" >&2
+  echo "cache lifecycle gate misconfigured: tool surface or reasoning policy changed across the agentic turn" >&2
   exit 2
 }
 
@@ -309,6 +315,7 @@ jq -n --arg model "$MODEL" --arg run "$RUN_ID" '{
     {role: "user", content: "Reply with exactly ISOLATION_OK and nothing else."}
   ],
   temperature: 0,
+  reasoning_effort: "none",
   max_tokens: 64,
   stream: false
 }' >"$isolation_request"
@@ -351,6 +358,7 @@ jq -n \
     base_url: $base_url,
     run_id: $run_id,
     context_lines: $context_lines,
+    reasoning_effort: "none",
     base_prompt_tokens: $base_prompt_tokens,
     seed_cached_tokens: $seed_cached_tokens,
     active_stream_cancelled_without_done: true,
