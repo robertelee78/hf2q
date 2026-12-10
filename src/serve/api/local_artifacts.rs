@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
-use crate::convert::receipt::{ConversionReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION};
+use crate::convert::receipt::{ConversionReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION};
 use crate::core::split_artifact::{
     is_private_split_directory, is_split_document_path, resolve_split_bundle, ResolvedSplitBundle,
     SPLIT_MANIFEST_FILE,
@@ -376,7 +376,10 @@ fn inspect_split_bundle(
                 crate::core::bounded_file::read_bounded_regular_nofollow(path, MAX_RECEIPT_BYTES)?
                     .context("split conversion receipt is not a bounded regular file")?;
             let receipt: ConversionReceipt = serde_json::from_slice(&bytes)?;
-            validate_receipt_identity(&receipt)?;
+            match &receipt.source {
+                SourceReceipt::Remote(_) => validate_receipt_identity(&receipt)?,
+                SourceReceipt::Local(_) => validate_converter_output_identity(&receipt)?,
+            }
             if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION {
                 bail!("unsupported split conversion receipt schema");
             }
@@ -627,19 +630,27 @@ fn inspect_receipt(
     }))
 }
 
+fn validate_converter_output_identity(receipt: &ConversionReceipt) -> Result<()> {
+    if receipt.converter.package != "hf2q" {
+        bail!("receipt is not an hf2q conversion receipt");
+    }
+    if !is_hex(&receipt.converter.git_commit, 40) || !is_hex(&receipt.output.sha256, 64) {
+        bail!("receipt contains malformed immutable identity");
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_receipt_identity(receipt: &ConversionReceipt) -> Result<()> {
+    validate_converter_output_identity(receipt)?;
     let source = receipt.source.as_remote()
         .context("local source snapshots cannot authorize a Hugging Face checkpoint")?;
     if source.repository_type != "model"
-        || receipt.converter.package != "hf2q"
         || !crate::serve::auto_pipeline::looks_like_hf_repo_id(&source.repository_id)
     {
         bail!("receipt is not an hf2q Hugging Face model-conversion receipt");
     }
     if !is_hex(&source.revision, 40)
         || !is_hex(&source.bundle_sha256, 64)
-        || !is_hex(&receipt.converter.git_commit, 40)
-        || !is_hex(&receipt.output.sha256, 64)
     {
         bail!("receipt contains malformed immutable identity");
     }
