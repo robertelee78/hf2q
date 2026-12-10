@@ -485,7 +485,7 @@ run_r2c_structured_outputs() {
   local model_sha256
   local out="$OUT_ROOT/$family/r2c-structured"
   local artifacts="$out/artifacts"
-  local artifacts_json
+  local harness_summary="$out.stdout"
   case "$family" in
     deepseek) model_sha256=$DEEPSEEK_MODEL_SHA256 ;;
     gemma) model_sha256=$GEMMA_MODEL_SHA256 ;;
@@ -496,53 +496,11 @@ run_r2c_structured_outputs() {
   mkdir -p "$out"
   BASE_URL="$current_url" MAX_TOKENS=2048 ARTIFACT_DIR="$artifacts" \
     scripts/test_r2c_structured_outputs.sh \
-      >"$out/harness-summary.json.tmp" 2>"$out/stderr.log"
-  mv "$out/harness-summary.json.tmp" "$out/harness-summary.json"
-  artifacts_json=$(
-    for name in \
-      stage6-request.json stage6-response.json stage6-content.json \
-      stage6-nested-request.json stage6-nested-response.json stage6-nested-content.json \
-      stage9-request.json stage9-response.json stage9-content.json \
-      stage9-stream-request.json stage9-response.headers stage9-response.status \
-      stage9-response.sse stage9-response.jsonl stage9-streamed-content.json \
-      stage9-related-request.json stage9-related-response.json stage9-related-content.json \
-      stage9-null-request.json stage9-null-response.json stage9-null-content.json \
-      stage9-null-stream-request.json stage9-null-response.headers stage9-null-response.status \
-      stage9-null-response.sse stage9-null-response.jsonl stage9-null-streamed-content.json \
-      adversarial-request.json adversarial-response.json adversarial-content.json; do
-      [[ -s "$artifacts/$name" ]] || {
-        echo "r2c structured-output artifact is missing: $name" >&2
-        return 1
-      }
-      jq -n --arg path "$name" \
-        --arg sha256 "$(sha256_file "$artifacts/$name")" \
-        --argjson bytes "$(stat -f '%z' "$artifacts/$name")" \
-        '{path:$path,sha256:$sha256,bytes:$bytes}'
-    done | jq -s .
-  )
-  jq -nS \
-    --arg family "$family" \
-    --arg source_sha "$EXPECTED_SHA" \
-    --arg version "$EXPECTED_VERSION" \
-    --arg crate_sha256 "$CRATE_SHA256" \
-    --arg binary_sha256 "$binary_sha" \
-    --arg model_sha256 "$model_sha256" \
-    --argjson artifacts "$artifacts_json" \
-    --slurpfile harness "$out/harness-summary.json" \
-    '{kind:"hf2q.r2c-structured-output-receipt",schema_version:2,
-      status:"pass",family:$family,
-      identity:{source_sha:$source_sha,version:$version,
-        crate_sha256:$crate_sha256,binary_sha256:$binary_sha256,
-        model_sha256:$model_sha256},
-      harness:$harness[0],artifacts:$artifacts}' >"$out/summary.json.tmp"
-  mv "$out/summary.json.tmp" "$out/summary.json"
-  (
-    cd "$out"
-    shasum -a 256 summary.json >summary.json.sha256
-  )
-  scripts/verify_r2c_structured_output_receipt.sh "$out" "$family" \
+      >"$harness_summary.tmp" 2>"$out.stderr"
+  mv "$harness_summary.tmp" "$harness_summary"
+  bash scripts/write_r2c_structured_output_receipt.sh "$out" "$family" \
     "$EXPECTED_SHA" "$EXPECTED_VERSION" "$CRATE_SHA256" "$binary_sha" \
-    "$model_sha256"
+    "$model_sha256" "$harness_summary"
 }
 
 prepare_models_and_fixtures() {

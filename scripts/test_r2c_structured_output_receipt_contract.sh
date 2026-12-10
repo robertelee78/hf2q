@@ -74,7 +74,8 @@ build_receipt() {
   local receipt=$1
   local artifacts="$receipt/artifacts"
   local stage6_content stage6_nested_content stage9_content
-  local stage9_related_content stage9_null_content adversarial_content artifacts_json
+  local stage9_related_content stage9_null_content adversarial_content
+  local harness_summary="$receipt.stdout"
   mkdir -p "$artifacts"
   stage6_content=$(jq -cn '{schema_version:1,review_unit_alias:"U1",lens_alias:"L1",
     disposition:"examined_no_material_observation",member_coverage:[],
@@ -152,45 +153,47 @@ build_receipt() {
   ' >"$artifacts/adversarial-request.json"
   write_unary_response "$artifacts" adversarial "$adversarial_content"
 
-  artifacts_json=$(
-    for path in \
-      stage6-request.json stage6-response.json stage6-content.json \
-      stage6-nested-request.json stage6-nested-response.json stage6-nested-content.json \
-      stage9-request.json stage9-response.json stage9-content.json \
-      stage9-stream-request.json stage9-response.headers stage9-response.status \
-      stage9-response.sse stage9-response.jsonl stage9-streamed-content.json \
-      stage9-related-request.json stage9-related-response.json stage9-related-content.json \
-      stage9-null-request.json stage9-null-response.json stage9-null-content.json \
-      stage9-null-stream-request.json stage9-null-response.headers stage9-null-response.status \
-      stage9-null-response.sse stage9-null-response.jsonl stage9-null-streamed-content.json \
-      adversarial-request.json adversarial-response.json adversarial-content.json; do
-      jq -n --arg path "$path" --arg sha256 "$(sha256_file "$artifacts/$path")" \
-        --argjson bytes "$(file_bytes "$artifacts/$path")" \
-        '{path:$path,sha256:$sha256,bytes:$bytes}'
-    done | jq -s .
-  )
-  jq -nS --arg family "$family" --arg source_sha "$source_sha" \
-    --arg version "$version" --arg crate_sha256 "$crate_sha" \
-    --arg binary_sha256 "$binary_sha" --arg model_sha256 "$model_sha" \
-    --argjson artifacts "$artifacts_json" '
-    {kind:"hf2q.r2c-structured-output-receipt",schema_version:2,status:"pass",
-     family:$family,
-     identity:{source_sha:$source_sha,version:$version,crate_sha256:$crate_sha256,
-       binary_sha256:$binary_sha256,model_sha256:$model_sha256},
-     harness:{status:"pass",model:"synthetic",max_tokens:2048,
-       stage6_review_lens_unary_valid:true,stage6_nested_refs_oneof_unary_valid:true,
-       stage9_cwe_unary_valid:true,stage9_cwe_sse_valid:true,
-       stage9_related_cwe_unary_valid:true,stage9_null_conditional_unary_valid:true,
-       stage9_null_conditional_sse_valid:true,
-       adversarial_const_additional_properties_enforced:true},artifacts:$artifacts}
-  ' >"$receipt/summary.json"
-  (cd "$receipt" && shasum -a 256 summary.json >summary.json.sha256)
+  jq -nS '
+    {status:"pass",model:"synthetic",max_tokens:2048,
+     stage6_review_lens_unary_valid:true,stage6_nested_refs_oneof_unary_valid:true,
+     stage9_cwe_unary_valid:true,stage9_cwe_sse_valid:true,
+     stage9_related_cwe_unary_valid:true,stage9_null_conditional_unary_valid:true,
+     stage9_null_conditional_sse_valid:true,
+     adversarial_const_additional_properties_enforced:true}
+  ' >"$harness_summary"
+  bash "$root_dir/scripts/write_r2c_structured_output_receipt.sh" \
+    "$receipt" "$family" "$source_sha" "$version" "$crate_sha" \
+    "$binary_sha" "$model_sha" "$harness_summary" >/dev/null
 }
 
 good="$tmp/good"
 build_receipt "$good"
 "$verifier" "$good" "$family" "$source_sha" "$version" \
   "$crate_sha" "$binary_sha" "$model_sha" >/dev/null
+
+for producer_family in deepseek gemma qwen; do
+  (
+    family=$producer_family
+    build_receipt "$tmp/producer-$family"
+  )
+done
+
+for diagnostic in harness-summary.json stderr.log; do
+  extra_diagnostic="$tmp/extra-root-$diagnostic"
+  cp -R "$good" "$extra_diagnostic"
+  printf 'diagnostic\n' >"$extra_diagnostic/$diagnostic"
+  expect_failure "$extra_diagnostic"
+done
+
+invalid_harness="$tmp/invalid-harness.stdout"
+jq '.stage9_cwe_sse_valid = false' "$good.stdout" >"$invalid_harness"
+cp -R "$good" "$tmp/invalid-harness-receipt"
+if bash "$root_dir/scripts/write_r2c_structured_output_receipt.sh" \
+  "$tmp/invalid-harness-receipt" "$family" "$source_sha" "$version" \
+  "$crate_sha" "$binary_sha" "$model_sha" "$invalid_harness" >/dev/null 2>&1; then
+  echo "r2c receipt producer accepted a false harness claim" >&2
+  exit 1
+fi
 
 false_claim="$tmp/false-claim"
 cp -R "$good" "$false_claim"
