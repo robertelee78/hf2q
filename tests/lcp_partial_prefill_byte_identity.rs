@@ -1920,8 +1920,8 @@ fn gemma_hybrid_lcp_partial_prefix_byte_identity() {
 /// (hybrid default, Q_long followed by actual assistant/user conversation turns);
 /// B = fresh production process for each exact P/R conversation. Replacing the
 /// earlier user message is a different, branched-prefix request, not an append.
-/// Falsifiers: `lcp_detected_total < 2` on A, a non-increasing second
-/// `cached_tokens` value (latest-anchor publication failed), or either
+/// Falsifiers: missing request-bound SlotAware engagements on A, a non-increasing
+/// second `cached_tokens` value (latest-anchor publication failed), or either
 /// resumed output differing from its cold production control.
 #[test]
 fn gemma_hybrid_long_resume_byte_identity() {
@@ -1948,6 +1948,7 @@ fn gemma_hybrid_long_resume_byte_identity() {
         &[
             ("HF2Q_KV_LCP_RESUME", "1"),
             ("HF2Q_KV_LCP_LONG_RESUME", "1"),
+            ("RUST_LOG", "info"),
             // Long-resume snapshots over-allocate 4096 tokens of
             // multi-turn headroom per layer (~4.5 GB entry); the built-in
             // host-independent 8 GiB `--lcp-resume-budget` admits it.
@@ -1991,15 +1992,53 @@ fn gemma_hybrid_long_resume_byte_identity() {
         "[gemma-hybrid-long-resume] FALSIFIED #1 — latest live anchor was not consumed: P cached_tokens={p_cached_tokens}, R cached_tokens={r_cached_tokens}"
     );
 
-    let metrics_body_a = fetch_metrics(&server_a);
-    let lcp_detected_a = metric_lcp_detected_total(&metrics_body_a);
-    assert!(
-        lcp_detected_a >= 2,
-        "[gemma-hybrid-long-resume] FALSIFIED #2 — detected_total={} (expected ≥2): \
-         both consecutive hybrid long-resume turns did not engage (store-side \
-         linear alloc / snapshot guard / engine guard / capacity formula).",
-        lcp_detected_a
+    // SlotAware consumes its own prompt anchors; the legacy serial LCP
+    // probe counter does not observe this production route. Bind each
+    // engagement to the successful Q/P/R responses, not arbitrary log hits.
+    // Stderr is collected on another thread, so wait only for its delivery.
+    let witness_deadline = Instant::now() + Duration::from_secs(5);
+    let admissions = loop {
+        let admissions: Vec<_> = server_a
+            .log_tail()
+            .into_iter()
+            .filter(|line| line.contains("Gemma4 slot admission planned"))
+            .collect();
+        if admissions.len() >= 3 || Instant::now() >= witness_deadline {
+            break admissions;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        admissions.len(),
+        3,
+        "[gemma-hybrid-long-resume] expected exactly Q/P/R admissions: {admissions:?}"
     );
+    let field = |line: &str, key: &str| {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(key)?.parse::<usize>().ok())
+    };
+    assert_eq!(field(&admissions[0], "cached_tokens="), Some(0));
+    for (admission, cached_tokens) in admissions[1..]
+        .iter()
+        .zip([p_cached_tokens, r_cached_tokens])
+    {
+        let prompt_tokens = field(admission, "prompt_tokens=")
+            .expect("SlotAware admission must report prompt_tokens");
+        assert_eq!(
+            field(admission, "cached_tokens="),
+            Some(cached_tokens),
+            "[gemma-hybrid-long-resume] admission does not match response: {admission}"
+        );
+        assert!(
+            cached_tokens > 0
+                && cached_tokens < prompt_tokens
+                && admission.split_whitespace().any(|part| {
+                    matches!(part, "cache=\"prompt-anchor\"" | "cache=\"live\"")
+                }),
+            "[gemma-hybrid-long-resume] missing production cache engagement: {admission}"
+        );
+        eprintln!("[gemma-hybrid-long-resume] engagement — {admission}");
+    }
 
     // Controls use the same production-default bounded graph, but a fresh
     // process for each prompt. This keeps P and R genuinely cold and scopes
@@ -2065,11 +2104,11 @@ fn gemma_hybrid_long_resume_byte_identity() {
     );
     eprintln!(
         "[gemma-hybrid-long-resume] PASS — P/R byte-identical ({} / {} bytes), \
-         cached_tokens={} / {}, detected_total={}",
+         cached_tokens={} / {}, slot_engagements={}",
         p_decoded_a.len(),
         r_decoded_a.len(),
         p_cached_tokens,
         r_cached_tokens,
-        lcp_detected_a
+        admissions.len() - 1
     );
 }
