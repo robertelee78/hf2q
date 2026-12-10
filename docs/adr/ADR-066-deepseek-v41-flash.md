@@ -725,6 +725,39 @@ Repository ownership: hf2q.
 
 Validation: hf2q implementation closure; the 0731 artifact is still admitted.
 
+Resource reports distinguish observed pool high-water from a source-derived
+retained-history bound. The 0731 calibration in
+`docs/research/ADR-066-l4-0731-scratch-results.json` executed genuine cold and
+retained-prefix histories through 524,288 tokens, up to four slots and 2,048
+aggregate prefill rows, on the Q1 host with published mlx-native `0.27.2`.
+Observed maxima were 8,504,873,792 bytes of prefill pool and 1,209,588,048 bytes
+of decode pool. The raw receipt SHA-256 is
+`4ddd2a43087f28e50109810796ef5e7d1de169690e56f2ea06d9990b3211a97c`.
+These observations are neither arbitrary-history maxima nor measurements of
+eight slots, 1M context or a 4,096-row profile. The report names a separate
+checked source bound over all retained power-of-two pool generations and the
+nonpool graph, output/logit, recovery-snapshot, cache-growth and bootstrap
+owners. Structural coverage of a larger envelope does not qualify its quality
+or performance.
+
+Load and hot-swap must use the same actual Metal context for the capacity
+sample and weight mapping. The final decision and enlarged loading promise
+are one ledger transaction: exclude exactly the incoming reservation, charge
+every other promise in full (including materialized, loading, tearing-down
+and stranded engines), preserve all previously promised components, and grant
+no credit by rewriting the device's recommended/current allocation values.
+An error leaves the original promise intact. This check does not alter the
+independent unsupported-graph or unsafe-experiment gates.
+
+The default 0731 source recipe excludes GLP, grafts, persistent-KV ownership,
+diagnostic graphs, nondefault prefill grouping and expert-union allocations.
+Those existing 0731 routes retain their established generic admission and
+cannot receive the default profile's fit verdict; incomplete reports remain
+unavailable and impossible known terms are refused. This does not introduce
+the hosted 0731 contract excluded above. Static load reserves do not purport
+to bound arbitrary grammar/container complexity or indefinitely accumulated
+logprob results; request-level ownership needs its own bound.
+
 Predecessors: L2.
 
 Priority: High.

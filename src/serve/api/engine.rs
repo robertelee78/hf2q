@@ -3397,7 +3397,7 @@ impl LoadedModel {
     /// before this constructor for qwen35 / qwen35moe arches; iter-215
     /// replaces that wedge with actual dispatch.
     pub fn load(opts: &LoadOptions) -> Result<Self> {
-        Self::load_with_context(opts, None)
+        Self::load_with_context(opts, None, None)
     }
 
     /// Load with an already validated effective per-slot context. The serve
@@ -3407,6 +3407,7 @@ impl LoadedModel {
     pub(crate) fn load_with_context(
         opts: &LoadOptions,
         effective_context: Option<u32>,
+        admission: Option<crate::serve::load_resource_admission::ServingAdmission<'_>>,
     ) -> Result<Self> {
         let model_path = &opts.model_path;
         anyhow::ensure!(
@@ -3445,6 +3446,7 @@ impl LoadedModel {
                 let d = super::engine_deepseek4::Deepseek4LoadedModel::load_with_context(
                     opts,
                     effective_context,
+                    admission,
                 )?;
                 Ok(LoadedModel::Deepseek4(d))
             }

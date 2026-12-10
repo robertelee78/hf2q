@@ -39,6 +39,7 @@ impl EngramInputs {
             "Engram: chunk capacity must be in 1..={MAX_ENGRAM_CHUNK_TOKENS}"
         );
         let hash = EngramHashConfig::from_gguf(gguf)?;
+        Self::planned_staging(&hash, max_tokens, workers, io_policy)?;
         let row_capacity = hash.output_len(max_tokens)?;
         let table_rows = gguf
             .tensor_source(reader::ENGRAM_TABLE_NAME)?
@@ -76,13 +77,37 @@ impl EngramInputs {
     /// Allocator/standard-library thread bookkeeping is not measured here.
     /// The table itself contributes zero resident/mapped bytes.
     pub fn staging_bytes(&self) -> usize {
-        self.reader
-            .staging_allocation()
-            .including_worker_stacks_bytes()
-            + self.row_ids.len() * size_of::<u64>()
-            + self.hash.retained_metadata_bytes()
-            + size_of::<Self>()
-            - size_of::<EngramReader>()
+        let config = self.reader.config();
+        Self::planned_staging(&self.hash, self.max_tokens, config.workers, config.io_policy)
+            .expect("constructed Engram inputs have a validated allocation plan")
+    }
+
+    /// The same fixed application-owned bound used by construction, including
+    /// worker stack reservations but excluding allocator/thread bookkeeping.
+    /// Does not read table payloads, allocate staging or start workers.
+    pub fn planned_staging(
+        hash: &EngramHashConfig,
+        max_tokens: usize,
+        workers: usize,
+        io_policy: EngramIoPolicy,
+    ) -> Result<usize> {
+        ensure!(
+            (1..=MAX_ENGRAM_CHUNK_TOKENS).contains(&max_tokens),
+            "Engram: chunk capacity must be in 1..={MAX_ENGRAM_CHUNK_TOKENS}"
+        );
+        let row_capacity = hash.output_len(max_tokens)?;
+        let reader = EngramReader::planned_staging(EngramReaderConfig {
+            max_selected_rows: row_capacity,
+            workers,
+            io_policy,
+        })?;
+        reader.including_worker_stacks_bytes()
+            .checked_add(row_capacity.checked_mul(size_of::<u64>())
+                .ok_or_else(|| anyhow::anyhow!("Engram: row ID staging size overflow"))?)
+            .and_then(|bytes| bytes.checked_add(hash.retained_metadata_bytes()))
+            .and_then(|bytes| bytes.checked_add(size_of::<Self>() - size_of::<EngramReader>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| anyhow::anyhow!("Engram: input staging size exceeds address space"))
     }
 
     fn prepare(

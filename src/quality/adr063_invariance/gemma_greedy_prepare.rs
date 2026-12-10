@@ -99,7 +99,7 @@ fn run()->Result<()> {
     let _gpu=crate::inference::hf2q_gpu_test_lock();
     let opts=LoadOptions {model_path:p.model.clone(),tokenizer_path:None,config_path:None,dwq_overlay_path:None,
         kv_persist_dir:None,kv_persist_budget_bytes:0,glp_path:None,glp_alpha:None,kv_graft_path:None,lcp_resume_budget:crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT};
-    let LoadedModel::Gemma(mut model)=LoadedModel::load_with_context(&opts,Some(262144))?
+    let LoadedModel::Gemma(mut model)=LoadedModel::load_with_context(&opts,Some(262144),None)?
         else {anyhow::bail!("selected Gemma load")};
     scope.check_config(&p.identity,&super::gemma_actual::recipe(&model.config))?;
     ensure!(model.eos_token_ids==p.eos_ids,"actual loaded EOS set differs from frozen preparation");

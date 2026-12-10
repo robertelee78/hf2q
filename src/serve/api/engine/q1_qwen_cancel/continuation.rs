@@ -283,7 +283,7 @@ fn run() -> Result<()> {
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
     let LoadedModel::Qwen35(mut model) =
-        LoadedModel::load_with_context(&options, Some(packet.configured_context))?
+        LoadedModel::load_with_context(&options, Some(packet.configured_context), None)?
     else {
         anyhow::bail!("Qwen-only loader");
     };
