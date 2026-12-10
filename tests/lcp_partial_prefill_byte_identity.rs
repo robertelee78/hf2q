@@ -316,6 +316,38 @@ fn fetch_canonical_model_id(server: &ServerGuard) -> String {
     rest[..end].to_string()
 }
 
+#[derive(serde::Serialize)]
+struct ConversationMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ConversationRequest<'a> {
+    model: &'a str,
+    messages: &'a [ConversationMessage<'a>],
+    max_tokens: u32,
+    temperature: u8,
+    stream: bool,
+}
+
+fn chat_decode_conversation_with_usage(
+    server: &ServerGuard,
+    model: &str,
+    messages: &[ConversationMessage<'_>],
+    max_tokens: u32,
+) -> (String, usize) {
+    let body = serde_json::to_string(&ConversationRequest {
+        model,
+        messages,
+        max_tokens,
+        temperature: 0,
+        stream: false,
+    })
+    .expect("serialize conversation request");
+    chat_request_with_usage(server, &body)
+}
+
 /// Send a /v1/chat/completions request with greedy decode (T=0) and
 /// return the assistant text from `choices[0].message.content`.
 ///
@@ -332,10 +364,15 @@ fn chat_decode_with_usage(
     prompt: &str,
     max_tokens: u32,
 ) -> (String, usize) {
-    use std::io::{Read, Write};
     let body = format!(
         r#"{{"model":"{model}","messages":[{{"role":"user","content":"{prompt}"}}],"max_tokens":{max_tokens},"temperature":0,"stream":false}}"#
     );
+    chat_request_with_usage(server, &body)
+}
+
+// Keep the existing single-user companions on the same wire/response boundary.
+fn chat_request_with_usage(server: &ServerGuard, body: &str) -> (String, usize) {
+    use std::io::{Read, Write};
     let mut s = TcpStream::connect((HOST, server.port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(120))).ok();
     s.set_write_timeout(Some(Duration::from_secs(30))).ok();
@@ -1860,9 +1897,9 @@ fn gemma_hybrid_lcp_partial_prefix_byte_identity() {
     );
 }
 
-/// ADR-017 Phase E.a "gemma-hybrid-lcp" (2026-08-03) — long-prompt LCP
-/// partial-prefill resume byte-identity falsifier under the PRODUCTION
-/// HYBRID regime (F16-K + TQ-HB V). Companion to
+/// ADR-017 bounded live-append byte-identity falsifier over long prompts under
+/// the PRODUCTION HYBRID regime (F16-K + TQ-HB V). Companion to the separate
+/// edited/branched partial-prefix falsifiers
 /// [`iter3_6_long_prompt_resume_byte_identity`] (dense) and
 /// [`gemma_hybrid_lcp_partial_prefix_byte_identity`] (≤ sw hybrid).
 ///
@@ -1880,8 +1917,9 @@ fn gemma_hybrid_lcp_partial_prefix_byte_identity() {
 ///     prefill of the same long prompt.
 ///
 /// Servers: A = `HF2Q_KV_LCP_RESUME=1 + HF2Q_KV_LCP_LONG_RESUME=1`
-/// (hybrid default, primed with Q_long then probed with P_long and R_long);
-/// B = control (no env, fresh process for cold P_long and cold R_long).
+/// (hybrid default, Q_long followed by actual assistant/user conversation turns);
+/// B = fresh production process for each exact P/R conversation. Replacing the
+/// earlier user message is a different, branched-prefix request, not an append.
 /// Falsifiers: `lcp_detected_total < 2` on A, a non-increasing second
 /// `cached_tokens` value (latest-anchor publication failed), or either
 /// resumed output differing from its cold production control.
@@ -1898,10 +1936,9 @@ fn gemma_hybrid_long_resume_byte_identity() {
     assert!(bin.exists(), "hf2q binary not found at {}", bin.display());
 
     let prompt_q = iter36_build_prompt("Question Q ending here distinctively.");
-    let prompt_p = iter36_build_prompt("Question P with different ending text continuing onward.");
-    let prompt_r = iter36_build_prompt(
-        "Question P with different ending text continuing onward and one final clarification.",
-    );
+    let prompt_p = "Question P with different ending text continuing onward.";
+    let prompt_r =
+        "Question P with different ending text continuing onward and one final clarification.";
 
     let server_a = spawn_server_with_base(
         &bin,
@@ -1919,14 +1956,35 @@ fn gemma_hybrid_long_resume_byte_identity() {
     wait_for_readyz(&server_a);
     let canonical_a = fetch_canonical_model_id(&server_a);
 
-    let q_decoded_a = chat_decode(&server_a, &canonical_a, &prompt_q, ITER36_MAX_TOKENS);
+    let mut messages = vec![ConversationMessage {
+        role: "user",
+        content: &prompt_q,
+    }];
+    let (q_decoded_a, _) =
+        chat_decode_conversation_with_usage(&server_a, &canonical_a, &messages, ITER36_MAX_TOKENS);
     assert!(!q_decoded_a.is_empty(), "Q decoded empty on server A");
 
+    messages.push(ConversationMessage {
+        role: "assistant",
+        content: &q_decoded_a,
+    });
+    messages.push(ConversationMessage {
+        role: "user",
+        content: prompt_p,
+    });
     let (p_decoded_a, p_cached_tokens) =
-        chat_decode_with_usage(&server_a, &canonical_a, &prompt_p, ITER36_MAX_TOKENS);
+        chat_decode_conversation_with_usage(&server_a, &canonical_a, &messages, ITER36_MAX_TOKENS);
     assert!(!p_decoded_a.is_empty(), "P decoded empty on server A");
+    messages.push(ConversationMessage {
+        role: "assistant",
+        content: &p_decoded_a,
+    });
+    messages.push(ConversationMessage {
+        role: "user",
+        content: prompt_r,
+    });
     let (r_decoded_a, r_cached_tokens) =
-        chat_decode_with_usage(&server_a, &canonical_a, &prompt_r, ITER36_MAX_TOKENS);
+        chat_decode_conversation_with_usage(&server_a, &canonical_a, &messages, ITER36_MAX_TOKENS);
     assert!(!r_decoded_a.is_empty(), "R decoded empty on server A");
     assert!(
         p_cached_tokens > 0 && r_cached_tokens > p_cached_tokens,
@@ -1960,7 +2018,13 @@ fn gemma_hybrid_long_resume_byte_identity() {
         );
         wait_for_readyz(&server_b);
         let canonical_b = fetch_canonical_model_id(&server_b);
-        chat_decode(&server_b, &canonical_b, &prompt_p, ITER36_MAX_TOKENS)
+        chat_decode_conversation_with_usage(
+            &server_b,
+            &canonical_b,
+            &messages[..3],
+            ITER36_MAX_TOKENS,
+        )
+        .0
     };
     assert!(
         !p_decoded_b.is_empty(),
@@ -1986,7 +2050,13 @@ fn gemma_hybrid_long_resume_byte_identity() {
         );
         wait_for_readyz(&server_b);
         let canonical_b = fetch_canonical_model_id(&server_b);
-        chat_decode(&server_b, &canonical_b, &prompt_r, ITER36_MAX_TOKENS)
+        chat_decode_conversation_with_usage(
+            &server_b,
+            &canonical_b,
+            &messages,
+            ITER36_MAX_TOKENS,
+        )
+        .0
     };
     assert_eq!(
         r_decoded_a, r_decoded_b,
@@ -1994,7 +2064,12 @@ fn gemma_hybrid_long_resume_byte_identity() {
         r_decoded_a, r_decoded_b
     );
     eprintln!(
-        "[gemma-hybrid-long-resume] PASS — byte-identical ({} bytes) with engagement",
-        p_decoded_a.len()
+        "[gemma-hybrid-long-resume] PASS — P/R byte-identical ({} / {} bytes), \
+         cached_tokens={} / {}, detected_total={}",
+        p_decoded_a.len(),
+        r_decoded_a.len(),
+        p_cached_tokens,
+        r_cached_tokens,
+        lcp_detected_a
     );
 }
