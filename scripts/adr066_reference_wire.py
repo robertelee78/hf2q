@@ -78,11 +78,12 @@ class SSE:
         for choice in value["choices"]:
             require(choice["index"] == 0, "unexpected choice index")
             delta = choice.get("delta", {})
+            require(isinstance(delta, dict), "non-object SSE delta channel")
             for kind, field, target in (("content", "content", self.text),
                                         ("reasoning", "reasoning_content", self.reasoning)):
                 fragment = delta.get(field)
+                require(fragment is None or isinstance(fragment, str), "non-text semantic delta")
                 if fragment:
-                    require(isinstance(fragment, str), "non-text semantic delta")
                     require(self.finish is None, "semantic delta after finish")
                     target.append(fragment)
                     if fragment.strip():

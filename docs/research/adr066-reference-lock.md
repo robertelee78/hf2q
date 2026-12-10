@@ -387,6 +387,14 @@ manifest is not a successful validation. Public retry/recovery settings are
 disabled, but internal SDK retries without a public disable switch are
 observed and unexpected attempts are refused.
 
+Requested thinking/effort and observed non-whitespace reasoning presence and
+character counts are recorded separately. Individual replies may omit a
+reasoning trace. Each thinking-enabled client session must nevertheless show
+at least one non-whitespace SSE reasoning observation; evidence is not pooled
+across clients. Optional traces do not bypass request controls, semantic
+checks or typed channel validation, and do not establish hidden reasoning
+execution for every response.
+
 Unary replays and structured/image requests are explicitly separate direct
 API observations, not claims about omp's schema or image UI. Functional tests
 may script only the external service; their actual client/tools/confinement
