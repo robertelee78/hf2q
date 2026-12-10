@@ -307,6 +307,22 @@ Outcome: Every numeric pass criterion in this ADR is fixed before the evidence i
 
 Requirement: Before the first candidate result, B6 MUST freeze the full-forward oracle/layer bounds, served-mode quality and DSpark envelopes, prefix-reuse slack, and comparison noise rule. The full-quality target MUST match or exceed mlx-serve's prefill/decode throughput, with no regression in first-semantic-token or cached-turn latency beyond that noise envelope, at matched prompts, context, sampling and concurrency. Freeze cold 8K/128K/1M and warm-suffix cells, coding/tool/vision outcomes, and the numerical-mode adapter; an empty SSE role event is not TTFT. Section M retains its own M1-relative criteria. Any later threshold change or accepted shortfall requires an explicit owner amendment, not a post-hoc passing verdict.
 
+Reference collection deadlines are resource policies, not acceptance thresholds.
+The default matrix aggregator requires one exact plan and source identity.
+The separate `adr066_reference_matrix.py aggregate-compatible` command accepts
+an explicit, reviewed collection contract only when the two plans differ solely
+in client-request and server-stall safety deadlines. All eighteen cells and
+540 requests retain their own original plans, raw observations, frozen source,
+collector identities and commands. The contract pins the twelve smaller cells
+to the initial plan and the six near-1M cells to the revised plan; original
+per-plan identities remain visible. Approval, resource policy, guardian bytes
+and a freeze preceding every revised-plan observation are retained for
+`validate-compatible` replay. Missing-own sentinels, truncated completions and
+failures remain outcomes, never normalized passes. Finite caps do not guarantee
+completion. A complete, consistent aggregate establishes collection coverage,
+not matched noise, quality or threshold acceptance; the criteria below are
+unchanged.
+
 Acceptance:
 
 - One checked-in threshold file referenced by E5, E6, G4–G7, D3, D4, M1–M3, Q2a–Q2c, Q3 and Q4; the full-quality baseline and lower-quality compatibility arms are separate.
