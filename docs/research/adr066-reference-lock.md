@@ -339,6 +339,52 @@ wire bytes; it is not model-quality acceptance. The small ASCII adapter does
 not claim omp/tool/vision task coverage, teacher-forced layer parity, complete
 DSpark transaction/cost attribution, or a B6 threshold freeze.
 
+### Independently scheduled context cells
+
+`run-cell` uses the same immutable full plan but collects exactly one declared
+cell, including every warm-up, repetition, client rank and cold/warm pair.
+Only the integration owner may reserve and execute each real-model window.
+For example, after creating a new `/tmp/adr066-baseline-units` directory:
+
+```sh
+python3 scripts/capture_adr066_reference_baseline.py run-cell \
+  --plan /tmp/adr066-baseline-plan.json --cell 8K-1-automatic \
+  --binary "$REFERENCE_BINARY" --model "$MODEL_DIR" \
+  --payload-receipt /tmp/adr066-lossless-payload.json \
+  --release-receipt docs/research/adr066-installed-release-receipt.json \
+  --host-receipt docs/research/ADR-066-q1-m5ultra-results.json \
+  --sources /tmp/adr066-installed-source \
+  --output /tmp/adr066-baseline-units/8K-1-automatic --reserved-host
+python3 scripts/capture_adr066_reference_baseline.py validate \
+  --input /tmp/adr066-baseline-units/8K-1-automatic
+```
+
+Keep failed attempts and use new output paths; do not replace them with a
+passing retry. After collecting all 18 declared cells, supply their exact
+unit paths to the offline aggregator. This example derives only the fixed
+path list from the plan; it does not scan attempts or select successful runs:
+
+```sh
+set --
+for cell in $(jq -r '.cells[].id' /tmp/adr066-baseline-plan.json); do
+  set -- "$@" --unit "/tmp/adr066-baseline-units/$cell"
+done
+python3 scripts/capture_adr066_reference_baseline.py aggregate \
+  --plan /tmp/adr066-baseline-plan.json "$@" \
+  --output /tmp/adr066-baseline-aggregate
+python3 scripts/capture_adr066_reference_baseline.py validate-aggregate \
+  --input /tmp/adr066-baseline-aggregate
+```
+
+Aggregation requires all 18 unique cells and replays their original wire,
+complete row identities and common source/profile/host/input bindings.
+Missing, duplicate, extra, failed or inconsistent units cannot establish a
+complete matrix. The production CLI rejects explicitly simulated evidence.
+Independent scheduling records 18 fresh runtime starts rather than the
+monolithic plan's three model loads. Different windows do not establish
+matched clocks, same-window A/A noise or performance equivalence. Existing
+non-matrix evidence gaps and the B6 threshold/acceptance boundary remain.
+
 ## Actual-client task observations
 
 `scripts/capture_adr066_reference_tasks.py` collects a separate task surface:
