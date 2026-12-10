@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.request
 
-from adr066_reference_wire import digest, encode, exchange, replay, usage_counts
+from adr066_reference_wire import HTTPStatusError, digest, encode, exchange, replay, usage_counts
 from capture_adr066_reference_runtime import LEVERS, listening, now
 from verify_adr066_reference_lock import DEFAULT_LOCK, file_identity, require
 from verify_adr066_release_binary import BINARY_SHA256, BINARY_SIZE, hash_stream
@@ -214,11 +214,11 @@ class Capture:
         self.tail = None
         self.corpus_tokens = None
 
-    def json(self, route, body, label):
+    def json(self, route, body, label, *, deadline=None):
         self.sequence += 1
         result, _ = exchange(self.plan["port"], route, body,
                              self.root / f"{self.sequence:05d}-{label}", self.plan["request_timeout_s"],
-                             self.plan["max_response_bytes"])
+                             self.plan["max_response_bytes"], deadline=deadline)
         return result
 
     def prepare_tokenizer(self, model):
@@ -434,6 +434,60 @@ def collect_cells(plan, capture, model, expected_settings, cells, observations, 
                 capture.json("/metrics.json", None, cell["id"] + f"-r{repeat}-{phase}-metrics-after")
 
 
+def _readiness_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate readiness JSON field")
+        result[key] = value
+    return result
+
+
+def await_models_ready(process, capture):
+    """Only the freshly owned runtime's discovery endpoint may report loading."""
+    plan = capture.plan
+    deadline = time.monotonic() + plan["ready_timeout_s"]
+    while True:
+        require(process.poll() is None, "reference exited before ready")
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "reference ready deadline exceeded")
+        with socket.socket() as probe:
+            probe.settimeout(min(.2, remaining))
+            available = probe.connect_ex(("127.0.0.1", plan["port"])) == 0
+        if available:
+            ready = []
+            try:
+                models = capture.json("/v1/models", None, "ready-models", deadline=deadline)
+            except HTTPStatusError as error:
+                # Pinned models.zig:527-529/router.zig, errors.zig:437-460.
+                # This is not a generation retry or a general 503 exemption.
+                if error.status != 503 or error.headers.get("content-type", "").split(";")[0] != "application/json":
+                    raise
+                body = json.loads(error.body, object_pairs_hook=_readiness_fields)
+                details = body.get("error") if isinstance(body, dict) else None
+                if not (isinstance(body, dict) and body.keys() == {"error"}
+                        and isinstance(details, dict) and details.keys() == {"message", "type", "param", "code"}
+                        and details["message"] in ("Registry not ready", "Server not ready")
+                        and details["type"] == "internal_error" and details["param"] is None
+                        and type(details["code"]) is int and details["code"] == 503):
+                    raise
+            else:
+                require(isinstance(models, dict) and isinstance(models.get("data"), list), "malformed readiness models body")
+                for model in models["data"]:
+                    require(isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"]
+                            and type(model.get("loaded")) is bool and isinstance(model.get("state"), str),
+                            "malformed readiness model entry")
+                    if model["loaded"] and model["state"] == "ready":
+                        ready.append(model)
+                require(len(ready) <= 1, "more than one loaded model")
+            require(process.poll() is None, "reference exited before ready")
+            if ready:
+                require(time.monotonic() < deadline, "reference ready deadline exceeded")
+                return models, ready
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+
+
 def run(args):
     plan = json.loads(args.plan.read_bytes())
     validate_plan(plan)
@@ -470,20 +524,7 @@ def run(args):
                     result["pid"] = process.pid
                     if cell_id is not None:
                         result["unit"]["runtime_starts"] = 1
-                    # Readiness polling is bounded and explicitly recorded. Generation requests NEVER retry.
-                    deadline = time.monotonic() + plan["ready_timeout_s"]
-                    models = None
-                    while time.monotonic() < deadline:
-                        require(process.poll() is None, "reference exited before ready")
-                        if listening(plan["port"]):
-                            models = capture.json("/v1/models", None, "ready-models")
-                            ready = [m for m in models.get("data", []) if m.get("loaded") and m.get("state") == "ready"]
-                            if ready:
-                                require(len(ready) == 1, "more than one loaded model")
-                                break
-                        time.sleep(1)
-                    else:
-                        raise ValueError("reference ready deadline exceeded")
+                    models, ready = await_models_ready(process, capture)
                     model = ready[0]["id"]
                     result["model_id"] = model
                     props = capture.json("/props", None, "props-ready")

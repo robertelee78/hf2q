@@ -6,7 +6,7 @@ Set ADR066_MATRIX_PROOF_ROOT to retain raw successful and failed attempts.
 The --serve mode is an owned, loopback-only scripted service, not inference.
 """
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,11 +22,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 import capture_adr066_reference_baseline as baseline
 import adr066_reference_matrix as matrix
-from adr066_reference_wire import digest, encode, usage_counts
+from adr066_reference_wire import HTTPStatusError, digest, encode, exchange, usage_counts
 from verify_adr066_reference_lock import require
 
 PURPOSE = matrix.SIMULATION_PURPOSE
@@ -97,6 +98,10 @@ def event(model, delta=None, finish=None, usage=None, timings=None):
         "usage": usage, "timings": timings}) + b"\n\n"
 
 
+def loading_payload(message="Registry not ready"):
+    return encode({"error": {"message": message, "type": "internal_error", "param": None, "code": 503}})
+
+
 class SimulationHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -115,8 +120,8 @@ class SimulationHandler(BaseHTTPRequestHandler):
         if route == "/props":
             value = {"settings": SETTINGS, "default_generation_settings": {"n_ctx": baseline.CONTEXT}}
         elif route == "/v1/models":
-            value = {"data": [{"id": MODEL, "loaded": True, "state": "ready",
-                               "meta": {"architecture": "SIMULATION-NOT-deepseek"}}]}
+            self.models()
+            return
         elif route == "/tokenize":
             value = {"tokens": [ord(c) for c in body["content"]]}
         elif route == "/detokenize":
@@ -124,7 +129,7 @@ class SimulationHandler(BaseHTTPRequestHandler):
         elif route == "/metrics.json":
             with server.lock:
                 value = {"simulation": PURPOSE, "generation_requests": server.requests,
-                         "max_active": server.max_active, "pid": os.getpid()}
+                         "max_active": server.max_active, "pid": os.getpid(), "models_requests": server.models_requests}
         elif route == "/v1/chat/completions":
             self.chat(body)
             return
@@ -133,15 +138,42 @@ class SimulationHandler(BaseHTTPRequestHandler):
             return
         self.send_payload(encode(value), "application/json")
 
-    def send_payload(self, payload, content_type):
-        self.send_response(200)
+    def send_payload(self, payload, content_type, status=200, extra_length=0):
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Length", str(len(payload) + extra_length))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(payload)
         self.wfile.flush()
         self.close_connection = True
+
+    def models(self):
+        server = self.server
+        with server.lock:
+            server.models_requests += 1
+            attempt = server.models_requests
+        mode = server.readiness
+        if mode == "slow503":
+            time.sleep(2)
+        if mode == "sequence" and attempt > 2 or mode == "immediate":
+            loaded = mode == "immediate" or attempt > 3
+            self.send_payload(encode({"data": [{"id": MODEL, "loaded": loaded,
+                "state": "ready" if loaded else "loading",
+                "meta": {"architecture": "SIMULATION-NOT-deepseek"}}]}), "application/json")
+            return
+        if mode == "malformed200":
+            self.send_payload(encode({"data": False}), "application/json")
+            return
+        payload = loading_payload("Server not ready" if mode == "sequence" and attempt == 1 else "Registry not ready")
+        if mode == "malformed503":
+            payload = b'{"error":'
+        elif mode == "duplicate503":
+            payload = b'{"error":{"message":"ignored","message":"Registry not ready","type":"internal_error","param":null,"code":503}}'
+        elif mode == "wrong503":
+            payload = encode({"error": {"message": "Registry not ready", "type": "server_error", "param": None, "code": 503}})
+        self.send_payload(payload, "text/plain" if mode == "content-type503" else "application/json",
+                          429 if mode == "unexpected-status" else 503, 7 if mode == "truncated503" else 0)
 
     def chat(self, body):
         server = self.server
@@ -155,6 +187,9 @@ class SimulationHandler(BaseHTTPRequestHandler):
             previous = server.prefixes.get(key, "")
             server.prefixes[key] = rendered
         try:
+            if server.fault == "generation503":
+                self.send_payload(loading_payload(), "application/json", 503)
+                return
             # This barrier proves actual simultaneous handlers, not client wiring.
             server.cohorts[int(key.split("-")[1])].wait(timeout=4)
             if server.fault == "malformed":
@@ -189,11 +224,16 @@ class SimulationHandler(BaseHTTPRequestHandler):
 
 
 def serve(args):
+    if args.readiness == "early-exit":
+        print(json.dumps({"port": args.port, "purpose": PURPOSE}), flush=True)
+        return
     ThreadingHTTPServer.allow_reuse_address = True
     with ThreadingHTTPServer(("127.0.0.1", args.port), SimulationHandler) as server:
         server.daemon_threads = True
         server.lock = threading.Lock()
         server.requests = server.active = server.max_active = 0
+        server.models_requests = 0
+        server.readiness = args.readiness
         server.prefixes = {}
         server.cohorts = {n: threading.Barrier(n) for n in (1, args.clients)}
         server.fault = args.fault
@@ -503,14 +543,134 @@ for _field, _value in (("phase", "warm"), ("repeat", 99), ("client", 99), ("warm
     setattr(MatrixSocketConsumerTests, "test_rejects_identity_" + _field, identity_rejection(_field, _value))
 
 
+class ReadinessSocketTests(unittest.TestCase):
+    def setUp(self):
+        retained = os.environ.get("ADR066_MATRIX_PROOF_ROOT")
+        if retained:
+            Path(retained).mkdir(parents=True, exist_ok=True)
+            self.root = Path(tempfile.mkdtemp(prefix="readiness-simulation-", dir=retained))
+        else:
+            temporary = tempfile.TemporaryDirectory(prefix="readiness-simulation-")
+            self.addCleanup(temporary.cleanup)
+            self.root = Path(temporary.name)
+
+    @contextmanager
+    def owned(self, scenario, *, fault="none", timeout=.15):
+        root = self.root / scenario
+        root.mkdir()
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        plan = {"port": port, "ready_timeout_s": timeout, "request_timeout_s": 8,
+                "max_response_bytes": 65536}
+        process = None
+        home = tempfile.TemporaryDirectory(prefix="readiness-owned-home-")
+        try:
+            with (root / "runtime.log").open("xb") as log:
+                process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--serve",
+                    "--port", str(port), "--clients", "1", "--fault", fault, "--readiness", scenario],
+                    stdout=subprocess.PIPE, stderr=log, env=dict(os.environ, HOME=home.name, TMPDIR=home.name))
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0], "owned simulator startup")
+                self.assertEqual(json.loads(process.stdout.readline()), {"port": port, "purpose": PURPOSE})
+                if scenario == "early-exit":
+                    process.wait(timeout=5)
+                yield root, baseline.Capture(plan, root), process
+        finally:
+            cleanup = baseline.stop(process, port)
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
+            path = Path(home.name)
+            home.cleanup()
+            cleanup["scratch_home_removed"] = not path.exists()
+            write_json(root / "cleanup.json", {"purpose": PURPOSE, "scenario": scenario, **cleanup})
+            self.assertTrue(all(cleanup[k] for k in ("process_stopped", "listener_gone", "scratch_home_removed")))
+
+    def generation(self, capture, root):
+        content = "Session B6_READY_END. Begin your answer with exactly B6_READY_END; summarize data."
+        plan = {"output_tokens": 16}
+        body = baseline.request_body(content, MODEL, "automatic", "8K-1-r0-c0", plan)
+        return exchange(capture.plan["port"], "/v1/chat/completions", body, root / "generation",
+                        2, 65536, True)
+
+    def test_loading_then_notready_then_ready_admits_only_afterward(self):
+        with self.owned("sequence", timeout=4.5) as (root, capture, process):
+            models, ready = baseline.await_models_ready(process, capture)
+            self.assertEqual([m["id"] for m in ready], [MODEL])
+            self.assertEqual(models["data"], ready)
+            receipts = [json.loads(p.read_bytes()) for p in sorted(root.glob("*-ready-models/transport.json"))]
+            self.assertEqual([r["http_status"] for r in receipts], [503, 503, 200, 200])
+            self.assertEqual([r["complete"] for r in receipts], [False, False, True, True])
+            stream, _ = self.generation(capture, root)
+            body = baseline.read_body(root / "generation")
+            observed = stream.finish_stream(len(baseline.render(body["messages"][0]["content"])), 16, MODEL)
+            self.assertIn("B6_READY_END", observed["content"])
+            metrics = capture.json("/metrics.json", None, "admitted-metrics")
+            self.assertEqual(metrics["models_requests"], 4)
+            self.assertEqual(metrics["generation_requests"], 1)
+
+    def test_persistent_loading_deadline_reaps_owned_runtime(self):
+        with self.owned("persistent503") as (root, capture, process):
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "ready deadline exceeded"):
+                baseline.await_models_ready(process, capture)
+            self.assertLess(time.monotonic() - started, .8)
+            self.assertEqual(len(list(root.glob("*-ready-models/transport.json"))), 1)
+
+    def test_probe_request_uses_remaining_readiness_budget(self):
+        with self.owned("slow503") as (root, capture, process):
+            started = time.monotonic()
+            with self.assertRaises((TimeoutError, ValueError)):
+                baseline.await_models_ready(process, capture)
+            self.assertLess(time.monotonic() - started, .8)
+            self.assertEqual(len(list(root.glob("*-ready-models/transport.json"))), 1)
+
+    def test_malformed_unexpected_or_non_source_loading_is_fatal(self):
+        for mode in ("malformed503", "truncated503", "unexpected-status", "wrong503",
+                     "duplicate503", "content-type503", "malformed200"):
+            with self.subTest(mode=mode), self.owned(mode) as (root, capture, process):
+                with self.assertRaises(ValueError) as failure:
+                    baseline.await_models_ready(process, capture)
+                self.assertEqual(len(list(root.glob("*-ready-models/transport.json"))), 1)
+                if mode == "truncated503":
+                    self.assertNotIsInstance(failure.exception, HTTPStatusError)
+                    self.assertIn("truncated HTTP body", str(failure.exception))
+                if mode == "unexpected-status":
+                    self.assertIsInstance(failure.exception, HTTPStatusError)
+                    self.assertEqual(failure.exception.status, 429)
+                    self.assertEqual(failure.exception.body, loading_payload())
+
+    def test_early_owned_process_exit_is_fatal(self):
+        with self.owned("early-exit") as (root, capture, process):
+            with self.assertRaisesRegex(ValueError, "exited before ready"):
+                baseline.await_models_ready(process, capture)
+            self.assertFalse(list(root.glob("*-ready-models")))
+
+    def test_generation503_is_fatal_single_attempt_with_retained_body(self):
+        with self.owned("immediate", fault="generation503") as (root, capture, process):
+            baseline.await_models_ready(process, capture)
+            with self.assertRaises(HTTPStatusError) as failure:
+                self.generation(capture, root)
+            self.assertEqual(failure.exception.status, 503)
+            self.assertEqual(failure.exception.body, loading_payload())
+            transport = json.loads((root / "generation/transport.json").read_text())
+            self.assertEqual(transport["http_status"], 503)
+            self.assertFalse(transport["complete"])
+            self.assertIn(loading_payload(), (root / "generation/response.http").read_bytes())
+            metrics = capture.json("/metrics.json", None, "failure-metrics")
+            self.assertEqual(metrics["generation_requests"], 1)
+
+
 if __name__ == "__main__":
     if "--serve" in sys.argv:
         parser = argparse.ArgumentParser(description="Explicit loopback simulation; no B2/model identity")
         parser.add_argument("--serve", action="store_true")
         parser.add_argument("--port", type=int, required=True)
         parser.add_argument("--clients", type=int, choices=(1, 4), required=True)
-        parser.add_argument("--fault", choices=("none", "malformed", "foreign", "observed-failures"), default="none")
+        parser.add_argument("--fault", choices=("none", "malformed", "foreign", "observed-failures", "generation503"), default="none")
         parser.add_argument("--foreign", default="")
+        parser.add_argument("--readiness", choices=("immediate", "sequence", "persistent503", "slow503",
+            "malformed503", "truncated503", "unexpected-status", "wrong503", "duplicate503",
+            "content-type503", "malformed200", "early-exit"), default="immediate")
         serve(parser.parse_args())
     else:
         unittest.main()
