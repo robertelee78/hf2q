@@ -2,6 +2,7 @@
 """Pinned actual OMP subprocesses; no user configuration or credentials are inherited."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,8 @@ import uuid
 
 from adr066_reference_task_fixture import (
     TURNS, create_fixture, expected_call, final_content, isolated_env, owned_command,
-    sha256, turn_prompt, bootstrap_content, bootstrap_prompt,
+    sha256, turn_prompt, bootstrap_content, bootstrap_prompt, check_controls,
+    confined_command, safe_bytes, tree_snapshot,
 )
 from verify_adr066_reference_lock import file_identity
 
@@ -113,11 +115,12 @@ def sandbox_policy(root: Path, binary: Path, env: dict, proxy_port: int) -> str:
     return '\n'.join([
         '(version 1)', '(deny default)', '(allow process*)', '(allow sysctl-read)',
         '(allow mach-lookup)', '(allow file-read* (literal "/"))',
+        '(allow file-write* ' + ' '.join('(subpath ' + quote(root.resolve() / name) + ')' for name in ('workspace', 'sessions', 'home', 'tmp', 'cargo-home', 'cargo-target', 'agent', 'xdg-config', 'xdg-cache', 'xdg-data', 'xdg-state')) + ' (literal "/dev/null"))',
+        '(deny file-write* (literal ' + quote(root.resolve() / 'agent/models.yml') + ') (literal ' + quote(root.resolve() / 'agent/config.yml') + '))',
         '(allow file-read-metadata)', '(allow file-map-executable)',
         '(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Apple") (subpath "/dev") (subpath "/private/var/db/timezone"))',
         '(allow file-read* (literal "/private/etc/localtime") (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/etc/ssl/openssl.cnf"))',
         '(allow file-read* (literal ' + quote(binary.resolve()) + ') ' + ' '.join('(subpath ' + quote(p) + ')' for p in roots) + ')',
-        '(allow file-write* (subpath ' + quote(root.resolve()) + ') (literal "/dev/null"))',
         '(allow network-bind (local tcp "localhost:*"))',
         '(allow network-inbound (local tcp "localhost:*"))',
         '(allow network-outbound (remote tcp "localhost:*"))',
@@ -202,30 +205,37 @@ def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
               'session_id': session_id, 'sentinel': sentinel, 'model': model, 'thinking': thinking,
               'config_sha256': config_sha256, 'env': env, 'binary': str(binary.resolve(strict=True)),
               'file_identity': list(file_identity(binary.stat())),
-              'sandbox': {'path': str(policy), 'sha256': sha256(policy), 'enforced': True},
+              'sandbox': {'path': str(policy), 'sha256': sha256(policy), 'enforced': True,
+                          'text': policy.read_text()},
               'pin': PIN, 'fixture_initial': fixture, 'source_limitations': SOURCE_LIMITATIONS,
               'bootstrap_prompt': bootstrap_prompt(workspace, sentinel),
               'prompts': [turn_prompt(turn, workspace, sentinel) for turn in range(len(TURNS))]}
+    record['env_sha256'] = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
+    record['directory_identity'] = {
+        name: [info.st_dev, info.st_ino]
+        for name in ('.', 'workspace', 'sessions', 'agent', 'home', 'tmp', 'cargo-home',
+                     'cargo-target', 'xdg-config', 'xdg-cache', 'xdg-data', 'xdg-state')
+        for info in [(root / name).lstat()]}
     _save(root / 'client.json', record)
     return record
 
 
 def _session_files(client: dict) -> dict[str, str]:
     root = Path(client['session_dir'])
-    return {str(path): sha256(path) for path in sorted(root.rglob('*.jsonl')) if path.is_file()}
+    return {str(root / name): entry['sha256'] for name, entry in tree_snapshot(root).items()
+            if entry['type'] == 'file' and name.endswith('.jsonl')}
 
 
 def _session_path(client: dict) -> Path:
     matches = []
     for name in _session_files(client):
         path = Path(name)
-        with path.open() as stream:
-            for line in stream:
-                entry = json.loads(line)
-                if entry.get('type') == 'session':
-                    if entry.get('id') == client['session_id']:
-                        matches.append(path)
-                    break
+        for line in safe_bytes(Path(client['session_dir']), str(path.relative_to(client['session_dir']))).decode().splitlines():
+            entry = json.loads(line)
+            if entry.get('type') == 'session':
+                if entry.get('id') == client['session_id']:
+                    matches.append(path)
+                break
     if len(matches) != 1:
         raise ValueError('exactly one persisted session with the assigned UUID is required for resume')
     return matches[0]
@@ -272,32 +282,26 @@ def run_turn(client: dict, binary: Path, turn: int, timeout: float) -> dict:
     argv = [str(binary.resolve()), *FLAGS, '--provider', 'b6-reference',
             '--model', client['model'], '--thinking', client['thinking'],
             '--session-dir', client['session_dir']]
-    argv = ['/usr/bin/sandbox-exec', '-f', client['sandbox']['path'], *argv]
-    # Prelaunch failures retain an equally explicit receipt without manufacturing a subprocess.
-    prelaunch_error = None
+    prelaunch_error, before = None, {}
     try:
         if str(binary.resolve()) != client['binary']:
             raise ValueError('client binary changed from prepared artifact')
         if list(file_identity(binary.stat())) != client['file_identity']:
             raise ValueError('client binary stat identity changed from prepared artifact')
-        if sha256(Path(client['sandbox']['path'])) != client['sandbox']['sha256']:
-            raise ValueError('execution sandbox policy changed')
+        check_controls(client)
         if turn >= 0:
-            previous = root / 'turns' / ('bootstrap' if turn == 0 else f'{turn - 1:02d}') / 'receipt.json'
-            if not previous.is_file() or json.loads(previous.read_text()).get('error'):
+            previous = 'turns/' + ('bootstrap' if turn == 0 else f'{turn - 1:02d}') + '/receipt.json'
+            if json.loads(safe_bytes(root, previous)).get('error'):
                 raise ValueError('resumption requires the immediately preceding successful turn receipt')
             argv += ['--resume', str(_session_path(client))]
         elif _session_files(client):
             raise ValueError('session bootstrap requires an empty session directory')
         else:
             argv += ['--session-id', client['session_id']]
-        for name, digest in client['config_sha256'].items():
-            if sha256(root / 'agent' / name) != digest:
-                raise ValueError('isolated client configuration changed')
+        before = _session_files(client)
     except (OSError, ValueError) as error:
         prelaunch_error = str(error)
     argv += ['--', client['bootstrap_prompt'] if turn == -1 else client['prompts'][turn]]
-    before = _session_files(client)
     if prelaunch_error:
         evidence.mkdir(parents=True, exist_ok=False)
         stdout_path, stderr_path = evidence / 'stdout.bin', evidence / 'stderr.bin'
@@ -310,12 +314,12 @@ def run_turn(client: dict, binary: Path, turn: int, timeout: float) -> dict:
                    'stdout_sha256': sha256(stdout_path), 'stderr_sha256': sha256(stderr_path),
                    'stdout_bytes': 0, 'stderr_bytes': 0, 'receipt_path': str(evidence / 'receipt.json')}
     else:
-        receipt = owned_command(argv, Path(client['workspace']), client['env'], evidence, timeout)
-    receipt.update({'session_id': client['session_id'], 'turn': turn, 'session_files_before': before,
-                    'session_files_after': _session_files(client)})
+        receipt = confined_command(client, argv, evidence, timeout)
+    receipt.update({'session_id': client['session_id'], 'turn': turn, 'session_files_before': before})
     try:
         if 'error' in receipt:
             raise ValueError(receipt['error'])
+        receipt['session_files_after'] = _session_files(client)
         if receipt['exit'] != 0 or not receipt['cleanup']['process_group_absent']:
             raise ValueError('OMP failed or left an owned process group')
         _validate_output(receipt, client, turn)

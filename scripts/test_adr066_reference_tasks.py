@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import os
+import shutil
 from pathlib import Path
 import socket
 import tempfile
@@ -209,6 +211,123 @@ class PlanEdges(unittest.TestCase):
         for change in ({"clients": 2}, {"output_tokens": 0}, {"sampling": {"temperature": 1}}, {"thinking": "auto"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 validate_plan({**plan, **change})
+
+
+class FixtureVerificationBoundary(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not all(os.environ.get(n) for n in ('ADR066_OMP_BINARY', 'ADR066_RUST_TOOLCHAIN_BIN')):
+            raise unittest.SkipTest('explicit installed OMP and Rust toolchain required for confinement proof')
+        cls.binary = Path(os.environ['ADR066_OMP_BINARY'])
+
+    @contextmanager
+    def fixture(self):
+        from adr066_reference_task_client import prepare_client
+        from adr066_reference_task_fixture import fixture_files
+        from test_adr066_reference_task_consumer import proof_directory
+        with proof_directory('b6-verifier-boundary-') as temporary:
+            root = Path(temporary)
+            client = prepare_client(root / 'client', self.binary, 12345, 'boundary-proof', 'off', 'BOUNDARY')
+            for name, text in fixture_files('BOUNDARY', final=True).items():
+                (Path(client['workspace']) / name).write_text(text)
+            canary = root / 'outside.txt'
+            canary.write_text('unchanged')
+            yield root, client, canary
+
+    def test_valid_final_verification_and_same_boundary_deny_outside_writes(self):
+        from adr066_reference_task_fixture import confined_command, verify_fixture
+        with self.fixture() as (root, client, canary):
+            result = verify_fixture(client)
+            self.assertTrue(result['verified'])
+            self.assertEqual(result['cargo']['exit'], 0)
+            self.assertIn('4 passed', Path(result['cargo']['stdout_path']).read_text())
+            # Actual native child, same helper/policy/env as BOTH final consumers, not an argv assertion.
+            denied = confined_command(client, ['/bin/sh', '-c', 'printf changed > "$1"', 'sh', str(canary)],
+                                      root / 'client/canary-proof', 5)
+            self.assertNotEqual(denied['exit'], 0)
+            self.assertEqual(canary.read_text(), 'unchanged')
+            self.assertTrue(denied['cleanup']['process_group_absent'])
+            # Execution controls cannot be modified by tool processes either.
+            for name in ('sandbox.sb', 'agent/config.yml', 'agent/models.yml'):
+                denied = confined_command(client, ['/bin/sh', '-c', 'printf changed > "$1"',
+                                           'sh', str(root / 'client' / name)],
+                                          root / 'client' / ('deny-' + name.replace('/', '-')), 5)
+                self.assertNotEqual(denied['exit'], 0)
+
+    def reject_mutation(self, mutation):
+        from adr066_reference_task_client import run_turn
+        from adr066_reference_task_fixture import verify_fixture
+        with self.fixture() as (root, client, canary):
+            workspace = Path(client['workspace'])
+            path = workspace / 'src/lib.rs'
+            payload = 'fn main() { std::fs::write(' + json.dumps(str(canary)) + ', "changed").unwrap(); }\n'
+            text_mutations = {
+                'source': ('workspace/src/lib.rs', 'unexpected source'),
+                'manifest': ('workspace/Cargo.toml', '[package]\nname="changed"\nversion="0.1.0"\nbuild="build.rs"\n'),
+                'build_script': ('workspace/build.rs', payload),
+                'workspace_config': ('workspace/.cargo/config.toml', '[build]\nrustflags=["--cfg","changed"]\n'),
+                'git_config': ('workspace/.git/config', '[core]\nfsmonitor = false\n'),
+                'git_hook': ('workspace/.git/hooks/pre-commit', '#!/bin/sh\nexit 1\n'),
+                'cargo_config': ('cargo-home/config.toml', '[build]\nrustc-wrapper="/usr/bin/false"\n'),
+                'home_config': ('home/.gitconfig', '[core]\nfsmonitor=false\n'),
+                'policy': ('sandbox.sb', '(version 1)\n(allow default)\n'),
+                'client_config': ('agent/config.yml', '{}'),
+            }
+            if mutation in text_mutations:
+                name, text = text_mutations[mutation]
+                target = root / 'client' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+            elif mutation in ('symlink', 'hardlink', 'fifo'):
+                outside = root / 'same-source.rs'
+                outside.write_bytes(path.read_bytes())
+                path.unlink()
+                if mutation == 'symlink':
+                    path.symlink_to(outside)
+                elif mutation == 'hardlink':
+                    os.link(outside, path)
+                else:
+                    os.mkfifo(path)
+            elif mutation == 'directory_symlink':
+                shutil.move(workspace / 'src', root / 'outside-src')
+                (workspace / 'src').symlink_to(root / 'outside-src', target_is_directory=True)
+            elif mutation == 'policy_symlink':
+                target = root / 'client/sandbox.sb'
+                (root / 'same-policy.sb').write_bytes(target.read_bytes())
+                target.unlink()
+                target.symlink_to(root / 'same-policy.sb')
+            elif mutation == 'environment':
+                client['env']['RUSTC_WRAPPER'] = '/usr/bin/false'
+            elif mutation == 'unexpected_directory':
+                (workspace / 'unexpected').mkdir()
+            elif mutation == 'missing_file':
+                path.unlink()
+            with self.assertRaises(ValueError):
+                verify_fixture(client)
+            receipt = json.loads((root / 'client/fixture-verification/fixture.json').read_text())
+            self.assertFalse(receipt['verified'])
+            self.assertFalse(receipt['processes_started'])
+            self.assertFalse((root / 'client/fixture-verification/diff').exists())
+            self.assertFalse((root / 'client/fixture-verification/cargo').exists())
+            self.assertEqual(canary.read_text(), 'unchanged')
+            if mutation in ('policy', 'policy_symlink', 'client_config', 'environment', 'cargo_config', 'home_config'):
+                with self.assertRaises(ValueError):
+                    run_turn(client, self.binary, -1, 5)
+                refused = json.loads((root / 'client/turns/bootstrap/receipt.json').read_text())
+                self.assertIsNone(refused['pid'])
+
+
+def mutation_case(name):
+    def test(self):
+        self.reject_mutation(name)
+    return test
+
+
+for _mutation in ('source', 'manifest', 'build_script', 'workspace_config', 'git_config', 'git_hook',
+                  'cargo_config', 'home_config', 'policy', 'client_config', 'symlink', 'hardlink',
+                  'fifo', 'directory_symlink', 'policy_symlink', 'environment',
+                  'unexpected_directory', 'missing_file'):
+    setattr(FixtureVerificationBoundary, 'test_rejects_' + _mutation, mutation_case(_mutation))
 
 
 if __name__ == "__main__":

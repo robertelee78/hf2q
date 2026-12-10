@@ -216,7 +216,7 @@ def collect(plan, binary, upstream_port, output, purpose="simulated-external-ser
                     if failures:
                         raise failures[0]
             for client in clients:
-                client["fixture"] = verify_fixture(Path(client["workspace"]), client["sentinel"])
+                client["fixture"] = verify_fixture(client)
         manifest["clients"] = clients
         manifest["proxy_records"] = [str(Path(record).relative_to(output)) for proxy in proxies for record in proxy.records]
         manifest["direct_observations"] = direct_observations(plan, upstream_port, output, manifest["proxy_records"], clients)
