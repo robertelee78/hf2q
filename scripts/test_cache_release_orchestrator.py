@@ -364,6 +364,18 @@ class PortableEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage"):
                     gate.verify_record(self.root, phase, plan_sha, {})
 
+    def test_each_gemma_process_requires_its_designated_joint_tool_payload(self):
+        for phase, slots in (("gemma-process-a", "four-slots"),
+                             ("gemma-process-b", "eight-slots")):
+            with self.subTest(phase=phase):
+                prefix = f"gemma/joint-tool-{slots}/"
+                self.change_end(phase, lambda row: row.update(artifacts={
+                    name: desc for name, desc in row["artifacts"].items()
+                    if not name.startswith(prefix)}))
+                plan_sha = gate.load(gate.attempt_path(self.root, phase, "start"))["plan_sha256"]
+                with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage"):
+                    gate.verify_record(self.root, phase, plan_sha, {})
+
     def test_duplicate_phase_record_rejected(self):
         put(self.root / gate.STATE / "attempts" / "deepseek-cooperative.retry.end.json", {"status": "pass"})
         self.rejects()

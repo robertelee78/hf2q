@@ -563,48 +563,19 @@ fi
 # reject every `<` inside string parameters, so Rust lifetimes/generics forced
 # an otherwise valid tool call to close at `fmt::Formatter`. Exercise the real
 # model and require byte-exact source preservation, not merely valid JSON.
-jq -n \
+jq -n -L "$ROOT_DIR/scripts" \
   --arg model "$MODEL" \
   --arg expected_source "$EXPECTED_SOURCE" \
-  --argjson max_tokens "$SOURCE_MAX_TOKENS" '{
-    model: $model,
-    messages: [
-      {
-        role: "system",
-        content: "You are a coding agent. Use the provided tool exactly once and preserve source code byte for byte."
-      },
-      {
-        role: "user",
-        content: ("Call emit_source exactly once with content equal to the following line. Do not explain.\n" + $expected_source)
-      }
-    ],
-    tools: [{
-      type: "function",
-      function: {
-        name: "emit_source",
-        description: "Emit source code without changing it",
-        parameters: {
-          type: "object",
-          properties: {content: {type: "string"}},
-          required: ["content"],
-          additionalProperties: false
-        }
-      }
-    }],
-    tool_choice: "required",
-    temperature: 0,
-    max_tokens: $max_tokens,
-    stream: false
-  }' >"$source_request_file"
+  --argjson max_tokens "$SOURCE_MAX_TOKENS" '
+    include "agentic_source_tool";
+    source_request($model; $expected_source; $max_tokens)
+  ' >"$source_request_file"
 
 post_json "$source_request_file" "$source_response_file"
 source_response_ms=$POST_JSON_TIME_MS
-if ! jq -e --arg expected "$EXPECTED_SOURCE" '
-  (.choices | length) == 1
-  and .choices[0].finish_reason == "tool_calls"
-  and ((.choices[0].message.tool_calls // []) | length) == 1
-  and .choices[0].message.tool_calls[0].function.name == "emit_source"
-  and ((.choices[0].message.tool_calls[0].function.arguments | fromjson).content == $expected)
+if ! jq -e -L "$ROOT_DIR/scripts" --arg expected "$EXPECTED_SOURCE" '
+  include "agentic_source_tool";
+  source_response_valid($expected)
 ' "$source_response_file" >/dev/null; then
   echo "agentic gate failed: source tool argument lost or changed angle-bracket syntax" >&2
   jq '.choices[0]' "$source_response_file" >&2
