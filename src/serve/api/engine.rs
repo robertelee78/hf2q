@@ -9088,6 +9088,7 @@ fn deepseek4_pure_prefill_next(slots: &[Option<Deepseek4Slot>]) -> bool {
 struct Deepseek4PrefillLaneView {
     handle: SlotHandle,
     cold_wave: bool,
+    unary: bool,
     /// The lane's next work is its token-wise recovery tail.
     recovery_tail: bool,
 }
@@ -9101,10 +9102,11 @@ fn deepseek4_prefill_lane_views(
     fifo.iter()
         .filter_map(
             |&handle| match slots.get(handle.slot_id.0 as usize)?.as_ref()? {
-                (Deepseek4SlotWork::Prefill(state), _, installed) if *installed == handle => {
+                (Deepseek4SlotWork::Prefill(state), reply, installed) if *installed == handle => {
                     Some(Deepseek4PrefillLaneView {
                         handle,
                         cold_wave: state.is_cold_wave(),
+                        unary: matches!(reply, SlotReply::Unary(_)),
                         recovery_tail: state.is_recovery_tail(),
                     })
                 }
@@ -9114,11 +9116,11 @@ fn deepseek4_prefill_lane_views(
         .collect()
 }
 
-/// Cold-wave matrix work before cold-wave tails. When the scheduler's oldest
-/// prefill is a cold-wave lane whose next work is its recovery tail while
-/// another cold-wave lane still has matrix prefill work, the pure-prefill
-/// step leads with the oldest such matrix lane instead. A cold lane that ran
-/// its tail would become a runnable decoder; every later step would then be a
+/// Cold-unary matrix work before cold-unary tails. Streaming peers keep normal
+/// prefill scheduling: delaying their recovery tails behind a large matrix
+/// prompt prevents them from reaching Decode, so Mixed fairness never starts.
+/// For an entirely unary prefill cohort, lead with the oldest matrix lane.
+/// A unary lane that ran its tail would become a runnable decoder; every later step would then be a
 /// Mixed step whose cold bulk decode quantum runs the early lanes' whole
 /// answers before the stragglers prefill (S3 A/B arm B: two stragglers
 /// waited 3.6 s behind 55 joint decode steps), while the early lanes'
@@ -9128,7 +9130,7 @@ fn deepseek4_prefill_lane_views(
 /// chunking or numerics change.
 fn deepseek4_cold_wave_matrix_primary(fifo: &[Deepseek4PrefillLaneView]) -> Option<SlotHandle> {
     let oldest = fifo.first()?;
-    if !(oldest.cold_wave && oldest.recovery_tail) {
+    if !(oldest.cold_wave && oldest.recovery_tail) || fifo.iter().any(|lane| !lane.unary) {
         return None;
     }
     fifo.iter()
@@ -33525,6 +33527,7 @@ mod tests {
         let warm = |handle, recovery_tail| Deepseek4PrefillLaneView {
             handle,
             cold_wave: false,
+            unary: true,
             recovery_tail,
         };
         assert_eq!(
@@ -33537,17 +33540,74 @@ mod tests {
                 Deepseek4PrefillLaneView {
                     handle: handles[0],
                     cold_wave: true,
+                    unary: true,
                     recovery_tail: false,
                 },
                 Deepseek4PrefillLaneView {
                     handle: handles[1],
                     cold_wave: true,
+                    unary: true,
                     recovery_tail: true,
                 },
             ]),
             None
         );
         drop(receivers);
+    }
+
+    #[test]
+    fn deepseek_streaming_peer_prevents_cold_matrix_tail_starvation() {
+        use super::super::engine_deepseek4::Deepseek4PrefillState;
+        // The state helper models a 64-token recovery tail. This checks
+        // selection with real reply classes, not execution of that tail;
+        // the real interactive consumer exercises the eight-token incident.
+        for streaming_slot in 0..4 {
+            let mut scheduler = InflightBatchedScheduler::new_with_kv_budget(4, 4, 0);
+            scheduler.set_prefill_chunk_tokens(u32::MAX);
+            let mut handles = Vec::new();
+            let mut slots = Vec::new();
+            let mut unary_receivers = Vec::new();
+            let mut stream_receivers = Vec::new();
+            for index in 0..4 {
+                let short = index < 2;
+                let handle = scheduler.admit(AdmitRequest {
+                    prompt_tokens: if short { 544 } else { 84_916 },
+                    max_tokens: 128,
+                    kv_bytes_needed: 0,
+                    prompt_kv_bytes: 0,
+                    preferred_slot: None,
+                }).unwrap().handle.unwrap();
+                let reply = if index == streaming_slot {
+                    let (events, receiver) = mpsc::channel(16);
+                    stream_receivers.push(receiver);
+                    SlotReply::deepseek_stream(events, None, None)
+                } else {
+                    let (reply, receiver) = oneshot::channel();
+                    unary_receivers.push(receiver);
+                    SlotReply::Unary(reply)
+                };
+                let cursor = if short { 480 } else { 0 };
+                if short {
+                    scheduler.advance_after_prefill(handle, 480);
+                }
+                slots.push(Some((
+                    Deepseek4SlotWork::Prefill(Deepseek4PrefillState::for_scheduler_tests(
+                        cursor, if short { 480 } else { 84_852 }, true,
+                    )),
+                    reply,
+                    handle,
+                )));
+                handles.push(handle);
+            }
+            let fifo = scheduler.prefill_handles_fifo();
+            assert_eq!(deepseek4_cold_wave_matrix_primary(
+                &deepseek4_prefill_lane_views(&slots, &fifo)
+            ), None, "a streaming peer must not wait behind the unary matrix barrier");
+            let SchedulerStep::Prefill { handle, .. } = scheduler.step().unwrap() else {
+                panic!("the recovery tail must run before mixed scheduling");
+            };
+            assert_eq!(handle, handles[0]);
+        }
     }
 
     #[test]
