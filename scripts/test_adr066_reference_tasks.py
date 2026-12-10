@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """CPU-only wire/protocol edges; synthetic responses are not model evidence."""
 from contextlib import contextmanager
+import base64
 import hashlib
 import json
 import os
 import shutil
 from pathlib import Path
 import socket
+import struct
 import tempfile
 import threading
 import unittest
+import zlib
 
 from adr066_reference_task_proxy import RecordingProxy
 from adr066_reference_task_validate import (assemble_calls, complete_history, encode, loads,
@@ -211,6 +214,86 @@ class PlanEdges(unittest.TestCase):
         for change in ({"clients": 2}, {"output_tokens": 0}, {"sampling": {"temperature": 1}}, {"thinking": "auto"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 validate_plan({**plan, **change})
+
+
+class ImageObservationEdges(unittest.TestCase):
+    def test_png_has_coherent_128x64_left_red_right_blue_raster(self):
+        from adr066_reference_task_fixture import IMAGE_DATA_URL
+        png = base64.b64decode(IMAGE_DATA_URL.split(',', 1)[1], validate=True)
+        self.assertEqual(png[:8], b'\x89PNG\r\n\x1a\n')
+        offset, chunks = 8, []
+        while offset < len(png):
+            length, = struct.unpack_from('!I', png, offset)
+            kind = png[offset + 4:offset + 8]
+            data = png[offset + 8:offset + 8 + length]
+            crc, = struct.unpack_from('!I', png, offset + 8 + length)
+            self.assertEqual(zlib.crc32(kind + data), crc)
+            chunks.append((kind, data))
+            offset += length + 12
+        self.assertEqual(offset, len(png))
+        self.assertEqual([kind for kind, _ in chunks], [b'IHDR', b'IDAT', b'IEND'])
+        self.assertEqual(struct.unpack('!2I5B', chunks[0][1]), (128, 64, 8, 2, 0, 0, 0))
+        raster = zlib.decompress(chunks[1][1])
+        self.assertEqual(len(raster), 64 * (1 + 128 * 3))
+        for y in range(64):
+            row = raster[y * 385:(y + 1) * 385]
+            self.assertEqual(row[0], 0)  # PNG filter None: RGB bytes directly describe visible pixels.
+            pixels = list(struct.iter_unpack('3B', row[1:]))
+            self.assertEqual(pixels[:64], [(255, 0, 0)] * 64)
+            self.assertEqual(pixels[64:], [(0, 0, 255)] * 64)
+        self.assertEqual(chunks[-1][1], b'')
+
+    def observe(self, answer, *, image=None, prompt=None):
+        from adr066_reference_task_fixture import (
+            IMAGE_DATA_URL, IMAGE_PROMPT, STRUCTURED_EXPECTED, STRUCTURED_SCHEMA)
+        from adr066_reference_task_validate import validate_direct
+        from adr066_reference_wire import exchange
+        from capture_adr066_reference_baseline import ARMS
+        from test_adr066_reference_task_consumer import consumer_plan
+        plan = consumer_plan()
+        settings = {'model': plan['model'], 'stream': False, 'max_tokens': plan['output_tokens'],
+                    **SAMPLING, **ARMS['automatic'], 'enable_thinking': False}
+        bodies = {
+            'structured': {**settings, 'messages': [{'role': 'user', 'content': 'Compute 17 + 25.'}],
+                           'response_format': {'type': 'json_schema', 'json_schema': {'schema': STRUCTURED_SCHEMA}}},
+            'image': {**settings, 'messages': [{'role': 'user', 'content': [
+                {'type': 'text', 'text': IMAGE_PROMPT if prompt is None else prompt},
+                {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL if image is None else image}}]}]},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = []
+            for kind, body in bodies.items():
+                value = {'model': plan['model'], 'choices': [{'index': 0, 'finish_reason': 'stop',
+                         'message': {'role': 'assistant', 'content':
+                                     json.dumps(STRUCTURED_EXPECTED) if kind == 'structured' else answer}}],
+                         'usage': USAGE}
+                payload = encode(value)
+                incoming = (b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: '
+                            + str(len(payload)).encode() + b'\r\nConnection: close\r\n\r\n' + payload)
+                with upstream(incoming) as (port, _):
+                    exchange(port, '/v1/chat/completions', body, root / kind, 2, 65536)
+                rows.append({'kind': kind, 'surface': 'direct-api-not-omp', 'wire': kind})
+            validate_direct(root, {'plan': plan, 'direct_observations': rows}, {})
+
+    def test_exact_visible_color_answer_passes(self):
+        self.observe('red blue')
+
+    def test_wrong_color_and_swapped_order_fail(self):
+        for answer in ('green blue', 'blue red'):
+            with self.subTest(answer=answer), self.assertRaisesRegex(ValueError, 'semantically wrong image'):
+                self.observe(answer)
+
+    def test_case_spacing_dimensions_and_malformed_answer_fail(self):
+        for answer in ('RED BLUE', 'red  blue', 'red blue\n', 'RED 512x512', 'red 2x2', {'left': 'red', 'right': 'blue'}):
+            with self.subTest(answer=answer), self.assertRaises(ValueError):
+                self.observe(answer)
+
+    def test_changed_image_or_answer_disclosing_prompt_fail(self):
+        for change in ({'image': 'data:image/png;base64,bm90LWEtaW1hZ2U='},
+                       {'prompt': 'Reply exactly red blue.'}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'vision'):
+                self.observe('red blue', **change)
 
 
 class FixtureVerificationBoundary(unittest.TestCase):
