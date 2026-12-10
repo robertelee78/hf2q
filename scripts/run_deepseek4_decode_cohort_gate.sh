@@ -27,11 +27,11 @@ if [[ ${HF2Q_THERMAL_SWIFTC_BIN+x} || ${HF2Q_THERMAL_PROBE_BIN+x} \
   exit 2
 fi
 readonly HF2Q_THERMAL_SWIFTC_BIN=/usr/bin/swiftc
-readonly loaded_nominal_settle_seconds=30
+readonly loaded_workload_settle_seconds=30
 # The producer's acknowledgement timeout is 300 seconds. Stop at 240 seconds
 # from first observation, leaving roughly 57 seconds after marker-observation
 # lag so cleanup remains fail-closed rather than racing the producer panic.
-readonly loaded_nominal_timeout_seconds=240
+readonly loaded_workload_timeout_seconds=240
 [[ -x "$HF2Q_THERMAL_SWIFTC_BIN" ]] || {
   echo "required system Swift compiler is unavailable: $HF2Q_THERMAL_SWIFTC_BIN" >&2
   exit 2
@@ -142,7 +142,7 @@ thermal_probe_source_sha=$(sha256_file "$THERMAL_PROBE_SOURCE")
 thermal_probe_compiler_sha=$(sha256_file "$THERMAL_PROBE_COMPILER")
 thermal_probe_binary_sha=$(sha256_file "$THERMAL_PROBE_BIN")
 memory_guard_source_sha=$(sha256_file "$ROOT_DIR/scripts/macos_memory_guard.sh")
-thermal_wait_for_nominal "$settle_log" decode-cohort-settle 60 900 5 \
+thermal_wait_for_workload_ready "$settle_log" decode-cohort-settle 60 900 5 \
   "$contention_settle_log" "$$"
 
 : >"$setup_thermal_log"
@@ -153,7 +153,7 @@ thermal_wait_for_nominal "$settle_log" decode-cohort-settle 60 900 5 \
 : >"$memory_log"
 
 thermal_sample "$setup_thermal_log" decode-cohort-loaded-setup-start
-test "$THERMAL_STATE" = nominal
+thermal_require_workload_state decode-cohort-loaded-setup-start
 host_contention_sample "$setup_contention_log" \
   decode-cohort-loaded-setup-start "$$" "$THERMAL_SAMPLED_AT"
 host_contention_require_quiet decode-cohort-loaded-setup-start
@@ -180,13 +180,7 @@ capture_buffered_measurement_sample() {
   local phase=$1
 
   thermal_sample /dev/null "$phase" || return 1
-  case "$THERMAL_STATE" in
-    nominal|fair) ;;
-    *)
-      echo "decode-cohort measurement exceeded fair thermal state: $THERMAL_STATE" >&2
-      return 1
-      ;;
-  esac
+  thermal_require_workload_state "$phase" || return 1
   host_contention_sample /dev/null "$phase" "$$" "$THERMAL_SAMPLED_AT" || return 1
   host_contention_require_quiet "$phase" || return 1
   memory_capture_line "$phase" || return 1
@@ -215,7 +209,7 @@ monitor_decode_run() {
   local producer_state
   local measurement_active=0
   local ready_validated=0
-  local loaded_nominal_since=-1
+  local loaded_workload_since=-1
   local loaded_ready_deadline=-1
 
   while :; do
@@ -244,12 +238,12 @@ monitor_decode_run() {
           phase_marker_matches "$ready_marker" 2 measurement-ready \
             "$producer_pid" || return 1
           ready_validated=1
-          loaded_ready_deadline=$((SECONDS + loaded_nominal_timeout_seconds))
+          loaded_ready_deadline=$((SECONDS + loaded_workload_timeout_seconds))
         fi
 
         thermal_sample "$setup_thermal_log" \
           decode-cohort-loaded-setup || return 1
-        case "$THERMAL_STATE" in nominal|fair) ;; *) return 1 ;; esac
+        thermal_require_workload_state decode-cohort-loaded-setup || return 1
         host_contention_sample "$setup_contention_log" \
           decode-cohort-loaded-setup "$$" \
           "$THERMAL_SAMPLED_AT" || return 1
@@ -258,20 +252,15 @@ monitor_decode_run() {
         memory_sample "$setup_memory_log" decode-cohort-loaded-setup \
           "$setup_initial_swapouts" || return 1
 
-        if [[ "$THERMAL_STATE" == nominal ]]; then
-          if ((loaded_nominal_since < 0)); then
-            loaded_nominal_since=$THERMAL_SAMPLED_AT
-          fi
-        else
-          loaded_nominal_since=-1
+        if ((loaded_workload_since < 0)); then
+          loaded_workload_since=$THERMAL_SAMPLED_AT
         fi
 
-        if ((loaded_nominal_since >= 0 \
-          && THERMAL_SAMPLED_AT - loaded_nominal_since \
-            >= loaded_nominal_settle_seconds)); then
+        if ((THERMAL_SAMPLED_AT - loaded_workload_since \
+            >= loaded_workload_settle_seconds)); then
           thermal_sample "$setup_thermal_log" \
             decode-cohort-loaded-setup-end || return 1
-          test "$THERMAL_STATE" = nominal || return 1
+          thermal_require_workload_state decode-cohort-loaded-setup-end || return 1
           host_contention_sample "$setup_contention_log" \
             decode-cohort-loaded-setup-end "$$" \
             "$THERMAL_SAMPLED_AT" || return 1
@@ -282,7 +271,7 @@ monitor_decode_run() {
 
           capture_buffered_measurement_sample \
             decode-cohort-measurement-start || return 1
-          test "$THERMAL_STATE" = nominal || return 1
+          thermal_require_workload_state decode-cohort-measurement-start || return 1
           printf '%s\n' "$run_uuid" >"$ack_tmp" || return 1
           mv "$ack_tmp" "$ack_file" || return 1
           measurement_active=1
@@ -291,7 +280,7 @@ monitor_decode_run() {
         fi
 
         if ((SECONDS >= loaded_ready_deadline)); then
-          echo "loaded nominal cooldown did not remain calibrated for ${loaded_nominal_settle_seconds}s within ${loaded_nominal_timeout_seconds}s" >&2
+          echo "loaded workload-ready settle did not remain calibrated for ${loaded_workload_settle_seconds}s within ${loaded_workload_timeout_seconds}s" >&2
           return 1
         fi
         /bin/sleep 2 || return 1
@@ -300,7 +289,7 @@ monitor_decode_run() {
       fi
 
       thermal_sample "$setup_thermal_log" decode-cohort-loaded-setup || return 1
-      case "$THERMAL_STATE" in nominal|fair) ;; *) return 1 ;; esac
+      thermal_require_workload_state decode-cohort-loaded-setup || return 1
       host_contention_sample "$setup_contention_log" \
         decode-cohort-loaded-setup "$$" "$THERMAL_SAMPLED_AT" || return 1
       host_contention_require_quiet decode-cohort-loaded-setup || return 1
@@ -357,8 +346,8 @@ setup_thermal_duration=$THERMAL_LOG_DURATION_SECONDS
 setup_thermal_fair=$THERMAL_LOG_FAIR_SAMPLES
 setup_thermal_gaps=$THERMAL_LOG_GAPS
 thermal_validate_settle_log "$setup_thermal_log" \
-  "$loaded_nominal_settle_seconds" 5
-setup_nominal_tail_seconds=$THERMAL_LOG_DURATION_SECONDS
+  "$loaded_workload_settle_seconds" 5
+setup_workload_tail_seconds=$THERMAL_LOG_DURATION_SECONDS
 thermal_validate_fair_or_better_measurement_log "$measurement_log" 5
 measurement_samples=$THERMAL_LOG_SAMPLES
 measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
@@ -433,11 +422,11 @@ jq --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --arg source_sha "$exp
   --argjson setup_thermal_duration "$setup_thermal_duration" \
   --argjson setup_thermal_fair "$setup_thermal_fair" \
   --argjson setup_thermal_gaps "$setup_thermal_gaps" \
-  --argjson setup_nominal_required_seconds \
-    "$loaded_nominal_settle_seconds" \
-  --argjson setup_nominal_tail_seconds "$setup_nominal_tail_seconds" \
-  --argjson setup_nominal_timeout_seconds \
-    "$loaded_nominal_timeout_seconds" \
+  --argjson setup_workload_required_seconds \
+    "$loaded_workload_settle_seconds" \
+  --argjson setup_workload_tail_seconds "$setup_workload_tail_seconds" \
+  --argjson setup_workload_timeout_seconds \
+    "$loaded_workload_timeout_seconds" \
   --argjson measurement_samples "$measurement_samples" \
   --argjson measurement_duration_seconds "$measurement_duration_seconds" \
   --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
@@ -468,7 +457,7 @@ jq --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --arg source_sha "$exp
     phase_evidence:{policy:"fsynced-run-bound-markers-v1",run_uuid:$run_uuid,
       producer_pid:$producer_pid,test_spawned_at:$test_spawned_at,
       log_sha256:$phase_log_sha256},
-    thermal_status:"fair_or_better",required_start_state:"nominal",
+    thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
     maximum_measurement_state:"fair",measurement_log_sha256:$measurement_log_sha256,
     settle_log_sha256:$settle_log_sha256,settle_seconds:60,
     thermal_probe:{implementation:"compiled-foundation-helper",
@@ -484,9 +473,9 @@ jq --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --arg source_sha "$exp
     loaded_setup:{thermal:{log_sha256:$setup_thermal_log_sha256,
         samples:$setup_thermal_samples,duration_seconds:$setup_thermal_duration,
         fair_samples:$setup_thermal_fair,telemetry_gaps:$setup_thermal_gaps,
-        required_nominal_tail_seconds:$setup_nominal_required_seconds,
-        nominal_tail_seconds:$setup_nominal_tail_seconds,
-        nominal_wait_timeout_seconds:$setup_nominal_timeout_seconds},
+        required_workload_tail_seconds:$setup_workload_required_seconds,
+        workload_tail_seconds:$setup_workload_tail_seconds,
+        workload_wait_timeout_seconds:$setup_workload_timeout_seconds},
       host_contention:{log_sha256:$setup_contention_log_sha256,
         samples:$setup_contention_samples,duration_seconds:$setup_contention_duration,
         contended_samples:0,telemetry_gaps:$setup_contention_gaps}},

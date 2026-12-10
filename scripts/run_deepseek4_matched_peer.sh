@@ -244,7 +244,7 @@ for ((wave = 1; wave <= WAVES; wave++)); do
     --no-context-shift >"$server_log" 2>&1 &
   server_pid=$!
   wait_ready "$server_log"
-  thermal_wait_for_nominal "$settle_log" \
+  thermal_wait_for_workload_ready "$settle_log" \
     "llama-wave-${wave}-loaded-idle-settle" \
     "$THERMAL_SETTLE_SECONDS" "$THERMAL_SETTLE_TIMEOUT_SECONDS" 5
 
@@ -252,8 +252,8 @@ for ((wave = 1; wave <= WAVES; wave++)); do
   rm -f "$thermal_stop_file"
   : >"$measurement_log"
   thermal_sample "$measurement_log" "llama-wave-${wave}-measurement-start"
-  [[ "$THERMAL_STATE" == nominal ]]
-  thermal_monitor_nominal "$measurement_log" \
+  thermal_require_workload_state "llama-wave-${wave}-measurement-start"
+  thermal_monitor_fair_or_better "$measurement_log" \
     "llama-wave-${wave}-measurement" "$thermal_stop_file" 2 &
   thermal_pid=$!
 
@@ -270,7 +270,7 @@ for ((wave = 1; wave <= WAVES; wave++)); do
   thermal_rc=0
   if ! wait "$thermal_pid"; then thermal_rc=1; fi
   if ! thermal_sample "$measurement_log" "llama-wave-${wave}-measurement-end" \
-    || [[ "$THERMAL_STATE" != nominal ]]; then
+    || ! thermal_require_workload_state "llama-wave-${wave}-measurement-end"; then
     thermal_rc=1
   fi
   thermal_pid=""
@@ -283,12 +283,17 @@ for ((wave = 1; wave <= WAVES; wave++)); do
     cat "$out/harness.stderr" >&2
     exit "$harness_rc"
   }
-  thermal_validate_measurement_log "$measurement_log" 5
+  thermal_validate_fair_or_better_measurement_log "$measurement_log" 5
   measurement_samples=$THERMAL_LOG_SAMPLES
   measurement_duration=$THERMAL_LOG_DURATION_SECONDS
+  non_nominal_measurement_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
+  fair_measurement_samples=$THERMAL_LOG_FAIR_SAMPLES
+  over_limit_measurement_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
+  telemetry_gaps=$THERMAL_LOG_GAPS
   thermal_validate_settle_log "$settle_log" "$THERMAL_SETTLE_SECONDS" 8
   settle_samples=$THERMAL_LOG_SAMPLES
   settle_duration=$THERMAL_LOG_DURATION_SECONDS
+  settle_telemetry_gaps=$THERMAL_LOG_GAPS
   jq -n --arg status pass --arg phase "llama-wave-$wave" \
     --arg settle_log_sha256 "$(sha256_file "$settle_log")" \
     --arg measurement_log_sha256 "$(sha256_file "$measurement_log")" \
@@ -297,7 +302,13 @@ for ((wave = 1; wave <= WAVES; wave++)); do
     --argjson settle_samples "$settle_samples" \
     --argjson measurement_duration_seconds "$measurement_duration" \
     --argjson measurement_samples "$measurement_samples" \
-    '{status:$status,phase:$phase,required_state:"nominal",
+    --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
+    --argjson fair_measurement_samples "$fair_measurement_samples" \
+    --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
+    --argjson telemetry_gaps "$telemetry_gaps" \
+    --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
+    '{status:$status,phase:$phase,thermal_status:"fair_or_better",
+      required_start_state:"nominal_or_fair",maximum_measurement_state:"fair",
       settle_runtime:"loaded-idle-no-requests",
       settle_seconds:$settle_seconds,
       settle_duration_seconds:$settle_duration_seconds,
@@ -305,6 +316,10 @@ for ((wave = 1; wave <= WAVES; wave++)); do
       measurement_duration_seconds:$measurement_duration_seconds,
       measurement_samples:$measurement_samples,
       settle_log_sha256:$settle_log_sha256,
+      non_nominal_measurement_samples:$non_nominal_measurement_samples,
+      fair_measurement_samples:$fair_measurement_samples,
+      over_limit_measurement_samples:$over_limit_measurement_samples,
+      telemetry_gaps:$telemetry_gaps,settle_telemetry_gaps:$settle_telemetry_gaps,
       measurement_log_sha256:$measurement_log_sha256}' >"$thermal_summary.tmp"
   mv "$thermal_summary.tmp" "$thermal_summary"
   stop_server

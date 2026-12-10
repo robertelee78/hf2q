@@ -62,7 +62,10 @@ jq -e --arg phase "$phase" --arg name_pattern "$name_pattern" \
   and .phase == $phase
   and (.concurrent_agents | type) == "number"
   and .concurrent_agents == $agents
-  and .required_state == "nominal"
+  and .thermal_status == "fair_or_better"
+  and .required_start_state == "nominal_or_fair"
+  and .maximum_measurement_state == "fair"
+  and (has("required_state") | not)
   and .measurement_scope == "full-agent-wave"
   and (.cold_receipts | type) == "array"
   and (.cold_receipts | length) == $agents
@@ -87,7 +90,12 @@ jq -e --arg phase "$phase" --arg name_pattern "$name_pattern" \
   and (.maximum_settle_sample_gap_seconds | type) == "number"
   and .maximum_settle_sample_gap_seconds == 8
   and (.non_nominal_measurement_samples | type) == "number"
-  and .non_nominal_measurement_samples == 0
+  and .non_nominal_measurement_samples >= 0
+  and (.fair_measurement_samples | type) == "number"
+  and .fair_measurement_samples >= 0
+  and (.over_limit_measurement_samples | type) == "number"
+  and .over_limit_measurement_samples == 0
+  and .non_nominal_measurement_samples == .fair_measurement_samples
   and (.settle_telemetry_gaps | type) == "number"
   and .settle_telemetry_gaps == 0
   and (.telemetry_gaps | type) == "number" and .telemetry_gaps == 0
@@ -116,12 +124,16 @@ while IFS=$'\t' read -r name expected_sha; do
   }
 done < <(jq -r '.cold_receipts[] | [.name, .sha256] | @tsv' "$summary")
 
-thermal_validate_measurement_log "$measurement_log" 5
+thermal_validate_fair_or_better_measurement_log "$measurement_log" 5
 test "$THERMAL_LOG_SAMPLES" = "$(jq -er .measurement_samples "$summary")"
 test "$THERMAL_LOG_DURATION_SECONDS" = \
   "$(jq -er .measurement_duration_seconds "$summary")"
 test "$THERMAL_LOG_NON_NOMINAL_SAMPLES" = \
   "$(jq -er .non_nominal_measurement_samples "$summary")"
+test "$THERMAL_LOG_FAIR_SAMPLES" = \
+  "$(jq -er .fair_measurement_samples "$summary")"
+test "$THERMAL_LOG_OVER_LIMIT_SAMPLES" = \
+  "$(jq -er .over_limit_measurement_samples "$summary")"
 test "$THERMAL_LOG_GAPS" = "$(jq -er .telemetry_gaps "$summary")"
 test "$(head -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
   "$phase-measurement-start"

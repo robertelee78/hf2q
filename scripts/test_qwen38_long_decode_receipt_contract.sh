@@ -181,7 +181,7 @@ build_fixture() {
     printf '{"object":"list","data":[{"id":"Qwen3.8 27B","loaded":true}]}\n' \
       >"$trial_dir/models.json"
     for offset in 0 5 10 15 20 25 30; do
-      printf '%s\tnominal\tqwen38-trial-%s-%s-settle\n' \
+      printf '%s\tfair\tqwen38-trial-%s-%s-settle\n' \
         "$((1000 + trial_index * 100 + offset))" "$trial_index" "$mode"
     done >"$trial_dir/settle.log"
     printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\n' \
@@ -354,11 +354,11 @@ build_fixture() {
     >"$benchmark_dir/summary.json.sha256"
 
   for offset in 0 5 10 15 20 25 30 35 40 45 50 55 60; do
-    printf '%d\tnominal\tqwen38-long-decode-settle\n' "$((1000 + offset))"
+    printf '%d\tfair\tqwen38-long-decode-settle\n' "$((1000 + offset))"
   done >"$destination/thermal/settle.log"
   for epoch in $(seq 1998 2 2280); do
     if [[ "$epoch" == 1998 ]]; then
-      printf '%s\tnominal\tqwen38-long-decode-measurement-start\n' "$epoch"
+      printf '%s\tfair\tqwen38-long-decode-measurement-start\n' "$epoch"
     elif [[ "$epoch" == 2280 ]]; then
       printf '%s\tfair\tqwen38-long-decode-measurement-end\n' "$epoch"
     else
@@ -368,15 +368,16 @@ build_fixture() {
   jq -n --arg benchmark_summary_sha256 "$(sha256_file "$benchmark_dir/summary.json")" \
     --arg settle_log_sha256 "$(sha256_file "$destination/thermal/settle.log")" \
     --arg measurement_log_sha256 "$(sha256_file "$destination/thermal/measurement.log")" '
-    {status:"pass",phase:"qwen38-long-decode",required_start_state:"nominal",
+    {status:"pass",phase:"qwen38-long-decode",thermal_status:"fair_or_better",
+     required_start_state:"nominal_or_fair",
      maximum_measurement_state:"fair",
      runtime_preflight:"pass",measurement_scope:"full-abba-benchmark",
      benchmark_summary_sha256:$benchmark_summary_sha256,settle_seconds:60,
      settle_duration_seconds:60,settle_samples:13,measurement_samples:142,
      measurement_duration_seconds:282,sample_interval_seconds:2,
      maximum_sample_gap_seconds:5,settle_sample_interval_seconds:5,
-     maximum_settle_sample_gap_seconds:8,non_nominal_measurement_samples:141,
-     fair_measurement_samples:141,over_limit_measurement_samples:0,
+     maximum_settle_sample_gap_seconds:8,non_nominal_measurement_samples:142,
+     fair_measurement_samples:142,over_limit_measurement_samples:0,
      settle_telemetry_gaps:0,telemetry_gaps:0,
      settle_log_sha256:$settle_log_sha256,
      measurement_log_sha256:$measurement_log_sha256}
@@ -429,9 +430,62 @@ rehash_trial_into_summary() {
   printf '%s  summary.json\n' "$(sha256_file "$summary")" >"$summary.sha256"
 }
 
+refresh_thermal_envelope() {
+  local fixture=$1
+  jq --arg benchmark_sha "$(sha256_file "$fixture/benchmark/summary.json")" \
+    --arg measurement_sha "$(sha256_file "$fixture/thermal/measurement.log")" \
+    --arg settle_sha "$(sha256_file "$fixture/thermal/settle.log")" '
+    .benchmark_summary_sha256 = $benchmark_sha
+    | .measurement_log_sha256 = $measurement_sha
+    | .settle_log_sha256 = $settle_sha
+  ' "$fixture/thermal/summary.json" >"$fixture/thermal/summary.tmp"
+  mv "$fixture/thermal/summary.tmp" "$fixture/thermal/summary.json"
+  jq -n --slurpfile benchmark "$fixture/benchmark/summary.json" \
+    --slurpfile thermal "$fixture/thermal/summary.json" \
+    '{schema_version:1,status:"pass",benchmark:$benchmark[0],thermal:$thermal[0]}' \
+    >"$fixture/receipt.json"
+}
+
 valid="$tmp/valid"
 build_fixture "$valid"
 bash "$verifier" release "$valid" "$source_sha" "$crate_sha" \
+  "$binary_sha" "$model_sha"
+
+# Fair is valid at initial/final measurement and throughout both settle levels.
+# Nominal remains valid without relabeling any Fair observation.
+nominal="$tmp/nominal"
+cp -R "$valid" "$nominal"
+for log in "$nominal/thermal/settle.log" "$nominal/thermal/measurement.log" \
+  "$nominal"/benchmark/trial-*/settle.log; do
+  sed 's/fair/nominal/g' "$log" >"$log.tmp"
+  mv "$log.tmp" "$log"
+done
+trial_index=0
+for mode in off auto auto off; do
+  trial_index=$((trial_index + 1))
+  rehash_trial_into_summary "$nominal" "$((trial_index - 1))" \
+    "$nominal/benchmark/trial-$trial_index-$mode"
+done
+jq '.non_nominal_measurement_samples = 0 | .fair_measurement_samples = 0' \
+  "$nominal/thermal/summary.json" >"$nominal/thermal/summary.tmp"
+mv "$nominal/thermal/summary.tmp" "$nominal/thermal/summary.json"
+refresh_thermal_envelope "$nominal"
+bash "$verifier" release "$nominal" "$source_sha" "$crate_sha" \
+  "$binary_sha" "$model_sha"
+
+# Earlier over-limit settle evidence is retained, not erased or accepted as
+# measurement: only the complete trailing acceptable interval qualifies.
+recovered_settle="$tmp/recovered-settle"
+cp -R "$valid" "$recovered_settle"
+{ printf '995\tserious\tqwen38-long-decode-settle\n'
+  cat "$recovered_settle/thermal/settle.log"
+} >"$recovered_settle/thermal/settle.tmp"
+mv "$recovered_settle/thermal/settle.tmp" "$recovered_settle/thermal/settle.log"
+jq '.settle_samples = 14' "$recovered_settle/thermal/summary.json" \
+  >"$recovered_settle/thermal/summary.tmp"
+mv "$recovered_settle/thermal/summary.tmp" "$recovered_settle/thermal/summary.json"
+refresh_thermal_envelope "$recovered_settle"
+bash "$verifier" release "$recovered_settle" "$source_sha" "$crate_sha" \
   "$binary_sha" "$model_sha"
 
 wrong_probe_source="$tmp/wrong-probe-source"
@@ -672,28 +726,80 @@ rehash_trial_into_summary "$fatal_log" 1 \
   "$fatal_log/benchmark/trial-2-auto"
 expect_benchmark_rejected "$fatal_log" fatal-runtime-signature
 
-non_nominal="$tmp/non-nominal"
-cp -R "$valid" "$non_nominal"
-sed '2s/fair/serious/' "$non_nominal/thermal/measurement.log" \
-  >"$non_nominal/thermal/measurement.tmp"
-mv "$non_nominal/thermal/measurement.tmp" "$non_nominal/thermal/measurement.log"
-jq --arg sha "$(sha256_file "$non_nominal/thermal/measurement.log")" \
-  '.measurement_log_sha256 = $sha
-   | .fair_measurement_samples = 90
-   | .over_limit_measurement_samples = 1' \
-  "$non_nominal/thermal/summary.json" \
-  >"$non_nominal/thermal/summary.tmp"
-mv "$non_nominal/thermal/summary.tmp" "$non_nominal/thermal/summary.json"
-jq -n --slurpfile benchmark "$non_nominal/benchmark/summary.json" \
-  --slurpfile thermal "$non_nominal/thermal/summary.json" \
-  '{schema_version:1,status:"pass",benchmark:$benchmark[0],thermal:$thermal[0]}' \
-  >"$non_nominal/receipt.json"
-expect_rejected "$non_nominal" non-nominal-thermal-state
+# Re-seal tampered evidence so rejection must come from raw policy/telemetry
+# validation, not a stale digest or an over-limit metadata admission.
+for state in serious critical unknown; do
+  invalid_state="$tmp/measurement-$state"
+  cp -R "$valid" "$invalid_state"
+  sed "2s/fair/$state/" "$invalid_state/thermal/measurement.log" \
+    >"$invalid_state/thermal/measurement.tmp"
+  mv "$invalid_state/thermal/measurement.tmp" "$invalid_state/thermal/measurement.log"
+  if [[ "$state" == unknown ]]; then
+    jq '.measurement_samples = 141
+      | .non_nominal_measurement_samples = 141
+      | .fair_measurement_samples = 141' \
+      "$invalid_state/thermal/summary.json" >"$invalid_state/thermal/summary.tmp"
+    mv "$invalid_state/thermal/summary.tmp" "$invalid_state/thermal/summary.json"
+  fi
+  refresh_thermal_envelope "$invalid_state"
+  expect_rejected "$invalid_state" "measurement-$state"
+done
+for state in serious critical; do
+  invalid_settle="$tmp/settle-$state"
+  cp -R "$valid" "$invalid_settle"
+  sed "13s/fair/$state/" "$invalid_settle/thermal/settle.log" \
+    >"$invalid_settle/thermal/settle.tmp"
+  mv "$invalid_settle/thermal/settle.tmp" "$invalid_settle/thermal/settle.log"
+  refresh_thermal_envelope "$invalid_settle"
+  expect_rejected "$invalid_settle" "unsettled-$state"
+done
+for mutation in \
+  '.non_nominal_measurement_samples = 141' \
+  '.fair_measurement_samples = 141' \
+  '.non_nominal_measurement_samples = 141 | .fair_measurement_samples = 141' \
+  '.over_limit_measurement_samples = 1' \
+  '.required_start_state = "nominal"' \
+  'del(.thermal_status)'; do
+  tampered_summary="$tmp/tampered-summary"
+  rm -rf "$tampered_summary"
+  cp -R "$valid" "$tampered_summary"
+  jq "$mutation" "$tampered_summary/thermal/summary.json" \
+    >"$tampered_summary/thermal/summary.tmp"
+  mv "$tampered_summary/thermal/summary.tmp" "$tampered_summary/thermal/summary.json"
+  refresh_thermal_envelope "$tampered_summary"
+  expect_rejected "$tampered_summary" "$mutation"
+done
+for mutation in gap backwards missing; do
+  invalid_telemetry="$tmp/telemetry-$mutation"
+  cp -R "$valid" "$invalid_telemetry"
+  case "$mutation" in
+    gap)
+      awk -F '\t' '$1 != 2000 && $1 != 2002' \
+        "$invalid_telemetry/thermal/measurement.log" \
+        >"$invalid_telemetry/thermal/measurement.tmp"
+      ;;
+    backwards)
+      sed '2s/^2000/1997/' "$invalid_telemetry/thermal/measurement.log" \
+        >"$invalid_telemetry/thermal/measurement.tmp"
+      ;;
+    missing) : >"$invalid_telemetry/thermal/measurement.tmp" ;;
+  esac
+  if [[ "$mutation" == gap ]]; then
+    jq '.measurement_samples = 140
+      | .non_nominal_measurement_samples = 140
+      | .fair_measurement_samples = 140' \
+      "$invalid_telemetry/thermal/summary.json" >"$invalid_telemetry/thermal/summary.tmp"
+    mv "$invalid_telemetry/thermal/summary.tmp" "$invalid_telemetry/thermal/summary.json"
+  fi
+  mv "$invalid_telemetry/thermal/measurement.tmp" "$invalid_telemetry/thermal/measurement.log"
+  refresh_thermal_envelope "$invalid_telemetry"
+  expect_rejected "$invalid_telemetry" "telemetry-$mutation"
+done
 
 mismatched_envelope="$tmp/mismatched-envelope"
 cp -R "$valid" "$mismatched_envelope"
 awk -F '\t' 'BEGIN { OFS="\t" }
-  $1 >= 2000 && $1 <= 2054 { $2="nominal" }
+  $1 >= 2018 && $1 <= 2074 { $2="nominal" }
   { print }
 ' "$mismatched_envelope/thermal/measurement.log" \
   >"$mismatched_envelope/thermal/measurement.tmp"
@@ -701,8 +807,8 @@ mv "$mismatched_envelope/thermal/measurement.tmp" \
   "$mismatched_envelope/thermal/measurement.log"
 jq --arg sha "$(sha256_file "$mismatched_envelope/thermal/measurement.log")" '
   .measurement_log_sha256 = $sha
-  | .non_nominal_measurement_samples = 63
-  | .fair_measurement_samples = 63
+  | .non_nominal_measurement_samples = 113
+  | .fair_measurement_samples = 113
 ' "$mismatched_envelope/thermal/summary.json" \
   >"$mismatched_envelope/thermal/summary.tmp"
 mv "$mismatched_envelope/thermal/summary.tmp" \

@@ -42,7 +42,10 @@ and .maximum_tool_result_ms <= 30000
 and .thermal.status == "pass"
 and .thermal.phase == "gemma-eight-slots"
 and .thermal.concurrent_agents == 8
-and .thermal.required_state == "nominal"
+and .thermal.thermal_status == "fair_or_better"
+and .thermal.required_start_state == "nominal_or_fair"
+and .thermal.maximum_measurement_state == "fair"
+and (.thermal | has("required_state") | not)
 and .thermal.measurement_scope == "full-agent-wave"
 and (.thermal.settle_seconds | type) == "number"
 and .thermal.settle_seconds == 60
@@ -61,7 +64,11 @@ and .thermal.settle_sample_interval_seconds == 5
 and (.thermal.maximum_settle_sample_gap_seconds | type) == "number"
 and .thermal.maximum_settle_sample_gap_seconds == 8
 and (.thermal.non_nominal_measurement_samples | nonnegative_integer)
-and .thermal.non_nominal_measurement_samples == 0
+and (.thermal.fair_measurement_samples | nonnegative_integer)
+and (.thermal.over_limit_measurement_samples | nonnegative_integer)
+and .thermal.over_limit_measurement_samples == 0
+and .thermal.non_nominal_measurement_samples ==
+  .thermal.fair_measurement_samples
 and (.thermal.settle_telemetry_gaps | nonnegative_integer)
 and .thermal.settle_telemetry_gaps == 0
 and (.thermal.telemetry_gaps | nonnegative_integer)

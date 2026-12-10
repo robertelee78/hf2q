@@ -301,7 +301,7 @@ jq -e --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --slurpfile raw "$r
       unexpected_override_variables:[]
     }
     and .thermal_status == "fair_or_better"
-    and .required_start_state == "nominal"
+    and .required_start_state == "nominal_or_fair"
     and .maximum_measurement_state == "fair"
     and .settle_seconds == 60
     and .settle_sample_interval_seconds == 5
@@ -572,7 +572,10 @@ test "$THERMAL_LOG_OVER_LIMIT_SAMPLES" = \
 test "$THERMAL_LOG_GAPS" = "$(jq -er .telemetry_gaps "$summary")"
 test "$(head -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
   decode-cohort-measurement-start
-test "$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')" = nominal
+case "$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')" in
+  nominal|fair) ;;
+  *) exit 1 ;;
+esac
 test "$(tail -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
   decode-cohort-measurement-end
 case "$(tail -1 "$measurement_log" | awk -F '\t' '{print $2}')" in
@@ -591,20 +594,23 @@ test "$THERMAL_LOG_FAIR_SAMPLES" = \
   "$(jq -er .loaded_setup.thermal.fair_samples "$summary")"
 test "$THERMAL_LOG_GAPS" = \
   "$(jq -er .loaded_setup.thermal.telemetry_gaps "$summary")"
-test "$(jq -er .loaded_setup.thermal.required_nominal_tail_seconds \
+test "$(jq -er .loaded_setup.thermal.required_workload_tail_seconds \
   "$summary")" = 30
-test "$(jq -er .loaded_setup.thermal.nominal_wait_timeout_seconds \
+test "$(jq -er .loaded_setup.thermal.workload_wait_timeout_seconds \
   "$summary")" = 240
 test "$(head -1 "$setup_thermal_log" | awk -F '\t' '{print $3}')" = \
   decode-cohort-loaded-setup-start
-test "$(head -1 "$setup_thermal_log" | awk -F '\t' '{print $2}')" = nominal
+case "$(head -1 "$setup_thermal_log" | awk -F '\t' '{print $2}')" in
+  nominal|fair) ;;
+  *) exit 1 ;;
+esac
 test "$(tail -1 "$setup_thermal_log" | awk -F '\t' '{print $3}')" = \
   decode-cohort-loaded-setup-end
 awk -F '\t' 'NR > 1 && $3 != "decode-cohort-loaded-setup" &&
   $3 != "decode-cohort-loaded-setup-end" { exit 1 }' "$setup_thermal_log"
 thermal_validate_settle_log "$setup_thermal_log" 30 5
 test "$THERMAL_LOG_DURATION_SECONDS" = \
-  "$(jq -er .loaded_setup.thermal.nominal_tail_seconds "$summary")"
+  "$(jq -er .loaded_setup.thermal.workload_tail_seconds "$summary")"
 
 thermal_validate_settle_log "$settle_log" 60 8
 test "$THERMAL_LOG_SAMPLES" = "$(jq -er .settle_samples "$summary")"

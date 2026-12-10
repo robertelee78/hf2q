@@ -206,7 +206,7 @@ host_contention_process_snapshot() {
     read_sequence_state
     SECONDS=$((SECONDS + 1))
   }
-  thermal_wait_for_nominal "$tmp_dir/contention-reset-thermal.log" \
+  thermal_wait_for_workload_ready "$tmp_dir/contention-reset-thermal.log" \
     contention-reset 2 10 0 "$tmp_dir/contention-reset-host.log" 100
   test "$(wc -l <"$tmp_dir/contention-reset-host.log" | tr -d '[:space:]')" = 5
   test "$(awk -F '\t' '{print $2}' "$tmp_dir/contention-reset-host.log" | paste -sd, -)" \
@@ -221,7 +221,7 @@ printf '0\n' >"$contention_index_file"
 thermal_read_state() { THERMAL_STATE=nominal; }
 (sleep 5) &
 supervised_pid=$!
-if thermal_monitor_nominal_while_pid \
+if thermal_monitor_fair_or_better_while_pid \
   "$tmp_dir/contention-measurement-thermal.log" contention-measurement \
   "$supervised_pid" 0 "$tmp_dir/contention-measurement-host.log" 100; then
   echo "measurement monitor accepted host contention" >&2
@@ -277,43 +277,43 @@ if host_contention_validate_measurement_log \
   exit 1
 fi
 
-# A non-nominal host must wait until the probe reports Nominal.
+# Sustained work may begin at Fair; pressure above Fair must settle first.
 sequence=(serious fair nominal)
 sequence_index=0
 thermal_read_state() { read_sequence_state; }
-thermal_wait_for_nominal "$tmp_dir/wait.log" wait-test 0 5 0
-test "$(tail -1 "$tmp_dir/wait.log" | awk -F '\t' '{print $2}')" = nominal
-test "$(wc -l <"$tmp_dir/wait.log" | tr -d '[:space:]')" = 3
+thermal_wait_for_workload_ready "$tmp_dir/wait.log" wait-test 0 5 0
+test "$(tail -1 "$tmp_dir/wait.log" | awk -F '\t' '{print $2}')" = fair
+test "$(wc -l <"$tmp_dir/wait.log" | tr -d '[:space:]')" = 2
 
-# A non-Nominal transition resets the settle window. Isolate the synthetic
-# counter from Bash's wall clock without changing production timing behavior.
+# Serious resets the settle window; Nominal/Fair transitions do not.
+# Isolate the synthetic counter from Bash's wall clock.
 (
   unset SECONDS
   SECONDS=0
-  sequence=(nominal serious nominal nominal nominal)
+  sequence=(fair serious fair nominal fair)
   sequence_index=0
   thermal_read_state() {
     read_sequence_state
     SECONDS=$((SECONDS + 1))
   }
-  thermal_wait_for_nominal "$tmp_dir/reset.log" reset-test 2 10 0
+  thermal_wait_for_workload_ready "$tmp_dir/reset.log" reset-test 2 10 0
   test "$(wc -l <"$tmp_dir/reset.log" | tr -d '[:space:]')" = 5
   test "$(awk -F '\t' '{print $2}' "$tmp_dir/reset.log" | paste -sd, -)" \
-    = nominal,serious,nominal,nominal,nominal
+    = fair,serious,fair,nominal,fair
 )
 
-# A host that never becomes Nominal must fail at the timeout.
+# A host that never reaches the supported workload envelope times out.
 sequence=(serious)
 sequence_index=0
-if thermal_wait_for_nominal "$tmp_dir/timeout.log" timeout-test 0 0 0; then
+if thermal_wait_for_workload_ready "$tmp_dir/timeout.log" timeout-test 0 0 0; then
   echo "thermal guard accepted a serious host at timeout" >&2
   exit 1
 fi
 
-# Any in-wave transition away from Nominal invalidates the measurement.
+# Pressure above Fair invalidates a qualified measurement, not model output.
 sequence=(nominal serious)
 sequence_index=0
-if thermal_monitor_nominal "$tmp_dir/monitor.log" monitor-test \
+if thermal_monitor_fair_or_better "$tmp_dir/monitor.log" monitor-test \
   "$tmp_dir/never-stop" 0; then
   echo "thermal monitor accepted a mid-wave serious state" >&2
   exit 1
@@ -323,27 +323,27 @@ test "$(tail -1 "$tmp_dir/monitor.log" | awk -F '\t' '{print $2}')" = serious
 # A normal stop file exits cleanly, while a probe failure exits nonzero.
 normal_stop="$tmp_dir/normal-stop"
 thermal_read_state() {
-  THERMAL_STATE=nominal
+  THERMAL_STATE=fair
   : >"$normal_stop"
 }
-thermal_monitor_nominal "$tmp_dir/normal-monitor.log" normal-monitor \
+thermal_monitor_fair_or_better "$tmp_dir/normal-monitor.log" normal-monitor \
   "$normal_stop" 0
 test "$(wc -l <"$tmp_dir/normal-monitor.log" | tr -d '[:space:]')" = 1
 
 thermal_read_state() { return 1; }
-if thermal_monitor_nominal "$tmp_dir/probe-failure.log" probe-failure \
+if thermal_monitor_fair_or_better "$tmp_dir/probe-failure.log" probe-failure \
   "$tmp_dir/never-stop-probe" 0; then
   echo "thermal monitor accepted probe failure" >&2
   exit 1
 fi
 
 # Foreground process supervision exits cleanly after its producer and fails
-# immediately on a non-Nominal transition without a background stop/join
+# immediately on pressure above Fair without a background stop/join
 # handoff.
 thermal_read_state() { THERMAL_STATE=nominal; }
 (sleep 0.1) &
 supervised_pid=$!
-thermal_monitor_nominal_while_pid "$tmp_dir/supervised.log" \
+thermal_monitor_fair_or_better_while_pid "$tmp_dir/supervised.log" \
   supervised "$supervised_pid" 0
 wait "$supervised_pid"
 test -s "$tmp_dir/supervised.log"
@@ -352,7 +352,7 @@ test -s "$tmp_dir/supervised.log"
 supervised_pid=$!
 if (
   thermal_read_process_state() { return 1; }
-  thermal_monitor_nominal_while_pid "$tmp_dir/supervised-ps-failure.log" \
+  thermal_monitor_fair_or_better_while_pid "$tmp_dir/supervised-ps-failure.log" \
     supervised-ps-failure "$supervised_pid" 0
 ); then
   echo "foreground thermal supervision accepted process-state probe failure" >&2
@@ -373,25 +373,10 @@ wait "$supervised_pid" 2>/dev/null || true
 thermal_read_process_state "$supervised_pid"
 test -z "$THERMAL_PROCESS_STATE"
 
-sequence=(nominal fair)
-sequence_index=0
-thermal_read_state() { read_sequence_state; }
-(sleep 5) &
-supervised_pid=$!
-if thermal_monitor_nominal_while_pid "$tmp_dir/supervised-fair.log" \
-  supervised-fair "$supervised_pid" 0; then
-  echo "foreground thermal supervision accepted a fair state" >&2
-  kill -TERM "$supervised_pid" 2>/dev/null || true
-  wait "$supervised_pid" 2>/dev/null || true
-  exit 1
-fi
-kill -TERM "$supervised_pid" 2>/dev/null || true
-wait "$supervised_pid" 2>/dev/null || true
-test "$(tail -1 "$tmp_dir/supervised-fair.log" | awk -F '\t' '{print $2}')" = fair
 
-# Long calibrated workloads may reach Fair after a Nominal start. The bounded
-# monitor accepts Fair but still fails closed on Serious/Critical.
-sequence=(nominal fair fair)
+# Sustained workloads may start at Fair and remain there. The monitor still
+# fails closed on Serious/Critical and invalid telemetry.
+sequence=(fair nominal fair)
 sequence_index=0
 thermal_read_state() { read_sequence_state; }
 (sleep 0.1) &
@@ -435,7 +420,7 @@ mkdir -p "$cold_receipts"
 printf '{}\n' >"$cold_receipts/agent-1.cold.json"
 printf '{}\n' >"$cold_receipts/agent-2.cold.json"
 thermal_read_state() { THERMAL_STATE=nominal; }
-thermal_monitor_nominal_until_cold_receipts \
+thermal_monitor_fair_or_better_until_cold_receipts \
   "$tmp_dir/cold-complete.log" cold-complete "$cold_receipts" 2 0 1
 test "$(tail -1 "$tmp_dir/cold-complete.log" | awk -F '\t' '{print $3}')" = \
   cold-complete-end
@@ -443,7 +428,7 @@ test "$(tail -1 "$tmp_dir/cold-complete.log" | awk -F '\t' '{print $3}')" = \
 cold_partial="$tmp_dir/cold-partial"
 mkdir -p "$cold_partial"
 printf '{}\n' >"$cold_partial/agent-1.cold.json"
-if thermal_monitor_nominal_until_cold_receipts \
+if thermal_monitor_fair_or_better_until_cold_receipts \
   "$tmp_dir/cold-partial.log" cold-partial "$cold_partial" 2 0 0; then
   echo "cold thermal monitor accepted an incomplete receipt cohort" >&2
   exit 1
@@ -454,7 +439,7 @@ mkdir -p "$cold_excess"
 for agent in 1 2 3; do
   printf '{}\n' >"$cold_excess/agent-${agent}.cold.json"
 done
-if thermal_monitor_nominal_until_cold_receipts \
+if thermal_monitor_fair_or_better_until_cold_receipts \
   "$tmp_dir/cold-excess.log" cold-excess "$cold_excess" 2 0 1; then
   echo "cold thermal monitor accepted excess receipts" >&2
   exit 1
@@ -464,24 +449,34 @@ cold_wrong_set="$tmp_dir/cold-wrong-set"
 mkdir -p "$cold_wrong_set"
 printf '{}\n' >"$cold_wrong_set/agent-1.cold.json"
 printf '{}\n' >"$cold_wrong_set/agent-3.cold.json"
-if thermal_monitor_nominal_until_cold_receipts \
+if thermal_monitor_fair_or_better_until_cold_receipts \
   "$tmp_dir/cold-wrong-set.log" cold-wrong-set "$cold_wrong_set" 2 0 1; then
   echo "cold thermal monitor accepted the wrong exact receipt set" >&2
   exit 1
 fi
 
 thermal_read_state() { THERMAL_STATE=fair; }
-if thermal_monitor_nominal_until_cold_receipts \
-  "$tmp_dir/cold-fair.log" cold-fair "$cold_receipts" 2 0 1; then
-  echo "cold thermal monitor accepted non-Nominal terminal telemetry" >&2
-  exit 1
-fi
+thermal_monitor_fair_or_better_until_cold_receipts \
+  "$tmp_dir/cold-fair.log" cold-fair "$cold_receipts" 2 0 1
+test "$(tail -1 "$tmp_dir/cold-fair.log" | awk -F '\t' '{print $2}')" = fair
+
+# Check the final receipt-bound sample, not just the first monitor sample.
+for rejected in serious critical unknown; do
+  sequence=(nominal "$rejected")
+  sequence_index=0
+  thermal_read_state() { read_sequence_state; }
+  if thermal_monitor_fair_or_better_until_cold_receipts \
+    "$tmp_dir/cold-$rejected.log" "cold-$rejected" "$cold_receipts" 2 0 1; then
+    echo "cold monitor accepted terminal state $rejected" >&2
+    exit 1
+  fi
+done
 
 thermal_read_state() { THERMAL_STATE=nominal; }
 (exit 0) &
 dead_producer=$!
 wait "$dead_producer"
-if thermal_monitor_nominal_until_cold_receipts \
+if thermal_monitor_fair_or_better_until_cold_receipts \
   "$tmp_dir/cold-dead.log" cold-dead "$cold_partial" 2 0 1 \
   "$dead_producer"; then
   echo "cold thermal monitor waited after its receipt producer exited" >&2
@@ -490,33 +485,28 @@ fi
 
 # Malformed telemetry and probe failure are fail-closed.
 thermal_read_state() { THERMAL_STATE=unknown; return 1; }
-if thermal_wait_for_nominal "$tmp_dir/malformed.log" malformed-test 0 1 0; then
+if thermal_wait_for_workload_ready "$tmp_dir/malformed.log" malformed-test 0 1 0; then
   echo "thermal guard accepted malformed telemetry" >&2
   exit 1
 fi
 
-# The receipt validators reject missing cadence, backwards time, non-Nominal
-# measurement state, and a nominal-looking settle interval with a 60s hole.
+# Receipt replay rejects missing cadence, backwards time, pressure above Fair
+# and a supported-looking settle interval with a 60s telemetry hole.
 printf '100\tnominal\tstart\n102\tnominal\tmiddle\n104\tnominal\tend\n' \
   >"$tmp_dir/valid-measurement.log"
-thermal_validate_measurement_log "$tmp_dir/valid-measurement.log" 5
+thermal_validate_fair_or_better_measurement_log "$tmp_dir/valid-measurement.log" 5
 test "$THERMAL_LOG_SAMPLES" = 3
 test "$THERMAL_LOG_DURATION_SECONDS" = 4
 
 printf '100\tnominal\tstart\n99\tnominal\tend\n' \
   >"$tmp_dir/backwards.log"
-if thermal_validate_measurement_log "$tmp_dir/backwards.log" 5; then
+if thermal_validate_fair_or_better_measurement_log "$tmp_dir/backwards.log" 5; then
   echo "thermal validator accepted decreasing timestamps" >&2
   exit 1
 fi
 printf '100\tnominal\tstart\n106\tnominal\tend\n' >"$tmp_dir/gap.log"
-if thermal_validate_measurement_log "$tmp_dir/gap.log" 5; then
+if thermal_validate_fair_or_better_measurement_log "$tmp_dir/gap.log" 5; then
   echo "thermal validator accepted an in-wave telemetry gap" >&2
-  exit 1
-fi
-printf '100\tnominal\tstart\n102\tfair\tend\n' >"$tmp_dir/non-nominal.log"
-if thermal_validate_measurement_log "$tmp_dir/non-nominal.log" 5; then
-  echo "thermal validator accepted a non-Nominal measurement" >&2
   exit 1
 fi
 printf '100\tnominal\tstart\n102\tfair\tmiddle\n104\tfair\tend\n' \
@@ -526,13 +516,22 @@ thermal_validate_fair_or_better_measurement_log \
 test "$THERMAL_LOG_SAMPLES" = 3
 test "$THERMAL_LOG_FAIR_SAMPLES" = 2
 test "$THERMAL_LOG_OVER_LIMIT_SAMPLES" = 0
-printf '100\tfair\tstart\n102\tserious\tend\n' \
-  >"$tmp_dir/invalid-bounded-measurement.log"
-if thermal_validate_fair_or_better_measurement_log \
-  "$tmp_dir/invalid-bounded-measurement.log" 5; then
-  echo "bounded thermal validator accepted a serious measurement" >&2
-  exit 1
-fi
+for rejected in serious critical unknown; do
+  printf '100\tfair\tstart\n102\t%s\tend\n' "$rejected" \
+    >"$tmp_dir/invalid-bounded-measurement.log"
+  if thermal_validate_fair_or_better_measurement_log \
+    "$tmp_dir/invalid-bounded-measurement.log" 5; then
+    echo "bounded thermal validator accepted $rejected" >&2
+    exit 1
+  fi
+done
+printf '100\tserious\tsettle\n105\tfair\tsettle\n110\tnominal\tsettle\n115\tfair\tsettle\n' \
+  >"$tmp_dir/recovered-workload-settle.log"
+thermal_validate_settle_log "$tmp_dir/recovered-workload-settle.log" 10 8
+test "$THERMAL_LOG_DURATION_SECONDS" = 10
+test "$THERMAL_LOG_FAIR_SAMPLES" = 2
+test "$THERMAL_LOG_NON_NOMINAL_SAMPLES" = 3
+test "$THERMAL_LOG_OVER_LIMIT_SAMPLES" = 1
 printf '100\tnominal\tsettle\n160\tnominal\tsettle\n' >"$tmp_dir/settle-gap.log"
 if thermal_validate_settle_log "$tmp_dir/settle-gap.log" 60 8; then
   echo "thermal validator accepted a 60-second settle telemetry hole" >&2
@@ -589,14 +588,17 @@ jq -n --arg settle_sha "$settle_sha" --arg measurement_sha "$measurement_sha" \
   --arg contention_measurement_sha "$contention_measurement_sha" \
   --argjson cold_receipts "$cold_receipts" '
   {
-    schema_version:2,status:"pass", phase:"deepseek-wave-1", required_state:"nominal",
+    schema_version:3,status:"pass", phase:"deepseek-wave-1",
+    thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
+    maximum_measurement_state:"fair",
     runtime_preflight:"pass", measurement_scope:"cold-cohort",
     cold_receipts:$cold_receipts,
     settle_seconds:60, settle_duration_seconds:60, settle_samples:13,
     measurement_samples:3, measurement_duration_seconds:4,
     sample_interval_seconds:2, maximum_sample_gap_seconds:5,
     settle_sample_interval_seconds:5, maximum_settle_sample_gap_seconds:8,
-    non_nominal_measurement_samples:0, settle_telemetry_gaps:0,
+    non_nominal_measurement_samples:0,fair_measurement_samples:0,
+    over_limit_measurement_samples:0,settle_telemetry_gaps:0,
     telemetry_gaps:0, settle_log_sha256:$settle_sha,
     measurement_log_sha256:$measurement_sha,
     host_contention:{policy:"process-group-v1",
@@ -613,6 +615,51 @@ bash "$ROOT_DIR/scripts/verify_macos_thermal_receipt.sh" 1 \
   "$receipt_dir/measurement.log" "$receipt_dir/settle.log" \
   "$receipt_dir/agents" "$receipt_dir/measurement-contention.log" \
   "$receipt_dir/settle-contention.log" >/dev/null
+
+# A real Fair measurement is accepted only with its exact raw sample counters
+# and hashes; relabeling metadata cannot bless pressure or malformed telemetry.
+awk -F '\t' 'BEGIN { OFS = "\t" } NR > 1 { $2 = "fair" } { print }' \
+  "$receipt_dir/measurement.log" >"$receipt_dir/fair-measurement.log"
+jq --arg sha "$(shasum -a 256 "$receipt_dir/fair-measurement.log" | awk '{print $1}')" \
+  '.measurement_log_sha256 = $sha
+   | .non_nominal_measurement_samples = 2 | .fair_measurement_samples = 2' \
+  "$receipt_dir/summary.json" >"$receipt_dir/fair-summary.json"
+jq --slurpfile thermal "$receipt_dir/fair-summary.json" \
+  '.thermal = $thermal[0]' "$receipt_dir/envelope.json" \
+  >"$receipt_dir/fair-envelope.json"
+bash "$ROOT_DIR/scripts/verify_macos_thermal_receipt.sh" 1 \
+  "$receipt_dir/fair-envelope.json" "$receipt_dir/fair-summary.json" \
+  "$receipt_dir/fair-measurement.log" "$receipt_dir/settle.log" \
+  "$receipt_dir/agents" "$receipt_dir/measurement-contention.log" \
+  "$receipt_dir/settle-contention.log" >/dev/null
+for mutation in serious critical unknown wrong-counter old-policy; do
+  log="$receipt_dir/fair-measurement.log"
+  expression='.'
+  case "$mutation" in
+    serious|critical|unknown)
+      log="$receipt_dir/$mutation-measurement.log"
+      awk -F '\t' -v state="$mutation" \
+        'BEGIN { OFS = "\t" } NR == 2 { $2 = state } { print }' \
+        "$receipt_dir/fair-measurement.log" >"$log"
+      ;;
+    wrong-counter) expression='.fair_measurement_samples = 1' ;;
+    old-policy) expression='.schema_version = 2' ;;
+  esac
+  jq --arg sha "$(shasum -a 256 "$log" | awk '{print $1}')" \
+    ".measurement_log_sha256 = \$sha | $expression" \
+    "$receipt_dir/fair-summary.json" >"$receipt_dir/$mutation-summary.json"
+  jq --slurpfile thermal "$receipt_dir/$mutation-summary.json" \
+    '.thermal = $thermal[0]' "$receipt_dir/envelope.json" \
+    >"$receipt_dir/$mutation-envelope.json"
+  if bash "$ROOT_DIR/scripts/verify_macos_thermal_receipt.sh" 1 \
+    "$receipt_dir/$mutation-envelope.json" "$receipt_dir/$mutation-summary.json" \
+    "$log" "$receipt_dir/settle.log" "$receipt_dir/agents" \
+    "$receipt_dir/measurement-contention.log" \
+    "$receipt_dir/settle-contention.log" >/dev/null 2>&1; then
+    echo "thermal receipt accepted $mutation" >&2
+    exit 1
+  fi
+done
 
 jq '.wave = 2' "$receipt_dir/envelope.json" >"$receipt_dir/wrong-wave.json"
 if bash "$ROOT_DIR/scripts/verify_macos_thermal_receipt.sh" 1 \

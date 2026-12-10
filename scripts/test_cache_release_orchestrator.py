@@ -39,7 +39,7 @@ def put(path: Path, content: bytes | str | dict) -> None:
 
 def fixture_record(root: Path, work: str, plan_sha: str | None, previous: str | None,
                    when: int, artifacts: dict, initial: dict | None = None,
-                   build_inputs: dict | None = None) -> dict:
+                   build_inputs: dict | None = None, thermal_state: str = "nominal") -> dict:
     """Write one synthetic immutable attempt; intentionally outside production."""
     start_path = gate.attempt_path(root, work, "start")
     ticket_path = gate.attempt_path(root, work, "ticket")
@@ -64,7 +64,7 @@ def fixture_record(root: Path, work: str, plan_sha: str | None, previous: str | 
     put(hostq_log, f"hostq {work} child exited and owned cleanup completed\n")
     telemetry = None
     if work in gate.PHASES:
-        rows = [{"at_ns": when + n, "thermal": "nominal", "source": "ac", "mode_code": "2",
+        rows = [{"at_ns": when + n, "thermal": thermal_state, "source": "ac", "mode_code": "2",
                  "pmset_battery": "Now drawing from 'AC Power'", "pmset_live": " powermode 2\n"}
                 for n in (2, 8)]
         path = root / gate.STATE / "logs" / f"{work}.telemetry.jsonl"
@@ -89,7 +89,7 @@ def fixture_record(root: Path, work: str, plan_sha: str | None, previous: str | 
     return gate.verify_record(root, work, plan_sha, {})
 
 
-def make_evidence(root: Path) -> dict:
+def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
     """Create a complete portable synthetic evidence tree, returning its manifest."""
     root = Path(root).absolute()
     root.mkdir(parents=True, exist_ok=True)
@@ -242,7 +242,8 @@ def make_evidence(root: Path) -> dict:
         for name in ("power.log", "thermal.log", "power-assertions.before.txt", "power-assertions.after.txt"):
             put(root / "phases" / phase / name, f"{phase} canonical {name}\n")
         clock += 100
-        record = fixture_record(root, phase, plan_sha, previous, clock, gate.snapshot_artifacts(root, phase, before))
+        record = fixture_record(root, phase, plan_sha, previous, clock,
+                                gate.snapshot_artifacts(root, phase, before), thermal_state=thermal_state)
         previous = record["end_sha256"]
     binding = gate.verify_evidence(root)
     manifest = {"kind": "hf2q.cache-lifecycle-release-manifest", "schema_version": 3, "status": "pass",
@@ -294,6 +295,17 @@ class PortableEvidenceTests(unittest.TestCase):
         self.root.rename(destination)
         self.root = destination
         self.assertEqual(gate.verify_evidence(destination, self.manifest), self.manifest["phase_ledger"])
+
+    def test_fair_workload_evidence_is_portable_without_relabeling_samples(self):
+        root = Path(self.temp.name) / "fair-evidence"
+        manifest = make_evidence(root, thermal_state="fair")
+        destination = Path(self.temp.name) / "relocated-fair"
+        root.rename(destination)
+        self.assertEqual(gate.verify_evidence(destination, manifest), manifest["phase_ledger"])
+        for phase in gate.PHASES:
+            path = destination / gate.STATE / "logs" / f"{phase}.telemetry.jsonl"
+            self.assertEqual([json.loads(line)["thermal"] for line in path.read_text().splitlines()],
+                             ["fair", "fair"])
 
     def test_missing_end_is_interrupted_not_resumable(self):
         gate.attempt_path(self.root, gate.PHASES[2], "end").unlink()
@@ -371,14 +383,18 @@ class PortableEvidenceTests(unittest.TestCase):
         put(self.root / gate.STATE / "logs" / f"{gate.PHASES[0]}.telemetry.jsonl", "{}\n")
         self.rejects()
 
-    def test_hot_thermal_sample_rejected_even_with_rebound_digest(self):
+    def test_unsupported_thermal_samples_rejected_even_with_rebound_digest(self):
         phase = gate.PHASES[0]
         path = self.root / gate.STATE / "logs" / f"{phase}.telemetry.jsonl"
         rows = [gate.json.loads(line) for line in path.read_text().splitlines()]
-        rows[0]["thermal"] = "serious"
-        put(path, b"".join(gate.canonical(row) for row in rows))
-        self.change_end(phase, lambda row: row["telemetry"].update(gate.descriptor(path)))
-        self.rejects()
+        plan_sha = gate.load(gate.attempt_path(self.root, phase, "start"))["plan_sha256"]
+        for state in ("serious", "critical", "unknown", ""):
+            with self.subTest(state=state):
+                rows[0]["thermal"] = state
+                put(path, b"".join(gate.canonical(row) for row in rows))
+                self.change_end(phase, lambda row: row["telemetry"].update(gate.descriptor(path)))
+                with self.assertRaisesRegex(gate.Refusal, "invalid power/thermal sample"):
+                    gate.verify_record(self.root, phase, plan_sha, {})
 
     def test_low_power_sample_rejected_even_with_rebound_digest(self):
         phase = gate.PHASES[0]

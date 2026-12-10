@@ -138,6 +138,24 @@ thermal_validate_state() {
   esac
 }
 
+# Fair is an expected sustained-load condition, not an inference failure.
+# Keep the raw sample; pressure that reduces performance still stops a
+# qualified measurement rather than silently changing its comparison envelope.
+thermal_require_workload_state() {
+  local phase=$1
+  case "$THERMAL_STATE" in
+    nominal|fair) ;;
+    serious|critical)
+      echo "workload phase $phase exceeded fair thermal state: $THERMAL_STATE" >&2
+      return 1
+      ;;
+    *)
+      echo "workload phase $phase observed invalid thermal state: ${THERMAL_STATE:-<empty>}" >&2
+      return 1
+      ;;
+  esac
+}
+
 thermal_prepare_probe() {
   local swiftc_bin=${HF2Q_THERMAL_SWIFTC_BIN:-/usr/bin/swiftc}
   local probe_source=${HF2Q_THERMAL_PROBE_SOURCE:-$_HF2Q_THERMAL_GUARD_DIR/macos_thermal_probe.swift}
@@ -270,7 +288,7 @@ thermal_sample() {
   THERMAL_SAMPLED_AT=$sampled_at
 }
 
-thermal_wait_for_nominal() {
+thermal_wait_for_workload_ready() {
   local log_file=$1
   local phase=$2
   local settle_seconds=$3
@@ -279,7 +297,7 @@ thermal_wait_for_nominal() {
   local contention_log=${6:-}
   local contention_owner_pid=${7:-}
   local deadline
-  local nominal_since
+  local ready_since
 
   for value in "$settle_seconds" "$timeout_seconds" "$sample_seconds"; do
     [[ "$value" =~ ^[0-9]+$ ]] || {
@@ -288,7 +306,7 @@ thermal_wait_for_nominal() {
     }
   done
   deadline=$((SECONDS + timeout_seconds))
-  nominal_since=-1
+  ready_since=-1
   : >"$log_file"
   if [[ -n "$contention_log" || -n "$contention_owner_pid" ]]; then
     [[ -n "$contention_log" && -n "$contention_owner_pid" ]] || {
@@ -305,26 +323,34 @@ thermal_wait_for_nominal() {
     else
       HOST_CONTENTION_STATE=quiet
     fi
-    if [[ "$THERMAL_STATE" == nominal \
-      && "$HOST_CONTENTION_STATE" == quiet ]]; then
-      if ((nominal_since < 0)); then
-        nominal_since=$SECONDS
-      fi
-      if ((SECONDS - nominal_since >= settle_seconds)); then
-        return 0
-      fi
-    else
-      nominal_since=-1
-    fi
+    case "$THERMAL_STATE" in
+      nominal|fair)
+        if [[ "$HOST_CONTENTION_STATE" == quiet ]]; then
+          if ((ready_since < 0)); then
+            ready_since=$SECONDS
+          fi
+          if ((SECONDS - ready_since >= settle_seconds)); then
+            return 0
+          fi
+        else
+          ready_since=-1
+        fi
+        ;;
+      serious|critical) ready_since=-1 ;;
+      *)
+        echo "workload settle observed invalid thermal state: ${THERMAL_STATE:-<empty>}" >&2
+        return 1
+        ;;
+    esac
     if ((SECONDS >= deadline)); then
-      echo "thermal state and host work did not remain calibrated for ${settle_seconds}s within ${timeout_seconds}s" >&2
+      echo "thermal state and host work did not remain workload-ready for ${settle_seconds}s within ${timeout_seconds}s" >&2
       return 1
     fi
     sleep "$sample_seconds"
   done
 }
 
-thermal_monitor_nominal() {
+thermal_monitor_fair_or_better() {
   local log_file=$1
   local phase=$2
   local stop_file=$3
@@ -344,10 +370,7 @@ thermal_monitor_nominal() {
         "$contention_owner_pid" "$THERMAL_SAMPLED_AT" || return 1
       host_contention_require_quiet "$phase" || return 1
     fi
-    if [[ "$THERMAL_STATE" != nominal ]]; then
-      echo "calibrated phase $phase observed non-nominal thermal state: $THERMAL_STATE" >&2
-      return 1
-    fi
+    thermal_require_workload_state "$phase" || return 1
     sleep "$sample_seconds"
   done
 }
@@ -372,41 +395,6 @@ thermal_read_process_state() {
   THERMAL_PROCESS_STATE=$state
 }
 
-thermal_monitor_nominal_while_pid() {
-  local log_file=$1
-  local phase=$2
-  local producer_pid=$3
-  local sample_seconds=$4
-  local contention_log=${5:-}
-  local contention_owner_pid=${6:-}
-
-  [[ "$producer_pid" =~ ^[1-9][0-9]*$ ]] || {
-    echo "thermal producer pid must be a positive integer" >&2
-    return 2
-  }
-  [[ "$sample_seconds" =~ ^[0-9]+$ ]] || {
-    echo "thermal sample interval must be a non-negative integer" >&2
-    return 2
-  }
-  while :; do
-    thermal_read_process_state "$producer_pid" || return 1
-    if [[ -z "$THERMAL_PROCESS_STATE" || "$THERMAL_PROCESS_STATE" == Z* ]]; then
-      return 0
-    fi
-    thermal_sample "$log_file" "$phase" || return 1
-    if [[ -n "$contention_log" ]]; then
-      [[ -n "$contention_owner_pid" ]] || return 2
-      host_contention_sample "$contention_log" "$phase" \
-        "$contention_owner_pid" "$THERMAL_SAMPLED_AT" || return 1
-      host_contention_require_quiet "$phase" || return 1
-    fi
-    if [[ "$THERMAL_STATE" != nominal ]]; then
-      echo "calibrated phase $phase observed non-nominal thermal state: $THERMAL_STATE" >&2
-      return 1
-    fi
-    sleep "$sample_seconds"
-  done
-}
 
 thermal_monitor_fair_or_better_while_pid() {
   local log_file=$1
@@ -436,17 +424,7 @@ thermal_monitor_fair_or_better_while_pid() {
         "$contention_owner_pid" "$THERMAL_SAMPLED_AT" || return 1
       host_contention_require_quiet "$phase" || return 1
     fi
-    case "$THERMAL_STATE" in
-      nominal|fair) ;;
-      serious|critical)
-        echo "calibrated phase $phase exceeded fair thermal state: $THERMAL_STATE" >&2
-        return 1
-        ;;
-      *)
-        echo "calibrated phase $phase observed invalid thermal state: $THERMAL_STATE" >&2
-        return 1
-        ;;
-    esac
+    thermal_require_workload_state "$phase" || return 1
     sleep "$sample_seconds"
   done
 }
@@ -464,7 +442,7 @@ thermal_prepare_cold_receipt_dir() {
   fi
 }
 
-thermal_monitor_nominal_until_cold_receipts() {
+thermal_monitor_fair_or_better_until_cold_receipts() {
   local log_file=$1
   local phase=$2
   local receipt_dir=$3
@@ -512,10 +490,7 @@ thermal_monitor_nominal_until_cold_receipts() {
         "$contention_owner_pid" "$THERMAL_SAMPLED_AT" || return 1
       host_contention_require_quiet "$phase" || return 1
     fi
-    if [[ "$THERMAL_STATE" != nominal ]]; then
-      echo "calibrated phase $phase observed non-nominal thermal state: $THERMAL_STATE" >&2
-      return 1
-    fi
+    thermal_require_workload_state "$phase" || return 1
     receipt_count=$(find "$receipt_dir" -maxdepth 1 -type f \
       -name 'agent-*.cold.json' -size +0c | wc -l | tr -d '[:space:]')
     [[ "$receipt_count" =~ ^[0-9]+$ ]] || {
@@ -540,10 +515,7 @@ thermal_monitor_nominal_until_cold_receipts() {
           "$contention_owner_pid" "$THERMAL_SAMPLED_AT" || return 1
         host_contention_require_quiet "$phase-end" || return 1
       fi
-      [[ "$THERMAL_STATE" == nominal ]] || {
-        echo "calibrated phase $phase ended in non-nominal thermal state: $THERMAL_STATE" >&2
-        return 1
-      }
+      thermal_require_workload_state "$phase-end" || return 1
       return 0
     fi
     if ((receipt_count > expected_receipts)); then
@@ -661,43 +633,6 @@ host_contention_validate_thermal_alignment() {
     <(awk -F '\t' 'NF == 5 { print $1 "\t" $3 }' "$contention_log")
 }
 
-thermal_validate_measurement_log() {
-  local log_file=$1
-  local maximum_gap_seconds=$2
-  local stats
-
-  [[ "$maximum_gap_seconds" =~ ^[0-9]+$ ]] || return 2
-  stats=$(awk -F '\t' -v maximum="$maximum_gap_seconds" '
-    BEGIN { invalid = 0; gaps = 0; non_nominal = 0 }
-    {
-      if (NF != 3 || $1 !~ /^[0-9]+$/) {
-        invalid++
-        next
-      }
-      samples++
-      if ($2 != "nominal") non_nominal++
-      if (samples == 1) first = $1
-      if (samples > 1 && ($1 < previous || $1 - previous > maximum)) gaps++
-      previous = $1
-      last = $1
-    }
-    END {
-      duration = samples > 0 ? last - first : -1
-      printf "%d\t%d\t%d\t%d\t%d\n", samples, duration,
-        non_nominal, gaps, invalid
-    }
-  ' "$log_file") || return 1
-  # These globals are the validator's output contract for release callers.
-  # shellcheck disable=SC2034
-  IFS=$'\t' read -r THERMAL_LOG_SAMPLES THERMAL_LOG_DURATION_SECONDS \
-    THERMAL_LOG_NON_NOMINAL_SAMPLES THERMAL_LOG_GAPS THERMAL_LOG_INVALID_ROWS \
-    <<<"$stats"
-  ((THERMAL_LOG_SAMPLES >= 2)) \
-    && ((THERMAL_LOG_DURATION_SECONDS > 0)) \
-    && ((THERMAL_LOG_NON_NOMINAL_SAMPLES == 0)) \
-    && ((THERMAL_LOG_GAPS == 0)) \
-    && ((THERMAL_LOG_INVALID_ROWS == 0))
-}
 
 thermal_validate_fair_or_better_measurement_log() {
   local log_file=$1
@@ -750,7 +685,7 @@ thermal_validate_settle_log() {
   [[ "$required_seconds" =~ ^[0-9]+$ ]] || return 2
   [[ "$maximum_gap_seconds" =~ ^[0-9]+$ ]] || return 2
   stats=$(awk -F '\t' -v maximum="$maximum_gap_seconds" '
-    BEGIN { invalid = 0; gaps = 0; nominal_since = -1 }
+    BEGIN { invalid = 0; gaps = 0; ready_since = -1; fair = 0; over_limit = 0 }
     {
       if (NF != 3 || $1 !~ /^[0-9]+$/ \
           || $2 !~ /^(nominal|fair|serious|critical)$/) {
@@ -760,22 +695,25 @@ thermal_validate_settle_log() {
       samples++
       if (samples > 1 && ($1 < previous || $1 - previous > maximum)) gaps++
       previous = $1
-      if ($2 != "nominal") {
-        non_nominal++
-        nominal_since = -1
-      } else if (nominal_since < 0) {
-        nominal_since = $1
+      if ($2 != "nominal") non_nominal++
+      if ($2 == "fair") fair++
+      if ($2 == "serious" || $2 == "critical") {
+        over_limit++
+        ready_since = -1
+      } else if (ready_since < 0) {
+        ready_since = $1
       }
       last = $1
     }
     END {
-      duration = nominal_since >= 0 ? last - nominal_since : -1
-      printf "%d\t%d\t%d\t%d\t%d\n", samples, duration,
-        non_nominal, gaps, invalid
+      duration = ready_since >= 0 ? last - ready_since : -1
+      printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\n", samples, duration,
+        non_nominal, fair, over_limit, gaps, invalid
     }
   ' "$log_file") || return 1
   IFS=$'\t' read -r THERMAL_LOG_SAMPLES THERMAL_LOG_DURATION_SECONDS \
-    THERMAL_LOG_NON_NOMINAL_SAMPLES THERMAL_LOG_GAPS THERMAL_LOG_INVALID_ROWS \
+    THERMAL_LOG_NON_NOMINAL_SAMPLES THERMAL_LOG_FAIR_SAMPLES \
+    THERMAL_LOG_OVER_LIMIT_SAMPLES THERMAL_LOG_GAPS THERMAL_LOG_INVALID_ROWS \
     <<<"$stats"
   ((THERMAL_LOG_SAMPLES > 0)) \
     && ((THERMAL_LOG_DURATION_SECONDS >= required_seconds)) \

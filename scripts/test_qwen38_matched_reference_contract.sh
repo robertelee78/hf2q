@@ -183,19 +183,37 @@ printf '%s\n' \
 expect_failure missing-reference-trial-acceptance \
   matched_reference_speculation_totals "$fixture_dir/speculation.jsonl" 3
 
-# Calibration accepts only aligned nominal/ac/quiet/full-power observations
-# with bounded gaps and explicit measurement boundary markers.
+# Calibration accepts aligned Nominal/Fair AC/quiet/full-power observations
+# with honest counters, bounded gaps, and explicit measurement boundaries.
 printf '%s\n' \
-  $'100\tnominal\tmeasurement-start' \
+  $'100\tfair\tmeasurement-start' \
   $'102\tnominal\tmeasurement' \
-  $'104\tnominal\tmeasurement-end' \
+  $'104\tfair\tmeasurement-end' \
   >"$fixture_dir/thermal-good.tsv"
 printf '%s\n' \
   $'100\tac\tquiet\tautomatic\t0\tmeasurement-start' \
   $'102\tac\tquiet\tautomatic\t0\tmeasurement' \
   $'104\tac\tquiet\tautomatic\t0\tmeasurement-end' \
   >"$fixture_dir/host-good.tsv"
-thermal_validate_measurement_log "$fixture_dir/thermal-good.tsv" 3
+thermal_validate_fair_or_better_measurement_log "$fixture_dir/thermal-good.tsv" 3
+[[ "$THERMAL_LOG_SAMPLES" == 3 && "$THERMAL_LOG_NON_NOMINAL_SAMPLES" == 2 \
+  && "$THERMAL_LOG_FAIR_SAMPLES" == 2 && "$THERMAL_LOG_OVER_LIMIT_SAMPLES" == 0 ]]
+for state in serious critical unknown; do
+  sed "s/fair/$state/g" "$fixture_dir/thermal-good.tsv" \
+    >"$fixture_dir/thermal-$state.tsv"
+  expect_failure "thermal-$state" thermal_validate_fair_or_better_measurement_log \
+    "$fixture_dir/thermal-$state.tsv" 3
+done
+for state in nominal fair; do
+  THERMAL_STATE=$state
+  thermal_require_workload_state measurement-start
+  thermal_require_workload_state measurement-end
+done
+for state in serious critical unknown ''; do
+  THERMAL_STATE=$state
+  expect_failure "workload-boundary-$state" thermal_require_workload_state \
+    measurement-start
+done
 matched_validate_host_observation_log "$fixture_dir/host-good.tsv" 3 4 3
 matched_validate_calibration_alignment \
   "$fixture_dir/thermal-good.tsv" "$fixture_dir/host-good.tsv"
@@ -217,7 +235,7 @@ expect_failure changing-power-mode matched_validate_host_observation_log \
   "$fixture_dir/host-mode-change.tsv" 3 4 3
 printf '%s\n' $'100\tnominal\tmeasurement-start' \
   $'104\tnominal\tmeasurement-end' >"$fixture_dir/thermal-gap.tsv"
-expect_failure thermal-sampling-gap thermal_validate_measurement_log \
+expect_failure thermal-sampling-gap thermal_validate_fair_or_better_measurement_log \
   "$fixture_dir/thermal-gap.tsv" 3
 printf '%s\n' $'100\tac\tquiet\tautomatic\t0\tmeasurement-start' \
   $'104\tac\tquiet\tautomatic\t0\tmeasurement-end' \
