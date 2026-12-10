@@ -400,7 +400,7 @@ fn inspect_split_bundle(
     if expected_repository.is_some_and(|expected| {
         receipt
             .as_ref()
-            .is_none_or(|receipt| receipt.source.repository_id != expected)
+            .is_none_or(|receipt| receipt.source.as_remote().is_none_or(|source| source.repository_id != expected))
     }) {
         return Ok(None);
     }
@@ -420,7 +420,9 @@ fn inspect_split_bundle(
         .context("split document filename is not UTF-8")?
         .to_owned();
     let (repository, revision) = receipt
-        .map(|receipt| (receipt.source.repository_id, receipt.source.revision))
+        .as_ref()
+        .and_then(|receipt| receipt.source.as_remote())
+        .map(|source| (source.repository_id.clone(), source.revision.clone()))
         .unwrap_or_else(|| ("?".into(), "?".into()));
     Ok(Some(LocalGgufArtifact {
         repository,
@@ -550,8 +552,11 @@ fn inspect_receipt(
             .context("receipt is not one stable bounded regular file")?;
     let receipt: ConversionReceipt =
         serde_json::from_slice(&bytes).context("invalid JSON/schema")?;
+    let Some(source) = receipt.source.as_remote() else {
+        return Ok(None);
+    };
     if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION
-        || expected_repository.is_some_and(|expected| expected != receipt.source.repository_id)
+        || expected_repository.is_some_and(|expected| expected != source.repository_id)
     {
         return Ok(None);
     }
@@ -606,8 +611,8 @@ fn inspect_receipt(
         ),
     };
     Ok(Some(LocalGgufArtifact {
-        repository: receipt.source.repository_id,
-        revision: receipt.source.revision.to_ascii_lowercase(),
+        repository: source.repository_id.clone(),
+        revision: source.revision.to_ascii_lowercase(),
         filename: artifact_name.to_owned(),
         root: root.to_path_buf(),
         path: canonical,
@@ -623,14 +628,16 @@ fn inspect_receipt(
 }
 
 pub(crate) fn validate_receipt_identity(receipt: &ConversionReceipt) -> Result<()> {
-    if receipt.source.repository_type != "model"
+    let source = receipt.source.as_remote()
+        .context("local source snapshots cannot authorize a Hugging Face checkpoint")?;
+    if source.repository_type != "model"
         || receipt.converter.package != "hf2q"
-        || !crate::serve::auto_pipeline::looks_like_hf_repo_id(&receipt.source.repository_id)
+        || !crate::serve::auto_pipeline::looks_like_hf_repo_id(&source.repository_id)
     {
         bail!("receipt is not an hf2q Hugging Face model-conversion receipt");
     }
-    if !is_hex(&receipt.source.revision, 40)
-        || !is_hex(&receipt.source.bundle_sha256, 64)
+    if !is_hex(&source.revision, 40)
+        || !is_hex(&source.bundle_sha256, 64)
         || !is_hex(&receipt.converter.git_commit, 40)
         || !is_hex(&receipt.output.sha256, 64)
     {

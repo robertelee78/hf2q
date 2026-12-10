@@ -127,9 +127,10 @@ impl LoadedImatrix {
             let info = gguf
                 .tensor_info(name)
                 .expect("name from tensor_names is valid");
-            let (n_per_row, n_mat) = shape_to_n_per_row_and_n_mat(&info.shape);
-            let acc = registry.register(stripped, n_per_row, n_mat)?;
+            let (n_per_row, n_mat) = checked_shape(&info.shape)?;
+            validate_f32_layout(info, n_per_row.checked_mul(n_mat).unwrap())?;
             let payload = read_f32_tensor(path, &gguf, info).map_err(ImatrixError::from)?;
+            let acc = registry.register(stripped, n_per_row, n_mat)?;
             if payload.len() != acc.values.len() {
                 return Err(ImatrixError::Parse {
                     detail: format!(
@@ -138,6 +139,11 @@ impl LoadedImatrix {
                         payload.len(),
                         acc.values.len(),
                     ),
+                });
+            }
+            if payload.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                return Err(ImatrixError::Parse {
+                    detail: format!("{source_path}: {name} contains nonfinite or negative weights"),
                 });
             }
             acc.values = payload;
@@ -189,6 +195,7 @@ impl LoadedImatrix {
                     ),
                 });
             }
+            validate_f32_layout(info, n_mat)?;
             let payload = read_f32_tensor(path, &gguf, info).map_err(ImatrixError::from)?;
             if payload.len() != n_mat {
                 return Err(ImatrixError::Parse {
@@ -197,6 +204,13 @@ impl LoadedImatrix {
                         payload.len(),
                         n_mat
                     ),
+                });
+            }
+            if payload.iter().any(|v| {
+                !v.is_finite() || *v < 0.0 || (*v as f64).round() >= i64::MAX as f64
+            }) {
+                return Err(ImatrixError::Parse {
+                    detail: format!("{source_path}: {name} contains invalid activation counts"),
                 });
             }
             // imatrix.cpp:820: lround(((const float *) counts->data)[j])
@@ -213,6 +227,11 @@ impl LoadedImatrix {
             }
         }
 
+        if registry.is_empty() {
+            return Err(ImatrixError::Parse {
+                detail: format!("{source_path}: empty imatrix registry"),
+            });
+        }
         Ok(LoadedImatrix {
             source_path,
             datasets,
@@ -253,6 +272,32 @@ fn shape_to_n_per_row_and_n_mat(shape: &[usize]) -> (usize, usize) {
     }
 }
 
+fn checked_shape(shape: &[usize]) -> Result<(usize, usize), ImatrixError> {
+    if shape.is_empty()
+        || shape.contains(&0)
+        || shape.iter().try_fold(1usize, |a, b| a.checked_mul(*b)).is_none()
+    {
+        return Err(ImatrixError::Parse {
+            detail: format!("invalid imatrix tensor shape {shape:?}"),
+        });
+    }
+    Ok(shape_to_n_per_row_and_n_mat(shape))
+}
+
+fn validate_f32_layout(
+    info: &mlx_native::gguf::TensorInfo,
+    elements: usize,
+) -> Result<(), ImatrixError> {
+    if info.ggml_type != mlx_native::ops::quantized_matmul_ggml::GgmlType::F32
+        || elements.checked_mul(4) != Some(info.byte_len)
+    {
+        return Err(ImatrixError::Parse {
+            detail: "imatrix payload must be F32 with an exact shape/byte length".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Extract a string array from the public mlx-native metadata value.
 /// Absence remains legal, but a present non-string element is malformed
 /// provenance and is rejected by the caller rather than silently discarded.
@@ -280,8 +325,15 @@ fn read_f32_tensor(
     use std::io::{Read, Seek, SeekFrom};
 
     let mut f = File::open(path)?;
-    let abs_offset = gguf.tensor_data_offset() + info.offset as u64;
+    let abs_offset = gguf.tensor_data_offset().checked_add(info.offset as u64)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "imatrix offset overflow"))?;
     f.seek(SeekFrom::Start(abs_offset))?;
+    let file_len = f.metadata()?.len();
+    if abs_offset.checked_add(info.byte_len as u64).is_none_or(|end| end > file_len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof, "imatrix payload exceeds file length",
+        ));
+    }
     let mut buf = vec![0u8; info.byte_len];
     f.read_exact(&mut buf)?;
     // f32 LE
@@ -300,6 +352,74 @@ mod tests {
     use super::super::gguf_writer::write_imatrix;
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn rejects_invalid_shapes_before_allocating() {
+        for shape in [&[][..], &[0][..], &[1, 0][..], &[usize::MAX, 2][..]] {
+            assert!(checked_shape(shape).is_err());
+        }
+        assert_eq!(checked_shape(&[3, 4]).unwrap(), (4, 3));
+    }
+
+    #[test]
+    fn loader_rejects_invalid_weights_counts_and_empty_registry() {
+        for value in [f32::NAN, f32::INFINITY, -1.0] {
+            let mut registry = AccumulatorRegistry::new();
+            let acc = registry.register("weight", 1, 1).unwrap();
+            acc.values[0] = value;
+            acc.counts[0] = 1;
+            let bytes = write_imatrix(Cursor::new(Vec::new()), &registry, &[], 1, 512)
+                .unwrap().into_inner();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            assert!(LoadedImatrix::load_from_path(file.path()).is_err());
+        }
+        for count in [-1, i64::MAX] {
+            let mut registry = AccumulatorRegistry::new();
+            let acc = registry.register("weight", 1, 1).unwrap();
+            acc.values[0] = 1.0;
+            acc.counts[0] = count;
+            let bytes = write_imatrix(Cursor::new(Vec::new()), &registry, &[], 1, 512)
+                .unwrap().into_inner();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            assert!(LoadedImatrix::load_from_path(file.path()).is_err());
+        }
+        let bytes = write_imatrix(Cursor::new(Vec::new()), &AccumulatorRegistry::new(), &[], 1, 512)
+            .unwrap().into_inner();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(LoadedImatrix::load_from_path(file.path()).is_err());
+    }
+    #[test]
+    fn loader_checks_raw_count_finiteness_and_range_before_integer_cast() {
+        let mut registry = AccumulatorRegistry::new();
+        let acc = registry.register("weight", 1, 1).unwrap();
+        acc.values[0] = 2.0;
+        acc.counts[0] = 1;
+        let bytes = write_imatrix(Cursor::new(Vec::new()), &registry, &[], 1, 512)
+            .unwrap().into_inner();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &bytes).unwrap();
+        let gguf = GgufFile::open(file.path()).unwrap();
+        let offset = (gguf.tensor_data_offset() + gguf.tensor_info("weight.counts").unwrap().offset) as usize;
+        drop(gguf);
+        for value in [f32::NAN, f32::INFINITY, -0.25, i64::MAX as f32] {
+            let mut malformed = bytes.clone();
+            malformed[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(file.path(), malformed).unwrap();
+            assert!(LoadedImatrix::load_from_path(file.path()).is_err());
+        }
+        // Generic imports retain reference rounding and legal unrouted experts.
+        for (value, expected) in [(1.5f32, 2), (0.0, 0)] {
+            let mut admitted = bytes.clone();
+            admitted[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(file.path(), admitted).unwrap();
+            let loaded = LoadedImatrix::load_from_path(file.path()).unwrap();
+            assert_eq!(loaded.accumulator("weight").unwrap().counts, [expected]);
+        }
+    }
+
 
     #[test]
     fn dataset_metadata_accepts_only_string_arrays() {

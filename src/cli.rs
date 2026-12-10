@@ -545,14 +545,12 @@ pub struct ConvertCliArgs {
     )]
     pub dry_run: bool,
 
-    /// Pre-computed imatrix file (`.imatrix.gguf`). Required for I-tier
-    /// APEX variants (`apex-i-quality`, `apex-i-balanced`, `apex-i-compact`)
-    /// per ADR-033 §Pi. Mutually exclusive with `--imatrix-corpus`.
-    ///
-    /// For supported architectures, `--imatrix-corpus cdv3` is the
-    /// recommended alternative. It drives hf2q's own forward-pass-based
-    /// generator (ADR-033 §Pi Phase B). A pre-computed file remains useful
-    /// for architectures that are not yet wired for in-tree generation.
+    /// Explicit pre-computed imatrix for standard or APEX quantization.
+    /// Required for I-tier APEX; mutually exclusive with --imatrix-corpus.
+    /// DeepSeek-V4.1 accepts only the B2-pinned Unsloth file and verifies its
+    /// exact bytes before use. Its origin, datasets and calibration mapping
+    /// are recorded in GGUF metadata and the local/remote conversion receipt.
+    /// No neighboring file is discovered or selected automatically.
     #[arg(long, conflicts_with = "imatrix_corpus")]
     pub imatrix: Option<PathBuf>,
 

@@ -58,6 +58,9 @@ pub(crate) use raw_mxfp4::RawMxfp4ExpertEvidence;
 mod engram;
 pub(crate) use engram::EngramTableEvidence;
 mod split;
+mod imatrix_binding;
+pub(crate) use imatrix_binding::ImatrixRowSegment;
+use imatrix_binding::BoundImatrixSegment;
 pub use split::{PreparedSplitWrite, SplitMemberPlan, SplitPlanError};
 use split::Storage;
 
@@ -380,6 +383,7 @@ pub struct ConvertOrchestrator {
     /// at `StreamingWriter::stream_tensor`. Built once at convert init by
     /// `with_imatrix`.
     imatrix: Option<crate::quantize::imatrix::ImatrixData>,
+    imatrix_segments: Vec<BoundImatrixSegment>,
 }
 
 impl ConvertOrchestrator {
@@ -400,6 +404,7 @@ impl ConvertOrchestrator {
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
+            imatrix_segments: Vec::new(),
         }
     }
 
@@ -429,6 +434,7 @@ impl ConvertOrchestrator {
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
+            imatrix_segments: Vec::new(),
         }
     }
 
@@ -451,6 +457,7 @@ impl ConvertOrchestrator {
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
+            imatrix_segments: Vec::new(),
         }
     }
 
@@ -579,6 +586,7 @@ impl ConvertOrchestrator {
         }
 
         let mut qs = QsState::new(self.ftype, self.arch, LlmType::Other, self.hparams);
+        qs.has_imatrix = self.imatrix.is_some();
         qs.n_attention_wv = n_attention_wv;
         qs.n_ffn_down = self.hparams.n_layer as i32;
         qs.n_ffn_gate = self.hparams.n_layer as i32;
@@ -1005,6 +1013,7 @@ impl ConvertOrchestrator {
             metadata,
             planned,
             imatrix,
+            imatrix_segments,
             ..
         } = self;
 
@@ -1032,6 +1041,7 @@ impl ConvertOrchestrator {
             active_chunks: None,
             completed_tensor_evidence: capture_evidence.then(Vec::new),
             imatrix,
+            imatrix_segments,
             coverage_quantized: 0,
             coverage_with_imatrix: 0,
             coverage_missing: Vec::new(),
@@ -1055,6 +1065,7 @@ pub struct StreamingWriter<W: Write + Seek> {
     /// weighting at `quantizer.quantize`. Looked up per tensor by name in
     /// `tensor_imatrix`. None for non-i-tier convert runs.
     imatrix: Option<crate::quantize::imatrix::ImatrixData>,
+    imatrix_segments: Vec<BoundImatrixSegment>,
     /// ADR-033 §P4b coverage tracker — accumulated across `stream_tensor`
     /// calls when an imatrix is attached. Emitted at `finalize` so the
     /// operator can audit how completely the imatrix covered the
@@ -1290,7 +1301,7 @@ impl<W: Write + Seek> StreamingWriter<W> {
         self.writer.begin_tensor_payload(tensor_idx, &self.planned)?;
         if quantized {
             self.coverage_quantized += 1;
-            if imatrix.is_some() {
+            if imatrix.is_some() || self.imatrix_segments.iter().any(|s| s.tensor_idx == tensor_idx) {
                 self.coverage_with_imatrix += 1;
             } else if self.imatrix.is_some() {
                 self.coverage_missing.push(p.name.clone());
@@ -1373,8 +1384,8 @@ impl<W: Write + Seek> StreamingWriter<W> {
             )));
         }
 
-        let (payload, f16_roundtrip) = encode_planned_tensor_payload(
-            p, data, active.total_elements, active.imatrix.as_deref(),
+        let (payload, f16_roundtrip) = self.encode_imatrix_chunk(
+            tensor_idx, data, active.total_elements, active.imatrix.as_deref(),
         )?;
 
         let input_f32_bytes = data

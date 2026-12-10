@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 
 use super::*;
 use crate::convert::receipt::{
-    ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt, PeakChunkBoundReceipt, SourceReceipt,
+    ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt, PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt,
 };
 use crate::core::split_artifact::{text_set_identity, SplitTextSetRecord, MANIFEST_KIND};
 
@@ -297,24 +297,14 @@ fn recovery_resumes_after_a_recorded_file_has_already_been_removed() {
     assert!(!root.exists());
 }
 
-#[test]
-fn canonical_conversion_receipt_binds_manifest_without_hash_cycle() {
+fn assert_canonical_receipt_publication(source: SourceReceipt) {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("model.hf2q.json");
     let workspace = GenerationWorkspace::create(&output).unwrap();
     let (manifest, members) = prepare(&workspace, 2);
     let receipt = ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
-            original_reference: "test/source".into(),
-            repository_id: "test/source".into(),
-            repository_type: "model".into(),
-            canonical_url: "https://huggingface.co/test/source".into(),
-            revision: "test".into(),
-            filename: None,
-            bundle_sha256: "1".repeat(64),
-            files: Vec::new(),
-        },
+        source: source.clone(),
         converter: ConverterReceipt {
             package: "hf2q".into(),
             version: "test".into(),
@@ -333,6 +323,7 @@ fn canonical_conversion_receipt_binds_manifest_without_hash_cycle() {
         excluded_dspark: ExcludedDsparkReceipt::default(),
         excluded_vision: ExcludedDsparkReceipt::default(),
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
+        imatrix: None,
     };
     fs::write(
         workspace
@@ -352,6 +343,10 @@ fn canonical_conversion_receipt_binds_manifest_without_hash_cycle() {
         resolved.conversion_receipt_path(),
         published.conversion_receipt_path()
     );
+    let persisted: ConversionReceipt = serde_json::from_slice(
+        &fs::read(resolved.conversion_receipt_path().unwrap()).unwrap(),
+    ).unwrap();
+    assert_eq!(persisted.source, source);
     let publication: SplitBundlePublication =
         serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
     assert!(publication.conversion_receipt.is_some());
@@ -359,6 +354,26 @@ fn canonical_conversion_receipt_binds_manifest_without_hash_cycle() {
         .manifest()
         .files()
         .any(|file| file.name == SPLIT_CONVERSION_RECEIPT_FILE));
+}
+
+#[test]
+fn canonical_conversion_receipt_binds_manifest_without_hash_cycle() {
+    assert_canonical_receipt_publication(SourceReceipt::Remote(RemoteSourceReceipt {
+        original_reference: "test/source".into(),
+        repository_id: "test/source".into(),
+        repository_type: "model".into(),
+        canonical_url: "https://huggingface.co/test/source".into(),
+        revision: "test".into(),
+        filename: None,
+        bundle_sha256: "1".repeat(64),
+        files: Vec::new(),
+    }));
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("config.json"), b"{}").unwrap();
+    fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    assert_canonical_receipt_publication(
+        SourceReceipt::from_local_directory(source.path()).unwrap(),
+    );
 }
 
 #[test]

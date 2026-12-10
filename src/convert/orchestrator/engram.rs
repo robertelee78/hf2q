@@ -181,14 +181,10 @@ impl<W: Write + Seek> StreamingWriter<W> {
                     }
                     values.push(value);
                 }
-                let planned = &self.planned[tensor_idx];
                 // Release the preceding payload before encoding the next chunk.
                 drop(std::mem::take(&mut interleaved));
-                let (encoded, roundtrip) = encode_planned_tensor_payload(
-                    planned,
-                    &values,
-                    first + row_offset * width,
-                    None,
+                let (encoded, roundtrip) = self.encode_imatrix_chunk(
+                    tensor_idx, &values, first + row_offset * width, None,
                 )?;
                 debug_assert!(roundtrip.is_none());
                 interleaved = encoded;

@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 mod mxfp4_tests;
 #[path = "deepseek41_engram_tests.rs"]
 mod engram_tests;
+#[path = "deepseek41_imatrix_tests.rs"]
+mod imatrix_tests;
 #[path = "deepseek41_split_test_support.rs"]
 mod split_test_support;
 use split_test_support::{canonical_receipt, open_split};

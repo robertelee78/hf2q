@@ -45,6 +45,7 @@ pub mod error;
 pub mod forward;
 pub mod gguf_loader;
 pub mod gguf_writer;
+pub(crate) mod third_party;
 
 pub use accumulator::{Accumulator, AccumulatorRegistry};
 pub use corpus::{CorpusBytes, CorpusSource, BAKED_CORPUS_NAMES};

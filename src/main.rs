@@ -1391,8 +1391,11 @@ fn verified_conversion_snapshot_matches(
         return Ok(None);
     };
     let receipt = &snapshot.receipt;
-    Ok((receipt.source.repository_id == repository
-        && receipt.source.revision.eq_ignore_ascii_case(revision)
+    let Some(source) = receipt.source.as_remote() else {
+        return Ok(None);
+    };
+    Ok((source.repository_id == repository
+        && source.revision.eq_ignore_ascii_case(revision)
         && receipt.quant_selector.eq_ignore_ascii_case(quant_name))
     .then_some(snapshot))
 }
@@ -1664,8 +1667,13 @@ fn existing_conversion_mode_complete(
         None => return Ok(false),
     };
     let projector_receipt = &projector_snapshot.receipt;
-    if projector_receipt.source.repository_id != text_receipt.source.repository_id
-        || projector_receipt.source.revision != text_receipt.source.revision
+    let (Some(projector_source), Some(text_source)) = (
+        projector_receipt.source.as_remote(), text_receipt.source.as_remote(),
+    ) else {
+        return Ok(false);
+    };
+    if projector_source.repository_id != text_source.repository_id
+        || projector_source.revision != text_source.revision
         || !projector_receipt
             .quant_selector
             .eq_ignore_ascii_case("f16-mmproj")
@@ -1701,6 +1709,7 @@ fn read_verified_conversion_snapshot(
     let receipt: ConversionReceipt = serde_json::from_slice(&receipt_bytes)?;
     if receipt.schema_version != CONVERSION_RECEIPT_SCHEMA_VERSION
         || receipt.converter.package != "hf2q"
+        || receipt.source.as_remote().is_none()
     {
         return Ok(None);
     }
@@ -2429,7 +2438,7 @@ mod tests {
     fn convert_noop_requires_a_digest_verified_hf2q_receipt() {
         use crate::convert::receipt::{
             receipt_path, ConversionReceipt, ConverterReceipt, ExcludedDsparkReceipt,
-            OutputReceipt, PeakChunkBoundReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
+            OutputReceipt, PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -2439,7 +2448,7 @@ mod tests {
         let revision = "a".repeat(40);
         let receipt = ConversionReceipt {
             schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-            source: SourceReceipt {
+            source: SourceReceipt::Remote(RemoteSourceReceipt {
                 original_reference: "owner/model".into(),
                 repository_id: "owner/model".into(),
                 repository_type: "model".into(),
@@ -2448,7 +2457,7 @@ mod tests {
                 filename: None,
                 bundle_sha256: "b".repeat(64),
                 files: Vec::new(),
-            },
+            }),
             converter: ConverterReceipt {
                 package: "hf2q".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -2466,6 +2475,7 @@ mod tests {
             },
             excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
             peak_chunk_bound: PeakChunkBoundReceipt::default(),
+            imatrix: None,
         };
         std::fs::write(receipt_path(&output), serde_json::to_vec(&receipt).unwrap()).unwrap();
         reset_verified_conversion_hash_paths();
@@ -2486,7 +2496,7 @@ mod tests {
     fn concurrent_remote_convert_waiter_reuses_winner_without_entering_conversion() {
         use crate::convert::receipt::{
             receipt_path, ConversionReceipt, ConverterReceipt, ExcludedDsparkReceipt,
-            OutputReceipt, PeakChunkBoundReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
+            OutputReceipt, PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{mpsc, Arc};
@@ -2495,7 +2505,7 @@ mod tests {
             std::fs::write(output, b"winner-native-conversion").unwrap();
             let receipt = ConversionReceipt {
                 schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-                source: SourceReceipt {
+                source: SourceReceipt::Remote(RemoteSourceReceipt {
                     original_reference: "owner/model".into(),
                     repository_id: "owner/model".into(),
                     repository_type: "model".into(),
@@ -2504,7 +2514,7 @@ mod tests {
                     filename: None,
                     bundle_sha256: "b".repeat(64),
                     files: Vec::new(),
-                },
+                }),
                 converter: ConverterReceipt {
                     package: "hf2q".into(),
                     version: env!("CARGO_PKG_VERSION").into(),
@@ -2522,6 +2532,7 @@ mod tests {
                 },
                 excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
                 peak_chunk_bound: PeakChunkBoundReceipt::default(),
+                imatrix: None,
             };
             std::fs::write(receipt_path(output), serde_json::to_vec(&receipt).unwrap()).unwrap();
         }
@@ -2841,5 +2852,33 @@ mod tests {
             Cli::try_parse_from(["hf2q", "generate", "--model", "/m.gguf", "--prompt", "x"])
                 .unwrap();
         assert_eq!(default_log_filter(&generate.command), "hf2q=warn");
+    }
+}
+
+#[cfg(test)]
+mod canonical_local_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn remote_conversion_reuse_ignores_honest_local_receipt_identity() {
+        use crate::convert::receipt::{
+            prepare_success_receipt_with_source_at, promote_success_receipt, receipt_path,
+            PeakChunkBoundReceipt, SourceReceipt,
+        };
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("config.json"), b"{}").unwrap();
+        std::fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let artifact = output.path().join("model.gguf");
+        std::fs::write(&artifact, b"GGUFfixture").unwrap();
+        let prepared = prepare_success_receipt_with_source_at(
+            &artifact, &artifact, &receipt_path(&artifact),
+            SourceReceipt::from_local_directory(source.path()).unwrap(),
+            &"c".repeat(40), "q4_k_m", 0, 0, PeakChunkBoundReceipt::default(), None, None,
+        ).unwrap();
+        promote_success_receipt(prepared, false).unwrap();
+        assert!(!verified_conversion_identity_matches(
+            &artifact, "owner/model", &"a".repeat(40), "q4_k_m",
+        ).unwrap());
     }
 }

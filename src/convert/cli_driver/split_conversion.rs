@@ -172,6 +172,8 @@ impl SplitContext {
         excluded_dspark_count: usize,
         excluded_vision_count: usize,
         emit_summary: bool,
+        conversion_source: Option<&SourceReceipt>,
+        imatrix_receipt: Option<&crate::quantize::imatrix::third_party::ImatrixInputReceipt>,
     ) -> Result<ConvertRunOutcome, ConvertError> {
         let prepared = orchestrator.prepare_split_write("model", MAX_MEMBER_BYTES)?;
         let planned_output_bytes = prepared
@@ -366,6 +368,7 @@ impl SplitContext {
             evidence.push(member.record().clone());
             members.push(member);
         }
+        conversion_source.map(|source| source.verify_local_directory(&args.hf_dir)).transpose()?;
         let manifest = workspace
             .prepare_manifest(SplitBundleManifest {
                 schema_version: 1,
@@ -382,26 +385,18 @@ impl SplitContext {
                 evidence,
             })
             .map_err(error)?;
-        let conversion_receipt = args
-            .remote_source
-            .as_ref()
-            .map(|remote| -> Result<_, ConvertError> {
+        let conversion_receipt = conversion_source
+            .map(|source| -> Result<_, ConvertError> {
                 let stage_manifest = workspace.staged_path(SPLIT_MANIFEST_FILE).map_err(error)?;
                 let final_manifest = workspace.final_path(SPLIT_MANIFEST_FILE).map_err(error)?;
                 let stage_receipt = workspace
                     .staged_path(SPLIT_CONVERSION_RECEIPT_FILE)
                     .map_err(error)?;
-                let prepared = crate::convert::receipt::prepare_success_receipt_at(
-                    &stage_manifest,
-                    &final_manifest,
-                    &stage_receipt,
-                    remote,
-                    &require_converter_git_commit()?,
-                    &args.selector.receipt_name(),
-                    excluded_dspark_count,
-                    excluded_vision_count,
-                    peak_chunk_bound,
-                    Some(manifest.sealed_output()),
+                let prepared = crate::convert::receipt::prepare_success_receipt_with_source_at(
+                    &stage_manifest, &final_manifest, &stage_receipt, source.clone(),
+                    &require_converter_git_commit()?, &args.selector.receipt_name(),
+                    excluded_dspark_count, excluded_vision_count, peak_chunk_bound,
+                    Some(manifest.sealed_output()), imatrix_receipt.cloned(),
                 )?;
                 stage_success_receipt(prepared, &stage_receipt)?;
                 workspace

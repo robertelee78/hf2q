@@ -44,7 +44,7 @@ use crate::convert::quant_selector::{approximate_for_apex, QuantSelector};
 use crate::convert::receipt::{
     clear_stale_receipt, prepare_success_receipt, promote_success_receipt,
     require_converter_git_commit, stage_success_receipt, PeakChunkBoundReceipt, ReceiptError,
-    RemoteConversionSource,
+    RemoteConversionSource, SourceReceipt,
 };
 use crate::convert::source_reader::{SourceError, TensorMeta};
 use crate::convert::tensor_lineage::{
@@ -102,6 +102,7 @@ mod split_transaction;
 mod split_conversion;
 mod dspark;
 mod streaming;
+mod imatrix_input;
 
 // ============================================================================
 // Public API
@@ -641,6 +642,35 @@ fn run_convert_internal(
     pair_binding: PairBinding<'_>,
     emit_dry_run_summary: bool,
 ) -> Result<ConvertRunOutcome, ConvertError> {
+    run_convert_internal_with_imatrix_loader(
+        args, evidence_request, pair_binding, emit_dry_run_summary,
+        crate::quantize::imatrix::third_party::load,
+    )
+}
+
+fn run_convert_internal_with_imatrix_loader(
+    args: ConvertArgs,
+    evidence_request: Option<StoredEvidenceRequest>,
+    pair_binding: PairBinding<'_>,
+    emit_dry_run_summary: bool,
+    locked_loader: impl FnOnce(&Path) -> Result<
+        (crate::quantize::imatrix::ImatrixData,
+         crate::quantize::imatrix::third_party::ImatrixInputReceipt),
+        crate::quantize::imatrix::ImatrixError,
+    >,
+) -> Result<ConvertRunOutcome, ConvertError> {
+    if matches!(args.mode, ConvertMode::ProjectorOnly)
+        && (args.imatrix.is_some() || args.imatrix_corpus.is_some())
+    {
+        return Err(crate::quantize::imatrix::ImatrixError::Parse {
+            detail: "imatrix calibration applies to text conversion, not --mmproj".into(),
+        }.into());
+    }
+    let conversion_source = match args.remote_source.as_ref() {
+        Some(remote) => Some(SourceReceipt::from_remote(remote)),
+        None if args.imatrix.is_some() => Some(SourceReceipt::from_local_directory(&args.hf_dir)?),
+        None => None,
+    };
     if matches!(args.mode, ConvertMode::ProjectorOnly) {
         let config: serde_json::Value = serde_json::from_slice(
             &std::fs::read(args.hf_dir.join("config.json"))?,
@@ -691,6 +721,7 @@ fn run_convert_internal(
             ),
         });
     }
+    let (imatrix_data, mut imatrix_receipt) = imatrix_input::resolve(&args, detected_arch, locked_loader)?;
     let split_context = if detected_arch == ArchName::Deepseek41 {
         Some(split_conversion::SplitContext::prepare(&args, &src, pair_binding)?)
     } else {
@@ -909,31 +940,7 @@ fn run_convert_internal(
             let n_layers = config_n_layers(config).ok_or(ConvertError::ApexMissingLayerCount)?;
             let n_expert = hparams.n_expert;
 
-            // ADR-033 §Pi: resolve the imatrix surface. Two paths:
-            //   - `--imatrix <path>`: loads a pre-computed
-            //     `.imatrix.gguf` (Phase A; useful when the target
-            //     arch isn't yet wired for in-tree generation, or
-            //     when re-using a stock `llama-imatrix` output).
-            //   - `--imatrix-corpus <name>`: drives Stage 3c's
-            //     in-tree `compute_imatrix` (Gemma 4 only at
-            //     Stage 3.0; other arches surface
-            //     `UnsupportedArchForDriver`).
-            //
-            // The policy constructor choice depends on whether imatrix data
-            // is present:
-            //   - tier is I-tier + imatrix data present → new_with_imatrix
-            //   - tier is I-tier + no imatrix data → typed reject (the §Pi
-            //     no-silent-fallback rule).
-            //   - tier is non-I → new (imatrix data, if present, is still
-            //     respected; it's optional for non-I tiers).
-            let imatrix_data = resolve_imatrix_input(
-                tier,
-                args.imatrix.as_deref(),
-                args.imatrix_corpus.as_deref(),
-                &args.hf_dir,
-                arch,
-                args.imatrix_n_ctx.unwrap_or(512),
-            )?;
+            // One explicit calibration input drives policy and encoding.
 
             let mut apex_policy = if imatrix_data.is_some() {
                 ApexPolicy::new_with_imatrix(*tier, arch, n_layers, n_expert)?
@@ -941,31 +948,9 @@ fn run_convert_internal(
                 ApexPolicy::new(*tier, arch, n_layers, n_expert)?
             };
 
-            // Side-effect: write the imatrix used by this run to disk if
-            // requested. Idempotent for the loaded-from-file case (round-trip
-            // re-emits the same bytes).
-            if let (Some(out_path), Some(data)) = (&args.imatrix_out, imatrix_data.as_ref()) {
-                let label = data
-                    .loaded
-                    .datasets
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "user-file".to_string());
-                data.write_gguf(out_path, &[label])?;
-                eprintln!(
-                    "[hf2q imatrix] wrote {} ({} tensor pairs)",
-                    out_path.display(),
-                    data.tensor_pair_count()
-                );
+            if tier.requires_imatrix() && imatrix_data.is_none() {
+                return Err(ConvertError::ImatrixRequiredForITier { tier: tier.cli_name() });
             }
-            // ADR-033 §P4b wiring (SHIPPED 2026-05-22): the loaded imatrix
-            // is threaded through to `quantizer.quantize(..., Some(imatrix))`
-            // via the orchestrator's `with_imatrix` setter. Pre-P4b, this
-            // line read `let _ = imatrix_data;` (silently dropped), so
-            // apex-i-quality produced byte-identical output to apex-quality.
-            // See `[[project-adr033-p4b-unimplemented-2026-05-22]]` for the
-            // empirical SHA256 A/B that surfaced the gap.
-            let imatrix_for_orch = imatrix_data;
 
             // ADR-033 §9 — per-model APEX config override.
             //
@@ -994,14 +979,14 @@ fn run_convert_internal(
                 }
             }
             let ftype = approximate_for_apex(*tier);
-            let orch = ConvertOrchestrator::new_with_apex(ftype, arch, hparams, apex_policy)
-                .with_imatrix(imatrix_for_orch);
+            let orch = ConvertOrchestrator::new_with_apex(ftype, arch, hparams, apex_policy);
             (orch, ftype)
         }
         QuantSelector::ApexCustom(path) => {
             return Err(ConvertError::ApexCustomOutOfScope { path: path.clone() });
         }
     };
+    orch = orch.with_imatrix(imatrix_data);
 
     // ----- 4. Emit metadata (orchestrator buffers it for begin_write) ----
     // Read README.md YAML frontmatter (HF model card) up-front so the
@@ -1207,10 +1192,14 @@ fn run_convert_internal(
     // payload bytes.
     let plan_entries: Vec<PlanEntry> = plan.steps.iter().map(|s| s.plan_entry()).collect();
     orch.plan_tensors(plan_entries)?;
+    if let Some(receipt) = imatrix_receipt.as_mut() {
+        imatrix_input::bind(&mut orch, &plan, &src, receipt)?;
+    }
     if let Some(context) = split_context {
         return context.finish(
             &args, orch, &src, &plan, &synthesized,
             excluded_dspark_count, excluded_vision_count, emit_dry_run_summary,
+            conversion_source.as_ref(), imatrix_receipt.as_ref(),
         );
     }
 
@@ -1259,10 +1248,7 @@ fn run_convert_internal(
     let converter_git_commit = if let Some(request) = evidence_request.as_ref() {
         Some(request.converter_git_commit.clone())
     } else {
-        args.remote_source
-            .as_ref()
-            .map(|_| require_converter_git_commit())
-            .transpose()?
+        conversion_source.as_ref().map(|_| require_converter_git_commit()).transpose()?
     };
 
     // 5b. Begin writing — header + KVs + tensor-info reservations. The
@@ -1383,26 +1369,17 @@ fn run_convert_internal(
         )))?;
         (Some(prepared), Some(sealed))
     };
-    let prepared_receipt = args
-        .remote_source
+    let prepared_receipt = conversion_source
         .as_ref()
         .zip(converter_git_commit.as_deref())
-        .map(|(remote, commit)| {
-            let quant_selector = if matches!(args.mode, ConvertMode::ProjectorOnly) {
-                "f16-mmproj".to_owned()
-            } else {
-                args.selector.receipt_name()
-            };
-            prepare_success_receipt(
-                temporary_output.path(),
-                &args.output,
-                remote,
-                commit,
-                &quant_selector,
-                excluded_dspark_count,
-                excluded_vision_count,
-                peak_chunk_bound,
-                sealed_raw_output.as_ref(),
+        .map(|(source, commit)| {
+            source.verify_local_directory(&args.hf_dir)?;
+            crate::convert::receipt::prepare_success_receipt_with_source_at(
+                temporary_output.path(), &args.output,
+                &crate::convert::receipt::receipt_path(&args.output),
+                source.clone(), commit, &args.selector.receipt_name(),
+                excluded_dspark_count, excluded_vision_count, peak_chunk_bound,
+                sealed_raw_output.as_ref(), imatrix_receipt.clone(),
             )
         })
         .transpose()?;
@@ -1637,10 +1614,26 @@ fn resolve_imatrix_input(
     arch: crate::quantize::ggml_quants::ArchName,
     n_ctx: u32,
 ) -> Result<Option<crate::quantize::imatrix::ImatrixData>, ConvertError> {
+
+    let data = resolve_optional_imatrix_input(
+        imatrix_path, imatrix_corpus, hf_dir, arch, n_ctx,
+    )?;
+    if data.is_none() && tier.requires_imatrix() {
+        return Err(ConvertError::ImatrixRequiredForITier { tier: tier.cli_name() });
+    }
+    Ok(data)
+}
+
+fn resolve_optional_imatrix_input(
+    imatrix_path: Option<&Path>,
+    imatrix_corpus: Option<&str>,
+    hf_dir: &Path,
+    arch: ArchName,
+    n_ctx: u32,
+) -> Result<Option<crate::quantize::imatrix::ImatrixData>, ConvertError> {
     use crate::quantize::imatrix::{
         compute_imatrix, ComputeImatrixParams, CorpusBytes, CorpusSource, ImatrixData,
     };
-
     if let Some(path) = imatrix_path {
         let data = ImatrixData::load_from_path(path)?;
         eprintln!(
@@ -1693,11 +1686,6 @@ fn resolve_imatrix_input(
             data.loaded.chunk_size,
         );
         return Ok(Some(data));
-    }
-    if tier.requires_imatrix() {
-        return Err(ConvertError::ImatrixRequiredForITier {
-            tier: tier.cli_name(),
-        });
     }
     Ok(None)
 }
@@ -4462,7 +4450,7 @@ mod tests {
         let receipt_path = crate::convert::receipt::receipt_path(&output);
         let receipt: crate::convert::receipt::ConversionReceipt =
             serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
-        assert_eq!(receipt.source.revision, "a".repeat(40));
+        assert_eq!(receipt.source.as_remote().unwrap().revision, "a".repeat(40));
         assert_eq!(receipt.quant_selector, "q2_k_s");
         assert_eq!(receipt.output.size, bytes.len() as u64);
     }

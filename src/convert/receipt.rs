@@ -1,4 +1,4 @@
-//! Exact-input provenance and atomic success receipts for remote conversion.
+//! Exact-input provenance and atomic success receipts for conversion.
 
 use std::fs;
 use std::io::Write;
@@ -11,6 +11,8 @@ use crate::core::provenance::source_shard::{compute_source_bundle_sha256, Source
 use crate::core::sha256::compute_file_sha256;
 use crate::input::hf_reference::ResolvedHfModelReference;
 use crate::input::integrity::VerifiedSourceManifest;
+use crate::core::bounded_file::StableRegularFile;
+use crate::quantize::imatrix::third_party::ImatrixInputReceipt;
 
 pub const CONVERSION_RECEIPT_SCHEMA_VERSION: u32 = 3;
 
@@ -81,9 +83,11 @@ pub enum ReceiptError {
     #[error("conversion receipt destination must differ from the artifact output")]
     InvalidDestination,
     #[error(
-        "remote conversion requires an exact 40-hex converter commit; use the crates.io package or rebuild hf2q with GIT_COMMIT_SHA set"
+        "conversion receipts require an exact 40-hex converter commit; use the crates.io package or rebuild hf2q with GIT_COMMIT_SHA set"
     )]
     ConverterCommitUnavailable,
+    #[error("local source snapshot: {0}")]
+    LocalSource(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -223,11 +227,23 @@ pub struct ConversionReceipt {
     #[serde(default)]
     pub excluded_vision: ExcludedDsparkReceipt,
     pub peak_chunk_bound: PeakChunkBoundReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imatrix: Option<ImatrixInputReceipt>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// The remote variant preserves the existing Hub receipt JSON shape. Strict
+/// variant payloads reject ambiguous local/Hub mixtures instead of upgrading
+/// local bytes into Hub authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SourceReceipt {
+    Remote(RemoteSourceReceipt),
+    Local(LocalSourceReceipt),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct SourceReceipt {
+pub struct RemoteSourceReceipt {
     pub original_reference: String,
     pub repository_id: String,
     pub repository_type: String,
@@ -237,6 +253,219 @@ pub struct SourceReceipt {
     pub filename: Option<String>,
     pub bundle_sha256: String,
     pub files: Vec<SourceFileReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSourceReceipt {
+    pub kind: LocalSourceKind,
+    pub root: String,
+    pub snapshot_sha256: String,
+    pub files: Vec<SourceFileReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalSourceKind {
+    LocalDirectory,
+}
+
+impl SourceReceipt {
+    pub fn as_remote(&self) -> Option<&RemoteSourceReceipt> {
+        match self {
+            Self::Remote(source) => Some(source),
+            Self::Local(_) => None,
+        }
+    }
+
+    pub fn from_remote(remote: &RemoteConversionSource) -> Self {
+        Self::Remote(RemoteSourceReceipt {
+            original_reference: remote.reference.original().to_owned(),
+            repository_id: remote.reference.repo_id().to_owned(),
+            repository_type: remote.reference.repository_type().as_str().to_owned(),
+            canonical_url: remote.reference.canonical_url().to_owned(),
+            revision: remote.reference.revision().to_owned(),
+            filename: remote.reference.filename().map(str::to_owned),
+            bundle_sha256: remote.source_sha256.clone(),
+            files: remote.files.clone(),
+        })
+    }
+
+    pub fn from_local_directory(directory: &Path) -> Result<Self, ReceiptError> {
+        snapshot_local_directory(directory, || {})
+    }
+
+    /// Must be called after conversion and before publishing its receipt.
+    pub fn verify_local_directory(&self, directory: &Path) -> Result<(), ReceiptError> {
+        match self {
+            Self::Remote(_) => Ok(()),
+            Self::Local(_) if self == &Self::from_local_directory(directory)? => Ok(()),
+            Self::Local(_) => Err(local_source_error("source changed after admission")),
+        }
+    }
+}
+
+fn local_source_error(message: impl Into<String>) -> ReceiptError {
+    ReceiptError::LocalSource(message.into())
+}
+
+const MAX_LOCAL_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+const LOCAL_METADATA_INPUTS: &[&str] = &[
+    "config.json", "model.safetensors.index.json", "tokenizer.json",
+    "tokenizer_config.json", "special_tokens_map.json", "tokenizer.model",
+    "generation_config.json", "chat_template.jinja", "preprocessor_config.json",
+    "video_preprocessor_config.json", "processor_config.json", "merges.txt",
+    "vocab.json", "modules.json", "README.md", "added_tokens.json",
+];
+
+/// Open each component relative to the retained root, never following links.
+/// The retained walked namespace also detects replacement during hashing.
+fn open_local_input(
+    root_file: &fs::File,
+    root: &Path,
+    relative: &Path,
+) -> Result<StableRegularFile, ReceiptError> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::path::Component;
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() || components.iter().any(|part| !matches!(part, Component::Normal(_))) {
+        return Err(local_source_error("input path escapes the local root"));
+    }
+    let mut directory = root_file.try_clone()?;
+    for component in &components[..components.len() - 1] {
+        directory = fs::File::from(openat(
+            &directory, component.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ).map_err(std::io::Error::from)?);
+    }
+    let file = fs::File::from(openat(
+        &directory, components.last().unwrap().as_os_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ).map_err(std::io::Error::from)?);
+    let size = file.metadata()?.len();
+    StableRegularFile::from_walked_file(
+        root_file.try_clone()?, root.to_path_buf(), relative.to_path_buf(),
+        &root.join(relative), file, size,
+    )?.ok_or_else(|| local_source_error("input is not a stable regular file"))
+}
+
+fn snapshot_local_directory(
+    directory: &Path,
+    after_hash: impl FnOnce(),
+) -> Result<SourceReceipt, ReceiptError> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use sha2::{Digest, Sha256};
+
+    let root = directory.canonicalize()?;
+    let root_name = root.to_str().ok_or_else(|| local_source_error("non-UTF-8 source root"))?;
+    let root_file = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&root)?;
+    let root_before = root_file.metadata()?;
+    // Owned discovery parses only this immutable, bounded copy of the index.
+    // Single-file discovery points to the actual input; hashes always open
+    // original source paths through the retained, no-follow root namespace.
+    let discovery = tempfile::tempdir()?;
+    let mut paths = BTreeSet::new();
+    let mut controls = Vec::new();
+    for name in LOCAL_METADATA_INPUTS {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let mut input = open_local_input(&root_file, &root, Path::new(name))?;
+                // Discovery and metadata parsing must not read an unbounded or
+                // unstable control file, even before the streaming hash pass.
+                if matches!(*name, "model.safetensors.index.json" | "modules.json") {
+                    let bytes = input.read_bounded(MAX_LOCAL_METADATA_BYTES)?
+                        .ok_or_else(|| local_source_error("unstable or oversized source metadata"))?;
+                    if *name == "model.safetensors.index.json" {
+                        fs::write(discovery.path().join(name), &bytes)?;
+                    }
+                    if *name == "modules.json" {
+                        let modules: serde_json::Value = serde_json::from_slice(&bytes)?;
+                        if let Some(pooling) = modules.as_array().and_then(|modules| modules.iter().find(|module|
+                            module.get("type").and_then(|value| value.as_str()).is_some_and(|ty| ty.ends_with("Pooling"))
+                        )) {
+                            if let Some(path) = pooling.get("path").and_then(|value| value.as_str()) {
+                                let relative = Path::new(path).join("config.json");
+                                // Validate even missing nested paths: no escaped
+                                // pooling path can silently enter the snapshot.
+                                let nested = open_local_input(&root_file, &root, &relative)?;
+                                controls.push(nested);
+                                paths.insert(relative);
+                            }
+                        }
+                    }
+                }
+                controls.push(input);
+                paths.insert(PathBuf::from(name));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !paths.contains(Path::new("config.json")) {
+        return Err(local_source_error("missing config.json"));
+    }
+    if !paths.contains(Path::new("model.safetensors.index.json"))
+        && fs::symlink_metadata(root.join("model.safetensors")).is_ok()
+    {
+        std::os::unix::fs::symlink(
+            root.join("model.safetensors"), discovery.path().join("model.safetensors"),
+        )?;
+    }
+    let shards = crate::core::mlx_safetensors_loader::discover_shards(discovery.path())
+        .map_err(|error| local_source_error(error.to_string()))?;
+    if shards.is_empty() {
+        return Err(local_source_error("source has no owned-converter shards"));
+    }
+    for shard in shards.values() {
+        let relative = shard.strip_prefix(discovery.path())
+            .map_err(|_| local_source_error("shard escapes the local root"))?;
+        paths.insert(relative.to_path_buf());
+    }
+    let mut opened = Vec::with_capacity(paths.len());
+    let mut files = Vec::with_capacity(paths.len());
+    for relative in &paths {
+        let path = relative.to_str().ok_or_else(|| local_source_error("non-UTF-8 input path"))?;
+        let mut input = open_local_input(&root_file, &root, relative)?;
+        let size = fs::symlink_metadata(root.join(relative))?.len();
+        let sha256 = input.sha256()?.ok_or_else(|| local_source_error("input changed while hashing"))?;
+        files.push(SourceFileReceipt { path: path.to_owned(), size, sha256, hf_lfs_sha256: None });
+        opened.push(input);
+    }
+    after_hash();
+    for input in controls.iter().chain(&opened) {
+        if !input.is_stable()? {
+            return Err(local_source_error("source changed during snapshot"));
+        }
+    }
+    let root_after = fs::metadata(&root)?;
+    if directory.canonicalize()? != root
+        || (root_before.dev(), root_before.ino()) != (root_after.dev(), root_after.ino())
+        || root_before.mtime() != root_after.mtime()
+        || root_before.mtime_nsec() != root_after.mtime_nsec()
+        || root_before.ctime() != root_after.ctime()
+        || root_before.ctime_nsec() != root_after.ctime_nsec()
+    {
+        return Err(local_source_error("source directory changed during snapshot"));
+    }
+    // Domain-separated, length-framed content identity, deliberately distinct
+    // from the Hub LFS bundle hash. Root is recorded separately, not hashed.
+    let mut hash = Sha256::new();
+    hash.update(b"hf2q.local-source.v1\0");
+    for file in &files {
+        hash.update((file.path.len() as u64).to_le_bytes());
+        hash.update(file.path.as_bytes());
+        hash.update(file.size.to_le_bytes());
+        hash.update(file.sha256.as_bytes());
+    }
+    Ok(SourceReceipt::Local(LocalSourceReceipt {
+        kind: LocalSourceKind::LocalDirectory, root: root_name.to_owned(),
+        snapshot_sha256: hex::encode(hash.finalize()), files,
+    }))
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -334,6 +563,26 @@ pub(crate) fn prepare_success_receipt_at(
     peak_chunk_bound: PeakChunkBoundReceipt,
     sealed_output: Option<&SealedConversionOutput>,
 ) -> Result<PreparedSuccessReceipt, ReceiptError> {
+    prepare_success_receipt_with_source_at(
+        artifact, output, destination, SourceReceipt::from_remote(remote),
+        converter_git_commit, quant_selector, excluded_dspark_count,
+        excluded_vision_count, peak_chunk_bound, sealed_output, None,
+    )
+}
+
+pub(crate) fn prepare_success_receipt_with_source_at(
+    artifact: &Path,
+    output: &Path,
+    destination: &Path,
+    source: SourceReceipt,
+    converter_git_commit: &str,
+    quant_selector: &str,
+    excluded_dspark_count: usize,
+    excluded_vision_count: usize,
+    peak_chunk_bound: PeakChunkBoundReceipt,
+    sealed_output: Option<&SealedConversionOutput>,
+    imatrix: Option<ImatrixInputReceipt>,
+) -> Result<PreparedSuccessReceipt, ReceiptError> {
     if destination == output || destination == artifact {
         return Err(ReceiptError::InvalidDestination);
     }
@@ -353,16 +602,7 @@ pub(crate) fn prepare_success_receipt_at(
     };
     let receipt = ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
-            original_reference: remote.reference.original().to_owned(),
-            repository_id: remote.reference.repo_id().to_owned(),
-            repository_type: remote.reference.repository_type().as_str().to_owned(),
-            canonical_url: remote.reference.canonical_url().to_owned(),
-            revision: remote.reference.revision().to_owned(),
-            filename: remote.reference.filename().map(str::to_owned),
-            bundle_sha256: remote.source_sha256.clone(),
-            files: remote.files.clone(),
-        },
+        source,
         converter: ConverterReceipt {
             package: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -387,6 +627,7 @@ pub(crate) fn prepare_success_receipt_at(
             status: if excluded_vision_count == 0 { "none_detected" } else { "excluded_from_base_gguf" }.into(),
         },
         peak_chunk_bound,
+        imatrix,
     };
 
     let path = destination.to_path_buf();
@@ -636,13 +877,12 @@ mod tests {
             local_receipt.schema_version,
             CONVERSION_RECEIPT_SCHEMA_VERSION
         );
-        assert_eq!(local_receipt.source.repository_id, "org/model");
-        assert_eq!(local_receipt.source.revision, revision);
-        assert_eq!(remote_receipt.source.files, local_receipt.source.files);
-        assert_eq!(
-            remote_receipt.source.bundle_sha256,
-            local_receipt.source.bundle_sha256
-        );
+        let local_source = local_receipt.source.as_remote().unwrap();
+        let remote_source = remote_receipt.source.as_remote().unwrap();
+        assert_eq!(local_source.repository_id, "org/model");
+        assert_eq!(local_source.revision, revision);
+        assert_eq!(remote_source.files, local_source.files);
+        assert_eq!(remote_source.bundle_sha256, local_source.bundle_sha256);
 
         // Byte-equivalent shape: the two JSON documents are identical after
         // normalizing the one field that legitimately differs between any two
@@ -752,18 +992,13 @@ mod tests {
         assert_eq!(parsed.output.size, 11);
         assert_eq!(parsed.output.sha256, compute_file_sha256(&output).unwrap());
         assert_eq!(parsed.excluded_dspark.tensor_count, 3);
-        assert_eq!(parsed.source.revision, "a".repeat(40));
-        assert_eq!(
-            parsed.source.original_reference,
-            "https://huggingface.co/org/model/tree/main"
-        );
-        assert_eq!(parsed.source.repository_id, "org/model");
-        assert_eq!(parsed.source.repository_type, "model");
-        assert_eq!(
-            parsed.source.canonical_url,
-            "https://huggingface.co/org/model"
-        );
-        assert_eq!(parsed.source.filename, None);
+        let source = parsed.source.as_remote().unwrap();
+        assert_eq!(source.revision, "a".repeat(40));
+        assert_eq!(source.original_reference, "https://huggingface.co/org/model/tree/main");
+        assert_eq!(source.repository_id, "org/model");
+        assert_eq!(source.repository_type, "model");
+        assert_eq!(source.canonical_url, "https://huggingface.co/org/model");
+        assert_eq!(source.filename, None);
         assert_eq!(parsed.converter.git_commit, "d".repeat(40));
         assert_eq!(parsed.peak_chunk_bound.max_working_vec_bytes, 80);
         let mut legacy_0731 = serde_json::to_value(&parsed).unwrap();
@@ -838,16 +1073,7 @@ mod tests {
 
         let mut valid = serde_json::to_value(ConversionReceipt {
             schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-            source: SourceReceipt {
-                original_reference: "org/model".into(),
-                repository_id: "org/model".into(),
-                repository_type: "model".into(),
-                canonical_url: "https://huggingface.co/org/model".into(),
-                revision: "a".repeat(40),
-                filename: None,
-                bundle_sha256: "b".repeat(64),
-                files: vec![],
-            },
+            source: SourceReceipt::from_remote(&remote()),
             converter: ConverterReceipt {
                 package: "hf2q".into(),
                 version: "0.1.0".into(),
@@ -865,6 +1091,7 @@ mod tests {
             },
             excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
             peak_chunk_bound: PeakChunkBoundReceipt::default(),
+            imatrix: None,
         })
         .unwrap();
         valid
@@ -882,5 +1109,204 @@ mod tests {
         fs::write(receipt_path(&output), b"stale").unwrap();
         clear_stale_receipt(&output).unwrap();
         assert!(!receipt_path(&output).exists());
+    }
+}
+
+#[cfg(test)]
+mod local_source_tests {
+    use super::*;
+
+    fn local_fixture(root: &Path) {
+        fs::write(root.join("config.json"), b"{}").unwrap();
+        fs::write(root.join("model.safetensors"), b"weights").unwrap();
+        fs::write(root.join("tokenizer.json"), b"tokenizer").unwrap();
+    }
+
+    fn remote_fixture() -> SourceReceipt {
+        let reference = crate::input::hf_reference::HfModelReference::parse("org/model", None)
+            .unwrap().resolve(&"a".repeat(40)).unwrap();
+        SourceReceipt::from_remote(&RemoteConversionSource::for_test(reference, "b".repeat(64)))
+    }
+
+    #[test]
+    fn local_receipt_records_actual_input_hashes_without_hub_claims() {
+        let source_dir = tempfile::tempdir().unwrap();
+        local_fixture(source_dir.path());
+        fs::write(source_dir.path().join("README.md"), b"---\nlicense: apache-2.0\n---\n").unwrap();
+        let source = SourceReceipt::from_local_directory(source_dir.path()).unwrap();
+        let SourceReceipt::Local(local) = &source else { panic!("expected local identity") };
+        assert_eq!(local.root, source_dir.path().canonicalize().unwrap().to_str().unwrap());
+        assert_eq!(local.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["README.md", "config.json", "model.safetensors", "tokenizer.json"]);
+        for file in &local.files {
+            assert_eq!(file.sha256, compute_file_sha256(&source_dir.path().join(&file.path)).unwrap());
+            assert_eq!(file.size, fs::metadata(source_dir.path().join(&file.path)).unwrap().len());
+            assert_eq!(file.hf_lfs_sha256, None);
+        }
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(value["kind"], "local_directory");
+        for key in ["revision", "repository_id", "canonical_url", "bundle_sha256"] {
+            assert!(value.get(key).is_none(), "{key} is not local authority");
+        }
+        assert!(value["files"].as_array().unwrap().iter().all(|file| file.get("hf_lfs_sha256").is_none()));
+        assert_eq!(serde_json::from_value::<SourceReceipt>(value).unwrap(), source);
+        // Model-card frontmatter feeds GGUF metadata; unrelated notes do not.
+        fs::write(source_dir.path().join("notes.txt"), b"unused notes").unwrap();
+        source.verify_local_directory(source_dir.path()).unwrap();
+        fs::write(source_dir.path().join("README.md"), b"---\nlicense: mit\n---\n").unwrap();
+        assert!(source.verify_local_directory(source_dir.path()).is_err());
+    }
+
+    #[test]
+    fn local_unified_success_receipt_retains_imatrix_and_output_bindings() {
+        let source_dir = tempfile::tempdir().unwrap();
+        local_fixture(source_dir.path());
+        let source = SourceReceipt::from_local_directory(source_dir.path()).unwrap();
+        let imatrix: ImatrixInputReceipt = serde_json::from_value(serde_json::json!({
+            "sha256": "e".repeat(64), "bytes": 123,
+            "origin_url": "https://huggingface.co/unsloth/reference/resolve/locked/imatrix",
+            "datasets": ["fixture"], "reference_lock_sha256": "f".repeat(64)
+        })).unwrap();
+        let output_dir = tempfile::tempdir().unwrap();
+        let output = output_dir.path().join("model.gguf");
+        fs::write(&output, b"GGUFfixture").unwrap();
+        source.verify_local_directory(source_dir.path()).unwrap();
+        let prepared = prepare_success_receipt_with_source_at(
+            &output, &output, &receipt_path(&output), source.clone(),
+            &"d".repeat(40), "q4_k_m", 0, 0, PeakChunkBoundReceipt::default(),
+            None, Some(imatrix.clone()),
+        ).unwrap();
+        let path = promote_success_receipt(prepared, false).unwrap();
+        let receipt: ConversionReceipt = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(receipt.source, source);
+        assert_eq!(receipt.imatrix, Some(imatrix));
+        assert_eq!(receipt.output.sha256, compute_file_sha256(&output).unwrap());
+        assert_eq!(receipt.output.size, fs::metadata(&output).unwrap().len());
+    }
+
+    #[test]
+    fn source_variants_reject_mixed_or_incomplete_json_without_remote_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        local_fixture(directory.path());
+        let local = serde_json::to_value(SourceReceipt::from_local_directory(directory.path()).unwrap()).unwrap();
+        let remote = serde_json::to_value(remote_fixture()).unwrap();
+        let mut mixed_local = local.clone();
+        mixed_local["repository_id"] = serde_json::json!("org/model");
+        mixed_local["revision"] = serde_json::json!("a".repeat(40));
+        let mut mixed_remote = remote.clone();
+        mixed_remote["kind"] = serde_json::json!("local_directory");
+        mixed_remote["root"] = local["root"].clone();
+        let mut wrong_kind = local;
+        wrong_kind["kind"] = serde_json::json!("remote");
+        let mut incomplete = remote;
+        incomplete.as_object_mut().unwrap().remove("revision");
+        for value in [mixed_local, mixed_remote, wrong_kind, incomplete] {
+            assert!(serde_json::from_value::<SourceReceipt>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_source_json_stays_legacy_compatible_and_verification_is_remote_only_noop() {
+        let source = remote_fixture();
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(value["repository_id"], "org/model");
+        assert_eq!(value["revision"], "a".repeat(40));
+        assert!(value.get("kind").is_none());
+        assert!(value.get("root").is_none());
+        assert_eq!(serde_json::from_value::<SourceReceipt>(value).unwrap(), source);
+        source.verify_local_directory(Path::new("/does-not-exist/remote-only")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        local_fixture(directory.path());
+        let local = SourceReceipt::from_local_directory(directory.path()).unwrap();
+        assert!(local.verify_local_directory(Path::new("/does-not-exist/local")).is_err());
+    }
+
+    #[test]
+    fn local_snapshot_reverification_refuses_input_mutation_and_metadata_membership_changes() {
+        for name in ["model.safetensors", "config.json", "tokenizer.json"] {
+            let directory = tempfile::tempdir().unwrap();
+            local_fixture(directory.path());
+            let source = SourceReceipt::from_local_directory(directory.path()).unwrap();
+            let path = directory.path().join(name);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, vec![b'x'; original.len()]).unwrap();
+            assert!(source.verify_local_directory(directory.path()).is_err(), "{name}");
+        }
+        for add in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            local_fixture(directory.path());
+            let source = SourceReceipt::from_local_directory(directory.path()).unwrap();
+            if add {
+                fs::write(directory.path().join("chat_template.jinja"), b"new template").unwrap();
+            } else {
+                fs::remove_file(directory.path().join("tokenizer.json")).unwrap();
+            }
+            assert!(source.verify_local_directory(directory.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn local_snapshot_refuses_mutation_during_hash_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        local_fixture(directory.path());
+        let error = snapshot_local_directory(directory.path(), || {
+            fs::write(directory.path().join("model.safetensors"), b"changed").unwrap();
+        }).unwrap_err();
+        assert!(matches!(error, ReceiptError::LocalSource(_)));
+    }
+
+    #[test]
+    fn local_snapshot_uses_owned_index_selection_and_refuses_escaped_or_linked_inputs() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        local_fixture(directory.path());
+        fs::write(directory.path().join("part.safetensors"), b"selected").unwrap();
+        let index = directory.path().join("model.safetensors.index.json");
+        fs::write(&index, br#"{"weight_map":{"weight":"part.safetensors"}}"#).unwrap();
+        let source = SourceReceipt::from_local_directory(directory.path()).unwrap();
+        let SourceReceipt::Local(local) = source else { panic!("expected local") };
+        assert!(local.files.iter().any(|file| file.path == "part.safetensors"));
+        assert!(!local.files.iter().any(|file| file.path == "model.safetensors"));
+        for shard in ["../outside.safetensors", "/outside.safetensors"] {
+            fs::write(&index, serde_json::to_vec(&serde_json::json!({"weight_map":{"weight":shard}})).unwrap()).unwrap();
+            assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
+        }
+        fs::write(&index, br#"{"weight_map":{"weight":"linked.safetensors"}}"#).unwrap();
+        symlink(directory.path().join("part.safetensors"), directory.path().join("linked.safetensors")).unwrap();
+        assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
+        fs::create_dir(directory.path().join("real")).unwrap();
+        fs::write(directory.path().join("real/part.safetensors"), b"nested").unwrap();
+        symlink(directory.path().join("real"), directory.path().join("linked-directory")).unwrap();
+        fs::write(&index, br#"{"weight_map":{"weight":"linked-directory/part.safetensors"}}"#).unwrap();
+        assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
+    }
+
+    #[test]
+    fn local_snapshot_rejects_oversized_index_and_empty_source_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        local_fixture(directory.path());
+        let index = directory.path().join("model.safetensors.index.json");
+        fs::File::create(&index).unwrap().set_len(MAX_LOCAL_METADATA_BYTES + 1).unwrap();
+        assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
+        fs::write(&index, br#"{"weight_map":{}}"#).unwrap();
+        assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
+    }
+
+    #[test]
+    fn local_snapshot_tracks_nested_pooling_metadata_and_refuses_module_path_escape() {
+        let directory = tempfile::tempdir().unwrap();
+        local_fixture(directory.path());
+        fs::create_dir(directory.path().join("1_Pooling")).unwrap();
+        let config = directory.path().join("1_Pooling/config.json");
+        fs::write(&config, b"{}").unwrap();
+        let modules = directory.path().join("modules.json");
+        fs::write(&modules, br#"[{"type":"sentence_transformers.models.Pooling","path":"1_Pooling"}]"#).unwrap();
+        let source = SourceReceipt::from_local_directory(directory.path()).unwrap();
+        let SourceReceipt::Local(local) = &source else { panic!("expected local") };
+        assert!(local.files.iter().any(|file| file.path == "1_Pooling/config.json"));
+        fs::write(&config, b"[]").unwrap();
+        assert!(source.verify_local_directory(directory.path()).is_err());
+        fs::write(&modules, br#"[{"type":"sentence_transformers.models.Pooling","path":"../outside"}]"#).unwrap();
+        assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
     }
 }

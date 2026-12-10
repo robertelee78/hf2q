@@ -2,7 +2,7 @@ use super::*;
 
 use crate::convert::receipt::{
     ConversionReceipt, ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt,
-    PeakChunkBoundReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
+    PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
 };
 use crate::core::sha256::compute_file_sha256;
 use crate::serve::cache::{CacheManifest, ModelEntry, QuantEntry};
@@ -31,7 +31,7 @@ fn write_q4_k_m_gguf(path: &Path) {
 pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceipt {
     ConversionReceipt {
         schema_version: CONVERSION_RECEIPT_SCHEMA_VERSION,
-        source: SourceReceipt {
+        source: SourceReceipt::Remote(RemoteSourceReceipt {
             original_reference: repository.into(),
             repository_id: repository.into(),
             repository_type: "model".into(),
@@ -40,7 +40,7 @@ pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceip
             filename: None,
             bundle_sha256: "b".repeat(64),
             files: Vec::new(),
-        },
+        }),
         converter: ConverterReceipt {
             package: "hf2q".into(),
             version: "0.1.7".into(),
@@ -58,6 +58,7 @@ pub(super) fn receipt_for(artifact: &Path, repository: &str) -> ConversionReceip
         },
         excluded_vision: ExcludedDsparkReceipt { tensor_count: 0, status: "none_detected".into() },
         peak_chunk_bound: PeakChunkBoundReceipt::default(),
+        imatrix: None,
     }
 }
 
@@ -308,7 +309,10 @@ fn malformed_receipt_authorities_fail_closed() {
         match case {
             "schema" => receipt.schema_version += 1,
             "converter" => receipt.converter.package = "not-hf2q".into(),
-            "revision" => receipt.source.revision = "mutable-main".into(),
+            "revision" => {
+                let SourceReceipt::Remote(source) = &mut receipt.source else { unreachable!() };
+                source.revision = "mutable-main".into();
+            }
             "digest" => receipt.output.sha256 = "not-a-digest".into(),
             "quant" => receipt.quant_selector = "../../Q4_K_M\u{1b}".into(),
             _ => unreachable!(),
@@ -442,7 +446,7 @@ fn portable_manifest_governs_member_receipts_and_uses_only_its_bound_source_meta
     let catalog = inventory.discover(Some("owner/model"), None);
     assert_eq!(catalog.artifacts.len(), 1);
     assert_eq!(catalog.artifacts[0].repository, "owner/model");
-    assert_eq!(catalog.artifacts[0].revision, receipt.source.revision);
+    assert_eq!(catalog.artifacts[0].revision, receipt.source.as_remote().unwrap().revision);
     assert!(catalog.artifacts[0].sha256.is_none());
     assert!(!catalog.artifacts[0].selectable);
     assert!(inventory.discover(Some("other/model"), None).artifacts.is_empty());
@@ -486,4 +490,26 @@ fn malformed_portable_documents_never_reclassify_partials_as_receipt_candidates(
     let catalog = inventory.discover(None, None);
     assert_eq!(catalog.artifacts.len(), 1);
     assert_eq!(catalog.artifacts[0].filename, "legacy.gguf");
+}
+
+#[test]
+fn local_snapshot_receipts_do_not_authorize_hub_artifact_selection() {
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("config.json"), b"{}").unwrap();
+    fs::write(source.path().join("model.safetensors"), b"weights").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let artifact = root.path().join("model-q4_k_m.gguf");
+    write_q4_k_m_gguf(&artifact);
+    let mut receipt = receipt_for(&artifact, "owner/model");
+    receipt.source = SourceReceipt::from_local_directory(source.path()).unwrap();
+    assert!(validate_receipt_identity(&receipt).is_err());
+    write_receipt(&artifact, &receipt);
+    let sidecar = crate::convert::receipt::receipt_path(&artifact);
+    assert!(inspect_receipt(root.path(), &sidecar, None).unwrap().is_none());
+    assert!(inspect_receipt(root.path(), &sidecar, Some("owner/model")).unwrap().is_none());
+
+    let mut mixed = serde_json::to_value(receipt).unwrap();
+    mixed["source"]["repository_id"] = serde_json::json!("owner/model");
+    fs::write(&sidecar, serde_json::to_vec(&mixed).unwrap()).unwrap();
+    assert!(inspect_receipt(root.path(), &sidecar, Some("owner/model")).is_err());
 }

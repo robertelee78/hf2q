@@ -91,6 +91,7 @@ impl PreparedSplitWrite {
             metadata,
             planned,
             imatrix,
+            imatrix_segments,
             ..
         } = self.orchestrator;
         let writer = SplitGgufWriter::new(directory, self.members, &metadata, planned.len())?;
@@ -98,6 +99,7 @@ impl PreparedSplitWrite {
             writer: Storage::Split(writer),
             planned,
             imatrix,
+            imatrix_segments,
             next_idx: 0,
             active_chunks: None,
             // Single-container D2b evidence must never carry member-local offsets.
