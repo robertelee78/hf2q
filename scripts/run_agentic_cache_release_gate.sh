@@ -1672,7 +1672,7 @@ work_gemma_parity_boundary_tail() {
 work_gemma_parity_long_resume() {
   HF2Q_KV_PERSIST_PHASE_D=1 HF2Q_KV_PERSIST_E2E_MODEL_PATH="$GEMMA_MODEL" \
     "$integration_test_binary" \
-      gemma_hybrid_long_resume_byte_identity --test-threads=1 \
+      gemma_hybrid_long_resume_byte_identity --test-threads=1 --nocapture \
       >"$OUT_ROOT/gemma/parity/long-resume.log" 2>&1
 }
 
