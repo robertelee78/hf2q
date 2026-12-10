@@ -312,6 +312,13 @@ def validate_run(root):
             require(digest(current / "workspace" / name) == expected, "final fixture bytes differ")
         cargo = client["fixture"]["cargo"]
         require(cargo["exit"] == 0 and cargo["cleanup"]["reaped"] and cargo["cleanup"]["process_group_absent"], "actual final tiny-crate test failed")
+        for receipt in (client["fixture"]["diff_command"], cargo, client["bootstrap"], *client["turns"]):
+            require(receipt.get("confinement") == {
+                "policy_sha256": client["sandbox"]["sha256"],
+                "env_sha256": client["env_sha256"], "controls_verified": True},
+                "verification/client confinement identity differs")
+            require(receipt["argv"][:3] == ["/usr/bin/sandbox-exec", "-p", client["sandbox"]["text"]]
+                    and receipt["env"] == client["env"], "trusted inline policy/environment not reused")
         require(len(client["prompts"]) == 6, "missing frozen resumed prompts")
         bootstrap_records = [name for name, t in transports.items() if t.get("session_id") == client["session_id"] and t.get("turn") == 0]
         require(len(bootstrap_records) == 1, "missing/duplicate actual session bootstrap")
