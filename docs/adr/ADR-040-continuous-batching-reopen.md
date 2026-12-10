@@ -1862,6 +1862,20 @@ next request reused 7,174 cached tokens. `scripts/test_deepseek4_cached_suffix.s
 is the reproducible focused gate; clean packed-artifact and full four-agent
 receipts remain release requirements.
 
+The cached-suffix gate explicitly disables thinking in its seed request and
+inherits that request control in continuations, just as its semantic SSE peer
+already does. Its contract is cache yielding, tool-result continuation,
+cancellation and recovery, not reasoning quality. Under ADR-062 D1/D5 this
+request-local control leaves production defaults unchanged. Canonical run
+`48450721358` on `ecf1997e0b8d59f3dbfa4033d0747e55014ae1e6` passed
+interactive overlap but stopped at the cached seed's `length` finish after
+128 output tokens. The exact requested tool and path were present; that is
+not a successful terminal finish, and the failed run remains failed. The
+128-token limits, exact tool/path, required `tool_calls` finish, continuation
+sentinel, overlap, cache and cancellation assertions remain unchanged. This
+fixture correction requires fresh packed-source served proof; it does not
+establish full B4 acceptance.
+
 The subsequent public lopsided-overlap gate bound the interactive policy to
 the 0.1.5 candidate binary
 `cd8867820898eb33beb5523894084ed5af5a8cdbba92c4aaa8ca4bbb48150784`.
