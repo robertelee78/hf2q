@@ -458,7 +458,7 @@ def await_models_ready(process, capture):
             try:
                 models = capture.json("/v1/models", None, "ready-models", deadline=deadline)
             except HTTPStatusError as error:
-                # Pinned models.zig:527-529/router.zig, errors.zig:437-460.
+                # Pinned listen.zig:90-137, models/router.zig, errors.zig:437-460.
                 # This is not a generation retry or a general 503 exemption.
                 if error.status != 503 or error.headers.get("content-type", "").split(";")[0] != "application/json":
                     raise
@@ -466,8 +466,11 @@ def await_models_ready(process, capture):
                 details = body.get("error") if isinstance(body, dict) else None
                 if not (isinstance(body, dict) and body.keys() == {"error"}
                         and isinstance(details, dict) and details.keys() == {"message", "type", "param", "code"}
-                        and details["message"] in ("Registry not ready", "Server not ready")
-                        and details["type"] == "internal_error" and details["param"] is None
+                        and (details["type"], details["message"]) in (
+                            ("internal_error", "Registry not ready"),
+                            ("internal_error", "Server not ready"),
+                            ("loading", "The model is still loading"))
+                        and details["param"] is None
                         and type(details["code"]) is int and details["code"] == 503):
                     raise
             else:
