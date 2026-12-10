@@ -17,7 +17,7 @@ import zlib
 from adr066_reference_task_proxy import RecordingProxy
 from adr066_reference_task_validate import (assemble_calls, complete_history, encode, loads,
     request_body, schema_valid, validate_call, validate_stream, validate_unary)
-from adr066_reference_wire import replay
+from adr066_reference_wire import SSE, replay
 from capture_adr066_reference_tasks import PLAN_SCHEMA, SAMPLING, validate_plan
 
 USAGE = {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10,
@@ -26,12 +26,12 @@ USAGE = {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10,
 
 def event(delta=None, finish=None, usage=None):
     return b"data: " + encode({"id": "capture", "model": "fixture", "choices": [] if usage else [
-        {"index": 0, "delta": delta or {}, "finish_reason": finish}], "usage": usage}) + b"\n\n"
+        {"index": 0, "delta": {} if delta is None else delta, "finish_reason": finish}], "usage": usage}) + b"\n\n"
 
 
 def stream(content="ok", finish="stop", reasoning=None):
     first = event({"role": "assistant", "content": ""})
-    if reasoning:
+    if reasoning is not None:
         first += event({"reasoning_content": reasoning})
     return first + event({"content": content}) + event(finish=finish) + event(usage=USAGE) + b"data: [DONE]\n\n"
 
@@ -128,9 +128,9 @@ class ToolProtocolEdges(unittest.TestCase):
 
 
 class OriginalWireAndSSEEdges(unittest.TestCase):
-    def wire(self, root, payload):
+    def wire(self, root, payload, **settings):
         root.mkdir()
-        outgoing = request({"model": "fixture", "stream": True, "max_tokens": 2})
+        outgoing = request({"model": "fixture", "stream": True, "max_tokens": 2, **settings})
         incoming = response(payload)
         (root / "request.http").write_bytes(outgoing)
         (root / "response.http").write_bytes(incoming)
@@ -139,17 +139,18 @@ class OriginalWireAndSSEEdges(unittest.TestCase):
             "request_sha256": hashlib.sha256(outgoing).hexdigest(), "response_sha256": hashlib.sha256(incoming).hexdigest()}))
         return request_body(root)
 
-    def test_empty_role_is_not_semantic_and_thinking_requires_reasoning(self):
+    def test_empty_role_is_not_semantic_and_high_followup_trace_is_optional(self):
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "capture"
-            body = self.wire(path, stream(reasoning="Check arithmetic."))
-            observed, _ = validate_stream(path, body, True)
-            self.assertEqual(observed["first_ns"]["semantic"], 20)
-            self.assertEqual(observed["done_count"], 1)
-            path2 = Path(temp) / "missing-reasoning"
-            body2 = self.wire(path2, stream())
-            with self.assertRaisesRegex(ValueError, "reasoning"):
-                validate_stream(path2, body2, True)
+            for index, trace in enumerate(("Check arithmetic.", None, "", " \t")):
+                path = Path(temp) / str(index)
+                body = self.wire(path, stream(reasoning=trace), enable_thinking=True, reasoning_effort="high")
+                observed, _ = validate_stream(path, body)
+                self.assertEqual(observed["first_ns"]["semantic"], 20)
+                self.assertEqual(observed["done_count"], 1)
+                self.assertEqual(observed["reasoning_observation"], {
+                    "requested_enable_thinking": True, "requested_effort": "high",
+                    "reasoning_present": bool(trace and trace.strip()),
+                    "reasoning_characters": len(trace or "")})
 
     def test_duplicate_missing_done_markers_and_real_truncation_fail(self):
         payloads = [stream() + b"data: [DONE]\n\n", stream().removesuffix(b"data: [DONE]\n\n"),
@@ -161,7 +162,7 @@ class OriginalWireAndSSEEdges(unittest.TestCase):
                     path = Path(temp) / str(index)
                     body = self.wire(path, payload)
                     with self.assertRaises(ValueError):
-                        validate_stream(path, body, False)
+                        validate_stream(path, body)
 
     def test_proxy_preserves_original_wire_and_replay_timestamps(self):
         payload = stream()
@@ -203,6 +204,73 @@ class OriginalWireAndSSEEdges(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete"):
                     replay(proxy.records[0], True)
                 self.assertTrue(proxy.cleanup["complete"])
+
+
+class OptionalTraceEdges(unittest.TestCase):
+    def test_sse_falsey_nontext_fields_and_invalid_delta_channels_fail(self):
+        for field in ("content", "reasoning_content"):
+            for value in (False, 0, [], {}, 1, ["text"]):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "non-text"):
+                    SSE().feed(event({field: value}), 10)
+        for delta in (None, False, 0, [], "", "text"):
+            payload = b"data: " + encode({"id": "capture", "model": "fixture",
+                       "choices": [{"index": 0, "delta": delta}]}) + b"\n\n"
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "delta channel"):
+                SSE().feed(payload, 10)
+
+    def test_null_empty_and_whitespace_keep_semantic_clocks_and_finish_rules(self):
+        parser = SSE()
+        for fragment in (None, "", " \t"):
+            parser.feed(event({"content": fragment, "reasoning_content": fragment}), 10)
+            self.assertEqual(parser.first, {})
+        parser.feed(event({"content": "answer"}), 20)
+        parser.feed(event(finish="stop"), 30)
+        parser.feed(event({"content": None, "reasoning_content": ""}), 40)
+        parser.feed(event(usage=USAGE) + b"data: [DONE]\n\n", 50)
+        observed = parser.finish_stream(8, 2, "fixture")
+        self.assertEqual(observed["first_ns"], {"content": 20, "semantic": 20})
+        self.assertEqual(observed["reasoning"], " \t")
+        parser = SSE()
+        parser.feed(event({"content": "ok"}) + event(finish="stop"), 10)
+        with self.assertRaisesRegex(ValueError, "after finish"):
+            parser.feed(event({"reasoning_content": "late"}), 20)
+
+    def test_unary_optional_text_types_and_honest_trace_counts(self):
+        body = {"model": "fixture", "enable_thinking": True, "reasoning_effort": "high"}
+        def value(message):
+            return {"model": "fixture", "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", **message}}], "usage": USAGE}
+        for field in ("content", "reasoning_content"):
+            for fragment in (False, 0, [], {}, 1, ["text"]):
+                with self.subTest(field=field, fragment=fragment), self.assertRaisesRegex(ValueError, "non-text"):
+                    validate_unary(value({field: fragment}), body)
+        for fragment in (None, "", " \t", "trace"):
+            observed = validate_unary(value({"content": None, "reasoning_content": fragment}), body)
+            self.assertEqual(observed["content"], "")
+            self.assertEqual(observed["reasoning_observation"], {
+                "requested_enable_thinking": True, "requested_effort": "high",
+                "reasoning_present": bool(fragment and fragment.strip()),
+                "reasoning_characters": len(fragment or "")})
+        self.assertFalse(validate_unary(value({}), body)["reasoning_observation"]["reasoning_present"])
+        for message in (None, False, [], {"role": "user", "reasoning_content": "trace"}):
+            malformed = value({})
+            malformed["choices"][0]["message"] = message
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, "message channel"):
+                validate_unary(malformed, body)
+
+
+    def test_high_request_controls_remain_required_with_optional_trace(self):
+        from adr066_reference_task_validate import validate_settings
+        from capture_adr066_reference_baseline import ARMS
+        from test_adr066_reference_task_consumer import consumer_plan
+        plan = consumer_plan(4, 'high')
+        body = {'model': plan['model'], **SAMPLING, **ARMS['automatic'],
+                'enable_thinking': True, 'reasoning_effort': 'high', 'max_tokens': 2048}
+        for change in ({'enable_thinking': False}, {'reasoning_effort': 'low'},
+                       {'model': 'other'}, {'max_tokens': 2047}, {'temperature': 0.5},
+                       {'reasoning_effort': None}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_settings({**body, **change}, plan)
 
 
 class PlanEdges(unittest.TestCase):
