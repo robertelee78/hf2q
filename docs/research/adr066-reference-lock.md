@@ -338,3 +338,58 @@ and cleanup without generation retries. Offline validation replays retained
 wire bytes; it is not model-quality acceptance. The small ASCII adapter does
 not claim omp/tool/vision task coverage, teacher-forced layer parity, complete
 DSpark transaction/cost attribution, or a B6 threshold freeze.
+
+## Actual-client task observations
+
+`scripts/capture_adr066_reference_tasks.py` collects a separate task surface:
+the pinned official omp client bootstraps an isolated session, then performs
+six explicit resumed coding turns using real read/write/bash tools. Each
+client owns its fixture crate, session, configuration and isolation sentinel.
+The one-client and four-client cohorts are distinct observations, not a
+replacement for the context matrix above.
+
+Only the integration owner supplies a reserved, already-ready reference
+endpoint. Its authorization receipt uses schema
+`hf2q.adr066-reference-endpoint.v1` and binds the owner/reservation/expiry,
+PID lifetime, listener, model, executable, B2 levers, source lock, payload,
+release and Q1 host receipts. The collector neither starts nor adopts that
+runtime and never signals it; the owner must unload it afterward. Do not run
+hf2q and the full reference model concurrently.
+
+Point `ADR066_OMP_BINARY` at the separately verified official client artifact,
+not an arbitrary installed wrapper. With the owner's endpoint receipt at
+`/tmp/adr066-task-endpoint.json`, declare the observation bounds first:
+
+```sh
+python3 scripts/capture_adr066_reference_tasks.py plan \
+  --output /tmp/adr066-task-plan.json \
+  --model DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless \
+  --clients 1 --thinking off --arm automatic \
+  --request-timeout-s 120 --client-timeout-s 180 \
+  --max-response-bytes 8388608 --output-tokens 2048
+python3 scripts/capture_adr066_reference_tasks.py preflight \
+  --plan /tmp/adr066-task-plan.json \
+  --endpoint-receipt /tmp/adr066-task-endpoint.json \
+  --output /tmp/adr066-task-endpoint-check --reserved-host
+python3 scripts/capture_adr066_reference_tasks.py run \
+  --plan /tmp/adr066-task-plan.json \
+  --endpoint-receipt /tmp/adr066-task-endpoint.json \
+  --output /tmp/adr066-task-observations --reserved-host \
+  --omp-binary "$ADR066_OMP_BINARY"
+python3 scripts/capture_adr066_reference_tasks.py validate \
+  --input /tmp/adr066-task-observations
+```
+
+Outputs must be new paths. Request bounds are safety limits, not frozen
+quality, latency or noise thresholds. Original wire, failed attempts,
+tool effects, fixture verification and cleanup remain evidence; a collected
+manifest is not a successful validation. Public retry/recovery settings are
+disabled, but internal SDK retries without a public disable switch are
+observed and unexpected attempts are refused.
+
+Unary replays and structured/image requests are explicitly separate direct
+API observations, not claims about omp's schema or image UI. Functional tests
+may script only the external service; their actual client/tools/confinement
+checks do not establish reference-model quality or performance. This adapter
+does not close the numerical, token-prefix, noise or DSpark evidence gaps,
+freeze B6 thresholds, or complete B6/E6.
