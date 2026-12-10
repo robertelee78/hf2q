@@ -157,10 +157,10 @@ done
   exit 1
 }
 
-park_record=$(wait_for_log "DeepSeek-V4 terminal completion parked behind cold prefill.*request_id=${short_request_id}( |$)" 30)
-active_cold_prefills_at_park=$(sed -n 's/.*active_cold_prefills=\([0-9][0-9]*\).*/\1/p' <<<"$park_record")
-[[ "$active_cold_prefills_at_park" =~ ^[1-9][0-9]*$ ]] || {
-  echo "terminal completion was not parked behind an active cold prefill" >&2
+park_record=$(wait_for_log "DeepSeek-V4 terminal completion parked behind cold cohort.*request_id=${short_request_id}( |$)" 30)
+pending_cold_peers_at_park=$(sed -n 's/.*pending_cold_peers=\([0-9][0-9]*\).*/\1/p' <<<"$park_record")
+[[ "$pending_cold_peers_at_park" =~ ^[1-9][0-9]*$ ]] || {
+  echo "terminal completion was not parked behind a pending cold peer" >&2
   exit 1
 }
 if rg -q '^data: \[DONE\]$' "$short_sse"; then
@@ -207,11 +207,11 @@ final_lines=$(wc -l <"$SERVER_LOG" | tr -d ' ')
 [[ "$(sed -n "1,${baseline_lines}p" "$SERVER_LOG" | shasum -a 256 | awk '{print $1}')" == "$baseline_prefix_sha256" ]] || exit 1
 sed -n "$((baseline_lines + 1)),${final_lines}p" "$SERVER_LOG" >"$OUT_DIR/server.delta.log"
 qwen36_reject_fatal_log "$OUT_DIR/server.delta.log"
-park_line=$(rg -n "DeepSeek-V4 terminal completion parked behind cold prefill.*request_id=${short_request_id}( |$)" \
+park_line=$(rg -n "DeepSeek-V4 terminal completion parked behind cold cohort.*request_id=${short_request_id}( |$)" \
   "$OUT_DIR/server.delta.log" | head -1 | cut -d: -f1)
 long_complete_line=$(rg -n "DeepSeek-V4 prefill complete.*request_id=${long_request_id}( |$)" \
   "$OUT_DIR/server.delta.log" | head -1 | cut -d: -f1)
-release_line=$(rg -n "DeepSeek-V4 parked completion released after cold prefill.*request_id=${short_request_id}( |$)" \
+release_line=$(rg -n "DeepSeek-V4 parked completion released after cold cohort.*request_id=${short_request_id}( |$)" \
   "$OUT_DIR/server.delta.log" | head -1 | cut -d: -f1)
 request_complete_line=$(rg -n "DeepSeek-V4 request complete.*request_id=${short_request_id}( |$)" \
   "$OUT_DIR/server.delta.log" | head -1 | cut -d: -f1)
@@ -249,7 +249,7 @@ jq -n \
   --argjson long_prefill_complete_line "$long_complete_line" \
   --argjson terminal_release_line "$release_line" \
   --argjson terminal_request_complete_line "$request_complete_line" \
-  --argjson active_cold_prefills_at_park "$active_cold_prefills_at_park" \
+  --argjson pending_cold_peers_at_park "$pending_cold_peers_at_park" \
   --argjson ready_http "$ready_http" \
   --argjson power_event_delta "$((QWEN36_POWER_EVENT_FINAL - QWEN36_POWER_EVENT_BASELINE))" '{
     status:"pass",
@@ -265,7 +265,7 @@ jq -n \
     terminal_parking:{
       park_observed:true,
       terminal_absent_while_parked:true,
-      active_cold_prefills_at_park:$active_cold_prefills_at_park,
+      pending_cold_peers_at_park:$pending_cold_peers_at_park,
       park_log_line:$terminal_park_line,
       long_prefill_complete_log_line:$long_prefill_complete_line,
       release_log_line:$terminal_release_line,
@@ -280,7 +280,7 @@ jq -n \
     ready_http:$ready_http,
     power_event_delta:$power_event_delta
   }' >"$summary.tmp"
-jq -e '.status=="pass" and .server.max_slots==4 and .long_prompt_tokens > 80000 and .first_long_prefill_report_tokens > 0 and .first_mixed_prefill_chunk_tokens > 0 and .first_mixed_prefill_chunk_tokens <= 256 and .first_mixed_prefill_window_cap == 2 and .short_generated_tokens_at_first_window >= 8 and .terminal_parking.park_observed == true and .terminal_parking.terminal_absent_while_parked == true and .terminal_parking.active_cold_prefills_at_park >= 1 and .terminal_parking.parked_before_long_prefill_complete == true and .terminal_parking.released_after_long_prefill_complete == true and .terminal_parking.completed_after_release == true and .ready_http==200 and .power_event_delta==0' \
+jq -e '.status=="pass" and .server.max_slots==4 and .long_prompt_tokens > 80000 and .first_long_prefill_report_tokens > 0 and .first_mixed_prefill_chunk_tokens > 0 and .first_mixed_prefill_chunk_tokens <= 256 and .first_mixed_prefill_window_cap == 2 and .short_generated_tokens_at_first_window >= 8 and .terminal_parking.park_observed == true and .terminal_parking.terminal_absent_while_parked == true and .terminal_parking.pending_cold_peers_at_park >= 1 and .terminal_parking.parked_before_long_prefill_complete == true and .terminal_parking.released_after_long_prefill_complete == true and .terminal_parking.completed_after_release == true and .ready_http==200 and .power_event_delta==0' \
   "$summary.tmp" >/dev/null
 qwen36_assert_power_guard
 mv "$summary.tmp" "$summary"
