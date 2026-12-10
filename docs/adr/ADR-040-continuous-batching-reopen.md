@@ -1876,6 +1876,24 @@ sentinel, overlap, cache and cancellation assertions remain unchanged. This
 fixture correction requires fresh packed-source served proof; it does not
 establish full B4 acceptance.
 
+Scoped validation of source `30bb1031933392b63d51a6713e01aa1f67b18456`
+used clean archive SHA-256
+`fa0c0160eab0edf4eb512e94c2e3508c88d6dfff4e6ae301c58639f3e7bce281`
+and explicitly reused the signed `ecf1997e` runtime after comparing all 1,786
+archive members. Only the VCS stamp, this ADR and the fixture differed.
+Source/packed syntax and existing cached-suffix contracts passed. The actual
+packed consumer passed with a fresh canonical four-slot/524,288-context
+server and a packed path no shorter than the failed path: 12 cached-suffix
+transactions interleaved with 10 semantic-peer decode-progress reports.
+Early, candidate-anchor and decode cancellations each incremented their
+counter once, emitted no terminal Done and preserved the expected reusable
+anchor (18,447 tokens; 63,392 after the completed continuation). Readiness,
+owned power guard, server reaping, listener removal and unchanged model
+identity passed. Receipt SHA-256:
+`b82374fab2a34de1b018e51a1c04209f76d560d5c8c7057e7387f3e701f5e6be`.
+This is scoped correctness proof with a reused runtime, not a new
+build/signature, thermal qualification or full B4/release acceptance.
+
 The subsequent public lopsided-overlap gate bound the interactive policy to
 the 0.1.5 candidate binary
 `cd8867820898eb33beb5523894084ed5af5a8cdbba92c4aaa8ca4bbb48150784`.
