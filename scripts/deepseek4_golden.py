@@ -1301,6 +1301,8 @@ def main(argv=None):
         elif args.command == "check-golden":
             value = check_golden(args.capture, args.golden)
         else:
+            require(not getattr(args, "recover_seal", None) or args.model_proof is not None,
+                    "sealed recovery requires the original --model-proof receipt")
             def interrupted(signum, frame):
                 raise KeyboardInterrupt
             previous = signal.signal(signal.SIGTERM, interrupted)

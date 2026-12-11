@@ -476,6 +476,21 @@ class ConsumerEdges(unittest.TestCase):
 
 
 class RecoveryEdges(unittest.TestCase):
+    def test_recovery_without_original_model_receipt_refuses_before_hash_or_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            output = root / "output"
+            argv = ["capture", "--recover-seal", str(root / "seal.json"), "--model", str(root / "missing-model"),
+                    "--corpus", str(root / "corpus.json"), "--output", str(output),
+                    "--reservation", str(root / "claim.json"), "--reservation-session", "fixture-session",
+                    "--timeout", "1800", "--binary", str(root / "binary"), "--source", "a" * 40,
+                    "--build-proof", str(root / "build.json")]
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                self.assertEqual(golden.main(argv), 1)
+            self.assertIn("requires the original --model-proof", error.getvalue())
+            self.assertFalse(output.exists())
+
     def test_original_claim_and_linked_renewals_cover_only_continuous_ownership(self):
         claim = {"schema": "vox.room.op/1", "type": "claim", "status": "posted", "outcome": "applied",
                  "ok": True, "entry_hash": "fixture-acquisition", "room": "fixture-room",
