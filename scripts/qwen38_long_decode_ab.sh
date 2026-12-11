@@ -15,7 +15,7 @@ MODEL_SHA256=${MODEL_SHA256:?MODEL_SHA256 is required}
 OUT_DIR=${OUT_DIR:?OUT_DIR is required}
 PORT=${PORT:-18083}
 
-readonly MODEL_ID='Qwen3.8 27B'
+MODEL_ID=${MODEL_ID:-}
 readonly MAX_TOKENS=512
 readonly SHORT_MAX_TOKENS=512
 readonly PROMPT_PADDING_TOKENS=105000
@@ -168,28 +168,30 @@ mv "$short_prompt_tmp" "$OUT_DIR/short-prompt.txt"
 short_prompt_sha=$(sha256_file "$OUT_DIR/short-prompt.txt")
 short_prompt_bytes=$(file_bytes "$OUT_DIR/short-prompt.txt")
 
-jq -n --rawfile prompt "$OUT_DIR/prompt.txt" \
-  --arg model "$MODEL_ID" --argjson max_tokens "$MAX_TOKENS" \
-  '{model:$model,messages:[
-      {role:"system",content:"You are a precise coding assistant. Follow the user request without calling tools."},
-      {role:"user",content:$prompt}
-    ],temperature:0,max_tokens:$max_tokens,stream:false,
-    hf2q_enable_thinking:false,repetition_penalty:1.0}' \
-  >"$OUT_DIR/request.json.tmp"
-mv "$OUT_DIR/request.json.tmp" "$OUT_DIR/request.json"
-jq -e 'has("seed") | not' "$OUT_DIR/request.json" >/dev/null
-request_sha=$(sha256_file "$OUT_DIR/request.json")
-jq -n --rawfile prompt "$OUT_DIR/short-prompt.txt" \
-  --arg model "$MODEL_ID" --argjson max_tokens "$SHORT_MAX_TOKENS" \
-  '{model:$model,messages:[
-      {role:"system",content:"You are a precise coding assistant. Follow the user request without calling tools."},
-      {role:"user",content:$prompt}
-    ],temperature:0,max_tokens:$max_tokens,stream:false,
-    hf2q_enable_thinking:false,repetition_penalty:1.0}' \
-  >"$OUT_DIR/short-request.json.tmp"
-mv "$OUT_DIR/short-request.json.tmp" "$OUT_DIR/short-request.json"
-jq -e 'has("seed") | not' "$OUT_DIR/short-request.json" >/dev/null
-short_request_sha=$(sha256_file "$OUT_DIR/short-request.json")
+write_requests() {
+  jq -n --rawfile prompt "$OUT_DIR/prompt.txt" \
+    --arg model "$MODEL_ID" --argjson max_tokens "$MAX_TOKENS" \
+    '{model:$model,messages:[
+        {role:"system",content:"You are a precise coding assistant. Follow the user request without calling tools."},
+        {role:"user",content:$prompt}
+      ],temperature:0,max_tokens:$max_tokens,stream:false,
+      hf2q_enable_thinking:false,repetition_penalty:1.0}' \
+    >"$OUT_DIR/request.json.tmp"
+  mv "$OUT_DIR/request.json.tmp" "$OUT_DIR/request.json"
+  jq -e 'has("seed") | not' "$OUT_DIR/request.json" >/dev/null
+  request_sha=$(sha256_file "$OUT_DIR/request.json")
+  jq -n --rawfile prompt "$OUT_DIR/short-prompt.txt" \
+    --arg model "$MODEL_ID" --argjson max_tokens "$SHORT_MAX_TOKENS" \
+    '{model:$model,messages:[
+        {role:"system",content:"You are a precise coding assistant. Follow the user request without calling tools."},
+        {role:"user",content:$prompt}
+      ],temperature:0,max_tokens:$max_tokens,stream:false,
+      hf2q_enable_thinking:false,repetition_penalty:1.0}' \
+    >"$OUT_DIR/short-request.json.tmp"
+  mv "$OUT_DIR/short-request.json.tmp" "$OUT_DIR/short-request.json"
+  jq -e 'has("seed") | not' "$OUT_DIR/short-request.json" >/dev/null
+  short_request_sha=$(sha256_file "$OUT_DIR/short-request.json")
+}
 : >"$OUT_DIR/phase.log"
 
 record_phase() {
@@ -289,6 +291,23 @@ wait_ready() {
   return 1
 }
 
+resolve_loaded_model_id() {
+  local loaded_model_id
+  loaded_model_id=$(jq -er '
+    if .object != "list" then error("expected model list") else
+      [.data[] | select(.loaded == true)]
+      | if length == 1 and (.[0].id | type == "string" and length > 0)
+        then .[0].id else error("expected exactly one named loaded model") end
+    end
+  ' "$1") || return 1
+  if [[ -z "$MODEL_ID" ]]; then
+    MODEL_ID=$loaded_model_id
+  elif [[ "$loaded_model_id" != "$MODEL_ID" ]]; then
+    echo "Qwen3.8 loaded model identity drifted: expected=$MODEL_ID actual=$loaded_model_id" >&2
+    return 1
+  fi
+}
+
 run_trial() {
   local trial_index=$1
   local mode=$2
@@ -309,8 +328,6 @@ run_trial() {
   local artifacts_json
 
   mkdir -p "$trial_dir"
-  cp "$OUT_DIR/request.json" "$trial_dir/request.json"
-  cp "$OUT_DIR/short-request.json" "$trial_dir/short-request.json"
   printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\n' \
     "$mode" >"$trial_dir/environment.txt"
   thermal_wait_for_workload_ready "$trial_dir/settle.log" \
@@ -336,13 +353,12 @@ run_trial() {
 
   curl --fail --silent --show-error --connect-timeout 5 --max-time 10 \
     "http://127.0.0.1:$PORT/v1/models" -o "$trial_dir/models.json"
-  jq -e --arg model "$MODEL_ID" '
-    (.object == "list")
-    and ([.data[] | select(.loaded == true) | .id] == [$model])
-  ' "$trial_dir/models.json" >/dev/null || {
-    echo "Qwen3.8 trial server did not expose exactly the sealed loaded model: $MODEL_ID" >&2
-    return 1
-  }
+  resolve_loaded_model_id "$trial_dir/models.json"
+  if [[ "$trial_index" == 1 ]]; then
+    write_requests
+  fi
+  cp "$OUT_DIR/request.json" "$trial_dir/request.json"
+  cp "$OUT_DIR/short-request.json" "$trial_dir/short-request.json"
 
   record_phase "$trial_index" "$mode" short-request-start
   curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 900 \

@@ -37,6 +37,7 @@ build_fixture() {
   local slow_auto=${3:-0}
   local noisy_off=${4:-0}
   local slow_short_auto=${5:-0}
+  local model_id="${6:-Qwen3.8 27B}"
   local benchmark_dir="$destination/benchmark"
   local trial_index mode decode_tps decode_seconds elapsed_ms prewarm
   local response_total_seconds wall_total_seconds
@@ -47,15 +48,15 @@ build_fixture() {
   local short_prompt_sha short_prompt_bytes short_request_sha short_semantic_sha
   mkdir -p "$benchmark_dir" "$destination/thermal"
   printf 'synthetic canonical prompt\n' >"$benchmark_dir/prompt.txt"
-  jq -n --rawfile prompt "$benchmark_dir/prompt.txt" '
-    {model:"Qwen3.8 27B",messages:[
+  jq -n --arg model "$model_id" --rawfile prompt "$benchmark_dir/prompt.txt" '
+    {model:$model,messages:[
       {role:"system",content:"synthetic"},{role:"user",content:$prompt}],
       temperature:0,max_tokens:512,stream:false,hf2q_enable_thinking:false,
       repetition_penalty:1.0}
   ' >"$benchmark_dir/request.json"
   printf 'synthetic short canonical prompt\n' >"$benchmark_dir/short-prompt.txt"
-  jq -n --rawfile prompt "$benchmark_dir/short-prompt.txt" '
-    {model:"Qwen3.8 27B",messages:[
+  jq -n --arg model "$model_id" --rawfile prompt "$benchmark_dir/short-prompt.txt" '
+    {model:$model,messages:[
       {role:"system",content:"synthetic"},{role:"user",content:$prompt}],
       temperature:0,max_tokens:512,stream:false,hf2q_enable_thinking:false,
       repetition_penalty:1.0}
@@ -144,10 +145,10 @@ build_fixture() {
     mkdir -p "$trial_dir"
     cp "$benchmark_dir/request.json" "$trial_dir/request.json"
     cp "$benchmark_dir/short-request.json" "$trial_dir/short-request.json"
-    jq -n --argjson decode_seconds "$decode_seconds" --argjson decode_tps "$decode_tps" \
+    jq -n --arg model "$model_id" --argjson decode_seconds "$decode_seconds" --argjson decode_tps "$decode_tps" \
       --argjson response_total_seconds "$response_total_seconds" '
       {id:"synthetic",object:"chat.completion",created:1,
-       model:"Qwen3.8 27B",choices:[{index:0,
+       model:$model,choices:[{index:0,
          message:{role:"assistant",content:"same exact output"},
          finish_reason:"length"}],
        usage:{prompt_tokens:105100,completion_tokens:512,total_tokens:105612},
@@ -156,11 +157,11 @@ build_fixture() {
          prefill_tokens_per_sec:105100,decode_tokens_per_sec:$decode_tps,
          gpu_sync_count:512,gpu_dispatch_count:1024}}
     ' >"$trial_dir/response.json"
-    jq -n --argjson decode_seconds "$short_decode_seconds" \
+    jq -n --arg model "$model_id" --argjson decode_seconds "$short_decode_seconds" \
       --argjson decode_tps "$short_decode_tps" \
       --argjson response_total_seconds "$short_response_total_seconds" '
       {id:"synthetic-short",object:"chat.completion",created:1,
-       model:"Qwen3.8 27B",choices:[{index:0,
+       model:$model,choices:[{index:0,
          message:{role:"assistant",content:"same exact short output"},
          finish_reason:"length"}],
        usage:{prompt_tokens:4100,completion_tokens:512,total_tokens:4612},
@@ -178,7 +179,7 @@ build_fixture() {
     printf 'http_code=200\ntotal_seconds=%s\n' "$short_wall_total_seconds" \
       >"$trial_dir/short-curl.metrics"
     printf '{"ready":true,"detail":"ready"}\n' >"$trial_dir/readyz.json"
-    printf '{"object":"list","data":[{"id":"Qwen3.8 27B","loaded":true}]}\n' \
+    jq -n --arg model "$model_id" '{object:"list",data:[{id:$model,loaded:true}]}' \
       >"$trial_dir/models.json"
     for offset in 0 5 10 15 20 25 30; do
       printf '%s\tfair\tqwen38-trial-%s-%s-settle\n' \
@@ -277,7 +278,7 @@ build_fixture() {
   short_semantic_sha=$(sha256_file "$benchmark_dir/trial-1-off/short-semantic.json")
   phase_sha=$(sha256_file "$benchmark_dir/phase.log")
   phase_bytes=$(wc -c <"$benchmark_dir/phase.log" | tr -d ' ')
-  jq -n --arg source_sha "$source_sha" --arg crate_sha256 "$crate_sha" \
+  jq -n --arg model "$model_id" --arg source_sha "$source_sha" --arg crate_sha256 "$crate_sha" \
     --arg binary_sha256 "$binary_sha" --arg model_sha256 "$model_sha" \
     --arg prompt_sha256 "$prompt_sha" --argjson prompt_bytes "$prompt_bytes" \
     --arg short_prompt_sha256 "$short_prompt_sha" \
@@ -308,7 +309,7 @@ build_fixture() {
     {schema_version:2,status:"pass",benchmark:"qwen38-long-decode-gqa-q2",
      identity:{source_sha:$source_sha,crate_sha256:$crate_sha256,
        binary:{path:"/sealed/hf2q",sha256:$binary_sha256,file_identity:"1:2"},
-       model:{id:"Qwen3.8 27B",path:"/models/qwen38.gguf",
+       model:{id:$model,path:"/models/qwen38.gguf",
          sha256:$model_sha256,file_identity:"3:4",bytes:123456},
        prompt:{path:"prompt.txt",sha256:$prompt_sha256,bytes:$prompt_bytes,
          padding_tokens:105000},
@@ -450,6 +451,31 @@ valid="$tmp/valid"
 build_fixture "$valid"
 bash "$verifier" release "$valid" "$source_sha" "$crate_sha" \
   "$binary_sha" "$model_sha"
+
+fine_tune="$tmp/fine-tune"
+build_fixture "$fine_tune" 0 0 0 0 'Qwen3.8 27B Abliterated SFT'
+bash "$verifier" release "$fine_tune" "$source_sha" "$crate_sha" \
+  "$binary_sha" "$model_sha"
+
+empty_model_id="$tmp/empty-model-id"
+cp -R "$valid" "$empty_model_id"
+jq '.identity.model.id = ""' "$empty_model_id/benchmark/summary.json" \
+  >"$empty_model_id/benchmark/summary.tmp"
+mv "$empty_model_id/benchmark/summary.tmp" "$empty_model_id/benchmark/summary.json"
+printf '%s  summary.json\n' \
+  "$(sha256_file "$empty_model_id/benchmark/summary.json")" \
+  >"$empty_model_id/benchmark/summary.json.sha256"
+expect_benchmark_rejected "$empty_model_id" empty-model-id
+
+duplicate_loaded_model="$tmp/duplicate-loaded-model"
+cp -R "$valid" "$duplicate_loaded_model"
+jq '.data += .data' "$duplicate_loaded_model/benchmark/trial-2-auto/models.json" \
+  >"$duplicate_loaded_model/benchmark/trial-2-auto/models.tmp"
+mv "$duplicate_loaded_model/benchmark/trial-2-auto/models.tmp" \
+  "$duplicate_loaded_model/benchmark/trial-2-auto/models.json"
+rehash_trial_into_summary "$duplicate_loaded_model" 1 \
+  "$duplicate_loaded_model/benchmark/trial-2-auto"
+expect_benchmark_rejected "$duplicate_loaded_model" duplicate-loaded-model
 
 # Fair is valid at initial/final measurement and throughout both settle levels.
 # Nominal remains valid without relabeling any Fair observation.
