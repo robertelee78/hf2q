@@ -561,5 +561,39 @@ class FrozenGoldenEdges(unittest.TestCase):
             self.assertFalse((root / "new.json").exists())
 
 
+    def test_export_inside_capture_is_refused_without_modifying_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory).resolve()
+            output = capture / "golden.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = golden.main(["freeze", str(capture), str(output)])
+            self.assertEqual(result, 1)
+            self.assertIn("outside the capture tree", stderr.getvalue())
+            self.assertEqual(list(capture.iterdir()), [])
+
+    def test_frozen_build_identity_ignores_paths_but_not_compiler_or_metallib(self):
+        first = {
+            "native_version": golden.NATIVE_VERSION, "native_checksum": golden.NATIVE_CHECKSUM,
+            "build": {"profile": "release", "metal": "Apple metal fixture\nTarget: air64\nInstalledDir: /first"},
+            "metallibs": [{"path": "/first/default.metallib", "sha256": SHA}],
+        }
+        relocated = copy.deepcopy(first)
+        relocated["build"]["metal"] = "Apple metal fixture\nTarget: air64\nInstalledDir: /second"
+        relocated["metallibs"][0]["path"] = "/second/default.metallib"
+        public, expected = golden.frozen_build_identity(first)
+        other_public, actual = golden.frozen_build_identity(relocated)
+        self.assertEqual((public, expected), (other_public, actual))
+        self.assertNotIn("InstalledDir", public["metal"])
+        for kind in ("compiler", "metallib"):
+            with self.subTest(kind=kind):
+                changed = copy.deepcopy(relocated)
+                if kind == "compiler":
+                    changed["build"]["metal"] = "Different compiler\nTarget: air64\nInstalledDir: /second"
+                else:
+                    changed["metallibs"][0]["sha256"] = "b" * 64
+                self.assertNotEqual(golden.frozen_build_identity(changed)[1], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

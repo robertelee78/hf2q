@@ -886,6 +886,15 @@ def canonical_digest(value):
                                     allow_nan=False).encode("utf-8")).hexdigest()
 
 
+def frozen_build_identity(build):
+    public_build = dict(build["build"])
+    public_build["metal"] = "\n".join(line for line in public_build["metal"].splitlines()
+                                      if not line.startswith("InstalledDir:"))
+    numerical = build_numerical_identity(build)
+    numerical["build"] = public_build
+    return public_build, canonical_digest(numerical)
+
+
 def frozen_window(root):
     """Export small evidence, only after replaying the complete retained bytes."""
     manifest, reports = validate_window(root)
@@ -894,16 +903,14 @@ def frozen_window(root):
     binary = envelope["binaries"]["baseline"]
     build = binary["build"]
     host = envelope["host"]
-    public_build = dict(build["build"])
-    public_build["metal"] = "\n".join(line for line in public_build["metal"].splitlines()
-                                      if not line.startswith("InstalledDir:"))
+    public_build, build_digest = frozen_build_identity(build)
     identity = {
         "source": build["source"], "binary_sha256": binary["sha256"],
         "model_sha256": envelope["model"]["sha256"], "model_bytes": envelope["model"]["bytes"],
         "corpus_sha256": envelope["corpus_sha256"], "native_version": envelope["native_version"],
         "native_checksum": envelope["native_checksum"], "build": public_build,
         "metallib_sha256": sorted(item["sha256"] for item in build["metallibs"]),
-        "build_identity_sha256": canonical_digest(build_numerical_identity(build)),
+        "build_identity_sha256": build_digest,
         "host": {key: host[key] for key in ("machine", "macos", "kernel", "hardware", "metal_devices")},
         "host_identity_sha256": canonical_digest(host),
     }
@@ -977,6 +984,8 @@ def compare_frozen(expected, actual):
 def freeze_window(root, output):
     output = physical(Path(output).absolute().parent, directory=True) / Path(output).name
     require(not output.exists() and not output.is_symlink(), "frozen output already exists")
+    root = physical(root, directory=True)
+    require(not output.is_relative_to(root), "frozen output must be outside the capture tree")
     snapshot = frozen_window(root)
     # Exclusive creation prevents replacing an already-reviewed golden.
     write_json(output, snapshot)
