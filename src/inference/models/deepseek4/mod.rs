@@ -101,6 +101,10 @@ mod real_artifact_mixed_step_tests;
 #[cfg(test)]
 mod real_artifact_tests;
 #[cfg(test)]
+mod golden_corpus;
+#[cfg(test)]
+mod golden_capture;
+#[cfg(test)]
 mod real_artifact_rows_step_tests;
 #[cfg(test)]
 mod residency_tests;
