@@ -1663,6 +1663,29 @@ against it. The pinned fine-tune reports `Qwen3.8 27B Abliterated SFT`, not the
 base label `Qwen3.8 27B`. Artifact verification, ABBA order, exact outputs,
 prompt/output lengths, route witnesses and all performance bounds are unchanged.
 
+The complete Qwen3.8 ABBA comparison is four mandatory, independently owned
+trial tickets (`off`, `auto`, `auto`, `off`) followed by a GPU-free aggregation
+ticket. Each retains the existing TERM/KILL/wall limits of 520/525/540 seconds.
+The former single ticket included 180 seconds of settling before accounting for
+four long prefills and decodes. A bounded actual off-arm diagnostic on signed
+`c2d52a160d9963260182ee2c47c2608a90c1b0f9` reached only 65,536 of 105,097
+prompt tokens before its 90-second request bound, while continuing to advance.
+That failed diagnostic is not a completed arm or a throughput qualification.
+
+Arm 1 seals the model ID and canonical requests. Later arms verify that sealed
+binding before sending requests. Aggregation consumes all four sealed raw arms
+from the same frozen attempt, refuses missing, foreign or reordered evidence,
+and independently recomputes the original output equality, timing, gain,
+regression and spread requirements. No partial comparison qualifies.
+
+The original outer 60-second settle occurs once; every original per-trial
+30-second settle remains. Retained arm thermal logs are concatenated byte for
+byte, without relabeling. Independent replay verifies their ordered source
+bindings, complete trial coverage, gaps no larger than five seconds including
+ticket bridges, and the original matched decode-state ranks across all arms.
+Full real-model qualification must still prove that each indivisible arm fits
+its unchanged ticket and that the complete comparison passes.
+
 That interruption also exposed a defect in the old power-event evidence: it
 compared the total number of matching rows in the rolling `pmset -g log`.
 The old matcher did not include `Entering DarkWake state`, and older matching

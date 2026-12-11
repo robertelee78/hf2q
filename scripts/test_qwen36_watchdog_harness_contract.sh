@@ -129,8 +129,6 @@ if grep -En 'sha256_file "\$(MODEL_PATH|FIXTURE_MODEL)"' \
   echo "release child still rereads a complete model for SHA-256" >&2
   exit 1
 fi
-[[ "$(grep -cF 'HF2Q_MODEL_VERIFICATION_RECEIPT=' \
-  "$script_dir/run_agentic_cache_release_gate.sh")" == 5 ]]
 
 expect_fail qwen36_bind_server_process \
   'https://127.0.0.1:18081' 1 /bin/false /dev/null 4

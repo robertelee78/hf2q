@@ -41,7 +41,9 @@ case "$work_id" in
   gemma-process-a|gemma-process-b|gemma-parity-n4|gemma-parity-n8|\
   gemma-parity-n8-seed-budget|gemma-parity-n8-tiny-hybrid|\
   gemma-parity-n8-tiny-full-tq|gemma-parity-boundary-tail|gemma-parity-long-resume|\
-  qwen-process-a|qwen-process-b|qwen38-long-decode|qwen38-structured) ;;
+  qwen-process-a|qwen-process-b|qwen38-long-decode-trial-1|\
+  qwen38-long-decode-trial-2|qwen38-long-decode-trial-3|\
+  qwen38-long-decode-trial-4|qwen38-long-decode-aggregate|qwen38-structured) ;;
   *) echo "unknown internal work ID: $work_id" >&2; exit 2 ;;
 esac
 
@@ -71,6 +73,8 @@ readonly RELEASE_NATIVE_IDENTITY RELEASE_MLX_NATIVE_VERSION RELEASE_MLX_NATIVE_C
 source "$script_dir/qwen36_watchdog_validate.sh"
 # shellcheck source=scripts/macos_thermal_guard.sh
 source "$script_dir/macos_thermal_guard.sh"
+# shellcheck source=scripts/cache_release_qwen38_trials.sh
+source "$script_dir/cache_release_qwen38_trials.sh"
 
 if [[ ${HF2Q_THERMAL_SWIFTC_BIN+x} || ${HF2Q_THERMAL_PROBE_BIN+x} \
   || ${HF2Q_THERMAL_PROBE_SOURCE+x} ]]; then
@@ -1193,125 +1197,6 @@ work_qwen_process_b() {
   finish_server_phase
 }
 
-run_qwen38_long_decode_release_gate() {
-  local out="$OUT_ROOT/qwen38/long-decode"
-  local benchmark_dir="$out/benchmark"
-  local thermal_dir="$out/thermal"
-  local thermal_measurement_log="$thermal_dir/measurement.log"
-  local thermal_settle_log="$thermal_dir/settle.log"
-  local thermal_summary="$thermal_dir/summary.json"
-  local harness_rc=0
-  local thermal_rc=0
-  local measurement_samples measurement_duration_seconds
-  local non_nominal_measurement_samples fair_measurement_samples
-  local over_limit_measurement_samples telemetry_gaps
-  local settle_samples settle_duration_seconds settle_telemetry_gaps
-  local sample_interval_seconds=2
-  local maximum_sample_gap_seconds=5
-  local settle_sample_interval_seconds=5
-  local maximum_settle_sample_gap_seconds=8
-
-  mkdir -p "$out" "$thermal_dir"
-  ensure_guard_health
-  require_no_model_runtime
-  thermal_wait_for_workload_ready "$thermal_settle_log" \
-    qwen38-long-decode-settle 60 900 "$settle_sample_interval_seconds"
-  : >"$thermal_measurement_log"
-  thermal_sample "$thermal_measurement_log" \
-    qwen38-long-decode-measurement-start
-  thermal_require_workload_state qwen38-long-decode-measurement-start
-
-  SOURCE_SHA="$EXPECTED_SHA" CRATE_SHA256="$CRATE_SHA256" \
-  BINARY_PATH="$HF2Q_BIN" BINARY_SHA256="$binary_sha" \
-  MODEL_PATH="$QWEN38_MODEL" MODEL_SHA256="$QWEN38_MODEL_SHA256" \
-  HF2Q_MODEL_VERIFICATION_RECEIPT="$OUT_ROOT/qwen38/model-verification.json" \
-  OUT_DIR="$benchmark_dir" PORT=18083 \
-    scripts/qwen38_long_decode_ab.sh \
-      >"$out/benchmark.stdout" 2>"$out/benchmark.stderr" &
-  wave_harness_pid=$!
-  set +e
-  thermal_monitor_fair_or_better_while_pid "$thermal_measurement_log" \
-    qwen38-long-decode-measurement "$wave_harness_pid" \
-    "$sample_interval_seconds"
-  thermal_rc=$?
-  if ((thermal_rc != 0)); then
-    kill -TERM "$wave_harness_pid" 2>/dev/null || true
-  fi
-  wait "$wave_harness_pid"
-  harness_rc=$?
-  wave_harness_pid=''
-  set -e
-  ((thermal_rc == 0)) || {
-    echo "Qwen3.8 long-decode thermal supervision failed" >&2
-    return 1
-  }
-  ((harness_rc == 0)) || return "$harness_rc"
-  require_no_model_runtime
-  ensure_guard_health
-  thermal_sample "$thermal_measurement_log" \
-    qwen38-long-decode-measurement-end
-  thermal_require_workload_state qwen38-long-decode-measurement-end
-
-  thermal_validate_fair_or_better_measurement_log "$thermal_measurement_log" \
-    "$maximum_sample_gap_seconds"
-  measurement_samples=$THERMAL_LOG_SAMPLES
-  measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-  non_nominal_measurement_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
-  fair_measurement_samples=$THERMAL_LOG_FAIR_SAMPLES
-  over_limit_measurement_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
-  telemetry_gaps=$THERMAL_LOG_GAPS
-  thermal_validate_settle_log "$thermal_settle_log" 60 \
-    "$maximum_settle_sample_gap_seconds"
-  settle_samples=$THERMAL_LOG_SAMPLES
-  settle_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-  settle_telemetry_gaps=$THERMAL_LOG_GAPS
-
-  jq -n --arg benchmark_summary_sha256 \
-    "$(sha256_file "$benchmark_dir/summary.json")" \
-    --arg settle_log_sha256 "$(sha256_file "$thermal_settle_log")" \
-    --arg measurement_log_sha256 "$(sha256_file "$thermal_measurement_log")" \
-    --argjson settle_seconds 60 \
-    --argjson settle_duration_seconds "$settle_duration_seconds" \
-    --argjson settle_samples "$settle_samples" \
-    --argjson measurement_samples "$measurement_samples" \
-    --argjson measurement_duration_seconds "$measurement_duration_seconds" \
-    --argjson sample_interval_seconds "$sample_interval_seconds" \
-    --argjson maximum_sample_gap_seconds "$maximum_sample_gap_seconds" \
-    --argjson settle_sample_interval_seconds "$settle_sample_interval_seconds" \
-    --argjson maximum_settle_sample_gap_seconds "$maximum_settle_sample_gap_seconds" \
-    --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
-    --argjson fair_measurement_samples "$fair_measurement_samples" \
-    --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
-    --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
-    --argjson telemetry_gaps "$telemetry_gaps" \
-    '{status:"pass",phase:"qwen38-long-decode",thermal_status:"fair_or_better",
-      required_start_state:"nominal_or_fair",
-      maximum_measurement_state:"fair",
-      runtime_preflight:"pass",measurement_scope:"full-abba-benchmark",
-      benchmark_summary_sha256:$benchmark_summary_sha256,
-      settle_seconds:$settle_seconds,settle_duration_seconds:$settle_duration_seconds,
-      settle_samples:$settle_samples,measurement_samples:$measurement_samples,
-      measurement_duration_seconds:$measurement_duration_seconds,
-      sample_interval_seconds:$sample_interval_seconds,
-      maximum_sample_gap_seconds:$maximum_sample_gap_seconds,
-      settle_sample_interval_seconds:$settle_sample_interval_seconds,
-      maximum_settle_sample_gap_seconds:$maximum_settle_sample_gap_seconds,
-      non_nominal_measurement_samples:$non_nominal_measurement_samples,
-      fair_measurement_samples:$fair_measurement_samples,
-      over_limit_measurement_samples:$over_limit_measurement_samples,
-      settle_telemetry_gaps:$settle_telemetry_gaps,telemetry_gaps:$telemetry_gaps,
-      settle_log_sha256:$settle_log_sha256,
-      measurement_log_sha256:$measurement_log_sha256}' >"$thermal_summary.tmp"
-  mv "$thermal_summary.tmp" "$thermal_summary"
-  jq -n --slurpfile benchmark "$benchmark_dir/summary.json" \
-    --slurpfile thermal "$thermal_summary" \
-    '{schema_version:1,status:"pass",benchmark:$benchmark[0],thermal:$thermal[0]}' \
-    >"$out/receipt.json.tmp"
-  mv "$out/receipt.json.tmp" "$out/receipt.json"
-  bash scripts/verify_qwen38_long_decode_receipt.sh release "$out" \
-    "$EXPECTED_SHA" "$CRATE_SHA256" "$binary_sha" "$QWEN38_MODEL_SHA256"
-
-}
 
 work_qwen38_structured() {
   start_server qwen38 structured-outputs scripts/serve_qwen38_opencode.sh \
@@ -1790,7 +1675,7 @@ jq -n \
   --arg qwen_r2c_sha "$(sha256_file "$OUT_ROOT/qwen/r2c-structured/summary.json")" \
   --arg qwen_cumulative_sha "$(sha256_file "$OUT_ROOT/qwen/cumulative/cumulative-release-summary.json")" \
   --arg qwen_cancellation_sha "$(sha256_file "$OUT_ROOT/qwen/cancellation/cancellation-summary.json")" \
-  --arg qwen38_long_decode_sha "$(sha256_file "$OUT_ROOT/qwen38/long-decode/receipt.json")" \
+  --arg qwen38_long_decode_sha "$(sha256_file "$OUT_ROOT/qwen38/long-decode/final/receipt.json")" \
   --arg qwen38_r2c_sha "$(sha256_file "$OUT_ROOT/qwen38/r2c-structured/summary.json")" \
   --argjson power_policy_guarded "$power_policy_guarded" \
   --argjson power_guarded_ac "$power_guarded_ac" \
@@ -1823,7 +1708,7 @@ jq -n \
   --slurpfile qwen_r2c "$OUT_ROOT/qwen/r2c-structured/summary.json" \
   --slurpfile qwen_cumulative "$OUT_ROOT/qwen/cumulative/cumulative-release-summary.json" \
   --slurpfile qwen_cancellation "$OUT_ROOT/qwen/cancellation/cancellation-summary.json" \
-  --slurpfile qwen38_long_decode "$OUT_ROOT/qwen38/long-decode/receipt.json" \
+  --slurpfile qwen38_long_decode "$OUT_ROOT/qwen38/long-decode/final/receipt.json" \
   --slurpfile qwen38_r2c "$OUT_ROOT/qwen38/r2c-structured/summary.json" \
   --slurpfile dependency_provenance "$dependency_provenance_receipt" \
   'if (($qwen_cancellation | length) != 1
@@ -2140,7 +2025,11 @@ case "$work_id" in
   gemma-parity-long-resume) work_gemma_parity_long_resume ;;
   qwen-process-a) work_qwen_process_a ;;
   qwen-process-b) work_qwen_process_b ;;
-  qwen38-long-decode) run_qwen38_long_decode_release_gate ;;
+  qwen38-long-decode-trial-1) run_qwen38_long_decode_trial 1 ;;
+  qwen38-long-decode-trial-2) run_qwen38_long_decode_trial 2 ;;
+  qwen38-long-decode-trial-3) run_qwen38_long_decode_trial 3 ;;
+  qwen38-long-decode-trial-4) run_qwen38_long_decode_trial 4 ;;
+  qwen38-long-decode-aggregate) run_qwen38_long_decode_aggregate ;;
   qwen38-structured) work_qwen38_structured ;;
   finalize) work_finalize ;;
 esac

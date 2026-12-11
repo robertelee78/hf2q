@@ -307,6 +307,167 @@ class PortableEvidenceTests(unittest.TestCase):
             self.assertEqual([json.loads(line)["thermal"] for line in path.read_text().splitlines()],
                              ["fair", "fair"])
 
+    def test_five_qwen_stages_retain_separate_seals_in_the_portable_manifest(self):
+        stages = [(f"qwen38-long-decode-trial-{index}", f"qwen38/long-decode/arms/trial-{index}-{mode}")
+                  for index, mode in enumerate(("off", "auto", "auto", "off"), 1)]
+        stages.append(("qwen38-long-decode-aggregate", "qwen38/long-decode/final"))
+        ledger = self.manifest["phase_ledger"]
+        actual = [row for row in ledger["attempts"] if row["phase"].startswith("qwen38-long-decode")]
+        self.assertEqual([row["phase"] for row in actual], [phase for phase, _ in stages])
+        for binding, (phase, prefix) in zip(actual, stages):
+            end_path = gate.attempt_path(self.root, phase, "end")
+            end = gate.load(end_path)
+            self.assertEqual(binding["end_sha256"], gate.sha256(end_path))
+            artifact = end["artifacts"][f"{prefix}/raw-receipt.json"]
+            self.assertEqual(artifact["snapshot"], f"{gate.STATE}/raw/{phase}/{prefix}/raw-receipt.json")
+            self.assertEqual(gate.load(self.root / artifact["snapshot"]), {"status": "pass", "phase": phase})
+        self.assertEqual(gate.verify_evidence(self.root, self.manifest), ledger)
+
+    def test_qwen_plan_cannot_omit_duplicate_or_reorder_a_stage(self):
+        path = self.root / gate.STATE / "plan.json"
+        original = gate.load(path)
+        phases = original["required_phases"]
+        index = phases.index("qwen38-long-decode-trial-2")
+        for changed in (phases[:index] + phases[index + 1:],
+                        phases[:index] + [phases[index]] + phases[index:],
+                        phases[:index] + [phases[index + 1], phases[index]] + phases[index + 2:]):
+            with self.subTest(phases=changed):
+                put(path, dict(original, required_phases=changed))
+                with self.assertRaisesRegex(gate.Refusal, "selected, reordered or altered required phase set"):
+                    gate.verify_evidence(self.root)
+
+    def test_each_qwen_stage_keeps_the_original_ticket_deadlines(self):
+        self.assertEqual((gate.TERM_SECONDS, gate.KILL_SECONDS, gate.WALL_SECONDS), (520, 525, 540))
+        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
+        for phase in gate.PHASES:
+            if not phase.startswith("qwen38-long-decode"):
+                continue
+            with self.subTest(phase=phase):
+                path = gate.attempt_path(self.root, phase, "ticket")
+                original = gate.load(path)
+                self.assertEqual(original["term_after_seconds"], 520)
+                self.assertEqual(original["deadline_ns"] - original["began_ns"], 540 * 10**9)
+                for change in ({"term_after_seconds": 521},
+                               {"wall_limit_seconds": 541, "deadline_ns": original["began_ns"] + 541 * 10**9}):
+                    altered = dict(original, **change)
+                    put(path, altered)
+                    self.change_end(phase, lambda row: row.update(ticket_sha256=gate.sha256(path),
+                                                                 deadline_ns=altered["deadline_ns"]))
+                    with self.assertRaisesRegex(gate.Refusal, "deadline or forced cleanup"):
+                        gate.verify_record(self.root, phase, plan_sha, {})
+                put(path, original)
+
+    def test_qwen_predecessor_raw_corruption_is_rejected_before_later_dispatch(self):
+        phase = "qwen38-long-decode-trial-1"
+        end = gate.load(gate.attempt_path(self.root, phase, "end"))
+        name = "qwen38/long-decode/arms/trial-1-off/raw-receipt.json"
+        put(self.root / end["artifacts"][name]["snapshot"], {"status": "pass", "phase": "foreign"})
+        self.rejects()
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        for work in ("qwen38-long-decode-trial-2", "qwen38-long-decode-trial-3",
+                     "qwen38-long-decode-trial-4", "qwen38-long-decode-aggregate"):
+            with self.subTest(work=work):
+                path = gate.attempt_path(self.root, work, "start")
+                original = gate.load(path)
+                path.unlink()
+                with mock.patch.object(gate, "verify_current", return_value=plan):
+                    with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
+                        gate.dispatch(self.root, work, gate.canonical_script(None))
+                self.assertFalse(path.exists())
+                put(path, original)
+
+    def test_qwen_foreign_plan_seal_is_rejected_even_with_rebound_dispatch(self):
+        phase = "qwen38-long-decode-trial-1"
+        self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
+            gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen38-long-decode-trial-2"))
+        self.rejects()
+
+    def test_unrecorded_qwen_raw_predecessor_file_is_not_a_valid_seal(self):
+        phase = "qwen38-long-decode-trial-1"
+        put(self.root / gate.STATE / "raw" / phase / "qwen38/long-decode/arms/trial-1-off/injected.json",
+            {"status": "pass"})
+        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
+        with self.assertRaisesRegex(gate.Refusal, "unrecorded raw snapshot artifact"):
+            gate.verify_record(self.root, phase, plan_sha, {})
+
+    def test_qwen_replayed_or_out_of_order_predecessor_chain_is_rejected(self):
+        phase = "qwen38-long-decode-trial-2"
+        path = gate.attempt_path(self.root, phase, "start")
+        original = gate.load(path)
+        for change in ({"previous_end_sha256": "f" * 64}, {"began_ns": 0}):
+            with self.subTest(change=change):
+                put(path, dict(original, **change))
+                plan = gate.load(self.root / gate.STATE / "plan.json")
+                with self.assertRaisesRegex(gate.Refusal, "stale/replayed or overlapping attempt"):
+                    gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen38-long-decode-trial-3"))
+
+    def test_each_qwen_stage_must_have_completed_sealed_evidence(self):
+        for phase in gate.PHASES:
+            if not phase.startswith("qwen38-long-decode"):
+                continue
+            with self.subTest(phase=phase):
+                path = gate.attempt_path(self.root, phase, "end")
+                original = path.read_bytes()
+                path.unlink()
+                self.rejects()
+                put(path, original)
+
+    def test_qwen_authorization_revalidates_all_raw_predecessors_before_child_work(self):
+        work = "qwen38-long-decode-aggregate"
+        index = gate.PHASES.index(work)
+        for later in (*gate.PHASES[index + 1:], "finalize"):
+            for kind in ("start", "ticket", "end", "dispatch"):
+                gate.attempt_path(self.root, later, kind).unlink()
+        gate.attempt_path(self.root, work, "end").unlink()
+        gate.attempt_path(self.root, work, "dispatch").unlink()
+        start_path = gate.attempt_path(self.root, work, "start")
+        start = gate.load(start_path)
+        token = "a" * 64
+        identity = gate.process_identity(os.getpid())
+        start.update(driver=identity, capability_sha256=gate.digest_bytes(token.encode()))
+        put(start_path, start)
+        ticket_path = gate.attempt_path(self.root, work, "ticket")
+        ticket = gate.load(ticket_path)
+        ticket.update(ticket_process=identity, start_sha256=gate.sha256(start_path))
+        put(ticket_path, ticket)
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        environment = {"CACHE_RELEASE_INTERNAL": token, "CACHE_RELEASE_INTERNAL_RECEIPT": str(start_path)}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(gate, "GLOBAL_LOCK", Path(self.temp.name) / "authorization.lock"), \
+                mock.patch.object(gate, "verify_current", return_value=plan), gate.driver_lock():
+            for launching in (True, False):
+                self.assertEqual(gate.authorize(self.root, work, launching_ticket=launching), start)
+            for ordinal, mode in enumerate(("off", "auto", "auto", "off"), 1):
+                phase = f"qwen38-long-decode-trial-{ordinal}"
+                end_path = gate.attempt_path(self.root, phase, "end")
+                end = gate.load(end_path)
+                name = f"qwen38/long-decode/arms/trial-{ordinal}-{mode}/raw-receipt.json"
+                raw_path = self.root / end["artifacts"][name]["snapshot"]
+                original_raw = raw_path.read_bytes()
+                put(raw_path, {"phase": "foreign", "status": "pass"})
+                for launching in (True, False):
+                    with self.subTest(phase=phase, launching=launching, fault="raw"):
+                        with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
+                            gate.authorize(self.root, work, launching_ticket=launching)
+                put(raw_path, original_raw)
+                dispatch_path = gate.attempt_path(self.root, phase, "dispatch")
+                original_dispatch = dispatch_path.read_bytes()
+                self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
+                with self.subTest(phase=phase, fault="foreign-plan"):
+                    with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
+                        gate.authorize(self.root, work)
+                put(end_path, end)
+                dispatch_path.unlink()
+                with self.subTest(phase=phase, fault="incomplete"):
+                    with self.assertRaisesRegex(gate.Refusal, "missing or linked file"):
+                        gate.authorize(self.root, work)
+                put(dispatch_path, original_dispatch)
+            put(gate.attempt_path(self.root, "qwen38-structured", "start"), {})
+            with self.assertRaisesRegex(gate.Refusal, "out-of-order or replayed phase attempt"):
+                gate.authorize(self.root, work)
+
     def test_missing_end_is_interrupted_not_resumable(self):
         gate.attempt_path(self.root, gate.PHASES[2], "end").unlink()
         self.rejects()

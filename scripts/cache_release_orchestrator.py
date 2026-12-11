@@ -40,7 +40,9 @@ PHASES = (
     "gemma-parity-n8", "gemma-parity-n8-seed-budget", "gemma-parity-n8-tiny-hybrid",
     "gemma-parity-n8-tiny-full-tq", "gemma-parity-boundary-tail",
     "gemma-parity-long-resume", "qwen-process-a", "qwen-process-b",
-    "qwen38-long-decode", "qwen38-structured",
+    "qwen38-long-decode-trial-1", "qwen38-long-decode-trial-2",
+    "qwen38-long-decode-trial-3", "qwen38-long-decode-trial-4",
+    "qwen38-long-decode-aggregate", "qwen38-structured",
 )
 BUILDS = ("build-probe", "build-debug", "build-release", "build-lcp", "build-fixtures")
 TEST_BINARIES = {"debug-bin": "build/hf2q-debug-tests", "release-bin": "build/hf2q-release-tests",
@@ -73,7 +75,9 @@ COVERAGE = {
        ("n4", "n8", "n8-seed-budget", "n8-tiny-hybrid", "n8-tiny-full-tq", "boundary-tail", "long-resume")},
     "qwen-process-a": ["qwen/" + p for p in ("process-a", "cumulative", "lifecycle", "r2c-structured")],
     "qwen-process-b": ["qwen/process-b", "qwen/cancellation"],
-    "qwen38-long-decode": ["qwen38/long-decode"],
+    **{f"qwen38-long-decode-trial-{index}": [f"qwen38/long-decode/arms/trial-{index}-{mode}"]
+       for index, mode in enumerate(("off", "auto", "auto", "off"), 1)},
+    "qwen38-long-decode-aggregate": ["qwen38/long-decode/final"],
     "qwen38-structured": ["qwen38/structured-outputs", "qwen38/r2c-structured"],
 }
 FAMILIES = {"deepseek": ("DEEPSEEK", "deepseek4"), "gemma": ("GEMMA", "gemma4"),
@@ -633,8 +637,18 @@ def authorize(root: Path, work: str, launching_ticket: bool = False) -> dict:
     require(pid == ancestor["pid"], "internal work is not a descendant of its owned ticket/driver")
     require(not attempt_path(root, work, "end").exists(), "completed work cannot be authorized again")
     if work not in BUILDS:
-        verify_current(root, canonical_script(None), check_configuration=False)
+        plan = verify_current(root, canonical_script(None), check_configuration=False)
         require(start["plan_sha256"] == sha256(root / STATE / "plan.json"), "authorized phase plan mismatch")
+        index = len(PHASES) if work == "finalize" else PHASES.index(work)
+        builds, phases = verify_attempts(root, plan, {}, index)
+        previous = (phases or builds)[-1]
+        previous_time = (load(attempt_path(root, PHASES[index - 1], "end"))["ended_ns"]
+                         if index else plan["created_ns"])
+        require(start["previous_end_sha256"] == previous["end_sha256"] and start["began_ns"] >= previous_time
+                and start["argv"] == [*plan["source_argv"], work], f"{work}: stale/replayed or foreign authorization")
+        require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES[index + 1:])
+                and (work == "finalize" or not attempt_path(root, "finalize", "start").exists()),
+                "out-of-order or replayed phase attempt")
     elif work != BUILDS[0]:
         verify_builds(root, {}, BUILDS.index(work))
     return start
@@ -1153,11 +1167,13 @@ def verify_record(root: Path, work: str, plan_sha: str | None, latest: dict) -> 
             f"{work}: deadline or forced cleanup")
     coverage_check(work, end["artifacts"])
     verify_telemetry(root, work, end)
+    raw = inventory(below(root, f"{STATE}/raw/{work}"), exclude_state=False)
     for name, desc in end["artifacts"].items():
-        path = below(root, desc["snapshot"])
         require(desc["snapshot"] == f"{STATE}/raw/{work}/{name}", f"{work}: raw snapshot path mismatch")
-        require(descriptor(path) == {"sha256": desc["sha256"], "bytes": desc["bytes"]}, f"{work}: raw artifact tampered: {name}")
+        require(raw.get(name) == {"sha256": desc["sha256"], "bytes": desc["bytes"]},
+                f"{work}: raw artifact tampered: {name}")
         latest[name] = {"sha256": desc["sha256"], "bytes": desc["bytes"]}
+    require(set(raw) == set(end["artifacts"]), f"{work}: unrecorded raw snapshot artifact")
     if end["child_log"] is not None:
         require(descriptor(root / STATE / "logs" / f"{work}.child.log") == end["child_log"], f"{work}: child log tampered")
     return {"phase": work, "start_sha256": sha256(start_path), "ticket_sha256": sha256(ticket_path),
@@ -1177,6 +1193,34 @@ def verify_builds(root: Path, latest: dict, count: int | None = None) -> list:
         previous_time = load(attempt_path(root, work, "end"))["ended_ns"]
         bindings.append(binding)
     return bindings
+
+
+def verify_attempts(root: Path, plan: dict, latest: dict, count: int | None = None) -> tuple[list, list]:
+    """Validate an ordered sealed prefix against its one frozen build/plan."""
+    expected_argv = ["bash", str(Path(plan["source_root"]) / "scripts" / "run_agentic_cache_release_gate.sh"), "_work"]
+    require(plan["source_argv"] == expected_argv, "plan has alternate workload argv")
+    builds = verify_builds(root, latest)
+    require(plan["build_end_sha256"] == builds[-1]["end_sha256"]
+            and plan["build_attempts"] == builds, "plan does not bind genuine build attempts")
+    require(load(attempt_path(root, BUILDS[-1], "end"))["ended_ns"] <= plan["created_ns"], "plan predates build completion")
+    phases = PHASES[:count]
+    for work in (*BUILDS, *phases):
+        start = load(attempt_path(root, work, "start"))
+        require(start["out_root"] == plan["out_root"] and start["argv"] == [*expected_argv, work],
+                f"{work}: different output root or workload argv")
+    bindings = []
+    previous = plan["created_ns"]
+    previous_end_sha = plan["build_end_sha256"]
+    plan_sha = sha256(root / STATE / "plan.json")
+    for work in phases:
+        start = load(attempt_path(root, work, "start"))
+        require(start["began_ns"] >= previous and start["previous_end_sha256"] == previous_end_sha,
+                f"{work}: stale/replayed or overlapping attempt")
+        binding = verify_record(root, work, plan_sha, latest)
+        previous = load(attempt_path(root, work, "end"))["ended_ns"]
+        previous_end_sha = binding["end_sha256"]
+        bindings.append(binding)
+    return builds, bindings
 
 def verify_frozen_identities(root: Path, plan: dict) -> None:
     """Cross-link inventories, rather than merely trusting a bag of digests."""
@@ -1319,27 +1363,10 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
     require(admission["source_files"] == plan["source_files"] and admission["source_sha"] == plan["source_sha"]
             and admission["identity"] == plan["candidate"]["identity"]
             and admission["configuration"] == plan["configuration"], "frozen plan differs from prebuild admission")
-    expected_argv = ["bash", str(Path(plan["source_root"]) / "scripts" / "run_agentic_cache_release_gate.sh"), "_work"]
-    require(plan["source_argv"] == expected_argv, "plan has alternate workload argv")
-    for work in (*BUILDS, *PHASES, *(("finalize",) if manifest is not None else ())):
-        start = load(attempt_path(root, work, "start"))
-        require(start["out_root"] == plan["out_root"] and start["argv"] == [*expected_argv, work],
-                f"{work}: different output root or workload argv")
     latest = {}
-    build_bindings = verify_builds(root, latest)
-    require(plan["build_end_sha256"] == build_bindings[-1]["end_sha256"]
-            and plan["build_attempts"] == build_bindings, "plan does not bind genuine build attempts")
-    require(load(attempt_path(root, BUILDS[-1], "end"))["ended_ns"] <= plan["created_ns"], "plan predates build completion")
-    bindings = []
-    previous = plan["created_ns"]
-    previous_end_sha = plan["build_end_sha256"]
-    for work in PHASES:
-        start = load(attempt_path(root, work, "start"))
-        require(start["began_ns"] >= previous and start["previous_end_sha256"] == previous_end_sha, f"{work}: stale/replayed or overlapping attempt")
-        binding = verify_record(root, work, plan_sha, latest)
-        end = load(attempt_path(root, work, "end"))
-        previous, previous_end_sha = end["ended_ns"], binding["end_sha256"]
-        bindings.append(binding)
+    build_bindings, bindings = verify_attempts(root, plan, latest)
+    previous = load(attempt_path(root, PHASES[-1], "end"))["ended_ns"]
+    previous_end_sha = bindings[-1]["end_sha256"]
     allowed = {f"{work}.{kind}.json" for work in (*BUILDS, *PHASES) for kind in ("start", "ticket", "end", "dispatch")}
     actual = {p.name for p in (root / STATE / "attempts").iterdir()}
     finalize_names = {f"finalize.{kind}.json" for kind in ("start", "ticket", "end", "dispatch")}
@@ -1354,6 +1381,9 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
         verify_manifest_identity(plan, manifest)
         final = verify_record(root, "finalize", plan_sha, latest)
         final_start = load(attempt_path(root, "finalize", "start"))
+        require(final_start["out_root"] == plan["out_root"]
+                and final_start["argv"] == [*plan["source_argv"], "finalize"],
+                "finalize: different output root or workload argv")
         require(final_start["previous_end_sha256"] == previous_end_sha and final_start["began_ns"] >= previous,
                 "stale finalization attempt")
         require(final["phase"] == "finalize", "invalid finalization")
@@ -1446,7 +1476,10 @@ def make_plan(root: Path, script: Path) -> None:
 
 def verify_current(root: Path, script: Path, check_configuration: bool = True) -> dict:
     plan = load(root / STATE / "plan.json")
-    require(plan["required_phases"] == list(PHASES) and plan["dag"] == phase_dag(), "plan phase set changed")
+    require(plan["required_phases"] == list(PHASES) and plan["dag"] == phase_dag()
+            and plan["coverage"] == COVERAGE, "plan phase set changed")
+    require(plan["wall_limit_seconds"] == WALL_SECONDS and plan["term_after_seconds"] == TERM_SECONDS,
+            "altered ticket deadline")
     require(plan["out_root"] == str(root) and plan["source_root"] == str(script.parent.parent), "plan belongs to another checkout/output root")
     require(plan["source_files"] == source_files(script.parent.parent) and source_sha(script.parent.parent) == plan["source_sha"], "source changed after plan freeze")
     require(plan["candidate"] == candidate_inputs(root) and plan["models"] == model_inputs(root), "candidate/model identity changed after freeze")
@@ -1464,14 +1497,13 @@ def dispatch(root: Path, work: str, script: Path) -> None:
     previous_end = None
     latest = {}
     if work not in BUILDS:
-        verify_current(root, script)
+        plan = verify_current(root, script)
         plan_sha = sha256(root / STATE / "plan.json")
         expected_index = len(PHASES) if work == "finalize" else PHASES.index(work)
-        builds = verify_builds(root, latest)
-        previous_end = builds[-1]["end_sha256"]
-        for phase in PHASES[:expected_index]:
-            previous_end = verify_record(root, phase, plan_sha, latest)["end_sha256"]
-        require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES[expected_index:]),
+        builds, phases = verify_attempts(root, plan, latest, expected_index)
+        previous_end = (phases or builds)[-1]["end_sha256"]
+        require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES[expected_index:])
+                and not attempt_path(root, "finalize", "start").exists(),
                 "out-of-order or replayed phase attempt")
         if work == "finalize":
             verify_evidence(root)
