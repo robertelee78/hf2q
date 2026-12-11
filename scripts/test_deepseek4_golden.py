@@ -397,7 +397,8 @@ class ConsumerEdges(unittest.TestCase):
 
     def test_expired_or_unagreed_reservation_cannot_authorize_a_window(self):
         receipt = {"schema": "vox.room.op/1", "type": "claim", "status": "posted", "outcome": "applied",
-                   "ok": True, "resource": "Studio-B1-golden-window", "session": "fixture-session", "room": "fixture-room",
+                   "ok": True, "entry_hash": "fixture-acquisition",
+                   "resource": "Studio-B1-golden-window", "session": "fixture-session", "room": "fixture-room",
                    "unagreed": [], "state": {"resource": "Studio-B1-golden-window", "state": "held", "mine": True,
                    "owner_session": "fixture-session", "acquisition": "fixture-acquisition", "since_millis": 1, "expires_millis": 5}}
         for case in ("expired", "unagreed", "wrong-owner"):
@@ -409,6 +410,32 @@ class ConsumerEdges(unittest.TestCase):
                     bad["state"]["owner_session"] = "other-session"
                 with self.assertRaises(golden.Refusal):
                     golden.validate_reservation(bad, "fixture-session", 5_000_000 if case == "expired" else 2_000_000)
+
+    def test_retried_winning_claim_uses_authentic_renewed_lease(self):
+        receipt = {"schema": "vox.room.op/1", "type": "claim", "status": "already-posted", "outcome": "applied",
+                   "ok": True, "entry_hash": "fixture-acquisition", "resource": "Studio-B1-golden-window",
+                   "session": "fixture-session", "room": "fixture-room", "unagreed": [],
+                   "state": {"resource": "Studio-B1-golden-window", "state": "held", "mine": True,
+                             "owner_session": "fixture-session", "acquisition": "fixture-acquisition",
+                             "since_millis": 1, "expires_millis": 10}}
+        golden.validate_reservation(receipt, "fixture-session", 6_000_000, 9_000_000)
+        for case in ("expired", "different-claim", "lost", "renew-only", "unagreed", "wrong-owner"):
+            with self.subTest(case=case):
+                bad = copy.deepcopy(receipt)
+                if case == "expired":
+                    bad["state"]["expires_millis"] = 8
+                elif case == "different-claim":
+                    bad["entry_hash"] = "another-claim"
+                elif case == "lost":
+                    bad["outcome"] = "lost"
+                elif case == "renew-only":
+                    bad["type"] = "renew"
+                elif case == "unagreed":
+                    bad["unagreed"] = ["fixture-peer"]
+                else:
+                    bad["state"]["owner_session"] = "another-session"
+                with self.assertRaises(golden.Refusal):
+                    golden.validate_reservation(bad, "fixture-session", 6_000_000, 9_000_000)
 
     def test_changed_token_digest_and_floating_token_id_are_refused(self):
         for case in ("digest", "float"):
@@ -446,6 +473,85 @@ class ConsumerEdges(unittest.TestCase):
             {"kind": "rows_step", "position": 6680, "rows": 4}]
         with self.assertRaisesRegex(golden.Refusal, "schedule"):
             golden.validate_events(observed, expected)
+
+
+class RecoveryEdges(unittest.TestCase):
+    def test_original_claim_and_linked_renewals_cover_only_continuous_ownership(self):
+        claim = {"schema": "vox.room.op/1", "type": "claim", "status": "posted", "outcome": "applied",
+                 "ok": True, "entry_hash": "fixture-acquisition", "room": "fixture-room",
+                 "resource": "Studio-B1-golden-window", "session": "fixture-session", "unagreed": [],
+                 "state": {"resource": "Studio-B1-golden-window", "state": "held", "mine": True,
+                           "owner_fp": "fixture-owner", "owner_session": "fixture-session",
+                           "acquisition": "fixture-acquisition", "since_millis": 1000,
+                           "expires_millis": 11000, "ttl_secs": 10}}
+        first = copy.deepcopy(claim)
+        first.update(type="renew", entry_hash="renewal-one")
+        del first["unagreed"]
+        first["state"]["expires_millis"] = 15000
+        second = copy.deepcopy(first)
+        second.update(entry_hash="renewal-two")
+        second["state"]["expires_millis"] = 23000
+        bundle = {"schema": golden.RESERVATION_SCHEMA, "claim": claim, "renewals": [first, second]}
+        golden.validate_reservation(bundle, "fixture-session", 20_000_000_000, 22_000_000_000)
+        for case in ("gap", "acquisition", "room", "owner", "unagreed-original", "expired", "reordered"):
+            with self.subTest(case=case):
+                bad = copy.deepcopy(bundle)
+                if case == "gap":
+                    bad["renewals"][0]["state"]["expires_millis"] = 25000
+                elif case == "acquisition":
+                    bad["renewals"][1]["state"]["acquisition"] = "reacquired"
+                elif case == "room":
+                    bad["renewals"][1]["room"] = "other-room"
+                elif case == "owner":
+                    bad["renewals"][1]["state"]["owner_fp"] = "other-owner"
+                elif case == "unagreed-original":
+                    bad["claim"]["unagreed"] = ["fixture-peer"]
+                elif case == "expired":
+                    bad["renewals"] = [first]
+                else:
+                    bad["renewals"].reverse()
+                with self.assertRaises(golden.Refusal):
+                    golden.validate_reservation(bad, "fixture-session", 20_000_000_000, 22_000_000_000)
+
+    def test_sealed_bounds_cannot_masquerade_as_precise_legacy_observations(self):
+        entries = []
+        for arm, corpus, route, runs in golden.observation_order("capture"):
+            entries.append({"arm": arm, "corpus_id": corpus, "route": route, "runs": runs, "binary": "baseline",
+                            "report_dir": f"{arm}/{corpus}/{route}", "report_sha256": SHA,
+                            "log": f"logs/{arm}-{corpus}-{route}.log", "log_sha256": SHA,
+                            "reservation": "receipts/claim.json", "started_unix_ns": 1, "finished_unix_ns": 2})
+        del entries[0]["started_unix_ns"], entries[0]["finished_unix_ns"]
+        entries[0]["sealed_interval"] = "receipts/recovery-seal.json"
+        with self.assertRaises(golden.Refusal):
+            golden.validate_inventory("capture", entries)
+        golden.validate_inventory("capture", entries, recovered_count=1)
+        golden.validate_inventory("capture", entries[:1], recovered_count=1, partial=True)
+        entries[0]["arm"] = "B"
+        with self.assertRaises(golden.Refusal):
+            golden.validate_inventory("capture", entries[:1], recovered_count=1, partial=True)
+
+    def test_recovery_requires_actual_successful_execution_log_not_report_presence(self):
+        import deepseek4_golden_recovery as recovery
+        good = (f"test {golden.TEST} ... ok\\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s\\n").encode()
+        recovery.successful_log(golden, good)
+        for raw in (b"", f"test {golden.TEST} ... ".encode(), good.replace(b"1 passed", b"0 passed"),
+                    good.replace(golden.TEST.encode(), b"another_test")):
+            with self.subTest(raw=raw):
+                with self.assertRaises(golden.Refusal):
+                    recovery.successful_log(golden, raw)
+
+    def test_checkpoint_retains_last_completed_observation_before_next_launch(self):
+        import deepseek4_golden_recovery as recovery
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest = {"observations": [{"arm": "A", "route": "serial"}], "result": None}
+            recovery.checkpoint(golden, root, manifest)
+            self.assertEqual(golden.load_json(root / "checkpoint.json"), manifest)
+            manifest["observations"].append({"arm": "A", "route": "one_shot"})
+            recovery.checkpoint(golden, root, manifest)
+            self.assertEqual(golden.load_json(root / "checkpoint.json"), manifest)
+            self.assertFalse((root / "checkpoint.json.tmp").exists())
 
 
 class FrozenGoldenEdges(unittest.TestCase):
