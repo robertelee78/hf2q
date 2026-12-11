@@ -77,12 +77,16 @@ jq '.max_tokens = 64' "$FIXTURE_JSON" >"$OUT_DIR/cancel-request.json"
 cp "$SHORT_FIXTURE_JSON" "$OUT_DIR/tiny-request.json"
 [[ "$(sha256_file "$OUT_DIR/cancel-request.json")" == "$LONG_RUNTIME_SHA256" ]] || exit 2
 
+ceiling_log="$OUT_DIR/prefill-ceiling.log"
+rg -F 'Qwen35 SlotAware prefill transaction ceiling selected' "$SERVER_LOG" >"$ceiling_log"
+prefill_chunk_tokens=$(qwen36_prefill_ceiling_from_log "$ceiling_log" "$MAX_SLOTS")
+
 baseline_chunks=$(count_chunks)
 baseline_cancel=$(cancellation_metric)
 qwen36_write_log_baseline "$SERVER_LOG" "$OUT_DIR/server-log-baseline.json"
 # The power snapshot is intentionally outside the exact-boundary polling loop.
 # On the release host a complete `pmset -g log` scan can take longer than one
-# 2,048-token GPU transaction; the terminal assertion below still detects any
+# bounded GPU transaction; the terminal assertion below still detects any
 # event recorded across the entire request/disconnect interval.
 qwen36_assert_power_guard
 curl --silent --show-error --no-buffer --connect-timeout 5 --max-time 300 \
@@ -182,7 +186,8 @@ long_shape_count=$(rg -c 'chat completion request received.*messages=2 tools=347
 
 chunk_lines="$OUT_DIR/cancelled-long-chunks.log"
 rg "$LONG_PATTERN" "$SERVER_LOG" | sed -n "$((baseline_chunks + 1)),\$p" >"$chunk_lines"
-qwen36_validate_chunk_prefix_lines "$chunk_lines" "$chunks_after_stability"
+qwen36_validate_chunk_prefix_lines "$chunk_lines" "$chunks_after_stability" \
+  "$prefill_chunk_tokens"
 
 final_cancel=$(cancellation_metric)
 qwen36_assert_power_guard
@@ -194,6 +199,7 @@ tiny_sse_sha256=$(sha256_file "$OUT_DIR/tiny-response.sse")
 canceled_sse_sha256=$(sha256_file "$OUT_DIR/cancel-response.sse")
 server_log_delta_sha256=$(sha256_file "$new_log")
 chunk_log_sha256=$(sha256_file "$chunk_lines")
+ceiling_log_sha256=$(sha256_file "$ceiling_log")
 summary="$OUT_DIR/cancellation-summary.json"
 jq -n \
   --arg status pass \
@@ -205,6 +211,8 @@ jq -n \
   --argjson final_cancellation_counter "$final_cancel" \
   --argjson cancellation_delta "$((final_cancel - baseline_cancel))" \
   --argjson max_slots "$MAX_SLOTS" \
+  --argjson prefill_chunk_tokens "$prefill_chunk_tokens" \
+  --arg ceiling_log_sha256 "$ceiling_log_sha256" \
   --argjson pre_tiny_ready_http "$pre_tiny_ready_code" \
   --argjson ready_http "$final_ready_code" \
   --argjson power_event_baseline "$QWEN36_POWER_EVENT_BASELINE" \
@@ -230,7 +238,7 @@ jq -n \
   --argjson cancelled_success_terminal false \
   --argjson same_slot_reuse true \
   --argjson tiny_total_seconds "$(awk -F= '$1 == "total_seconds" { print $2 }' "$OUT_DIR/tiny-curl.metrics")" \
-  '{status:$status,out_dir:$out_dir,binary_path:$binary_path,binary_sha256:$binary_sha256,model_path:$model_path,model_sha256:$model_sha256,server_pid:$server_pid,long_fixture_sha256:$long_fixture_sha256,long_runtime_sha256:$long_runtime_sha256,short_fixture_sha256:$short_fixture_sha256,tools_sha256:$tools_sha256,template_sha256:$template_sha256,max_slots:$max_slots,chunks_at_disconnect:$chunks_at_disconnect,chunks_after_cancel:$chunks_after_cancel,chunks_after_stability:$chunks_after_stability,baseline_cancellation_counter:$baseline_cancellation_counter,final_cancellation_counter:$final_cancellation_counter,cancellation_delta:$cancellation_delta,short_shape_count:$short_shape_count,long_shape_count:$long_shape_count,cancelled_success_terminal:$cancelled_success_terminal,same_slot_reuse:$same_slot_reuse,pre_tiny_ready_http:$pre_tiny_ready_http,ready_http:$ready_http,power_event_baseline:$power_event_baseline,power_event_final:$power_event_final,power_event_delta:$power_event_delta,tiny_content:$tiny_content,tiny_sse_sha256:$tiny_sse_sha256,canceled_sse_sha256:$canceled_sse_sha256,server_log_delta_sha256:$server_log_delta_sha256,chunk_log_sha256:$chunk_log_sha256,tiny_total_seconds:$tiny_total_seconds}' \
+  '{status:$status,out_dir:$out_dir,binary_path:$binary_path,binary_sha256:$binary_sha256,model_path:$model_path,model_sha256:$model_sha256,server_pid:$server_pid,long_fixture_sha256:$long_fixture_sha256,long_runtime_sha256:$long_runtime_sha256,short_fixture_sha256:$short_fixture_sha256,tools_sha256:$tools_sha256,template_sha256:$template_sha256,max_slots:$max_slots,prefill_chunk_tokens:$prefill_chunk_tokens,ceiling_log_sha256:$ceiling_log_sha256,chunks_at_disconnect:$chunks_at_disconnect,chunks_after_cancel:$chunks_after_cancel,chunks_after_stability:$chunks_after_stability,baseline_cancellation_counter:$baseline_cancellation_counter,final_cancellation_counter:$final_cancellation_counter,cancellation_delta:$cancellation_delta,short_shape_count:$short_shape_count,long_shape_count:$long_shape_count,cancelled_success_terminal:$cancelled_success_terminal,same_slot_reuse:$same_slot_reuse,pre_tiny_ready_http:$pre_tiny_ready_http,ready_http:$ready_http,power_event_baseline:$power_event_baseline,power_event_final:$power_event_final,power_event_delta:$power_event_delta,tiny_content:$tiny_content,tiny_sse_sha256:$tiny_sse_sha256,canceled_sse_sha256:$canceled_sse_sha256,server_log_delta_sha256:$server_log_delta_sha256,chunk_log_sha256:$chunk_log_sha256,tiny_total_seconds:$tiny_total_seconds}' \
   >"$summary.tmp"
 qwen36_validate_cancellation_transaction_counts "$summary.tmp"
 jq -e '.status == "pass" and .server_pid > 0 and .max_slots == 1 and (.binary_sha256 | test("^[0-9a-f]{64}$")) and (.model_sha256 | test("^[0-9a-f]{64}$")) and (.chunks_at_disconnect | type) == "number" and (.chunks_after_cancel | type) == "number" and (.chunks_after_stability | type) == "number" and .chunks_at_disconnect == (.chunks_at_disconnect | floor) and .chunks_after_cancel == (.chunks_after_cancel | floor) and .chunks_after_stability == (.chunks_after_stability | floor) and .chunks_at_disconnect == 3 and .cancellation_delta == 1 and .cancelled_success_terminal == false and .same_slot_reuse == true and .tiny_content == "OK" and .pre_tiny_ready_http == 200 and .ready_http == 200 and .short_shape_count == 1 and .long_shape_count == 1 and .chunks_after_cancel >= .chunks_at_disconnect and .chunks_after_cancel <= (.chunks_at_disconnect + 1) and .chunks_after_cancel == .chunks_after_stability and .power_event_delta == 0' "$summary.tmp" >/dev/null

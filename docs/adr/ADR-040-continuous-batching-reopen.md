@@ -1635,6 +1635,25 @@ single slot in 0.415 seconds, and power-event delta 0. Its summary SHA-256 is
 Because the repaired scripts were not yet an immutable packed candidate, this
 is focused causal confirmation only, not release authority.
 
+The later exact-main run `48700817567` on
+`c2d52a160d9963260182ee2c47c2608a90c1b0f9` completed all DeepSeek and Gemma
+phases and Qwen process A, then failed the one-slot cancellation collector.
+Production explicitly selected a 4,096-token ceiling for its single slot
+(the multi-slot ceiling remains 2,048). The request disconnected after three
+commits, finished one in-flight commit, stopped advancing, and recovered with
+an exact `OK`; the collector nevertheless applied its four-slot 2,048-token
+prefix assertion. The failed canonical result remains failed.
+
+Cancellation evidence MUST bind exactly one production ceiling witness to the
+declared slot count and validate contiguous request-scoped chunks against that
+observed positive ceiling, bounded by the existing 4,096-token maximum. Retain
+the witness and its digest in the receipt. The four-slot overlap validators
+remain strict at 2,048 tokens. Disconnect after exactly three commits, at most
+one in-flight transaction, stability, no successful cancellation terminal,
+readiness and exact same-slot `OK` recovery are unchanged. This collector
+correction neither changes the scheduler nor qualifies the full release gate;
+a fresh exact-main packed run remains required.
+
 That interruption also exposed a defect in the old power-event evidence: it
 compared the total number of matching rows in the rolling `pmset -g log`.
 The old matcher did not include `Entering DarkWake state`, and older matching
