@@ -532,9 +532,10 @@ class RecoveryEdges(unittest.TestCase):
 
     def test_recovery_requires_actual_successful_execution_log_not_report_presence(self):
         import deepseek4_golden_recovery as recovery
-        good = (f"test {golden.TEST} ... ok\\n"
-                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s\\n").encode()
+        good = (f"test {golden.TEST} ... ok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s\n").encode()
         recovery.successful_log(golden, good)
+        recovery.successful_log(golden, good.replace(b"... ok", b"... [DUMP] layer state\nok"))
         for raw in (b"", f"test {golden.TEST} ... ".encode(), good.replace(b"1 passed", b"0 passed"),
                     good.replace(golden.TEST.encode(), b"another_test")):
             with self.subTest(raw=raw):

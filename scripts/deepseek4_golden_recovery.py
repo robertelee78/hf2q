@@ -57,8 +57,8 @@ def validate_bounds(g, seal, envelope, count):
 
 def successful_log(g, raw):
     text = raw.decode("utf-8")
-    g.require(f"test {g.TEST} ... ok" in text
-              and re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [\d.]+s", text),
+    g.require(f"test {g.TEST} ... " in text
+              and re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [\d.]+s\s*\Z", text),
               "recovery lacks successful original execution evidence")
 
 
