@@ -448,5 +448,118 @@ class ConsumerEdges(unittest.TestCase):
             golden.validate_events(observed, expected)
 
 
+class FrozenGoldenEdges(unittest.TestCase):
+    """Small metadata consumers only; actual CLI replay still requires raw captures."""
+
+    def snapshot(self):
+        identity = {
+            "source": "a" * 40, "binary_sha256": SHA, "model_sha256": golden.MODEL_SHA,
+            "model_bytes": golden.MODEL_BYTES, "corpus_sha256": SHA,
+            "native_version": golden.NATIVE_VERSION, "native_checksum": golden.NATIVE_CHECKSUM,
+            "build": {"profile": "release"}, "metallib_sha256": [SHA],
+            "build_identity_sha256": SHA, "host": {"macos": "consumer fixture"},
+            "host_identity_sha256": SHA,
+        }
+        entries = []
+        for corpus, route in golden.INVENTORY:
+            phases = ("prefill", "decode", "mixed_decode", "mixed_prefill") if route == "mixed" else ("prefill", "decode")
+            entries.append({
+                "corpus_id": corpus, "route": route,
+                "mode": "diagnostic" if route == "diagnostic" else "production",
+                "resolved_routes": {"wrapper_prefill_max_rows": 2048},
+                "payload": {
+                    "lanes": [{"final_logits_sha256": SHA, "anchor_sha256": SHA,
+                               "generated_token_ids": [3, 7]}],
+                    "diagnostic": [{"sha256": SHA}] if route == "diagnostic" else [],
+                },
+                "medians_ms": {phase: {"A": 100.0, "B": 110.0} for phase in phases},
+            })
+        return {"schema": golden.GOLDEN_SCHEMA, "identity": identity, "entries": entries,
+                "capture_manifest_sha256": SHA,
+                "scope": "Frozen numerical drift detector; not same-window performance acceptance."}
+
+    def test_new_binary_and_timings_do_not_replace_the_live_performance_gate(self):
+        expected = self.snapshot()
+        actual = copy.deepcopy(expected)
+        actual["identity"].update(source="b" * 40, binary_sha256="b" * 64)
+        actual["capture_manifest_sha256"] = "b" * 64
+        for entry in actual["entries"]:
+            for phase in entry["medians_ms"]:
+                entry["medians_ms"][phase] = {"A": 200.0, "B": 300.0}
+        result = golden.compare_frozen(expected, actual)
+        self.assertTrue(result["payload_equal"])
+        self.assertIn("performance remains required", result["scope"])
+
+    def test_each_frozen_numerical_payload_remains_binding(self):
+        for kind in ("logits", "transcript", "anchor", "diagnostic"):
+            with self.subTest(kind=kind):
+                expected = self.snapshot()
+                actual = copy.deepcopy(expected)
+                index = next(i for i, item in enumerate(actual["entries"]) if item["route"] == "diagnostic") if kind == "diagnostic" else 0
+                payload = actual["entries"][index]["payload"]
+                if kind == "diagnostic":
+                    payload["diagnostic"][0]["sha256"] = "b" * 64
+                elif kind == "transcript":
+                    payload["lanes"][0]["generated_token_ids"][1] = 8
+                else:
+                    payload["lanes"][0]["final_logits_sha256" if kind == "logits" else "anchor_sha256"] = "b" * 64
+                with self.assertRaisesRegex(golden.Refusal, "drift"):
+                    golden.compare_frozen(expected, actual)
+
+    def test_missing_extra_duplicate_and_reordered_frozen_cases_are_refused(self):
+        for kind in ("missing", "extra", "duplicate", "reordered"):
+            with self.subTest(kind=kind):
+                expected = self.snapshot()
+                actual = copy.deepcopy(expected)
+                if kind == "missing":
+                    actual["entries"].pop()
+                elif kind == "extra":
+                    actual["entries"].append(copy.deepcopy(actual["entries"][0]))
+                elif kind == "duplicate":
+                    actual["entries"][1] = copy.deepcopy(actual["entries"][0])
+                else:
+                    actual["entries"][0], actual["entries"][1] = actual["entries"][1], actual["entries"][0]
+                with self.assertRaises(golden.Refusal):
+                    golden.compare_frozen(expected, actual)
+
+    def test_frozen_host_native_corpus_and_metallib_changes_require_recapture(self):
+        for field in ("host_identity_sha256", "native_checksum", "corpus_sha256", "build_identity_sha256", "metallib_sha256"):
+            with self.subTest(field=field):
+                expected = self.snapshot()
+                actual = copy.deepcopy(expected)
+                actual["identity"][field] = ["b" * 64] if field == "metallib_sha256" else "b" * 64
+                with self.assertRaisesRegex(golden.Refusal, "recapture"):
+                    golden.compare_frozen(expected, actual)
+
+    def test_freeze_cli_preserves_existing_reviewed_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            output = root / "golden.json"
+            original = b"reviewed bytes\n"
+            output.write_bytes(original)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = golden.main(["freeze", str(root / "missing-capture"), str(output)])
+            self.assertEqual(result, 1)
+            self.assertIn("already exists", stderr.getvalue())
+            self.assertEqual(output.read_bytes(), original)
+
+    def test_freeze_and_check_cli_never_accept_partial_raw_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            capture = root / "capture"
+            capture.mkdir()
+            (capture / "manifest.json").write_text(json.dumps({
+                "schema": golden.WINDOW_SCHEMA, "kind": "capture", "envelope": {},
+                "observations": inventory("capture")[:-1], "result": {"equal": True},
+            }))
+            expected = root / "expected.json"
+            expected.write_text(json.dumps(self.snapshot()))
+            for command, target in (("freeze", root / "new.json"), ("check-golden", expected)):
+                with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(golden.main([command, str(capture), str(target)]), 1)
+            self.assertFalse((root / "new.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
