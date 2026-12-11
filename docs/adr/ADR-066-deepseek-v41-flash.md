@@ -1,15 +1,16 @@
 # ADR-066: DeepSeek-V4.1-Flash-1017 — conversion, loading, inference and agentic serving
 
-- **Status:** Accepted; execution authorized by the owner's 2026-12-07 direction to prepare the reviewed tasks for execution. Implementation, hardware qualification and release acceptance remain open.
+- **Status:** Accepted; the 2026-12-11 F1s/F3s/F1–F5 and enumerated feature-continuity amendment is accepted (design). Implementation, hardware qualification and release acceptance remain open; existing accepted tasks and evidence retain their identity.
 - **Date:** 2026-11-02
 - **Updated:** 2026-12-07 — owner priority: latest full-quality V4.1-Flash-1017, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
+- **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
 - **History (2026-11-02):** the owner added UD-IQ1_S serving on a 128 GiB M5 Max after a peer field report of about 360 tok/s prefill and 35 tok/s decode. It was then the first target; the 2026-12-07 priority supersedes that ordering.
 - **History (2026-11-03):** N-IQ2XXS was pulled ahead for ADR-063 Q4-DS4-RACE (#667), with owner approval of `docs/research/adr066-iq2xxs-subset-design.md` §3. Its types and kernels are reused, not implemented again.
 - **Deciders:** Robert E. Lee (product owner)
-- **Design review:** Independent Opus review, 2026-12-07 — PASS, no blocking design findings. Document review is not runtime, performance or release proof.
+- **Design review:** Independent Opus review, 2026-12-07 — PASS. Anthropic `claude-opus-5-5` cross-family amendment review, 2026-12-11 — PASS; [review scope, hashes and dispositions](../research/new-family-design-review-2026-12-11.md). Document review is not runtime, performance or release proof.
 - **Tags:** deepseek, deepseek41, gguf, split-gguf, mxfp4, iq-quants, engram, dspark, vision, m5-max, m5-ultra, agentic-serving
 - **Depends on:** ADR-042, ADR-063, ADR-065
-- **Amends (when the named story lands):** ADR-004 and README conversion compatibility (C4), ADR-062 D5 effort table (E3), ADR-042 variant relationship (Q6), `docs/shipping-contract.md` production and r2c matrices (M4, Q5), README, ADR-017 and `docs/shipping-contract.md` for M5 Max support (M6)
+- **Amends (when the named story lands):** ADR-053/054 GLP site/mode and calibration matrix (F1/F2), ADR-059 graft schema/producer matrix (F3/F4), ADR-065 grafted joint lanes and sampled-speculation exclusions (F5), ADR-004 and README conversion compatibility (C4), ADR-062 D5 effort table (E3), ADR-042 variant relationship (Q6), `docs/shipping-contract.md` production and r2c matrices (M4, Q5), README, ADR-017 and `docs/shipping-contract.md` for M5 Max support (M6)
 - **Related:** ADR-033, ADR-035, ADR-050, ADR-052, ADR-053, ADR-056, ADR-059, ADR-061, ADR-067, ADR-068
 - Stable source ID: ADR-066
 - Original audited baseline: hf2q `188c277e` (2026-11-01), mlx-native `=0.15.15` (`9c67e1f`). The original implementation-audit line references below describe that snapshot, not current capabilities.
@@ -130,11 +131,13 @@ The defaults below govern execution. Changing the accepted product or numerical 
 - **Artifact identity.** V4.1 artifacts are identified by an explicit selector (an unsloth label such as `UD-Q4_K_XL` or an hf2q profile name) plus the shard-set identity, not by `general.file_type`.
 - **Conversion output.** Split sets: a metadata-only first shard, every non-Engram shard at most 50 GB, and the Engram tensor alone in its own shard. Metadata uses the upstream peer's keys plus `hash_layer_count = 0`; `tokenizer.ggml.pre = "joyai-llm"`; token 128799 marked control; a Jinja chat-template port is embedded for peer interop (validated against the reference goldens) and never executed by hf2q. The converter uses an F32 intermediate for `deepseek_v41`, never F16. Default outputs are the text set plus a paired `deepseek41v` projector; D1b adds a separately identified native DSpark `dflash` companion to the lossless production bundle. Qualified serving automatically resolves that exact compatible companion, obtaining missing approved artifacts under the normal download policy; it does not require an extra performance-enabling flag.
 - **Request mapping.** Reasoning effort accepts an integer 1–100, a decimal string "1".."100", or a name: `none`/`minimal` → thinking off, `low` 50, `medium` 75, `high` 75, `xhigh` 100, `max` 100 (names follow ADR-062 D5's tiers; numbers follow `encoding.py` and deepseek-recipe); absent with thinking on → 75; bool, float and out-of-range values → 400 with `param=reasoning_effort`. ADR-062 D5's `thinking_token_budget` ceilings apply as an independent cap: by name for named efforts, and for numeric efforts 1–50 → the `low` ceiling, 51–75 → the `high` ceiling, 76–100 → no ceiling. Thinking is on by default. `developer` maps to `system` (the reference raises). Tools attach only to a leading system message (an empty one is inserted otherwise). `tool_choice` `required`/named while thinking keeps hf2q's grammar-constrained path (deepseek-recipe returns 400). Family defaults when the request omits them: temperature 1.0 and top_p 1.0 (model card); `max_tokens` 8,192 without thinking, 65,536 with thinking, 131,072 at effort 100 (deepseek-recipe; the model card's "≥ 256K" recommendation is an operator setting, not a default). Tool namespaces are deferred.
-- **Not ported to V4.1 at release:** the B=4 same-position decode cohort (`decode_cohort.rs`, used only when joint decode is disabled; V4.1 falls back to serial decode), KV grafts (ADR-059) and GLP steering/calibration (ADR-053/054). Graft and GLP flags are refused at startup when a `deepseek41` model is loaded. Grammar-constrained decoding and structured output (ADR-052, ADR-056, ADR-057) ARE ported (E8).
+- **Feature continuity.** V4.1 MUST support native and compatible alternative speculation, GLP steering/calibration (ADR-053/054), GCD/structured output (ADR-052/056/057) and checkpoint-bound KV-grafts (ADR-059), through E8 and F1–F5. Unsupported artifacts and not-yet-qualified combinations fail explicitly during development; permanent family-wide exclusion is not completion. The retired B=4 same-position decode cohort (`decode_cohort.rs`) remains unported: joint decode is the production route and serial decode its fallback.
 
 ### Global acceptance and exclusions
 
 The first release MUST deliver the latest full-quality `deepseek41-mxfp4-lossless` profile from owned conversion, text, DSpark and vision, four-agent execution, 1M-token context per slot, and an omp multi-turn gate with OpenAI unary/SSE compatibility, native tools, tool-result continuation, structured output and prefix reuse. Q3 and Q4 MUST establish quality and served performance against the working mlx-serve Lossless baseline. The broader program still qualifies every other admissible Unsloth quant, the reduced C8a/C8b profiles and section M; none is advertised before its own gates pass, and none substitutes for or blocks the first full-quality target.
+
+The first full-quality release additionally MUST pass F1–F5's feature-continuity contract. Existing 0731/Qwen/Gemma feature support and controls remain intact. A GLP vector or graft bank changes the target policy intentionally; speculative verification must follow that modified target, not silently bypass the modifier to match an unmodified baseline.
 
 The program MUST preserve every product boundary in AGENTS.md: Rust-owned conversion, quantization and inference; no Python, peer engine or vendor converter at runtime; hosted GGUF bytes never satisfy `convert`; downloads only through `hf-hub` or operator scripts. Python and peer engines appear only in developer parity harnesses. The program MUST NOT regress DeepSeek-V4-Flash-0731 serving (the 0731 invariance gate).
 
@@ -1109,7 +1112,7 @@ Acceptance:
 
 - Without the acknowledgement, loading `deepseek41` fails with a typed error naming it.
 - The launcher validates port, shard set, Engram shard, optional DSpark and mmproj files, memory admission (L4) and storage before loading.
-- Graft and GLP flags are refused at startup for `deepseek41`; images without a projector fail with the existing 400.
+- Images without a projector fail with the existing 400. Before F1/F4 qualification, requested GLP/graft options fail explicitly rather than being ignored; after their own gates pass the launcher and every load path bind them. Experimental text admission does not claim final feature completeness.
 
 Repository ownership: hf2q.
 
@@ -1805,7 +1808,7 @@ Delivery boundary: Receipts merged to main.
 
 Outcome: Real multi-turn agent work succeeds on UD-IQ1_S on the M5 Max.
 
-Requirement: The program MUST pass E6 in V4.1 mode on the M5 Max with UD-IQ1_S, with 1 and 4 clients, a structured-output turn and an image turn, at the B6 minimum slots and context.
+Requirement: The program MUST pass E6 in V4.1 mode on the M5 Max with UD-IQ1_S, with 1 and 4 clients, a structured-output turn and an image turn, at the B6 minimum slots and context. Repeat F5 GLP/GCD/graft and D5-compatible speculation qualification applicable to this exact reduced profile (P-6/M6 retain no DSpark on M5 Max) before opening its feature/support claims; primary-profile receipts do not transfer automatically.
 
 Acceptance:
 
@@ -1817,7 +1820,7 @@ Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: M2, E5, E6, E7a, E8, V3, L6.
+Predecessors: M2, E5, E6, E7a, E8, V3, L6, F5.
 
 Priority: High.
 
@@ -1974,7 +1977,7 @@ Delivery boundary: Receipts merged to main.
 
 Outcome: Real multi-turn agent work succeeds on V4.1.
 
-Requirement: Pass E6 with the primary lossless profile and its owned drafter/projector, with 1 and 4 clients, DSpark on and off, structured output and image turns. Run the same real omp task on the pinned working mlx-serve Lossless configuration as the primary matched reference. Additional Unsloth/reduced arms qualify separately before their gates are lifted.
+Requirement: Pass E6 with the primary lossless profile and its owned drafter/projector, with 1 and 4 clients, DSpark on and off, structured output and image turns, plus the F5 GLP/GCD/graft/speculation combinations. Run the same real omp task on the pinned working mlx-serve Lossless configuration as the primary matched reference. A peer lacking a modifier is not a same-policy comparator; use the corresponding hf2q non-speculative modified-target control and report peer coverage honestly. Additional Unsloth/reduced arms qualify separately before their gates are lifted.
 
 Acceptance:
 
@@ -1985,7 +1988,7 @@ Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: Q2a, E5, E6, E7a, E8, D4, V3, G6, G7.
+Predecessors: Q2a, E5, E6, E7a, E8, D4, V3, G6, G7, F5.
 
 Priority: High.
 
@@ -2003,15 +2006,16 @@ Acceptance:
 - Prefill/decode medians match or exceed the working reference; first-semantic-token and cached-turn latency do not regress beyond the predeclared B6 noise envelope. Record cached tokens, stage costs, quality, memory/swap, fairness and full coding-task outcomes/makespan with the rates.
 - Sustained-load admission accepts Nominal/Fair throughout settle, start and measurement under the operator's 2026-12-10 correction. Preserve real thermal states and power/ownership telemetry; Serious/Critical and invalid evidence remain outside qualification. Fair is not incorrect inference, and equal categorical thermal maxima alone do not prove clock-matched comparison. Warmed paired/interleaved controls and the B6 noise rule still govern performance; no prior failed run is retroactively accepted.
 - An empty SSE role event, lower-quality/pruned model, disabled reference fast path or primitive microbenchmark cannot satisfy the gate. Failures remain failures unless the owner explicitly amends the requirement.
-- Include same-mode greedy spec-off control, native MTP/DSpark and each compatible alternative, plus the ordinary automatically selected production route without performance opt-in flags. Sampled arms use the same target policy; compare quality/distributions rather than requiring cross-engine random transcript identity.
+- Include same-mode greedy spec-off control, native MTP/DSpark and each alternative D5 has independently verdicted compatible at qualification time (later compatibility requires affected F5/Q4 cells before promotion), plus the ordinary automatically selected production route without performance opt-in flags. Sampled arms use the same target policy; compare quality/distributions rather than requiring cross-engine random transcript identity.
 - Record proposed/accepted draft tokens, acceptance fraction and accepted-length histogram, delivered target tokens per cycle (including mismatch/bonus), draft/target-verify/commit/rollback costs and prefill/decode contention. Bind block limits and selector decisions; a high acceptance rate without a net served win does not qualify.
 - Profile and ablate target/runtime optimizations individually and together at cold/cached, one/four-agent points. Publish reproducible route eligibility and the fastest qualified default for each supported envelope; preserve target-only accelerations even where speculation does not win.
+- Feature-enabled cells preserve GLP dose/site, graft identity and grammar policy across arms. Compare each accelerated modified target with its same-policy non-speculative control; do not claim a speedup by dropping a requested capability.
 
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
 
-Predecessors: Q2a, G6, G7, B6.
+Predecessors: Q2a, G6, G7, B6, F5.
 
 Priority: High.
 
@@ -2057,6 +2061,144 @@ Priority: High.
 
 Delivery boundary: Included in a published hf2q release.
 
+## Shared schema integration contract
+
+One integration owner serializes shared-schema changes across ADR-066/069/070. The independently executable schema tasks are ADR-066 F1s (GLP envelope), ADR-066 F3s (graft container/region envelope), and ADR-069 D4s (DFlash2 descriptor). Each has only its declared reference/oracle and existing-reader protection prerequisites, not the F1/F3/D4 runtime, serving, media or hardware predecessors. Each delivers a separately reviewed schema subcommit/version; family contributions require their own source/oracle locks before handoff. Consumers list that schema task/version as their external blocker, never the later runtime owner task. D4s is unconditional regardless of any family's drafter compatibility verdict, including requested cross-family fields. One family's site/mode admission never changes another family's policy; Qwen4 add mode cannot open DeepSeek add mode. No parallel container/descriptor convention is permitted. Schema-only tasks freeze existing reader/control fixtures before edits and cannot open runtime admission; actual family consumers retain their existing-family hardware protections.
+
+## F. Cross-family feature continuity
+
+These are required V4.1 outcomes under the owner's 2026-12-11 amendment, not claims that a generic binder or 0731 artifact already applies. Shared changes retain the shipped Qwen/Gemma/0731 feature matrix. Native additions follow the existing release, registry verification and exact-pin boundary.
+
+### F1s. Hand off the shared GLP site and mode envelope
+
+Outcome: A single reviewed versioned GLP envelope supports family-specific site/mode extensions without widening existing admission.
+Requirement: Lock current ADR-053/054 reader identities and existing per-family supported-mode controls, then define extensible stream/visit coordinates, mode admission, provenance and cache identity. Freeze existing reader/control fixtures before schema edits; this task changes no runtime graph or family admission. Qwen4/Inkling contributions bind their own B2 source/oracle lock.
+Acceptance:
+- An independent schema consumer verifies existing artifacts unchanged and rejects undeclared family/site/mode/width mappings; add/project admission remains explicit per family, never global.
+- A separately reviewed schema subcommit/version is handed off to ADR-066 F1, ADR-069 F1 and ADR-070 I1. This task is executable after its own prerequisites regardless of those runtime tasks' graph, serving, speculation or hardware predecessors.
+Validation: Review exact schema/readers against B2/B3 and frozen existing reader controls with tiny valid/invalid stream/visit artifacts; later runtime consumers independently prove their actual sites and hardware invariance.
+Repository ownership: single hf2q shared-schema integration owner.
+Predecessors: B2, B3.
+Priority: High.
+Delivery boundary: Independently reviewed schema subcommit/version and backward-compatibility reader fixtures merged and handed off; not a model-support verdict.
+
+### F1. Bind and apply V4.1 GLP on every forward route
+
+Outcome: An explicit checkpoint-bound GLP modifies the declared V4.1 activation site on every supported load and forward path.
+
+Requirement: hf2q MUST implement `ffn_out_pre_residual` on the 5120-wide writer before HC injection and `residual_stream_post_layer` on the complete four-stream state after the layer's final HC injection and before the next layer's Engram injection (where present). The writer hook precedes its HC injection; steering does not rewrite the carried lagged pre-mix. DSpark captures the actual subsequent layer-input lane mean after preceding residual GLP and any Engram injection, never a stale unsteered surrogate. Preserve per-stream normalization/direction semantics; never steer a flattened or collapsed surrogate. Consume F1s's reviewed shared envelope. Pin the Engram/GLP/lagged-pre-mix/tap order above in B3/B6 fixtures and F2 capture coordinates. Reuse ADR-053 reader identities, explicit per-family/site supported-mode checks (do not globally open DeepSeek add mode when Qwen4 adds it) and server-wide policy, not the 0731 graph by approximation.
+
+Acceptance:
+- Exact checkpoint/site/mode/width binding and clear malformed, wrong-checkpoint and unsupported-mode refusal precede mapping; startup, deferred chat activation and reload use the same policy.
+- Zero dose is a byte-exact no-op; a live vector shifts the intended site; cold/chunked/cooperative/mixed/joint/verify paths agree with their declared same-policy control.
+- GLP identity, dose and site partition target/draft caches, anchors and recovery; changing them rebuilds affected state. No request silently becomes unsteered.
+
+Repository ownership: hf2q; mlx-native for missing apply kernels.
+
+Validation: Real `info`, `serve`, deferred `chat` activation and site-local captures with zero/live/disable controls, then 0731 and other supported-family regression consumers.
+
+Predecessors: F1s, G4, G5, E2, E7a, D3.
+
+Priority: High.
+
+Delivery boundary: Merged to main with source-bound native and serving receipts.
+
+### F2. Provide V4.1 calibration and measure GLP quality
+
+Outcome: `hf2q calibrate` captures and exports a correctly bound V4.1 vector, with an honest independent behavioral verdict.
+
+Requirement: hf2q MUST provide site-aware V4.1 capture/export under ADR-054, with explicit HC stream dimensions and identical capture/apply coordinates. Pin the corpus and numerical profile; evaluate dose, intended behavior, coding/tool/vision capability and degeneration separately from mechanical logit movement.
+
+Acceptance:
+- Export round-trips through F1's production binder with truthful source identity, layer numbering, `derived_at`, hook, direction bytes and dose.
+- A predeclared held-out comparison distinguishes useful, inert and quality-damaging directions. A synthetic participation canary or successful export is not an efficacy verdict; negative results remain visible and do not remove GLP support.
+
+Repository ownership: hf2q.
+
+Validation: `calibrate` → actual exported artifact → `serve --glp` → independent site/dose and held-out quality consumers; preserve the prior ADR-054 null findings rather than copying an unproven default.
+
+Predecessors: F1, B6.
+
+Priority: High.
+
+Delivery boundary: Merged to main with calibration and quality receipts.
+
+### F3s. Hand off the shared graft container and region envelope
+
+Outcome: One backward-compatible bank container can describe explicit family-specific always-visible or index-bearing regions.
+Requirement: Lock ADR-059 reader/provenance/capacity controls and define versioned region/site/position/index/owner fields without guessing a family's attention semantics. Freeze current reader/control fixtures before edits; no runtime graft admission changes. Family extensions require their own pinned source/oracle decision.
+Acceptance:
+- Existing banks retain exact decoding and admission; synthetic new envelopes name all required topology/positions and reject ambiguous or incompatible fields, with no guessed index keys.
+- A separately reviewed schema subcommit/version is handed off to ADR-066 F3, ADR-069 F2 and ADR-070 I3 independently of Q2a, graph, serving, bank production or later hardware qualification.
+Validation: Independent descriptor/reference-reader fixtures prove versioning, existing-artifact preservation and malformed region/owner/capacity refusal; family producer/consumer behavior remains separately gated.
+Repository ownership: single hf2q shared-schema integration owner.
+Predecessors: B2, B3.
+Priority: High.
+Delivery boundary: Reviewed container/region schema subcommit/version and backward-compatible reader fixtures merged and handed off.
+
+### F3. Define and produce shared-source V4.1 graft banks
+
+Outcome: A versioned V4.1 graft descriptor and reproducible producer bind banks to the actual shared KV/index topology.
+
+Requirement: The program MUST specify source-owner coverage, ratio-1/2 compressed coordinates, visibility, capacity and tokenizer/RoPE/numerical identity before implementing the consumer. A 0731 per-layer bank is not a V4.1 shared-source bank. The producer MUST independently derive compatible real banks and retain provenance; synthetic banks prove only mechanics.
+
+Acceptance:
+- The descriptor states whether banks include selection/index state or are an explicitly always-visible reserved compressed region. No guessed index keys, duplicated writes through consumer aliases or fabricated real-token history are permitted.
+- Engram lookback, compressor pending groups, CED decoder-stale state and draft captures have explicit real-versus-grafted semantics.
+- A small independent reference fixture fixes row visibility, owner aliasing, selected indices and capacity; unsupported or ambiguous schemas fail closed. The trained-bank quality/capability result is separate from format and participation proof.
+
+Repository ownership: hf2q consumer contract; developer-only producer/tooling.
+
+Validation: Independent reference producer and descriptor reader over synthetic boundary fixtures, then exact-checkpoint real-bank provenance and held-out quality/capability receipts; production inference never invokes the producer.
+
+Predecessors: F3s, B2, G3, Q2a.
+
+Priority: High.
+
+Delivery boundary: Descriptor, actual reproducible developer-only producer/export tool and qualification receipts merged to main; large artifacts stay local.
+
+### F4. Implement V4.1 graft loading, execution and recovery
+
+Outcome: `--kv-graft` executes the F3 contract without leaking bank state into real history or another conversation.
+
+Requirement: hf2q MUST bind and plant each shared-owner region once, preserve it through every forward/scheduler route, growth, cancellation and rollback, and implement graft-aware recovery and disk-anchor semantics. Capacity and identity account separately for real rows, bank rows and any index state. No family-wide graft/persistence refusal substitutes for this implementation.
+
+Acceptance:
+- Wrong checkpoint, topology, numerical mode, dtype, capacity and bank digest fail before placement. Zero-slot/no-bank is byte-exact; live bank participates; disabling with fresh state restores the baseline.
+- Prefix hits, slots, eviction/reload, disk restore and speculative rejection preserve the F3 geometry. Graft slots never count as conversational cached tokens or appear in serialized client history; hydration rebinds/verifies the authoritative bank.
+- Real-bank evaluation reports intended behavior and coding/tool/vision quality/capability costs; a shifted or degenerate synthetic stream is not product success.
+
+Repository ownership: hf2q; mlx-native for missing splice/read primitives.
+
+Validation: Actual `info --kv-graft`, `serve --kv-graft` unary/SSE and cold/cached/cancel/restart flows, checked against F3's independent oracle and the same-bank non-speculative target.
+
+Predecessors: F3, G5, E5, E7a, D3.
+
+Priority: High.
+
+Delivery boundary: Merged to main with native publication and source-bound consumer receipts.
+
+### F5. Qualify speculation, GLP, GCD and grafts together
+
+Outcome: Required modifiers remain available and coherent with the fastest qualified V4.1 decoder.
+
+Requirement: The program MUST qualify GLP and grafts separately and together, GCD/structured tools on and off, and native speculation and alternatives D5 has independently verdicted compatible at qualification time versus the corresponding modified-target control, in cold/cached one- and four-agent execution. An unavailable/incompatible external drafter gets an explicit compatibility verdict, not invented weights. A compatible slower route remains selectable but is not made automatic. D5 is not a blanket release prerequisite: a later compatible verdict re-runs affected F5/Q4 cells before admission/default promotion; an unverdicted alternative is not in the qualified set.
+
+Acceptance:
+- Greedy verification follows the exact same-policy target decisions; sampled rejection preserves its post-penalty/post-grammar distribution with independent draft RNG. Zero/partial/all acceptance, ties, EOS, output cap and cancellation leave no rejected state or token published.
+- Every target tap and draft state reflects the declared modifier policy; an unmodified proposal model is allowed only with exact verification against the modified target and measured acceptance/quality.
+- Actual multi-turn tools, valid unary/SSE, image continuations, prefix reuse, restart and isolation pass. Report TTFT, cached tokens, gaps/fairness, full-task makespan, memory and modifier overhead; preserve all existing-family feature gates.
+
+Repository ownership: hf2q.
+
+Validation: Real omp/wire and modified-target A/B consumers under B6 and Q4, with independent quality and state-lineage verdicts. Configuration flags alone never prove execution.
+
+Predecessors: F1, F2, F4, E8, D4, V3.
+
+Priority: High.
+
+Delivery boundary: Qualification receipts merged to main before Q3/Q4/E7b/Q6 completion.
+
 ## Coverage and sequencing
 
 The full-quality target is first. B4 precedes B1, and the 0731 invariance guard precedes shared DeepSeek edits. B2 binds every reference; B3/B6 freeze the oracle and served-mode thresholds. N1 now admits baseline storage only, with additional IQ registrations in N3–N5. Existing IQ2_XXS infrastructure is reused. Q1 records the working reference host rather than waiting for a historical arrival date.
@@ -2075,7 +2217,7 @@ flowchart LR
   parity --> extra["N3-N5/C9d/IQ/M: additional artifacts"]
 ```
 
-The new G7, C9d and D5 obligations and changed source bindings require issue/Project reconciliation before execution-ready claims. Existing stable keys and delivered evidence are retained; a proposed ADR or partial capability is not proof of implementation.
+G7, C9d, D5, F1s/F3s and F1–F5, together with the amended E7a/M3/Q3/Q4 acceptance boundaries, require source-bound issue/Project reconciliation before execution-ready claims. Existing stable keys, attempts and delivered evidence are retained; this amendment is not runtime acceptance and does not reopen unrelated completed primitives.
 
 Reduced-quality section M and other profiles remain independently managed after the primary milestone. Q6 may release only the qualified full-quality profile without waiting for Q2b/Q2c/M6; each later artifact still requires all of its own quality, serving and release evidence. No date or unchanged historical effort estimate substitutes for these gates.
 
@@ -2105,7 +2247,7 @@ Execution targets the latest unpruned model, full-quality-first ordering and mat
 4. **Speed bar (owner confirmed).** Match or exceed the working mlx-serve full-quality baseline, preserving its successful configuration and the B6 noise/quality rules. Any shortfall requires an explicit amendment.
 5. **First-read wait.** Cold and warm semantic TTFT must meet the matched reference-relative B6 criteria; the former provisional one-hour ceiling is not sufficient acceptance.
 6. **"Think harder" limits and request mapping.** Default: as in Defaults → Request mapping, including tiered thinking limits for numeric effort.
-7. **Features skipped for V4.1 at first.** KV grafts, GLP steering and the B=4 fallback decode mode. Default: skip.
+7. **Feature continuity (owner amended 2026-12-11).** GLP, GCD, KV-grafting and applicable speculative options are required and compose through F1–F5. The retired B=4 fallback decode cohort alone remains skipped; joint decode and its serial fallback remain required.
 8. **If our own compressed version loses to Unsloth's.** Default: revise and re-measure; dropping it needs your amendment.
 9. **Lossless Engram option.** Default: offered only with the MXFP4 profiles.
 10. **Engram swaps and caching.** Default: allow local swaps as unverified, with caches tied to the table's contents; keep page-cache bypass only if measurement favours it.
@@ -2115,7 +2257,7 @@ Execution targets the latest unpruned model, full-quality-first ordering and mat
 
 ## Successor watchlist
 
-SSD expert streaming for 128 GiB hosts (ds4 measured 11.9–19.3 tok/s decode on an M5 Max with an 86 GiB expert cache for a 145 GiB model); a bounded Engram hot-row cache or a resident-table mode; GPU-side Engram gather if CPU decode shows in profiles; tool namespaces; KV grafts and GLP steering on V4.1; a hosted admission contract for 0731.
+SSD expert streaming for 128 GiB hosts (ds4 measured 11.9–19.3 tok/s decode on an M5 Max with an 86 GiB expert cache for a 145 GiB model); a bounded Engram hot-row cache or a resident-table mode; GPU-side Engram gather if CPU decode shows in profiles; tool namespaces; a hosted admission contract for 0731. GLP and KV-grafting are required F1–F5 work, not watchlist substitutes.
 
 ## Links
 

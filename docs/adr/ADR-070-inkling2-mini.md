@@ -1,0 +1,716 @@
+# ADR-070: Inkling 2 Mini — owned conversion, source numerics and coherent agentic serving
+
+- **Status:** Accepted (design); owner-authorized research and execution planning passed independent cross-model-family review. No implementation, runtime, performance or release acceptance is claimed.
+- **Date:** 2026-12-11
+- **Decider:** Robert E. Lee (product owner)
+- **Stable source ID:** ADR-070
+- **Related:** ADR-004, ADR-012, ADR-017, ADR-027, ADR-040, ADR-049, ADR-050, ADR-051, ADR-052, ADR-053, ADR-054, ADR-056, ADR-057, ADR-059, ADR-061, ADR-062, ADR-063, ADR-065, ADR-066, ADR-067, ADR-068, ADR-069.
+- **Depends on:** ADR-066 onboarding/ownership pattern, ADR-062 serving parity, ADR-067 family-neutral speculation transactions and ADR-068 qualified automatic defaults. These dependencies supply contracts, not a requirement to finish every unrelated historical story.
+- **Amends when the named task lands:** architecture/conversion compatibility (C1–C3), ADR-053/054 GLP family/site/capture matrix (I1–I2), ADR-059 graft producer/consumer site matrix (I3–I4), ADR-062 reasoning and serving matrix (S2), ADR-067 Inkling target/draft adapter matrix (D1–D3), ADR-065 grafted joint lanes and sampled-speculation exclusions (D3/I4), and the shipping/release family and conformance matrices (Q3). Shared document integration belongs to the integration owner.
+- **Planned release:** v0.1.38; Qwen4 and Inkling need not ship together. A qualification slip re-plans its milestone/version and never blocks unrelated releases or the v0.1.39 handoff.
+- **Audited baseline:** hf2q `85a947f5981ed765d31613bbae78de72ed21e6fb`, published `mlx-native =0.27.2`.
+- **Evidence:** [ADR070 source audit](../research/adr070-inkling2-source-audit.md), including immutable source IDs H/T/P/V/R/D/M/N and exact metadata/header observations. An audit is not runtime qualification.
+- **Design review:** Anthropic `claude-opus-5-5`, 2026-12-11 — PASS; [review scope, hashes and dispositions](../research/new-family-design-review-2026-12-11.md).
+
+## Context
+
+The requested target is `thinkingmachines/Inkling-2-Mini` at immutable revision `fcd43a4241eb71e9f56f5f4d4bb125438cc613d9`, Apache-2.0. It accepts text and images and generates text. Its advertised context is 1,048,576 tokens. The product is not satisfied by hosted GGUF download, text-only loading, a short completion, a Qwen-family approximation, or a fast path that breaks tools/cached turns.
+
+Inkling is a looped MoE transformer: 24 physical weight layers, middle `[6,18)` repeated three times, 48 logical applications, width2304, 128 experts/top8/intermediate1152. Physical global layers `[5,11,17,23]` expand to eight global and forty local visits. Text attention uses relative bias, clipped q/k, value normalization, sinks and short convolutions, not RoPE. Depth attention replaces a conventional residual composition; later loop passes restart from pre-loop state and receive messages from the previous pass. Every visit owns independent KV and four convolution histories even where weights are shared.
+
+The approximately 19.53 GB main checkpoint mixes NVFP4 experts (physical layers0–19), MXFP8 experts (20–23), dense BF16/F32 and vision. NVFP4 has E2M1 codes, E4M3 block scales per16, and two outer-scale companions; it is not DeepSeek MXFP4. Source quantization also declares activation numerics. The separate 635.8 MB `mtp.safetensors` has 54 BF16 tensors: a three-layer, eight-row DSpark/Markov drafter with logical target taps `[5,23,41,48]`, local draft layers0/2 and a global layer1. A real external DFlash2 candidate exists at `incoai/Inkling-2-Mini-DFlash2@4f9088ea66c21f2b99ed657d1941c306b03e84d2`; existence is not compatibility or acceptance proof.
+
+Neither current hf2q registration nor native type/primitive availability establishes this family. Reuse the existing resolver, streaming conversion, scheduler, transactions, prefix retention, sampling and grammar seams, but build explicit Inkling contracts. `mlx-native 0.27.2` provides relevant MXFP4/MXFP8 and producer-precision mechanisms, not an NVFP4 type40 contract or an Inkling graph. The local clean mlx-serve source at `b0e52437536096902a49df6864194af9d32dd31f` is a useful Apple-side comparison/reference, not a dependency or runtime fallback. Its image/reference and numerical caveats remain visible.
+
+## Decision
+
+### Product scope and authority
+
+1. Deliver owned official-source conversion **and** quantization, CLI text generation, text/image OpenAI-compatible serving, ordinary automatic model/projector/drafter resolution, and truthful per-operation capability reporting. Emit exact GGUF architecture `inkling2_loop`, with an explicitly bound projector and distinct bundled/external drafter artifacts. No runtime Python, vendor converter, mlx-lm, llama.cpp or mlx-serve process/library fallback. Developer-only independent oracles may use pinned reference programs under ADR-066's later explicit parity policy; the older onboarding guide's synthetic-test rule still governs repository tests and forbids importing peer implementation bytes.
+2. The first supported profile preserves every decoded source weight value, including BF16/F32, NVFP4/MXFP8 scales and companions, embedding/head, loop gates and vision. It is called `inkling2-source-preserved`, not generically “lossless inference.” Source-numeric execution and any independently qualified alternate served arithmetic have separate identities. Owned lower-bit Q8_0/Q6_K/Q5_K_M/Q4_K_M profiles and their calibration/quality/performance investigation are required, not substituted for the primary profile or advertised without their own qualification.
+3. Complete text **and image** support, native bundled MTP, the real compatible alternative-drafter investigation, joint four-agent verification, mixed/cooperative prefill, prefix caching/cached suffixes, GLP capture/calibration/steering, GCD structured/native-tool output, and KV-graft producer/consumer support. All applicable speculation options keep explicit capability/admission paths; an unavailable compatible external model or intervention artifact is reported honestly, never fabricated. A negative optimization verdict may withhold default selection, not erase required functionality, the bounded investigation, or an adapter for a verified-compatible artifact. Incompatible/inconclusive candidates retain a reviewed unadmitted disposition, not an invented implementation.
+4. Support 1,048,576 **actual text-plus-image token positions** on the admitted/qualified host-and-slot envelopes. Four independent concurrent agents are a required ordinary-workload gate. Four simultaneous 1M slots require their own memory/host admission and qualification; the card's 32 GB minimum does not promise that geometry. The full required 1M capability cannot be closed by merely lowering a launcher cap: Q3 must qualify at least one supported host envelope at 1M, and publish the exact slot/context matrix. Before that, no public 1M claim.
+5. Real omp multi-turn coding use is mandatory: unary/SSE, automatic/required/named tools, multiple calls and results, structured outputs, thinking controls, retained-prefix continuation and forks, positive cached-token reuse, image insertion after text, cancellation/retry, safe device-fatal recovery and conversation isolation. Grammar-only JSON correctness is not semantic task success.
+6. Keep existing Gemma, Qwen dense/MoE, DeepSeek and conversion-only operation boundaries unchanged. No substring-based admission or inheritance of another family's cache/template. Registration alone remains experimentally gated until Q3's exact-artifact verdict.
+7. Project creation is authorized after this independent review and owner authorization. The integration owner binds the immutable accepted document and all stable task sections to one source-bound Project. Approved designs become Ready with explicit predecessor blockers; only dependency-satisfied work is executable. Approval is not implementation acceptance.
+
+### Architecture and numerical invariants
+
+- At load, build an immutable `VisitPlan` separating physical weight index, logical visit, pass and reference cache slot. Logical execution slots are `0..17,24..35,36..47,18..23`; capture numbering uses logical visits, not cache slots. Deduplicate resident weights by tensor identity; never alias cache, conv, routing scratch ownership or per-request checkpoints between passes/lanes.
+- Implement the native relative-bias/sink attention and global log scaling, local/static and global/dynamic convolutions, depth-block boundaries, previous-pass messages and gates, sigmoid/bias top8 routing, raw-gate sigmoid with soft-capped gate/up, vocabulary trimming and head softcap. No reduced pass count, missing depth path, local-window substitution for global attention or generic RoPE target path.
+- Freeze decoded-source value arithmetic, source activation quantization (`fouroversix_mae` NVFP4 and MXFP8), every BF16/F32 rounding point and accumulation/scale order. Audit the observed MXFP8 JSON `[32,32]` versus stored `[1,32]` geometry conflict using exact-revision metadata and header evidence; unknown conflicts fail closed. Explicitly distinguish P's decoded `amax/denominator` and M's adapted `amax*(2688/denominator)/2688` arithmetic. Algebraic equivalence does not authorize an unmeasured last-bit route change.
+- Diagnostic source mode is the mathematical control. A different served mode may be admitted only by B3's pre-frozen quality gates and separately fingerprinted cache/draft/GLP/graft receipts; a “source-preserved” artifact does not imply unchanged runtime arithmetic. Reduced precision, quantized KV, head/draft quantization and optional LoopCD each need independent mode/quality evidence. LoopCD is not an exact speed optimization and cannot replace three-pass source behavior.
+- Exact quantizers, selections, indexing and encoding use bitwise or integer oracle equality; exact ties select the lower expert/token index. Floating reductions use independently calibrated bounds frozen **before candidate results**, not a tolerance chosen to excuse a failing candidate. Within a numerical mode, greedy speculative decisions equal the ordinary target with the same grammar, stops and thinking limits. Sampling preserves the declared target distribution; draft/target RNG ownership and rejection state transitions are explicit. Cross-engine floating tolerance never excuses wrong acceptance or state commit.
+- Route arithmetic classes are explicit: row-count-dependent matrix/reduction paths need a localized, frozen comparison to the serial source diagnostic and quality contract. If a route is claimed word-exact, it must actually reproduce the control; if a measured alternate arithmetic route is qualified, its distinct class cannot be silently used to relax speculation decisions. Every speculative verify row must receive the same canonical target decision it would receive under the admitted ordinary policy.
+
+### State, interventions and failure behavior
+
+Prefix identity includes exact model/source/value mode, tokenizer/renderer/template, image content and positions, visit map, KV format, head arithmetic, GLP raw bytes/site/dose, graft digest/site/position policy, and compatible draft identity/state. Atomic snapshots/restores preserve all48 KV/conv cursors, local ring logical offsets, global histories and required draft/capture state. There is no exact recovery through approximate replay of a state that cannot be reconstructed. K1+pending and existing fork/ancestor/persistence budgets are reused, not silently inflated.
+
+GLP must support declared post-visit-stream and FFN-writer hook math with an explicit visit-aware direction schema; physical-layer sharing requires a declared policy, never an implicit broadcast across three passes. Calibration captures the actual apply site/visit and distinguishes mechanical movement from held-out quality/behavioral efficacy. Grafts require real checkpoint-bound producer artifacts, a versioned local/global visit site matrix and explicit relative-position/sink/convolution/image interaction. Zero/unbound controls and exact restore/isolation are mandatory. Existing Qwen banks/vectors do not establish Inkling compatibility. GCD remains an orthogonal grammar surface, not a synonym for GLP or a reason to change the base model.
+
+Client-invalid/unsupported inputs fail as typed4xx before avoidable payload work: context overflow `context_length_exceeded`, unsupported modality/embedding, invalid effort/tools/grammar or incompatible explicit companion/intervention. Corrupt headers, conflicting geometry, missing required tensors/scales and incompatible cache states fail closed; a cache miss may cold-prefill only under the existing truthful cache policy. Automatic optional acceleration may fall back to the best independently qualified route with a visible reason; explicit requested artifacts/modes must not be silently ignored. Model-critical Metal/watchdog failure fails the worker closed, terminalizes each owned reply once, prevents further GPU submission, marks readiness false and leaves recovery to process supervision. One client cancellation is lane-local, not a device reset or cross-lane state mutation.
+
+### Ownership and closure
+
+hf2q owns config/catalog, source decode orchestration and quantization policy, GGUF/companion provenance, family graph/VisitPlan, state/admission, serving, sampler/grammar, GLP/graft integration and qualification receipts. mlx-native owns GGUF numeric types/CPU decoders, Metal kernels, low-level cache/layout/producer-precision primitives and their direct oracle parity. Do not fork a second Metal implementation into hf2q.
+
+A native story closes only after independent primitive review and both runtime-compiled/precompiled metallib proofs, upstream merge, a **published release**, verified crates.io bytes and exact hf2q Cargo.toml/Cargo.lock pin observed from a clean registry consumer build. A local path patch is never closure. Source/oracle/threshold decisions close on reviewed reproducible records, not a model benchmark. Implementation closes on its actual consuming path and failures, not an exported function or policy-table echo. Hardware stories close on exact binary/artifact/host receipts and independent verdicts. Q3 alone authorizes support/defaults/release claims.
+
+### Sequencing and measurement
+
+Baseline/source lock and oracle → frozen numerics/quality and existing-family protection → native storage/kernels plus owned conversion → graph/cache and resumable/joint execution → text/grammar, MTP/alternatives and vision/interventions → realistic agentic and target/drafter performance → exact gates/default promotion/release. Independent branches may proceed when their true predecessors below are met; unrelated publication or performance campaigns are not hidden prerequisites.
+
+B3 pre-registers the corpus, task/quality metrics, numerical bounds, comparator validity, host/memory envelopes and performance decision before any candidate results. Quality includes teacher-forced full-vocabulary KL/top1 and routing, coding task outcomes, correct tool/arguments, structured-output conformance, image/OCR/spatial tasks, long-context retrieval/continuation, and degeneration/repetition/truncation. Every mandatory deterministic API/tool/schema check must pass; no “stock sometimes fails” allowance is silently granted to hf2q. Optional intervention modes receive their own predeclared intended behavior and benign/coding/capability preservation limits, not blanket equivalence to the unmodified model.
+
+Use at least five warmed paired/interleaved runs per matched workload, with an A/A noise estimate and95% intervals. Freeze commands/prompts/token IDs, actual output settings/budgets, numerical modes, admitted KV, context, slot counts and host/power/thermal envelope. Compare identical owned artifact bytes against P when admitted; compare source-equivalent M/V artifacts separately with value/precision discrepancies disclosed. Never force a successful comparator into a slower diagnostic mode to win. An invalid reference is reported invalid, not used as a denominator; the frozen backup oracle/reference procedure remains mandatory.
+
+Record cold load/preparation separately from warmed prefill and decode; semantic TTFT (not an empty role event), inter-semantic-token gap median/p95/p99/max, per-lane progress/starvation, cached-token counts and suffix latency, four-agent makespan, accepted-plus-bonus tokens/cycle, draft/verify/rollback work, resident/prepared/scratch/KV/checkpoint/peak memory and cleanup. Host admission includes mandatory owners, optional planes/drafts and existing safety reserve with overflow-safe arithmetic. A speed result passes only with quality/coherence and the frozen comparator/noise rule. Q2 must establish no material regression against valid matched references and optimize target-only and draft-only paths separately and combined. There is no speedup claim in this proposal, and a slower or incoherent candidate is not accepted by lowering quality or fairness thresholds afterward.
+
+### Shared schema integration contract
+
+One integration owner serializes shared-schema changes across ADR-066/069/070. The independently executable schema tasks are ADR-066 F1s (GLP envelope), ADR-066 F3s (graft container/region envelope), and ADR-069 D4s (DFlash2 descriptor). Each has only its declared reference/oracle and existing-reader protection prerequisites, not the F1/F3/D4 runtime, serving, media or hardware predecessors. Each delivers a separately reviewed schema subcommit/version; family contributions require their own source/oracle locks before handoff. Consumers list that schema task/version as their external blocker, never the later runtime owner task. D4s is unconditional regardless of any family's drafter compatibility verdict, including requested cross-family fields. One family's site/mode admission never changes another family's policy; Qwen4 add mode cannot open DeepSeek add mode. No parallel container/descriptor convention is permitted. Schema-only tasks freeze existing reader/control fixtures before edits and cannot open runtime admission; actual family consumers retain their existing-family hardware protections.
+
+## Work decomposition
+
+IDs are stable within source ADR-070. Every predecessor is a task ID in this document; cross-ADR contracts are named in requirements rather than ambiguous graph edges. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
+
+## B. References, oracles and protection
+
+### B1. Immutable source, license and comparator lock
+
+Outcome: Every input and comparison has an independently reproducible identity.
+
+Requirement: Pin H/T/P/V/R/D/M/N/A from the audit, all official metadata/tokenizer/processor files, both weight catalogs, vision/draft companions, licenses/notices and any comparator artifact/runtime settings. Pin A's exact `fouroversix_mae` implementation, license and division/rounding/MAE reduction order. Refresh only by reviewed lock change.
+
+Acceptance: Retain Hub sizes/LFS identities, bounded206/header receipts and catalog extents; actual payload digests are verified when execution later obtains them. Record R wheel hash and exact parser/tokenizer version. M lock binds clean commit plus used-file hashes, later executable and pack identity, modes/head/cache/draft settings; distinguish an unexecuted checkout from a running comparator. Missing/changed source or unlicensed artifact fails qualification, not silently replaced.
+
+Validation: A metadata-only inventory consumer rederives header/catalog and source identities; independently review missing/duplicate/out-of-bounds tensors, M dirtiness and revision mismatch failure cases. No payload or runtime proof is inferred from this audit.
+
+Ownership: hf2q reference/receipt owner; integration owner owns host/comparator selection.
+
+Predecessors: none.
+
+Priority: High.
+
+Delivery boundary: Reviewed immutable reference lock and reproducible metadata inventory merged; later payload receipts attached before model qualification.
+
+### B2. Independent source, rendering and vision oracle
+
+Outcome: The intended math and prompt bytes are known before owned candidates.
+
+Requirement: Build developer-only CPU/synthetic and real-dimension single-layer oracles from pinned source math, including source quantizers, logical visit/capture map, all48 cache entries, depth/messages, MoE ties, convolution, vision and MTP recurrence. Reconcile renderer/template and scale-order discrepancies explicitly.
+
+Acceptance: Freeze independent hand/synthetic edge values and source-diagnostic dumps, low-index ties, every BF16/F32 rounding point and `fouroversix_mae` selection/rounding contract. Compare exact R rendering/parser/bridge to the Rust-spec goldens, including `.99/1` effort boundary, literals and malformed calls. Resolve H MXFP8 stored-row geometry versus JSON. Vision oracle covers alpha/padding/interpolation/class-token/2D-position/merge and text splice; M is not sole vision authority. A pins a concrete selector implementation: independently establish its correspondence to H's training/export numerical contract before calling it authoritative, otherwise retain it as a candidate reference under the named-substitute rule; reproduce the established source authority exactly for the source-numeric control, including zero/tie/rounding/reduction boundaries. If the pinned authority proves unavailable or irreproducible, record that failure and a reviewed B3-qualified named substitute mode; it is never labelled source-numeric and never silently satisfies the required exact-control investigation. Unknown behavior otherwise blocks its consumer, not papered over with a plausible algorithm.
+
+Validation: Independently reviewed oracle-on-oracle perturbations reproduce declared goldens; consumer diagnostics localize scale/rounding/routing, pass/cursor, image order and token/parser differences. Developer reference programs never enter production or repository-native tests as imported peer code.
+
+Ownership: hf2q correctness/oracle owner with independent math/renderer review.
+
+Predecessors: B1.
+
+Priority: High.
+
+Delivery boundary: Reproducible oracle, small fixtures and discrepancy decision record merged.
+
+### B3. Freeze quality, admission and performance decisions
+
+Outcome: Candidates cannot choose their own success threshold.
+
+Requirement: Before any candidate measurement, publish numerical/tie/route-class rules, deterministic consumer obligations, task corpus, quality bounds, host/slot/context admission matrix and paired-performance/noise protocol, calibrated only from reference perturbations/A/A controls.
+
+Acceptance: Record actual numeric KL/top1/normwise bounds, distribution-test size/power, coding/image/long-context quality floor and intervention-quality limits. Source-preservation/quantizer/selection checks are exact; greedy speculation decisions have zero mismatches. At least five warmed pairs,95% interval and A/A noise determine no-material-regression; noise allowance is fixed before candidates and a noisy host is rejected rather than expanded indefinitely. Freeze target baseline, M/P/V validity, fallback oracle, 1M qualification host, optional head/KV/draft precision modes and all memory/reserve owners. No inherited H200 speed threshold or posthoc bar reduction.
+
+Validation: Independent reviewer can apply the sealed record to both passing and failing synthetic receipts, including invalid comparator, missing cached-token/fairness evidence, memory overflow and late threshold mutation; failures stay failures.
+
+Ownership: hf2q qualification owner; product owner approves product thresholds and published host envelope.
+
+Predecessors: B2.
+
+Priority: High.
+
+Delivery boundary: Reviewed threshold/admission decision record merged and sealed before candidate results.
+
+### B4. Protect existing families and operation boundaries
+
+Outcome: New-family work cannot silently change shipped families.
+
+Requirement: Bind pre-change Gemma/Qwen dense/MoE/DeepSeek conversion and serving controls, shared native primitive routes, grammar/GLP/graft/speculation and distribution-only boundaries to exact artifacts.
+
+Acceptance: Frozen golden/control commands exercise directly affected consumers, cached turns, intervention identity and fatal/cancel behavior. Shared route edits preserve current exact contracts and the pre-frozen no-material-performance-regression rule; unchanged operation scopes remain unchanged. Unsupported/conversion-only models never acquire generation by substring matching.
+
+Validation: Run only affected existing consumer gates at integration, with exact pre-change/candidate receipts; mutated-family dispatch, route leakage and cache-identity cases fail. A source policy fixture alone cannot satisfy hardware invariance.
+
+Ownership: hf2q shared-serving/native integration owner with existing-family acceptance owners.
+
+Predecessors: B1.
+
+Priority: High.
+
+Delivery boundary: Frozen controls and shared-change acceptance matrix merged before shared behavior changes.
+
+## N. Native storage, kernels and publication
+
+### N1. Native NVFP4/MXFP8 storage and CPU contract
+
+Outcome: Every source format has an unambiguous, source-preserving native representation.
+
+Requirement: Add exact NVFP4 wire40 block/companion semantics, reuse valid MXFP8 mechanisms with explicit Inkling identity, and decide the portable GGUF convention from P plus B2. Preserve original scales/outer factors and interleaved expert rows; never label NVFP4 MXFP4 or ambiguous type43.
+
+Acceptance: CPU decoders/repackers match independently decoded source values, including signed zero, finite extrema, nibble permutation, E4M3/UE8M0 invalid codes and multiplier order. Header/layout admission validates extents, row block geometry, all scale companions and explicit encoding. Interoperability limits are named; value-preserving portable expansion, if required, is exact and streamed rather than silently quantized.
+
+Validation: Native reader and hf2q conversion consumers reject missing/negative/nonfinite companions, overflow, conflicting type/layout and malformed row extents; direct CPU oracle checks cover original and repacked bytes. Existing MXFP4/type43 consumers retain B4 contracts.
+
+Ownership: mlx-native type/CPU owner; hf2q owns profile/interop decision.
+
+Predecessors: B2, B4.
+
+Priority: High.
+
+Delivery boundary: Independently reviewed native storage/decoder release published, registry bytes verified and exact downstream pin integrated; N4 later verifies the complete dependency closure.
+
+### N2. Source-numeric expert and projection kernels
+
+Outcome: Fast compute preserves the declared numeric mode, not merely weight codes.
+
+Requirement: Implement required NVFP4/MXFP8 activation quantization and matvec/matrix/grouped-expert kernels, F32 router/bias/selection/accumulation, correct capped SwiGLU, producer rounding and per-expert scale order. Reuse published compatible primitives rather than duplicate them.
+
+Acceptance: Source quantizer/codes/ties are exact against B2; each arithmetic mode passes B3 norm/logit bounds, including top8 boundary perturbations, zero/overflow/subnormal inputs and W13 row ordering. Decode, prefill, verifier widths and four-lane shapes have explicit applicability. No full-model dequantized copy or F16 raw NVFP4 overflow path.
+
+Validation: Direct native CPU-oracle parity on production geometry and small isolated edge fixtures through both metallib origins; hf2q layer consumer witnesses actual packed route/precision. Microbenchmarks separate bytes, preparation and execution and do not replace quality proof.
+
+Ownership: mlx-native numerical kernel owner; hf2q supplies frozen producer/consumer requirements.
+
+Predecessors: N1, B3.
+
+Priority: High.
+
+Delivery boundary: Reviewed native kernels/parity release published, registry bytes verified and exact downstream pin integrated; N4 later verifies the complete dependency closure.
+
+### N3. Relative attention, depth/message and convolution primitives
+
+Outcome: Inkling's nonstandard attention/state computation has efficient native operations.
+
+Requirement: Supply missing biased/sink attention, global log scaling, clipping/value RMS, static/dynamic causal conv, depth/message attention and fused finishes with explicit precision/layout/ownership. Reuse compatible generic ops after contract comparison.
+
+Acceptance: Local/global, single/batched/verify rows, heterogeneous positions and masked tails obey B2/B3; no dense quadratic mask or full-cache copy where avoidable. Sink normalization, relative reach,8192 boundary, all four conv histories and precise nonlinearities are tested. Weight-sharing never implies shared mutable state.
+
+Validation: CPU oracle and actual layer/cache consumers expose wrong bias orientation, masked NaN, conv carry, depth boundary, message reset, local wrap and lane-neighbor errors through both metallib origins. Shape/host refusal is explicit and preserves a correct admitted route.
+
+Ownership: mlx-native attention/state primitive owner.
+
+Predecessors: B2, B3, B4.
+
+Priority: High.
+
+Delivery boundary: Reviewed native primitive/parity release published, registry bytes verified and exact downstream pin integrated; N4 later verifies the complete dependency closure.
+
+### N4. Publish native closure and exact downstream pin
+
+Outcome: hf2q's native dependency is reproducible without a private checkout.
+
+Requirement: Independently verify the complete published N1–N3 dependency closure, registry bytes and exact Cargo.toml/Cargo.lock version/checksum through a clean consumer. Any later D/V/I primitive extension repeats the same publication, verification and pin obligation within its own story; an earlier N4 receipt does not qualify unpublished additions.
+
+Acceptance: Upstream merge/release identities, crates.io SHA-256, exported typed contracts, source registration and both compilation-origin proofs are retained. Clean registry hf2q consumer build resolves no path patch; affected existing-family controls pass. Later required extensions repeat this boundary rather than hiding in a local override.
+
+Validation: Independent clean consumer inspects raw dependency metadata and invokes the actual required primitive paths; wrong checksum, unpublished API and runtime/precompiled disagreement fail closure.
+
+Ownership: mlx-native release owner and hf2q integration owner.
+
+Predecessors: N1, N2, N3.
+
+Priority: High.
+
+Delivery boundary: Verified published native release and exact downstream pin integrated; publication is necessary, not full-model acceptance.
+
+## C. Catalog, conversion and quantization
+
+### C1. Exact architecture, tensor catalog and admission
+
+Outcome: The model resolves only to its own complete contracts.
+
+Requirement: Register exact HF/GGUF architecture aliases, all main/vision/MTP catalogs and VisitPlan metadata, source-group dtype/shape requirements, companion identities and per-operation experimental admission.
+
+Acceptance: Match H's1,244 main plus54 MTP entries with no discarded required tensor; validate global/local topology, loop gates, norms, vocabulary, head and projector dimensions. Preserve correct distinct draft schemas. Unknown variable-loop/shared-expert/geometry variants fail by name rather than approximating. `info` and runtime report exact family and operation capability.
+
+Validation: Actual registry/source-reader/admission consumers reject missing/excess/misnamed/dtype-conflicting tensors and misleading path names before allocation; synthetic complete catalog converts/loads its own emitted metadata. Existing-family controls remain unchanged.
+
+Ownership: hf2q architecture/conversion owner.
+
+Predecessors: B1, B2, B4.
+
+Priority: High.
+
+Delivery boundary: Catalog/metadata/admission paths merged behind explicit experimental family gating.
+
+### C2. Owned source-preserving conversion bundle
+
+Outcome: `hf2q convert` creates the full target from official weights itself.
+
+Requirement: Stream H into the source-preserved GGUF plus bound vision and bundled MTP companions, with tokenizer/control/template/provenance metadata, original source encoding and exact value receipts. No hosted-GGUF shortcut or F16 intermediate.
+
+Acceptance: Round-trip independent values/codes/scales/dense BF16/F32 and all catalog entries, including head/vision/loop gates. Peak RSS is bounded by documented tensor-row/chunk staging, not full expanded experts/model. Native and peer-compatible outputs carry truthful compatibility; source/profile ambiguity and invalid scales abort without publishing a partial verified bundle. Idempotence resolves only a receipt-verified matching output.
+
+Validation: Conversion consumer against hand/synthetic fixtures, byte/extent/scale negatives and independent source decoding; later real bundle hashes and bounded-memory receipts use the same path. Explicit destination quant mismatch fails rather than silently switching storage.
+
+Ownership: hf2q converter/source-codec/writer owner.
+
+Predecessors: C1, N4, B3.
+
+Priority: High.
+
+Delivery boundary: Owned conversion and companions merged with verified fixture/value/RSS evidence; real bundle admitted only after payload verification.
+
+### C3. Owned lower-bit quantization and calibration
+
+Outcome: Supported memory/quality tradeoffs are real owned conversions.
+
+Requirement: Implement and investigate Q8_0/Q6_K/Q5_K_M/Q4_K_M profiles with Inkling-sensitive routing/norm/gate/head/vision policy, per-expert activation statistics where needed and B3's frozen quality floors. The full source-preserved profile remains the control.
+
+Acceptance: Conversion honors explicit requested quant/profile, never averages away materially different experts or loop-pass captures, and names nonquantized/sensitive tensors. Freeze calibration corpus/source identity, precision and expert/visit weighting before candidate selection. Each profile has independent value-error, coding/tool/vision/long-context quality and matched memory/performance verdict; a losing profile remains explicit with its negative verdict, not relabeled source-preserved.
+
+Validation: Actual quantizer/converter and owned graph consume the produced artifact; imatrix missing/wrong-shape/source errors fail clearly. Compare quantization loss separately from graph/numeric bugs and exercise directly affected existing quant consumers.
+
+Ownership: hf2q quantization/calibration owner.
+
+Predecessors: C2, G1.
+
+Priority: Medium.
+
+Delivery boundary: Owned profiles/calibration path and independent per-profile qualification records integrated before advertising each profile.
+
+## G. Graph, cache and scheduling
+
+### G1. Full48-visit source graph
+
+Outcome: Owned text forward reproduces Inkling rather than a similar family.
+
+Requirement: Execute exact prelude/core/coda, depth/message math, per-visit topology, expert routing, convolutions and output head through published native primitives and explicit mode metadata.
+
+Acceptance: Teacher-forced synthetic and real-dimension single-layer/pass diagnostics satisfy B2/B3, with first mismatch localized to physical/pass/logical/cache coordinates. Source mode preserves all48 applications, global history and padded-vocabulary trimming. Every admitted target-only execution route has the same declared numeric class and required capture sites.
+
+Validation: Actual converted synthetic/real layer consumers compare hidden/depth/message/routing/cache/logit states; deliberately wrong loop restart, shared state, missing block and softcap ordering fail. B4 controls cover shared changes.
+
+Ownership: hf2q Inkling graph owner.
+
+Predecessors: C2, N4, B3.
+
+Priority: High.
+
+Delivery boundary: Full forward and localized oracle evidence merged under experimental admission.
+
+### G2. Visit-owned KV/conv state and context admission
+
+Outcome: Cached generation is correct and memory-bounded at admitted lengths.
+
+Requirement: Implement48 distinct KV/conv owners, local ring offsets and global histories, safe cursors/commit/trim, checked memory/slot accounting and source/numeric/visit identity. Include mandatory draft global-state and checkpoint owners when selected.
+
+Acceptance: Whole/chunked/token-serial paths obey B3; all48 cursors publish together; global visits retain required context and local eviction has explicit replay limits. Compute/measure memory commitments before allocation, preserve unrepresentable bounds and safety reserve, refuse unsupported requested context/slots. 1M admission never follows from model card alone.
+
+Validation: Actual cache consumers cover1024 wrap,8192 scaling, pass mapping, divergent positions, overflow, partial submission, corrupt snapshots and memory-pressure refusal without alias/leak. Long-context staged proof culminates at Q3's1M envelope.
+
+Ownership: hf2q cache/admission owner; native owns low-level extensions through N4.
+
+Predecessors: G1.
+
+Priority: High.
+
+Delivery boundary: Exact cache/admission implementation and memory/state receipts merged.
+
+### G3. Prefix, fork, persistence and cached decoder continuity
+
+Outcome: omp's normal returning turns reuse state without losing coherence.
+
+Requirement: Integrate K1+pending, ancestor/fork retention, meaningful suffix restore and persistence with all target/draft/intervention identities and all48 KV/conv ledgers. Retain qualified decoding after restore, not model-wide selection only.
+
+Acceptance: Exact live append, echoed/omitted reasoning bridges, prediction/real-turn forks, slot reassignment, image insertion and persistence have explicit supported recovery behavior. Valid positive prefix reuse avoids full replay; incompatible state misses truthfully; required global/draft contexts cannot be replaced by a local ring. Existing quota and pending-owner conservation hold.
+
+Validation: Real cached-turn HTTP/omp consumers compare continuation against equivalent cold/reference state at matching partitions, report cached tokens, and reject forged model/mode/image/GLP/graft/draft identities. Interrupted persistence and over-budget snapshots neither poison another conversation nor silently enlarge retention.
+
+Ownership: hf2q prefix/recovery owner.
+
+Predecessors: G2, S1.
+
+Priority: High.
+
+Delivery boundary: Prefix/fork/persistence and decoder-continuity consumer proof merged.
+
+### G4. Bounded cooperative/mixed prefill
+
+Outcome: Long prompts do not silence active agents.
+
+Requirement: Integrate resumable atomic Inkling prefill with existing scheduler row budgets, decode-first bounded Mixed and cooperative attention/FFN work; preserve per-lane visit/conv state and deadlines.
+
+Acceptance: Transaction bounds apply in aggregate, not multiplied by slot count; no lane waits to manufacture a cohort. Short SSE makes semantic progress beside a long text/image suffix; cancel is observed at a transaction boundary. CPU sampling/grammar may overlap GPU compute only with owned immutable predecessor state. Chunk choice does not silently change accepted numeric class.
+
+Validation: Actual server/graph consumers run lopsided cold/warm and suffix mixes, cancelled slices and short-tail cases, compare committed state to B3 controls, and report semantic gaps, per-lane service and row-width witnesses rather than configured batching alone.
+
+Ownership: hf2q scheduler/Inkling prefill owner.
+
+Predecessors: G2, S1.
+
+Priority: High.
+
+Delivery boundary: Cooperative/mixed prefill implementation and fairness/coherence evidence merged.
+
+### G5. Four-agent joint decode and target verify
+
+Outcome: Four independent agents share weight work, never mutable sequence state.
+
+Requirement: Provide an actual width-N target decode/verify body/head across1–4 lanes, heterogenous positions and accepted row counts, with per-lane conv/KV/routing/grammar/sampling ownership and atomic retained-prefix commit.
+
+Acceptance: Weight residency is deduplicated across repeated physical layers and packed rows; target attention stays sequence-local. Every active lane's canonical decisions meet B3 ordinary-target policy; reordered neighbors/padding/mixed widths cannot alter ownership or select another numeric class covertly. Receipts witness actual width/body/head/commit publication.
+
+Validation: Serial-vs-joint and reorder/isolation consumers cover divergent passes/cursors, zero accepted proposals, full acceptance, stop/length inside blocks, lane completion/cancel and one-lane faults. A loop over serial lanes is not a joint throughput acceptance result.
+
+Ownership: hf2q joint-verifier owner; native extensions close through N4.
+
+Predecessors: G2, G4.
+
+Priority: High.
+
+Delivery boundary: Actual joint path and independent per-lane state/decision proof merged.
+
+### G6. Target-only performance investigation and optimization
+
+Outcome: The target is efficient independently of speculative acceptance.
+
+Requirement: Measure and optimize source-preserved and qualified lower-bit target-only decode/prefill/attention/MoE on admitted Apple hosts: grouped expert reuse, repeated-weight residency, projection joins, launch/command-buffer costs, packed KV reads and mixed/cooperative attention batching.
+
+Acceptance: Every adopted fusion preserves required GLP/capture sites and canonical verification decisions; Q2 owns replay of their actual captures after I4/D3 via Q1 and before release promotion. Each candidate has an isolated ablation and B3 quality/state/error bound; no new weight copy/prepared plane unless measured benefit fits admission. No whole-global-history dequantization/copy per token when a correct packed read is available. Record source-numeric kernel gains separately from approximate modes; optimize one and four lanes and cached suffixes, not only a microkernel.
+
+Validation: Direct primitive microbenchmarks explain actual target consumer traces; at least five matched warmed end-to-end pairs show latency/memory/fairness effects. Keep compatible-but-losing candidates unselected with negative verdict; indispensable graph/cache paths remain implemented.
+
+Ownership: hf2q performance owner with mlx-native kernel owner.
+
+Predecessors: G1, G2, G4, G5, B3.
+
+Priority: Medium.
+
+Delivery boundary: Required optimization campaign, reviewed ablations and qualified target-route candidates integrated, without an unmeasured speed claim.
+
+## S. Encoding, API and constrained serving
+
+### S1. Trusted renderer/tokenizer and incremental parser
+
+Outcome: Prompt bytes and output channels match the native family contract safely.
+
+Requirement: Port frozen R/H token spans, ordinary-vs-control isolation, turn bridge, image placeholders, thinking/tool boundaries and incremental parse into owned Rust; embed interoperable template metadata without executing Jinja.
+
+Acceptance: Effective tokenizer semantics, IDs/merges/pretokenization/specials match B2; literal control spellings in user/tool strings remain ordinary text. OpenAI string arguments canonicalize to objects exactly once; deterministic sorted declarations/args, multiple calls, tool-ID/name resolution and partial UTF-8/control boundaries are correct. No fabricated unknown role or image placeholder count.
+
+Validation: Actual chat encoder and SSE/output parser consume frozen trusted/untrusted fixtures and fail malformed arguments/roles/token identities; no template echo-only test. Render/bridge diffs identify exact span/token mismatch.
+
+Ownership: hf2q tokenizer/template/parser owner.
+
+Predecessors: B2, C1.
+
+Priority: High.
+
+Delivery boundary: Owned encoding/parser plus consumer goldens and isolation negatives merged.
+
+### S2. OpenAI, reasoning and tool-serving parity
+
+Outcome: Clients use Inkling through the ordinary public API without family-specific traps.
+
+Requirement: Implement built-in family profile and precedence, numeric/named reasoning mapping, omitted-only source sampling defaults (explicit temperature/top-p/other client settings win), alias/budget handling, unary/SSE channels and native automatic/required/named tools under ADR-062. Explain minimum-effort versus visible-thinking-off policy truthfully.
+
+Acceptance: Use frozen effort contract (`none0,minimal.1,low.2,medium.7,high.9,xhigh/max.99`, absent.9) and reviewed numeric range; malformed/bool/out-of-range values are typed400. Correct tools/results/arguments, stop and length termination, one `[DONE]`, usage/model identity and structured truncation are observed. No unsupported embeddings/audio/video claim; model activation/reload applies configured policy every time.
+
+Validation: Real API/chat/omp consumers exercise mixed tools/reasoning, tool-result continuation, concurrent unary/SSE and failures with receipt-bound requests/responses, not launcher-flag forwarding alone.
+
+Ownership: hf2q serving/reasoning owner.
+
+Predecessors: G1, S1, B3.
+
+Priority: High.
+
+Delivery boundary: Public API adapter and semantic consumer proof merged under experimental gating.
+
+### S3. GCD, structured outputs and sampling/grammar overlap
+
+Outcome: Grammar and native tools remain correct on every decode mechanism.
+
+Requirement: Integrate Inkling with existing GCD/schema/lexicon and structured-output contracts, target sampling and speculative grammar simulation, including thinking limits and CPU/GPU overlap.
+
+Acceptance: Native tool syntax and output-channel grammar scopes are explicit. Required/named tools, nested/null/const/additionalProperties schemas, impossible constraints, budget truncation and EOS are correct for unary/SSE. Grammar state/RNG advances only for committed tokens; rejected branches, cancelled CPU work and partial tool payloads never leak. GCD does not implicitly enable GLP or mutate another model's policy.
+
+Validation: Ordinary public r2c conformance and semantic tool consumers on exact architecture/artifact, with spec-off/bundled/alternative paths and cached suffixes; overlap has actual timing/consumed-work evidence plus equal committed decisions/distribution, not an idle future or policy bit.
+
+Ownership: hf2q grammar/sampling owner.
+
+Predecessors: S2, G5.
+
+Priority: High.
+
+Delivery boundary: GCD/structured integration and exact state/consumer evidence merged; later D3 extends all speculation modes before release.
+
+### S4. Cancellation, fatal fail-stop and recovery isolation
+
+Outcome: Failure cannot publish corrupt output or contaminate a later turn.
+
+Requirement: Connect lane-local cancel/disconnect/timeout and process-level Metal fatal handling to48-visit transactions, parser/grammar/RNG/draft owners, readiness and supervisor semantics.
+
+Acceptance: Cancel releases a slot and pending owners once, restores only a valid anchor or resets fully, never replays incoherent conv state. Saturated SSE cannot block terminal fanout. Fatal device errors issue no further GPU work, fail readiness/new generation and leave `/health` liveness honest; supervision owns restart. Recovery distinguishes an ordinary cache miss from broken device state.
+
+Validation: Bounded real-server cancel/retry/reassign consumers plus model-free injected fatal/saturated-channel negatives; subsequent same/unrelated conversation matches appropriate control and all resource gauges/owners balance. No deliberate Metal poisoning is required to prove the software fail-stop path.
+
+Ownership: hf2q serving/cache supervisor owner.
+
+Predecessors: G3, G4, S2.
+
+Priority: High.
+
+Delivery boundary: Recovery/fail-stop/isolation implementation and source-bound consumer receipts merged.
+
+## V. Vision and multimodal continuity
+
+### V1. Bound projector artifact and vision kernels
+
+Outcome: Vision weights/numerics are owned and cannot attach to the wrong text model.
+
+Requirement: Convert/catalog the exact23-layer tower/projector; provide missing native patch/class-token, learned-grid/2D rotary, per-image attention and merge primitives through N4's publication rule.
+
+Acceptance: Complete source-value preservation, no dropped temporal/patch/position parameter, exact tower/text width and source digest pairing. B2 vision tensors/embeddings satisfy B3; unequal image grids remain sequence-local. Missing/wrong explicit projector fails before avoidable model work; automatic text-only fallback is reported, not claimed image support.
+
+Validation: Converter→projector loader→native tower consumer compares patch/position/attention/merge outputs and rejects wrong revision/shape/hash, zero/multiple ambiguous companions and malformed grid. M image behavior alone is insufficient oracle evidence.
+
+Ownership: hf2q vision conversion/graph owner; mlx-native primitive publication owner.
+
+Predecessors: C2, N4, B3.
+
+Priority: High.
+
+Delivery boundary: Bound projector, owned tower and direct independent parity merged with exact published native pin.
+
+### V2. Native-resolution image preprocessing and cached serving
+
+Outcome: Actual image requests work coherently across turns and lanes.
+
+Requirement: Port source RGB/alpha checkerboard, input-scale padding, normalization, native-grid/patch ordering and placeholder expansion; splice exact soft-token positions into resumable target graph and cache identity.
+
+Acceptance: Odd/small/large/multiple images, transparency and tool-returned images match B2; class and patch positions cannot bleed between images. Enforce decoded-pixel/token/memory limits before expensive work; update text relative positions/log scaling by actual soft-token count. First image after cached text and changed-image forks preserve valid prefix only. Vision and speculation/interventions coexist through explicit adapter state, not disabling either silently.
+
+Validation: Real unary/SSE visual/OCR/spatial task consumers, cached text→image→tool→text continuation, four-lane isolation and image cancellation under B3 quality/fairness/memory limits. Reject placeholder/grid mismatch, corrupt media and context overflow with typed4xx.
+
+Ownership: hf2q image/serving owner.
+
+Predecessors: V1, G3, G4, S2.
+
+Priority: High.
+
+Delivery boundary: Full image API/preprocessing/position/cache support and independent task evidence merged.
+
+## D. Speculative decoding and optimization
+
+### D1. Bundled54-tensor MTP/DSpark graph
+
+Outcome: The released native drafter is supported end to end.
+
+Requirement: Convert/load the separate exact54-tensor catalog and implement three-layer block8 draft graph, visit-input taps5/23/41 plus final normalized48, fuse weights, mask embedding and rank256 RNN Markov head with shared target embedding/head semantics.
+
+Acceptance: Draft RoPE theta1e6 and layer1 full context are preserved; local0/2 windows cannot truncate global1. Every tensor is consumed exactly once by its catalog meaning; Markov folding/rounding and unpadded vocabulary follow B2. Target/draft revisions, tokenizer/head/value modes and cache/capture identity are bound; wrong compatibility refuses, not generic MTP execution.
+
+Validation: Developer oracle and actual converted draft consumer compare hidden/candidate/logit/state/recurrence outputs at short and beyond-window context, including tap/cache-slot confusion and missing tensor failures. Native extensions publish through N4.
+
+Ownership: hf2q MTP/draft owner; mlx-native owns required kernels.
+
+Predecessors: G1, G2, N4, B3.
+
+Priority: High.
+
+Delivery boundary: Owned bundled draft graph/conversion/compatibility path and parity proof merged.
+
+### D2a. Resolve external draft capture authority and compatibility
+
+Outcome: Each real alternative has a reproducible compatible, incompatible or inconclusive-unadmitted verdict before any family adapter is chosen.
+Requirement: Pin D's license, exact target/export revision, tokenizer/head/selector and training/export capture authority. Define taps5/23/41 by logical visit/pass and exact depth-attention tensor (live partial stream versus depth-block combination), and terminal normalized48. Export golden capture tensors and draft outputs; width or base-model name is not proof.
+Acceptance: The source-bound descriptor records five sliding2048 layers, block8, conv2/group16, top16/rank256 and softcap-after-correction. A compatible verdict has independent exact-transform capture/draft goldens. A bounded authority search/discriminator produces a reviewed incompatible/inconclusive-unadmitted terminal disposition when evidence is missing; empirical acceptance cannot invent training authority. Audit prompt-lookup/autoregressive/tree applicability in a finite matrix; no synthetic trained weights or H200-to-Apple inference.
+Validation: Independent replay of pinned training/export captures and real-shape tiny reference draft outputs; preserve wrong revision/taps/depth/pass/tokenizer/head evidence and missing-authority findings before implementation.
+Ownership: hf2q compatibility research and independent Inkling capture reviewer.
+Predecessors: B1, B2, B3.
+Priority: High.
+Delivery boundary: Independently reviewed finite compatibility/applicability matrix and source/capture evidence merged.
+
+### D2b. Integrate verified-compatible alternative adapters
+
+Outcome: Proven compatible external proposals have an owned adapter; unproven artifacts remain explicitly unadmitted.
+Requirement: Implement only D2a-compatible target/draft schemas with owned conversion and native graph parity under ADR-067. Consume ADR-069 D4s's unconditional reviewed shared descriptor version as its explicit external schema blocker, not Qwen4 D4 runtime completion; preserve Inkling depth/pass semantics and per-family admission. Retain prompt/context-copy and other applicable methods through exact target verification; no guessed DFlash2 adapter is required after a negative verdict.
+Acceptance: Actual descriptor→draft→target consumers pass independent oracle and revision/tap/depth/tokenizer/selector/head negatives for each admitted artifact. Incompatible/inconclusive candidates retain D2a's reviewed disposition without blocking native MTP; applicable prompt/context-copy is independently qualified, not waved through by a negative external verdict. Sampling/tree methods require actual target-law proof.
+Validation: Owned conversion/load/graph and common adapter consumers against goldens, then D3 supplies complete transactions. Startup selection alone is not engagement proof; native additions meet N4 publication/pin obligations.
+Ownership: hf2q speculation adapter owner with shared schema integration owner.
+Predecessors: D2a, G1, G2, B3, B4.
+Priority: Medium.
+Delivery boundary: Qualified compatible adapter(s)/proposal consumers or reviewed incompatible/inconclusive-unadmitted disposition with applicable prompt/context-copy proof integrated; no fabricated fallback.
+
+### D3. Exact speculative transactions and continuity
+
+Outcome: Every applicable speculation mode preserves target semantics and state.
+
+Requirement: Integrate D1/D2b with common joint target verification, acceptance/rejection, canonical mismatch/bonus, sampling/grammar overlap, stop/length and atomic per-lane target/draft commit/restore.
+
+Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output preserves target law with owned target/draft RNG. All48 KV/conv entries, captures, full/ring draft contexts, GLP/graft state and grammar share one committed prefix. Rejection, stop inside block, cancellation, failure and cached-prefix reassignment preserve decoder continuity and never publish speculative-only tokens. Optional draft failure has visible qualified fallback; explicit selection cannot be ignored.
+
+Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other applicable options across single/four lanes, unequal lengths/positions, window wraps, cached suffixes, images and interventions; inject ownership/mismatch failures and measure actual accepted proposals, not startup selection.
+
+Ownership: hf2q speculation/transaction owner.
+
+Predecessors: D1, D2a, D2b, G3, G5, S3, S4.
+
+Priority: High.
+
+Delivery boundary: Exact speculation and cached decoder-continuity proof for all applicable options merged.
+
+### D4. Draft-only and combined performance optimization
+
+Outcome: Speculation is optimized coherently, not enabled because it exists.
+
+Requirement: Optimize bundled and compatible external draft graphs, head/folding precision, context rings, batching, proposal width, target verification and grammar/sampling overlap; measure each independently and together with G6 target routes.
+
+Acceptance: Factorial ablations include base target/spec-off, optimized target/spec-off, base target+each draft, independently optimized draft, joint verifier/overlap changes and final combined routes at1/4 lanes and cached/long/image turns. Draft quantization is independently quality/acceptance-qualified and its preparation/memory charged; no conditioning sampled width on drawn tokens without a valid distribution proof. No fastest-route claim from acceptance length alone.
+
+Validation: At least five matched warmed pairs per B3 workload report accepted+bonus/cycle, reject/replay/head/verify time, semantic TTFT/gaps, makespan and memory with all quality/coherence gates. Compatible but losing methods receive an explicit negative default verdict, not removal of the support path or endless unbounded tuning.
+
+Ownership: hf2q draft/performance owner with native kernel owner.
+
+Predecessors: D3, G6, V2.
+
+Priority: Medium.
+
+Delivery boundary: Required draft/combined optimization investigation and reviewed candidates/negative verdicts integrated for Q2/Q3.
+
+## I. GLP and KV-grafting
+
+### I1. Visit-aware GLP binding and steering
+
+Outcome: GLP applies at the correct Inkling tensor on every graph route.
+
+Requirement: Consume the reviewed ADR-066 F1s envelope/version as an explicit external schema blocker, not V4.1 F1 runtime completion. Define and implement a versioned GLP site/layer mapping for the actual post-visit stream and FFN writer, supported add/project math and explicit physical-sharing versus logical48-visit direction policy. Reuse binding/resolver/public flags without inheriting another family's hook tensor.
+
+Acceptance: The bounded schema decision names shapes, zero-based indices, pass/depth/message ordering and source checkpoint identity; undeclared sharing/site/mode/width refuses. Startup/late activation/reload all apply policy. Unbound/zero dose is exact no-op; live dose affects the declared site only. Cache/draft fingerprints include raw directions, schema, mode/site/dose; steering is orthogonal to GCD.
+
+Validation: Actual graph captures and serve consumers show below/at/after-hook differential, serial/prefill/mixed coverage on routes already landed, wrong-pass/direction/revision rejection and cross-conversation isolation. I4 owns mandatory joint/verify/media extension after G5/D3/V2, with same-site captures before release. No borrowed published vector or nonzero-logit canary is claimed behaviorally qualified.
+
+Ownership: hf2q GLP/Inkling graph owner; shared ADR integration owned by parent.
+
+Predecessors: G1, G2, G4, S2, B3, B4.
+
+Priority: High.
+
+Delivery boundary: Reviewed schema, both required supported hook paths and mechanical consumer evidence merged; native changes close through N4.
+
+### I2. Inkling calibration, export and qualified steering behavior
+
+Outcome: `hf2q calibrate` produces and validates a genuine family-bound artifact.
+
+Requirement: Add visit/site-aware teacher-forced capture, deterministic corpus/statistics/export, exact checkpoint identity and lexical report through the existing calibration pipeline; qualify captured/applied site pairs rather than assuming transfer.
+
+Acceptance: Capture and serving agree on physical/pass/logical index and rounding; loop passes are not accidentally averaged. Export rebinds through real GLP reader and records `derived_at`, apply site/schema/raw hash and dose. B3 freezes canary/held-out intended-effect, benign/coding/tool/vision quality and degeneration limits before results. All-null/quality-losing directions are recorded honestly, never promoted by mechanical movement alone; calibration functionality still ships.
+
+Validation: Real calibrate→export→load→steered/unsteered API consumer and frozen safe task panels, zero-dose/no-op, wrong-ancestor/source and cache-isolation negatives; compare target/draft coherence and memory/latency cost. No promise of a fabricated published Inkling vector.
+
+Ownership: hf2q calibration/GLP acceptance owner.
+
+Predecessors: I1, S2.
+
+Priority: High.
+
+Delivery boundary: Owned calibration/export and independently judged steering quality/performance verdicts integrated.
+
+### I3. Inkling graft producer and visit/site schema
+
+Outcome: A real producer can emit an unambiguous checkpoint-bound Inkling bank.
+
+Requirement: Consume the reviewed ADR-066 F3s container/region envelope/version as an explicit external schema blocker, not V4.1 F3 producer/runtime completion. Define and implement the producer/export contract for global/local visit sites, original relative positions and sink/value/clip semantics, fabricated-prefix versus live/image positions, local expiration and convolution-state policy. Reuse ADR-059 container/provenance tooling only where the math agrees.
+
+Acceptance: Bounded schema decision resolves physical-sharing versus per-visit banks, bank shapes/dtypes, global/local participation and exact source/quant/numeric identity. Provide an actual deterministic producer/export path with licensed inputs and recorded derivation; developer training/capture tooling remains outside production. Freeze intended-effect/capability/quality/cost tests first. No borrowed Qwen bank, assumed RoPE shift, invented trained checkpoint or claimed behavioral success from a splice canary.
+
+Validation: Independent producer-side oracle exports/reloads a real bank, verifies per-site coordinates and payload digest and rejects missing/wrong loop visits, checkpoint/position/conv policy and nonfinite values. A losing bank may have a negative quality verdict but does not excuse missing producer/schema support.
+
+Ownership: hf2q graft producer/schema owner; shared ADR-059 integration owned by parent.
+
+Predecessors: B2, G2, B3.
+
+Priority: High.
+
+Delivery boundary: Reviewed Inkling producer/export/site contract and genuine artifact/provenance consumer evidence integrated.
+
+### I4. Graft consumer, cache coherence and intervention combinations
+
+Outcome: KV grafts work through real Inkling serving without corrupting context.
+
+Requirement: Bind/splice I3 banks at correct local/global logical visits and relative positions, include all graft/GLP/draft identities in caches, persistence/admission and exact speculative transactions, and preserve optional-feature policy across activation/reload.
+
+Acceptance: Zero/empty/unbound controls preserve baseline; real bank participates at declared sites without modifying weights. All48 KV/conv cursors, local eviction/global history, image positions and cached restore obey I3; I1 GLP site captures agree on serial/prefill/mixed/joint/verify/media routes; GLP+graft+GCD+speculation combinations preserve declared intended mode, tools and isolation. Wrong checkpoint/site/pass/format explicitly fails, never silently ungrafted serving. Existing-family intervention paths remain unchanged.
+
+Validation: Actual producer artifact→serve→multi-turn unary/SSE/tool/image/cached-suffix/one/four-agent consumers; inspect participation/state canaries plus pre-frozen capability/quality and paired latency/memory, unbind/restart baseline recovery and cross-conversation/mode mismatch failures. No cache hit under an old bank digest.
+
+Ownership: hf2q graft/cache/speculation integration owner.
+
+Predecessors: I3, I1, G3, D3, V2, S4.
+
+Priority: High.
+
+Delivery boundary: Required graft consumer and combined intervention coherence/quality/performance evidence integrated.
+
+## Q. Qualification and release
+
+### Q1. Real omp agentic and full-product acceptance
+
+Outcome: The integrated model completes realistic workflows, not just isolated graphs.
+
+Requirement: Exercise owned primary/qualified quant bundles through ordinary no-enabling-flag model activation in a realistic bounded omp multi-turn coding workload, including text/images, all supported interventions and applicable speculation selections.
+
+Acceptance: Correct code/tool task outcomes and exact arguments, unary/SSE/channel/stop/length semantics, structured r2c schemas, positive cache reuse on returning suffixes/forks, cancellation/retry/persistence/reassignment, image-after-text and four-agent isolation all pass B3. Runtime receipts prove actual selected/executed routes and held switches/reasons. Unsupported explicit requests fail typed4xx; optional default fallback is visible and independently qualified.
+
+Validation: Independent consumer replay of raw requests/responses/SSE and task outputs, receipt hashes/host settings, width/cursor witnesses and resource cleanup. No prompt rewrite, different control artifact or valid-JSON-only substitute after failure. Re-run directly affected existing-family gates.
+
+Ownership: hf2q independent agentic acceptance owner; integration owner schedules model windows.
+
+Predecessors: C3, G3, G4, G5, S3, S4, V2, D3, I2, I4.
+
+Priority: High.
+
+Delivery boundary: Independent exact-candidate full-product/agentic verdict and source-bound receipts merged to main; not yet a release.
+
+### Q2. Matched Apple end-to-end quality/performance verdict
+
+Outcome: The best coherent configuration is demonstrated against real controls.
+
+Requirement: Apply B3 unchanged to G6/D4 and integrated Q1 candidate versus valid matched P and M/V references, source/spec-off and per-profile controls; finish all required target/draft/combined ablations and replay G6 fusions at actual I1/I4 GLP/capture sites and D3 canonical verification boundaries before promotion.
+
+Acceptance: At least five warmed paired/interleaved runs per workload,95% intervals/A/A noise; no material regression against valid matched references under pre-frozen rule, with quality first. Report semantic TTFT, gaps/fairness, cached tokens/suffix latency, prefill/decode, four-agent makespan, accepted tokens and full memory/preparation costs. Disclose artifact/source-numeric differences and invalid comparator results. Keep target-only and draft-only optima distinct from combined winner. Optional compatible losers stay unselected with reasons; indispensable functionality cannot close as a negative optimization verdict.
+
+Validation: Independent reviewer rederives metrics and decisions from raw command/output/artifact/host receipts, including failed runs and unprofiled timing; rejects H200 extrapolation, missing consumer output, thermal drift, memory oversubscription, posthoc threshold changes and configuration-only engagement claims.
+
+Ownership: hf2q independent performance/quality acceptance owner.
+
+Predecessors: Q1, G6, D4.
+
+Priority: Medium.
+
+Delivery boundary: Reviewed exact-candidate Apple quality/performance verdict and complete ablation/negative-result record integrated.
+
+### Q3. Automatic qualified defaults,1M admission and release
+
+Outcome: Supported users receive the fastest correct qualified profile automatically and truthful product documentation.
+
+Requirement: Promote only Q1/Q2-qualified routes by exact family/geometry/effective tokenizer/storage/host/memory/context/slot/intervention capability, preserve overrides/kill switches, qualify advertised1M context on its host envelope, update operation/gate matrices and publish through normal release channels.
+
+Acceptance: No enabling environment flags for eligible acceleration; no unstable online performance auto-tuning. Separate single/four-agent,cold/cached,image,quant and intervention profiles where evidence requires; partial/withheld defaults expose precise reasons. Optional acceleration withdrawal never discards independently qualified target routes, while explicit incompatible commitments fail. 1M quality/coherence/admission/memory and suffix/cancel/restore evidence passes on at least one declared supported envelope; release docs name per-slot/concurrency limits rather than imply four1M slots everywhere. Signed packed binary resolves published native checksum; expanded exact-architecture structured/agentic gates protect all existing families. Publish verified GitHub/crates.io/site artifacts, installation/update/rollback with model/config preservation; the planned milestone is scheduling metadata, not acceptance or a promised publication date.
+
+Validation: Independent exact packed-artifact/no-env API and1M consumers plus runtime policy reasons, clean registry dependency receipt, source CI and release-signing/notarization/install/update/rollback proof; rehash publication assets and verify source-bound delivery. Proposed/accepted ADR status alone cannot open runtime admission or mark stories Done.
+
+Ownership: hf2q integration/release owner with independent acceptance owner; mlx-native owner supplies any renewed N4 closure.
+
+Predecessors: Q1, Q2, N4.
+
+Priority: High.
+
+Delivery boundary: Included in a published hf2q release (planned milestone v0.1.38, re-planned explicitly on slip); exact qualified release published/verified, operation matrices and defaults updated, source-bound Project reconciled by integration owner. Required investigation and support tasks remain open until their actual acceptance, not removed to manufacture completion.
+
+## Consequences
+
+The plan adds a genuine family rather than specializing existing family logic until it accidentally resembles Inkling. Separate weight/visit/cache axes enable useful residency and batching without invalid state sharing. Native source numerics, real MTP and real alternative drafters are first-class obligations; no speculative speed number is assumed. GLP/GCD/grafts remain supported surfaces with real family math, artifacts and coherence gates. The cost is explicit native publication, oracle work, memory admission and exact-artifact qualification before a public claim.
+
+Outstanding execution decisions are bounded by B2/B3,N1,C3,I1/I3,D2a/D2b,Q3. They may choose an evidence-backed storage convention, calibrated fixed threshold, supported site schema or fastest qualified profile; they may not reduce required functionality, change the trained loop/global attention, invent compatible weights/banks, lower quality after seeing results or equate design approval with runtime acceptance.
