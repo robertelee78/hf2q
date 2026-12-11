@@ -709,6 +709,52 @@ for ordinal in $(seq 0 42); do
 done
 qwen36_validate_chunk_lines "$valid_chunks"
 
+ceiling_log="$test_dir/prefill-ceiling.log"
+printf 'INFO Qwen35 SlotAware prefill transaction ceiling selected n_slots=1 prefill_chunk_tokens=4096\n' >"$ceiling_log"
+[[ "$(qwen36_prefill_ceiling_from_log "$ceiling_log" 1)" == 4096 ]]
+expect_fail qwen36_prefill_ceiling_from_log "$ceiling_log" 4
+for bad_quantum in 0 4097 999999999999999999999 04096 not-a-number; do
+  sed "s/prefill_chunk_tokens=4096/prefill_chunk_tokens=$bad_quantum/" \
+    "$ceiling_log" >"$test_dir/bad-ceiling.log"
+  expect_fail qwen36_prefill_ceiling_from_log "$test_dir/bad-ceiling.log" 1
+done
+for bad_fields in 'n_slots=1' 'prefill_chunk_tokens=4096' \
+    'n_slots=1 prefill_chunk_tokens=4096 prefill_chunk_tokens=2048' \
+    'n_slots=1 n_slots=4 prefill_chunk_tokens=4096'; do
+  printf 'INFO Qwen35 SlotAware prefill transaction ceiling selected %s\n' \
+    "$bad_fields" >"$test_dir/bad-ceiling.log"
+  expect_fail qwen36_prefill_ceiling_from_log "$test_dir/bad-ceiling.log" 1
+done
+cat "$ceiling_log" "$ceiling_log" >"$test_dir/duplicate-ceiling.log"
+expect_fail qwen36_prefill_ceiling_from_log "$test_dir/duplicate-ceiling.log" 1
+: >"$test_dir/empty-ceiling.log"
+expect_fail qwen36_prefill_ceiling_from_log "$test_dir/empty-ceiling.log" 1
+printf 'INFO unrelated n_slots=1 prefill_chunk_tokens=4096\n' >"$test_dir/bad-ceiling.log"
+expect_fail qwen36_prefill_ceiling_from_log "$test_dir/bad-ceiling.log" 1
+
+single_slot_chunks="$test_dir/single-slot-chunks.log"
+for ordinal in $(seq 0 21); do
+  start=$((ordinal * 4096))
+  tokens=4096
+  [[ "$ordinal" == 21 ]] && tokens=1956
+  printf 'INFO Qwen35 bounded prefill chunk complete slot=0 chunk_start=%s chunk_end=%s chunk_tokens=%s prompt_tokens=87972\n' \
+    "$start" "$((start + tokens))" "$tokens" >>"$single_slot_chunks"
+done
+qwen36_validate_chunk_prefix_lines "$single_slot_chunks" 22 4096
+head -4 "$single_slot_chunks" >"$test_dir/single-slot-prefix.log"
+qwen36_validate_chunk_prefix_lines "$test_dir/single-slot-prefix.log" 4 4096
+expect_fail qwen36_validate_chunk_prefix_lines "$test_dir/single-slot-prefix.log" 4
+for bad_quantum in 0 4097 999999999999999999999 04096 not-a-number; do
+  expect_fail qwen36_validate_chunk_prefix_lines "$test_dir/single-slot-prefix.log" 4 "$bad_quantum"
+done
+expect_fail qwen36_validate_chunk_prefix_lines "$single_slot_chunks" 23 4096
+cp "$test_dir/single-slot-prefix.log" "$test_dir/single-slot-discontinuous.log"
+sed -i '' '2s/chunk_start=4096/chunk_start=4097/' "$test_dir/single-slot-discontinuous.log"
+expect_fail qwen36_validate_chunk_prefix_lines "$test_dir/single-slot-discontinuous.log" 4 4096
+cp "$single_slot_chunks" "$test_dir/single-slot-wrong-tail.log"
+sed -i '' '$s/chunk_tokens=1956/chunk_tokens=1955/' "$test_dir/single-slot-wrong-tail.log"
+expect_fail qwen36_validate_chunk_prefix_lines "$test_dir/single-slot-wrong-tail.log" 22 4096
+
 stable_chunks="$test_dir/stable-chunks.log"
 for ordinal in $(seq 0 41); do
   start=$((ordinal * 2048))

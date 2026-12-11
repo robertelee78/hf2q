@@ -1152,10 +1152,37 @@ qwen36_log_uint_field() {
   ' <<<"$line"
 }
 
+qwen36_prefill_ceiling_from_log() {
+  local ceiling_log="$1"
+  local expected_slots="$2"
+  local line observed_slots quantum
+  [[ -f "$ceiling_log" && "$(wc -l <"$ceiling_log" | tr -d ' ')" == 1 ]] || {
+    echo "expected exactly one Qwen prefill ceiling witness" >&2
+    return 1
+  }
+  IFS= read -r line <"$ceiling_log" || return 1
+  [[ "$line" == *'Qwen35 SlotAware prefill transaction ceiling selected '* ]] || return 1
+  observed_slots=$(qwen36_log_uint_field "$line" n_slots) || return 1
+  quantum=$(qwen36_log_uint_field "$line" prefill_chunk_tokens) || return 1
+  [[ "$observed_slots" == "$expected_slots" &&
+     "$quantum" =~ ^[1-9][0-9]{0,3}$ && "$quantum" -le 4096 ]] || {
+    echo "invalid Qwen prefill ceiling or slot binding" >&2
+    return 1
+  }
+  printf '%s\n' "$quantum"
+}
+
 qwen36_validate_chunk_prefix_lines() {
   local chunk_lines="$1"
   local expected_count="$2"
-  [[ "$expected_count" =~ ^[0-9]+$ && "$expected_count" -ge 1 && "$expected_count" -le 43 ]] || {
+  local quantum="${3:-2048}"
+  [[ "$quantum" =~ ^[1-9][0-9]{0,3}$ && "$quantum" -le 4096 ]] || {
+    echo "invalid Qwen prefill chunk quantum: $quantum" >&2
+    return 1
+  }
+  local max_chunks=$(( (87972 + quantum - 1) / quantum ))
+  [[ "$expected_count" =~ ^[1-9][0-9]{0,4}$ &&
+     "$expected_count" -le "$max_chunks" ]] || {
     echo "invalid expected Qwen chunk prefix count: $expected_count" >&2
     return 1
   }
@@ -1163,7 +1190,7 @@ qwen36_validate_chunk_prefix_lines() {
     echo "expected exactly $expected_count request-scoped long chunks" >&2
     return 1
   }
-  awk -v expected_count="$expected_count" '
+  awk -v expected_count="$expected_count" -v quantum="$quantum" '
     {
       delete field
       delete seen
@@ -1187,8 +1214,9 @@ qwen36_validate_chunk_prefix_lines() {
         exit 1
       }
       if (NR == 1) expected_slot = field["slot"]
-      expected_start = (NR - 1) * 2048
-      expected_tokens = (NR <= 42 ? 2048 : 1956)
+      expected_start = (NR - 1) * quantum
+      remaining = 87972 - expected_start
+      expected_tokens = (remaining < quantum ? remaining : quantum)
       if (field["slot"] != expected_slot ||
           field["chunk_start"] != expected_start ||
           field["chunk_end"] != expected_start + expected_tokens ||
