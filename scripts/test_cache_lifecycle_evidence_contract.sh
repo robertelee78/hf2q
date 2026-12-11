@@ -73,6 +73,32 @@ mkdir "$unpacked"
 /usr/bin/tar -xzf "$archive" -C "$unpacked"
 diff -r "$input" "$unpacked/hf2q-$version-qualification"
 
+# A coherent optional diagnostic is valid evidence, but not a public release.
+diagnostic="$tmp/diagnostic"
+python3 -B - "$root_dir/scripts" "$diagnostic" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from test_cache_release_orchestrator import make_evidence
+
+make_evidence(Path(sys.argv[2]), profile="qwen38-gqa-benchmark")
+PY
+python3 "$root_dir/scripts/cache_release_orchestrator.py" consumer-verify \
+  "$diagnostic" "$diagnostic/manifest.json" >/dev/null
+if "$packager" "$diagnostic" \
+  "$(jq -er .source_sha "$diagnostic/manifest.json")" \
+  "$(jq -er .version "$diagnostic/manifest.json")" \
+  "$(jq -er .standalone_candidate_run_id "$diagnostic/manifest.json")" \
+  "$(jq -er .crate_sha256 "$diagnostic/manifest.json")" \
+  "$(jq -er .binary_sha256 "$diagnostic/manifest.json")" \
+  "$tmp/diagnostic-output" >"$tmp/diagnostic.stdout" 2>"$tmp/diagnostic.stderr"; then
+  echo "optional GQA diagnostic qualified a public release" >&2
+  exit 1
+fi
+grep -Fq 'canonical release profile' "$tmp/diagnostic.stderr"
+[[ ! -e "$tmp/diagnostic-output" ]]
+
 wrong_identity="$tmp/wrong-identity"
 cp -R "$input" "$wrong_identity"
 jq '.binary_sha256 = ("d" * 64)' "$wrong_identity/manifest.json" \

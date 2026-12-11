@@ -114,7 +114,7 @@ run_trial() {
   local artifacts_json
 
   mkdir -p "$trial_dir"
-  printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\n' \
+  printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\nHF2Q_DFLASH2=0\nQWEN38_SPECULATION=off\n' \
     "$mode" >"$trial_dir/environment.txt"
   thermal_wait_for_workload_ready "$trial_dir/settle.log" \
     "qwen38-trial-${trial_index}-${mode}-settle" \
@@ -132,6 +132,7 @@ run_trial() {
 
   env MODEL="$MODEL_PATH" PORT="$PORT" HF2Q_BIN="$BINARY_PATH" MAX_SLOTS=1 \
     QWEN38_VISION=off THINKING_TOKEN_BUDGET=0 REP_PENALTY=1.0 \
+    HF2Q_DFLASH2=0 QWEN38_SPECULATION=off \
     HF2Q_QWEN_GQA_Q2="$mode" HF2Q_PIPELINE_PREWARM_LOG=1 \
     "$script_dir/serve_qwen38_opencode.sh" >"$server_log" 2>&1 &
   server_pid=$!

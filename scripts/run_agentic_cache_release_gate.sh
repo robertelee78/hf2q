@@ -11,8 +11,12 @@ fi
 # Every public command delegates before any build or model side effects.
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 case "${1:-}" in
-  build|plan|finalize|run)
+  build|plan|finalize|run|qwen38-gqa-benchmark)
     [[ $# == 1 ]] || { echo "unexpected release-gate arguments" >&2; exit 2; }
+    exec python3 "$script_dir/cache_release_orchestrator.py" \
+      --script "${BASH_SOURCE[0]}" "$@"
+    ;;
+  --profile)
     exec python3 "$script_dir/cache_release_orchestrator.py" \
       --script "${BASH_SOURCE[0]}" "$@"
     ;;
@@ -26,13 +30,19 @@ case "${1:-}" in
     work_id=$2
     ;;
   *)
-    echo "usage: $0 {build|plan|phase PHASE_ID|finalize|run}" >&2
+    echo "usage: $0 [--profile {canonical|qwen38-gqa-benchmark}] {build|plan|phase PHASE_ID|finalize|run|qwen38-gqa-benchmark}" >&2
     exit 2
     ;;
 esac
 OUT_ROOT=${OUT_ROOT:?OUT_ROOT must be a stable absolute evidence directory}
 [[ "$OUT_ROOT" == /* ]] || { echo "OUT_ROOT must be absolute" >&2; exit 2; }
 python3 "$script_dir/cache_release_orchestrator.py" authorize "$OUT_ROOT" "$work_id"
+release_profile=$(jq -er .profile "${CACHE_RELEASE_INTERNAL_RECEIPT:?authenticated start receipt is required}")
+case "$release_profile" in
+  canonical|qwen38-gqa-benchmark) ;;
+  *) echo "unknown authenticated release profile: $release_profile" >&2; exit 2 ;;
+esac
+readonly release_profile
 cd "$script_dir/.."
 case "$work_id" in
   build-probe|build-debug|build-release|build-lcp|build-fixtures|finalize|\
@@ -43,7 +53,8 @@ case "$work_id" in
   gemma-parity-n8-tiny-full-tq|gemma-parity-boundary-tail|gemma-parity-long-resume|\
   qwen-process-a|qwen-process-b|qwen38-long-decode-trial-1|\
   qwen38-long-decode-trial-2|qwen38-long-decode-trial-3|\
-  qwen38-long-decode-trial-4|qwen38-long-decode-aggregate|qwen38-structured) ;;
+  qwen38-long-decode-trial-4|qwen38-long-decode-aggregate|\
+  qwen38-production-default|qwen38-structured) ;;
   *) echo "unknown internal work ID: $work_id" >&2; exit 2 ;;
 esac
 
@@ -54,14 +65,20 @@ CRATE_SHA256=${CRATE_SHA256:?CRATE_SHA256 is required}
 DEPENDENCY_PROVENANCE_DIR=${DEPENDENCY_PROVENANCE_DIR:?DEPENDENCY_PROVENANCE_DIR is required}
 HF2Q_BIN=${HF2Q_BIN:?HF2Q_BIN is required}
 EXPECTED_BINARY_SHA256=${EXPECTED_BINARY_SHA256:?EXPECTED_BINARY_SHA256 is required}
-DEEPSEEK_MODEL=${DEEPSEEK_MODEL:?DEEPSEEK_MODEL is required}
-GEMMA_MODEL=${GEMMA_MODEL:?GEMMA_MODEL is required}
-QWEN_MODEL=${QWEN_MODEL:?QWEN_MODEL is required}
 QWEN38_MODEL=${QWEN38_MODEL:?QWEN38_MODEL is required}
-DEEPSEEK_MODEL_SHA256=${DEEPSEEK_MODEL_SHA256:?DEEPSEEK_MODEL_SHA256 is required}
-GEMMA_MODEL_SHA256=${GEMMA_MODEL_SHA256:?GEMMA_MODEL_SHA256 is required}
-QWEN_MODEL_SHA256=${QWEN_MODEL_SHA256:?QWEN_MODEL_SHA256 is required}
 QWEN38_MODEL_SHA256=${QWEN38_MODEL_SHA256:?QWEN38_MODEL_SHA256 is required}
+release_models=("$QWEN38_MODEL")
+release_model_digests=("$QWEN38_MODEL_SHA256")
+if [[ "$release_profile" == canonical ]]; then
+  DEEPSEEK_MODEL=${DEEPSEEK_MODEL:?DEEPSEEK_MODEL is required}
+  GEMMA_MODEL=${GEMMA_MODEL:?GEMMA_MODEL is required}
+  QWEN_MODEL=${QWEN_MODEL:?QWEN_MODEL is required}
+  DEEPSEEK_MODEL_SHA256=${DEEPSEEK_MODEL_SHA256:?DEEPSEEK_MODEL_SHA256 is required}
+  GEMMA_MODEL_SHA256=${GEMMA_MODEL_SHA256:?GEMMA_MODEL_SHA256 is required}
+  QWEN_MODEL_SHA256=${QWEN_MODEL_SHA256:?QWEN_MODEL_SHA256 is required}
+  release_models+=("$DEEPSEEK_MODEL" "$GEMMA_MODEL" "$QWEN_MODEL")
+  release_model_digests+=("$DEEPSEEK_MODEL_SHA256" "$GEMMA_MODEL_SHA256" "$QWEN_MODEL_SHA256")
+fi
 OUT_ROOT=${OUT_ROOT:?OUT_ROOT is required}
 HF2Q_MODEL_VERIFICATION_CACHE_DIR=${HF2Q_MODEL_VERIFICATION_CACHE_DIR:-$OUT_ROOT/model-verification-cache}
 # Source-bound current identity; no independent stale receipt pin.
@@ -75,6 +92,8 @@ source "$script_dir/qwen36_watchdog_validate.sh"
 source "$script_dir/macos_thermal_guard.sh"
 # shellcheck source=scripts/cache_release_qwen38_trials.sh
 source "$script_dir/cache_release_qwen38_trials.sh"
+# shellcheck source=scripts/cache_release_qwen38_defaults.sh
+source "$script_dir/cache_release_qwen38_defaults.sh"
 
 if [[ ${HF2Q_THERMAL_SWIFTC_BIN+x} || ${HF2Q_THERMAL_PROBE_BIN+x} \
   || ${HF2Q_THERMAL_PROBE_SOURCE+x} ]]; then
@@ -117,11 +136,10 @@ done
   echo "EXPECTED_BINARY_SHA256 must be a lowercase 64-character digest" >&2
   exit 2
 }
-for model in "$DEEPSEEK_MODEL" "$GEMMA_MODEL" "$QWEN_MODEL" "$QWEN38_MODEL"; do
+for model in "${release_models[@]}"; do
   [[ -f "$model" ]] || { echo "model not found: $model" >&2; exit 2; }
 done
-for digest in "$DEEPSEEK_MODEL_SHA256" "$GEMMA_MODEL_SHA256" \
-  "$QWEN_MODEL_SHA256" "$QWEN38_MODEL_SHA256"; do
+for digest in "${release_model_digests[@]}"; do
   [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || {
     echo "model SHA-256 values must be lowercase 64-character digests" >&2
     exit 2
@@ -508,6 +526,11 @@ run_r2c_structured_outputs() {
 }
 
 prepare_models_and_fixtures() {
+if [[ "$release_profile" == qwen38-gqa-benchmark ]]; then
+  verify_model qwen38 "$QWEN38_MODEL" "$QWEN38_MODEL_SHA256" qwen35
+  mkdir -p "$OUT_ROOT/fixtures"
+  return
+fi
 verify_model deepseek "$DEEPSEEK_MODEL" "$DEEPSEEK_MODEL_SHA256" deepseek4
 verify_model gemma "$GEMMA_MODEL" "$GEMMA_MODEL_SHA256" gemma4
 verify_model qwen "$QWEN_MODEL" "$QWEN_MODEL_SHA256" qwen35moe
@@ -1576,16 +1599,53 @@ assemble_gemma_parity_summary() {
     "$OUT_ROOT/gemma/parity/summary.json" "$OUT_ROOT/gemma/parity"
 }
 
+work_finalize_qwen38_gqa() {
+  local out="$OUT_ROOT/qwen38/long-decode/final"
+  bash "$script_dir/verify_qwen38_long_decode_receipt.sh" release "$out" \
+    "$EXPECTED_SHA" "$CRATE_SHA256" "$binary_sha" "$QWEN38_MODEL_SHA256"
+  jq -n \
+    --argjson phase_ledger "$phase_ledger" \
+    --arg profile "$release_profile" \
+    --arg source_sha "$EXPECTED_SHA" --arg version "$EXPECTED_VERSION" \
+    --arg standalone_candidate_run_id "$STANDALONE_CANDIDATE_RUN_ID" \
+    --arg crate_sha256 "$CRATE_SHA256" --arg binary_sha256 "$binary_sha" \
+    --arg power_initial_source "$release_initial_power_source" \
+    --arg power_final_source "$release_final_power_source" \
+    --arg power_mode_name "$release_power_mode_name" \
+    --argjson power_mode_code "$release_power_mode_code" \
+    --argjson power_policy_guarded "$power_policy_guarded" \
+    --argjson power_guarded_ac "$power_guarded_ac" \
+    --arg model_path "$QWEN38_MODEL" --arg model_sha "$QWEN38_MODEL_SHA256" \
+    --argjson model_bytes "$(stat -f '%z' "$QWEN38_MODEL")" \
+    --arg model_info_sha "$(sha256_file "$OUT_ROOT/qwen38/model-info.txt")" \
+    --arg receipt_sha "$(sha256_file "$out/receipt.json")" \
+    --arg provenance_sha "$dependency_provenance_receipt_sha" \
+    --slurpfile receipt "$out/receipt.json" \
+    --slurpfile dependency_provenance "$dependency_provenance_receipt" \
+    'if ($receipt | length) != 1 or $receipt[0].status != "pass"
+      or ($dependency_provenance | length) != 1
+    then error("diagnostic release receipts must contain one passing document")
+    else {
+      kind:"hf2q.cache-lifecycle-release-manifest",schema_version:3,status:"pass",
+      profile:$profile,phase_ledger:$phase_ledger,source_sha:$source_sha,
+      version:$version,standalone_candidate_run_id:$standalone_candidate_run_id,
+      crate_sha256:$crate_sha256,binary_sha256:$binary_sha256,
+      dependency_provenance:$dependency_provenance[0],power_guarded_ac:$power_guarded_ac,
+      power_policy:{guarded:$power_policy_guarded,cable_required:false,
+        initial_source:$power_initial_source,final_source:$power_final_source,
+        mode:{name:$power_mode_name,numeric_canary:$power_mode_code}},
+      models:{qwen38:{path:$model_path,bytes:$model_bytes,sha256:$model_sha,
+        architecture:"qwen35",model_info_sha256:$model_info_sha}},
+      receipt_sha256:{qwen38:{long_decode:$receipt_sha},provenance:{dependency:$provenance_sha}},
+      families:{qwen38:{status:"pass",long_decode:$receipt[0]}}
+    } end' >"$OUT_ROOT/manifest.json.tmp"
+  mv "$OUT_ROOT/manifest.json.tmp" "$OUT_ROOT/manifest.json"
+  shasum -a 256 "$OUT_ROOT/manifest.json" >"$OUT_ROOT/manifest.json.sha256"
+  jq . "$OUT_ROOT/manifest.json"
+}
+
 work_finalize() {
 phase_ledger=$(python3 "$script_dir/cache_release_orchestrator.py" verify "$OUT_ROOT")
-assemble_gemma_parity_summary
-
-hf2q_release_verify_model "$DEEPSEEK_MODEL" "$DEEPSEEK_MODEL_SHA256" \
-  "$OUT_ROOT/deepseek/model-verification.json"
-hf2q_release_verify_model "$GEMMA_MODEL" "$GEMMA_MODEL_SHA256" \
-  "$OUT_ROOT/gemma/model-verification.json"
-hf2q_release_verify_model "$QWEN_MODEL" "$QWEN_MODEL_SHA256" \
-  "$OUT_ROOT/qwen/model-verification.json"
 hf2q_release_verify_model "$QWEN38_MODEL" "$QWEN38_MODEL_SHA256" \
   "$OUT_ROOT/qwen38/model-verification.json"
 ensure_guard_health
@@ -1598,6 +1658,20 @@ if [[ "$release_initial_power_source" == ac \
 else
   power_guarded_ac=false
 fi
+if [[ "$release_profile" == qwen38-gqa-benchmark ]]; then
+  work_finalize_qwen38_gqa
+  return
+fi
+python3 "$script_dir/verify_qwen38_production_default.py" release \
+  "$OUT_ROOT/qwen38/production-default" "$EXPECTED_SHA" "$CRATE_SHA256" \
+  "$binary_sha" "$QWEN38_MODEL_SHA256"
+assemble_gemma_parity_summary
+hf2q_release_verify_model "$DEEPSEEK_MODEL" "$DEEPSEEK_MODEL_SHA256" \
+  "$OUT_ROOT/deepseek/model-verification.json"
+hf2q_release_verify_model "$GEMMA_MODEL" "$GEMMA_MODEL_SHA256" \
+  "$OUT_ROOT/gemma/model-verification.json"
+hf2q_release_verify_model "$QWEN_MODEL" "$QWEN_MODEL_SHA256" \
+  "$OUT_ROOT/qwen/model-verification.json"
 power_snapshot_manifest="$OUT_ROOT/power-event-snapshots.sha256"
 power_snapshot_prefixes=()
 while IFS= read -r prefix; do
@@ -1619,6 +1693,7 @@ bash scripts/verify_gemma4_parity_receipt.sh \
 jq -n \
   --argjson phase_ledger "$phase_ledger" \
   --arg status pass \
+  --arg profile "$release_profile" \
   --arg source_sha "$EXPECTED_SHA" \
   --arg version "$EXPECTED_VERSION" \
   --arg standalone_candidate_run_id "$STANDALONE_CANDIDATE_RUN_ID" \
@@ -1675,7 +1750,7 @@ jq -n \
   --arg qwen_r2c_sha "$(sha256_file "$OUT_ROOT/qwen/r2c-structured/summary.json")" \
   --arg qwen_cumulative_sha "$(sha256_file "$OUT_ROOT/qwen/cumulative/cumulative-release-summary.json")" \
   --arg qwen_cancellation_sha "$(sha256_file "$OUT_ROOT/qwen/cancellation/cancellation-summary.json")" \
-  --arg qwen38_long_decode_sha "$(sha256_file "$OUT_ROOT/qwen38/long-decode/final/receipt.json")" \
+  --arg qwen38_production_default_sha "$(sha256_file "$OUT_ROOT/qwen38/production-default/receipt.json")" \
   --arg qwen38_r2c_sha "$(sha256_file "$OUT_ROOT/qwen38/r2c-structured/summary.json")" \
   --argjson power_policy_guarded "$power_policy_guarded" \
   --argjson power_guarded_ac "$power_guarded_ac" \
@@ -1708,20 +1783,22 @@ jq -n \
   --slurpfile qwen_r2c "$OUT_ROOT/qwen/r2c-structured/summary.json" \
   --slurpfile qwen_cumulative "$OUT_ROOT/qwen/cumulative/cumulative-release-summary.json" \
   --slurpfile qwen_cancellation "$OUT_ROOT/qwen/cancellation/cancellation-summary.json" \
-  --slurpfile qwen38_long_decode "$OUT_ROOT/qwen38/long-decode/final/receipt.json" \
+  --slurpfile qwen38_production_default "$OUT_ROOT/qwen38/production-default/receipt.json" \
   --slurpfile qwen38_r2c "$OUT_ROOT/qwen38/r2c-structured/summary.json" \
   --slurpfile dependency_provenance "$dependency_provenance_receipt" \
   'if (($qwen_cancellation | length) != 1
       or ($deepseek_r2c | length) != 1
       or ($gemma_r2c | length) != 1
       or ($qwen_r2c | length) != 1
-      or ($qwen38_r2c | length) != 1) then
+      or ($qwen38_r2c | length) != 1
+      or ($qwen38_production_default | length) != 1) then
     error("required release receipt must contain exactly one JSON document")
   else {
     kind: "hf2q.cache-lifecycle-release-manifest",
     schema_version: 3,
     phase_ledger: $phase_ledger,
     status: $status,
+    profile: $profile,
     source_sha: $source_sha,
     version: $version,
     standalone_candidate_run_id: $standalone_candidate_run_id,
@@ -1759,14 +1836,14 @@ jq -n \
       deepseek:{lifecycle:$deepseek_lifecycle_sha,structured_outputs:$deepseek_r2c_sha,interactive:$deepseek_interactive_sha,cached_suffix:$deepseek_cached_sha,cooperative_prefill:$deepseek_cooperative_sha,decode_cohort:$deepseek_decode_cohort_sha,wave1:$deepseek_wave1_sha,wave2:$deepseek_wave2_sha,wave1_thermal:$deepseek_wave1_thermal_sha,wave2_thermal:$deepseek_wave2_thermal_sha,prompt_provenance:$deepseek_prompt_provenance_sha},
       gemma:{lifecycle:$gemma_lifecycle_sha,structured_outputs:$gemma_r2c_sha,overlap:$gemma_overlap_sha,wave1:$gemma_wave1_sha,wave2:$gemma_wave2_sha,wave1_thermal:$gemma_wave1_thermal_sha,wave2_thermal:$gemma_wave2_thermal_sha,eight_slots:$gemma_wave8_sha,eight_slots_thermal:$gemma_wave8_thermal_sha,transactions4:$gemma_transactions4_sha,transactions8:$gemma_transactions8_sha,joint_tool4:$gemma_joint_tool4_sha,joint_tool8:$gemma_joint_tool8_sha,parity:$gemma_parity_sha,heap:$gemma_heap_sha},
       qwen:{lifecycle:$qwen_lifecycle_sha,structured_outputs:$qwen_r2c_sha,cumulative:$qwen_cumulative_sha,cancellation:$qwen_cancellation_sha},
-      qwen38:{structured_outputs:$qwen38_r2c_sha,long_decode:$qwen38_long_decode_sha},
+      qwen38:{structured_outputs:$qwen38_r2c_sha,production_default:$qwen38_production_default_sha},
       provenance:{dependency:$dependency_provenance_receipt_sha}
     },
     families: {
       deepseek: {status:"pass",structured_outputs:$deepseek_r2c[0],prompt_provenance:$deepseek_prompt_provenance[0],cooperative_prefill:$deepseek_cooperative[0],decode_cohort:$deepseek_decode_cohort[0],lifecycle:$deepseek_lifecycle[0],interactive_overlap:$deepseek_interactive[0],cached_suffix:$deepseek_cached[0],full_context_waves:[$deepseek_wave1[0],$deepseek_wave2[0]]},
       gemma: {status:"pass",structured_outputs:$gemma_r2c[0],lifecycle:$gemma_lifecycle[0],overlap_and_cancellation:$gemma_overlap[0],agent_waves:[$gemma_wave1[0],$gemma_wave2[0],$gemma_wave8[0]],transactions:[$gemma_transactions4[0],$gemma_transactions8[0]],joint_tool_cohorts:[$gemma_joint_tool4[0],$gemma_joint_tool8[0]],parity:$gemma_parity[0],heap:$gemma_heap[0]},
       qwen: {status:"pass",structured_outputs:$qwen_r2c[0],lifecycle:$qwen_lifecycle[0],cumulative:$qwen_cumulative[0],cancellation:$qwen_cancellation[0]},
-      qwen38: {status:"pass",structured_outputs:$qwen38_r2c[0],long_decode:$qwen38_long_decode[0]}
+      qwen38: {status:"pass",structured_outputs:$qwen38_r2c[0],production_default:$qwen38_production_default[0]}
     }
   } end' > "$OUT_ROOT/manifest.json.tmp"
 mv "$OUT_ROOT/manifest.json.tmp" "$OUT_ROOT/manifest.json"
@@ -2002,9 +2079,11 @@ case "$work_id" in
 esac
 cooperative_test_binary=$(load_test_binary release-bin)
 integration_test_binary=$(load_test_binary release-integration)
-load_fixture_identity
+if [[ "$release_profile" == canonical ]]; then
+  load_fixture_identity
+  mkdir -p "$OUT_ROOT/gemma/parity"
+fi
 dependency_provenance_receipt_sha=$(sha256_file "$dependency_provenance_receipt")
-mkdir -p "$OUT_ROOT/gemma/parity"
 case "$work_id" in
   deepseek-cooperative) work_deepseek_cooperative ;;
   deepseek-decode) work_deepseek_decode ;;
@@ -2030,6 +2109,7 @@ case "$work_id" in
   qwen38-long-decode-trial-3) run_qwen38_long_decode_trial 3 ;;
   qwen38-long-decode-trial-4) run_qwen38_long_decode_trial 4 ;;
   qwen38-long-decode-aggregate) run_qwen38_long_decode_aggregate ;;
+  qwen38-production-default) run_qwen38_production_default ;;
   qwen38-structured) work_qwen38_structured ;;
   finalize) work_finalize ;;
 esac

@@ -342,7 +342,9 @@ for mode in off auto auto off; do
   grep -qx "HF2Q_QWEN_GQA_Q2=$mode" "$trial_dir/environment.txt"
   grep -qx 'HF2Q_PIPELINE_PREWARM_LOG=1' "$trial_dir/environment.txt"
   grep -qx 'QWEN38_VISION=off' "$trial_dir/environment.txt"
-  [[ "$(wc -l <"$trial_dir/environment.txt" | tr -d ' ')" == 3 ]]
+  grep -qx 'HF2Q_DFLASH2=0' "$trial_dir/environment.txt"
+  grep -qx 'QWEN38_SPECULATION=off' "$trial_dir/environment.txt"
+  [[ "$(wc -l <"$trial_dir/environment.txt" | tr -d ' ')" == 5 ]]
   grep -qx 'http_code=200' "$trial_dir/curl.metrics"
   total_seconds=$(sed -n 's/^total_seconds=//p' "$trial_dir/curl.metrics")
   [[ "$total_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]

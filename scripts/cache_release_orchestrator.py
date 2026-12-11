@@ -40,10 +40,15 @@ PHASES = (
     "gemma-parity-n8", "gemma-parity-n8-seed-budget", "gemma-parity-n8-tiny-hybrid",
     "gemma-parity-n8-tiny-full-tq", "gemma-parity-boundary-tail",
     "gemma-parity-long-resume", "qwen-process-a", "qwen-process-b",
+    "qwen38-production-default", "qwen38-structured",
+)
+GQA_PHASES = (
     "qwen38-long-decode-trial-1", "qwen38-long-decode-trial-2",
     "qwen38-long-decode-trial-3", "qwen38-long-decode-trial-4",
-    "qwen38-long-decode-aggregate", "qwen38-structured",
+    "qwen38-long-decode-aggregate",
 )
+PROFILES = {"canonical": PHASES, "qwen38-gqa-benchmark": GQA_PHASES}
+ALL_PHASES = (*PHASES, *GQA_PHASES)
 BUILDS = ("build-probe", "build-debug", "build-release", "build-lcp", "build-fixtures")
 TEST_BINARIES = {"debug-bin": "build/hf2q-debug-tests", "release-bin": "build/hf2q-release-tests",
                  "release-integration": "build/lcp-partial-prefill-byte-identity-tests"}
@@ -75,11 +80,15 @@ COVERAGE = {
        ("n4", "n8", "n8-seed-budget", "n8-tiny-hybrid", "n8-tiny-full-tq", "boundary-tail", "long-resume")},
     "qwen-process-a": ["qwen/" + p for p in ("process-a", "cumulative", "lifecycle", "r2c-structured")],
     "qwen-process-b": ["qwen/process-b", "qwen/cancellation"],
+    "qwen38-production-default": ["qwen38/production-default"],
+    "qwen38-structured": ["qwen38/structured-outputs", "qwen38/r2c-structured"],
+}
+GQA_COVERAGE = {
     **{f"qwen38-long-decode-trial-{index}": [f"qwen38/long-decode/arms/trial-{index}-{mode}"]
        for index, mode in enumerate(("off", "auto", "auto", "off"), 1)},
     "qwen38-long-decode-aggregate": ["qwen38/long-decode/final"],
-    "qwen38-structured": ["qwen38/structured-outputs", "qwen38/r2c-structured"],
 }
+ALL_COVERAGE = COVERAGE | GQA_COVERAGE
 FAMILIES = {"deepseek": ("DEEPSEEK", "deepseek4"), "gemma": ("GEMMA", "gemma4"),
             "qwen": ("QWEN", "qwen35moe"), "qwen38": ("QWEN38", "qwen35")}
 IDENTITY_ENV = ("EXPECTED_SHA", "EXPECTED_VERSION", "STANDALONE_CANDIDATE_RUN_ID",
@@ -94,6 +103,41 @@ class Refusal(RuntimeError):
 def require(condition: Any, message: str) -> None:
     if not condition:
         raise Refusal(message)
+
+
+def profile_phases(profile: str) -> tuple:
+    require(type(profile) is str and profile in PROFILES, "invalid release profile")
+    return PROFILES[profile]
+
+
+def profile_families(profile: str) -> dict:
+    profile_phases(profile)
+    return FAMILIES if profile == "canonical" else {"qwen38": FAMILIES["qwen38"]}
+
+
+def profile_coverage(profile: str) -> dict:
+    return {phase: ALL_COVERAGE[phase] for phase in profile_phases(profile)}
+
+
+def plan_phases(plan: dict) -> tuple:
+    require(plan.get("schema_version") == SCHEMA and plan.get("kind") == "hf2q.cache-release-plan",
+            "invalid frozen plan schema")
+    profile = plan.get("profile")
+    phases = profile_phases(profile)
+    require(plan.get("required_phases") == list(phases) and plan.get("dag") == phase_dag(profile)
+            and plan.get("coverage") == profile_coverage(profile),
+            "selected, reordered or altered required phase set")
+    require(isinstance(plan.get("fit"), dict) and set(plan["fit"]) == set(phases),
+            "incomplete fit uncertainty records")
+    return phases
+
+
+def reject_foreign_attempts(root: Path, phases: tuple) -> None:
+    directory = root / STATE / "attempts"
+    allowed = {f"{work}.{kind}.json" for work in (*BUILDS, *phases, "finalize")
+               for kind in ("start", "ticket", "end", "dispatch")}
+    require(not directory.exists() or all(path.name in allowed for path in directory.iterdir()),
+            "foreign or unknown profile ledger records")
 
 
 def canonical(value: Any) -> bytes:
@@ -374,9 +418,9 @@ def verify_crate_sources(crate: Path, sources: dict, identity: dict) -> None:
                     and member.size == desc["bytes"], f"candidate crate/current source mismatch: {name}")
 
 
-def model_inputs(root: Path) -> dict:
+def model_inputs(root: Path, profile: str = "canonical") -> dict:
     result = {}
-    for family, (prefix, architecture) in FAMILIES.items():
+    for family, (prefix, architecture) in profile_families(profile).items():
         receipt_path = root / family / "model-verification.json"
         receipt = load(receipt_path)
         path = Path(os.environ[f"{prefix}_MODEL"])
@@ -401,7 +445,8 @@ def model_inputs(root: Path) -> dict:
     return result
 
 
-def build_inventory(root: Path) -> dict:
+def build_inventory(root: Path, profile: str = "canonical") -> dict:
+    profile_phases(profile)
     value = load(root / "build" / "inventory.json")
     require(value.get("schema_version") == 1, "invalid prebuilt inventory schema")
     rows = value.get("test_binaries", [])
@@ -423,7 +468,8 @@ def build_inventory(root: Path) -> dict:
     require(sha256(Path(thermal["source"])) == thermal["source_sha256"], "thermal probe source mismatch")
     require(sha256(Path(thermal["compiler"])) == thermal["compiler_sha256"] and thermal["compiler_version"],
             "thermal compiler identity mismatch")
-    require(value.get("fixtures"), "fixture inventory is empty")
+    require(isinstance(value.get("fixtures"), list)
+            and (profile != "canonical" or value["fixtures"]), "fixture inventory is empty or malformed")
     for row in value["fixtures"]:
         path = Path(row["path"])
         require(path.is_relative_to(root / "fixtures") and sha256(path) == row["sha256"], "fixture inventory mismatch")
@@ -433,16 +479,17 @@ def build_inventory(root: Path) -> dict:
     return value
 
 
-def fit_records() -> dict:
+def fit_records(profile: str = "canonical") -> dict:
+    phases = profile_phases(profile)
     name = os.environ.get("CACHE_RELEASE_FIT_RECORD")
     if not name:
         return {phase: {"status": "unknown", "note": "No measured fit record; bounded execution is not proof of fit."}
-                for phase in PHASES}
+                for phase in phases}
     record = load(Path(name))
     require(record.get("schema_version") == 1 and isinstance(record.get("phases"), dict), "invalid measured fit record")
-    require(set(record["phases"]) <= set(PHASES), "fit record contains an unknown phase")
+    require(set(record["phases"]) <= set(phases), "fit record contains an unknown phase")
     result = {}
-    for phase in PHASES:
+    for phase in phases:
         rows = record["phases"].get(phase, [])
         require(isinstance(rows, list), "fit measurements must be a list of indivisible units")
         for row in rows:
@@ -579,7 +626,7 @@ def conflicts(work: str, table: dict, owned_runtime: set[int] | None = None) -> 
             runtime = runtime or bool(re.search(
                 r"(?:^|\s)(?:serve|slot_aware_\S+|gemma_n8_\S+|gemma_fresh_\S+|gemma_hybrid_long_resume_byte_identity|"
                 r"official_artifact_\S+|deepseek4_cooperative_\S+|deepseek4_decode_\S+)(?:\s|$)", cmd))
-        if (runtime and row["pid"] not in (owned_runtime or set())) or (work in PHASES and compiler):
+        if (runtime and row["pid"] not in (owned_runtime or set())) or (work in ALL_PHASES and compiler):
             rows.append(row)
     return rows
 
@@ -599,7 +646,7 @@ def driver_lock():
 
 
 def attempt_path(root: Path, work: str, kind: str) -> Path:
-    require(work in (*BUILDS, "finalize", *PHASES), "unknown work ID")
+    require(work in (*BUILDS, "finalize", *ALL_PHASES), "unknown work ID")
     return root / STATE / "attempts" / f"{work}.{kind}.json"
 
 
@@ -608,6 +655,7 @@ def authorize(root: Path, work: str, launching_ticket: bool = False) -> dict:
     path = Path(os.environ.get("CACHE_RELEASE_INTERNAL_RECEIPT", "/nonexistent"))
     require(path == attempt_path(root, work, "start") and len(token) == 64, "internal work requires a driver capability")
     start = load(path)
+    profile_phases(start.get("profile"))
     require(start["work"] == work and start["out_root"] == str(root)
             and digest_bytes(token.encode()) == start["capability_sha256"], "internal capability mismatch")
     table = process_table()
@@ -639,25 +687,32 @@ def authorize(root: Path, work: str, launching_ticket: bool = False) -> dict:
     if work not in BUILDS:
         plan = verify_current(root, canonical_script(None), check_configuration=False)
         require(start["plan_sha256"] == sha256(root / STATE / "plan.json"), "authorized phase plan mismatch")
-        index = len(PHASES) if work == "finalize" else PHASES.index(work)
+        selected = plan_phases(plan)
+        require(work == "finalize" or work in selected, "work is outside frozen release profile")
+        require(start["profile"] == plan["profile"], "authorized work profile mismatch")
+        index = len(selected) if work == "finalize" else selected.index(work)
         builds, phases = verify_attempts(root, plan, {}, index)
         previous = (phases or builds)[-1]
-        previous_time = (load(attempt_path(root, PHASES[index - 1], "end"))["ended_ns"]
+        previous_time = (load(attempt_path(root, selected[index - 1], "end"))["ended_ns"]
                          if index else plan["created_ns"])
         require(start["previous_end_sha256"] == previous["end_sha256"] and start["began_ns"] >= previous_time
                 and start["argv"] == [*plan["source_argv"], work], f"{work}: stale/replayed or foreign authorization")
-        require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES[index + 1:])
+        require(not any(attempt_path(root, phase, "start").exists() for phase in selected[index + 1:])
                 and (work == "finalize" or not attempt_path(root, "finalize", "start").exists()),
                 "out-of-order or replayed phase attempt")
-    elif work != BUILDS[0]:
-        verify_builds(root, {}, BUILDS.index(work))
+    else:
+        require(not (root / STATE / "plan.json").exists(), "build cannot follow a frozen plan")
+        require(not any(attempt_path(root, phase, "start").exists() for phase in ALL_PHASES),
+                "build cannot follow model work")
+        if work != BUILDS[0]:
+            verify_builds(root, {}, BUILDS.index(work), start["profile"])
     return start
 
 
 def coverage_check(work: str, artifacts: dict) -> None:
-    if work not in PHASES:
+    if work not in ALL_PHASES:
         return
-    required = COVERAGE[work] + [f"phases/{work}/{name}" for name in
+    required = ALL_COVERAGE[work] + [f"phases/{work}/{name}" for name in
                                 ("power.log", "thermal.log", "power-assertions.before.txt", "power-assertions.after.txt")]
     for prefix in required:
         require(any((name == prefix or name.startswith(prefix + "/")) and desc["bytes"] > 0
@@ -712,8 +767,8 @@ def deepseek_wave_witnesses(server_log: Path) -> dict:
 
 
 def require_fresh_outputs(root: Path, work: str) -> None:
-    if work in PHASES:
-        for name in COVERAGE[work] + [f"phases/{work}"]:
+    if work in ALL_PHASES:
+        for name in ALL_COVERAGE[work] + [f"phases/{work}"]:
             path = below(root, name)
             require(not path.exists(), f"{work}: pre-existing phase output forbids stale evidence/replay: {name}")
 
@@ -751,7 +806,7 @@ def telemetry_sample(root: Path, work: str, output) -> dict:
 
 
 def verify_telemetry(root: Path, work: str, end: dict) -> None:
-    if work not in PHASES:
+    if work not in ALL_PHASES:
         return
     receipt = end["telemetry"]
     path = below(root, receipt["path"])
@@ -875,7 +930,7 @@ def supervise(root: Path, work: str, script: Path, start: dict, began: int, mono
         env["CACHE_RELEASE_WORK"] = work
         log_path = root / STATE / "logs" / f"{work}.child.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        if work in PHASES:
+        if work in ALL_PHASES:
             telemetry = (root / STATE / "logs" / f"{work}.telemetry.jsonl").open("xb")
             telemetry_sample(root, work, telemetry)
         next_sample = time.monotonic() + 2
@@ -1180,12 +1235,17 @@ def verify_record(root: Path, work: str, plan_sha: str | None, latest: dict) -> 
             "end_sha256": sha256(end_path), "dispatch_sha256": sha256(dispatch_path)}
 
 
-def verify_builds(root: Path, latest: dict, count: int | None = None) -> list:
+def verify_builds(root: Path, latest: dict, count: int | None = None, profile: str | None = None) -> list:
     bindings = []
     previous = None
     previous_time = 0
     for work in BUILDS[:count]:
         start = load(attempt_path(root, work, "start"))
+        current_profile = start.get("profile")
+        profile_phases(current_profile)
+        if profile is None:
+            profile = current_profile
+        require(current_profile == profile, f"{work}: build profile mismatch")
         require(start["previous_end_sha256"] == previous and start["began_ns"] >= previous_time,
                 f"{work}: stale, replayed or overlapping build")
         binding = verify_record(root, work, None, latest)
@@ -1197,16 +1257,19 @@ def verify_builds(root: Path, latest: dict, count: int | None = None) -> list:
 
 def verify_attempts(root: Path, plan: dict, latest: dict, count: int | None = None) -> tuple[list, list]:
     """Validate an ordered sealed prefix against its one frozen build/plan."""
+    selected = plan_phases(plan)
+    reject_foreign_attempts(root, selected)
     expected_argv = ["bash", str(Path(plan["source_root"]) / "scripts" / "run_agentic_cache_release_gate.sh"), "_work"]
     require(plan["source_argv"] == expected_argv, "plan has alternate workload argv")
-    builds = verify_builds(root, latest)
+    builds = verify_builds(root, latest, profile=plan["profile"])
     require(plan["build_end_sha256"] == builds[-1]["end_sha256"]
             and plan["build_attempts"] == builds, "plan does not bind genuine build attempts")
     require(load(attempt_path(root, BUILDS[-1], "end"))["ended_ns"] <= plan["created_ns"], "plan predates build completion")
-    phases = PHASES[:count]
+    phases = selected[:count]
     for work in (*BUILDS, *phases):
         start = load(attempt_path(root, work, "start"))
-        require(start["out_root"] == plan["out_root"] and start["argv"] == [*expected_argv, work],
+        require(start["profile"] == plan["profile"] and start["out_root"] == plan["out_root"]
+                and start["argv"] == [*expected_argv, work],
                 f"{work}: different output root or workload argv")
     bindings = []
     previous = plan["created_ns"]
@@ -1304,15 +1367,17 @@ def verify_frozen_identities(root: Path, plan: dict) -> None:
     binary_path = artifact(binary["path"], binary["sha256"])
     require(binary["sha256"] == identity["EXPECTED_BINARY_SHA256"]
             and binary_path.stat().st_size == proof["asset"]["size"], "sealed binary does not match signed candidate")
-    require(prebuilt["fixtures"], "empty fixture inventory")
+    require(isinstance(prebuilt.get("fixtures"), list)
+            and (plan["profile"] != "canonical" or prebuilt["fixtures"]), "empty or malformed fixture inventory")
     seen = set()
     for row in prebuilt["fixtures"]:
         require(row["path"] not in seen, "duplicate fixture identity")
         seen.add(row["path"])
         path = artifact(row["path"], row["sha256"])
         require(path.is_relative_to(root / "fixtures"), "fixture outside canonical fixture root")
-    require(set(plan["models"]) == set(FAMILIES), "incomplete model identity set")
-    for family, (_, architecture) in FAMILIES.items():
+    families = profile_families(plan["profile"])
+    require(set(plan["models"]) == set(families), "incomplete model identity set")
+    for family, (_, architecture) in families.items():
         model = plan["models"][family]
         require(DIGEST.fullmatch(model["sha256"]) and type(model["bytes"]) is int and model["bytes"] > 0
                 and model["architecture"] == architecture, f"{family}: invalid model identity")
@@ -1340,12 +1405,9 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
     plan_path = root / STATE / "plan.json"
     plan = load(plan_path)
     plan_sha = sha256(plan_path)
-    require(plan.get("schema_version") == SCHEMA and plan.get("kind") == "hf2q.cache-release-plan", "invalid frozen plan schema")
-    require(plan.get("required_phases") == list(PHASES) and plan.get("dag") == phase_dag()
-            and plan.get("coverage") == COVERAGE, "selected, reordered or altered required phase set")
+    phases = plan_phases(plan)
     require(plan.get("wall_limit_seconds") == WALL_SECONDS and plan.get("term_after_seconds") == TERM_SECONDS,
             "altered ticket deadline")
-    require(set(plan["fit"]) == set(PHASES), "incomplete fit uncertainty records")
     for row in plan["fit"].values():
         require(row["status"] in ("unknown", "measured"), "invented fit claim")
         for unit in row.get("units", []):
@@ -1365,14 +1427,14 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
             and admission["configuration"] == plan["configuration"], "frozen plan differs from prebuild admission")
     latest = {}
     build_bindings, bindings = verify_attempts(root, plan, latest)
-    previous = load(attempt_path(root, PHASES[-1], "end"))["ended_ns"]
+    previous = load(attempt_path(root, phases[-1], "end"))["ended_ns"]
     previous_end_sha = bindings[-1]["end_sha256"]
-    allowed = {f"{work}.{kind}.json" for work in (*BUILDS, *PHASES) for kind in ("start", "ticket", "end", "dispatch")}
+    allowed = {f"{work}.{kind}.json" for work in (*BUILDS, *phases) for kind in ("start", "ticket", "end", "dispatch")}
     actual = {p.name for p in (root / STATE / "attempts").iterdir()}
     finalize_names = {f"finalize.{kind}.json" for kind in ("start", "ticket", "end", "dispatch")}
     require(actual - finalize_names == allowed and actual <= allowed | finalize_names, "duplicate, missing or unknown ledger records")
     binding = {"plan_sha256": plan_sha, "ledger_sha256": digest_bytes(canonical([*build_bindings, *bindings])),
-               "required_phases": list(PHASES), "attempts": bindings}
+               "profile": plan["profile"], "required_phases": list(phases), "attempts": bindings}
     if manifest is not None:
         require(manifest == load(root / "manifest.json"), "consumer manifest differs from finalized raw manifest")
         require(manifest.get("schema_version") == SCHEMA and manifest.get("kind") == "hf2q.cache-lifecycle-release-manifest"
@@ -1381,7 +1443,7 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
         verify_manifest_identity(plan, manifest)
         final = verify_record(root, "finalize", plan_sha, latest)
         final_start = load(attempt_path(root, "finalize", "start"))
-        require(final_start["out_root"] == plan["out_root"]
+        require(final_start["profile"] == plan["profile"] and final_start["out_root"] == plan["out_root"]
                 and final_start["argv"] == [*plan["source_argv"], "finalize"],
                 "finalize: different output root or workload argv")
         require(final_start["previous_end_sha256"] == previous_end_sha and final_start["began_ns"] >= previous,
@@ -1392,10 +1454,10 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
     if manifest is not None:
         require(inventory(root) == latest, "unrecorded, removed or changed raw artifacts in finalized evidence")
         expected_state = set(plan["frozen_files"]) | {f"{STATE}/plan.json"}
-        for work in (*BUILDS, *PHASES, "finalize"):
+        for work in (*BUILDS, *phases, "finalize"):
             expected_state.update(f"{STATE}/attempts/{work}.{kind}.json" for kind in ("start", "ticket", "end", "dispatch"))
             expected_state.update(f"{STATE}/logs/{work}.{kind}.log" for kind in ("child", "hostq"))
-            if work in PHASES:
+            if work in phases:
                 expected_state.add(f"{STATE}/logs/{work}.telemetry.jsonl")
             end = load(attempt_path(root, work, "end"))
             expected_state.update(row["snapshot"] for row in end["artifacts"].values())
@@ -1405,6 +1467,8 @@ def verify_evidence(root: Path, manifest: dict | None = None) -> dict:
 
 
 def verify_manifest_identity(plan: dict, manifest: dict) -> None:
+    require(manifest.get("profile") == plan["profile"], "manifest profile differs from frozen plan")
+    require(set(manifest["models"]) == set(plan["models"]), "manifest model family set differs from frozen plan")
     values = plan["candidate"]["identity"]
     for key, env in (("source_sha", "EXPECTED_SHA"), ("version", "EXPECTED_VERSION"),
                      ("crate_sha256", "CRATE_SHA256"), ("binary_sha256", "EXPECTED_BINARY_SHA256"),
@@ -1416,16 +1480,19 @@ def verify_manifest_identity(plan: dict, manifest: dict) -> None:
                 and actual.get("model_info_sha256") == expected["info"]["sha256"], f"manifest {family} differs from frozen model")
 
 
-def phase_dag() -> list:
-    return [{"id": phase, "requires": [PHASES[index - 1]] if index else [], "required": True}
-            for index, phase in enumerate(PHASES)]
+def phase_dag(profile: str = "canonical") -> list:
+    phases = profile_phases(profile)
+    return [{"id": phase, "requires": [phases[index - 1]] if index else [], "required": True}
+            for index, phase in enumerate(phases)]
 
 
-def make_plan(root: Path, script: Path) -> None:
+def make_plan(root: Path, script: Path, profile: str = "canonical") -> None:
+    phases = profile_phases(profile)
+    reject_foreign_attempts(root, phases)
     require(not (root / STATE / "plan.json").exists(), "plan already exists; no replay")
-    require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES), "model work already began")
+    require(not any(attempt_path(root, phase, "start").exists() for phase in ALL_PHASES), "model work already began")
     latest = {}
-    builds = verify_builds(root, latest)
+    builds = verify_builds(root, latest, profile=profile)
     for name, desc in latest.items():
         require(descriptor(below(root, name)) == desc, f"build output changed: {name}")
     candidate = candidate_inputs(root)
@@ -1437,9 +1504,9 @@ def make_plan(root: Path, script: Path) -> None:
     require(admission["source_files"] == sources and admission["source_sha"] == source_sha(repo)
             and admission["identity"] == candidate["identity"] and admission["configuration"] == configuration(),
             "source/candidate/configuration changed after build admission")
-    models = model_inputs(root)
-    prebuilt = build_inventory(root)
-    fit = fit_records()
+    models = model_inputs(root, profile)
+    prebuilt = build_inventory(root, profile)
+    fit = fit_records(profile)
     frozen = {}
     for name, desc in sources.items():
         path = root / STATE / "inputs" / "source" / name
@@ -1460,59 +1527,66 @@ def make_plan(root: Path, script: Path) -> None:
             path = root / STATE / "inputs" / "fit" / phase / str(index)
             frozen[path.relative_to(root).as_posix()] = copy_exclusive(Path(unit["evidence"]), path)
     exclusive(root / STATE / "plan.json", {
-        "schema_version": SCHEMA, "kind": "hf2q.cache-release-plan", "created_ns": time.time_ns(),
+        "schema_version": SCHEMA, "kind": "hf2q.cache-release-plan", "profile": profile, "created_ns": time.time_ns(),
         "out_root": str(root), "source_root": str(repo), "source_sha": source_sha(repo),
         "source_files": sources, "candidate": candidate, "models": models, "dependency": dependency,
         "build_inventory": prebuilt, "configuration": configuration(),
         "source_argv": ["bash", str(script), "_work"], "hostq": {"path": os.environ["CACHE_RELEASE_HOSTQ"],
         **descriptor(Path(os.environ["CACHE_RELEASE_HOSTQ"]))}, "fit": fit,
-        "required_phases": list(PHASES), "dag": phase_dag(), "coverage": COVERAGE,
+        "required_phases": list(phases), "dag": phase_dag(profile), "coverage": profile_coverage(profile),
         "wall_limit_seconds": WALL_SECONDS, "term_after_seconds": TERM_SECONDS,
         "build_end_sha256": builds[-1]["end_sha256"], "build_attempts": builds, "frozen_files": frozen})
-    unknown = [phase for phase in PHASES if fit[phase]["status"] == "unknown"]
+    unknown = [phase for phase in phases if fit[phase]["status"] == "unknown"]
     if unknown:
         print("Fit uncertainty (bounded execution, not a fit claim): " + ", ".join(unknown), file=sys.stderr)
 
 
 def verify_current(root: Path, script: Path, check_configuration: bool = True) -> dict:
     plan = load(root / STATE / "plan.json")
-    require(plan["required_phases"] == list(PHASES) and plan["dag"] == phase_dag()
-            and plan["coverage"] == COVERAGE, "plan phase set changed")
+    phases = plan_phases(plan)
+    reject_foreign_attempts(root, phases)
     require(plan["wall_limit_seconds"] == WALL_SECONDS and plan["term_after_seconds"] == TERM_SECONDS,
             "altered ticket deadline")
     require(plan["out_root"] == str(root) and plan["source_root"] == str(script.parent.parent), "plan belongs to another checkout/output root")
     require(plan["source_files"] == source_files(script.parent.parent) and source_sha(script.parent.parent) == plan["source_sha"], "source changed after plan freeze")
-    require(plan["candidate"] == candidate_inputs(root) and plan["models"] == model_inputs(root), "candidate/model identity changed after freeze")
+    require(plan["candidate"] == candidate_inputs(root) and plan["models"] == model_inputs(root, plan["profile"]),
+            "candidate/model identity changed after freeze")
     require((not check_configuration or plan["configuration"] == configuration())
-            and plan["build_inventory"] == build_inventory(root), "runtime configuration or prebuilt inventory changed")
+            and plan["build_inventory"] == build_inventory(root, plan["profile"]), "runtime configuration or prebuilt inventory changed")
     require(plan["hostq"] == {"path": os.environ["CACHE_RELEASE_HOSTQ"], **descriptor(Path(os.environ["CACHE_RELEASE_HOSTQ"]))}, "hostq executable changed")
     for name, desc in plan["frozen_files"].items():
         require(descriptor(below(root, name)) == desc, f"frozen input changed: {name}")
     return plan
 
 
-def dispatch(root: Path, work: str, script: Path) -> None:
+def dispatch(root: Path, work: str, script: Path, profile: str | None = None) -> None:
     require(not attempt_path(root, work, "start").exists(), f"{work}: attempt already began; retry/replay forbidden")
     plan_sha = None
     previous_end = None
     latest = {}
     if work not in BUILDS:
         plan = verify_current(root, script)
+        selected = plan_phases(plan)
+        require(profile is None or profile == plan["profile"], "requested profile differs from frozen plan")
+        profile = plan["profile"]
+        require(work == "finalize" or work in selected, "work is outside frozen release profile")
         plan_sha = sha256(root / STATE / "plan.json")
-        expected_index = len(PHASES) if work == "finalize" else PHASES.index(work)
+        expected_index = len(selected) if work == "finalize" else selected.index(work)
         builds, phases = verify_attempts(root, plan, latest, expected_index)
         previous_end = (phases or builds)[-1]["end_sha256"]
-        require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES[expected_index:])
+        require(not any(attempt_path(root, phase, "start").exists() for phase in selected[expected_index:])
                 and not attempt_path(root, "finalize", "start").exists(),
                 "out-of-order or replayed phase attempt")
         if work == "finalize":
             verify_evidence(root)
     else:
+        profile = "canonical" if profile is None else profile
+        profile_phases(profile)
         require(not (root / STATE / "plan.json").exists(), "build cannot follow a frozen plan")
-        require(not any(attempt_path(root, phase, "start").exists() for phase in PHASES), "build cannot follow model work")
+        require(not any(attempt_path(root, phase, "start").exists() for phase in ALL_PHASES), "build cannot follow model work")
         position = BUILDS.index(work)
         if position:
-            previous_end = verify_builds(root, latest, position)[-1]["end_sha256"]
+            previous_end = verify_builds(root, latest, position, profile)[-1]["end_sha256"]
         else:
             require(not any((root / family).exists() for family in FAMILIES), "build refuses pre-existing model results")
         require(not any(attempt_path(root, step, "start").exists() for step in BUILDS[position:]),
@@ -1522,7 +1596,7 @@ def dispatch(root: Path, work: str, script: Path) -> None:
     require_fresh_outputs(root, work)
     token = secrets.token_hex(32)
     start_path = attempt_path(root, work, "start")
-    exclusive(start_path, {"schema_version": SCHEMA, "work": work, "out_root": str(root),
+    exclusive(start_path, {"schema_version": SCHEMA, "work": work, "profile": profile, "out_root": str(root),
                            "began_ns": time.time_ns(), "driver": process_identity(os.getpid()),
                            "capability_sha256": digest_bytes(token.encode()), "plan_sha256": plan_sha,
                            "previous_end_sha256": previous_end,
@@ -1584,11 +1658,12 @@ def main(argv: list[str] | None = None) -> int:
         "CACHE_RELEASE_FIT_RECORD optionally supplies measured indivisible durations; absent fit remains unknown. "
         "verify and consumer-verify are model-free; consumer-verify also requires finalized manifest evidence."))
     parser.add_argument("--script", help="Canonical run_agentic_cache_release_gate.sh path only (no alternate commands)")
+    parser.add_argument("--profile", choices=tuple(PROFILES), help="Closed release profile (default: canonical)")
     sub = parser.add_subparsers(dest="mode", required=True)
-    for name in ("run", "build", "plan", "finalize"):
+    for name in ("run", "qwen38-gqa-benchmark", "build", "plan", "finalize"):
         sub.add_parser(name)
     phase = sub.add_parser("phase", help="Run exactly the next immutable required phase")
-    phase.add_argument("phase_id", choices=PHASES)
+    phase.add_argument("phase_id", choices=ALL_PHASES)
     for name in ("verify", "consumer-verify"):
         verify = sub.add_parser(name, help="Verify portable evidence without opening live models/sources")
         verify.add_argument("root", type=Path)
@@ -1596,9 +1671,9 @@ def main(argv: list[str] | None = None) -> int:
             verify.add_argument("manifest", type=Path)
     auth = sub.add_parser("authorize", help="Internal canonical shell capability check; not a work launcher")
     auth.add_argument("root", type=Path)
-    auth.add_argument("work", choices=(*BUILDS, "finalize", *PHASES))
+    auth.add_argument("work", choices=(*BUILDS, "finalize", *ALL_PHASES))
     ticket = sub.add_parser("_ticket", help=argparse.SUPPRESS)
-    ticket.add_argument("work", choices=(*BUILDS, "finalize", *PHASES))
+    ticket.add_argument("work", choices=(*BUILDS, "finalize", *ALL_PHASES))
     args = parser.parse_args(argv)
     if args.mode == "_ticket":
         # Nothing that reads paths, receipts, inputs or authority precedes this clock.
@@ -1613,9 +1688,18 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.nullcontext() if nested else driver_lock():
                 if nested:
                     authorize(args.root.absolute(), os.environ.get("CACHE_RELEASE_WORK", "finalize"))
+                if args.profile is not None:
+                    plan = load(args.root / STATE / "plan.json")
+                    require(plan.get("profile") == args.profile, "requested profile differs from frozen plan")
                 result = verify_evidence(args.root, load(args.manifest) if args.mode == "consumer-verify" else None)
             print(canonical(result).decode(), end="")
             return 0
+        profile = args.profile or "canonical"
+        if args.mode == "qwen38-gqa-benchmark":
+            require(args.profile in (None, "qwen38-gqa-benchmark"), "diagnostic command requires its own profile")
+            profile = "qwen38-gqa-benchmark"
+        run = args.mode in ("run", "qwen38-gqa-benchmark")
+        selected = profile_phases(profile)
         root_text = os.environ["OUT_ROOT"]
         require(Path(root_text).is_absolute(), "OUT_ROOT must be a stable absolute non-linked path")
         root = Path(os.path.abspath(root_text))
@@ -1630,29 +1714,33 @@ def main(argv: list[str] | None = None) -> int:
         root.mkdir(parents=True, exist_ok=True)
         with driver_lock():
             require(not (root / STATE / "cancel.json").exists(), "interrupted driver evidence is immutable; replay forbidden")
-            if args.mode in ("run", "build"):
+            if (root / STATE / "plan.json").exists():
+                frozen = load(root / STATE / "plan.json")
+                plan_phases(frozen)
+                require(frozen["profile"] == profile, "requested profile differs from frozen plan")
+            if run or args.mode == "build":
                 for work in BUILDS:
-                    if args.mode == "run" and attempt_path(root, work, "start").exists():
-                        verify_record(root, work, None, {})
+                    if run and attempt_path(root, work, "start").exists():
+                        verify_builds(root, {}, BUILDS.index(work) + 1, profile)
                     else:
-                        dispatch(root, work, script)
-            if args.mode == "plan" or (args.mode == "run" and not (root / STATE / "plan.json").exists()):
-                make_plan(root, script)
-            if args.mode == "run":
-                for work in PHASES:
+                        dispatch(root, work, script, profile)
+            if args.mode == "plan" or (run and not (root / STATE / "plan.json").exists()):
+                make_plan(root, script, profile)
+            if run:
+                for work in selected:
                     if attempt_path(root, work, "start").exists():
                         verify_current(root, script)
                         verify_record(root, work, sha256(root / STATE / "plan.json"), {})
                     else:
-                        dispatch(root, work, script)
+                        dispatch(root, work, script, profile)
                 if attempt_path(root, "finalize", "start").exists():
                     verify_evidence(root, load(root / "manifest.json"))
                 else:
-                    dispatch(root, "finalize", script)
+                    dispatch(root, "finalize", script, profile)
             elif args.mode == "phase":
-                dispatch(root, args.phase_id, script)
+                dispatch(root, args.phase_id, script, profile)
             elif args.mode == "finalize":
-                dispatch(root, "finalize", script)
+                dispatch(root, "finalize", script, profile)
         return 0
     except (Refusal, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(f"cache release refused: {error}", file=sys.stderr)

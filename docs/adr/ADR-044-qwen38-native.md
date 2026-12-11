@@ -677,16 +677,22 @@ hf2q's candidate selector defaults to `auto`: it remains on the legacy kernel
 below 8,192 KV tokens and requires the exact Qwen3.8 D=256/GQA/no-mask geometry
 above that threshold. `HF2Q_QWEN_GQA_Q2=off` is the supported escape hatch;
 `on` still cannot bypass hard geometry checks, and invalid values fail safe to
-off. This default is accepted for merge only when the same packed hf2q binary
-passes the shipping contract's OFF/AUTO/AUTO/OFF release receipt: identical
-greedy output at both a sub-8,192 short prompt and near 105K, no more than 2%
-short-context regression, at least 15% mean long-context decode gain, no arm
-above 5% spread, lower independently measured long-request curl wall time,
-one exactly-once SlotAware completion event per request derived from the
-finalized result, and a continuous fair-or-better thermal envelope. The short
-log snapshot must prove `auto` retained the scalar route before the long AUTO
-request proves Q2 selection. Isolated mlx-native numbers are dependency
-evidence, not hf2q release authority.
+off. The original release obligation required identical short/long greedy
+outputs, at most 2% short regression, at least 15% long decode gain, at most
+5% spread, lower curl wall time, actual scalar-short/GQA-long witnesses and
+matched thermal evidence. On 2026-12-11 the operator explicitly superseded
+that release obligation: normal production DFlash2 verification legitimately
+bypasses this single-token dispatcher. Requiring its witness from the default
+path would test an obsolete implementation assumption.
+
+Those strict criteria remain unchanged for the explicitly isolated
+`scripts/run_agentic_cache_release_gate.sh qwen38-gqa-benchmark` diagnostic,
+with DFlash2 and ordinary speculation off. Canonical release qualification
+instead proves the current default's actual request-local decoder work,
+short/long response integrity and structured unary/SSE/tool behavior as
+specified in ADR-040. It must not disable the production fast path merely to
+exercise GQA or label one default run a GQA speedup. Kernel work continues to
+require its own matched evidence before promotion.
 
 The thermal producer compiles `scripts/macos_thermal_probe.swift` once before
 the benchmark and reuses the resulting private executable for every sample.
