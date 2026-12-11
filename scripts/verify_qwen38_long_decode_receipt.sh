@@ -270,9 +270,9 @@ for mode in off auto auto off; do
     | sort >"$actual_inventory"
   cmp "$expected_inventory" "$actual_inventory"
 
-  jq -S ".trials[$((trial_index - 1))]" "$summary" >"$tmp/embedded-trial.json"
-  jq -S . "$trial_json" >"$tmp/raw-trial.json"
-  cmp "$tmp/embedded-trial.json" "$tmp/raw-trial.json"
+  jq -e --argjson ordinal "$((trial_index - 1))" --slurpfile raw_trial "$trial_json" '
+    ($raw_trial | length) == 1 and .trials[$ordinal] == $raw_trial[0]
+  ' "$summary" >/dev/null
   jq -e --argjson index "$trial_index" --arg mode "$mode" \
     --arg binary_sha256 "$expected_binary_sha256" \
     --arg binary_file_identity "$binary_file_identity" \
@@ -638,117 +638,9 @@ awk -v observed="$short_regression_percent" -v maximum="$MAX_SHORT_REGRESSION_PE
   'BEGIN { exit !(observed <= maximum) }'
 
 if [[ "$verification_scope" == release ]]; then
-  envelope="$receipt_root/receipt.json"
-  thermal_summary="$receipt_root/thermal/summary.json"
-  measurement_log="$receipt_root/thermal/measurement.log"
-  settle_log="$receipt_root/thermal/settle.log"
-  for artifact in "$envelope" "$thermal_summary" "$measurement_log" "$settle_log"; do
-    [[ -s "$artifact" ]] || {
-      echo "Qwen3.8 release receipt is missing thermal evidence: $artifact" >&2
-      exit 1
-    }
-  done
-  jq -e --slurpfile benchmark "$summary" --slurpfile thermal "$thermal_summary" '
-    .schema_version == 1 and .status == "pass"
-    and .benchmark == $benchmark[0]
-    and .thermal == $thermal[0]
-  ' "$envelope" >/dev/null
-  jq -e --arg benchmark_sha256 "$(sha256_file "$summary")" '
-    .status == "pass"
-    and .phase == "qwen38-long-decode"
-    and .thermal_status == "fair_or_better"
-    and .required_start_state == "nominal_or_fair"
-    and (has("required_state") | not)
-    and .maximum_measurement_state == "fair"
-    and .runtime_preflight == "pass"
-    and .measurement_scope == "full-abba-benchmark"
-    and .benchmark_summary_sha256 == $benchmark_sha256
-    and .settle_seconds == 60
-    and .settle_duration_seconds >= .settle_seconds
-    and .settle_samples > 0
-    and .measurement_samples >= 2
-    and .measurement_duration_seconds > 0
-    and .sample_interval_seconds == 2
-    and .maximum_sample_gap_seconds == 5
-    and .settle_sample_interval_seconds == 5
-    and .maximum_settle_sample_gap_seconds == 8
-    and .non_nominal_measurement_samples >= 0
-    and .fair_measurement_samples >= 0
-    and .over_limit_measurement_samples == 0
-    and .non_nominal_measurement_samples == .fair_measurement_samples
-    and .settle_telemetry_gaps == 0
-    and .telemetry_gaps == 0
-    and (.settle_log_sha256 | test("^[0-9a-f]{64}$"))
-    and (.measurement_log_sha256 | test("^[0-9a-f]{64}$"))
-  ' "$thermal_summary" >/dev/null
-  test "$(sha256_file "$measurement_log")" = \
-    "$(jq -er .measurement_log_sha256 "$thermal_summary")"
-  test "$(sha256_file "$settle_log")" = \
-    "$(jq -er .settle_log_sha256 "$thermal_summary")"
-  thermal_validate_fair_or_better_measurement_log "$measurement_log" 5
-  test "$THERMAL_LOG_SAMPLES" = "$(jq -er .measurement_samples "$thermal_summary")"
-  test "$THERMAL_LOG_DURATION_SECONDS" = \
-    "$(jq -er .measurement_duration_seconds "$thermal_summary")"
-  test "$THERMAL_LOG_NON_NOMINAL_SAMPLES" = \
-    "$(jq -er .non_nominal_measurement_samples "$thermal_summary")"
-  test "$THERMAL_LOG_FAIR_SAMPLES" = \
-    "$(jq -er .fair_measurement_samples "$thermal_summary")"
-  test "$THERMAL_LOG_OVER_LIMIT_SAMPLES" = \
-    "$(jq -er .over_limit_measurement_samples "$thermal_summary")"
-  test "$THERMAL_LOG_GAPS" = "$(jq -er .telemetry_gaps "$thermal_summary")"
-  test "$(head -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
-    qwen38-long-decode-measurement-start
-  THERMAL_STATE=$(head -1 "$measurement_log" | awk -F '\t' '{print $2}')
-  thermal_require_workload_state qwen38-long-decode-measurement-start
-  test "$(tail -1 "$measurement_log" | awk -F '\t' '{print $3}')" = \
-    qwen38-long-decode-measurement-end
-  awk -F '\t' '
-    NR > 1 && $3 != "qwen38-long-decode-measurement" &&
-      $3 != "qwen38-long-decode-measurement-end" { exit 1 }
-  ' "$measurement_log"
-
-  decode_state_ranks=()
-  trial_index=0
-  for mode in off auto auto off; do
-    trial_index=$((trial_index + 1))
-    request_end=$(awk -F '\t' -v trial="$trial_index" -v mode="$mode" '
-      $2 == trial && $3 == mode && $4 == "request-end" { print $1 }
-    ' "$benchmark_dir/phase.log")
-    decode_seconds=$(jq -er .decode_seconds \
-      "$benchmark_dir/trial-${trial_index}-${mode}/trial.json")
-    decode_start=$(awk -v end="$request_end" -v seconds="$decode_seconds" \
-      'BEGIN { print int(end - seconds - 2) }')
-    decode_end=$((request_end + 2))
-    decode_rank=$(awk -F '\t' -v start="$decode_start" -v end="$decode_end" '
-      function rank(state) {
-        if (state == "nominal") return 0
-        if (state == "fair") return 1
-        if (state == "serious") return 2
-        if (state == "critical") return 3
-        return 4
-      }
-      $1 >= start && $1 <= end {
-        value = rank($2)
-        if (value > maximum) maximum = value
-        samples++
-      }
-      END {
-        if (samples < 2 || maximum > 1) exit 1
-        print maximum
-      }
-    ' "$measurement_log")
-    decode_state_ranks+=("$decode_rank")
-  done
-  [[ ${#decode_state_ranks[@]} == 4 ]]
-  test "${decode_state_ranks[0]}" = "${decode_state_ranks[1]}"
-  test "${decode_state_ranks[0]}" = "${decode_state_ranks[2]}"
-  test "${decode_state_ranks[0]}" = "${decode_state_ranks[3]}"
-  thermal_validate_settle_log "$settle_log" 60 8
-  test "$THERMAL_LOG_SAMPLES" = "$(jq -er .settle_samples "$thermal_summary")"
-  test "$THERMAL_LOG_DURATION_SECONDS" = \
-    "$(jq -er .settle_duration_seconds "$thermal_summary")"
-  test "$THERMAL_LOG_GAPS" = "$(jq -er .settle_telemetry_gaps "$thermal_summary")"
-  awk -F '\t' '$3 != "qwen38-long-decode-settle" { exit 1 }' "$settle_log"
+  # shellcheck source=scripts/verify_qwen38_long_decode_thermal.sh
+  source "$script_dir/verify_qwen38_long_decode_thermal.sh"
+  qwen38_verify_release_thermal "$receipt_root" "$summary" "$benchmark_dir" "$tmp"
 fi
 
 if [[ "$verification_scope" == release ]]; then
