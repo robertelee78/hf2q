@@ -397,7 +397,8 @@ class ConsumerEdges(unittest.TestCase):
 
     def test_expired_or_unagreed_reservation_cannot_authorize_a_window(self):
         receipt = {"schema": "vox.room.op/1", "type": "claim", "status": "posted", "outcome": "applied",
-                   "ok": True, "resource": "Studio-B1-golden-window", "session": "fixture-session", "room": "fixture-room",
+                   "ok": True, "entry_hash": "fixture-acquisition",
+                   "resource": "Studio-B1-golden-window", "session": "fixture-session", "room": "fixture-room",
                    "unagreed": [], "state": {"resource": "Studio-B1-golden-window", "state": "held", "mine": True,
                    "owner_session": "fixture-session", "acquisition": "fixture-acquisition", "since_millis": 1, "expires_millis": 5}}
         for case in ("expired", "unagreed", "wrong-owner"):
@@ -409,6 +410,32 @@ class ConsumerEdges(unittest.TestCase):
                     bad["state"]["owner_session"] = "other-session"
                 with self.assertRaises(golden.Refusal):
                     golden.validate_reservation(bad, "fixture-session", 5_000_000 if case == "expired" else 2_000_000)
+
+    def test_retried_winning_claim_uses_authentic_renewed_lease(self):
+        receipt = {"schema": "vox.room.op/1", "type": "claim", "status": "already-posted", "outcome": "applied",
+                   "ok": True, "entry_hash": "fixture-acquisition", "resource": "Studio-B1-golden-window",
+                   "session": "fixture-session", "room": "fixture-room", "unagreed": [],
+                   "state": {"resource": "Studio-B1-golden-window", "state": "held", "mine": True,
+                             "owner_session": "fixture-session", "acquisition": "fixture-acquisition",
+                             "since_millis": 1, "expires_millis": 10}}
+        golden.validate_reservation(receipt, "fixture-session", 6_000_000, 9_000_000)
+        for case in ("expired", "different-claim", "lost", "renew-only", "unagreed", "wrong-owner"):
+            with self.subTest(case=case):
+                bad = copy.deepcopy(receipt)
+                if case == "expired":
+                    bad["state"]["expires_millis"] = 8
+                elif case == "different-claim":
+                    bad["entry_hash"] = "another-claim"
+                elif case == "lost":
+                    bad["outcome"] = "lost"
+                elif case == "renew-only":
+                    bad["type"] = "renew"
+                elif case == "unagreed":
+                    bad["unagreed"] = ["fixture-peer"]
+                else:
+                    bad["state"]["owner_session"] = "another-session"
+                with self.assertRaises(golden.Refusal):
+                    golden.validate_reservation(bad, "fixture-session", 6_000_000, 9_000_000)
 
     def test_changed_token_digest_and_floating_token_id_are_refused(self):
         for case in ("digest", "float"):
@@ -446,6 +473,248 @@ class ConsumerEdges(unittest.TestCase):
             {"kind": "rows_step", "position": 6680, "rows": 4}]
         with self.assertRaisesRegex(golden.Refusal, "schedule"):
             golden.validate_events(observed, expected)
+
+
+class RecoveryEdges(unittest.TestCase):
+    def test_recovery_without_original_model_receipt_refuses_before_hash_or_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            output = root / "output"
+            argv = ["capture", "--recover-seal", str(root / "seal.json"), "--model", str(root / "missing-model"),
+                    "--corpus", str(root / "corpus.json"), "--output", str(output),
+                    "--reservation", str(root / "claim.json"), "--reservation-session", "fixture-session",
+                    "--timeout", "1800", "--binary", str(root / "binary"), "--source", "a" * 40,
+                    "--build-proof", str(root / "build.json")]
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                self.assertEqual(golden.main(argv), 1)
+            self.assertIn("requires the original --model-proof", error.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_original_claim_and_linked_renewals_cover_only_continuous_ownership(self):
+        claim = {"schema": "vox.room.op/1", "type": "claim", "status": "posted", "outcome": "applied",
+                 "ok": True, "entry_hash": "fixture-acquisition", "room": "fixture-room",
+                 "resource": "Studio-B1-golden-window", "session": "fixture-session", "unagreed": [],
+                 "state": {"resource": "Studio-B1-golden-window", "state": "held", "mine": True,
+                           "owner_fp": "fixture-owner", "owner_session": "fixture-session",
+                           "acquisition": "fixture-acquisition", "since_millis": 1000,
+                           "expires_millis": 11000, "ttl_secs": 10}}
+        first = copy.deepcopy(claim)
+        first.update(type="renew", entry_hash="renewal-one")
+        del first["unagreed"]
+        first["state"]["expires_millis"] = 15000
+        second = copy.deepcopy(first)
+        second.update(entry_hash="renewal-two")
+        second["state"]["expires_millis"] = 23000
+        bundle = {"schema": golden.RESERVATION_SCHEMA, "claim": claim, "renewals": [first, second]}
+        golden.validate_reservation(bundle, "fixture-session", 20_000_000_000, 22_000_000_000)
+        for case in ("gap", "acquisition", "room", "owner", "unagreed-original", "expired", "reordered"):
+            with self.subTest(case=case):
+                bad = copy.deepcopy(bundle)
+                if case == "gap":
+                    bad["renewals"][0]["state"]["expires_millis"] = 25000
+                elif case == "acquisition":
+                    bad["renewals"][1]["state"]["acquisition"] = "reacquired"
+                elif case == "room":
+                    bad["renewals"][1]["room"] = "other-room"
+                elif case == "owner":
+                    bad["renewals"][1]["state"]["owner_fp"] = "other-owner"
+                elif case == "unagreed-original":
+                    bad["claim"]["unagreed"] = ["fixture-peer"]
+                elif case == "expired":
+                    bad["renewals"] = [first]
+                else:
+                    bad["renewals"].reverse()
+                with self.assertRaises(golden.Refusal):
+                    golden.validate_reservation(bad, "fixture-session", 20_000_000_000, 22_000_000_000)
+
+    def test_sealed_bounds_cannot_masquerade_as_precise_legacy_observations(self):
+        entries = []
+        for arm, corpus, route, runs in golden.observation_order("capture"):
+            entries.append({"arm": arm, "corpus_id": corpus, "route": route, "runs": runs, "binary": "baseline",
+                            "report_dir": f"{arm}/{corpus}/{route}", "report_sha256": SHA,
+                            "log": f"logs/{arm}-{corpus}-{route}.log", "log_sha256": SHA,
+                            "reservation": "receipts/claim.json", "started_unix_ns": 1, "finished_unix_ns": 2})
+        del entries[0]["started_unix_ns"], entries[0]["finished_unix_ns"]
+        entries[0]["sealed_interval"] = "receipts/recovery-seal.json"
+        with self.assertRaises(golden.Refusal):
+            golden.validate_inventory("capture", entries)
+        golden.validate_inventory("capture", entries, recovered_count=1)
+        golden.validate_inventory("capture", entries[:1], recovered_count=1, partial=True)
+        entries[0]["arm"] = "B"
+        with self.assertRaises(golden.Refusal):
+            golden.validate_inventory("capture", entries[:1], recovered_count=1, partial=True)
+
+    def test_recovery_requires_actual_successful_execution_log_not_report_presence(self):
+        import deepseek4_golden_recovery as recovery
+        good = (f"test {golden.TEST} ... ok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s\n").encode()
+        recovery.successful_log(golden, good)
+        recovery.successful_log(golden, good.replace(b"... ok", b"... [DUMP] layer state\nok"))
+        for raw in (b"", f"test {golden.TEST} ... ".encode(), good.replace(b"1 passed", b"0 passed"),
+                    good.replace(golden.TEST.encode(), b"another_test")):
+            with self.subTest(raw=raw):
+                with self.assertRaises(golden.Refusal):
+                    recovery.successful_log(golden, raw)
+
+    def test_checkpoint_retains_last_completed_observation_before_next_launch(self):
+        import deepseek4_golden_recovery as recovery
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest = {"observations": [{"arm": "A", "route": "serial"}], "result": None}
+            recovery.checkpoint(golden, root, manifest)
+            self.assertEqual(golden.load_json(root / "checkpoint.json"), manifest)
+            manifest["observations"].append({"arm": "A", "route": "one_shot"})
+            recovery.checkpoint(golden, root, manifest)
+            self.assertEqual(golden.load_json(root / "checkpoint.json"), manifest)
+            self.assertFalse((root / "checkpoint.json.tmp").exists())
+
+
+class FrozenGoldenEdges(unittest.TestCase):
+    """Small metadata consumers only; actual CLI replay still requires raw captures."""
+
+    def snapshot(self):
+        identity = {
+            "source": "a" * 40, "binary_sha256": SHA, "model_sha256": golden.MODEL_SHA,
+            "model_bytes": golden.MODEL_BYTES, "corpus_sha256": SHA,
+            "native_version": golden.NATIVE_VERSION, "native_checksum": golden.NATIVE_CHECKSUM,
+            "build": {"profile": "release"}, "metallib_sha256": [SHA],
+            "build_identity_sha256": SHA, "host": {"macos": "consumer fixture"},
+            "host_identity_sha256": SHA,
+        }
+        entries = []
+        for corpus, route in golden.INVENTORY:
+            phases = ("prefill", "decode", "mixed_decode", "mixed_prefill") if route == "mixed" else ("prefill", "decode")
+            entries.append({
+                "corpus_id": corpus, "route": route,
+                "mode": "diagnostic" if route == "diagnostic" else "production",
+                "resolved_routes": {"wrapper_prefill_max_rows": 2048},
+                "payload": {
+                    "lanes": [{"final_logits_sha256": SHA, "anchor_sha256": SHA,
+                               "generated_token_ids": [3, 7]}],
+                    "diagnostic": [{"sha256": SHA}] if route == "diagnostic" else [],
+                },
+                "medians_ms": {phase: {"A": 100.0, "B": 110.0} for phase in phases},
+            })
+        return {"schema": golden.GOLDEN_SCHEMA, "identity": identity, "entries": entries,
+                "capture_manifest_sha256": SHA,
+                "scope": "Frozen numerical drift detector; not same-window performance acceptance."}
+
+    def test_new_binary_and_timings_do_not_replace_the_live_performance_gate(self):
+        expected = self.snapshot()
+        actual = copy.deepcopy(expected)
+        actual["identity"].update(source="b" * 40, binary_sha256="b" * 64)
+        actual["capture_manifest_sha256"] = "b" * 64
+        for entry in actual["entries"]:
+            for phase in entry["medians_ms"]:
+                entry["medians_ms"][phase] = {"A": 200.0, "B": 300.0}
+        result = golden.compare_frozen(expected, actual)
+        self.assertTrue(result["payload_equal"])
+        self.assertIn("performance remains required", result["scope"])
+
+    def test_each_frozen_numerical_payload_remains_binding(self):
+        for kind in ("logits", "transcript", "anchor", "diagnostic"):
+            with self.subTest(kind=kind):
+                expected = self.snapshot()
+                actual = copy.deepcopy(expected)
+                index = next(i for i, item in enumerate(actual["entries"]) if item["route"] == "diagnostic") if kind == "diagnostic" else 0
+                payload = actual["entries"][index]["payload"]
+                if kind == "diagnostic":
+                    payload["diagnostic"][0]["sha256"] = "b" * 64
+                elif kind == "transcript":
+                    payload["lanes"][0]["generated_token_ids"][1] = 8
+                else:
+                    payload["lanes"][0]["final_logits_sha256" if kind == "logits" else "anchor_sha256"] = "b" * 64
+                with self.assertRaisesRegex(golden.Refusal, "drift"):
+                    golden.compare_frozen(expected, actual)
+
+    def test_missing_extra_duplicate_and_reordered_frozen_cases_are_refused(self):
+        for kind in ("missing", "extra", "duplicate", "reordered"):
+            with self.subTest(kind=kind):
+                expected = self.snapshot()
+                actual = copy.deepcopy(expected)
+                if kind == "missing":
+                    actual["entries"].pop()
+                elif kind == "extra":
+                    actual["entries"].append(copy.deepcopy(actual["entries"][0]))
+                elif kind == "duplicate":
+                    actual["entries"][1] = copy.deepcopy(actual["entries"][0])
+                else:
+                    actual["entries"][0], actual["entries"][1] = actual["entries"][1], actual["entries"][0]
+                with self.assertRaises(golden.Refusal):
+                    golden.compare_frozen(expected, actual)
+
+    def test_frozen_host_native_corpus_and_metallib_changes_require_recapture(self):
+        for field in ("host_identity_sha256", "native_checksum", "corpus_sha256", "build_identity_sha256", "metallib_sha256"):
+            with self.subTest(field=field):
+                expected = self.snapshot()
+                actual = copy.deepcopy(expected)
+                actual["identity"][field] = ["b" * 64] if field == "metallib_sha256" else "b" * 64
+                with self.assertRaisesRegex(golden.Refusal, "recapture"):
+                    golden.compare_frozen(expected, actual)
+
+    def test_freeze_cli_preserves_existing_reviewed_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            output = root / "golden.json"
+            original = b"reviewed bytes\n"
+            output.write_bytes(original)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = golden.main(["freeze", str(root / "missing-capture"), str(output)])
+            self.assertEqual(result, 1)
+            self.assertIn("already exists", stderr.getvalue())
+            self.assertEqual(output.read_bytes(), original)
+
+    def test_freeze_and_check_cli_never_accept_partial_raw_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            capture = root / "capture"
+            capture.mkdir()
+            (capture / "manifest.json").write_text(json.dumps({
+                "schema": golden.WINDOW_SCHEMA, "kind": "capture", "envelope": {},
+                "observations": inventory("capture")[:-1], "result": {"equal": True},
+            }))
+            expected = root / "expected.json"
+            expected.write_text(json.dumps(self.snapshot()))
+            for command, target in (("freeze", root / "new.json"), ("check-golden", expected)):
+                with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(golden.main([command, str(capture), str(target)]), 1)
+            self.assertFalse((root / "new.json").exists())
+
+
+    def test_export_inside_capture_is_refused_without_modifying_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory).resolve()
+            output = capture / "golden.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = golden.main(["freeze", str(capture), str(output)])
+            self.assertEqual(result, 1)
+            self.assertIn("outside the capture tree", stderr.getvalue())
+            self.assertEqual(list(capture.iterdir()), [])
+
+    def test_frozen_build_identity_ignores_paths_but_not_compiler_or_metallib(self):
+        first = {
+            "native_version": golden.NATIVE_VERSION, "native_checksum": golden.NATIVE_CHECKSUM,
+            "build": {"profile": "release", "metal": "Apple metal fixture\nTarget: air64\nInstalledDir: /first"},
+            "metallibs": [{"path": "/first/default.metallib", "sha256": SHA}],
+        }
+        relocated = copy.deepcopy(first)
+        relocated["build"]["metal"] = "Apple metal fixture\nTarget: air64\nInstalledDir: /second"
+        relocated["metallibs"][0]["path"] = "/second/default.metallib"
+        public, expected = golden.frozen_build_identity(first)
+        other_public, actual = golden.frozen_build_identity(relocated)
+        self.assertEqual((public, expected), (other_public, actual))
+        self.assertNotIn("InstalledDir", public["metal"])
+        for kind in ("compiler", "metallib"):
+            with self.subTest(kind=kind):
+                changed = copy.deepcopy(relocated)
+                if kind == "compiler":
+                    changed["build"]["metal"] = "Different compiler\nTarget: air64\nInstalledDir: /second"
+                else:
+                    changed["metallibs"][0]["sha256"] = "b" * 64
+                self.assertNotEqual(golden.frozen_build_identity(changed)[1], expected)
 
 
 if __name__ == "__main__":

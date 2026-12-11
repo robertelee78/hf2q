@@ -41,6 +41,8 @@ WINDOW_SCHEMA = "hf2q-deepseek4-golden-window-v1"
 BUILD_SCHEMA = "hf2q-deepseek4-golden-build-v1"
 RESERVATION_SCHEMA = "hf2q-deepseek4-golden-reservation-v1"
 MODEL_PROOF_SCHEMA = "hf2q-deepseek4-golden-model-proof-v1"
+GOLDEN_SCHEMA = "hf2q-deepseek4-frozen-golden-v1"
+RECOVERY_SCHEMA = "hf2q-deepseek4-golden-recovered-window-v1"
 
 
 class Refusal(ValueError):
@@ -590,8 +592,35 @@ def validate_build(proof, binary_sha, source):
 
 
 def validate_reservation(receipt, session, at_ns, until_ns=None):
+    if type(receipt) is dict and receipt.get("schema") == RESERVATION_SCHEMA:
+        keys(receipt, ("schema", "claim", "renewals"), "reservation renewal chain")
+        claim = receipt["claim"]
+        state = claim["state"]
+        since = integer(state["since_millis"], high=2**63 - 1) * 1_000_000
+        validate_reservation(claim, session, since)
+        require(type(state.get("owner_fp")) is str and state["owner_fp"], "missing original claim owner identity")
+        integer(state.get("ttl_secs"), low=1)
+        covered = integer(state["expires_millis"], high=2**63 - 1)
+        require(type(receipt["renewals"]) is list, "missing authentic renewal chain")
+        for renewal in receipt["renewals"]:
+            require(type(renewal) is dict and renewal.get("schema") == "vox.room.op/1"
+                    and renewal.get("type") == "renew" and renewal.get("status") in ("posted", "already-posted")
+                    and renewal.get("outcome") == "applied" and renewal.get("ok") is True
+                    and renewal.get("room") == claim["room"] and renewal.get("resource") == claim["resource"]
+                    and renewal.get("session") == session, "invalid authentic reservation renewal")
+            renewed = renewal.get("state")
+            require(type(renewed) is dict and all(renewed.get(key) == state.get(key)
+                    for key in ("resource", "state", "mine", "owner_fp", "owner_session", "acquisition", "since_millis", "ttl_secs")),
+                    "renewal changes reservation ownership/acquisition")
+            expiry = integer(renewed.get("expires_millis"), high=2**63 - 1)
+            renewed_at = expiry - integer(renewed.get("ttl_secs"), low=1) * 1000
+            require(state["since_millis"] <= renewed_at < covered <= expiry, "gapped or unordered reservation renewals")
+            covered = expiry
+        require(since <= at_ns < covered * 1_000_000
+                and (until_ns is None or until_ns < covered * 1_000_000), "reservation outside observation window")
+        return
     require(type(receipt) is dict and receipt.get("schema") == "vox.room.op/1"
-            and receipt.get("type") == "claim" and receipt.get("status") == "posted"
+            and receipt.get("type") == "claim" and receipt.get("status") in ("posted", "already-posted")
             and receipt.get("outcome") == "applied" and receipt.get("ok") is True
             and receipt.get("resource") == "Studio-B1-golden-window"
             and receipt.get("session") == session and receipt.get("unagreed") == [],
@@ -601,7 +630,8 @@ def validate_reservation(receipt, session, at_ns, until_ns=None):
     require(type(state) is dict and state.get("resource") == "Studio-B1-golden-window"
             and state.get("state") == "held" and state.get("mine") is True
             and state.get("owner_session") == session, "reservation not held by requested session")
-    require(type(state.get("acquisition")) is str and state["acquisition"], "missing claim acquisition")
+    require(type(state.get("acquisition")) is str and state["acquisition"]
+            and receipt.get("entry_hash") == state["acquisition"], "receipt is not the winning claim")
     since = integer(state.get("since_millis"), high=2**63 - 1) * 1_000_000
     expires = integer(state.get("expires_millis"), high=2**63 - 1) * 1_000_000
     require(since <= at_ns < expires and (until_ns is None or until_ns < expires), "reservation outside observation window")
@@ -704,12 +734,17 @@ def observation_order(kind):
             for arm in (("A1", "A2", "B") if rep % 2 else ("B", "A2", "A1"))]
 
 
-def validate_inventory(kind, observations):
+def validate_inventory(kind, observations, recovered_count=0, partial=False):
     order = observation_order(kind)
-    require(type(observations) is list and len(observations) == len(order), "missing/extra route/corpus observations")
-    for entry, (arm, corpus_id, route, runs) in zip(observations, order):
+    require(type(observations) is list, "missing observation inventory")
+    if partial:
+        require(0 < len(observations) < len(order), "recovery requires an incomplete nonempty prefix")
+        order = order[:len(observations)]
+    require(len(observations) == len(order), "missing/extra route/corpus observations")
+    for index, (entry, (arm, corpus_id, route, runs)) in enumerate(zip(observations, order)):
+        interval = ("sealed_interval",) if index < recovered_count else ("started_unix_ns", "finished_unix_ns")
         keys(entry, ("arm", "corpus_id", "route", "runs", "binary", "report_dir", "report_sha256",
-                     "log", "log_sha256", "started_unix_ns", "finished_unix_ns", "reservation"), "observation")
+                     "log", "log_sha256", "reservation", *interval), "observation")
         binary = "candidate" if kind == "invariance" and arm.endswith("-B") else "baseline"
         require((entry["arm"], entry["corpus_id"], entry["route"], integer(entry["runs"], low=1, high=5),
                  entry["binary"], entry["report_dir"], entry["log"])
@@ -733,10 +768,18 @@ def build_numerical_identity(build):
 def validate_window(root):
     root = physical(root, directory=True)
     manifest = load_json(root / "manifest.json")
-    keys(manifest, ("schema", "kind", "envelope", "observations", "result"), "window manifest")
-    require(manifest["schema"] == WINDOW_SCHEMA, "wrong window schema")
+    recovered = manifest.get("schema") == RECOVERY_SCHEMA
+    keys(manifest, ("schema", "kind", "envelope", "observations", "result", *(("recovery",) if recovered else ())), "window manifest")
+    require(manifest["schema"] in (WINDOW_SCHEMA, RECOVERY_SCHEMA), "wrong window schema")
+    if recovered:
+        keys(manifest["recovery"], ("receipt", "count", "controller"), "recovery association")
+        keys(manifest["recovery"]["controller"], ("script_sha256", "recovery_sha256"), "recovery controller identity")
+        for sha in manifest["recovery"]["controller"].values():
+            digest(sha)
+    recovered_count = integer(manifest["recovery"]["count"], low=1, high=63) if recovered else 0
     kind = manifest["kind"]
-    order = validate_inventory(kind, manifest["observations"])
+    require(not recovered or kind == "capture", "invariance cannot reuse old measurements")
+    order = validate_inventory(kind, manifest["observations"], recovered_count)
     envelope = manifest["envelope"]
     keys(envelope, ("host", "native_version", "native_checksum", "model", "corpus_sha256",
                     "binaries", "reservation_session", "receipts", "started_unix_ns", "finished_unix_ns"), "envelope")
@@ -793,16 +836,28 @@ def validate_window(root):
                 "original content-hash receipt not retained/bound")
     else:
         keys(model["proof"], ("method",), "full model hash proof")
+    if recovered:
+        import deepseek4_golden_recovery as recovery
+        seal_name = manifest["recovery"]["receipt"]
+        require(seal_name == recovery.SEAL_PATH and seal_name in receipts, "missing recovery seal receipt")
+        seal = receipts[seal_name]
+        lower, upper = recovery.validate_bounds(sys.modules[__name__], seal, envelope, recovered_count)
+        require(lower == start and upper < end, "recovery interval outside window")
+        recovery.validate_sealed_inventory(sys.modules[__name__], root, seal, manifest["observations"], receipts)
     observations = manifest["observations"]
     reports = []
     previous_end = start
-    for entry, (arm, corpus_id, route, runs) in zip(observations, order):
+    for index, (entry, (arm, corpus_id, route, runs)) in enumerate(zip(observations, order)):
         expected_dir = f"{arm}/{corpus_id}/{route}"
         expected_binary = "candidate" if kind == "invariance" and arm.endswith("-B") else "baseline"
-        observed_start = integer(entry["started_unix_ns"], high=2**63 - 1)
-        observed_end = integer(entry["finished_unix_ns"], high=2**63 - 1)
-        require(previous_end <= observed_start < observed_end <= end, "unordered/out-of-window observation")
-        previous_end = observed_end
+        if index < recovered_count:
+            observed_start, observed_end = lower, upper
+            previous_end = upper
+        else:
+            observed_start = integer(entry["started_unix_ns"], high=2**63 - 1)
+            observed_end = integer(entry["finished_unix_ns"], high=2**63 - 1)
+            require(previous_end <= observed_start < observed_end <= end, "unordered/out-of-window observation")
+            previous_end = observed_end
         reservation = entry["reservation"]
         require(reservation in receipts, "observation lacks retained reservation receipt")
         validate_reservation(receipts[reservation], envelope["reservation_session"], observed_start, observed_end)
@@ -818,6 +873,8 @@ def validate_window(root):
             expected_files.update(f"{expected_dir}/run-{index}/{item['path']}" for item in run["payload"]["files"])
     used_receipts = {f"receipts/{name}-build.json" for name in binaries}
     used_receipts.update(entry["reservation"] for entry in observations)
+    if recovered:
+        used_receipts.add(seal_name)
     if model["proof"]["method"] == "stat-bound-receipt":
         used_receipts.update(("receipts/model-proof.json", "receipts/model-origin.json"))
     require(set(receipts) == used_receipts, "extra/unassociated input receipts")
@@ -878,6 +935,122 @@ def compare_windows(a, b):
             compare_runs(Path(a) / old["report_dir"] / f"run-{index}", old_run,
                          Path(b) / new["report_dir"] / f"run-{index}", new_run)
     return {"compared": len(left_reports), "raw_files": "required-and-verified", "equal": True}
+
+
+def canonical_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def frozen_build_identity(build):
+    public_build = dict(build["build"])
+    public_build["metal"] = "\n".join(line for line in public_build["metal"].splitlines()
+                                      if not line.startswith("InstalledDir:"))
+    numerical = build_numerical_identity(build)
+    numerical["build"] = public_build
+    return public_build, canonical_digest(numerical)
+
+
+def frozen_window(root):
+    """Export small evidence, only after replaying the complete retained bytes."""
+    manifest, reports = validate_window(root)
+    require(manifest["kind"] == "capture", "freeze requires a complete same-binary capture")
+    envelope = manifest["envelope"]
+    binary = envelope["binaries"]["baseline"]
+    build = binary["build"]
+    host = envelope["host"]
+    public_build, build_digest = frozen_build_identity(build)
+    identity = {
+        "source": build["source"], "binary_sha256": binary["sha256"],
+        "model_sha256": envelope["model"]["sha256"], "model_bytes": envelope["model"]["bytes"],
+        "corpus_sha256": envelope["corpus_sha256"], "native_version": envelope["native_version"],
+        "native_checksum": envelope["native_checksum"], "build": public_build,
+        "metallib_sha256": sorted(item["sha256"] for item in build["metallibs"]),
+        "build_identity_sha256": build_digest,
+        "host": {key: host[key] for key in ("machine", "macos", "kernel", "hardware", "metal_devices")},
+        "host_identity_sha256": canonical_digest(host),
+    }
+    entries = []
+    for observation, report in zip(manifest["observations"], reports):
+        if observation["arm"] != "A":
+            continue
+        corpus, route = observation["corpus_id"], observation["route"]
+        entries.append({
+            "corpus_id": corpus, "route": route, "mode": report["mode"],
+            "resolved_routes": report["resolved_routes"], "payload": report["runs"][0]["payload"],
+            "medians_ms": manifest["result"]["medians_ms"][f"{corpus}/{route}"],
+        })
+    return {"schema": GOLDEN_SCHEMA, "identity": identity, "entries": entries,
+            "capture_manifest_sha256": sha_file(Path(root) / "manifest.json"),
+            "scope": "Frozen numerical drift detector; not same-window performance acceptance."}
+
+
+def frozen_signature(snapshot):
+    keys(snapshot, ("schema", "identity", "entries", "capture_manifest_sha256", "scope"), "frozen golden")
+    require(snapshot["schema"] == GOLDEN_SCHEMA, "unknown frozen golden schema")
+    digest(snapshot["capture_manifest_sha256"])
+    require(snapshot["scope"] == "Frozen numerical drift detector; not same-window performance acceptance.",
+            "wrong frozen golden acceptance scope")
+    identity = snapshot["identity"]
+    keys(identity, ("source", "binary_sha256", "model_sha256", "model_bytes", "corpus_sha256",
+                    "native_version", "native_checksum", "build", "metallib_sha256",
+                    "build_identity_sha256", "host", "host_identity_sha256"), "frozen identity")
+    require(type(identity["source"]) is str and re.fullmatch("[0-9a-f]{40}", identity["source"]),
+            "invalid frozen source")
+    for key in ("binary_sha256", "model_sha256", "corpus_sha256", "native_checksum",
+                "build_identity_sha256", "host_identity_sha256"):
+        digest(identity[key])
+    require(identity["model_sha256"] == MODEL_SHA and type(identity["model_bytes"]) is int
+            and identity["model_bytes"] == MODEL_BYTES, "wrong frozen model")
+    require(type(identity["metallib_sha256"]) is list and identity["metallib_sha256"],
+            "missing frozen metallib")
+    for value in identity["metallib_sha256"]:
+        digest(value)
+    require(type(snapshot["entries"]) is list and len(snapshot["entries"]) == len(INVENTORY),
+            "missing/extra frozen route/corpus")
+    entries = []
+    for item, (corpus, route) in zip(snapshot["entries"], INVENTORY):
+        keys(item, ("corpus_id", "route", "mode", "resolved_routes", "payload", "medians_ms"), "frozen endpoint")
+        require(item["corpus_id"] == corpus and item["route"] == route
+                and item["mode"] == ("diagnostic" if route == "diagnostic" else "production"),
+                "wrong frozen route/corpus order or mode")
+        require(type(item["resolved_routes"]) is dict and type(item["payload"]) is dict,
+                "invalid frozen numerical endpoint")
+        phases = ("prefill", "decode", "mixed_decode", "mixed_prefill") if route == "mixed" else ("prefill", "decode")
+        keys(item["medians_ms"], phases, "frozen medians")
+        for arms in item["medians_ms"].values():
+            keys(arms, ("A", "B"), "frozen median arms")
+            for value in arms.values():
+                positive(value)
+        entries.append({key: item[key] for key in ("corpus_id", "route", "mode", "resolved_routes", "payload")})
+    # Source and executable change during development; numerical/host identity
+    # and every endpoint must not. Timings require the separate live A/A/B gate.
+    return {key: value for key, value in identity.items() if key not in ("source", "binary_sha256")}, entries
+
+
+def compare_frozen(expected, actual):
+    old_identity, old_entries = frozen_signature(expected)
+    new_identity, new_entries = frozen_signature(actual)
+    require(old_identity == new_identity, "frozen numerical/OS/Metal/host identity changed; recapture the pre-change binary")
+    require(old_entries == new_entries, "frozen logits/transcript/anchor/diagnostic or route drift")
+    return {"checked_routes": len(INVENTORY), "payload_equal": True,
+            "scope": "Frozen numerical drift only; paired same-window performance remains required."}
+
+
+def freeze_window(root, output):
+    output = physical(Path(output).absolute().parent, directory=True) / Path(output).name
+    require(not output.exists() and not output.is_symlink(), "frozen output already exists")
+    root = physical(root, directory=True)
+    require(not output.is_relative_to(root), "frozen output must be outside the capture tree")
+    snapshot = frozen_window(root)
+    # Exclusive creation prevents replacing an already-reviewed golden.
+    write_json(output, snapshot)
+    return {"output": str(output), "sha256": sha_file(output), "routes": len(INVENTORY),
+            "raw_files": "required-and-verified"}
+
+
+def check_golden(root, golden):
+    return compare_frozen(load_json(golden), frozen_window(root))
 
 
 def validate_model_proof(proof, identity):
@@ -1001,9 +1174,24 @@ def run_window(args):
                 == build_numerical_identity(envelope["binaries"]["candidate"]["build"]), "candidate changes build/dependency numerical identities")
         require(envelope["binaries"]["baseline"]["dynamic_dependencies"].splitlines()[1:]
                 == envelope["binaries"]["candidate"]["dynamic_dependencies"].splitlines()[1:], "candidate changes dynamic dependencies")
+    import deepseek4_golden_recovery as recovery
     reports = []
+    if getattr(args, "recover_seal", None):
+        require(kind == "capture", "invariance cannot reuse old measurements")
+        seal, _ = recovery.recover_prefix(sys.modules[__name__], args, root, envelope)
+        manifest["schema"] = RECOVERY_SCHEMA
+        manifest["recovery"] = {"receipt": recovery.SEAL_PATH, "count": len(seal["observations"]),
+                                "controller": {"script_sha256": sha_file(Path(__file__)),
+                                               "recovery_sha256": sha_file(Path(recovery.__file__))}}
+        for entry in seal["observations"]:
+            reports.append(validate_report(root / entry["report_dir"], corpus[entry["corpus_id"]], corpus_sha,
+                                           entry["corpus_id"], entry["route"], entry["runs"],
+                                           {item["sha256"] for item in envelope["binaries"]["baseline"]["build"]["metallibs"]}))
+            manifest["observations"].append(entry)
+            compare_observations_partial(manifest, reports)
+    recovery.checkpoint(sys.modules[__name__], root, manifest)
     model = physical(args.model)
-    for arm, corpus_id, route, runs in observation_order(kind):
+    for arm, corpus_id, route, runs in observation_order(kind)[len(reports):]:
         reservation = retain_reservation(args, root, envelope)
         require_quiet_host()
         require(file_identity(model) == envelope["model"]["file_identity"], "canonical model changed during window")
@@ -1031,6 +1219,7 @@ def run_window(args):
         # Refuse nondeterminism immediately, rather than spend the remaining
         # reserved window collecting a known-bad corpus.
         compare_observations_partial(manifest, reports)
+        recovery.checkpoint(sys.modules[__name__], root, manifest)
     for identity in envelope["binaries"].values():
         require(file_identity(identity["file_identity"]["path"]) == identity["file_identity"]
                 and sha_file(identity["file_identity"]["path"]) == identity["sha256"], "binary mutated in capture window")
@@ -1043,6 +1232,7 @@ def run_window(args):
     envelope["finished_unix_ns"] = time.time_ns()
     manifest["result"] = compare_observations(root, manifest, reports)
     write_json(root / "manifest.json", manifest)
+    (root / "checkpoint.json").unlink()
     expected_files = {"manifest.json", "corpus.json", *envelope["receipts"]}
     expected_files.update(entry["log"] for entry in manifest["observations"])
     for entry, report in zip(manifest["observations"], reports):
@@ -1070,6 +1260,16 @@ def parser():
     comparison = sub.add_parser("compare", help="rehash/validate every retained raw file in two complete windows")
     comparison.add_argument("a", type=Path)
     comparison.add_argument("b", type=Path)
+    freeze = sub.add_parser("freeze", help="export compact goldens after replaying a complete raw capture")
+    freeze.add_argument("capture", type=Path)
+    freeze.add_argument("output", type=Path)
+    check = sub.add_parser("check-golden", help="check complete raw capture against the frozen numerical drift detector")
+    check.add_argument("capture", type=Path)
+    check.add_argument("golden", type=Path)
+    seal = sub.add_parser("seal-partial", help="seal successful original invocations using a retained live-controller witness")
+    seal.add_argument("partial", type=Path)
+    seal.add_argument("witness", type=Path)
+    seal.add_argument("output", type=Path)
     for command in ("capture", "invariance"):
         child = sub.add_parser(command, help="two complete same-binary sweeps" if command == "capture" else "five interleaved A1/A2/B single-observation blocks per corpus/route")
         for argument in ("model", "corpus", "output", "reservation"):
@@ -1077,6 +1277,8 @@ def parser():
         child.add_argument("--reservation-session", required=True, help="actual Vox claim owner_session")
         child.add_argument("--model-proof", type=Path, help=f"{MODEL_PROOF_SCHEMA}: sha256,bytes,file_identity,origin(receipt_path,receipt_sha256,receipt,canonical_run,canonical_manifest_sha256,admission)")
         child.add_argument("--timeout", type=float, required=True, help="per-invocation timeout seconds, including load/warmup/all measured runs")
+        if command == "capture":
+            child.add_argument("--recover-seal", type=Path, help="explicit sealed prefix; execute every missing A/B case")
         prefixes = ("",) if command == "capture" else ("baseline-", "candidate-")
         for prefix in prefixes:
             child.add_argument(f"--{prefix}binary", type=Path, required=True)
@@ -1091,7 +1293,16 @@ def main(argv=None):
     try:
         if args.command == "compare":
             value = compare_windows(args.a, args.b)
+        elif args.command == "seal-partial":
+            import deepseek4_golden_recovery as recovery
+            value = recovery.seal_partial(sys.modules[__name__], args)
+        elif args.command == "freeze":
+            value = freeze_window(args.capture, args.output)
+        elif args.command == "check-golden":
+            value = check_golden(args.capture, args.golden)
         else:
+            require(not getattr(args, "recover_seal", None) or args.model_proof is not None,
+                    "sealed recovery requires the original --model-proof receipt")
             def interrupted(signum, frame):
                 raise KeyboardInterrupt
             previous = signal.signal(signal.SIGTERM, interrupted)
