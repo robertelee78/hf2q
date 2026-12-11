@@ -1654,6 +1654,15 @@ readiness and exact same-slot `OK` recovery are unchanged. This collector
 correction neither changes the scheduler nor qualifies the full release gate;
 a fresh exact-main packed run remains required.
 
+The Qwen3.8 long-decode comparison binds the exact model path and SHA-256,
+not an assumed base-model display label. Its first fresh server MUST expose
+exactly one nonempty loaded model ID; use that ID in both canonical requests
+and retain it in the receipt. Every later trial MUST expose that same ID, and
+the independent verifier MUST match the raw model lists, requests and responses
+against it. The pinned fine-tune reports `Qwen3.8 27B Abliterated SFT`, not the
+base label `Qwen3.8 27B`. Artifact verification, ABBA order, exact outputs,
+prompt/output lengths, route witnesses and all performance bounds are unchanged.
+
 That interruption also exposed a defect in the old power-event evidence: it
 compared the total number of matching rows in the rolling `pmset -g log`.
 The old matcher did not include `Entering DarkWake state`, and older matching

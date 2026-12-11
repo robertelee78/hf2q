@@ -97,7 +97,7 @@ jq -e \
     and .identity.binary.sha256 == $binary_sha256
     and (.identity.binary.path | type) == "string" and (.identity.binary.path | length) > 0
     and (.identity.binary.file_identity | test("^[0-9]+:[0-9]+$"))
-    and .identity.model.id == "Qwen3.8 27B"
+    and (.identity.model.id | type == "string" and length > 0)
     and .identity.model.sha256 == $model_sha256
     and (.identity.model.path | type) == "string" and (.identity.model.path | length) > 0
     and (.identity.model.file_identity | test("^[0-9]+:[0-9]+$"))
@@ -159,6 +159,7 @@ jq -e \
     and (.aggregate.exact_output_sha256 | test("^[0-9a-f]{64}$"))
     and (.aggregate.short_exact_output_sha256 | test("^[0-9a-f]{64}$"))
   ' "$summary" >/dev/null
+model_id=$(jq -er .identity.model.id "$summary")
 
 if [[ "$(sha256_file "$script_dir/macos_thermal_probe.swift")" != \
   "$(jq -er .identity.hardware.thermal_probe.source_sha256 "$summary")" ]]; then
@@ -188,9 +189,9 @@ test "$(sha256_file "$benchmark_dir/phase.log")" = \
   "$(jq -er .identity.phase_log.sha256 "$summary")"
 test "$(file_bytes "$benchmark_dir/phase.log")" = \
   "$(jq -er .identity.phase_log.bytes "$summary")"
-jq -e '
+jq -e --arg model_id "$model_id" '
   ([.. | objects | has("seed")] | any | not)
-  and .model == "Qwen3.8 27B"
+  and .model == $model_id
   and .temperature == 0
   and .max_tokens == 512
   and .stream == false
@@ -201,9 +202,9 @@ jq -e '
   and .messages[1].role == "user"
   and (.messages[1].content | type) == "string"
 ' "$benchmark_dir/request.json" >/dev/null
-jq -e '
+jq -e --arg model_id "$model_id" '
   ([.. | objects | has("seed")] | any | not)
-  and .model == "Qwen3.8 27B"
+  and .model == $model_id
   and .temperature == 0
   and .max_tokens == 512
   and .stream == false
@@ -351,9 +352,9 @@ for mode in off auto auto off; do
   [[ "$short_total_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]
   awk -v seconds="$short_total_seconds" 'BEGIN { exit !(seconds > 0) }'
   jq -e '.ready == true' "$trial_dir/readyz.json" >/dev/null
-  jq -e '
+  jq -e --arg model_id "$model_id" '
     (.object == "list")
-    and ([.data[] | select(.loaded == true) | .id] == ["Qwen3.8 27B"])
+    and ([.data[] | select(.loaded == true) | .id] == [$model_id])
   ' "$trial_dir/models.json" >/dev/null
   thermal_validate_settle_log "$trial_dir/settle.log" 30 8
   awk -F '\t' -v phase="qwen38-trial-${trial_index}-${mode}-settle" '
@@ -361,8 +362,8 @@ for mode in off auto auto off; do
   ' "$trial_dir/settle.log"
 
   response="$trial_dir/response.json"
-  jq -e '
-    .model == "Qwen3.8 27B"
+  jq -e --arg model_id "$model_id" '
+    .model == $model_id
     and (.choices | length) == 1
     and .choices[0].finish_reason == "length"
     and .choices[0].message.role == "assistant"
@@ -392,8 +393,8 @@ for mode in off auto auto off; do
       }
     '
   short_response="$trial_dir/short-response.json"
-  jq -e '
-    .model == "Qwen3.8 27B"
+  jq -e --arg model_id "$model_id" '
+    .model == $model_id
     and (.choices | length) == 1
     and .choices[0].finish_reason == "length"
     and .choices[0].message.role == "assistant"
