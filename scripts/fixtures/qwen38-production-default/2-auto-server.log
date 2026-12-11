@@ -1,0 +1,111 @@
+Qwen3.8 exact speculation policy: engine default (off at MAX_SLOTS>=4, auto below)
+Qwen3.8 K-quant width routing: mvN=per-model default mv_ext=per-model default
+vision disabled explicitly; starting text-only
+[hf2q lcp] byte_budget=8589934592 (source=default)
+ INFO hf2q::serve: resolved serving plan engine_mode=SlotAware { max_slots: 1 } scheduler_cli=Some(InflightBatched) max_slots_cli=Some(1) context_cli=None requested_context=None kv_cache_budget_bytes=51539607552 kv_cache_budget_origin=Some(Cli) kv_persist_budget_bytes=0 kv_persist_budget_origin=None lcp_resume_budget_bytes=8589934592 lcp_resume_budget_origin="default" slot_spill_budget_bytes=17179869184 slot_spill_budget_origin=BuiltIn
+Preparing /models/qwen38-abliterated-sft-hf2q-q4_k_m.gguf
+load: loading local Q4_K_M GGUF `qwen38-abliterated-sft-hf2q-q4_k_m.gguf` (15.6 GiB) into Metal and warming kernels
+ INFO hf2q::inference::route_host: fast-route host capability host=Apple M5 Ultra: every fast-route kernel family runs
+ INFO hf2q::serve::dflash2_policy: DFlash2 policy resolved model=/models/qwen38-abliterated-sft-hf2q-q4_k_m.gguf policy="auto" selected=true reason=same architecture and shapes as qwen38-27b-dflash2-50307d4c descriptor="qwen38-27b-dflash2-50307d4c" target_source=8531e68e43a4a28ed6c0b9b41ac33dc9484e0fbb5eae96198a8c45ba9caf18d0 drafter_source="cache" profile="full" withheld=none memory_headroom_bytes=429742882816 present_headroom_bytes=429742882816 available_bytes=506672152576 resident_bytes=0 drafter_bytes=1755926890 drafter_load_peak_with_mapping_extent_bytes=5245689105 drafter_run_payload_peak_bytes=1755926890 prepared_plane_bytes=15878299648 scratch_bytes=6910015600 switches=HF2Q_DFLASH2_DRAFT_AF4_G64=1(profile) HF2Q_DFLASH2_DRAFT_STAGED=1(profile) HF2Q_DFLASH2_GPU_TARGET_TOKENS=1(profile) HF2Q_DFLASH2_CONTEXT_FIRST=1(profile) HF2Q_DFLASH2_DRAFT_PREFETCH=1(profile) HF2Q_DFLASH2_GPU_DECISIONS=1(profile) HF2Q_DFLASH2_PROPOSAL_REPETITION=1(profile) HF2Q_REPACKED_GGUF_M32=1(profile) HF2Q_REPACKED_GGUF_M32_PROJ=1(profile) HF2Q_REPACKED_GGUF_M32_HEAD=1(profile) HF2Q_REPACKED_GGUF_ANY_WIDTH=1(profile) HF2Q_REPACKED_GGUF_SHARED_HEAD=1(profile) HF2Q_QWEN_VERIFY_ATTN_TILE=1(profile) HF2Q_QWEN_VERIFY_MIXER_FUSED=1(profile) HF2Q_QWEN_VERIFY_REPLAY_REUSE=1(profile) HF2Q_QWEN_JOINT_POOLED_OUTPUTS=1(profile) HF2Q_QWEN_PREFILL_PREPARED=1(profile) HF2Q_QWEN_PREFILL_FOLD_CUE=1(profile) HF2Q_QWEN_PREFILL_JOINT=1(profile) HF2Q_QWEN_PREFILL_WAIT_LAYERS=8(profile) HF2Q_QWEN_PREFILL_KEEP_FRESH=unset(default) HF2Q_QWEN_MOE_BATCHED=unset(default) HF2Q_QWEN_MOE_STAGED_M8=unset(default) HF2Q_QWEN_MOE_LIVE_TILES=unset(default)
+ INFO hf2q::serve: Validated GGUF header path=/models/qwen38-abliterated-sft-hf2q-q4_k_m.gguf tensors=866 metadata=47 arch=qwen35
+ INFO hf2q::inference::models::qwen35::mtp_weights_load: qwen35 MTP loader: sharing main token_embd (no dedicated nextn.embed_tokens) mtp_layer=64 mtp_use_dedicated_embeddings=false
+ INFO hf2q::inference::models::qwen35::mtp_weights_load: qwen35 MTP loader: shared_head_head resolved mtp_layer=64 source=output.weight vocab_size=248320
+ INFO hf2q::inference::models::qwen35::model: qwen35 native Q8 DFlash2 MMA admission q8_dflash2_mma_admitted=false
+ INFO hf2q::inference::models::qwen35::routing_policy: Qwen ordinary decode default resolved qualified_geometry=true reason="qualified Qwen3.8 numeric geometry" dense_decode_mvn=false dense_decode_mv_ext=true
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 EOS token set resolved (iter-267 multi-source) count=2 ids=[248046, 248044]
+ INFO hf2q::serve::api::engine_qwen35: ADR-027 sub-iter 23d-γ: HF2Q_TQ_KV=1; LCP resume restores TQ buffers per-slot (restore_partial 23d-γ) — coherent under the production TQ-only regime.
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen prompt prefill configuration prepared=true fold_cue=true joint=true wait_layers=8 keep_fresh=false
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen DeltaNet capture restore policy la_restore="gpu" variant=Dense
+ INFO hf2q::inference::models::qwen35::forward_gpu: qwen35 output head: using conversion-time GGUF representation source="output.weight" ggml_type=Q6_K
+[prewarm] warmed 33 / 34 no-const kernels + 2 / 2 fa-prefill variants + gqa_q2=true in 5.52ms
+ INFO hf2q::inference::spec_decode::dflash2::runtime: DFlash2 transaction policy resolved checkpoint="qwen38-27b-dflash2-50307d4c" gpu_target_tokens=true proposal_repetition_enabled=true staged_draft=true
+ INFO hf2q::serve::api::engine_qwen35: Qwen DFlash2 runtime provisioned checkpoint="qwen38-27b-dflash2-50307d4c" lanes=1 draft_projection="af4_g64"
+ INFO hf2q::serve::api::engine: hf2q-engine (SlotAware): matched model registration family="qwen35" reasoning=true tools=true
+ INFO hf2q::serve::api::engine: full-context agent slots configured; logical context is not divided by slot count max_slots=1 logical_context_tokens_per_slot=Some(262144) gguf_max_context_tokens=Some(262144) shared_physical_kv_budget_bytes=51539607552 kv_bytes_per_token=35360 kv_fixed_bytes_per_slot=637534208
+ INFO hf2q::serve::api::engine: hf2q-engine worker thread started model=Qwen3.8 27B Abliterated SFT mode=SlotAware { max_slots: 1 } queue_capacity=32 shared_physical_kv_budget_bytes=51539607552 kv_bytes_per_token=35360 kv_fixed_bytes_per_slot=637534208
+ INFO hf2q::serve::api::engine: Qwen35 SlotAware prefill transaction ceiling selected n_slots=1 prefill_chunk_tokens=4096
+ INFO hf2q::serve::api::engine: Qwen35 multi-depth anchor store configured anchor_depth=1 anchor_bytes_per_slot_max=None
+ INFO hf2q::serve::api::engine: Qwen35 SlotAware reclaimed-slot spill store configured budget_bytes=17179869184 max_entries=4
+ INFO hf2q::inference::models::qwen35::forward_gpu: qwen35 output head: using conversion-time GGUF representation source="output.weight" ggml_type=Q6_K
+[prewarm] warmed 33 / 34 no-const kernels + 2 / 2 fa-prefill variants + gqa_q2=true in 4.73ms
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen joint decode configuration requested=true explicit=false moe=false dense_decode_mvn=false dense_decode_mv_ext=true moe_ffn="none" moe_experts="none" max_rows=4 selected=true mode="padded_mv_ext" dense_ffn="shared_weights" solo=false column_invariant_mma=true pooled_outputs=false joint_mtp=false verify_replay_reuse=true dflash2_context_first=true dflash2_draft_prefetch=true dflash2_decisions="candidates" unavailable="none"
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen speculation worker policy requested="unset" policy="auto" route="repeatable" mtp_round_cost=1.26 history_round_cost=1.49 max_slots=1 moe=false joint_decode=true reason="unset: auto default (ADR-044); joint-decode workers with max_slots >= 4 default off"
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen joint MTP verify route requested=false policy="auto" joint_mtp=false
+ INFO hf2q::serve::api::engine: Engine: built per-vocab token_bytes table (248320 ids, ~1.8 MB)
+ INFO hf2q::serve::load_info: model_id=Qwen3.8 27B Abliterated SFT
+ INFO hf2q::serve::load_info: arch_str=qwen35
+ INFO hf2q::serve::load_info: arch_family=qwen35
+ INFO hf2q::serve::load_info: model_path=/models/qwen38-abliterated-sft-hf2q-q4_k_m.gguf
+ INFO hf2q::serve::load_info: on_disk_bytes=16810714944
+ INFO hf2q::serve::load_info: backend_chip=Apple M5 Ultra backend="mlx-native"
+ INFO hf2q::serve::load_info: n_layers=64 hidden_size=5120 vocab_size=248320 n_attention_heads=24 n_key_value_heads=4 head_dim=256
+ INFO hf2q::serve::load_info: sliding_window=None full_attention_interval=Some(4) max_context_length=Some(262144) moe=None
+ INFO hf2q::serve::load_info: quant_label=Some("Q4_K_M") quant_bpw=Some(4.916617)
+ INFO hf2q::serve::load_info: tokenizer_source=GgufEmbedded eos_token_ids=[248046, 248044] bos_token_id=Some(248044) chat_template_source=GgufEmbedded
+ INFO hf2q::serve::load_info: provenance=Hf2q { producer_version: "hf2q 0.1.7", source_sha256: "8531e68e43a4a28ed6c0b9b41ac33dc9484e0fbb5eae96198a8c45ba9caf18d0", mmproj_sha256: Some("463b264713f8e081f0fae753c80d8089308e01b1e2ac0948dd9966d0711d8f1b") }
+ INFO hf2q::serve::load_info: vision_projector=None
+ INFO hf2q::serve::load_info: load_wall_clock=1.788438459s resident_weight_bytes=None kv_cache_budget_bytes=Some(51539607552) kv_spill_active=false
+ INFO hf2q::serve::api::engine: hf2q-engine Qwen35 warmup complete in 0ms
+ INFO hf2q::serve::api::engine: hf2q-engine Qwen35 prefill route warmup complete in 861ms
+ INFO hf2q::serve: Engine warmed up synchronously (pre-mmproj order — iter-103 fix) elapsed_ms=861
+load: text model load and warmup complete in 6s
+ INFO hf2q::serve: hf2q startup pre-warm: model admitted to pool repo=qwen38-abliterated-sft-hf2q-q4_k_m quant=Q4_K_M
+load: loading and warming local multimodal projector `qwen38-abliterated-sft-hf2q-q4_k_m-mmproj.gguf` (884.6 MiB)
+ INFO hf2q::serve: Loaded mmproj GGUF header + tensor set + weights path=/models/qwen38-abliterated-sft-hf2q-q4_k_m-mmproj.gguf image_size=768 patch_size=16 hidden=1152 layers=27 projector="qwen3vl_merger" arch="qwen3vl_siglip" tensors_loaded=496
+ INFO hf2q::serve: ViT GPU warmup complete elapsed_ms=45
+load: multimodal projector ready in 0.5s
+ INFO hf2q::serve: hf2q HTTP server listening addr=127.0.0.1:18083
+ INFO hf2q::serve: hf2q LocalOnly discovery registered service="hf2q-38473" port=18083
+listen: model prepared; listener bound at http://127.0.0.1:18083; starting HTTP service
+ INFO hf2q::serve: model pool prewarm complete; HTTP loop not yet started loaded=1 capacity=3 bytes_resident=41343969754 bytes_budget=439804651110
+ INFO hf2q::serve: hf2q HTTP health confirmed; server ready addr=127.0.0.1:18083
+ INFO hf2q::serve::api::handlers: chat completion request received model=Qwen3.8 27B Abliterated SFT stream=false messages=2 tools=0
+ INFO hf2q::serve::api::handlers: chat completion prepared; dispatching to inference worker model=Qwen3.8 27B Abliterated SFT stream=false prompt_tokens=4080 max_tokens=512
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=0 chunk_end=4080 chunk_tokens=4080 prompt_tokens=4080 cue_tokens_folded=7 elapsed_seconds=4.40205775 joint_lanes=1 joint_rows=4080
+ INFO hf2q::serve::api::engine: Qwen35 slot-local stable prompt boundary captured slot=0 prompt_tokens=4073 checkpoint_bytes=156893184
+ INFO hf2q::inference::models::qwen35::joint_mixer_fused: Qwen DFlash2 verify selected the fused DeltaNet core rows=8 width=32 lanes=1 num_key_heads=16 num_value_heads=48 conv_taps=4
+ INFO hf2q::inference::models::qwen35::verify_attn_tile: Qwen DFlash2 verify selected tiled TQ attention lanes=1 rows=8 width=32 num_heads=24 num_kv_heads=4
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen35 request decoder work schema="hf2q.request-decoder-work.v1" process_pid=38473 request_sequence=1 slot=0 cached_tokens=0 completion_tokens=512 prefill_seed_tokens=1 dflash2_provisioned=true dflash2_engaged=true target_rounds=0 target_accepted_tokens=0 mtp_rounds=0 mtp_accepted_tokens=0 history_rounds=0 history_accepted_tokens=0 dflash2_rounds=149 dflash2_accepted_tokens=511 dflash2_refusals={}
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen35 decode complete mode="unary" generated_tokens=512 elapsed_ms=5997.942541 tokens_per_second=85.3626050099902
+ INFO hf2q::serve::api::handlers: chat completion response ready model=Qwen3.8 27B Abliterated SFT finish_reason=length tool_calls=0 prompt_tokens=4080 cached_tokens=0 completion_tokens=512
+ INFO hf2q::serve::api::handlers: chat completion request received model=Qwen3.8 27B Abliterated SFT stream=false messages=2 tools=0
+ INFO hf2q::serve::api::handlers: chat completion prepared; dispatching to inference worker model=Qwen3.8 27B Abliterated SFT stream=false prompt_tokens=105097 max_tokens=512
+ INFO hf2q::serve::api::engine_qwen35::slot_spill: Qwen35 slot spilled slot=0 stamp=0 tokens=4591 bytes=708383032 copy=false outcome="stored" entries=1 resident_bytes=708383032
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=0 chunk_end=4096 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=4.170934125 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=4096 chunk_end=8192 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=4.277131958 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=8192 chunk_end=12288 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=4.558186875 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=12288 chunk_end=16384 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=4.8434635 joint_lanes=1 joint_rows=4096
+ INFO hf2q::inference::models::qwen35::kv_cache::demand_backing: Qwen FA backing materialized; requested charge is not measured residency backing_rows=65536 logical_rows=262144 requested_lifetime_charge_bytes=3210477568
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=16384 chunk_end=20480 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=5.204541125 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=20480 chunk_end=24576 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=5.441830583 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=24576 chunk_end=28672 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=5.787755333 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=28672 chunk_end=32768 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=6.156725208 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=32768 chunk_end=36864 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=6.503346709 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=36864 chunk_end=40960 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=6.878686667 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=40960 chunk_end=45056 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=7.196386458 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=45056 chunk_end=49152 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=7.559263625 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=49152 chunk_end=53248 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=7.962000458 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=53248 chunk_end=57344 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=8.333588667 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=57344 chunk_end=61440 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=8.817965583 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=61440 chunk_end=65536 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=9.273510208 joint_lanes=1 joint_rows=4096
+ INFO hf2q::inference::models::qwen35::kv_cache::demand_backing: Qwen FA backing materialized; requested charge is not measured residency backing_rows=262144 logical_rows=262144 requested_lifetime_charge_bytes=12479889408
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=65536 chunk_end=69632 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=9.991282667 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=69632 chunk_end=73728 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=10.201875875 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=73728 chunk_end=77824 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=10.693857083 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=77824 chunk_end=81920 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=11.134699708 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=81920 chunk_end=86016 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=11.600317541 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=86016 chunk_end=90112 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=11.877154417 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=90112 chunk_end=94208 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=12.262385292 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=94208 chunk_end=98304 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=12.556216459 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=98304 chunk_end=102400 chunk_tokens=4096 prompt_tokens=105097 cue_tokens_folded=0 elapsed_seconds=12.760268625 joint_lanes=1 joint_rows=4096
+ INFO hf2q::serve::api::engine_qwen35: Qwen35 bounded prefill chunk complete slot=0 chunk_start=102400 chunk_end=105097 chunk_tokens=2697 prompt_tokens=105097 cue_tokens_folded=7 elapsed_seconds=9.715553083 joint_lanes=1 joint_rows=2697
+ INFO hf2q::serve::api::engine: Qwen35 slot-local stable prompt boundary captured slot=0 prompt_tokens=105090 checkpoint_bytes=156893184
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen35 request decoder work schema="hf2q.request-decoder-work.v1" process_pid=38473 request_sequence=3 slot=0 cached_tokens=0 completion_tokens=512 prefill_seed_tokens=1 dflash2_provisioned=true dflash2_engaged=true target_rounds=0 target_accepted_tokens=0 mtp_rounds=0 mtp_accepted_tokens=0 history_rounds=0 history_accepted_tokens=0 dflash2_rounds=127 dflash2_accepted_tokens=511 dflash2_refusals={}
+ INFO hf2q::serve::api::engine_qwen35::progress: Qwen35 decode complete mode="unary" generated_tokens=512 elapsed_ms=8059.650917000001 tokens_per_second=63.52632456078866
+ INFO hf2q::serve::api::handlers: chat completion response ready model=Qwen3.8 27B Abliterated SFT finish_reason=length tool_calls=0 prompt_tokens=105097 cached_tokens=0 completion_tokens=512
+ INFO hf2q::serve: received SIGINT, shutting down
+ INFO hf2q::serve: ADR-017 graceful-shutdown KV-cache drain complete evicted=0 drain_ms=0 queue_depth_at_exit=0 timed_out=false
+ INFO hf2q::serve::api::engine: Qwen35 SlotAware worker received Shutdown; draining active slots
+ INFO hf2q::serve::api::engine: Qwen35 SlotAware worker thread exited
+ INFO hf2q::serve: hf2q-engine worker joined
+ INFO hf2q::serve: hf2q HTTP server shut down cleanly

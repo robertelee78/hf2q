@@ -56,11 +56,12 @@ jq -e --arg source_sha "$source_sha" --arg version "$version" \
   --arg binary_sha256 "$binary_sha256" '
     .kind == "hf2q.cache-lifecycle-release-manifest"
     and .schema_version == 3 and .status == "pass"
+    and .profile == "canonical"
     and (.phase_ledger | type == "object")
     and .source_sha == $source_sha and .version == $version
     and .standalone_candidate_run_id == $candidate_run_id
     and .crate_sha256 == $crate_sha256 and .binary_sha256 == $binary_sha256
-  ' "$manifest" >/dev/null || fail "manifest identity differs from the release candidate"
+  ' "$manifest" >/dev/null || fail "manifest identity or canonical release profile differs"
 
 python3 "$script_dir/cache_release_orchestrator.py" consumer-verify \
   "$qualification_root" "$manifest" >/dev/null || fail "qualification phase ledger is invalid"

@@ -165,7 +165,7 @@ build_fixture() {
       printf '%s\tfair\tqwen38-trial-%s-%s-settle\n' \
         "$((1000 + trial_index * 100 + offset))" "$trial_index" "$mode"
     done >"$trial_dir/settle.log"
-    printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\n' \
+    printf 'HF2Q_QWEN_GQA_Q2=%s\nHF2Q_PIPELINE_PREWARM_LOG=1\nQWEN38_VISION=off\nHF2Q_DFLASH2=0\nQWEN38_SPECULATION=off\n' \
       "$mode" >"$trial_dir/environment.txt"
     {
       printf '[prewarm] warmed 1 / 1 no-const kernels + 1 / 1 fa-prefill variants + gqa_q2=%s in 1.00ms\n' "$prewarm"

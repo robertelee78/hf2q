@@ -1654,37 +1654,52 @@ readiness and exact same-slot `OK` recovery are unchanged. This collector
 correction neither changes the scheduler nor qualifies the full release gate;
 a fresh exact-main packed run remains required.
 
-The Qwen3.8 long-decode comparison binds the exact model path and SHA-256,
-not an assumed base-model display label. Its first fresh server MUST expose
-exactly one nonempty loaded model ID; use that ID in both canonical requests
-and retain it in the receipt. Every later trial MUST expose that same ID, and
-the independent verifier MUST match the raw model lists, requests and responses
-against it. The pinned fine-tune reports `Qwen3.8 27B Abliterated SFT`, not the
-base label `Qwen3.8 27B`. Artifact verification, ABBA order, exact outputs,
-prompt/output lengths, route witnesses and all performance bounds are unchanged.
+On 2026-12-11 the operator replaced the historical GQA ABBA release
+obligation with production-default qualification. Tests must protect the
+current product contract, not require an implementation that normal serving
+no longer executes. This explicitly amends the former mandatory comparison;
+it does not turn its failed observations into passes.
 
-The complete Qwen3.8 ABBA comparison is four mandatory, independently owned
-trial tickets (`off`, `auto`, `auto`, `off`) followed by a GPU-free aggregation
-ticket. Each retains the existing TERM/KILL/wall limits of 520/525/540 seconds.
-The former single ticket included 180 seconds of settling before accounting for
-four long prefills and decodes. A bounded actual off-arm diagnostic on signed
-`c2d52a160d9963260182ee2c47c2608a90c1b0f9` reached only 65,536 of 105,097
-prompt tokens before its 90-second request bound, while continuing to advance.
-That failed diagnostic is not a completed arm or a throughput qualification.
+Exact-main run `48724794693` on
+`e2ead2238c63870ce5ed0d37d78b018e09e2aed9` passed all five builds, eight
+DeepSeek phases, nine Gemma phases, both Qwen process phases and the first
+Qwen3.8 arm. Both Qwen3.8 long requests completed 105,097 prompt and 512 output
+tokens with identical semantic bytes. The second arm failed its GQA witness:
+default DFlash2 accepted 511 tokens over 127 rounds through tiled verification,
+so the ordinary single-token GQA dispatcher was not exercised. It finished
+within 280 seconds under the existing 540-second ticket. Fair thermal samples
+were admissible; neither thermals nor a timeout caused the failure. The run
+remains failed and does not qualify the replacement contract.
 
-Arm 1 seals the model ID and canonical requests. Later arms verify that sealed
-binding before sending requests. Aggregation consumes all four sealed raw arms
-from the same frozen attempt, refuses missing, foreign or reordered evidence,
-and independently recomputes the original output equality, timing, gain,
-regression and spread requirements. No partial comparison qualifies.
+The canonical profile now requires one `qwen38-production-default` ticket and
+the existing `qwen38-structured` ticket. The fresh default server must use the
+exact signed binary and pinned model, discover the actual loaded ID, and bind
+that ID to both canonical requests and responses. It emits 512 greedy tokens
+at the original short and 100K–120K long prompts. Independent replay checks raw
+artifacts, identities, response semantics, request-local decoder accounting,
+timing arithmetic, readiness, fatal signatures and cleanup. Each request must
+show positive DFlash2 work accounting for strictly more than half of generated
+tokens after the prefill seed; startup or prewarm flags alone cannot qualify.
+Request sequences must be unique and ordered, not necessarily consecutive.
+Process-wide fused/tiled witnesses need not repeat for every request.
 
-The original outer 60-second settle occurs once; every original per-trial
-30-second settle remains. Retained arm thermal logs are concatenated byte for
-byte, without relabeling. Independent replay verifies their ordered source
-bindings, complete trial coverage, gaps no larger than five seconds including
-ticket bridges, and the original matched decode-state ranks across all arms.
-Full real-model qualification must still prove that each indivisible arm fits
-its unchanged ticket and that the complete comparison passes.
+This noncomparative proof reports observed rates and model-reported TTFT; it
+does not establish a speedup, streamed semantic TTFT, or equivalence for changed
+arithmetic. The historical 15% GQA gain, cross-arm output comparison, spread,
+short-regression and matched-arm thermal requirements do not apply to it.
+There is no comparison-specific cooling/settle wait. Continuous Nominal/Fair
+telemetry, five-second maximum gaps, source-bound offline replay and unchanged
+520/525/540-second ticket limits remain mandatory. Structured unary/SSE and
+native-tool coverage remains required.
+
+The original strict GQA benchmark remains available only through the explicit
+`qwen38-gqa-benchmark` profile. It intentionally selects ordinary-target
+decoding with `HF2Q_DFLASH2=0` and `QWEN38_SPECULATION=off`; these controls never
+apply to production-default qualification. Four sealed `off/auto/auto/off`
+arms and aggregation retain actual scalar-short/GQA-long witnesses, exact
+outputs, original 15% gain, 2% short-regression and 5% spread bounds, and their
+original thermal/settle requirements. Canonical and diagnostic plans bind
+distinct closed phase sets; neither may borrow the other's sealed evidence.
 
 That interruption also exposed a defect in the old power-event evidence: it
 compared the total number of matching rows in the rolling `pmset -g log`.

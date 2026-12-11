@@ -39,13 +39,14 @@ def put(path: Path, content: bytes | str | dict) -> None:
 
 def fixture_record(root: Path, work: str, plan_sha: str | None, previous: str | None,
                    when: int, artifacts: dict, initial: dict | None = None,
-                   build_inputs: dict | None = None, thermal_state: str = "nominal") -> dict:
+                   build_inputs: dict | None = None, thermal_state: str = "nominal",
+                   profile: str = "canonical") -> dict:
     """Write one synthetic immutable attempt; intentionally outside production."""
     start_path = gate.attempt_path(root, work, "start")
     ticket_path = gate.attempt_path(root, work, "ticket")
     end_path = gate.attempt_path(root, work, "end")
     deadline = gate.WALL_SECONDS
-    start = {"schema_version": 3, "work": work, "out_root": str(root), "began_ns": when,
+    start = {"schema_version": 3, "work": work, "profile": profile, "out_root": str(root), "began_ns": when,
              "driver": {"pid": 900001, "birth": "synthetic test driver"},
              "capability_sha256": gate.digest_bytes(b"test-data-not-a-capability"),
              "plan_sha256": plan_sha, "previous_end_sha256": previous,
@@ -63,7 +64,7 @@ def fixture_record(root: Path, work: str, plan_sha: str | None, previous: str | 
     hostq_log = root / gate.STATE / "logs" / f"{work}.hostq.log"
     put(hostq_log, f"hostq {work} child exited and owned cleanup completed\n")
     telemetry = None
-    if work in gate.PHASES:
+    if work in gate.ALL_PHASES:
         rows = [{"at_ns": when + n, "thermal": thermal_state, "source": "ac", "mode_code": "2",
                  "pmset_battery": "Now drawing from 'AC Power'", "pmset_live": " powermode 2\n"}
                 for n in (2, 8)]
@@ -89,8 +90,9 @@ def fixture_record(root: Path, work: str, plan_sha: str | None, previous: str | 
     return gate.verify_record(root, work, plan_sha, {})
 
 
-def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
+def make_evidence(root: Path, thermal_state: str = "nominal", profile: str = "canonical") -> dict:
     """Create a complete portable synthetic evidence tree, returning its manifest."""
+    phases = gate.profile_phases(profile)
     root = Path(root).absolute()
     root.mkdir(parents=True, exist_ok=True)
     source_root = Path("/offline-fixture-source")
@@ -169,7 +171,7 @@ def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
     artifacts = gate.snapshot_artifacts(root, gate.BUILDS[0], initial)
     builds.append(fixture_record(root, gate.BUILDS[0], None, previous, clock, artifacts, initial,
         {"source_files": source_inventory, "source_sha": identity["EXPECTED_SHA"],
-         "identity": identity, "configuration": {}}))
+         "identity": identity, "configuration": {}}, profile=profile))
     previous = builds[-1]["end_sha256"]
     test_rows = []
     for work, role, filename in zip(gate.BUILDS[1:4], ("debug-bin", "release-bin", "release-integration"),
@@ -182,17 +184,20 @@ def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
         test_rows.append({"role": role, "path": str(path), "sha256": gate.sha256(path),
                           "build_log": str(build_log), "build_log_sha256": gate.sha256(build_log)})
         clock += 100
-        builds.append(fixture_record(root, work, None, previous, clock, gate.snapshot_artifacts(root, work, before)))
+        builds.append(fixture_record(root, work, None, previous, clock,
+                                     gate.snapshot_artifacts(root, work, before), profile=profile))
         previous = builds[-1]["end_sha256"]
     before = gate.inventory(root)
-    fixture = root / "fixtures" / "public-347.json"
-    put(fixture, {"messages": [{"role": "user", "content": "synthetic model-free fixture"}]})
+    fixtures = []
+    if profile == "canonical":
+        fixture = root / "fixtures" / "public-347.json"
+        put(fixture, {"messages": [{"role": "user", "content": "synthetic model-free fixture"}]})
+        fixtures.append({"path": str(fixture), "sha256": gate.sha256(fixture)})
     prebuilt = {"schema_version": 1, "test_binaries": test_rows, "thermal_probe": probe_identity,
-                "fixtures": [{"path": str(fixture), "sha256": gate.sha256(fixture)}],
-                "release_binary": {"path": str(binary), "sha256": binary_sha}}
+                "fixtures": fixtures, "release_binary": {"path": str(binary), "sha256": binary_sha}}
     put(root / "build" / "inventory.json", prebuilt)
     models = {}
-    for family, (_, architecture) in gate.FAMILIES.items():
+    for family, (_, architecture) in gate.profile_families(profile).items():
         model_sha = gate.digest_bytes(f"{family} synthetic weights".encode())
         model_path = f"/not-present-on-consumer/{family}.gguf"
         receipt = {"schema_version": 1, "path": model_path, "sha256": model_sha,
@@ -216,24 +221,24 @@ def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
         frozen[destination.relative_to(root).as_posix()] = dependencies[name]
     clock += 100
     builds.append(fixture_record(root, gate.BUILDS[-1], None, previous, clock,
-                                 gate.snapshot_artifacts(root, gate.BUILDS[-1], before)))
+                                 gate.snapshot_artifacts(root, gate.BUILDS[-1], before), profile=profile))
     previous = builds[-1]["end_sha256"]
-    plan = {"schema_version": 3, "kind": "hf2q.cache-release-plan", "created_ns": clock + 20,
+    plan = {"schema_version": 3, "kind": "hf2q.cache-release-plan", "profile": profile, "created_ns": clock + 20,
             "out_root": str(root), "source_root": str(source_root), "source_sha": identity["EXPECTED_SHA"],
             "source_files": source_inventory, "candidate": {"identity": identity, "proof": proof, "files": candidate_files},
             "models": models, "dependency": dependencies, "build_inventory": prebuilt,
             "configuration": {}, "source_argv": ["bash", str(source_root / "scripts/run_agentic_cache_release_gate.sh"), "_work"],
             "hostq": {"path": "/not-present-on-consumer/hostq", "sha256": "c" * 64, "bytes": 1},
-            "fit": {phase: {"status": "unknown", "note": "Synthetic test has no fit claim"} for phase in gate.PHASES},
-            "required_phases": list(gate.PHASES), "dag": gate.phase_dag(), "coverage": gate.COVERAGE,
+            "fit": {phase: {"status": "unknown", "note": "Synthetic test has no fit claim"} for phase in phases},
+            "required_phases": list(phases), "dag": gate.phase_dag(profile), "coverage": gate.profile_coverage(profile),
             "wall_limit_seconds": gate.WALL_SECONDS, "term_after_seconds": gate.TERM_SECONDS,
             "build_end_sha256": previous, "build_attempts": builds, "frozen_files": frozen}
     plan_path = root / gate.STATE / "plan.json"
     gate.exclusive(plan_path, plan)
     plan_sha = gate.sha256(plan_path)
-    for phase in gate.PHASES:
+    for phase in phases:
         before = gate.inventory(root)
-        for prefix in gate.COVERAGE[phase]:
+        for prefix in gate.ALL_COVERAGE[phase]:
             path = root / prefix
             if path.suffix:
                 put(path, f"child-produced synthetic {phase} output\n")
@@ -243,10 +248,10 @@ def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
             put(root / "phases" / phase / name, f"{phase} canonical {name}\n")
         clock += 100
         record = fixture_record(root, phase, plan_sha, previous, clock,
-                                gate.snapshot_artifacts(root, phase, before), thermal_state=thermal_state)
+                                gate.snapshot_artifacts(root, phase, before), thermal_state=thermal_state, profile=profile)
         previous = record["end_sha256"]
     binding = gate.verify_evidence(root)
-    manifest = {"kind": "hf2q.cache-lifecycle-release-manifest", "schema_version": 3, "status": "pass",
+    manifest = {"kind": "hf2q.cache-lifecycle-release-manifest", "schema_version": 3, "profile": profile, "status": "pass",
                 "source_sha": identity["EXPECTED_SHA"], "version": identity["EXPECTED_VERSION"],
                 "standalone_candidate_run_id": identity["STANDALONE_CANDIDATE_RUN_ID"],
                 "crate_sha256": identity["CRATE_SHA256"], "binary_sha256": binary_sha,
@@ -257,7 +262,8 @@ def make_evidence(root: Path, thermal_state: str = "nominal") -> dict:
     put(root / "manifest.json", manifest)
     put(root / "manifest.json.sha256", f"{gate.sha256(root / 'manifest.json')}  manifest.json\n")
     clock += 100
-    fixture_record(root, "finalize", plan_sha, previous, clock, gate.snapshot_artifacts(root, "finalize", before))
+    fixture_record(root, "finalize", plan_sha, previous, clock,
+                   gate.snapshot_artifacts(root, "finalize", before), profile=profile)
     gate.verify_evidence(root, manifest)
     return manifest
 
@@ -307,27 +313,23 @@ class PortableEvidenceTests(unittest.TestCase):
             self.assertEqual([json.loads(line)["thermal"] for line in path.read_text().splitlines()],
                              ["fair", "fair"])
 
-    def test_five_qwen_stages_retain_separate_seals_in_the_portable_manifest(self):
-        stages = [(f"qwen38-long-decode-trial-{index}", f"qwen38/long-decode/arms/trial-{index}-{mode}")
-                  for index, mode in enumerate(("off", "auto", "auto", "off"), 1)]
-        stages.append(("qwen38-long-decode-aggregate", "qwen38/long-decode/final"))
+    def test_production_default_has_its_own_portable_raw_seal(self):
+        phase = "qwen38-production-default"
         ledger = self.manifest["phase_ledger"]
-        actual = [row for row in ledger["attempts"] if row["phase"].startswith("qwen38-long-decode")]
-        self.assertEqual([row["phase"] for row in actual], [phase for phase, _ in stages])
-        for binding, (phase, prefix) in zip(actual, stages):
-            end_path = gate.attempt_path(self.root, phase, "end")
-            end = gate.load(end_path)
-            self.assertEqual(binding["end_sha256"], gate.sha256(end_path))
-            artifact = end["artifacts"][f"{prefix}/raw-receipt.json"]
-            self.assertEqual(artifact["snapshot"], f"{gate.STATE}/raw/{phase}/{prefix}/raw-receipt.json")
-            self.assertEqual(gate.load(self.root / artifact["snapshot"]), {"status": "pass", "phase": phase})
+        binding = next(row for row in ledger["attempts"] if row["phase"] == phase)
+        end_path = gate.attempt_path(self.root, phase, "end")
+        artifact = gate.load(end_path)["artifacts"]["qwen38/production-default/raw-receipt.json"]
+        self.assertEqual(binding["end_sha256"], gate.sha256(end_path))
+        self.assertEqual(gate.load(self.root / artifact["snapshot"]), {"phase": phase, "status": "pass"})
+        self.assertIn("qwen38-structured", ledger["required_phases"])
+        self.assertFalse(any(gate.attempt_path(self.root, work, "start").exists() for work in gate.GQA_PHASES))
         self.assertEqual(gate.verify_evidence(self.root, self.manifest), ledger)
 
-    def test_qwen_plan_cannot_omit_duplicate_or_reorder_a_stage(self):
+    def test_default_cannot_be_omitted_duplicated_or_reordered_in_plan(self):
         path = self.root / gate.STATE / "plan.json"
         original = gate.load(path)
         phases = original["required_phases"]
-        index = phases.index("qwen38-long-decode-trial-2")
+        index = phases.index("qwen38-production-default")
         for changed in (phases[:index] + phases[index + 1:],
                         phases[:index] + [phases[index]] + phases[index:],
                         phases[:index] + [phases[index + 1], phases[index]] + phases[index + 2:]):
@@ -336,92 +338,98 @@ class PortableEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(gate.Refusal, "selected, reordered or altered required phase set"):
                     gate.verify_evidence(self.root)
 
-    def test_each_qwen_stage_keeps_the_original_ticket_deadlines(self):
-        self.assertEqual((gate.TERM_SECONDS, gate.KILL_SECONDS, gate.WALL_SECONDS), (520, 525, 540))
-        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
-        for phase in gate.PHASES:
-            if not phase.startswith("qwen38-long-decode"):
-                continue
-            with self.subTest(phase=phase):
-                path = gate.attempt_path(self.root, phase, "ticket")
-                original = gate.load(path)
-                self.assertEqual(original["term_after_seconds"], 520)
-                self.assertEqual(original["deadline_ns"] - original["began_ns"], 540 * 10**9)
-                for change in ({"term_after_seconds": 521},
-                               {"wall_limit_seconds": 541, "deadline_ns": original["began_ns"] + 541 * 10**9}):
-                    altered = dict(original, **change)
-                    put(path, altered)
-                    self.change_end(phase, lambda row: row.update(ticket_sha256=gate.sha256(path),
-                                                                 deadline_ns=altered["deadline_ns"]))
-                    with self.assertRaisesRegex(gate.Refusal, "deadline or forced cleanup"):
-                        gate.verify_record(self.root, phase, plan_sha, {})
-                put(path, original)
-
-    def test_qwen_predecessor_raw_corruption_is_rejected_before_later_dispatch(self):
-        phase = "qwen38-long-decode-trial-1"
-        end = gate.load(gate.attempt_path(self.root, phase, "end"))
-        name = "qwen38/long-decode/arms/trial-1-off/raw-receipt.json"
-        put(self.root / end["artifacts"][name]["snapshot"], {"status": "pass", "phase": "foreign"})
-        self.rejects()
+    def test_default_needs_complete_seals_before_structured_or_finalization(self):
+        phase = "qwen38-production-default"
         plan = gate.load(self.root / gate.STATE / "plan.json")
-        for work in ("qwen38-long-decode-trial-2", "qwen38-long-decode-trial-3",
-                     "qwen38-long-decode-trial-4", "qwen38-long-decode-aggregate"):
-            with self.subTest(work=work):
-                path = gate.attempt_path(self.root, work, "start")
-                original = gate.load(path)
-                path.unlink()
-                with mock.patch.object(gate, "verify_current", return_value=plan):
-                    with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
-                        gate.dispatch(self.root, work, gate.canonical_script(None))
-                self.assertFalse(path.exists())
-                put(path, original)
-
-    def test_qwen_foreign_plan_seal_is_rejected_even_with_rebound_dispatch(self):
-        phase = "qwen38-long-decode-trial-1"
-        self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
-        plan = gate.load(self.root / gate.STATE / "plan.json")
-        with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
-            gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen38-long-decode-trial-2"))
-        self.rejects()
-
-    def test_unrecorded_qwen_raw_predecessor_file_is_not_a_valid_seal(self):
-        phase = "qwen38-long-decode-trial-1"
-        put(self.root / gate.STATE / "raw" / phase / "qwen38/long-decode/arms/trial-1-off/injected.json",
-            {"status": "pass"})
-        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
-        with self.assertRaisesRegex(gate.Refusal, "unrecorded raw snapshot artifact"):
-            gate.verify_record(self.root, phase, plan_sha, {})
-
-    def test_qwen_replayed_or_out_of_order_predecessor_chain_is_rejected(self):
-        phase = "qwen38-long-decode-trial-2"
-        path = gate.attempt_path(self.root, phase, "start")
-        original = gate.load(path)
-        for change in ({"previous_end_sha256": "f" * 64}, {"began_ns": 0}):
-            with self.subTest(change=change):
-                put(path, dict(original, **change))
-                plan = gate.load(self.root / gate.STATE / "plan.json")
-                with self.assertRaisesRegex(gate.Refusal, "stale/replayed or overlapping attempt"):
-                    gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen38-long-decode-trial-3"))
-
-    def test_each_qwen_stage_must_have_completed_sealed_evidence(self):
-        for phase in gate.PHASES:
-            if not phase.startswith("qwen38-long-decode"):
-                continue
-            with self.subTest(phase=phase):
-                path = gate.attempt_path(self.root, phase, "end")
+        for kind in ("start", "ticket", "end", "dispatch"):
+            with self.subTest(kind=kind):
+                path = gate.attempt_path(self.root, phase, kind)
                 original = path.read_bytes()
                 path.unlink()
+                with self.assertRaisesRegex(gate.Refusal, "missing or linked file"):
+                    gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen38-structured"))
                 self.rejects()
                 put(path, original)
 
-    def test_qwen_authorization_revalidates_all_raw_predecessors_before_child_work(self):
-        work = "qwen38-long-decode-aggregate"
+    def test_default_cannot_borrow_gqa_artifacts_as_coverage(self):
+        phase = "qwen38-production-default"
+        self.change_end(phase, lambda row: row.update(artifacts={
+            name.replace("qwen38/production-default", "qwen38/long-decode/final"): desc
+            for name, desc in row["artifacts"].items()}))
+        with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage: qwen38/production-default"):
+            gate.verify_record(self.root, phase, self.manifest["phase_ledger"]["plan_sha256"], {})
+
+    def test_malformed_or_absent_frozen_profile_is_refused(self):
+        path = self.root / gate.STATE / "plan.json"
+        original = gate.load(path)
+        for profile in (None, "", "production_default_only", "qwen38-gqa", True, [], {}):
+            with self.subTest(profile=profile):
+                put(path, dict(original, profile=profile))
+                with self.assertRaisesRegex(gate.Refusal, "invalid release profile"):
+                    gate.verify_evidence(self.root)
+        missing = dict(original)
+        del missing["profile"]
+        put(path, missing)
+        with self.assertRaisesRegex(gate.Refusal, "invalid release profile"):
+            gate.verify_evidence(self.root)
+
+    def test_profile_label_cannot_reinterpret_another_phase_set(self):
+        path = self.root / gate.STATE / "plan.json"
+        plan = gate.load(path)
+        put(path, dict(plan, profile="qwen38-gqa-benchmark"))
+        with self.assertRaisesRegex(gate.Refusal, "selected, reordered or altered required phase set"):
+            gate.verify_evidence(self.root)
+
+    def test_foreign_profile_record_cannot_join_canonical_ledger(self):
+        put(gate.attempt_path(self.root, gate.GQA_PHASES[0], "end"), {"status": "pass"})
+        with self.assertRaisesRegex(gate.Refusal, "foreign or unknown profile ledger records"):
+            gate.verify_evidence(self.root)
+
+    def test_cross_profile_dispatch_is_refused_before_start_or_hostq(self):
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        work = gate.GQA_PHASES[0]
+        with mock.patch.object(gate, "verify_current", return_value=plan), \
+                mock.patch.object(gate.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(gate.Refusal, "outside frozen release profile"):
+                gate.dispatch(self.root, work, gate.canonical_script(None))
+        launch.assert_not_called()
+        self.assertFalse(gate.attempt_path(self.root, work, "start").exists())
+
+    def test_phase_start_profile_cannot_borrow_canonical_plan_binding(self):
+        phase = "qwen38-production-default"
+        path = gate.attempt_path(self.root, phase, "start")
+        put(path, dict(gate.load(path), profile="qwen38-gqa-benchmark"))
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        with self.assertRaisesRegex(gate.Refusal, "different output root or workload argv"):
+            gate.verify_attempts(self.root, plan, {})
+
+    def test_build_seals_cannot_be_reused_under_another_profile(self):
+        with self.assertRaisesRegex(gate.Refusal, "build profile mismatch"):
+            gate.verify_builds(self.root, {}, profile="qwen38-gqa-benchmark")
+
+    def test_manifest_cannot_change_its_profile(self):
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        with self.assertRaisesRegex(gate.Refusal, "manifest profile differs"):
+            gate.verify_manifest_identity(plan, dict(self.manifest, profile="qwen38-gqa-benchmark"))
+
+    def test_profile_coverage_and_dag_cannot_borrow_diagnostic_requirements(self):
+        path = self.root / gate.STATE / "plan.json"
+        original = gate.load(path)
+        for key, value in (("coverage", gate.profile_coverage("qwen38-gqa-benchmark")),
+                           ("dag", gate.phase_dag("qwen38-gqa-benchmark"))):
+            with self.subTest(key=key):
+                put(path, dict(original, **{key: value}))
+                with self.assertRaisesRegex(gate.Refusal, "selected, reordered or altered required phase set"):
+                    gate.verify_evidence(self.root)
+
+    @contextlib.contextmanager
+    def pending_authorization(self, work):
         index = gate.PHASES.index(work)
         for later in (*gate.PHASES[index + 1:], "finalize"):
             for kind in ("start", "ticket", "end", "dispatch"):
                 gate.attempt_path(self.root, later, kind).unlink()
-        gate.attempt_path(self.root, work, "end").unlink()
-        gate.attempt_path(self.root, work, "dispatch").unlink()
+        for kind in ("end", "dispatch"):
+            gate.attempt_path(self.root, work, kind).unlink()
         start_path = gate.attempt_path(self.root, work, "start")
         start = gate.load(start_path)
         token = "a" * 64
@@ -437,36 +445,69 @@ class PortableEvidenceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, environment), \
                 mock.patch.object(gate, "GLOBAL_LOCK", Path(self.temp.name) / "authorization.lock"), \
                 mock.patch.object(gate, "verify_current", return_value=plan), gate.driver_lock():
+            yield start
+
+    def test_default_raw_corruption_blocks_structured_authorization(self):
+        work = "qwen38-structured"
+        with self.pending_authorization(work) as start:
+            self.assertEqual(gate.authorize(self.root, work), start)
+            phase = "qwen38-production-default"
+            end = gate.load(gate.attempt_path(self.root, phase, "end"))
+            artifact = end["artifacts"]["qwen38/production-default/raw-receipt.json"]
+            put(self.root / artifact["snapshot"], {"phase": "foreign", "status": "pass"})
             for launching in (True, False):
-                self.assertEqual(gate.authorize(self.root, work, launching_ticket=launching), start)
-            for ordinal, mode in enumerate(("off", "auto", "auto", "off"), 1):
-                phase = f"qwen38-long-decode-trial-{ordinal}"
-                end_path = gate.attempt_path(self.root, phase, "end")
-                end = gate.load(end_path)
-                name = f"qwen38/long-decode/arms/trial-{ordinal}-{mode}/raw-receipt.json"
-                raw_path = self.root / end["artifacts"][name]["snapshot"]
-                original_raw = raw_path.read_bytes()
-                put(raw_path, {"phase": "foreign", "status": "pass"})
-                for launching in (True, False):
-                    with self.subTest(phase=phase, launching=launching, fault="raw"):
-                        with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
-                            gate.authorize(self.root, work, launching_ticket=launching)
-                put(raw_path, original_raw)
-                dispatch_path = gate.attempt_path(self.root, phase, "dispatch")
-                original_dispatch = dispatch_path.read_bytes()
-                self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
-                with self.subTest(phase=phase, fault="foreign-plan"):
-                    with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
-                        gate.authorize(self.root, work)
-                put(end_path, end)
-                dispatch_path.unlink()
-                with self.subTest(phase=phase, fault="incomplete"):
-                    with self.assertRaisesRegex(gate.Refusal, "missing or linked file"):
-                        gate.authorize(self.root, work)
-                put(dispatch_path, original_dispatch)
-            put(gate.attempt_path(self.root, "qwen38-structured", "start"), {})
-            with self.assertRaisesRegex(gate.Refusal, "out-of-order or replayed phase attempt"):
-                gate.authorize(self.root, work)
+                with self.subTest(launching=launching):
+                    with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
+                        gate.authorize(self.root, work, launching_ticket=launching)
+
+    def test_cross_profile_start_cannot_authorize_default_child(self):
+        work = "qwen38-production-default"
+        with self.pending_authorization(work) as start:
+            self.assertEqual(gate.authorize(self.root, work, launching_ticket=True), start)
+            path = gate.attempt_path(self.root, work, "start")
+            put(path, dict(start, profile="qwen38-gqa-benchmark"))
+            with self.assertRaisesRegex(gate.Refusal, "authorized work profile mismatch"):
+                gate.authorize(self.root, work, launching_ticket=True)
+
+    def test_foreign_plan_default_seal_is_refused_before_structured_dispatch(self):
+        phase = "qwen38-production-default"
+        self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
+        work = "qwen38-structured"
+        gate.attempt_path(self.root, work, "start").unlink()
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        with mock.patch.object(gate, "verify_current", return_value=plan):
+            with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
+                gate.dispatch(self.root, work, gate.canonical_script(None))
+
+    def test_default_ticket_retains_deadline_and_rejects_extended_lease(self):
+        phase = "qwen38-production-default"
+        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
+        path = gate.attempt_path(self.root, phase, "ticket")
+        ticket = gate.load(path)
+        self.assertEqual(ticket["term_after_seconds"], 520)
+        self.assertEqual(ticket["deadline_ns"] - ticket["began_ns"], 540 * 10**9)
+        ticket.update(wall_limit_seconds=541, deadline_ns=ticket["began_ns"] + 541 * 10**9)
+        put(path, ticket)
+        self.change_end(phase, lambda row: row.update(ticket_sha256=gate.sha256(path),
+                                                     deadline_ns=ticket["deadline_ns"]))
+        with self.assertRaisesRegex(gate.Refusal, "deadline or forced cleanup"):
+            gate.verify_record(self.root, phase, plan_sha, {})
+
+    def test_cli_consumer_rejects_diagnostic_profile_for_canonical_evidence(self):
+        with mock.patch.object(gate, "GLOBAL_LOCK", Path(self.temp.name) / "cli.lock"), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = gate.main(["--profile", "qwen38-gqa-benchmark", "consumer-verify",
+                                str(self.root), str(self.root / "manifest.json")])
+        self.assertEqual(status, 1)
+        self.assertIn("requested profile differs from frozen plan", errors.getvalue())
+
+    def test_cli_consumer_returns_canonical_bound_ledger(self):
+        with mock.patch.object(gate, "GLOBAL_LOCK", Path(self.temp.name) / "cli.lock"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            status = gate.main(["--profile", "canonical", "consumer-verify",
+                                str(self.root), str(self.root / "manifest.json")])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue()), self.manifest["phase_ledger"])
 
     def test_missing_end_is_interrupted_not_resumable(self):
         gate.attempt_path(self.root, gate.PHASES[2], "end").unlink()
@@ -695,6 +736,208 @@ class PortableEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(gate.Refusal, "another cache release driver"):
                     with gate.driver_lock():
                         self.fail("second machine-wide driver admitted")
+
+
+class DiagnosticEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "diagnostic"
+        self.manifest = make_evidence(self.root, profile="qwen38-gqa-benchmark")
+
+    # Reuse only fixture mutation helpers, not canonical-family test cases.
+    rejects = PortableEvidenceTests.rejects
+    change_end = PortableEvidenceTests.change_end
+
+    def test_five_qwen_stages_retain_separate_seals_in_the_portable_manifest(self):
+        stages = [(f"qwen38-long-decode-trial-{index}", f"qwen38/long-decode/arms/trial-{index}-{mode}")
+                  for index, mode in enumerate(("off", "auto", "auto", "off"), 1)]
+        stages.append(("qwen38-long-decode-aggregate", "qwen38/long-decode/final"))
+        ledger = self.manifest["phase_ledger"]
+        actual = [row for row in ledger["attempts"] if row["phase"].startswith("qwen38-long-decode")]
+        self.assertEqual([row["phase"] for row in actual], [phase for phase, _ in stages])
+        for binding, (phase, prefix) in zip(actual, stages):
+            end_path = gate.attempt_path(self.root, phase, "end")
+            end = gate.load(end_path)
+            self.assertEqual(binding["end_sha256"], gate.sha256(end_path))
+            artifact = end["artifacts"][f"{prefix}/raw-receipt.json"]
+            self.assertEqual(artifact["snapshot"], f"{gate.STATE}/raw/{phase}/{prefix}/raw-receipt.json")
+            self.assertEqual(gate.load(self.root / artifact["snapshot"]), {"status": "pass", "phase": phase})
+        self.assertEqual(gate.verify_evidence(self.root, self.manifest), ledger)
+
+    def test_qwen_plan_cannot_omit_duplicate_or_reorder_a_stage(self):
+        path = self.root / gate.STATE / "plan.json"
+        original = gate.load(path)
+        phases = original["required_phases"]
+        index = phases.index("qwen38-long-decode-trial-2")
+        for changed in (phases[:index] + phases[index + 1:],
+                        phases[:index] + [phases[index]] + phases[index:],
+                        phases[:index] + [phases[index + 1], phases[index]] + phases[index + 2:]):
+            with self.subTest(phases=changed):
+                put(path, dict(original, required_phases=changed))
+                with self.assertRaisesRegex(gate.Refusal, "selected, reordered or altered required phase set"):
+                    gate.verify_evidence(self.root)
+
+    def test_each_qwen_stage_keeps_the_original_ticket_deadlines(self):
+        self.assertEqual((gate.TERM_SECONDS, gate.KILL_SECONDS, gate.WALL_SECONDS), (520, 525, 540))
+        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
+        for phase in gate.GQA_PHASES:
+            with self.subTest(phase=phase):
+                path = gate.attempt_path(self.root, phase, "ticket")
+                original = gate.load(path)
+                self.assertEqual(original["term_after_seconds"], 520)
+                self.assertEqual(original["deadline_ns"] - original["began_ns"], 540 * 10**9)
+                for change in ({"term_after_seconds": 521},
+                               {"wall_limit_seconds": 541, "deadline_ns": original["began_ns"] + 541 * 10**9}):
+                    altered = dict(original, **change)
+                    put(path, altered)
+                    self.change_end(phase, lambda row: row.update(ticket_sha256=gate.sha256(path),
+                                                                 deadline_ns=altered["deadline_ns"]))
+                    with self.assertRaisesRegex(gate.Refusal, "deadline or forced cleanup"):
+                        gate.verify_record(self.root, phase, plan_sha, {})
+                put(path, original)
+
+    def test_qwen_predecessor_raw_corruption_is_rejected_before_later_dispatch(self):
+        phase = "qwen38-long-decode-trial-1"
+        end = gate.load(gate.attempt_path(self.root, phase, "end"))
+        name = "qwen38/long-decode/arms/trial-1-off/raw-receipt.json"
+        put(self.root / end["artifacts"][name]["snapshot"], {"status": "pass", "phase": "foreign"})
+        self.rejects()
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        for work in ("qwen38-long-decode-trial-2", "qwen38-long-decode-trial-3",
+                     "qwen38-long-decode-trial-4", "qwen38-long-decode-aggregate"):
+            with self.subTest(work=work):
+                path = gate.attempt_path(self.root, work, "start")
+                original = gate.load(path)
+                path.unlink()
+                with mock.patch.object(gate, "verify_current", return_value=plan):
+                    with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
+                        gate.dispatch(self.root, work, gate.canonical_script(None))
+                self.assertFalse(path.exists())
+                put(path, original)
+
+    def test_qwen_foreign_plan_seal_is_rejected_even_with_rebound_dispatch(self):
+        phase = "qwen38-long-decode-trial-1"
+        self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
+            gate.verify_attempts(self.root, plan, {}, gate.GQA_PHASES.index("qwen38-long-decode-trial-2"))
+        self.rejects()
+
+    def test_unrecorded_qwen_raw_predecessor_file_is_not_a_valid_seal(self):
+        phase = "qwen38-long-decode-trial-1"
+        put(self.root / gate.STATE / "raw" / phase / "qwen38/long-decode/arms/trial-1-off/injected.json",
+            {"status": "pass"})
+        plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
+        with self.assertRaisesRegex(gate.Refusal, "unrecorded raw snapshot artifact"):
+            gate.verify_record(self.root, phase, plan_sha, {})
+
+    def test_qwen_replayed_or_out_of_order_predecessor_chain_is_rejected(self):
+        phase = "qwen38-long-decode-trial-2"
+        path = gate.attempt_path(self.root, phase, "start")
+        original = gate.load(path)
+        for change in ({"previous_end_sha256": "f" * 64}, {"began_ns": 0}):
+            with self.subTest(change=change):
+                put(path, dict(original, **change))
+                plan = gate.load(self.root / gate.STATE / "plan.json")
+                with self.assertRaisesRegex(gate.Refusal, "stale/replayed or overlapping attempt"):
+                    gate.verify_attempts(self.root, plan, {}, gate.GQA_PHASES.index("qwen38-long-decode-trial-3"))
+
+    def test_each_qwen_stage_must_have_completed_sealed_evidence(self):
+        for phase in gate.GQA_PHASES:
+            with self.subTest(phase=phase):
+                path = gate.attempt_path(self.root, phase, "end")
+                original = path.read_bytes()
+                path.unlink()
+                self.rejects()
+                put(path, original)
+
+    def test_qwen_authorization_revalidates_all_raw_predecessors_before_child_work(self):
+        work = "qwen38-long-decode-aggregate"
+        index = gate.GQA_PHASES.index(work)
+        for later in (*gate.GQA_PHASES[index + 1:], "finalize"):
+            for kind in ("start", "ticket", "end", "dispatch"):
+                gate.attempt_path(self.root, later, kind).unlink()
+        gate.attempt_path(self.root, work, "end").unlink()
+        gate.attempt_path(self.root, work, "dispatch").unlink()
+        start_path = gate.attempt_path(self.root, work, "start")
+        start = gate.load(start_path)
+        token = "a" * 64
+        identity = gate.process_identity(os.getpid())
+        start.update(driver=identity, capability_sha256=gate.digest_bytes(token.encode()))
+        put(start_path, start)
+        ticket_path = gate.attempt_path(self.root, work, "ticket")
+        ticket = gate.load(ticket_path)
+        ticket.update(ticket_process=identity, start_sha256=gate.sha256(start_path))
+        put(ticket_path, ticket)
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        environment = {"CACHE_RELEASE_INTERNAL": token, "CACHE_RELEASE_INTERNAL_RECEIPT": str(start_path)}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(gate, "GLOBAL_LOCK", Path(self.temp.name) / "authorization.lock"), \
+                mock.patch.object(gate, "verify_current", return_value=plan), gate.driver_lock():
+            for launching in (True, False):
+                self.assertEqual(gate.authorize(self.root, work, launching_ticket=launching), start)
+            for ordinal, mode in enumerate(("off", "auto", "auto", "off"), 1):
+                phase = f"qwen38-long-decode-trial-{ordinal}"
+                end_path = gate.attempt_path(self.root, phase, "end")
+                end = gate.load(end_path)
+                name = f"qwen38/long-decode/arms/trial-{ordinal}-{mode}/raw-receipt.json"
+                raw_path = self.root / end["artifacts"][name]["snapshot"]
+                original_raw = raw_path.read_bytes()
+                put(raw_path, {"phase": "foreign", "status": "pass"})
+                for launching in (True, False):
+                    with self.subTest(phase=phase, launching=launching, fault="raw"):
+                        with self.assertRaisesRegex(gate.Refusal, "raw artifact tampered"):
+                            gate.authorize(self.root, work, launching_ticket=launching)
+                put(raw_path, original_raw)
+                dispatch_path = gate.attempt_path(self.root, phase, "dispatch")
+                original_dispatch = dispatch_path.read_bytes()
+                self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
+                with self.subTest(phase=phase, fault="foreign-plan"):
+                    with self.assertRaisesRegex(gate.Refusal, "plan mismatch"):
+                        gate.authorize(self.root, work)
+                put(end_path, end)
+                dispatch_path.unlink()
+                with self.subTest(phase=phase, fault="incomplete"):
+                    with self.assertRaisesRegex(gate.Refusal, "missing or linked file"):
+                        gate.authorize(self.root, work)
+                put(dispatch_path, original_dispatch)
+            put(gate.attempt_path(self.root, "qwen38-structured", "start"), {})
+            with self.assertRaisesRegex(gate.Refusal, "foreign or unknown profile ledger records"):
+                gate.authorize(self.root, work)
+
+    def test_diagnostic_download_replays_without_other_models_or_fixtures(self):
+        destination = Path(self.temp.name) / "relocated"
+        self.root.rename(destination)
+        self.root = destination
+        self.assertEqual(gate.verify_evidence(destination, self.manifest), self.manifest["phase_ledger"])
+        self.assertEqual(set(self.manifest["models"]), {"qwen38"})
+        self.assertFalse((destination / "fixtures").exists())
+
+    def test_diagnostic_cannot_dispatch_production_default(self):
+        work = "qwen38-production-default"
+        plan = gate.load(self.root / gate.STATE / "plan.json")
+        with mock.patch.object(gate, "verify_current", return_value=plan), \
+                mock.patch.object(gate.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(gate.Refusal, "outside frozen release profile"):
+                gate.dispatch(self.root, work, gate.canonical_script(None))
+        launch.assert_not_called()
+        self.assertFalse(gate.attempt_path(self.root, work, "start").exists())
+
+    def test_diagnostic_fit_cannot_import_canonical_default_duration(self):
+        path = Path(self.temp.name) / "fit.json"
+        put(path, {"schema_version": 1, "phases": {"qwen38-production-default": []}})
+        with mock.patch.dict(os.environ, {"CACHE_RELEASE_FIT_RECORD": str(path)}):
+            with self.assertRaisesRegex(gate.Refusal, "unknown phase"):
+                gate.fit_records("qwen38-gqa-benchmark")
+
+    def test_cli_consumer_returns_diagnostic_bound_ledger(self):
+        with mock.patch.object(gate, "GLOBAL_LOCK", Path(self.temp.name) / "cli.lock"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            status = gate.main(["--profile", "qwen38-gqa-benchmark", "consumer-verify",
+                                str(self.root), str(self.root / "manifest.json")])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue()), self.manifest["phase_ledger"])
 
 
 class ProcessOwnershipTests(unittest.TestCase):
