@@ -89,6 +89,8 @@ exclude = [
     # Python regression modules remain repository CI inputs, not Rust CLI
     # runtime assets. Exclude them to retain registry upload-size headroom.
     "scripts/**/test_*.py",
+    # The real-model drift oracle is repository-only developer evidence.
+    "scripts/fixtures/deepseek4-golden-v1/golden.json",
     # CI/CD workflow definitions are not consumer-facing source.
     ".github/",
     "scripts/ci_*",

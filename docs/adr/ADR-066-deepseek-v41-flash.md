@@ -202,6 +202,41 @@ Repository ownership: hf2q.
 
 Validation: A second capture on the same binary reproduces every hash; independent review.
 
+Reproduction interface: `scripts/fixtures/deepseek4-golden-v1/corpus.json` binds the
+token vectors; its adjacent `golden.json` contains the numerical drift oracle,
+resolved routes, five-run medians, top-k excerpts and host/build identities.
+`scripts/deepseek4_golden.py capture` executes both complete same-binary sweeps;
+`freeze RAW_CAPTURE NEW_JSON` exports only after exhaustive raw replay, and
+`check-golden RAW_CAPTURE GOLDEN_JSON` checks numerical drift, not performance.
+Raw logits, anchor images, transcripts and layer dumps remain local.
+
+The live invariance command takes prebuilt binaries and their exact JSON build
+proofs; `--help` describes the receipt schemas. Each corpus/route runs five
+interleaved A1/A2/B blocks, reversing arm order in alternate blocks. Frozen
+timings never substitute for this same-window comparison:
+
+```bash
+python3 scripts/deepseek4_golden.py invariance \
+  --model "$MODEL" --model-proof "$MODEL_PROOF" \
+  --corpus scripts/fixtures/deepseek4-golden-v1/corpus.json \
+  --output "$WINDOW" --timeout 1800 \
+  --reservation "$RESERVATION" --reservation-session "$VOX_SESSION" \
+  --baseline-binary "$BASELINE_BINARY" --baseline-source "$BASELINE_SOURCE" \
+  --baseline-build-proof "$BASELINE_BUILD_PROOF" \
+  --candidate-binary "$CANDIDATE_BINARY" --candidate-source "$CANDIDATE_SOURCE" \
+  --candidate-build-proof "$CANDIDATE_BUILD_PROOF"
+```
+
+Reservation renewal retains the original agreed claim and authentic linked
+renewals with continuous owner/session/acquisition coverage. Recovery requires
+the original model proof and a stopped controller's successful five-run prefix,
+sealed against retained live-controller/start and post-completion witnesses.
+Recovered observations use explicitly labelled conservative interval bounds,
+never reconstructed per-case timestamps; every missing A/B case still executes.
+Completed invocations are checkpointed before the next starts. Timeouts cover
+each invocation; the reservation and outer supervisor must cover the measured
+whole-window workload rather than impose an unrelated short total deadline.
+
 Predecessors: B4.
 
 Priority: High.
