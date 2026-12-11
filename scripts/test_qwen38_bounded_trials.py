@@ -190,6 +190,40 @@ class BoundedTrials(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_contradictory_retained_json_records_refuse_with_coherent_digests(self):
+        for filename in ("arm.json", "summary.json", "receipt.json"):
+            with self.subTest(filename=filename):
+                shutil.rmtree(self.fixture)
+                shutil.copytree(self.base, self.fixture)
+                retained = self.fixture / "thermal/arms/trial-2-auto"
+                records = {}
+                for name in ("arm.json", "summary.json", "receipt.json"):
+                    records[name] = load(retained / name)
+                def write_records(name):
+                    passing = records[name]
+                    if name == filename:
+                        failing = dict(passing, status="failed")
+                        (retained / name).write_text(
+                            json.dumps(failing) + "\n" + json.dumps(passing) + "\n")
+                        return failing
+                    save(retained / name, passing)
+                    return passing
+                first_arm = write_records("arm.json")
+                records["summary.json"]["arm_sha256"] = sha(retained / "arm.json")
+                first_thermal = write_records("summary.json")
+                records["receipt.json"].update(benchmark=first_arm, thermal=first_thermal)
+                write_records("receipt.json")
+                final_path = self.fixture / "thermal/summary.json"
+                final = load(final_path)
+                binding = final["arm_sources"][1]
+                for name, key in (("arm.json", "arm_sha256"),
+                                  ("summary.json", "thermal_summary_sha256"),
+                                  ("receipt.json", "receipt_sha256")):
+                    binding[key] = sha(retained / name)
+                save(final_path, final)
+                self.refresh_envelope()
+                self.assert_refused(self.verify())
+
     def test_missing_retained_measurement_refuses(self):
         (self.fixture / "thermal/arms/trial-2-auto/measurement.log").unlink()
         self.assert_refused(self.verify())

@@ -40,6 +40,9 @@ qwen38_verify_arm_thermals() {
     arm_metadata="$retained/arm.json"
     arm_receipt="$retained/receipt.json"
     arm_thermal="$retained/summary.json"
+    for artifact in "$arm_metadata" "$arm_receipt" "$arm_thermal"; do
+      jq -se 'length == 1 and (.[0] | type == "object")' "$artifact" >/dev/null
+    done
     arm_sha=$(sha256_file "$arm_metadata")
     receipt_sha=$(sha256_file "$arm_receipt")
     thermal_sha=$(sha256_file "$arm_thermal")
