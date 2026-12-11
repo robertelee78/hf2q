@@ -31,7 +31,9 @@ const SHORT_PROMPT_TOKENS: usize = 552;
 // payload needs 9,716 fewer one-token padding repetitions (28 * 347) while
 // retaining the same 87,972-token target and stable generation boundary.
 const LONG_PADDING_REPETITIONS: usize = 46_406;
-const SHORT_PADDING_REPETITIONS: usize = 496;
+// Production preserves historical thinking wrappers; keep the short lane at
+// 552 tokens by accounting for that policy before adding one-token padding.
+const SHORT_PADDING_REPETITIONS: usize = 492;
 const REQUEST_SHA256: &str = "3558d4f4b251ed833ee7da1b037fa3f241a4309590d45930b525b690f543a31e";
 const RUNTIME_REQUEST_SHA256: &str =
     "303261182d141d2fb8bef2d441e495996f116a8314004ce52737bc9a3034ae28";
@@ -41,7 +43,7 @@ const HISTORICAL_RUNTIME_REQUEST_SHA256: &str =
     "ec53ffc6f71028484dbded593bcdbbbfa905b07a44051c222a44c25d8c9f39e2";
 const TOOLS_SHA256: &str = "586e09658c8d4d69b1ad451c8218199e405eeb72de4e550741730e83ed653766";
 const SHORT_REQUEST_SHA256: &str =
-    "7aeddea35e6363c698ea0bcb4934b9f2cf1e0c48fb2045fa9db3272461e54004";
+    "082e435421bc351f97656a2f75cce936aa3e0f8bbddebcb70b7e1bb0de0c457d";
 const TEMPLATE_SHA256: &str = "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259";
 const SYSTEM_TEXT: &str = "You are exercising a deterministic public Qwen 3.6 serving reliability fixture. Use only the declared fixture tools when a tool is required.";
 const USER_PREFIX: &str =
@@ -291,6 +293,11 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
         .metadata_string("tokenizer.chat_template")
         .expect("canonical GGUF chat template");
     let tools = fixture_tools();
+    let registration = super::registry::find_for("qwen3.6").expect("Qwen registration");
+    // Match the HTTP handler's append-only history policy, not the raw
+    // renderer's default. These canonical requests have no explicit kwargs.
+    let template_kwargs =
+        super::handlers::resolve_api_template_kwargs(Some(&registration), None, None);
 
     let token_count = |repetitions: usize| {
         let request = fixture_request(&fixture_messages(repetitions), &tools);
@@ -300,7 +307,7 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
             &wire.messages,
             wire.tools.as_deref(),
             false,
-            None,
+            template_kwargs.as_ref(),
         )
         .expect("render canonical fixture through production template");
         tokenizer
@@ -332,7 +339,7 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
         &wire.messages,
         wire.tools.as_deref(),
         false,
-        None,
+        template_kwargs.as_ref(),
         true,
     )
     .expect("render full Qwen fixture");
@@ -341,7 +348,7 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
         &wire.messages,
         wire.tools.as_deref(),
         false,
-        None,
+        template_kwargs.as_ref(),
         false,
     )
     .expect("render Qwen fixture without generation cue");
@@ -368,7 +375,7 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
         &runtime_wire.messages,
         runtime_wire.tools.as_deref(),
         false,
-        None,
+        template_kwargs.as_ref(),
     )
     .expect("render canonical runtime fixture");
     let runtime_tokens = tokenizer
@@ -395,7 +402,7 @@ fn public_347_tool_fixture_renders_to_exact_87972_tokens() {
             &wire.messages,
             wire.tools.as_deref(),
             false,
-            None,
+            template_kwargs.as_ref(),
         )
         .expect("render canonical short fixture through production template");
         tokenizer

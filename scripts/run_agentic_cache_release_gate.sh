@@ -605,7 +605,7 @@ HF2Q_QWEN36_WATCHDOG_SHORT_FIXTURE_OUTPUT="$OUT_ROOT/fixtures/public-short.json"
 test "$(sha256_file "$OUT_ROOT/fixtures/public-347.json")" = \
   "3558d4f4b251ed833ee7da1b037fa3f241a4309590d45930b525b690f543a31e"
 test "$(sha256_file "$OUT_ROOT/fixtures/public-short.json")" = \
-  "7aeddea35e6363c698ea0bcb4934b9f2cf1e0c48fb2045fa9db3272461e54004"
+  "082e435421bc351f97656a2f75cce936aa3e0f8bbddebcb70b7e1bb0de0c457d"
 
 }
 set_cooperative_paths() {
