@@ -1207,9 +1207,9 @@ fn plan_native_quant_products(
     } else {
         None
     };
-    let text = crate::convert::cli_driver::plan_standard_text_output_bytes(
+    let text = crate::convert::cli_driver::plan_text_output_bytes(
         prepared.path(),
-        ftype,
+        crate::convert::QuantSelector::Standard(ftype),
         reference,
         prepared.source_bundle_sha256().to_owned(),
         projector.is_some(),

@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 
 use crate::backends::gguf::types::MetaValue;
 use crate::backends::gguf::writer::{GgufWriter, WriterError};
+use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::provenance::tensor_execution::LogicalF32Hasher;
 use crate::quantize::ggml_quants::apex::{ApexError, ApexPolicy};
 use crate::quantize::ggml_quants::quantizer::Quantizer;
@@ -53,6 +54,7 @@ use crate::quantize::ggml_quants::{
     Deepseek4AgenticQ2Policy, GgmlType, GgufFtype, QuantizeError, SourceDtype, TensorRef,
 };
 
+mod deepseek41_profile;
 mod raw_mxfp4;
 pub(crate) use raw_mxfp4::RawMxfp4ExpertEvidence;
 mod engram;
@@ -371,6 +373,7 @@ pub struct ConvertOrchestrator {
     /// `MostlyQ2_K`, so expert down projections receive Q3_K.
     deepseek4_agentic_q2: bool,
     engram_encoding: Option<crate::convert::quant_selector::EngramEncoding>,
+    deepseek41_profile: Option<Deepseek41Profile>,
     metadata: Vec<(String, MetaValue)>,
     /// Populated by `plan_tensors`. Empty before planning, in plan order
     /// during/after planning. Drained slot-by-slot during streaming.
@@ -401,6 +404,7 @@ impl ConvertOrchestrator {
             apex_policy: None,
             deepseek4_agentic_q2: false,
             engram_encoding: None,
+            deepseek41_profile: None,
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
@@ -431,6 +435,7 @@ impl ConvertOrchestrator {
             apex_policy: Some(apex_policy),
             deepseek4_agentic_q2: false,
             engram_encoding: None,
+            deepseek41_profile: None,
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
@@ -454,6 +459,7 @@ impl ConvertOrchestrator {
             apex_policy: None,
             deepseek4_agentic_q2: true,
             engram_encoding: None,
+            deepseek41_profile: None,
             metadata: Vec::new(),
             planned: Vec::new(),
             imatrix: None,
@@ -484,6 +490,11 @@ impl ConvertOrchestrator {
         encoding: crate::convert::quant_selector::EngramEncoding,
     ) -> Self {
         self.engram_encoding = Some(encoding);
+        self
+    }
+
+    pub(super) fn with_deepseek41_profile(mut self, profile: Deepseek41Profile) -> Self {
+        self.deepseek41_profile = Some(profile);
         self
     }
 
@@ -647,7 +658,9 @@ impl ConvertOrchestrator {
                     e.name, e.source_dtype
                 )));
             }
-            let ggml_type = if self.arch == ArchName::Deepseek41
+            let ggml_type = if let Some(profile) = self.deepseek41_profile {
+                profile.storage(e, n_per_row)?
+            } else if self.arch == ArchName::Deepseek41
                 && e.name == "per_layer_token_embd.weight"
                 && self.engram_encoding.is_some()
             {
@@ -752,7 +765,7 @@ impl ConvertOrchestrator {
                 raw_mxfp4: ggml_type == GgmlType::MXFP4,
             });
         }
-        if self.engram_encoding.is_some()
+        if (self.engram_encoding.is_some() || self.deepseek41_profile.is_some())
             && !entries.iter().any(|entry| entry.name == "per_layer_token_embd.weight")
         {
             return Err(crate::convert::source_reader::SourceError::InvalidDeepseek41(

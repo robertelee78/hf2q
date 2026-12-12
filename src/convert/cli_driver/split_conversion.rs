@@ -248,6 +248,11 @@ impl SplitContext {
                 "native complete set architecture, generation or member count mismatch",
             ));
         }
+        if matches!(args.selector, QuantSelector::Deepseek41Mxfp4(_)) {
+            use crate::inference::models::deepseek4::{weights, Deepseek4Model};
+            let config = Deepseek4Model::load_config_only(&native).map_err(error)?;
+            weights::validate_tensor_catalog(&native, &config).map_err(error)?;
+        }
         let embedding_length = native
             .metadata_u32("deepseek41.embedding_length")
             .filter(|value| *value > 0)

@@ -287,9 +287,11 @@ Reserved names surface as typed errors with actionable hints:
 Experimental DeepSeek-V4.1 conversion requires `HF2Q_UNSAFE_EXPERIMENTS=1`.
 `--quant mxfp4_moe-engram-{q8_0,q6_k,q5_k,mxfp8}` explicitly selects
 Engram storage while preserving original MXFP4 routed experts; bare
-`mxfp4_moe` keeps Q8_0 Engram. These are not whole-model lossless profiles:
-the separately qualified `deepseek41-mxfp4-lossless` profile requires MXFP8
-and preservation of the remaining checkpoint tensors too.
+`mxfp4_moe` keeps Q8_0 Engram. These are not whole-model lossless profiles.
+Use `--quant deepseek41-mxfp4-lossless` to preserve original packed MXFP4
+experts, original MXFP8 Engram and decoded BF16/F32 values elsewhere.
+Missing packed experts or scaled FP8 tables fail conversion. This selects
+artifact storage only, not a runtime head conversion or serving mode.
 Metadata and conversion receipts name the selected encoding/profile.
 MXFP8 Engram preserves the original E4M3 codes and per-32 E8M0 scales in
 the Unsloth fork's 33-byte type-43 blocks, marked

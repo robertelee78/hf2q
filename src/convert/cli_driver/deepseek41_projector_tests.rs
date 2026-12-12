@@ -151,7 +151,10 @@ fn pattern(dtype: &str, up: bool) -> Vec<u8> {
 }
 
 fn output_pattern(input: &Input, output_type: NativeType, up: bool) -> Vec<u8> {
-    let bytes = pattern(input.dtype, up);
+    stored_values(input, output_type, pattern(input.dtype, up))
+}
+
+fn stored_values(input: &Input, output_type: NativeType, bytes: Vec<u8>) -> Vec<u8> {
     if output_type != NativeType::F32 || input.dtype == "F32" {
         return bytes;
     }
@@ -169,7 +172,26 @@ fn output_pattern(input: &Input, output_type: NativeType, up: bool) -> Vec<u8> {
         .collect()
 }
 
+// Source name, safetensors dtype, outer-first shape and one repeated element.
+type TextInput = (String, &'static str, Vec<usize>, &'static [u8]);
+
 fn write_source(dir: &Path, value: &Value, inputs: &[Input], text: bool) {
+    if !text {
+        return write_checkpoint(dir, value, inputs, &[]);
+    }
+    write_checkpoint(
+        dir,
+        value,
+        inputs,
+        &[
+            ("embed.weight".into(), "F32", vec![8, 5120], &[0; 4]),
+            ("head.weight".into(), "F32", vec![8, 5120], &[0; 4]),
+            ("norm.weight".into(), "F32", vec![5120], &[0; 4]),
+        ],
+    );
+}
+
+fn write_checkpoint(dir: &Path, value: &Value, inputs: &[Input], text: &[TextInput]) {
     let mut header = serde_json::Map::new();
     let mut positions = Vec::new();
     let mut offset = 0u64;
@@ -182,19 +204,14 @@ fn write_source(dir: &Path, value: &Value, inputs: &[Input], text: bool) {
         positions.push((offset, bytes, ordinal));
         offset += bytes;
     }
-    if text {
-        for (name, shape) in [
-            ("embed.weight", vec![8, 5120]),
-            ("head.weight", vec![8, 5120]),
-            ("norm.weight", vec![5120]),
-        ] {
-            let bytes = (shape.iter().product::<usize>() * 4) as u64;
-            header.insert(
-                name.into(),
-                json!({"dtype":"F32","shape":shape,"data_offsets":[offset,offset+bytes]}),
-            );
-            offset += bytes;
-        }
+    let text_start = offset;
+    for (name, dtype, shape, element) in text {
+        let bytes = (shape.iter().product::<usize>() * element.len()) as u64;
+        header.insert(
+            name.clone(),
+            json!({"dtype":dtype,"shape":shape,"data_offsets":[offset,offset+bytes]}),
+        );
+        offset += bytes;
     }
     let mut header = serde_json::to_vec(&header).unwrap();
     while header.len() % 8 != 0 {
@@ -206,6 +223,17 @@ fn write_source(dir: &Path, value: &Value, inputs: &[Input], text: bool) {
     file.write_all(&header).unwrap();
     let start = 8 + header.len() as u64;
     file.set_len(start + offset).unwrap();
+    let mut position = start + text_start;
+    for (_, _, shape, element) in text {
+        let count = shape.iter().product::<usize>();
+        let chunk = element.repeat(count.min(CHUNK_BYTES / element.len()));
+        let bytes = count * element.len();
+        for offset in (0..bytes).step_by(chunk.len()) {
+            let n = chunk.len().min(bytes - offset);
+            file.write_all_at(&chunk[..n], position).unwrap();
+            position += n as u64;
+        }
+    }
     for (offset, len, ordinal) in positions {
         let input = &inputs[ordinal];
         let bytes = pattern(input.dtype, false);
@@ -397,6 +425,8 @@ fn assert_values(output: &Path, inputs: &[Input], dense: &str) {
         assert_eq!(info.ggml_type, expected_type);
     }
     let file = File::open(output).unwrap();
+    let mut actual = vec![0; CHUNK_BYTES];
+    let mut expected = vec![0; CHUNK_BYTES];
     for (ordinal, input) in inputs.iter().enumerate() {
         for (half, suffix) in input.outputs.iter().enumerate() {
             let output_name = if let Some(rest) = input.name.strip_prefix("vision.blocks.") {
@@ -405,63 +435,43 @@ fn assert_values(output: &Path, inputs: &[Input], dense: &str) {
                 suffix.to_string()
             };
             let info = gguf.tensor_info(&output_name).unwrap();
-            let expected = output_pattern(input, info.ggml_type, half == 1);
-            let mut actual = vec![0; expected.len()];
-            file.read_exact_at(&mut actual, gguf.tensor_data_offset() + info.offset)
-                .unwrap();
-            assert_eq!(actual, expected, "{output_name} decoded-source prefix");
+            let prefix = output_pattern(input, info.ggml_type, half == 1);
             let source_marker = ordinal * 2
                 + if input.outputs.len() == 2 && half == 0 {
                     0
                 } else {
                     1
                 };
-            let stored_marker = marker(input.dtype, source_marker);
-            let expected_marker = if info.ggml_type == NativeType::F32 && input.dtype != "F32" {
-                let bits = u16::from_le_bytes(stored_marker.try_into().unwrap());
-                let value = if input.dtype == "BF16" {
-                    half::bf16::from_bits(bits).to_f32()
-                } else {
-                    half::f16::from_bits(bits).to_f32()
-                };
-                value.to_le_bytes().to_vec()
-            } else {
-                stored_marker
-            };
-            let mut actual = vec![0; expected_marker.len()];
-            let offset = gguf.tensor_data_offset() + info.offset + info.byte_len as u64
-                - actual.len() as u64;
-            file.read_exact_at(&mut actual, offset).unwrap();
-            assert_eq!(
-                actual, expected_marker,
-                "{output_name} exact end/layer marker"
-            );
+            let end = stored_values(input, info.ggml_type, marker(input.dtype, source_marker));
             let source_part_bytes =
                 input.shape.iter().product::<usize>() * width(input.dtype) / input.outputs.len();
-            if source_part_bytes > CHUNK_BYTES + width(input.dtype) {
-                let marker = marker(input.dtype, ordinal * 2 + half + 1024);
-                let expected = if info.ggml_type == NativeType::F32 && input.dtype != "F32" {
-                    let bits = u16::from_le_bytes(marker.try_into().unwrap());
-                    let value = if input.dtype == "BF16" {
-                        half::bf16::from_bits(bits).to_f32()
-                    } else {
-                        half::f16::from_bits(bits).to_f32()
-                    };
-                    value.to_le_bytes().to_vec()
-                } else {
-                    marker
-                };
-                let stored_width = if info.ggml_type == NativeType::F32 {
-                    4
-                } else {
-                    2
-                };
-                let offset = gguf.tensor_data_offset()
-                    + info.offset
-                    + (CHUNK_BYTES / width(input.dtype) * stored_width) as u64;
-                let mut actual = vec![0; expected.len()];
-                file.read_exact_at(&mut actual, offset).unwrap();
-                assert_eq!(actual, expected, "{output_name} source chunk progression");
+            let middle = stored_values(
+                input,
+                info.ggml_type,
+                marker(input.dtype, ordinal * 2 + half + 1024),
+            );
+            let boundary = CHUNK_BYTES / width(input.dtype) * middle.len();
+            // Compare every element, including the sparse zero runs. Exact
+            // wire bytes plus the frozen native types also preserve -0.
+            let start = gguf.tensor_data_offset() + info.offset;
+            for offset in (0..info.byte_len).step_by(CHUNK_BYTES) {
+                let n = CHUNK_BYTES.min(info.byte_len - offset);
+                expected[..n].fill(0);
+                if offset == 0 {
+                    expected[..prefix.len()].copy_from_slice(&prefix);
+                }
+                if source_part_bytes > CHUNK_BYTES + width(input.dtype) && offset == boundary {
+                    expected[..middle.len()].copy_from_slice(&middle);
+                }
+                if offset + n == info.byte_len {
+                    expected[n - end.len()..n].copy_from_slice(&end);
+                }
+                file.read_exact_at(&mut actual[..n], start + offset as u64)
+                    .unwrap();
+                assert!(
+                    actual[..n] == expected[..n],
+                    "{output_name} source values at byte offset {offset}"
+                );
             }
         }
     }
@@ -488,32 +498,23 @@ fn assert_values(output: &Path, inputs: &[Input], dense: &str) {
             .collect::<Vec<_>>()
     );
     assert!(decoded[4].is_finite() && decoded[4] > 65504.0);
+    if dense == "BF16" {
+        let matrix = gguf.read_tensor_f32_host("v.blk.0.attn_out.weight").unwrap();
+        for (&v, bits) in matrix.iter().zip(BF16_BITS) {
+            assert_eq!(v.to_bits(), (bits as u32) << 16);
+        }
+    }
 }
 
-#[test]
-fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity_and_no_clobber() {
-    assert_eq!(std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref(), Ok("1"));
-    let source = tempfile::tempdir().unwrap();
-    let dest = tempfile::tempdir().unwrap();
-    let inputs = official_inputs("BF16");
-    write_source(source.path(), &config(), &inputs, true);
-    tokenizer(source.path());
-    let output = dest.path().join("model.hf2q.json");
-    let args = args(
-        source.path(),
-        &output,
-        ConvertMode::Paired {
-            projector_output: None,
-        },
-    );
-    run_convert(args.clone()).unwrap();
-    let snapshot = resolve_split_bundle(&output).unwrap().unwrap();
+fn assert_paired_output(args: &ConvertArgs, inputs: &[Input]) -> ResolvedSplitBundle {
+    let output = &args.output;
+    let snapshot = resolve_split_bundle(output).unwrap().unwrap();
     let projector = snapshot.projector_path().unwrap();
     assert_eq!(projector, snapshot.generation_dir().join("mmproj.gguf"));
     assert_eq!(inputs.len(), 266);
     assert_eq!(inputs.iter().map(|input| input.outputs.len()).sum::<usize>(), 298);
-    assert_values(projector, &inputs, "BF16");
-    let text = GgufFile::open(snapshot.first_shard_path()).unwrap();
+    assert_values(projector, inputs, "BF16");
+    let text = crate::inference::gguf_storage::open(output).unwrap();
     assert_eq!(text.shard_count(), snapshot.manifest().text.shards.len());
     assert!(text.shard_count() > 1);
     let mut first_tensor_count = [0; 8];
@@ -535,7 +536,7 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
     }
     let projected = GgufFile::open(projector).unwrap();
     catalog::validate_text_pair(&text, &projected).unwrap();
-    let original = HfModelSource::open_projector(source.path()).unwrap();
+    let original = HfModelSource::open_projector(&args.hf_dir).unwrap();
     for (source_name, stored_name) in [
         ("vision.norm.weight", "v.post_ln.weight"),
         ("image_start", "v.token_embd.img_start"),
@@ -580,13 +581,176 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
         text.metadata_string(KEY_SOURCE_SHA256),
         projected.metadata_string(KEY_SOURCE_SHA256)
     );
-    let receipt = assert_manifest_receipt(&output, &snapshot);
+    let receipt = assert_manifest_receipt(output, &snapshot);
     assert_eq!(
         text.metadata_string(KEY_SOURCE_SHA256),
         Some(receipt.source.as_remote().unwrap().bundle_sha256.as_str())
     );
     assert_eq!(receipt.quant_selector, args.selector.receipt_name());
     assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
+    snapshot
+}
+
+// Keep V1a's 5120-wide interface, but use just one gated and one projection
+// layer. Both publish KV and indices; only layer 1 owns candidates and Engram.
+fn write_paired_profile_source(dir: &Path, inputs: &[Input]) {
+    let mut value = config();
+    let text = &mut value["text_config"];
+    text["num_hidden_layers"] = json!(2);
+    text["compress_ratios"] = json!([2, 1, 0, 0, 0]);
+    text["kv_source_layer_ids"] = json!([0, 1]);
+    text["index_source_layer_ids"] = json!([0, 1]);
+    text["candidate_source_layer_id"] = json!(1);
+    text["candidate_topk_blocks"] = json!(1);
+    text["candidate_block_size"] = json!(2);
+    text["num_attention_heads"] = json!(2);
+    text["head_dim"] = json!(32);
+    text["qk_rope_head_dim"] = json!(8);
+    text["q_lora_rank"] = json!(32);
+    text["o_lora_rank"] = json!(32);
+    text["o_groups"] = json!(2);
+    text["index_n_heads"] = json!(2);
+    text["index_head_dim"] = json!(32);
+    text["index_topk"] = json!(4);
+    text["n_routed_experts"] = json!(2);
+    text["num_experts_per_tok"] = json!(1);
+    text["moe_intermediate_size"] = json!(32);
+    text["engram_layer_ids"] = json!([1]);
+    text["engram_num_embeddings"] = json!([3]);
+    text["engram_max_ngram_size"] = json!(2);
+    text["engram_vocab_size"] = json!(3);
+    text["engram_n_heads"] = json!(1);
+    text["engram_head_dim"] = json!(32);
+    text["engram_compressed_vocab_size"] = json!(6);
+    const ONE: &[u8] = &0x3f80_u16.to_le_bytes();
+    let mut tensors: Vec<TextInput> = vec![
+        ("embed.weight".into(), "BF16", vec![8, 5120], ONE),
+        ("head.weight".into(), "BF16", vec![8, 5120], ONE),
+        ("norm.weight".into(), "BF16", vec![5120], ONE),
+        ("layers.0.attn.compressor.wgate.weight".into(), "BF16", vec![32, 5120], ONE),
+        ("layers.1.engram.embed.weight".into(), "F8_E4M3", vec![3, 32], &[0x38]),
+        ("layers.1.engram.embed.scale".into(), "F8_E8M0", vec![3, 1], &[127]),
+        ("layers.1.engram.wkv.weight".into(), "BF16", vec![5 * 5120, 32], ONE),
+        // Two distinct BF16 factors: 1.0078125 * -1.0078125 is exact
+        // in F32 but not BF16. The catalog contains only their product.
+        ("layers.1.engram.q_weight".into(), "BF16", vec![4, 5120], &[0x81, 0x3f]),
+        ("layers.1.engram.k_weight".into(), "BF16", vec![4, 5120], &[0x81, 0xbf]),
+    ];
+    for layer in 0..2 {
+        for (suffix, shape) in [
+            ("hc_attn_fn", vec![24, 4 * 5120]),
+            ("hc_attn_base", vec![24]),
+            ("hc_attn_scale", vec![3]),
+            ("hc_ffn_fn", vec![24, 4 * 5120]),
+            ("hc_ffn_base", vec![24]),
+            ("hc_ffn_scale", vec![3]),
+            ("attn.attn_sink", vec![2]),
+            ("attn.wq_a.weight", vec![32, 5120]),
+            ("attn.q_norm.weight", vec![32]),
+            ("attn.wq_b.weight", vec![64, 32]),
+            ("attn.wkv.weight", vec![32, 5120]),
+            ("attn.kv_norm.weight", vec![32]),
+            ("attn.wo_a.weight", vec![64, 32]),
+            ("attn.wo_b.weight", vec![5120, 64]),
+            ("attn.compressor.wkv.weight", vec![32, 5120]),
+            ("attn.compressor.norm.weight", vec![32]),
+            ("attn.indexer.wk.weight", vec![32, 32]),
+            ("attn.indexer.k_norm.weight", vec![32]),
+            ("attn.indexer.wq_b.weight", vec![64, 32]),
+            ("attn.indexer.weights_proj.weight", vec![2, 5120]),
+            ("attn_norm.weight", vec![5120]),
+            ("ffn_norm.weight", vec![5120]),
+            ("ffn.gate.weight", vec![2, 5120]),
+            ("ffn.gate.bias", vec![2]),
+            ("ffn.gate.bias_vl", vec![2]),
+        ] {
+            tensors.push((format!("layers.{layer}.{suffix}"), "BF16", shape, ONE));
+        }
+        for (role, rows, cols) in [("w1", 32, 5120), ("w2", 5120, 32), ("w3", 32, 5120)] {
+            tensors.push((
+                format!("layers.{layer}.ffn.shared_experts.{role}.weight"),
+                "BF16",
+                vec![rows, cols],
+                ONE,
+            ));
+            for expert in 0..2 {
+                let base = format!("layers.{layer}.ffn.experts.{expert}.{role}");
+                tensors.push((format!("{base}.weight"), "I8", vec![rows, cols / 2], &[0x21]));
+                tensors.push((format!("{base}.scale"), "U8", vec![rows, cols / 32], &[127]));
+            }
+        }
+    }
+    write_checkpoint(dir, &value, inputs, &tensors);
+    tokenizer(dir);
+}
+
+#[test]
+fn deepseek41_mxfp4_profiles_pair_native_projector_with_exact_source_values() {
+    use crate::inference::models::deepseek4::{weights, Deepseek4Model};
+
+    let source = tempfile::tempdir().unwrap();
+    let inputs = official_inputs("BF16");
+    write_paired_profile_source(source.path(), &inputs);
+    for (profile, table_type) in [
+        ("deepseek41-mxfp4-lossless", NativeType::MXFP8),
+        ("deepseek41-mxfp4", NativeType::Q8_0),
+    ] {
+        let dest = tempfile::tempdir().unwrap();
+        let mut a = args(
+            source.path(),
+            &dest.path().join("model.hf2q.json"),
+            ConvertMode::Paired {
+                projector_output: None,
+            },
+        );
+        a.selector = QuantSelector::from_name(profile).unwrap();
+        let reference = crate::input::hf_reference::HfModelReference::parse(
+            "fixture/deepseek41-vision", None,
+        ).unwrap().resolve(&"a".repeat(40)).unwrap();
+        let planned = crate::plan_remote_native_product_bytes(
+            source.path(), &a.selector, reference, &"b".repeat(64), true, false, false,
+        ).unwrap().unwrap();
+        run_convert(a.clone()).unwrap();
+        let snapshot = assert_paired_output(&a, &inputs);
+        let manifest = snapshot.manifest();
+        let text_bytes: u64 = manifest.text.shards.iter().map(|file| file.bytes).sum();
+        assert_eq!(planned, text_bytes + manifest.companions[0].file.bytes);
+        assert_eq!(snapshot.manifest().profile, profile);
+        let target = crate::inference::gguf_storage::open(&a.output).unwrap();
+        let config = Deepseek4Model::load_config_only(&target).unwrap();
+        weights::validate_tensor_catalog(&target, &config).unwrap();
+        let gate = target.read_tensor_f32_host("blk.1.engram_gate.weight").unwrap();
+        assert!(gate.iter().all(|&v| v == -16641.0 / 16384.0));
+        assert_eq!(target.metadata_string("hf2q.quantization.profile"), Some(profile));
+        assert_eq!(
+            target.tensor_info("per_layer_token_embd.weight").unwrap().ggml_type,
+            table_type
+        );
+        assert_eq!(
+            target.tensor_info("blk.1.ffn_gate_exps.weight").unwrap().ggml_type,
+            NativeType::MXFP4
+        );
+    }
+}
+
+#[test]
+fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity_and_no_clobber() {
+    assert_eq!(std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref(), Ok("1"));
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let inputs = official_inputs("BF16");
+    write_source(source.path(), &config(), &inputs, true);
+    tokenizer(source.path());
+    let output = dest.path().join("model.hf2q.json");
+    let args = args(
+        source.path(),
+        &output,
+        ConvertMode::Paired {
+            projector_output: None,
+        },
+    );
+    run_convert(args.clone()).unwrap();
+    let snapshot = assert_paired_output(&args, &inputs);
     let descriptor = fs::read(&output).unwrap();
     let files = committed_files(&snapshot);
     let mut no_clobber = args.clone();

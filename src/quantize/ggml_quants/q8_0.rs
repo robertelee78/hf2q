@@ -16,6 +16,7 @@
 //! imatrix-adaptive variant. The `noim` and `im` fixtures are
 //! byte-identical (verified at fixture-generation time).
 
+use super::error::QuantizeError;
 use half::f16;
 use rayon::prelude::*;
 
@@ -28,7 +29,11 @@ pub const BLOCK_BYTES: usize = 2 + QK8_0; // 34
 /// be a multiple of `QK8_0`. The `imatrix` argument is accepted for
 /// API symmetry with other types but is ignored per
 /// `ggml-quants.c:2220` (`(void)quant_weights`).
-pub fn quantize(src: &[f32], n_per_row: usize, _imatrix: Option<&[f32]>) -> Vec<u8> {
+pub fn quantize(
+    src: &[f32],
+    n_per_row: usize,
+    _imatrix: Option<&[f32]>,
+) -> Result<Vec<u8>, QuantizeError> {
     assert!(
         n_per_row % QK8_0 == 0,
         "n_per_row {} not multiple of QK8_0 {}",
@@ -49,7 +54,7 @@ pub fn quantize(src: &[f32], n_per_row: usize, _imatrix: Option<&[f32]>) -> Vec<
     let mut out = vec![0u8; total_blocks * BLOCK_BYTES];
     out.par_chunks_exact_mut(BLOCK_BYTES)
         .enumerate()
-        .for_each(|(block_idx, dst)| {
+        .try_for_each(|(block_idx, dst)| {
             let block = &src[block_idx * QK8_0..(block_idx + 1) * QK8_0];
 
             let mut amax = 0.0f32;
@@ -64,15 +69,19 @@ pub fn quantize(src: &[f32], n_per_row: usize, _imatrix: Option<&[f32]>) -> Vec<
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
 
             let d_f16 = f16::from_f32(d);
+            if !d_f16.is_finite() {
+                return Err(QuantizeError::NonFiniteQ8Scale { block: block_idx });
+            }
             dst[0..2].copy_from_slice(&d_f16.to_le_bytes());
 
             for (i, &v) in block.iter().enumerate() {
                 let q = (v * id).round() as i8;
                 dst[2 + i] = q as u8;
             }
-        });
+            Ok(())
+        })?;
 
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -111,7 +120,7 @@ mod tests {
     fn byte_cmp_noim() {
         let input = read_f32s("q8_0_64_noim_input.bin");
         let expected = read_bytes("q8_0_64_noim_expected.bin");
-        let got = quantize(&input, 64, None);
+        let got = quantize(&input, 64, None).unwrap();
         assert_eq!(got.len(), expected.len(), "Q8_0 noim length mismatch");
         assert_eq!(got, expected, "Q8_0 noim byte-cmp failed");
     }
@@ -121,7 +130,7 @@ mod tests {
         let input = read_f32s("q8_0_64_im_input.bin");
         let expected = read_bytes("q8_0_64_im_expected.bin");
         let imatrix = vec![1.0f32; 64];
-        let got = quantize(&input, 64, Some(&imatrix));
+        let got = quantize(&input, 64, Some(&imatrix)).unwrap();
         assert_eq!(
             got, expected,
             "Q8_0 im byte-cmp failed (Q8_0 must ignore imatrix per ggml-quants.c:2220)"

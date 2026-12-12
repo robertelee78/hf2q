@@ -77,7 +77,7 @@ impl Quantizer for GgmlQuantizer {
             GgmlType::Q4_1 => super::q4_1::quantize(src, n_per_row, imatrix),
             GgmlType::Q5_0 => super::q5_0::quantize(src, n_per_row, imatrix),
             GgmlType::Q5_1 => super::q5_1::quantize(src, n_per_row, imatrix),
-            GgmlType::Q8_0 => super::q8_0::quantize(src, n_per_row, imatrix),
+            GgmlType::Q8_0 => super::q8_0::quantize(src, n_per_row, imatrix)?,
             GgmlType::IQ4_NL => super::iq4_nl::quantize(src, n_per_row, imatrix),
             GgmlType::IQ4_XS => super::iq4_xs::quantize(src, n_per_row, imatrix),
             GgmlType::IQ2_XXS
