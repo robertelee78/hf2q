@@ -12230,7 +12230,7 @@ fn validate_serial_prefill_family(family: &str, prompt_tokens: usize) -> Result<
     let limit = match family {
         "Gemma4" => GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize,
         "Qwen35" | "Qwen3VL" => QWEN35_SLOT_PREFILL_CHUNK_TOKENS as usize,
-        "DeepSeek4" => return Ok(()),
+        "DeepSeek4" | "DeepSeek4.1" => return Ok(()),
         other => anyhow::bail!("unsupported SerialFifo model family {other}"),
     };
     // ADR-062 D2: the D0 `serial_prompt_limit` sentinel is absorbed into
@@ -48186,8 +48186,10 @@ mod qwen35_bounded_prefill_watchdog_tests {
             assert!(error.starts_with(SERIAL_PROMPT_LIMIT_SENTINEL), "{error}");
             assert!(error.contains("inflight-batched"), "{error}");
         }
-        validate_serial_prefill_family("DeepSeek4", usize::MAX)
-            .expect("DeepSeek has inner resumable transaction leases");
+        for family in ["DeepSeek4", "DeepSeek4.1"] {
+            validate_serial_prefill_family(family, usize::MAX)
+                .expect("DeepSeek has inner resumable transaction leases");
+        }
     }
 
     #[test]
