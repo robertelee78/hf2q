@@ -1,10 +1,8 @@
 //! Metadata-only GGUF patching utilities.
 //!
-//! This module intentionally re-emits an existing GGUF from its parsed header
-//! and raw tensor payloads. It does not route through `GgufBackend::write`
-//! because that writer starts from `QuantizedModel` and may rename, synthesize,
-//! or repack tensors. The contract here is narrower: preserve every original
-//! tensor byte and append one metadata KV when the file has a known arch.
+//! Append one metadata KV without repacking tensors. Preserve the original
+//! directory and the entire physical data region, including gaps and final
+//! padding: some GGUF encodings are distinguished by their physical extents.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -91,21 +89,11 @@ enum MetadataValue {
     Float64(f64),
 }
 
-#[derive(Debug, Clone)]
-struct TensorInfoRaw {
-    name: String,
-    dims: Vec<u64>,
-    ggml_type: u32,
-    old_offset: u64,
-    new_offset: u64,
-    byte_len: u64,
-}
-
 #[derive(Debug)]
 struct ParsedGguf {
     metadata: Vec<MetadataKv>,
-    tensors: Vec<TensorInfoRaw>,
-    tensor_data_offset: u64,
+    tensor_count: usize,
+    directory: std::ops::Range<u64>,
     alignment: u64,
 }
 
@@ -149,13 +137,13 @@ pub fn patch_chat_template_from_arch(opts: GgufPatchOptions) -> Result<PatchOutc
             arch = %arch,
             input = %opts.input.display(),
             template_len = template.len(),
-            tensors = parsed.tensors.len(),
+            tensors = parsed.tensor_count,
             "GGUF patch dry-run: would inject tokenizer.chat_template"
         );
         return Ok(PatchOutcome::DryRunWouldPatch {
             arch,
             template_len: template.len(),
-            tensors: parsed.tensors.len(),
+            tensors: parsed.tensor_count,
         });
     }
 
@@ -172,35 +160,19 @@ pub fn patch_chat_template_from_arch(opts: GgufPatchOptions) -> Result<PatchOutc
         }
     }
 
-    let write_path = if opts.in_place {
-        let file_name = output
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("input.gguf");
-        output.with_file_name(format!(".{file_name}.hf2q-gguf-patch.tmp"))
-    } else {
-        output.clone()
-    };
-
-    write_patched_gguf(&reader_view, &write_path, &mut parsed)
-        .with_context(|| format!("write patched GGUF {}", write_path.display()))?;
-
-    if opts.in_place {
-        fs::rename(&write_path, &output).with_context(|| {
-            format!(
-                "replace {} with patched temporary {}",
-                output.display(),
-                write_path.display()
-            )
-        })?;
-    }
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    write_patched_gguf(&reader_view, tmp.as_file_mut(), &parsed)
+        .with_context(|| format!("write patched GGUF {}", output.display()))?;
+    tmp.persist(&output)
+        .with_context(|| format!("publish patched GGUF {}", output.display()))?;
 
     info!(
         arch = %arch,
         input = %opts.input.display(),
         output = %output.display(),
         template_len = template.len(),
-        tensors = parsed.tensors.len(),
+        tensors = parsed.tensor_count,
         "GGUF patch: injected tokenizer.chat_template"
     );
 
@@ -208,7 +180,7 @@ pub fn patch_chat_template_from_arch(opts: GgufPatchOptions) -> Result<PatchOutc
         output,
         arch,
         template_len: template.len(),
-        tensors: parsed.tensors.len(),
+        tensors: parsed.tensor_count,
     })
 }
 
@@ -268,39 +240,22 @@ fn parse_gguf(reader: &GgufFile) -> Result<ParsedGguf> {
         bail!("invalid GGUF alignment {alignment}; expected a non-zero power of two");
     }
 
-    let mut tensors = Vec::with_capacity(tensor_count);
+    let directory_start = r.stream_position()?;
     for _ in 0..tensor_count {
         let name = read_gguf_string(&mut r)?;
         let n_dims = read_u32(&mut r)? as usize;
         if n_dims > 8 {
             bail!("tensor '{name}' has {n_dims} dimensions; max supported is 8");
         }
-        let mut dims = Vec::with_capacity(n_dims);
-        for _ in 0..n_dims {
-            dims.push(read_u64(&mut r)?);
-        }
-        let ggml_type = read_u32(&mut r)?;
-        let old_offset = read_u64(&mut r)?;
-        // Preserve the wire directory, but use the native reader's validated
-        // payload extent rather than maintaining a second GGML type table.
-        let byte_len = reader.tensor_source(&name)?.tensor_info().byte_len as u64;
-        tensors.push(TensorInfoRaw {
-            name,
-            dims,
-            ggml_type,
-            old_offset,
-            new_offset: 0,
-            byte_len,
-        });
+        // Dimensions, type and relative offset are opaque to a metadata edit.
+        r.seek_relative((8 * n_dims + 4 + 8) as i64)?;
     }
-
-    let tensor_info_end = r.stream_position().context("read tensor info position")?;
-    let tensor_data_offset = align_up(tensor_info_end, alignment);
+    let directory_end = r.stream_position()?;
 
     Ok(ParsedGguf {
         metadata,
-        tensors,
-        tensor_data_offset,
+        tensor_count,
+        directory: directory_start..directory_end,
         alignment,
     })
 }
@@ -319,16 +274,14 @@ fn metadata_as_u64(value: &MetadataValue) -> Option<u64> {
     }
 }
 
-fn write_patched_gguf(input: &GgufFile, output: &Path, parsed: &mut ParsedGguf) -> Result<()> {
-    let input_file = input.try_clone_shard_file(0)?;
-    let mut input_reader = BufReader::new(input_file);
-    let output_file =
-        File::create(output).with_context(|| format!("create output {}", output.display()))?;
-    let mut w = BufWriter::new(output_file);
+fn write_patched_gguf(input: &GgufFile, output: &mut File, parsed: &ParsedGguf) -> Result<()> {
+    let shard = input.shard_info(0).context("missing GGUF input shard")?;
+    let mut input_file = input.try_clone_shard_file(0)?;
+    let mut w = BufWriter::new(output);
 
     w.write_all(&GGUF_MAGIC.to_le_bytes())?;
     w.write_all(&GGUF_VERSION.to_le_bytes())?;
-    w.write_all(&(parsed.tensors.len() as u64).to_le_bytes())?;
+    w.write_all(&(parsed.tensor_count as u64).to_le_bytes())?;
     w.write_all(&(parsed.metadata.len() as u64).to_le_bytes())?;
 
     for kv in &parsed.metadata {
@@ -336,72 +289,22 @@ fn write_patched_gguf(input: &GgufFile, output: &Path, parsed: &mut ParsedGguf) 
         write_metadata_value(&mut w, &kv.value)?;
     }
 
-    let mut next_offset = 0u64;
-    for tensor in &mut parsed.tensors {
-        next_offset = align_up(next_offset, parsed.alignment);
-        tensor.new_offset = next_offset;
-        next_offset = next_offset
-            .checked_add(tensor.byte_len)
-            .ok_or_else(|| anyhow!("tensor data offsets overflow u64"))?;
-
-        write_gguf_string(&mut w, &tensor.name)?;
-        w.write_all(&(tensor.dims.len() as u32).to_le_bytes())?;
-        for dim in &tensor.dims {
-            w.write_all(&dim.to_le_bytes())?;
-        }
-        w.write_all(&tensor.ggml_type.to_le_bytes())?;
-        w.write_all(&tensor.new_offset.to_le_bytes())?;
-    }
+    copy_region(&mut input_file, &mut w, parsed.directory.clone())?;
 
     let header_end = w.stream_position()?;
     let new_data_start = align_up(header_end, parsed.alignment);
     write_zero_padding(&mut w, new_data_start - header_end)?;
 
-    let mut buffer = vec![0u8; 1024 * 1024];
-    for tensor in &parsed.tensors {
-        let current = w.stream_position()?;
-        let target = new_data_start + tensor.new_offset;
-        if current > target {
-            bail!(
-                "writer passed tensor '{}' target offset: current={}, target={}",
-                tensor.name,
-                current,
-                target
-            );
-        }
-        write_zero_padding(&mut w, target - current)?;
-
-        let old_abs = parsed.tensor_data_offset + tensor.old_offset;
-        input_reader
-            .seek(SeekFrom::Start(old_abs))
-            .with_context(|| format!("seek input tensor '{}'", tensor.name))?;
-        copy_exact_bytes(
-            &mut input_reader,
-            &mut w,
-            tensor.byte_len,
-            &mut buffer,
-            &tensor.name,
-        )?;
-    }
-
+    copy_region(&mut input_file, &mut w, shard.tensor_data_offset..shard.file_len)?;
     w.flush()?;
     Ok(())
 }
 
-fn copy_exact_bytes<R: Read, W: Write>(
-    r: &mut R,
-    w: &mut W,
-    mut len: u64,
-    buffer: &mut [u8],
-    tensor_name: &str,
-) -> Result<()> {
-    while len > 0 {
-        let chunk = len.min(buffer.len() as u64) as usize;
-        r.read_exact(&mut buffer[..chunk])
-            .with_context(|| format!("read tensor '{tensor_name}' bytes"))?;
-        w.write_all(&buffer[..chunk])
-            .with_context(|| format!("write tensor '{tensor_name}' bytes"))?;
-        len -= chunk as u64;
+fn copy_region(input: &mut File, output: &mut impl Write, region: std::ops::Range<u64>) -> Result<()> {
+    let len = region.end.checked_sub(region.start).context("invalid GGUF extent")?;
+    input.seek(SeekFrom::Start(region.start))?;
+    if std::io::copy(&mut input.take(len), output)? != len {
+        bail!("GGUF truncated while copying bytes {region:?}");
     }
     Ok(())
 }
@@ -621,6 +524,13 @@ mod tests {
     const GGML_TYPE_IQ2_XXS: u32 = 16;
     const GGML_TYPE_I16: u32 = 25;
 
+    struct TensorInfoRaw {
+        name: String,
+        dims: Vec<u64>,
+        ggml_type: u32,
+        offset: u64,
+    }
+
     fn synthetic_gguf(path: &Path, arch: &str, chat_template: Option<&str>) -> Result<()> {
         let mut metadata = vec![
             MetadataKv {
@@ -654,33 +564,25 @@ mod tests {
                 name: "token_embd.weight".to_string(),
                 dims: vec![4, 4],
                 ggml_type: GGML_TYPE_F32,
-                old_offset: 0,
-                new_offset: 0,
-                byte_len: 64,
+                offset: 0,
             },
             TensorInfoRaw {
                 name: "blk.0.ffn_up_exps.weight".to_string(),
                 dims: vec![256, 2],
                 ggml_type: GGML_TYPE_IQ2_XXS,
-                old_offset: 0,
-                new_offset: 0,
-                byte_len: 132,
+                offset: 64,
             },
             TensorInfoRaw {
                 name: "indices".to_string(),
                 dims: vec![3],
                 ggml_type: GGML_TYPE_I16,
-                old_offset: 0,
-                new_offset: 0,
-                byte_len: 6,
+                offset: 224,
             },
             TensorInfoRaw {
                 name: "blk.0.attn_q.weight".to_string(),
                 dims: vec![32, 1],
                 ggml_type: GGML_TYPE_Q4_0,
-                old_offset: 0,
-                new_offset: 0,
-                byte_len: 18,
+                offset: 256,
             },
         ];
         let data0: Vec<u8> = (0..64).map(|i| i as u8).collect();
@@ -688,50 +590,40 @@ mod tests {
         let indices = vec![1, 0, 2, 0, 3, 0];
         let data1: Vec<u8> = (0..18).map(|i| 200u8 - i as u8).collect();
 
-        let mut parsed = ParsedGguf {
-            metadata,
-            tensors,
-            tensor_data_offset: 0,
-            alignment: 32,
-        };
-        let tmp_input = tempfile::NamedTempFile::new()?;
-        write_minimal_gguf(tmp_input.path(), &mut parsed, &[data0, iq, indices, data1])?;
-        fs::copy(tmp_input.path(), path)?;
+        write_minimal_gguf(path, &metadata, &tensors, 32, &[data0, iq, indices, data1])?;
         Ok(())
     }
 
     fn write_minimal_gguf(
         path: &Path,
-        parsed: &mut ParsedGguf,
+        metadata: &[MetadataKv],
+        tensors: &[TensorInfoRaw],
+        alignment: u64,
         payloads: &[Vec<u8>],
     ) -> Result<()> {
         let mut w = BufWriter::new(File::create(path)?);
         w.write_all(&GGUF_MAGIC.to_le_bytes())?;
         w.write_all(&GGUF_VERSION.to_le_bytes())?;
-        w.write_all(&(parsed.tensors.len() as u64).to_le_bytes())?;
-        w.write_all(&(parsed.metadata.len() as u64).to_le_bytes())?;
-        for kv in &parsed.metadata {
+        w.write_all(&(tensors.len() as u64).to_le_bytes())?;
+        w.write_all(&(metadata.len() as u64).to_le_bytes())?;
+        for kv in metadata {
             write_gguf_string(&mut w, &kv.key)?;
             write_metadata_value(&mut w, &kv.value)?;
         }
-        let mut offset = 0u64;
-        for tensor in &mut parsed.tensors {
-            offset = align_up(offset, parsed.alignment);
-            tensor.new_offset = offset;
+        for tensor in tensors {
             write_gguf_string(&mut w, &tensor.name)?;
             w.write_all(&(tensor.dims.len() as u32).to_le_bytes())?;
             for dim in &tensor.dims {
                 w.write_all(&dim.to_le_bytes())?;
             }
             w.write_all(&tensor.ggml_type.to_le_bytes())?;
-            w.write_all(&tensor.new_offset.to_le_bytes())?;
-            offset += tensor.byte_len;
+            w.write_all(&tensor.offset.to_le_bytes())?;
         }
         let header_end = w.stream_position()?;
-        let data_start = align_up(header_end, parsed.alignment);
+        let data_start = align_up(header_end, alignment);
         write_zero_padding(&mut w, data_start - header_end)?;
-        for (tensor, payload) in parsed.tensors.iter().zip(payloads) {
-            let target = data_start + tensor.new_offset;
+        for (tensor, payload) in tensors.iter().zip(payloads) {
+            let target = data_start + tensor.offset;
             let current = w.stream_position()?;
             write_zero_padding(&mut w, target - current)?;
             w.write_all(payload)?;
@@ -740,19 +632,47 @@ mod tests {
         Ok(())
     }
 
-    fn raw_tensor_bytes(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-        let parsed = parse_gguf(&GgufFile::open(path)?)?;
-        let mut file = File::open(path)?;
-        let mut out = Vec::new();
-        for tensor in parsed.tensors {
-            file.seek(SeekFrom::Start(
-                parsed.tensor_data_offset + tensor.old_offset,
-            ))?;
-            let mut buf = vec![0u8; tensor.byte_len as usize];
-            file.read_exact(&mut buf)?;
-            out.push((tensor.name, buf));
-        }
-        Ok(out)
+    fn raw_tensor_bytes(path: &Path) -> Result<Vec<u8>> {
+        let gguf = GgufFile::open(path)?;
+        let start = gguf.shard_info(0).unwrap().tensor_data_offset;
+        Ok(fs::read(path)?[start as usize..].to_vec())
+    }
+
+    #[test]
+    fn gguf_patch_preserves_extent_classified_mxfp8_in_place() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let input = tmp.path().join("extent.gguf");
+        let metadata = [
+            MetadataKv {
+                key: KEY_ARCH.into(),
+                value: MetadataValue::String("qwen35moe".into()),
+            },
+            MetadataKv {
+                key: GGUF_ALIGNMENT_KEY.into(),
+                value: MetadataValue::Uint32(64),
+            },
+        ];
+        let tensor = TensorInfoRaw {
+            name: "weight".into(),
+            dims: vec![32, 33],
+            ggml_type: 43,
+            offset: 0,
+        };
+        // 1089 bytes + 63 bytes padding disambiguates MXFP8 from plain FP8.
+        let mut payload = vec![0x42; 1152];
+        payload[1089..].fill(0xab);
+        write_minimal_gguf(&input, &metadata, &[tensor], 64, std::slice::from_ref(&payload))?;
+        let outcome = patch_chat_template_from_arch(GgufPatchOptions {
+            input: input.clone(),
+            output: None,
+            in_place: true,
+            dry_run: false,
+        })?;
+        assert!(matches!(outcome, PatchOutcome::Patched { .. }));
+        let patched = GgufFile::open(&input)?;
+        assert_eq!(patched.tensor_info("weight").unwrap().ggml_type, mlx_native::GgmlType::MXFP8);
+        assert_eq!(raw_tensor_bytes(&input)?, payload);
+        Ok(())
     }
 
     #[test]
@@ -763,8 +683,8 @@ mod tests {
         synthetic_gguf(&input, "qwen35moe", None).unwrap();
 
         let before_tensors = raw_tensor_bytes(&input).unwrap();
-        assert_eq!(before_tensors[1].1.len(), 132);
-        assert_eq!(before_tensors[2].1, [1, 0, 2, 0, 3, 0]);
+        assert_eq!(before_tensors[195], 124);
+        assert_eq!(&before_tensors[224..230], &[1, 0, 2, 0, 3, 0]);
         let outcome = patch_chat_template_from_arch(GgufPatchOptions {
             input: input.clone(),
             output: Some(output.clone()),
