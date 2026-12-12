@@ -5,6 +5,7 @@ use std::collections::{BTreeMap,BTreeSet};
 fn tiny_config()->Deepseek4Config {
     // Same head/indexer/compressor geometry; only3layers and C256, ratios0/4/128.
     Deepseek4Config{num_hidden_layers:3,hidden_size:4096,hidden_size_out:16384,
+        variant: crate::inference::models::deepseek4::Deepseek4Variant::V4Flash0731,
         max_position_embeddings:256,vocab_size:129280,num_attention_heads:64,num_key_value_heads:1,
         head_dim:512,rope_head_dim:64,rope_theta:10000.,rope_factor:16.,original_context_length:65536,
         yarn_beta_fast:32.,yarn_beta_slow:1.,q_lora_rank:1024,o_lora_rank:1024,output_groups:8,

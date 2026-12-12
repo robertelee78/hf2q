@@ -3,10 +3,20 @@
 use anyhow::{anyhow, bail, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
 
-use super::ARCH_DEEPSEEK4;
+use super::{ARCH_DEEPSEEK4, ARCH_DEEPSEEK41};
+
+mod flash1017;
+pub use flash1017::Flash1017Config;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deepseek4Variant {
+    V4Flash0731,
+    V41Flash1017(std::sync::Arc<Flash1017Config>),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Deepseek4Config {
+    pub variant: Deepseek4Variant,
     pub hidden_size: u32,
     pub hidden_size_out: u32,
     pub num_hidden_layers: u32,
@@ -176,10 +186,10 @@ impl Deepseek4Config {
         let arch = gguf
             .metadata_string("general.architecture")
             .ok_or_else(|| anyhow!("GGUF missing required key 'general.architecture'"))?;
-        if arch != ARCH_DEEPSEEK4 {
-            bail!("general.architecture={arch:?} is not DeepSeek-V4 (expected {ARCH_DEEPSEEK4:?})");
+        if !matches!(arch, ARCH_DEEPSEEK4 | ARCH_DEEPSEEK41) {
+            bail!("general.architecture={arch:?} is not DeepSeek-V4");
         }
-        let p = ARCH_DEEPSEEK4;
+        let p = arch;
         let rope_scaling_type = gguf
             .metadata_string(&format!("{p}.rope.scaling.type"))
             .ok_or_else(|| anyhow!("DeepSeek-V4 config: required YaRN scaling type missing"))?;
@@ -203,7 +213,19 @@ impl Deepseek4Config {
         let hyper_connection_count = required_u32(gguf, &format!("{p}.hyper_connection.count"))?;
         let num_hidden_layers = required_u32(gguf, &format!("{p}.block_count"))?;
         let swiglu_clamp_experts = required_f32_array(gguf, &format!("{p}.swiglu_clamp_exp"))?;
+        let ratios = required_u32_array(gguf, &format!("{p}.attention.compress_ratios"))?;
+        let (variant, vocab_size) = if p == ARCH_DEEPSEEK41 {
+            let vocab = flash1017::vocab_size(gguf)?;
+            let extra = Flash1017Config::parse(gguf, num_hidden_layers, vocab, &ratios)?;
+            (Deepseek4Variant::V41Flash1017(extra.into()), vocab)
+        } else {
+            (
+                Deepseek4Variant::V4Flash0731,
+                required_vocab_size(gguf, "deepseek4.vocab_size")?,
+            )
+        };
         let config = Self {
+            variant,
             hidden_size,
             hidden_size_out: hidden_size_out(
                 gguf,
@@ -213,9 +235,7 @@ impl Deepseek4Config {
             )?,
             num_hidden_layers,
             max_position_embeddings: required_u32(gguf, &format!("{p}.context_length"))?,
-            // Canonical DeepSeek-V4 GGUFs derive vocabulary size from the
-            // embedding tensor instead of emitting an architecture KV.
-            vocab_size: required_vocab_size(gguf, &format!("{p}.vocab_size"))?,
+            vocab_size,
             num_attention_heads: required_u32(gguf, &format!("{p}.attention.head_count"))?,
             num_key_value_heads: required_u32(gguf, &format!("{p}.attention.head_count_kv"))?,
             head_dim: required_u32(gguf, &format!("{p}.attention.key_length"))?,
@@ -232,10 +252,7 @@ impl Deepseek4Config {
             o_lora_rank: required_u32(gguf, &format!("{p}.attention.output_lora_rank"))?,
             output_groups: required_u32(gguf, &format!("{p}.attention.output_group_count"))?,
             sliding_window: required_u32(gguf, &format!("{p}.attention.sliding_window"))?,
-            compress_ratios: layer_compress_ratios(
-                required_u32_array(gguf, &format!("{p}.attention.compress_ratios"))?,
-                num_hidden_layers,
-            )?,
+            compress_ratios: layer_compress_ratios(ratios, num_hidden_layers)?,
             compress_rope_theta: required_f32(
                 gguf,
                 &format!("{p}.attention.compress_rope_freq_base"),
@@ -301,7 +318,7 @@ impl Deepseek4Config {
                 self.hyper_connection_epsilon
             );
         }
-        if self.hidden_size_out != self.hidden_size * self.hyper_connection_count {
+        if self.hidden_size.checked_mul(self.hyper_connection_count) != Some(self.hidden_size_out) {
             bail!("DeepSeek-V4 config: embedding_length_out must equal embedding_length * hyper_connection.count");
         }
         if self.num_attention_heads == 0
@@ -325,13 +342,22 @@ impl Deepseek4Config {
         {
             bail!("DeepSeek-V4 config: attention and indexer dimensions must be nonzero");
         }
-        if self.compress_ratios.len() != self.num_hidden_layers as usize
-            || self
-                .compress_ratios
-                .iter()
-                .any(|ratio| !matches!(ratio, 0 | 4 | 128))
-        {
-            bail!("DeepSeek-V4 config: compress_ratios must contain one 0/4/128 value per layer");
+        match &self.variant {
+            Deepseek4Variant::V4Flash0731 => {
+                if self.compress_ratios.len() != self.num_hidden_layers as usize
+                    || self
+                        .compress_ratios
+                        .iter()
+                        .any(|ratio| !matches!(ratio, 0 | 4 | 128))
+                {
+                    bail!("DeepSeek-V4 config: compress_ratios must contain one 0/4/128 value per layer");
+                }
+            }
+            Deepseek4Variant::V41Flash1017(_) => {
+                if self.hash_layer_count != 0 {
+                    bail!("DeepSeek-V4.1 config: hash_layer_count must be zero");
+                }
+            }
         }
         if self.num_experts == 0
             || self.num_experts_per_tok == 0
@@ -472,7 +498,7 @@ pub(super) mod tests {
         kv
     }
 
-    fn open_fixture(kv: &[(String, MetaValue)]) -> (tempfile::TempDir, GgufFile) {
+    pub(super) fn open_fixture(kv: &[(String, MetaValue)]) -> (tempfile::TempDir, GgufFile) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.gguf");
         let file = fs::File::create(&path).unwrap();
@@ -490,6 +516,7 @@ pub(super) mod tests {
     fn parses_official_0731_contract() {
         let (_dir, gguf) = open_fixture(&official_metadata());
         let config = Deepseek4Config::from_gguf(&gguf).unwrap();
+        assert_eq!(config.variant, Deepseek4Variant::V4Flash0731);
         assert_eq!(config.num_hidden_layers, 43);
         assert_eq!(config.head_dim, 512);
         assert_eq!(config.compress_ratios[2], 4);

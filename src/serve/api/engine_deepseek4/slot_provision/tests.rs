@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 fn config() -> Deepseek4Config {
     Deepseek4Config {
+        variant: crate::inference::models::deepseek4::Deepseek4Variant::V4Flash0731,
         num_hidden_layers: 3,
         hidden_size: 256,
         hidden_size_out: 1024,

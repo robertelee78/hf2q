@@ -4,12 +4,12 @@
 //! excludes the `mtp.*` DSpark draft stage, which is converted to a separate
 //! artifact rather than being mistaken for verifier layers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use mlx_native::gguf::GgufFile;
 use thiserror::Error;
 
-use super::Deepseek4Config;
+use super::{Deepseek4Config, Deepseek4Variant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TensorRole {
@@ -35,6 +35,11 @@ pub enum WeightCatalogError {
     Missing { name: String },
     #[error("unexpected tensor '{name}' in verifier artifact")]
     Unexpected { name: String },
+    #[error("tensor '{name}' requires Q8_0 or BF16 compressor/indexer storage, got {actual:?}")]
+    ProjectionStorage {
+        name: String,
+        actual: mlx_native::GgmlType,
+    },
     #[error("tensor '{name}' has shape {actual:?}, expected {expected:?}")]
     Shape {
         name: String,
@@ -60,7 +65,7 @@ fn state(name: impl Into<String>, shape: impl Into<Vec<usize>>) -> TensorSpec {
 }
 
 /// Generate the complete tensor contract for the verifier artifact described
-/// by `cfg`. Shapes follow the official 0731 reference implementation.
+/// by `cfg`. Shapes follow the selected architecture, not a filename.
 pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
     let hidden = cfg.hidden_size as usize;
     let vocab = cfg.vocab_size as usize;
@@ -80,10 +85,19 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
         matrix("token_embd.weight", vocab, hidden),
         state("output_norm.weight", vec![hidden]),
         matrix("output.weight", vocab, hidden),
-        matrix("output_hc_fn.weight", hc, hc_hidden),
-        state("output_hc_base.weight", vec![hc]),
-        state("output_hc_scale.weight", vec![1]),
     ];
+    match &cfg.variant {
+        Deepseek4Variant::V4Flash0731 => specs.extend([
+            matrix("output_hc_fn.weight", hc, hc_hidden),
+            state("output_hc_base.weight", vec![hc]),
+            state("output_hc_scale.weight", vec![1]),
+        ]),
+        Deepseek4Variant::V41Flash1017(v41) => specs.push(matrix(
+            super::engram::reader::ENGRAM_TABLE_NAME,
+            v41.engram.total_table_rows() as usize,
+            v41.engram_head_dim as usize,
+        )),
+    }
 
     for layer in 0..cfg.num_hidden_layers as usize {
         let prefix = format!("blk.{layer}");
@@ -166,6 +180,62 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
         }
 
         let ratio = cfg.compress_ratios[layer] as usize;
+        if let Deepseek4Variant::V41Flash1017(v41) = &cfg.variant {
+            let layer = layer as u32;
+            let index_dim = cfg.index_head_dim as usize;
+            specs.push(state(
+                format!("{prefix}.exp_probs_b_vl.bias"),
+                vec![experts],
+            ));
+            if v41.engram.layers().contains(&layer) {
+                specs.extend([
+                    state(format!("{prefix}.engram_gate.weight"), vec![hc, hidden]),
+                    matrix(
+                        format!("{prefix}.engram_kv.weight"),
+                        (hc + 1) * hidden,
+                        v41.engram.columns_per_layer() * v41.engram_head_dim as usize,
+                    ),
+                ]);
+            }
+            if v41.kv_sources.contains(&layer) {
+                specs.extend([
+                    matrix(
+                        format!("{prefix}.attn_compressor_kv.weight"),
+                        head_dim,
+                        hidden,
+                    ),
+                    state(
+                        format!("{prefix}.attn_compressor_norm.weight"),
+                        vec![head_dim],
+                    ),
+                    matrix(
+                        format!("{prefix}.indexer.attn_k.weight"),
+                        index_dim,
+                        head_dim,
+                    ),
+                    state(format!("{prefix}.indexer.k_norm.weight"), vec![index_dim]),
+                ]);
+                if ratio == 2 {
+                    specs.push(matrix(
+                        format!("{prefix}.attn_compressor_gate.weight"),
+                        head_dim,
+                        hidden,
+                    ));
+                }
+            }
+            if v41.index_sources.contains(&layer) {
+                let index_heads = cfg.index_num_heads as usize;
+                specs.extend([
+                    matrix(
+                        format!("{prefix}.indexer.attn_q_b.weight"),
+                        index_heads * index_dim,
+                        q_rank,
+                    ),
+                    matrix(format!("{prefix}.indexer.proj.weight"), index_heads, hidden),
+                ]);
+            }
+            continue;
+        }
         if ratio > 0 {
             let overlap_factor = if ratio == 4 { 2 } else { 1 };
             specs.extend([
@@ -230,10 +300,7 @@ pub fn validate_tensor_catalog(
     cfg: &Deepseek4Config,
 ) -> Result<Vec<TensorSpec>, WeightCatalogError> {
     let specs = required_tensor_specs(cfg);
-    let by_name: HashMap<&str, &TensorSpec> = specs
-        .iter()
-        .map(|entry| (entry.name.as_str(), entry))
-        .collect();
+    let expected: HashSet<&str> = specs.iter().map(|entry| entry.name.as_str()).collect();
     for entry in &specs {
         let info = gguf
             .tensor_info(&entry.name)
@@ -247,8 +314,20 @@ pub fn validate_tensor_catalog(
                 actual: info.shape.clone(),
             });
         }
+        if matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_))
+            && entry.role == TensorRole::RawMatrix
+            && (entry.name.contains(".attn_compressor_") || entry.name.contains(".indexer."))
+            && !matches!(
+                info.ggml_type,
+                mlx_native::GgmlType::Q8_0 | mlx_native::GgmlType::BF16
+            )
+        {
+            return Err(WeightCatalogError::ProjectionStorage {
+                name: entry.name.clone(),
+                actual: info.ggml_type,
+            });
+        }
     }
-    let expected: HashSet<&str> = by_name.keys().copied().collect();
     if let Some(name) = gguf
         .tensor_names()
         .into_iter()
@@ -264,10 +343,13 @@ pub fn validate_tensor_catalog(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn official_cfg() -> Deepseek4Config {
         Deepseek4Config {
+            variant: Deepseek4Variant::V4Flash0731,
             num_hidden_layers: 43,
             hidden_size: 4096,
             hidden_size_out: 16384,

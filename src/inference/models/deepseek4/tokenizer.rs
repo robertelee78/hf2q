@@ -115,6 +115,18 @@ pub fn build_tokenizer_from_gguf(gguf: &GgufFile) -> Result<Tokenizer> {
     tokenizer.with_post_processor(Some(ByteLevelProcessor::new(true, false, true)));
     tokenizer.with_decoder(Some(ByteLevelDecoder::new(true, true, true)));
     register_atomic_tokens(gguf, &tokens, &mut tokenizer)?;
+    if gguf.metadata_string("general.architecture") == Some(super::ARCH_DEEPSEEK41) {
+        for (id, text) in [(128_799, "<｜System｜>"), (129_264, "<｜deepseek_image｜>")] {
+            let encoded = tokenizer
+                .encode(text, false)
+                .map_err(|error| anyhow!("DeepSeek-V4.1 tokenizer atom {id}: {error}"))?;
+            if tokens.get(id as usize).map(String::as_str) != Some(text)
+                || encoded.get_ids() != [id]
+            {
+                bail!("DeepSeek-V4.1 tokenizer requires {text:?} as the single atom {id}");
+            }
+        }
+    }
     Ok(tokenizer)
 }
 

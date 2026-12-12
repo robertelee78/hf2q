@@ -204,10 +204,9 @@ pub struct EngramReader {
 }
 
 impl EngramReader {
-    pub fn new(gguf: &GgufFile, config: EngramReaderConfig) -> Result<Self> {
-        if !gguf.is_tensor_excluded(ENGRAM_TABLE_NAME) {
-            return Err(EngramReadError::TableNotExcluded);
-        }
+    /// Exact constructor allocation plan, without opening the table, allocating
+    /// staging or starting workers. Stack reservations are included separately.
+    pub fn planned_staging(config: EngramReaderConfig) -> Result<EngramStagingAllocation> {
         if config.max_selected_rows == 0 {
             return Err(EngramReadError::InvalidConfig("capacity must be positive"));
         }
@@ -219,11 +218,6 @@ impl EngramReader {
                 "workers must be in 1..=min(32, capacity)",
             ));
         }
-        let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
-        let decoder = source.row_decoder()?;
-        let source_range = source.range();
-        let file = source.try_clone_file()?;
-        apply_policy(&file, config.io_policy)?;
         let per_worker = config.max_selected_rows.div_ceil(config.workers);
         let checked_product = |a: usize, b: usize| {
             a.checked_mul(b).ok_or(EngramReadError::InvalidConfig(
@@ -231,7 +225,6 @@ impl EngramReader {
             ))
         };
         let output_values = checked_product(config.max_selected_rows, ENGRAM_ROW_WIDTH)?;
-        let worker_values = checked_product(per_worker, ENGRAM_ROW_WIDTH)?;
         let total_worker_rows = checked_product(per_worker, config.workers)?;
         let allocation = EngramStagingAllocation {
             selection_index_bytes: checked_product(
@@ -245,16 +238,15 @@ impl EngramReader {
                 size_of::<bf16>(),
             )?,
             native_workspace_bytes: checked_product(config.workers, size_of::<GgufRowWorkspace>())?,
-            fixed_control_bytes: size_of::<Self>()
-                + size_of::<File>()
-                + size_of::<Cancellation>()
-                + checked_product(
+            fixed_control_bytes: (size_of::<Self>() + size_of::<File>() + size_of::<Cancellation>())
+                .checked_add(checked_product(
                     config.workers,
                     size_of::<Arc<Mutex<WorkerStaging>>>()
                         + size_of::<Option<JoinHandle<Result<()>>>>()
                         + size_of::<Mutex<WorkerStaging>>()
                         - size_of::<GgufRowWorkspace>(),
-                )?,
+                )?)
+                .ok_or(EngramReadError::InvalidConfig("fixed staging allocation size overflows usize"))?,
             worker_stack_reservation_bytes: checked_product(config.workers, WORKER_STACK_BYTES)?,
         };
         let mut total = 0usize;
@@ -277,6 +269,23 @@ impl EngramReader {
         if total > isize::MAX as usize {
             return Err(EngramReadError::InvalidConfig("staging exceeds isize::MAX"));
         }
+        Ok(allocation)
+    }
+
+    pub fn new(gguf: &GgufFile, config: EngramReaderConfig) -> Result<Self> {
+        if !gguf.is_tensor_excluded(ENGRAM_TABLE_NAME) {
+            return Err(EngramReadError::TableNotExcluded);
+        }
+        let allocation = Self::planned_staging(config)?;
+        let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
+        let decoder = source.row_decoder()?;
+        let source_range = source.range();
+        let file = source.try_clone_file()?;
+        apply_policy(&file, config.io_policy)?;
+        let per_worker = config.max_selected_rows.div_ceil(config.workers);
+        // Both products were checked by planned_staging before any allocation.
+        let output_values = config.max_selected_rows * ENGRAM_ROW_WIDTH;
+        let worker_values = per_worker * ENGRAM_ROW_WIDTH;
         let mut workers = Vec::with_capacity(config.workers);
         for _ in 0..config.workers {
             workers.push(Arc::new(Mutex::new(WorkerStaging {

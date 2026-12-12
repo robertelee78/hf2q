@@ -16,6 +16,8 @@ use crate::inference::models::route_default::Resolved;
 
 #[derive(Debug, Error)]
 pub enum WeightResidencyError {
+    #[error("DeepSeek-V4.1 requires separate CPU Engram ownership, not 0731 residency")]
+    UnsupportedVariant,
     #[error(transparent)]
     Catalog(#[from] WeightCatalogError),
     #[error("tensor '{name}' with role {role:?} cannot use GGML storage {actual:?}")]
@@ -137,6 +139,9 @@ impl Deepseek4Weights {
         cfg: &Deepseek4Config,
         device: MlxDevice,
     ) -> Result<Self, WeightResidencyError> {
+        if !matches!(cfg.variant, super::Deepseek4Variant::V4Flash0731) {
+            return Err(WeightResidencyError::UnsupportedVariant);
+        }
         let specs = validate_tensor_catalog(gguf, cfg)?;
         for spec in &specs {
             let info = gguf.tensor_info(&spec.name).ok_or_else(|| {

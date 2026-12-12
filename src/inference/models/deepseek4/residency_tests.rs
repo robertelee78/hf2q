@@ -13,6 +13,7 @@ use super::Deepseek4Config;
 
 pub(super) fn tiny_config() -> Deepseek4Config {
     Deepseek4Config {
+        variant: super::Deepseek4Variant::V4Flash0731,
         num_hidden_layers: 2,
         hidden_size: 256,
         hidden_size_out: 1024,

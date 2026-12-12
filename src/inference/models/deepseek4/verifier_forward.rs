@@ -246,7 +246,7 @@ pub(crate) fn matrix_prefill_chunk_len(
     remaining.min(sliding_window.saturating_mul(window_multiplier))
 }
 
-fn prefill_windows_for_resident_bytes(resident_bytes: u64) -> usize {
+pub(super) fn prefill_windows_for_resident_bytes(resident_bytes: u64) -> usize {
     if resident_bytes >= LARGE_MODEL_RESIDENT_BYTES {
         LARGE_MODEL_MATRIX_PREFILL_WINDOWS
     } else {
@@ -323,27 +323,54 @@ pub(super) fn decode_layers_per_command_buffer(layers: usize) -> Result<usize> {
     Ok(value)
 }
 
+/// Resolve the existing explicit override/default policy without loading a
+/// model. Static resource planning and the live model use this same authority.
+pub(super) fn prefill_window_multiplier_for_resident_bytes(resident_bytes: u64) -> Result<usize> {
+    let value = match std::env::var("HF2Q_DEEPSEEK_PREFILL_WINDOWS") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => {
+            return Ok(prefill_windows_for_resident_bytes(resident_bytes));
+        }
+        Err(error) => {
+            return Err(error).context("HF2Q_DEEPSEEK_PREFILL_WINDOWS is not valid UTF-8");
+        }
+    };
+    let value = value
+        .parse::<usize>()
+        .context("HF2Q_DEEPSEEK_PREFILL_WINDOWS must be a positive integer")?;
+    anyhow::ensure!(value > 0, "HF2Q_DEEPSEEK_PREFILL_WINDOWS must be a positive integer");
+    Ok(value)
+}
+
+/// The retained-history resource recipe covers the default grouped graph.
+/// Optional 0731 routes remain supported, but cannot borrow that fit verdict.
+pub(super) fn resource_profile_exclusion(
+    glp: bool,
+    graft: bool,
+    persistence: bool,
+) -> Result<Option<&'static str>> {
+    if glp || graft || persistence {
+        return Ok(Some("GLP, graft or persistent-KV ownership is outside the default scratch recipe"));
+    }
+    if std::env::var_os("HF2Q_DEEPSEEK_PREFILL_TIMING").is_some()
+        || std::env::var_os("HF2Q_DEEPSEEK_DUMP_LAYER_DIR").is_some()
+        || std::env::var_os("HF2Q_DEEPSEEK_DUMP_ATTENTION_DIR").is_some()
+        || std::env::var("HF2Q_DEEPSEEK_GRAPH_DIAG").as_deref() == Ok("1")
+        || std::env::var("HF2Q_ADR065_EXPERT_UNION").as_deref() == Ok("1")
+    {
+        return Ok(Some("diagnostic or expert-union allocations are outside the default scratch recipe"));
+    }
+    let reorder = graph_reorder_enabled()?;
+    let group = graph_layers_per_command_buffer(43, reorder, false)?;
+    if !reorder || group != 4 || !retained_reference_pipeline_enabled() {
+        return Ok(Some("nondefault prefill grouping or reference ownership is outside the default scratch recipe"));
+    }
+    Ok(None)
+}
+
 impl Deepseek4Model {
     pub(crate) fn matrix_prefill_window_multiplier(&self) -> Result<usize> {
-        let value = match std::env::var("HF2Q_DEEPSEEK_PREFILL_WINDOWS") {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => {
-                return Ok(prefill_windows_for_resident_bytes(
-                    self.weights.resident_bytes(),
-                ));
-            }
-            Err(error) => {
-                return Err(error).context("HF2Q_DEEPSEEK_PREFILL_WINDOWS is not valid UTF-8");
-            }
-        };
-        let value = value
-            .parse::<usize>()
-            .context("HF2Q_DEEPSEEK_PREFILL_WINDOWS must be a positive integer")?;
-        anyhow::ensure!(
-            value > 0,
-            "HF2Q_DEEPSEEK_PREFILL_WINDOWS must be a positive integer"
-        );
-        Ok(value)
+        prefill_window_multiplier_for_resident_bytes(self.weights.resident_bytes())
     }
 
     /// Execute one bounded prompt chunk layer-major with true matrix rows.

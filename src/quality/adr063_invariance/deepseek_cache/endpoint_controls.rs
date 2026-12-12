@@ -3,6 +3,7 @@ use super::*;
 fn config(ratios: Vec<u32>) -> Deepseek4Config {
     let layers = ratios.len() as u32;
     Deepseek4Config {
+        variant: crate::inference::models::deepseek4::Deepseek4Variant::V4Flash0731,
         num_hidden_layers: layers,
         hidden_size: 4096,
         hidden_size_out: 16384,
