@@ -11,6 +11,22 @@ fn row_bits(logits: &MlxBuffer) -> Result<[u32; 64]> {
 }
 
 #[test]
+fn greedy_replay_keeps_the_cooperative_ced_boundary_as_neighbours_finish() {
+    // A 4,432-token bootstrap reserves the final ID for recovery. Merging
+    // the 335-row tail into the second chunk changes which rows are replayed.
+    for budgets in [[2048; 3], [8192; 3], [2048, 4095, 8192]] {
+        let mut cursor = 0;
+        for (available, end) in budgets.into_iter().zip([2048, 4096, 4431]) {
+            let span = prompt_range(cursor, 4431, available, Some(8192 / 4));
+            assert_eq!(span, cursor..end);
+            cursor = span.end;
+        }
+    }
+    assert_eq!(prompt_range(2048, 4431, 8192, Some(8192)), 2048..4431);
+    assert_eq!(prompt_range(2048, 4431, 8192, None), 2048..4431);
+}
+
+#[test]
 #[ignore = "requires Metal and converted B3 main; run scripts/adr066_replay/main.py prepare first"]
 fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("HF2Q_G4_REPLAY").context("set HF2Q_G4_REPLAY")?);
@@ -19,7 +35,13 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     let ids: [u32; 8] = serde_json::from_slice(&fs::read(root.join("tokens.json"))?)?;
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let gguf = GgufFile::open(bundle.first_shard_path())?;
-    let mut session = PrefixSession::load(gguf, GpuContext::new()?, 16, 8, false)?;
+    let mut session = PrefixSession::load(
+        gguf,
+        GpuContext::new()?,
+        16,
+        8,
+        super::super::Execution::Diagnostic { flash: false },
+    )?;
     session.reserve_slots(2)?;
     let mut cohort = Cohort::new(session)?;
     let chat = EncodeOptions::new(ThinkingMode::Chat);
@@ -95,5 +117,26 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     rewritten.push(2);
     assert_eq!(cohort.best_slot(&[0, 1], &rewritten, &chat, None)?, 1);
     assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &thinking, None)?, 0);
+
+    // The worker drops Pending on disconnect. Its completed GPU transaction
+    // is not a usable hit, even if the retry has exactly the same suffix.
+    let mut continuation = ids.to_vec();
+    continuation.extend_from_slice(&ids[..6]);
+    let mut partial = cohort.begin(1, &continuation, &chat, None)?;
+    assert_eq!(partial.cached_tokens, ids.len());
+    cohort.forward(&[(1, &continuation[partial.next(budget)])])?;
+    assert!(!cohort.advance(1, &mut partial)?);
+    drop(partial);
+    let mut resumed = cohort.begin(1, &continuation, &chat, None)?;
+    assert_eq!(
+        (resumed.source, resumed.cached_tokens),
+        (PrefixSource::Prompt, ids.len())
+    );
+    assert_eq!(cohort.committed_tokens(1)?, &ids);
+    for done in [false, true] {
+        cohort.forward(&[(1, &continuation[resumed.next(budget)])])?;
+        assert_eq!(cohort.advance(1, &mut resumed)?, done);
+    }
+    assert_eq!(cohort.committed_tokens(1)?, continuation);
     Ok(())
 }

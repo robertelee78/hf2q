@@ -8,8 +8,8 @@ use crate::inference::models::deepseek4::flash1017::ImageSpan;
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession, PrefixSource, Snapshot, Turn,
-    HEADER_TAIL,
+    next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
+    PrefixSource, Snapshot, Turn,
 };
 
 #[cfg(test)]
@@ -43,6 +43,7 @@ pub(crate) struct Pending {
     key: Key,
     cursor: usize,
     split: usize,
+    served_lane_rows: Option<usize>,
     end: usize,
     recovery: Option<Snapshot>,
 }
@@ -56,9 +57,27 @@ impl Pending {
         }
     }
 
-    pub(crate) fn next(&self, budget: usize) -> Range<usize> {
-        self.cursor..self.cursor.saturating_add(budget).min(self.boundary())
+    pub(crate) fn remaining_after(&self, rows: usize) -> usize {
+        self.boundary() - self.cursor - rows
     }
+
+    pub(crate) fn next(&self, budget: usize) -> Range<usize> {
+        prompt_range(self.cursor, self.boundary(), budget, self.served_lane_rows)
+    }
+}
+
+// CED's replay position and projection widths are numerical inputs. A
+// neighbour finishing early must not change the greedy result. Keep the
+// diagnostic graph's work-conserving split, but cap served lanes at their
+// configured share even when the other slots are idle.
+fn prompt_range(
+    cursor: usize,
+    boundary: usize,
+    available: usize,
+    served_lane_rows: Option<usize>,
+) -> Range<usize> {
+    let budget = served_lane_rows.map_or(available, |rows| rows.min(available));
+    cursor..cursor + next_chunk(served_lane_rows.is_some(), cursor, boundary, budget)
 }
 
 impl Cohort {
@@ -152,15 +171,11 @@ impl Cohort {
             }
         };
         let cached_tokens = cache.position();
-        let split = input.len().saturating_sub(HEADER_TAIL).max(cached_tokens);
-        // A short continuation starts at its recovery boundary. Keep an
-        // already restored snapshot rather than copying its windows again.
-        let recovery = if split == cached_tokens && split > 0 {
-            match previous {
-                Some(turn) if source == PrefixSource::Recovery => turn.recovery,
-                Some(turn) if turn.prompt.position == split => Some(turn.prompt),
-                _ => Some(cache.snapshot()?),
-            }
+        let served = cache.identity.replay == super::super::identity::ReplayPolicy::CedLastWindow;
+        let split = recovery_split(served, input.len(), cached_tokens);
+        state.turn = Turn::suspend(previous, source);
+        let recovery = if split == cached_tokens {
+            Turn::checkpoint(cache, &state.turn)?
         } else {
             None
         };
@@ -172,6 +187,7 @@ impl Cohort {
             key,
             cursor: cached_tokens,
             split,
+            served_lane_rows: served.then(|| self.max_rows / self.slots.len()),
             end: input.len(),
             recovery,
         })
@@ -183,9 +199,9 @@ impl Cohort {
 
     pub(crate) fn forward_vision(
         &mut self,
-        lanes: &[(usize, &[u32], &[ImageSpan])],
-    ) -> Result<Vec<MlxBuffer>> {
-        self.model.forward_batch_vision(lanes)
+        lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.model.serve_batch(lanes)
     }
 
     /// Called for each prefill lane after a successful joint forward. Only
@@ -203,14 +219,10 @@ impl Cohort {
             "invalid Flash-1017 prefill progress"
         );
         if position == pending.split {
-            pending.recovery = Some(cache.snapshot()?);
+            pending.recovery = Turn::checkpoint(cache, &state.turn)?;
         }
         if position == pending.end {
-            state.turn = Some(Turn {
-                key: pending.key,
-                prompt: cache.snapshot()?,
-                recovery: pending.recovery.take(),
-            });
+            Turn::publish(&mut state.turn, cache, pending.key, pending.recovery.take())?;
         }
         pending.cursor = position;
         Ok(position == pending.end)

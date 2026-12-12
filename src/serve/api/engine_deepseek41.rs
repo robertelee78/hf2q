@@ -1,8 +1,11 @@
 //! Experimental DeepSeek-V4.1-Flash-1017 serving.
-//! Exact BF16 verifier with optional generation-bound vision and single-slot DSpark.
+//! Explicit execution profile, optional generation-bound vision and single-slot DSpark.
 
 mod artifact;
 mod generate;
+mod policy;
+#[cfg(test)]
+mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
@@ -21,7 +24,7 @@ use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::provenance;
 use crate::inference::gguf_storage;
 use crate::inference::models::deepseek4::{
-    cache::flash1017::prefix::PrefixSession,
+    cache::flash1017::prefix::{Execution, PrefixSession},
     resource_admission::{CapacitySnapshot, ResourcePlan, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
@@ -36,6 +39,7 @@ use crate::serve::{
 
 pub struct Deepseek41LoadedModel {
     pub session: PrefixSession,
+    plain_cost: Option<policy::PlainCost>,
     pub(super) draft: Option<crate::inference::models::deepseek4::flash1017::Draft>,
     pub(in crate::serve::api) vision: Option<crate::inference::vision::deepseek41::VisionEncoder>,
     vision_projector: Option<load_info::VisionProjector>,
@@ -150,7 +154,10 @@ impl Deepseek41LoadedModel {
         ensure!(max_rows >= slots as usize, "DeepSeek-V4.1 requires at least one row per slot");
         let (vision, vision_projector) = match prepared.vision {
             Some(projector) => {
-                let (encoder, metadata) = projector.load()?;
+                let (mut encoder, metadata) = projector.load()?;
+                if prepared.execution == Execution::Served {
+                    encoder.enable_served();
+                }
                 (Some(encoder), Some(metadata))
             }
             None => (None, None),
@@ -164,12 +171,13 @@ impl Deepseek41LoadedModel {
                 max_rows,
                 &prepared.bundle.manifest().text.identity_sha256,
                 &draft.digest,
+                prepared.execution,
             )?;
             (session, Some(draft))
         } else {
             (
-                PrefixSession::load(gguf, ctx, context, max_rows, true)
-                    .context("load exact DeepSeek-V4.1 Flash-1017 text verifier")?,
+                PrefixSession::load(gguf, ctx, context, max_rows, prepared.execution)
+                    .context("load DeepSeek-V4.1 Flash-1017 verifier")?,
                 None,
             )
         };
@@ -177,6 +185,7 @@ impl Deepseek41LoadedModel {
         Ok(Self {
             session,
             draft,
+            plain_cost: (prepared.execution == Execution::Served).then(policy::PlainCost::default),
             vision,
             vision_projector,
             device,

@@ -174,10 +174,10 @@ impl Worker {
         let rows = self.cohort.max_rows().min(prompt.len());
         let count = self.slots.len();
         let lanes: Vec<_> = (0..count)
-            .map(|idx| (idx, &prompt[..rows / count]))
+            .map(|idx| (idx, &prompt[..rows / count], &[] as &[ImageSpan], Some(0)))
             .collect();
         supervised_gpu_call(&self.supervisor, "deepseek41_joint_warmup", || {
-            self.cohort.forward(&lanes)
+            self.cohort.forward_vision(&lanes)
         })?;
         if rows / count < self.context {
             let decode: Vec<_> = (0..count).map(|idx| (idx, &prompt[..1])).collect();
@@ -259,8 +259,8 @@ impl Worker {
                 let slot = lane.take().unwrap();
                 self.scheduler.release(slot.handle);
                 slot.reply.record_client_cancellation();
-                // Pending prefixes were revoked at begin; a completed turn
-                // remains reusable only under a full E5 token/control match.
+                // A cancelled prefill leaves only its prior compatible anchor;
+                // the partially advanced live cursor cannot win admission.
             }
         }
     }
@@ -268,7 +268,8 @@ impl Worker {
     fn tick(&mut self) -> std::result::Result<(), SlotAwareGpuFatal> {
         let mut sizes = [0usize; 4];
         let (indices, count, logits) = {
-            let mut lanes: [(usize, &[u32], &[ImageSpan]); 4] = [(0, &[], &[]); 4];
+            let mut lanes: [(usize, &[u32], &[ImageSpan], Option<usize>); 4] =
+                [(0, &[], &[], None); 4];
             let mut indices = [0; 4];
             let mut count = 0;
             let mut prompts = 0;
@@ -301,7 +302,11 @@ impl Worker {
                 };
                 sizes[idx] = input.len();
                 indices[count] = idx;
-                lanes[count] = (idx, input, &slot.images);
+                let remaining = slot
+                    .token
+                    .is_none()
+                    .then(|| slot.pending.remaining_after(input.len()));
+                lanes[count] = (idx, input, &slot.images, remaining);
                 count += 1;
             }
             let _trace = crate::serve::phase_trace::enabled().then(|| {
@@ -330,6 +335,11 @@ impl Worker {
         for (&idx, logits) in indices[..count].iter().zip(logits) {
             let lane = &mut self.slots[idx];
             let slot = lane.as_mut().unwrap();
+            // A disconnect can race the last submitted prompt row. Let prune
+            // drop Pending before advance can publish the cancelled suffix.
+            if slot.reply.client_closed() {
+                continue;
+            }
             if slot.token.is_none() {
                 let complete = self
                     .cohort
@@ -348,9 +358,9 @@ impl Worker {
                 tracing::info!(slot = idx, source = ?slot.pending.source, cached_tokens = slot.pending.cached_tokens,
                     prompt_tokens = slot.prompt.len(), "DeepSeek-V4.1 prefill complete");
             }
-            if slot.reply.client_closed() {
-                continue;
-            }
+            let logits = logits
+                .context("missing Flash-1017 completion logits")
+                .map_err(SlotAwareGpuFatal::invariant)?;
             let sample = slot.decode.sample(
                 &slot.params,
                 events(&slot.reply),

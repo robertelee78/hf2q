@@ -6,6 +6,8 @@
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
 # HF2Q_DEEPSEEK41_SPECULATION=dspark with MAX_SLOTS=1 activates only the
 # selected generation's drafter. DSPARK alone requests header inspection.
+# HF2Q_DEEPSEEK41_EXECUTION=served selects CED, F16 attention, Head8 and
+# adaptive verification (when DSpark is enabled). diagnostic keeps full forward.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
 # MMPROJ or --mmproj may assert its path but never enable image serving.
 set -euo pipefail
@@ -57,6 +59,10 @@ while (( $# )); do
         *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH]" ;;
     esac
 done
+case "${HF2Q_DEEPSEEK41_EXECUTION-diagnostic}" in
+    served|diagnostic) ;;
+    *) fail 3 'HF2Q_DEEPSEEK41_EXECUTION must be diagnostic or served' ;;
+esac
 [[ $CHECK_ONLY == 0 || $CHECK_ONLY == 1 ]] || fail 3 'CHECK_ONLY must be 0 or 1'
 [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) ||
     fail 3 'PORT must be an integer from 1 through 65535'

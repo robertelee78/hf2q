@@ -28,9 +28,12 @@ use crate::core::{
 };
 use crate::inference::{
     models::deepseek4::{
-        cache::flash1017::storage::Plan, dspark, engram::reader::ENGRAM_TABLE_NAME,
-        tokenizer::build_tokenizer_from_gguf, weights::validate_tensor_catalog, Deepseek4Config,
-        Deepseek4Variant, ARCH_DEEPSEEK41,
+        cache::flash1017::{prefix::Execution, storage::Plan},
+        dspark,
+        engram::reader::ENGRAM_TABLE_NAME,
+        tokenizer::build_tokenizer_from_gguf,
+        weights::validate_tensor_catalog,
+        Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
     vision::deepseek41::{ValidatedProjector, PROJECTOR},
 };
@@ -53,6 +56,7 @@ struct Companions {
 }
 
 pub(crate) struct Prepared {
+    pub(super) execution: Execution,
     pub(super) draft: Option<Companion>,
     pub(super) vision: Option<Projector>,
     pub cfg: Deepseek4Config,
@@ -71,6 +75,10 @@ impl Prepared {
         if let Some(vision) = &self.vision {
             vision.plan(plan)?;
         }
+        plan.resident_body_bytes = plan
+            .resident_body_bytes
+            .checked_add(self.execution.served_bytes(&self.cfg)?)
+            .context("V4.1 served weights overflow")?;
         self.plan_draft(plan)
     }
 
@@ -176,6 +184,18 @@ pub(super) fn inspect(
         cfg.sliding_window, cfg.max_position_embeddings
     );
     validate_geometry(&cfg)?;
+    let execution = match std::env::var_os("HF2Q_DEEPSEEK41_EXECUTION").as_deref() {
+        None => Execution::Diagnostic { flash: true },
+        Some(value) if value == "diagnostic" => Execution::Diagnostic { flash: true },
+        Some(value) if value == "served" => {
+            ensure!(
+                cfg.num_hidden_layers == 40,
+                "served CED requires the full Flash-1017 geometry"
+            );
+            Execution::Served
+        }
+        _ => bail!("HF2Q_DEEPSEEK41_EXECUTION must be diagnostic or served"),
+    };
     let speculate = match std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").as_deref() {
         None => false,
         Some(value) if value == "off" => false,
@@ -192,7 +212,8 @@ pub(super) fn inspect(
         "DSpark requires a bound lossless companion"
     );
     let resident_weight_bytes = resident_weight_bytes
-        .checked_add(draft.as_ref().map_or(0, |d| d.bytes))
+        .checked_add(execution.served_bytes(&cfg)?)
+        .and_then(|bytes| bytes.checked_add(draft.as_ref().map_or(0, |d| d.bytes)))
         .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))
         .context("DeepSeek-V4.1 resident weights overflow")?;
     let tokenizer = build_tokenizer_from_gguf(gguf).context("embedded DeepSeek-V4.1 tokenizer")?;
@@ -213,6 +234,7 @@ pub(super) fn inspect(
         "DeepSeek-V4.1 BOS/EOS IDs disagree with the embedded tokenizer"
     );
     Ok(Prepared {
+        execution,
         cfg,
         context,
         cache_bytes,

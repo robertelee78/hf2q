@@ -59,8 +59,12 @@ impl Deepseek41LoadedModel {
         let mut first = true;
         let mut spans = Vec::new();
         let fingerprint = images.map(|images| images.fingerprint);
-        let result = self.session
-            .prefill_with(prompt, options, None, fingerprint, |model, chunk| {
+        let result = self.session.prefill_with(
+            prompt,
+            options,
+            None,
+            fingerprint,
+            |model, chunk, remaining| {
                 check_client(events)?;
                 if first {
                     if let Some(trace) = trace {
@@ -75,19 +79,15 @@ impl Deepseek41LoadedModel {
                     first = false;
                 }
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
-                    if let Some(draft) = &self.draft {
-                        let (logits, taps) = model.forward_vision_with_taps(chunk, &spans)?;
-                        draft.capture(model, &taps, 0..chunk.len())?;
-                        Ok(logits)
-                    } else {
-                        model.forward_vision(chunk, &spans)
-                    }
+                    model.prompt_chunk(chunk, &spans, remaining, self.draft.as_ref())
                 })?;
+                check_client(events)?;
                 if let Some(trace) = trace {
                     trace.prefill(model.cache().position(), prompt.len());
                 }
                 Ok(result)
-            })?;
+            },
+        )?;
         if let Some(trace) = trace {
             trace.set_action(super::super::omp_trace::action(result.source));
         }

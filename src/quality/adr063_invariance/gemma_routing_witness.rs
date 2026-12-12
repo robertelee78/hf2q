@@ -149,9 +149,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// DeepSeek V4.1 routing, not the Gemma witness or selection kernels.
 /// Re-reviewed 0.28.5 -> 0.28.7: V4.1 attention, matrix projections and a
 /// separate GPU-ID embedding path leave Gemma selection kernels unchanged.
-/// Re-reviewed 0.28.7 -> 0.28.8: only V4.1 MoE activation and reduction
-/// change precision policy; Gemma selection and witness kernels are unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.8";
+/// Re-reviewed 0.28.7 -> 0.28.21: V4.1 served projections, normalization,
+/// routing and reduction leave Gemma witness and selection kernels unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.21";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

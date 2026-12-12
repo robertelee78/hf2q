@@ -47,7 +47,7 @@ impl Scratch {
         for first in (0..self.rows).step_by(QUERIES) {
             let batch = QUERIES.min(self.rows - first);
             let p = [self.rows as u32, first as u32];
-            run(ctx, batch, |g| {
+            run(ctx, false, batch, |g| {
                 g.dispatch(
                     TILES,
                     &[
@@ -68,7 +68,7 @@ impl Scratch {
             {
                 *x = if *x == 0.0 { 1.0 } else { x.exp() };
             }
-            run(ctx, batch, |g| {
+            run(ctx, false, batch, |g| {
                 g.dispatch(
                     FOLD,
                     &[

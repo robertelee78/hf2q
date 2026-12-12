@@ -10,6 +10,7 @@ use mlx_native::ops::deepseek41_compressor::{
     dispatch_deepseek41_compressor, DeepSeek41CompressorParams, DEEPSEEK41_COMPRESS_RATIO,
 };
 use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_HEAD_DIM as KEY_DIM;
+use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_span_mm;
 use mlx_native::ops::deepseek_sparse_attention::DEEPSEEK_SPARSE_HEAD_DIM as KV_DIM;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 
@@ -22,6 +23,8 @@ impl Encode<'_, '_> {
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
     ) -> Result<()> {
+        let retain = arena.verified.is_some();
+        let mut projected = None;
         arena.publish_rows(layer, |compressed, keys| {
             let norm = format!("blk.{layer}.attn_compressor_norm.weight");
             let kv = self.linear(
@@ -44,6 +47,9 @@ impl Encode<'_, '_> {
                         trace::hold(&format!("blk.{layer}.pair_gate"), &gate)?;
                     }
                     self.pool_pairs(&kv, &gate, &norm, compressed, buffers)?;
+                    if retain {
+                        projected = Some([kv, gate]);
+                    }
                     // State advances even when the only input is the first
                     // half of a pair. The native dummy row is not a latent.
                     if keys.is_none() {
@@ -67,12 +73,7 @@ impl Encode<'_, '_> {
 
             let keys = keys.context("V4.1 compressed rows need index keys")?;
             let count = phases.shape()[0];
-            let k = self.linear(
-                &latent,
-                &format!("blk.{layer}.indexer.attn_k.weight"),
-                false,
-                true,
-            )?;
+            let k = self.index_keys(layer, &latent, compressor)?;
             let k = self.norm(&k, &format!("blk.{layer}.indexer.k_norm.weight"))?;
             let k = self.rope(&k.with_shape(vec![count, 1, KEY_DIM])?, phases, false)?;
             self.quant_bf16_into(
@@ -106,7 +107,58 @@ impl Encode<'_, '_> {
                 .compressed_offset
                 .context("missing V4.1 KV offset")?;
             self.append_compressed(compressed, buffers.attention_kv, offset + first)
-        })
+        })?;
+        if let (Some(rows), Some(pair)) = (&mut arena.verified, projected) {
+            rows.push((layer, pair));
+        }
+        Ok(())
+    }
+
+    // The index key matrix sees one span of at most 256 tokens, not
+    // the whole prefill. Pooling halves that width before choosing split K.
+    fn index_keys(
+        &mut self,
+        layer: usize,
+        latent: &MlxBuffer,
+        compressor: Compressor1017,
+    ) -> Result<MlxBuffer> {
+        let name = format!("blk.{layer}.indexer.attn_k.weight");
+        let rows = latent.shape()[0];
+        if self.served.is_none() || rows < 16 {
+            return self.linear(latent, &name, false, true);
+        }
+        let weight = self.weights.raw_matrix_ref(&name)?;
+        let keys = alloc(self.device, DType::F32, vec![rows, KEY_DIM], &name)?;
+        let span = match compressor {
+            Compressor1017::Gated => 256 / DEEPSEEK41_COMPRESS_RATIO,
+            Compressor1017::Projection => 256,
+        };
+        self.session
+            .barrier_between(&[latent, weight.buffer], &[&keys]);
+        for start in (0..rows).step_by(span) {
+            let count = span.min(rows - start);
+            let part = |tensor: &MlxBuffer, width: usize| {
+                tensor
+                    .slice_view((start * width * size_of::<f32>()) as u64, count * width)
+                    .with_shape(vec![count, width])
+            };
+            let x = part(latent, KV_DIM)?;
+            let out = part(&keys, KEY_DIM)?;
+            if count < 16 {
+                self.dense_bf16_into(&x, weight.buffer, &out)?;
+                self.round_owned(out)?;
+            } else {
+                dispatch_deepseek41_served_span_mm(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &x,
+                    weight.buffer,
+                    &out,
+                )?;
+            }
+        }
+        Ok(keys)
     }
 
     fn pool_pairs(
@@ -134,7 +186,12 @@ impl Encode<'_, '_> {
             &[&kv, &gate, norm, &kv_state, &gate_state],
             &[&kv_state, &gate_state, output],
         );
-        dispatch_deepseek41_compressor(
+        let pool = if self.served.is_some() {
+            mlx_native::ops::deepseek41_compressor::dispatch_deepseek41_served_pool
+        } else {
+            dispatch_deepseek41_compressor
+        };
+        pool(
             self.session.encoder_mut(),
             self.registry,
             self.device,

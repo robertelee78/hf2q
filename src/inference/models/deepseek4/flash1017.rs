@@ -2,6 +2,7 @@
 //! slot owns its cache, history and cross-layer arena.
 
 mod attention;
+mod ced;
 mod compressor;
 mod draft;
 mod draft_heads;
@@ -15,6 +16,7 @@ mod joint;
 #[cfg(test)]
 mod joint_tests;
 mod linear;
+mod served;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -24,19 +26,20 @@ use super::cache::flash1017::{
     arena::{Forward, ForwardArena},
     identity::*,
     storage::Storage,
-    Cache, Progress,
+    Cache, Progress, VerifiedPools,
 };
 use super::engram::{
     reader::{EngramReader, EngramReaderConfig, ENGRAM_TABLE_NAME},
     MAX_ENGRAM_CHUNK_TOKENS,
 };
 use super::forward::EmbeddingArena;
-use super::forward_support::alloc;
+use super::forward_support::{alloc, alloc_persistent, LayerScratch};
 use super::layer_plan::LayerPlan;
 use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
 use crate::serve::gpu::GpuContext;
 use anyhow::{ensure, Context, Result};
 use attention::Rotary;
+use ced::{Intent, Step};
 use draft::GraphWeights;
 pub use draft::{Draft, DraftBlock, MainTaps};
 use half::slice::HalfFloatSliceExt;
@@ -46,13 +49,17 @@ use mlx_native::gguf::GgufFile;
 use mlx_native::graph::GraphSession;
 use mlx_native::ops::deepseek41::DeepSeek41Shape;
 use mlx_native::ops::deepseek41_activation_quant::DeepSeek41ActivationFormat;
-use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxBufferPool, MlxDevice};
+use served::Served;
 use std::sync::Arc;
+
+const SPAN: usize = 256;
 
 pub struct Flash1017 {
     cfg: Arc<Deepseek4Config>,
     shape: DeepSeek41Shape,
     weights: Deepseek4Weights,
+    served: Option<Served>,
     ctx: GpuContext,
     reader: EngramReader,
     hashes: Vec<u64>,
@@ -70,6 +77,8 @@ struct Encode<'a, 'g> {
     device: &'a MlxDevice,
     cfg: &'a Deepseek4Config,
     weights: GraphWeights<'a>,
+    served: Option<&'a Served>,
+    floor: Option<usize>,
     shape: DeepSeek41Shape,
     start: usize,
     rows: usize,
@@ -115,26 +124,31 @@ impl Flash1017 {
 
     fn load_graph(
         gguf: &GgufFile,
-        ctx: GpuContext,
+        mut ctx: GpuContext,
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
     ) -> Result<Self> {
+        let served = identity.replay == ReplayPolicy::CedLastWindow;
         ensure!(
-            identity.replay == ReplayPolicy::Exact
-                && identity.attention == AttentionPrecision::Bf16
-                && identity.output_head == OutputHead::AsLoaded
-                && matches!(
-                    identity.draft,
-                    DraftPolicy::Disabled
-                        | DraftPolicy::Dspark {
-                            exact_rows: true,
-                            adaptive: false,
-                            depth: 1..=5,
-                            ..
-                        }
-                ),
-            "V4.1 full forward requires exact BF16 execution"
+            if served {
+                identity.attention == AttentionPrecision::F16
+                    && identity.flash_attention
+                    && identity.output_head == OutputHead::Q8Group64
+            } else {
+                identity.attention == AttentionPrecision::Bf16
+                    && identity.output_head == OutputHead::AsLoaded
+            } && match identity.draft {
+                DraftPolicy::Disabled => true,
+                DraftPolicy::Dspark {
+                    exact_rows,
+                    adaptive,
+                    depth: 1..=5,
+                    ..
+                } => exact_rows != served && adaptive == served,
+                _ => false,
+            },
+            "inconsistent Flash-1017 execution profile"
         );
         ensure!(
             (1..=MAX_ENGRAM_CHUNK_TOKENS.min(context)).contains(&max_rows),
@@ -179,8 +193,12 @@ impl Flash1017 {
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
         let weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
+        let served = served
+            .then(|| Served::load(&cfg, &weights, &mut ctx))
+            .transpose()?;
         Ok(Self {
             cfg,
+            served,
             shape,
             weights,
             ctx,
@@ -211,7 +229,8 @@ impl Flash1017 {
         images: &[ImageSpan],
     ) -> Result<MlxBuffer> {
         ensure!(!self.identity.has_draft(), "DSpark requires target capture");
-        self.forward_inner(tokens, images, None)
+        self.forward_inner(tokens, images, None, Step::All, None)?
+            .context("missing target logits")
     }
 
     /// Retain the three attention inputs only when a drafter consumes them.
@@ -225,8 +244,74 @@ impl Flash1017 {
         images: &[ImageSpan],
     ) -> Result<(MlxBuffer, MainTaps)> {
         let taps = MainTaps::allocate(self, tokens.len())?;
-        let logits = self.forward_inner(tokens, images, Some(&taps))?;
+        let logits = self
+            .forward_inner(tokens, images, Some(&taps), Step::All, None)?
+            .context("missing verification logits")?;
         Ok((logits, taps))
+    }
+
+    pub(crate) fn verify_block(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(MlxBuffer, MainTaps, VerifiedPools)> {
+        ensure!(
+            tokens.len() <= ced::WINDOW,
+            "verification exceeds attention ring"
+        );
+        let taps = MainTaps::allocate(self, tokens.len())?;
+        let mut pools = VerifiedPools::new();
+        let logits = self
+            .forward_inner(
+                tokens,
+                &[],
+                Some(&taps),
+                Step::All,
+                (tokens.len() > 1).then_some(&mut pools),
+            )?
+            .context("missing verification logits")?;
+        Ok((logits, taps, pools))
+    }
+
+    pub(crate) fn prompt_chunk(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+        remaining: usize,
+        draft: Option<&Draft>,
+    ) -> Result<Option<MlxBuffer>> {
+        ensure!(
+            self.identity.has_draft() == draft.is_some(),
+            "V4.1 prompt draft mismatch"
+        );
+        let step = Step::plan(
+            &self.cache,
+            self.served.is_some(),
+            tokens.len(),
+            Intent::Prompt { remaining },
+            self.max_rows,
+        )?;
+        tracing::debug!(
+            start = self.cache.position(),
+            rows = tokens.len(),
+            remaining,
+            ?step,
+            draft = draft.is_some(),
+            "Flash-1017 prompt route"
+        );
+        let mut taps = None;
+        let rows = if step == Step::Replay {
+            ced::WINDOW
+        } else {
+            tokens.len()
+        };
+        if draft.is_some() && step != Step::Encode {
+            taps = Some(MainTaps::for_suffix(self, tokens.len(), rows)?);
+        }
+        let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None)?;
+        if let (Some(draft), Some(taps)) = (draft, taps) {
+            draft.capture(self, &taps, 0..rows)?;
+        }
+        Ok(logits)
     }
 
     fn forward_inner(
@@ -234,10 +319,17 @@ impl Flash1017 {
         tokens: &[u32],
         images: &[ImageSpan],
         taps: Option<&MainTaps>,
-    ) -> Result<MlxBuffer> {
+        step: Step,
+        verified: Option<&mut VerifiedPools>,
+    ) -> Result<Option<MlxBuffer>> {
         let rows = tokens.len();
         let start = self.cache.position();
+        ensure!(
+            step != Step::All || self.cache.progress().decoder == start,
+            "decode or verify on stale V4.1 decoder"
+        );
         let mut pass = self.arena.begin_forward(start, rows)?;
+        pass.verified = verified;
         let cfg = &self.cfg;
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
@@ -251,14 +343,15 @@ impl Flash1017 {
         if !images.is_empty() {
             trace::image_mask(device, rows, text_mask)?;
         }
-        let rotary = Rotary::new(device, cfg, start, rows)?;
+        let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
+        let tail = step.tail(&rotary, rows)?;
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let mut logits = None;
         self.cache.append(
             tokens,
             image.as_ref().map(|input| input.text.as_slice()),
             Progress {
-                decoder: start + rows,
+                decoder: step.decoder(&self.cache, start + rows),
                 draft: self.cache.progress().draft,
             },
             hashes,
@@ -273,18 +366,35 @@ impl Flash1017 {
                     device,
                     cfg,
                     weights: GraphWeights::Target(&self.weights),
+                    served: self.served.as_ref(),
+                    floor: None,
                     shape: self.shape,
                     start,
                     rows,
                     invalid: &invalid,
                     rotary: &rotary,
                 };
+                #[cfg(test)]
+                if step == Step::Slice {
+                    graph.floor = Some(start);
+                    pass.replay_committed = true;
+                }
                 let encoded = (|| {
+                    graph.prepare_phases(&rotary, start)?;
                     let state = graph.embed_target(tokens, image.as_ref())?;
                     let selected = prefetch.wait()?;
                     let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
                     graph.layers(
-                        storage, &mut pass, state, selected, width, self.flash, taps, text_mask,
+                        storage,
+                        &mut pass,
+                        state,
+                        selected,
+                        width,
+                        self.flash,
+                        taps,
+                        text_mask,
+                        step,
+                        tail.as_ref(),
                     )
                 })();
                 // Settle even a partially encoded pass before allowing rollback.
@@ -294,15 +404,15 @@ impl Flash1017 {
                     invalid.as_slice::<u32>()?[0] == 0,
                     "invalid V4.1 activation, route or attention"
                 );
-                logits = Some(result);
+                logits = result;
                 Ok(())
             },
         )?;
-        logits.context("V4.1 append produced no logits")
+        Ok(logits)
     }
 }
 
-impl Encode<'_, '_> {
+impl<'a> Encode<'a, '_> {
     fn embed(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
         let embedding = self.weights.raw_matrix_ref("token_embd.weight")?;
         let hidden = self.shape.hidden_dim();
@@ -350,22 +460,50 @@ impl Encode<'_, '_> {
         flash: bool,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
-    ) -> Result<MlxBuffer> {
+        step: Step,
+        tail: Option<&'a Rotary>,
+    ) -> Result<Option<MlxBuffer>> {
+        let mut cropped = None;
+        let mut scratch = MlxBufferPool::new();
         for layer in 0..self.cfg.layer_plans.len() {
+            if matches!(step, Step::Encode | Step::Replay)
+                && self.served.is_some_and(|s| layer == s.split)
+            {
+                self.compress_split(layer, storage, pass, &state)?;
+                if step == Step::Encode {
+                    return Ok(None);
+                }
+                cropped = ced::tail_mask(text_mask, self.rows)?;
+                state = self.replay_tail(pass, &state, tail.context("missing CED phases")?)?;
+            }
             state = self.layer(
-                layer, storage, pass, state, selected, width, flash, taps, text_mask,
+                layer,
+                &mut scratch,
+                storage,
+                pass,
+                state,
+                selected,
+                width,
+                flash,
+                taps,
+                cropped.as_ref().or(text_mask),
             )?;
         }
-        self.forward_logits(&state, pass.head_pre_mix()?)
+        #[cfg(test)]
+        if step == Step::Slice {
+            return Ok(None);
+        }
+        self.logits(&state, pass, step).map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn layer(
         &mut self,
         layer: usize,
+        scratch: &mut MlxBufferPool,
         storage: &Storage,
         pass: &mut Forward<'_>,
-        mut state: MlxBuffer,
+        input: MlxBuffer,
         selected: &[half::bf16],
         width: usize,
         flash: bool,
@@ -373,12 +511,20 @@ impl Encode<'_, '_> {
         text_mask: Option<&MlxBuffer>,
     ) -> Result<MlxBuffer> {
         let plan = &self.cfg.layer_plans[layer];
+        // Gated verification retains both projections for partial commit.
+        // B3 also holds immutable views until the entire submission finishes.
+        let recycle = self.served.is_some() && !(pass.verified.is_some() && plan.ratio() == 2);
+        #[cfg(test)]
+        let recycle = recycle && !trace::capturing();
+        let _layer = recycle.then(|| LayerScratch::enter(scratch));
+        let injected;
+        let mut state = &input;
         if let LayerPlan::Flash1017 {
             engram_slot: Some(slot),
             ..
         } = *plan
         {
-            let mut gathered = alloc(
+            let mut gathered = alloc_persistent(
                 self.device,
                 DType::BF16,
                 vec![self.rows, width],
@@ -394,28 +540,41 @@ impl Encode<'_, '_> {
                     token[slot * width..(slot + 1) * width].reinterpret_cast(),
                 );
             }
-            state = self.inject_engram(layer, &state, &gathered, text_mask)?;
+            injected = self.inject_engram(layer, state, &gathered, text_mask)?;
+            state = &injected;
         }
         if let Some(taps) = taps {
-            taps.record(self, layer, &state)?;
+            taps.record(self, layer, state)?;
         }
         #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.residual_in"), &state)?;
+        trace::hold(&format!("blk.{layer}.residual_in"), state)?;
         let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
-            self.hc_pre(layer, "attn", &state, prev, next)
+            self.hc_pre(layer, "attn", state, prev, next)
         })?;
         let buffers = storage.layer(layer, self.start + self.rows)?;
         let y = self
             .attention(layer, &x, pass, &buffers, flash)
             .with_context(|| format!("V4.1 attention at layer {layer}"))?;
-        state = self.hc_post(&state, &y, &post, &comb)?;
+        let state = self.hc_post(state, &y, &post, &comb)?;
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
         let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
             self.hc_pre(layer, "ffn", &state, prev, next)
         })?;
         let y = self
             .ffn(layer, &x, text_mask)
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
-        state = self.hc_post(&state, &y, &post, &comb)?;
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.ffn"), &y)?;
+        // Attention has consumed the old residual. Only this lane's own
+        // embedding (or CED tail view) carries state across layer boundaries.
+        let state = if recycle {
+            self.hc_post_into(&state, &y, &post, &comb, &input)?;
+            self.session.barrier();
+            input
+        } else {
+            self.hc_post(&state, &y, &post, &comb)?
+        };
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         Ok(state)

@@ -9,6 +9,13 @@ use mlx_native::ops::deepseek41_moe_routing::{
 
 use super::super::forward_support::{alloc_host_input, expert_matmul, ExpertMatmulRoute};
 use super::*;
+use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_router_mm;
+use mlx_native::ops::deepseek41_served_route::{
+    dispatch_deepseek41_served_gate, dispatch_deepseek41_served_reduce,
+    dispatch_deepseek41_served_route, dispatch_deepseek41_served_swiglu,
+    dispatch_deepseek41_served_swiglu_raw,
+};
+mod served;
 
 impl Encode<'_, '_> {
     /// `x` is the BF16-rounded FFN norm in F32 storage. The optional mask is
@@ -21,13 +28,61 @@ impl Encode<'_, '_> {
     ) -> Result<MlxBuffer> {
         let prefix = format!("blk.{layer}");
         let moe = Moe {
+            served: self.served.is_some(),
             device: self.device,
             shape: self.shape,
             invalid: self.invalid,
         };
         // Gate.forward casts both operands to float. No FP8 input or BF16
         // output boundary belongs between the norm and sqrt-softplus.
-        let logits = self.linear(x, &format!("{prefix}.ffn_gate_inp.weight"), false, false)?;
+        let name = format!("{prefix}.ffn_gate_inp.weight");
+        let logits = if moe.served {
+            let w = self.weights.raw_matrix_ref(&name)?;
+            let n = self.shape.experts();
+            let out = alloc(self.device, DType::F32, vec![self.rows, n], "served router")?;
+            if self.rows <= 16 {
+                self.session.barrier_between(&[x, w.buffer], &[&out]);
+                dispatch_deepseek41_served_gate(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    x,
+                    w.buffer,
+                    &out,
+                    self.shape,
+                    self.rows,
+                )?;
+            } else if matches!(self.shape, DeepSeek41Shape::Main) && w.buffer.dtype() == DType::BF16
+            {
+                self.session.barrier_between(&[x, w.buffer], &[&out]);
+                dispatch_deepseek41_served_router_mm(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    x,
+                    w.buffer,
+                    &out,
+                )?;
+            } else if w.buffer.dtype() == DType::BF16 {
+                self.dense_bf16_into(x, w.buffer, &out)?;
+            } else {
+                super::super::forward_support::raw_matmul(
+                    self.session,
+                    self.registry,
+                    self.device,
+                    x,
+                    &w,
+                    &out,
+                    self.rows,
+                    n,
+                    self.shape.hidden_dim(),
+                    &name,
+                )?;
+            }
+            out
+        } else {
+            self.linear(x, &name, false, false)?
+        };
         let text_bias = self
             .weights
             .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
@@ -46,67 +101,92 @@ impl Encode<'_, '_> {
             trace::hold(&format!("{prefix}.weights"), &routes.weights)?;
         }
 
-        // All four gate/up projections quantize the same normalized rows.
+        // Only the diagnostic graph simulates the FP8 activation quantizer.
         let fp8 = DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32;
-        let input = self.fake_quant(x, fp8)?;
+        let quantized;
+        let input = if self.served.is_some() {
+            x
+        } else {
+            quantized = self.fake_quant(x, fp8)?;
+            &quantized
+        };
         #[cfg(test)]
-        trace::quant(&format!("{prefix}.expert_input"), x, &input)?;
+        if !moe.served {
+            trace::quant(&format!("{prefix}.expert_input"), x, input)?;
+        }
         let k = self.shape.top_k();
         let inter = self.shape.intermediate_dim();
         let hidden = self.shape.hidden_dim();
-        let gate = self.routed_linear(
-            &input,
-            &routes.safe_ids,
-            &format!("{prefix}.ffn_gate_exps.weight"),
-            k,
-            inter,
-        )?;
-        let up = self.routed_linear(
-            &input,
-            &routes.safe_ids,
-            &format!("{prefix}.ffn_up_exps.weight"),
-            k,
-            inter,
-        )?;
-        let activated = moe.activate(
-            self.session,
-            self.registry,
-            &gate,
-            &up,
-            Some(&routes.weights),
-        )?;
-        // Weight *before* the BF16 cast and FP8 quantizer in fake_quant.
-        // Each (token, slot) now has its own input and uses exactly one ID.
-        let down_input = self.fake_quant(&activated, fp8)?;
-        #[cfg(test)]
-        {
-            trace::quant(&format!("{prefix}.expert_down"), &activated, &down_input)?;
-            trace::hold(&format!("{prefix}.expert_gate"), &gate)?;
-            trace::hold(&format!("{prefix}.expert_up"), &up)?;
+        // In the lossless trunk, packed MXFP4 consumes BF16 values directly.
+        // Staging these through FP16 loses small, weighted SwiGLU outputs.
+        let lossless_target = moe.served
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.weights, GraphWeights::Target(_));
+        if lossless_target && self.rows <= 6 && self.floor.is_none() && text_mask.is_none() {
+            return self.served_experts(input, &routes, &prefix, true);
         }
-        let routed = self.routed_linear(
-            &down_input,
-            &routes.safe_ids,
-            &format!("{prefix}.ffn_down_exps.weight"),
-            1,
-            hidden,
-        )?;
+        let routed = if lossless_target
+            || (moe.served && matches!(self.shape, DeepSeek41Shape::Dspark) && self.rows <= 16)
+        {
+            self.served_experts(input, &routes, &prefix, false)?
+        } else {
+            let gate = self.routed_linear(
+                input,
+                &routes.safe_ids,
+                &format!("{prefix}.ffn_gate_exps.weight"),
+                k,
+                inter,
+            )?;
+            let up = self.routed_linear(
+                input,
+                &routes.safe_ids,
+                &format!("{prefix}.ffn_up_exps.weight"),
+                k,
+                inter,
+            )?;
+            let activated = moe.activate(
+                self.session,
+                self.registry,
+                &gate,
+                &up,
+                Some(&routes.weights),
+            )?;
+            // Weight *before* the BF16 cast and FP8 quantizer in fake_quant.
+            // Each (token, slot) now has its own input and uses exactly one ID.
+            let quantized;
+            let down_input = if moe.served {
+                &activated
+            } else {
+                quantized = self.fake_quant(&activated, fp8)?;
+                &quantized
+            };
+            #[cfg(test)]
+            {
+                if !moe.served {
+                    trace::quant(&format!("{prefix}.expert_down"), &activated, down_input)?;
+                }
+                trace::hold(&format!("{prefix}.expert_gate"), &gate)?;
+                trace::hold(&format!("{prefix}.expert_up"), &up)?;
+            }
+            self.routed_linear(
+                down_input,
+                &routes.safe_ids,
+                &format!("{prefix}.ffn_down_exps.weight"),
+                1,
+                hidden,
+            )?
+        };
         let routed = routed.with_shape(vec![self.rows, k, hidden])?;
         #[cfg(test)]
         trace::hold(&format!("{prefix}.expert_result"), &routed)?;
 
         let gate = self.linear(
-            &input,
+            input,
             &format!("{prefix}.ffn_gate_shexp.weight"),
             false,
             true,
         )?;
-        let up = self.linear(
-            &input,
-            &format!("{prefix}.ffn_up_shexp.weight"),
-            false,
-            true,
-        )?;
+        let up = self.linear(input, &format!("{prefix}.ffn_up_shexp.weight"), false, true)?;
         let activated = moe.activate(self.session, self.registry, &gate, &up, None)?;
         let shared = self.linear(
             &activated,
@@ -121,7 +201,11 @@ impl Encode<'_, '_> {
             &routed,
             &shared,
         )?;
-        self.rounded(&sum)
+        if moe.served {
+            Ok(sum)
+        } else {
+            self.rounded(&sum)
+        }
     }
 
     fn routed_linear(
@@ -154,11 +238,19 @@ impl Encode<'_, '_> {
             self.shape.experts(),
             width,
             input.shape()[1],
-            ExpertMatmulRoute::ForceMv,
+            if self.served.is_some() {
+                ExpertMatmulRoute::Auto
+            } else {
+                ExpertMatmulRoute::ForceMv
+            },
             None,
             name,
         )?;
-        self.rounded(&output)
+        if self.served.is_some() {
+            Ok(output)
+        } else {
+            self.rounded(&output)
+        }
     }
 }
 
@@ -170,6 +262,7 @@ struct Routes {
 
 /// Native operations that do not require the resident expert matrices.
 struct Moe<'a> {
+    served: bool,
     device: &'a MlxDevice,
     shape: DeepSeek41Shape,
     invalid: &'a MlxBuffer,
@@ -191,7 +284,12 @@ impl Moe<'_> {
         let safe_ids = alloc(self.device, DType::U32, vec![rows, k], "MoE safe IDs")?;
         let mut score = |x: &MlxBuffer, bias: &MlxBuffer, ids: &MlxBuffer, w: &MlxBuffer| {
             session.barrier_between(&[x, bias], &[ids, w, self.invalid]);
-            dispatch_deepseek41_moe_score_route(
+            let route = if self.served {
+                dispatch_deepseek41_served_route
+            } else {
+                dispatch_deepseek41_moe_score_route
+            };
+            route(
                 session.encoder_mut(),
                 registry,
                 self.device,
@@ -259,7 +357,14 @@ impl Moe<'_> {
         } else {
             session.barrier_between(&[gate, up], &[&output, self.invalid]);
         }
-        dispatch_deepseek41_moe_swiglu(
+        let activate = if self.served && weights.is_some() {
+            dispatch_deepseek41_served_swiglu_raw
+        } else if self.served {
+            dispatch_deepseek41_served_swiglu
+        } else {
+            dispatch_deepseek41_moe_swiglu
+        };
+        activate(
             session.encoder_mut(),
             registry,
             self.device,
@@ -282,6 +387,27 @@ impl Moe<'_> {
         routed: &MlxBuffer,
         shared: &MlxBuffer,
     ) -> Result<MlxBuffer> {
+        if self.served {
+            let out = alloc(
+                self.device,
+                DType::F32,
+                shared.shape().to_vec(),
+                "served expert sum",
+            )?;
+            session.barrier_between(&[routed, shared], &[&out, self.invalid]);
+            dispatch_deepseek41_served_reduce(
+                session.encoder_mut(),
+                registry,
+                self.device,
+                routed,
+                shared,
+                &out,
+                self.invalid,
+                self.shape,
+                shared.shape()[0],
+            )?;
+            return Ok(out);
+        }
         // The down projections already consumed the weighted activations.
         // Accumulate them in ascending expert order and add shared last.
         let mut ones = alloc_host_input(
@@ -363,6 +489,7 @@ mod tests {
         let mut invalid = alloc(&device, DType::U32, vec![1], "MoE status")?;
         invalid.as_logical_mut_slice::<u32>()?[0] = 0;
         let moe = Moe {
+            served: false,
             device: &device,
             shape,
             invalid: &invalid,

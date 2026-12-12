@@ -1,0 +1,351 @@
+//! B6-bound trained teacher replay. No score at a rejected suffix can be
+//! relabelled as a committed position. Load through the actual serving gate.
+use super::*;
+use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
+use crate::serve::kv_persist::lcp_registry::LcpResumeBudget;
+use mlx_native::MlxBuffer;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write};
+
+#[derive(Deserialize)]
+struct Case {
+    name: String,
+    session: usize,
+    #[serde(default)]
+    primer: Vec<usize>,
+    donor: Option<Vec<u32>>,
+    prompt: usize,
+    count: usize,
+    ids: Vec<u32>,
+    records: Vec<Record>,
+    image: Option<String>,
+    forwarded: Vec<u32>,
+    cached: usize,
+    targets: Vec<(usize, usize)>,
+    draft_blocks: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    mode: String,
+    at: usize,
+    ids: Vec<u32>,
+    tail: usize,
+}
+
+impl Case {
+    fn images(
+        &self,
+        encoder: &mut Option<crate::inference::vision::deepseek41::VisionEncoder>,
+    ) -> Result<
+        Option<(
+            [u8; 32],
+            Vec<crate::inference::models::deepseek4::flash1017::ImageSpan>,
+        )>,
+    > {
+        use crate::core::deepseek_v41_encoding::OrderedValue;
+        let Some(url) = &self.image else {
+            return Ok(None);
+        };
+        ensure!(
+            url.starts_with("data:image/png;base64,"),
+            "only inline teacher PNGs"
+        );
+        let mut raw = self.ids[..self.prompt].to_vec();
+        raw.dedup_by(|a, b| *a == 129264 && *b == 129264);
+        let record = OrderedValue::Object(vec![("url".into(), OrderedValue::String(url.clone()))]);
+        let (expanded, images) = vision::PromptImages::expand(&raw, &[record], None)?;
+        ensure!(
+            expanded == self.ids[..self.prompt],
+            "teacher image position or grid changed"
+        );
+        Ok(Some((
+            images.fingerprint,
+            images.encode(encoder.as_mut(), 0)?,
+        )))
+    }
+}
+
+fn write_scores(
+    file: &mut fs::File,
+    logits: &MlxBuffer,
+    range: std::ops::Range<usize>,
+) -> Result<()> {
+    let rows = logits.as_logical_slice::<f32>()?;
+    ensure!(
+        rows.len() % 129280 == 0 && range.end <= rows.len() / 129280,
+        "invalid output extent"
+    );
+    let scores = &rows[range.start * 129280..range.end * 129280];
+    ensure!(
+        scores.iter().all(|v| v.is_finite()),
+        "non-finite trained output"
+    );
+    file.write_all(bytemuck::cast_slice(scores))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the B6 prompt ledger, matched C9a model and exclusive Studio reservation"]
+fn trained_served_logits() -> Result<()> {
+    let path = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .with_context(|| format!("set {name}"))
+    };
+    let ledger = fs::read(path("HF2Q_G7_LEDGER")?)?;
+    let digest = hex::encode(Sha256::digest(&ledger));
+    ensure!(
+        digest == std::env::var("HF2Q_G7_SHA256")?,
+        "unbound teacher ledger"
+    );
+    let cases: Vec<Case> = serde_json::from_slice(&ledger)?;
+    ensure!(!cases.is_empty(), "no teacher rows");
+    let output = path("HF2Q_G7_OUTPUT")?;
+    fs::create_dir(&output)?;
+    let options = LoadOptions {
+        model_path: path("MODEL")?,
+        tokenizer_path: None,
+        config_path: None,
+        dwq_overlay_path: None,
+        kv_persist_dir: None,
+        kv_persist_budget_bytes: 0,
+        glp_path: None,
+        glp_alpha: None,
+        kv_graft_path: None,
+        lcp_resume_budget: LcpResumeBudget::DEFAULT,
+    };
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut loaded = Deepseek41LoadedModel::load_with_context(&options, Some(8192), None)?;
+    ensure!(loaded.plain_cost.is_some(), "expected a served target");
+    let draft = loaded.draft.as_ref().context("expected DSpark")?;
+    let mut session = None;
+    for (i, case) in cases.iter().enumerate() {
+        let p = case.prompt;
+        ensure!(
+            p > 0
+                && case.count > 0
+                && case.targets.len() == case.count
+                && case.ids.len() == p + case.count - 1,
+            "incomplete committed ledger"
+        );
+        let prompt = &case.ids[..p];
+        let mode = if case.image.is_some() {
+            "vision"
+        } else {
+            "main"
+        };
+        let mut main = fs::File::create_new(output.join(format!("{i:03}.{mode}.f32")))?;
+        let mut stages = fs::File::create_new(output.join(format!("{i:03}.dspark.f32")))?;
+        let images = case.images(&mut loaded.vision)?;
+        let options = EncodeOptions::new(ThinkingMode::Chat);
+        if session != Some(case.session) {
+            loaded.session.reset()?;
+            session = Some(case.session);
+            if let Some(donor) = &case.donor {
+                ensure!(
+                    case.primer.is_empty() && images.is_none() && case.records[0].mode == "replay",
+                    "unexpected approximate restore"
+                );
+                let init = loaded.session.prefill_with(
+                    donor,
+                    &options,
+                    None,
+                    None,
+                    |model, chunk, remaining| {
+                        model.prompt_chunk(chunk, &[], remaining, Some(draft))
+                    },
+                )?;
+                ensure!(init.cached_tokens == 0, "slice donor not cold");
+                loaded
+                    .session
+                    .teacher_slice(prompt, case.cached, &options, draft)?;
+                eprintln!("{} approximate SWA replay at {}", case.name, case.cached);
+            } else if !case.primer.is_empty() {
+                ensure!(
+                    images.is_none() && case.cached + 1 == p,
+                    "unexpected initialized prompt"
+                );
+                let mut spans = case.primer.iter();
+                let cold = loaded.session.prefill_with(
+                    prompt,
+                    &options,
+                    None,
+                    None,
+                    |model, mut chunk, remaining| {
+                        if model.cache().position() == p - 1 {
+                            return model.prompt_chunk(chunk, &[], remaining, Some(draft));
+                        }
+                        let mut output = None;
+                        while !chunk.is_empty() {
+                            let width = *spans.next().context("missing initializer span")?;
+                            ensure!(
+                                width > 0 && width <= chunk.len(),
+                                "invalid initializer span"
+                            );
+                            let (ids, rest) = chunk.split_at(width);
+                            output = model.prompt_chunk(
+                                ids,
+                                &[],
+                                remaining + rest.len(),
+                                Some(draft),
+                            )?;
+                            chunk = rest;
+                        }
+                        Ok(output)
+                    },
+                )?;
+                ensure!(
+                    cold.cached_tokens == 0 && spans.next().is_none(),
+                    "incomplete cold initialization"
+                );
+            }
+        } else {
+            ensure!(
+                case.primer.is_empty() && case.donor.is_none(),
+                "unexpected mid-session initializer"
+            );
+        }
+        loaded.session.teacher_anchor(
+            prompt,
+            &options,
+            images.as_ref().map(|x| x.0),
+            case.cached,
+        )?;
+
+        let mut spans = case.records[..=case.targets[0].0]
+            .iter()
+            .filter(|x| matches!(x.mode.as_str(), "last" | "encode"));
+        let prefill = loaded.session.prefill_with(
+            prompt,
+            &options,
+            None,
+            images.as_ref().map(|x| x.0),
+            |model, chunk, remaining| {
+                let block = spans.next().context("missing reference prefill span")?;
+                ensure!(
+                    block.at == model.cache().position() && block.ids == chunk,
+                    "teacher changed prefill schedule at {}",
+                    case.name
+                );
+                let row = model.prompt_chunk(
+                    chunk,
+                    images.as_ref().map_or(&[], |x| x.1.as_slice()),
+                    remaining,
+                    Some(draft),
+                )?;
+                ensure!(
+                    row.is_some() == (block.mode == "last"),
+                    "different encoder boundary at {}",
+                    case.name
+                );
+                Ok(row)
+            },
+        )?;
+        ensure!(spans.next().is_none(), "unconsumed prefill span");
+        eprintln!(
+            "{} prompt={} cached={} rows={}",
+            case.name, p, prefill.cached_tokens, case.count
+        );
+        ensure!(
+            prefill.cached_tokens == case.cached,
+            "teacher restored a different prefix"
+        );
+        let n = prefill.logits.shape()[0];
+        write_scores(&mut main, &prefill.logits, n - 1..n)?;
+        let model = loaded.session.decode_model()?;
+        ensure!(case.forwarded.len() <= 2, "unexpected teacher suffix");
+        let extent = case.ids.len() + case.forwarded.len();
+        let mut scored = 1;
+        let mut emitted = 0;
+        for (j, block) in case.records.iter().enumerate() {
+            if block.mode == "draft" && case.draft_blocks.contains(&j) {
+                ensure!(
+                    model.cache().position() == block.at && block.ids[0] == case.ids[block.at],
+                    "wrong draft prefix"
+                );
+                ensure!(block.ids.len() == 6, "invalid draft block");
+                let proposal = draft.teacher_block(model, block.ids[..5].try_into()?)?;
+                let chain = proposal.ids.as_logical_slice::<i32>()?;
+                ensure!(chain.len() == block.ids.len(), "draft width");
+                write_scores(&mut stages, &proposal.logits, 0..chain.len() - 1)?;
+                emitted += 1;
+                continue;
+            }
+            let start = model.cache().position();
+            // Score only committed predictions. The verified final token
+            // and EOS have no scored successor, but their original block
+            // width still determines the next turn's target and draft KV.
+            ensure!(start <= extent, "teacher exceeded committed prefix");
+            let terminal = scored == case.count;
+            if terminal {
+                if start == extent || !matches!(block.mode.as_str(), "last" | "all") {
+                    continue;
+                }
+            } else if case.targets[scored].0 != j {
+                continue;
+            }
+            let scores = case.targets[scored..]
+                .iter()
+                .take_while(|(index, _)| *index == j)
+                .count();
+            let keep = if scored + scores == case.count {
+                block.ids.len().min(extent - start)
+            } else {
+                scores
+            };
+            ensure!(
+                matches!(block.mode.as_str(), "last" | "all")
+                    && block.at == start
+                    && block.tail == 0
+                    && block.ids.len() <= 24
+                    && keep > 0
+                    && scores <= keep
+                    && keep <= block.ids.len(),
+                "wrong target block at {}:{}",
+                case.name,
+                start
+            );
+            ensure!(
+                case.targets[scored..scored + scores]
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, &(_, k))| idx == k),
+                "non-contiguous target rows"
+            );
+            ensure!(
+                case.ids
+                    .iter()
+                    .chain(&case.forwarded)
+                    .skip(start)
+                    .take(keep)
+                    .eq(&block.ids[..keep]),
+                "wrong prefix at {}:{}",
+                case.name,
+                start
+            );
+            let anchor = model.cache().snapshot()?;
+            let (logits, taps, pools) = model.verify_block(&block.ids)?;
+            write_scores(&mut main, &logits, 0..scores)?;
+            if keep < block.ids.len() {
+                model.cache().retain_verified(&anchor, keep, pools)?;
+            }
+            draft.capture(model, &taps, 0..keep)?;
+            scored += scores;
+        }
+        ensure!(
+            model
+                .cache()
+                .committed_tokens()
+                .iter()
+                .eq(case.ids.iter().chain(&case.forwarded))
+                && scored == case.count
+                && emitted == case.draft_blocks.len(),
+            "incomplete teacher case {}",
+            case.name
+        );
+    }
+    fs::write(output.join("binding"), digest)?;
+    Ok(())
+}

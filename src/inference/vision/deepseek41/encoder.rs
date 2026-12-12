@@ -6,8 +6,9 @@ use crate::serve::gpu::GpuContext;
 use anyhow::{ensure, Result};
 use half::bf16;
 use mlx_native::ops::{
+    deepseek41_served_norm::{dispatch_deepseek41_served_norm, ServedNorm},
     deepseek41_vision::{
-        dispatch_deepseek41_vision_swiglu_bf16, dispatch_deepseek41_vision_unfold3x3,
+        dispatch_deepseek41_vision_swiglu_bf16, dispatch_deepseek41_vision_unfold3x3, served,
     },
     elementwise::scalar_mul_f32_with_precision,
     encode_helpers::{as_bytes, KernelArg},
@@ -49,6 +50,7 @@ struct Layer {
 
 pub struct VisionEncoder {
     ctx: GpuContext,
+    served: bool,
     patch: Linear,
     layers: Vec<Layer>,
     norm: MlxBuffer,
@@ -79,7 +81,7 @@ impl VisionEncoder {
         };
         let linear = |name: &str, input, output, bias: bool| -> Result<Linear> {
             Ok(Linear {
-                weight: load(&format!("{name}.weight"))?,
+                weight: load(&format!("{name}.weight"))?.with_shape(vec![output, input])?,
                 bias: bias.then(|| load(&format!("{name}.bias"))).transpose()?,
                 input,
                 output,
@@ -99,6 +101,7 @@ impl VisionEncoder {
             });
         }
         Ok(Self {
+            served: false,
             patch: linear("v.patch_embd", PATCH, WIDTH, true)?,
             layers,
             norm: load("v.post_ln.weight")?,
@@ -111,6 +114,11 @@ impl VisionEncoder {
             end: load("v.token_embd.img_end")?,
             ctx,
         })
+    }
+
+    /// Select arithmetic once when the owning session selects served execution.
+    pub(crate) fn enable_served(&mut self) {
+        self.served = true;
     }
 
     /// One row for every image-span token, including learned delimiters.
@@ -150,23 +158,49 @@ impl VisionEncoder {
             *out = patch.to_f32();
         }
         let patch = &self.patch;
-        let mut x = run(&mut self.ctx, rows, |g| g.linear(&input, patch))?;
+        let mut x = run(&mut self.ctx, self.served, rows, |g| {
+            g.linear(&input, patch)
+        })?;
         drop(input);
         observe(Stage::Patch, &x)?;
-        let axis = rope::table(self.ctx.device(), h.max(w))?;
-        let mut scratch = attention::Scratch::new(self.ctx.device(), rows)?;
+        let (axis, mut scratch) = if self.served {
+            (rope::served_table(self.ctx.device(), h.max(w))?, None)
+        } else {
+            (
+                rope::table(self.ctx.device(), h.max(w))?,
+                Some(attention::Scratch::new(self.ctx.device(), rows)?),
+            )
+        };
         // Bound transient activation ownership even at the 1024-token cap.
         for layer in &self.layers {
-            let qkv = run(&mut self.ctx, rows, |g| g.project_qkv(&x, layer, &axis, w))?;
-            let attention = scratch.apply(&mut self.ctx, qkv)?;
-            x = run(&mut self.ctx, rows, |g| {
+            let qkv = run(&mut self.ctx, self.served, rows, |g| {
+                g.project_qkv(&x, layer, &axis, w)
+            })?;
+            let attention = if let Some(scratch) = &mut scratch {
+                scratch.apply(&mut self.ctx, qkv)?
+            } else {
+                run(&mut self.ctx, self.served, rows, |g| {
+                    let out = g.allocate(WIDTH)?;
+                    served::attention(
+                        g.encoder,
+                        g.registry,
+                        g.device.metal_device(),
+                        [&qkv.0, &qkv.1, &qkv.2],
+                        &out,
+                    )?;
+                    Ok(out)
+                })?
+            };
+            x = run(&mut self.ctx, self.served, rows, |g| {
                 g.finish_block(&x, layer, attention)
             })?;
             observe(Stage::Block, &x)?;
         }
-        x = run(&mut self.ctx, rows, |g| g.norm(&x, &self.norm))?;
+        x = run(&mut self.ctx, self.served, rows, |g| g.norm(&x, &self.norm))?;
         observe(Stage::Tower, &x)?;
-        let aligned = run(&mut self.ctx, lh * lw, |g| g.project(&x, h, w, &self.align))?;
+        let aligned = run(&mut self.ctx, self.served, lh * lw, |g| {
+            g.project(&x, h, w, &self.align)
+        })?;
         observe(Stage::Aligner, &aligned)?;
         let mut output = Vec::with_capacity(span * TEXT);
         let mut extend = |data: &[f32]| output.extend(data.iter().copied().map(bf16::from_f32));
@@ -191,11 +225,13 @@ struct Pass<'a> {
     encoder: &'a mut CommandEncoder,
     registry: &'a mut KernelRegistry,
     device: &'a MlxDevice,
+    served: bool,
     rows: usize,
 }
 
 fn run<T>(
     ctx: &mut GpuContext,
+    served: bool,
     rows: usize,
     encode: impl FnOnce(&mut Pass<'_>) -> Result<T>,
 ) -> Result<T> {
@@ -207,6 +243,7 @@ fn run<T>(
         encoder: session.encoder_mut(),
         registry,
         device: executor.device(),
+        served,
         rows,
     });
     session.finish()?;
@@ -261,6 +298,19 @@ impl Pass<'_> {
     }
 
     fn linear(&mut self, x: &MlxBuffer, weights: &Linear) -> Result<MlxBuffer> {
+        if self.served {
+            let result = self.allocate(weights.output)?;
+            served::linear(
+                self.encoder,
+                self.registry,
+                self.device.metal_device(),
+                x,
+                &weights.weight,
+                weights.bias.as_ref(),
+                &result,
+            )?;
+            return Ok(result);
+        }
         let format = match weights.weight.dtype() {
             DType::BF16 => 0,
             DType::F16 => 1,
@@ -298,6 +348,19 @@ impl Pass<'_> {
 
     fn norm(&mut self, x: &MlxBuffer, gain: &MlxBuffer) -> Result<MlxBuffer> {
         let result = self.allocate(WIDTH)?;
+        if self.served {
+            dispatch_deepseek41_served_norm(
+                self.encoder,
+                self.registry,
+                self.device,
+                x,
+                gain,
+                &result,
+                1e-6,
+                ServedNorm::Matrix,
+            )?;
+            return Ok(result);
+        }
         self.dispatch(
             RMS,
             &[
@@ -367,7 +430,12 @@ impl Pass<'_> {
         let gate = self.linear(&norm, &layer.gate)?;
         let up = self.linear(&norm, &layer.up)?;
         let hidden = self.allocate(MLP)?;
-        dispatch_deepseek41_vision_swiglu_bf16(
+        let swiglu = if self.served {
+            served::swiglu
+        } else {
+            dispatch_deepseek41_vision_swiglu_bf16
+        };
+        swiglu(
             self.encoder,
             self.registry,
             self.device.metal_device(),
@@ -400,16 +468,26 @@ impl Pass<'_> {
         self.encoder.memory_barrier();
         let hidden = self.linear(&patches, &weights[0])?;
         let activated = self.allocate(TEXT)?;
-        self.dispatch(
-            GELU,
-            &[
-                (0, KernelArg::Buffer(&hidden)),
-                (1, KernelArg::Buffer(&activated)),
-            ],
-            self.rows * TEXT / 256,
-            1,
-            256,
-        )?;
+        if self.served {
+            served::gelu(
+                self.encoder,
+                self.registry,
+                self.device.metal_device(),
+                &hidden,
+                &activated,
+            )?;
+        } else {
+            self.dispatch(
+                GELU,
+                &[
+                    (0, KernelArg::Buffer(&hidden)),
+                    (1, KernelArg::Buffer(&activated)),
+                ],
+                self.rows * TEXT / 256,
+                1,
+                256,
+            )?;
+        }
         self.linear(&activated, &weights[1])
     }
 }

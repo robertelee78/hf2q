@@ -546,6 +546,10 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # Experimental DeepSeek-V4.1-Flash-1017: lossless split set, text by default.
 # Set MAX_SLOTS=1..4 or SCHEDULER=fifo-serial for a single serial slot.
 # Add CHECK_ONLY=1 for static checks without loading the model.
+# HF2Q_DEEPSEEK41_EXECUTION defaults to diagnostic (full forward).
+# Set it to served for Flash-1017's long-prompt encoder/decoder split,
+# F16 attention paths and shared 8-bit output head. Outputs can differ
+# from diagnostic mode. Switching modes invalidates cached prefixes.
 # For single-slot speculative decoding, add MAX_SLOTS=1 and
 # HF2Q_DEEPSEEK41_SPECULATION=dspark (requires the bundled lossless drafter).
 # Speculation is off by default; DSPARK alone only inspects a file.

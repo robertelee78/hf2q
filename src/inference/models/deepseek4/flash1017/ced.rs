@@ -1,0 +1,194 @@
+//! Transaction plan for the causal encoder/decoder split. The caller supplies
+//! distance to the next required anchor, not just distance to end-of-request.
+use super::super::layer_plan::Compressor1017;
+use super::*;
+
+pub(super) const WINDOW: usize = 128;
+const MIN_SPAN: usize = WINDOW + 256;
+
+#[derive(Clone, Copy)]
+pub(super) enum Intent {
+    All,
+    Prompt { remaining: usize },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    All,
+    Last,
+    Encode,
+    Replay,
+    #[cfg(test)]
+    Slice,
+}
+
+impl Step {
+    pub(super) fn plan(
+        cache: &Cache,
+        served: bool,
+        rows: usize,
+        intent: Intent,
+        lane_budget: usize,
+    ) -> Result<Self> {
+        Self::resolve(
+            served,
+            cache.progress().decoder != cache.position(),
+            rows,
+            intent,
+            lane_budget,
+        )
+    }
+    fn resolve(
+        served: bool,
+        stale: bool,
+        rows: usize,
+        intent: Intent,
+        lane_budget: usize,
+    ) -> Result<Self> {
+        let Intent::Prompt { remaining } = intent else {
+            ensure!(!stale, "decode or verify on stale V4.1 decoder");
+            return Ok(Self::All);
+        };
+        if !served {
+            return Ok(Self::All);
+        }
+        if rows >= MIN_SPAN && remaining >= MIN_SPAN && lane_budget >= WINDOW {
+            return Ok(Self::Encode);
+        }
+        ensure!(
+            !stale || rows >= WINDOW,
+            "V4.1 decoder requires a complete replay window"
+        );
+        Ok(if stale || rows >= MIN_SPAN {
+            Self::Replay
+        } else {
+            Self::Last
+        })
+    }
+    pub(super) fn decoder(self, cache: &Cache, end: usize) -> usize {
+        if self == Self::Encode {
+            cache.progress().decoder
+        } else {
+            end
+        }
+    }
+    pub(super) fn tail(self, rotary: &Rotary, rows: usize) -> Result<Option<Rotary>> {
+        if self != Self::Replay {
+            return Ok(None);
+        }
+        let last = |buf: &MlxBuffer| tail(buf, rows, WINDOW);
+        Ok(Some(Rotary {
+            base: last(&rotary.base)?,
+            compressed: last(&rotary.compressed)?,
+            pairs: None,
+        }))
+    }
+}
+
+fn tail(buf: &MlxBuffer, rows: usize, keep: usize) -> Result<MlxBuffer> {
+    let stride = buf.element_count() / rows;
+    let mut shape = buf.shape().to_vec();
+    shape[0] = keep;
+    Ok(buf
+        .slice_view(
+            ((rows - keep) * stride * buf.dtype().size_of()) as u64,
+            keep * stride,
+        )
+        .with_shape(shape)?)
+}
+
+impl<'a> Encode<'a, '_> {
+    pub(super) fn compress_split(
+        &mut self,
+        layer: usize,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        state: &MlxBuffer,
+    ) -> Result<()> {
+        // Only the lagged mix feeds the compressor. The new HC coefficients
+        // belong to the attention residual, so compute them on replayed rows only.
+        let input = pass.attention_pre_mix(layer, |prev, _| self.collapse(state, prev))?;
+        let x = self.norm(&input, &format!("blk.{layer}.attn_norm.weight"))?;
+        let buffers = storage.layer(layer, self.start + self.rows)?;
+        self.publish_compressed_rows(layer, Compressor1017::Projection, &x, pass, &buffers)
+    }
+    pub(super) fn enter_tail(&mut self, rotary: &'a Rotary) {
+        self.start += self.rows - WINDOW;
+        self.rows = WINDOW;
+        self.rotary = rotary;
+        self.floor = Some(self.start);
+    }
+    pub(super) fn replay_tail(
+        &mut self,
+        pass: &mut Forward<'_>,
+        state: &MlxBuffer,
+        rotary: &'a Rotary,
+    ) -> Result<MlxBuffer> {
+        let state = tail(state, self.rows, WINDOW)?;
+        pass.replay_window(WINDOW)?;
+        self.enter_tail(rotary);
+        Ok(state)
+    }
+    pub(super) fn logits(
+        &mut self,
+        state: &MlxBuffer,
+        pass: &Forward<'_>,
+        step: Step,
+    ) -> Result<MlxBuffer> {
+        let mix = pass.head_pre_mix()?;
+        if step == Step::All || self.rows == 1 {
+            return self.forward_logits(state, mix);
+        }
+        let residual = tail(state, self.rows, 1)?;
+        let mix = tail(mix, self.rows, 1)?;
+        self.rows = 1;
+        self.forward_logits(&residual, &mix)
+    }
+}
+
+pub(super) fn tail_mask(mask: Option<&MlxBuffer>, rows: usize) -> Result<Option<MlxBuffer>> {
+    let Some(mask) = mask else { return Ok(None) };
+    Ok(Some(
+        mask.slice_view((rows - WINDOW) as u64, WINDOW)
+            .with_shape(vec![1, WINDOW])?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_decoder_requires_the_entire_window_before_any_anchor_or_draw() -> Result<()> {
+        let plan = |rows, remaining, stale| {
+            Step::resolve(true, stale, rows, Intent::Prompt { remaining }, 512)
+        };
+        assert_eq!(plan(384, 384, false)?, Step::Encode);
+        assert_eq!(plan(384, 383, false)?, Step::Replay);
+        assert_eq!(plan(383, 384, false)?, Step::Last);
+        assert_eq!(plan(128, 0, true)?, Step::Replay);
+        assert!(plan(127, 0, true).is_err());
+        assert!(Step::resolve(true, true, 6, Intent::All, 512).is_err());
+        assert_eq!(
+            Step::resolve(true, false, 384, Intent::Prompt { remaining: 1000 }, 127)?,
+            Step::Replay
+        );
+        assert_eq!(Step::resolve(true, false, 6, Intent::All, 512)?, Step::All);
+        assert_eq!(
+            Step::resolve(false, false, 2048, Intent::Prompt { remaining: 8192 }, 512)?,
+            Step::All
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Flash1017 {
+    pub(crate) fn teacher_window(&mut self, tokens: &[u32], draft: &Draft) -> Result<()> {
+        ensure!(
+            tokens.len() == WINDOW && self.served.is_some(),
+            "invalid teacher window"
+        );
+        let taps = MainTaps::allocate(self, WINDOW)?;
+        self.forward_inner(tokens, &[], Some(&taps), Step::Slice, None)?;
+        draft.capture(self, &taps, 0..WINDOW)
+    }
+}

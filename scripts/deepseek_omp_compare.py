@@ -121,6 +121,9 @@ def compare(references, candidates, count, schema, sources, b6_hash):
     for i, ((reference_run, _), (candidate_run, _)) in enumerate(zip(ref, cand)):
         require(reference_run['reference_identity']['inputs']['host_receipt'] == candidate_run['host_receipt_sha256'],
                 'reference/candidate host mismatch')
+        require([c['sentinel'] for c in reference_run['clients']] ==
+                [c['sentinel'] for c in candidate_run['cohorts'][str(count)]['clients']],
+                'reference/candidate task sentinel mismatch')
         require(candidate_run['binary_sha256'] == cand[0][0]['binary_sha256'], 'changed candidate binary')
         pair = (candidate_run, reference_run) if i % 2 == 0 else (reference_run, candidate_run)
         if not i:

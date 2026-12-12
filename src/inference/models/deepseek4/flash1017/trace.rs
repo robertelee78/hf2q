@@ -12,6 +12,10 @@ thread_local! {
     static ACTIVE: RefCell<Option<Capture>> = const { RefCell::new(None) };
 }
 
+pub(super) fn capturing() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
 pub(super) fn hold(label: &str, x: &MlxBuffer) -> Result<()> {
     ACTIVE.with_borrow_mut(|state| {
         if let Some(views) = state {

@@ -68,6 +68,26 @@ pub(super) fn end_prefill_pool_layer() {
     end_transient_pool_cycle(TransientPoolPhase::Prefill);
 }
 
+/// Lend a submission-local arena to `alloc` for GPU-only layer temporaries.
+/// The caller must order the last reader before recycling and keep escaping
+/// outputs and host-written inputs outside the arena.
+pub(super) struct LayerScratch<'a>(&'a mut MlxBufferPool);
+
+impl<'a> LayerScratch<'a> {
+    pub(super) fn enter(pool: &'a mut MlxBufferPool) -> Self {
+        begin_prefill_pool_layer();
+        PREFILL_POOL.with_borrow_mut(|active| std::mem::swap(active, pool));
+        Self(pool)
+    }
+}
+
+impl Drop for LayerScratch<'_> {
+    fn drop(&mut self) {
+        end_prefill_pool_layer();
+        PREFILL_POOL.with_borrow_mut(|active| std::mem::swap(active, self.0));
+    }
+}
+
 pub(super) fn begin_prefill_submission_inputs() {
     debug_assert_eq!(
         TRANSIENT_POOL_PHASE.with(Cell::get),

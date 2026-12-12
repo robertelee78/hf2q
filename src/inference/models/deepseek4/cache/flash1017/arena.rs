@@ -135,6 +135,9 @@ impl ForwardArena {
             has_gated_history: completed != 0,
             top_k: prefix(&self.top_k, &[1, rows, DEEPSEEK41_INDEXER_TOP_K])?,
             candidates: prefix(&self.candidates, &[1, rows, blocks])?,
+            #[cfg(test)]
+            replay_committed: false,
+            verified: None,
             kv_owner: None,
             index_owner: None,
             candidate_owner: None,
@@ -214,6 +217,9 @@ pub struct Forward<'a> {
     has_gated_history: bool,
     top_k: Cow<'a, MlxBuffer>,
     candidates: Cow<'a, MlxBuffer>,
+    #[cfg(test)]
+    pub(crate) replay_committed: bool,
+    pub(crate) verified: Option<&'a mut super::VerifiedPools>,
     kv_owner: Option<(usize, Compressor1017)>,
     index_owner: Option<usize>,
     candidate_owner: Option<usize>,
@@ -241,6 +247,35 @@ impl Forward<'_> {
         let result = encode(&self.ffn_mix, &self.attention_mix)?;
         self.in_attention = true;
         Ok(result)
+    }
+
+    /// Re-enter the final producer with its global KV already published.
+    /// Preserve the preceding FFN mix and any reusable candidate masks at
+    /// exactly the positions retained by the decoder.
+    pub(crate) fn replay_window(&mut self, keep: usize) -> Result<()> {
+        ensure!(
+            self.in_attention && self.kv_owner == Some((self.layer, Compressor1017::Projection)),
+            "CED requires a published ratio-one source"
+        );
+        let rows = self.ffn_mix.shape()[0];
+        ensure!(keep > 0 && keep <= rows, "invalid CED window");
+        for (buf, axis) in [
+            (&mut self.attention_mix, 0),
+            (&mut self.ffn_mix, 0),
+            (&mut self.top_k, 1),
+            (&mut self.candidates, 1),
+        ] {
+            let stride = buf.element_count() / rows;
+            let mut shape = buf.shape().to_vec();
+            shape[axis] = keep;
+            let offset = (rows - keep) * stride * buf.dtype().size_of();
+            *buf = Cow::Owned(
+                buf.slice_view(offset as u64, keep * stride)
+                    .with_shape(shape)?,
+            );
+        }
+        self.in_attention = false;
+        Ok(())
     }
 
     fn attention(&self, layer: usize) -> Result<SharedAttention> {
@@ -278,6 +313,12 @@ impl Forward<'_> {
 
     pub fn shared_rows(&self, layer: usize) -> Result<Option<SharedRows<'_>>> {
         let plan = self.attention(layer)?;
+        // Only the trained teacher can replay an explicitly observed sliced
+        // prefix. The cache owns the global rows; this pass publishes none.
+        #[cfg(test)]
+        if self.replay_committed {
+            return Ok(None);
+        }
         ensure!(
             self.kv_owner == Some((owner(plan.kv, layer), plan.compressor)),
             "V4.1 KV rows not published for layer {layer}"

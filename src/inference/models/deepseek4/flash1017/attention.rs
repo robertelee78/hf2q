@@ -6,6 +6,9 @@ use super::*;
 use mlx_native::ops::deepseek41_attention::{
     dispatch_deepseek41_attention, dispatch_deepseek41_rotate, DeepSeek41AttentionParams,
 };
+use mlx_native::ops::deepseek41_decode::{dispatch_deepseek41_decode, DeepSeek41DecodePolicy};
+use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_TOP_K as TOP_K;
+use mlx_native::ops::deepseek41_prefill::{dispatch_deepseek41_prefill, DeepSeek41PrefillRoute};
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use mlx_native::ops::transpose::permute_021_f32;
 
@@ -136,7 +139,7 @@ impl Encode<'_, '_> {
         let sinks = self
             .weights
             .f32_state(&format!("blk.{layer}.attn_sinks.weight"))?;
-        let scores = (!flash)
+        let scores = (!flash && self.served.is_none())
             .then(|| {
                 alloc(
                     self.device,
@@ -148,7 +151,11 @@ impl Encode<'_, '_> {
             .transpose()?;
         let output = alloc(
             self.device,
-            DType::BF16,
+            if self.served.is_some() {
+                DType::F32
+            } else {
+                DType::BF16
+            },
             q.shape().to_vec(),
             "V4.1 attention output",
         )?;
@@ -157,25 +164,137 @@ impl Encode<'_, '_> {
             &[&q, slab, &window, sinks, top_k.unwrap_or(slab)],
             &[&output, self.invalid],
         );
-        dispatch_deepseek41_attention(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            &q,
-            slab,
-            &window,
-            sinks,
-            top_k,
-            scores.as_ref(),
-            self.invalid,
-            &output,
-            &DeepSeek41AttentionParams {
-                start_pos: self.start as u32,
-                window_offset: buffers.window_offset as u32,
-                compressed_offset: buffers.compressed_offset.unwrap_or(0) as u32,
-                ratio,
-            },
-        )?;
+        let p = DeepSeek41AttentionParams {
+            start_pos: self.start as u32,
+            window_offset: buffers.window_offset as u32,
+            compressed_offset: buffers.compressed_offset.unwrap_or(0) as u32,
+            ratio,
+        };
+        if self.served.is_none() {
+            dispatch_deepseek41_attention(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &q,
+                slab,
+                &window,
+                sinks,
+                top_k,
+                scores.as_ref(),
+                self.invalid,
+                &output,
+                &p,
+            )?;
+        } else if self.rows <= 16 && self.floor.is_none() {
+            let scratch = alloc(
+                self.device,
+                DType::F32,
+                vec![self.rows, HEADS, 8, DIM + 2],
+                "decode attention partials",
+            )?;
+            // Fused projection and tensor attention end at six rows. Up
+            // to sixteen rows still use the decode softmax, not prefill.
+            let policy = if self.rows <= 6 {
+                DeepSeek41DecodePolicy::Fused
+            } else {
+                DeepSeek41DecodePolicy::Unfused
+            };
+            // Fused selection pads to TOP_K with -1. Padding changes the
+            // split boundaries (and rounding) even though those picks are masked.
+            let k = match (top_k, policy) {
+                (None, _) => 0,
+                (Some(_), DeepSeek41DecodePolicy::Fused) => TOP_K as u32,
+                (Some(_), DeepSeek41DecodePolicy::Unfused) => {
+                    ((self.start + self.rows) / ratio as usize).min(TOP_K) as u32
+                }
+            };
+            tracing::trace!(
+                layer,
+                start = self.start,
+                rows = self.rows,
+                k,
+                ?policy,
+                "Flash-1017 decode"
+            );
+            dispatch_deepseek41_decode(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &q,
+                slab,
+                &window,
+                sinks,
+                top_k,
+                phases,
+                &scratch,
+                self.invalid,
+                &output,
+                &p,
+                k,
+                policy,
+            )?;
+        } else {
+            // The served profile partitions attention, not the preceding
+            // weighted projections. Each span sees its own logical K and
+            // the window left by the span immediately before it.
+            for offset in (0..self.rows).step_by(SPAN) {
+                let n = (self.rows - offset).min(SPAN);
+                let start = self.start + offset;
+                let p = DeepSeek41AttentionParams {
+                    start_pos: start as u32,
+                    ..p
+                };
+                let k = (start + n)
+                    .checked_div(ratio as usize)
+                    .unwrap_or(0)
+                    .min(TOP_K) as u32;
+                let route = match (k % 64 == 0, self.rows > SPAN) {
+                    (true, true) => DeepSeek41PrefillRoute::FlashGrouped,
+                    (true, false) => DeepSeek41PrefillRoute::Gather,
+                    (false, _) => DeepSeek41PrefillRoute::Wide,
+                };
+                let slice = |b: &MlxBuffer, axis: usize| -> Result<MlxBuffer> {
+                    let width = b.element_count() / self.rows;
+                    let mut shape = b.shape().to_vec();
+                    shape[axis] = n;
+                    Ok(
+                        b.slice_view((offset * width * b.dtype().size_of()) as u64, n * width)
+                            .with_shape(shape)?,
+                    )
+                };
+                tracing::trace!(
+                    layer,
+                    start,
+                    rows = n,
+                    k,
+                    floor = self.floor,
+                    ?route,
+                    "Flash-1017 served attention"
+                );
+                let incoming = slice(&window, 1)?;
+                let out = slice(&output, 1)?;
+                let picks = top_k.map(|x| slice(x, 1)).transpose()?;
+                self.session.barrier_between(&[slab], &[&out, self.invalid]);
+                dispatch_deepseek41_prefill(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &slice(&q, 1)?,
+                    slab,
+                    &incoming,
+                    sinks,
+                    picks.as_ref(),
+                    &slice(phases, 0)?,
+                    self.invalid,
+                    &out,
+                    &p,
+                    self.floor.unwrap_or(0) as u32,
+                    k,
+                    route,
+                )?;
+                self.commit_window(&incoming, &out, slab, &p, n)?;
+            }
+        }
         #[cfg(test)]
         {
             for (name, view) in [("q", &q), ("output", &output), ("sinks", sinks)] {
@@ -185,25 +304,12 @@ impl Encode<'_, '_> {
                 trace::snapshot(self, &format!("blk.{layer}.top_k"), ids)?;
             }
         }
-        let keep = self.rows.min(WINDOW);
-        let skip = self.rows - keep;
-        let ring = slab.slice_view((buffers.window_offset * DIM * 2) as u64, WINDOW * DIM);
-        let tail = window.slice_view((skip * DIM * 2) as u64, keep * DIM);
-        self.session.barrier_between(&[&output, &tail], &[slab]);
-        dispatch_kv_cache_copy(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device.metal_device(),
-            &tail,
-            &ring,
-            ((self.start + skip) % WINDOW) as u32,
-            DIM as u32,
-            keep as u32,
-            WINDOW as u32,
-            true,
-        )?;
+        if self.served.is_none() || (self.rows <= 16 && self.floor.is_none()) {
+            self.commit_window(&window, &output, slab, &p, self.rows)?;
+        }
         #[cfg(test)]
         {
+            let ring = slab.slice_view((buffers.window_offset * DIM * 2) as u64, WINDOW * DIM);
             let end = self.start + self.rows;
             trace::snapshot(
                 self,
@@ -222,6 +328,34 @@ impl Encode<'_, '_> {
             }
         }
         self.attention_output(layer, &output, phases)
+    }
+
+    fn commit_window(
+        &mut self,
+        window: &MlxBuffer,
+        output: &MlxBuffer,
+        slab: &MlxBuffer,
+        p: &DeepSeek41AttentionParams,
+        rows: usize,
+    ) -> Result<()> {
+        let keep = rows.min(WINDOW);
+        let skip = rows - keep;
+        let ring = slab.slice_view((p.window_offset as usize * DIM * 2) as u64, WINDOW * DIM);
+        let tail = window.slice_view((skip * DIM * 2) as u64, keep * DIM);
+        self.session.barrier_between(&[output, &tail], &[slab]);
+        dispatch_kv_cache_copy(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device.metal_device(),
+            &tail,
+            &ring,
+            ((p.start_pos as usize + skip) % WINDOW) as u32,
+            DIM as u32,
+            keep as u32,
+            WINDOW as u32,
+            true,
+        )?;
+        Ok(())
     }
 
     pub(super) fn query(
@@ -261,11 +395,17 @@ impl Encode<'_, '_> {
         output: &MlxBuffer,
         phases: &MlxBuffer,
     ) -> Result<MlxBuffer> {
-        let values = self.f32(&output.with_shape(vec![self.rows, HEADS, DIM])?)?;
-        let rotated = self.rope(&values, phases, true)?;
-        let values = self.fake_quant(&rotated.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
-        #[cfg(test)]
-        trace::quant(&format!("blk.{layer}.values"), &rotated, &values)?;
+        let values = if self.served.is_some() {
+            output.with_shape(vec![self.rows, HEADS * DIM])?
+        } else {
+            let values = self.f32(&output.with_shape(vec![self.rows, HEADS, DIM])?)?;
+            let rotated = self.rope(&values, phases, true)?;
+            let values =
+                self.fake_quant(&rotated.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
+            #[cfg(test)]
+            trace::quant(&format!("blk.{layer}.values"), &rotated, &values)?;
+            values
+        };
         let projected = self.output_groups(layer, &values)?;
         self.linear(
             &projected,
@@ -283,6 +423,44 @@ impl Encode<'_, '_> {
         let weights = self
             .weights
             .raw_matrix(&format!("blk.{layer}.attn_output_a.weight"))?;
+        if self.served.is_some()
+            && matches!(self.weights, GraphWeights::Target(_))
+            && self.floor.is_none()
+            && rows <= 6
+        {
+            let out = alloc(
+                self.device,
+                DType::F32,
+                vec![rows, groups * rank],
+                "served head projection",
+            )?;
+            self.session.barrier_between(&[input, weights], &[&out]);
+            mlx_native::ops::deepseek41_served_projection::dispatch_deepseek41_served_projection(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weights,
+                &out,
+            )?;
+            return Ok(out);
+        }
+        // Grouped output A runs per attention span, before joining for B.
+        // Below the 1024-row dense materialization boundary, a short final
+        // span uses the vector reduction even after full matrix spans.
+        let grouped = (groups, rank) == (8, 1024);
+        if self.served.is_some() && (grouped || (rows >= 8 && rank % 32 == 0)) {
+            let out = alloc(
+                self.device,
+                DType::F32,
+                vec![rows, groups * rank],
+                "served grouped projection",
+            )?;
+            let tail = rows % SPAN;
+            let vector = grouped && rows < 1024 && (1..=17).contains(&tail);
+            self.project_spans(input, weights, &out, if vector { tail } else { 0 }, vector)?;
+            return Ok(out);
+        }
         let separated = if rows == 1 {
             input.with_shape(vec![groups, rows, width])?
         } else {

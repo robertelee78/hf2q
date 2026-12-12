@@ -16,7 +16,7 @@ use hash::{EngramHashConfig, EngramHashState};
 use reader::{EngramIoPolicy, EngramPrefetch, EngramReader, EngramReaderConfig};
 
 /// One bounded prefill transaction, not a logical conversation/context limit.
-pub const MAX_ENGRAM_CHUNK_TOKENS: usize = 2048;
+pub const MAX_ENGRAM_CHUNK_TOKENS: usize = 8192;
 
 /// Binds the serialized hash geometry to its exact, excluded CPU table owner.
 /// Output is token, layer, n-gram/head, then the table's BF16 embedding row.

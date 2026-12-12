@@ -15,7 +15,8 @@ use mlx_native::ops::deepseek41_candidates::{
 };
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
-    DeepSeek41IndexerParams, DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
+    dispatch_deepseek41_indexer_into_served, DeepSeek41IndexerParams,
+    DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
     DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
 use mlx_native::ops::{elementwise::scalar_mul_f32_with_precision, ActivationPrecision};
@@ -45,7 +46,7 @@ impl Encode<'_, '_> {
             buffers.compressed_rows == end / ratio as usize,
             "wrong V4.1 compressed prefix at layer {layer}"
         );
-        if plan.kv == Source::Produce {
+        if plan.kv == Source::Produce && self.floor.is_none() {
             self.publish_compressed_rows(layer, plan.compressor, x, arena, buffers)?;
         }
         // The arena suppresses this dispatch only when the *whole prefix*
@@ -77,8 +78,8 @@ impl Encode<'_, '_> {
             trace::hold(&format!("blk.{layer}.query"), &q)?;
             let weights =
                 self.linear(x, &format!("blk.{layer}.indexer.proj.weight"), false, true)?;
-            // The BF16 projection and the scaled weights are distinct
-            // rounding boundaries. The score kernel receives widened values.
+            // Served keys and queries are BF16, but their head weighting
+            // stays in F32 after the projected BF16 boundary.
             self.session.barrier_between(&[&weights], &[&weights]);
             scalar_mul_f32_with_precision(
                 self.session.encoder_mut(),
@@ -87,8 +88,16 @@ impl Encode<'_, '_> {
                 &weights,
                 &weights,
                 weights.element_count(),
-                ((DIM * HEADS) as f32).sqrt().recip(),
-                ActivationPrecision::Bf16,
+                if self.served.is_some() {
+                    (DIM as f32).sqrt().recip() / (HEADS as f32).sqrt()
+                } else {
+                    ((DIM * HEADS) as f32).sqrt().recip()
+                },
+                if self.served.is_some() {
+                    ActivationPrecision::F32
+                } else {
+                    ActivationPrecision::Bf16
+                },
             )?;
             self.select_index_tiles(&q, &keys, &weights, ratio, step)
         })
@@ -142,7 +151,12 @@ impl Encode<'_, '_> {
             let ids = tile(step.top_k, first, [1, rows, TOP_K])?;
             self.session
                 .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
-            dispatch_deepseek41_indexer_into_bf16(
+            let score = if self.served.is_some() {
+                dispatch_deepseek41_indexer_into_served
+            } else {
+                dispatch_deepseek41_indexer_into_bf16
+            };
+            score(
                 self.session.encoder_mut(),
                 self.registry,
                 self.device,

@@ -315,7 +315,7 @@ fn header_and_staging_error_paths_refuse_before_mapping() {
     invalid.engram_workers = 0;
     assert!(ResourcePlan::from_gguf(&gguf, 129, 4, invalid).is_err());
     invalid = policy();
-    invalid.max_prefill_rows = 2049;
+    invalid.max_prefill_rows = super::super::engram::MAX_ENGRAM_CHUNK_TOKENS as u64 + 1;
     assert!(ResourcePlan::from_gguf(&gguf, 129, 4, invalid).is_err());
     invalid = policy();
     invalid.runtime_reserve_bytes = u64::MAX;

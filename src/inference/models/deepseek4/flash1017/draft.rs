@@ -5,6 +5,7 @@ use super::super::forward_support::{alloc_host_input, alloc_persistent};
 use super::super::residency::{MatvecKernels, RawMatrixRef};
 use super::*;
 use mlx_native::ops::deepseek41_attention::dispatch_deepseek41_dspark_attention;
+use mlx_native::ops::deepseek41_decode::dispatch_deepseek41_dspark_decode;
 use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use std::ops::Range;
@@ -65,6 +66,10 @@ pub struct MainTaps {
 
 impl MainTaps {
     pub(super) fn allocate(model: &Flash1017, rows: usize) -> Result<Self> {
+        Self::for_suffix(model, rows, rows)
+    }
+
+    pub(super) fn for_suffix(model: &Flash1017, input_rows: usize, rows: usize) -> Result<Self> {
         ensure!(
             (1..=MAX_ENGRAM_CHUNK_TOKENS).contains(&rows),
             "invalid tap length"
@@ -75,7 +80,7 @@ impl MainTaps {
         mean.as_mut_slice::<f32>()?.fill(0.25);
         Ok(Self {
             slot: model.cfg.clone(),
-            start: model.cache.position(),
+            start: model.cache.position() + (input_rows - rows),
             values: alloc_persistent(device, DType::F32, vec![rows, width], "DSpark main inputs")?,
             mean,
         })
@@ -222,7 +227,17 @@ impl Draft {
         taps: &MainTaps,
         rows: Range<usize>,
     ) -> Result<()> {
-        let start = self.bound_position(model)?;
+        let mut start = self.bound_position(model)?;
+        // A completed CED replay overwrites every draft key. No row from
+        // the stale interval may be read or advertised as a partial hit.
+        if model.served.is_some()
+            && start < taps.start
+            && rows == (0..WINDOW)
+            && taps.start + WINDOW == model.cache.position()
+            && model.cache.progress().decoder == model.cache.position()
+        {
+            start = taps.start;
+        }
         let end = taps.committed_end(model, start, &rows)?;
         ensure!(
             end <= self.weights.config().context_length,
@@ -302,7 +317,15 @@ impl Draft {
         );
         let features = taps.features(rows)?;
         let block = (start != 0)
-            .then(|| Rotary::new(model.ctx.device(), &self.slot, end, cfg.block_size))
+            .then(|| {
+                Rotary::for_forward(
+                    model.ctx.device(),
+                    &self.slot,
+                    end,
+                    cfg.block_size,
+                    model.served.is_some(),
+                )
+            })
             .transpose()?;
         let result = submit(
             model,
@@ -311,6 +334,9 @@ impl Draft {
             start,
             end - start,
             |graph| {
+                if let Some(block) = &block {
+                    graph.prepare_phases(block, end)?;
+                }
                 standalone.position = None;
                 let main = graph.draft_main(&features)?;
                 // The standalone B3 seed trace includes initial residuals and HC
@@ -343,23 +369,28 @@ fn submit(
 ) -> Result<Option<DraftBlock>> {
     let (executor, registry) = model.ctx.split();
     let device = executor.device();
-    let rotary = Rotary::new(device, &model.cfg, start, rows)?;
+    let rotary = Rotary::for_forward(device, &model.cfg, start, rows, model.served.is_some())?;
     let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
     let mut session = executor
         .begin()
         .map(crate::inference::native_observation::session)?;
-    let encoded = encode(&mut Encode {
+    let mut graph = Encode {
         session: &mut session,
         registry,
         device,
         cfg: &model.cfg,
         weights: GraphWeights::Draft(weights),
+        served: model.served.as_ref(),
+        floor: None,
         shape,
         start,
         rows,
         invalid: &invalid,
         rotary: &rotary,
-    });
+    };
+    let encoded = graph
+        .prepare_phases(&rotary, start)
+        .and_then(|_| encode(&mut graph));
     // Even a partially encoded window update must settle before rollback.
     session.finish()?;
     let result = encoded?;
@@ -499,24 +530,44 @@ impl Encode<'_, '_> {
             .f32_state(&format!("blk.{layer}.attn_sinks.weight"))?;
         let output = alloc(
             self.device,
-            DType::BF16,
+            if self.served.is_some() {
+                DType::F32
+            } else {
+                DType::BF16
+            },
             q.shape().to_vec(),
             "DSpark attention",
         )?;
         self.session
             .barrier_between(&[&q, ring, &block, sinks], &[&output, self.invalid]);
-        dispatch_deepseek41_dspark_attention(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            &q,
-            ring,
-            &block,
-            sinks,
-            self.invalid,
-            &output,
-            committed.min(WINDOW) as u32,
-        )?;
+        if self.served.is_some() {
+            dispatch_deepseek41_dspark_decode(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &q,
+                ring,
+                &block,
+                sinks,
+                phases,
+                self.invalid,
+                &output,
+                committed as u32,
+            )?;
+        } else {
+            dispatch_deepseek41_dspark_attention(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &q,
+                ring,
+                &block,
+                sinks,
+                self.invalid,
+                &output,
+                committed.min(WINDOW) as u32,
+            )?;
+        }
         #[cfg(test)]
         for (name, view) in [
             ("q", &q),

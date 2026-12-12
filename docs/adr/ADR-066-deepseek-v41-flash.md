@@ -1039,6 +1039,44 @@ Outcome: The full-quality model matches the working reference's served numerical
 
 Requirement: hf2q MUST implement and qualify the B6-served profile, including the applicable CED encoder/decoder replay path, attention precision, output-head policy and DSpark execution. The full-forward diagnostic remains available for localization; successful reference fast paths are not disabled to create an easier benchmark.
 
+`HF2Q_DEEPSEEK41_EXECUTION=served` selects the Flash-1017 profile for
+qualification. `diagnostic` (the experimental launcher's default) keeps
+full forward. The lossless files are unchanged. At load time the served
+target and DSpark share an affine 8-bit vocabulary head with groups of 64
+and BF16 scales and offsets. F16 attention is route-specific, not a change
+to the storage type of every KV row. Single-slot `HF2Q_DEEPSEEK41_SPECULATION=dspark`
+selects up to five proposals using request-local confidence and measured
+cost; `off` keeps the same target without drafting.
+
+For eligible prompt spans of at least 384 tokens, CED can defer decoder
+work while committing global compressor rows. Before decoding or taking
+an exact anchor, a stale decoder needs a complete 128-token window with
+the window floor at its start. This is not full-forward evaluation.
+Restoring a saved state in the same profile is distinct from replaying
+a sliced donor prefix in the reference comparison.
+
+With served execution, the configured slot count fixes each slot's maximum
+prefill chunk width, even when other slots are idle. This keeps the decoder
+replay boundary independent of concurrent requests and unary versus streamed
+delivery. It does not divide the context length between slots.
+
+To repeat the trained comparison on a reserved host, use the frozen
+`served_ledger` session directory (`ROOT`, with `teacher.json` and the
+original capture/control pairs), its independently recorded ledger
+`SHA256`, the C9a lossless descriptor `MODEL` and a fresh output path
+`OUT`. Stop the reference before loading hf2q. The ignored test runs the
+original block schedule; neither it nor the observer measures throughput.
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
+  HF2Q_DEEPSEEK41_SPECULATION=dspark HF2Q_DEEPSEEK41_VISION=on \
+  HF2Q_DEEPSEEK_PREFILL_WINDOWS=64 MODEL="$MODEL" \
+  HF2Q_G7_LEDGER="$ROOT/teacher.json" HF2Q_G7_SHA256="$SHA256" HF2Q_G7_OUTPUT="$OUT" \
+  cargo test --release --locked --bin hf2q trained_served_logits -- --ignored --test-threads=1
+PYTHONPATH=scripts python3 -m adr066_replay.served_quality \
+  "$ROOT" "$OUT" docs/research/adr066-thresholds.json "$SHA256"
+```
+
 Acceptance:
 
 - Teacher-forced and task-based quality remains within B6 bounds against the pinned Lossless reference; every difference from full-forward diagnostics is attributed to a declared mode.

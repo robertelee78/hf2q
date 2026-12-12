@@ -147,7 +147,10 @@ def collect_clients(output, binary, port, family, model, count, thinking, report
     try:
         with ExitStack() as stack:
             for rank in range(count):
-                sentinel = f'{secrets.token_hex(5).upper()}_CLIENT_{rank}'
+                # Sentinels enter the prompt and fixture. Match the frozen B6
+                # workload by rank; prepare_client still creates a fresh session.
+                prefix = f'B6_TRACE_{count}' if family == '1017' else secrets.token_hex(5).upper()
+                sentinel = f'{prefix}_CLIENT_{rank}'
                 proxy = stack.enter_context(HF2QProxy(output / f'proxy-{rank}', port, sentinel, TIMEOUT))
                 proxies.append(proxy)
                 client = prepare_client(output / f'client-{rank}', binary, proxy.port, model, thinking,

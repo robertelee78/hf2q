@@ -87,6 +87,9 @@ impl PendingAppend<'_> {
     }
 }
 
+/// Unpooled projections owned until acceptance, in producer order.
+pub(crate) type VerifiedPools = Vec<(usize, [MlxBuffer; 2])>;
+
 pub struct Snapshot {
     key: Arc<()>,
     overwrite: Vec<u8>,
@@ -274,6 +277,89 @@ impl Cache {
 
     fn restore_history(&mut self) -> Result<()> {
         self.history = hash_config(&self.config)?.restore_sequence(&self.tokens, &self.images)?;
+        Ok(())
+    }
+
+    /// Keep the actual verification prefix. Re-running fewer rows can change
+    /// BF16 reductions, so even the accepted keys would no longer be the ones
+    /// used to draw these tokens. Draft windows have not been published yet.
+    pub(crate) fn retain_verified(
+        &mut self,
+        anchor: &Snapshot,
+        keep: usize,
+        pools: VerifiedPools,
+    ) -> Result<()> {
+        use storage::Section;
+        let index = self.anchor_index(anchor)?;
+        let start = anchor.position;
+        let rows = self
+            .position()
+            .checked_sub(start)
+            .context("invalid verification anchor")?;
+        ensure!(
+            !self.poisoned
+                && (1..rows).contains(&keep)
+                && rows <= 128
+                && self.progress.decoder == self.position()
+                && self.progress.draft == start
+                && anchor.progress.decoder == start
+                && anchor.progress.draft == start,
+            "invalid verification prefix"
+        );
+        let end = start + keep;
+        let mut bytes = anchor.overwrite.as_slice();
+        let mut pending = pools.into_iter().flat_map(|(layer, [kv, gate])| {
+            [
+                (Section::PendingKv(layer), kv),
+                (Section::PendingScore(layer), gate),
+            ]
+        });
+        self.poisoned = true;
+        self.storage.sections_mut(start, false, |kind, dst| {
+            let (saved, rest) = bytes.split_at(dst.len());
+            bytes = rest;
+            match kind {
+                Section::Window(_) => {
+                    // At most one wrap, so no rejected row aliases an accepted one.
+                    let stride = dst.len() / 128;
+                    for pos in end..start + rows {
+                        let offset = (pos % 128) * stride;
+                        dst[offset..offset + stride]
+                            .copy_from_slice(&saved[offset..offset + stride]);
+                    }
+                }
+                Section::PendingKv(_) | Section::PendingScore(_) => {
+                    let (expected, projection) =
+                        pending.next().context("missing verification pool")?;
+                    ensure!(expected == kind, "misordered verification pool");
+                    let values: &[u8] = bytemuck::cast_slice(projection.as_logical_slice::<f32>()?);
+                    let stride = dst.len() / 2;
+                    ensure!(
+                        values.len() == rows * stride,
+                        "wrong verification pool width"
+                    );
+                    // Each parity slot contains the most recent row of that parity.
+                    if keep == 1 {
+                        dst.copy_from_slice(saved);
+                    }
+                    for i in keep.saturating_sub(2)..keep {
+                        let offset = ((start + i) % 2) * stride;
+                        dst[offset..offset + stride]
+                            .copy_from_slice(&values[i * stride..(i + 1) * stride]);
+                    }
+                }
+                Section::DraftWindow(_) => {}
+                Section::Compressed(_) | Section::Index(_) => unreachable!(),
+            }
+            Ok(())
+        })?;
+        ensure!(pending.next().is_none(), "unexpected verification pool");
+        self.tokens.truncate(end);
+        self.images.truncate(end);
+        self.restore_history()?;
+        self.progress.decoder = end;
+        self.anchors.truncate(index + 1);
+        self.poisoned = false;
         Ok(())
     }
 

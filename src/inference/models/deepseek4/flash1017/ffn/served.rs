@@ -1,0 +1,117 @@
+//! Lossless target-only expert paths. Decode rounds after summing all seven
+//! products; prefill materializes the six routed products for a later reduce.
+use super::*;
+use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
+    dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_experts,
+};
+impl Encode<'_, '_> {
+    pub(super) fn served_experts(
+        &mut self,
+        input: &MlxBuffer,
+        routes: &Routes,
+        prefix: &str,
+        decode: bool,
+    ) -> Result<MlxBuffer> {
+        let hidden = self.shape.hidden_dim();
+        let inter = self.shape.intermediate_dim();
+        let rows = self.rows * self.shape.top_k();
+        let bank = |op: &str, n, k| -> Result<&MlxBuffer> {
+            let name = format!("{prefix}.ffn_{op}_exps.weight");
+            let w = self.weights.raw_matrix_ref(&name)?;
+            ensure!(
+                w.ggml_type == mlx_native::GgmlType::MXFP4
+                    && w.shape == [self.shape.experts(), n, k],
+                "invalid lossless expert bank {name}"
+            );
+            Ok(w.buffer)
+        };
+        let gate = bank("gate", inter, hidden)?;
+        let up = bank("up", inter, hidden)?;
+        let down = bank("down", hidden, inter)?;
+        if decode {
+            let shared = |op: &str, n, k| -> Result<&MlxBuffer> {
+                let name = format!("{prefix}.ffn_{op}_shexp.weight");
+                let w = self.weights.raw_matrix_ref(&name)?;
+                ensure!(
+                    w.ggml_type == mlx_native::GgmlType::F32 && w.shape == [n, k],
+                    "invalid lossless shared expert {name}"
+                );
+                Ok(w.buffer)
+            };
+            let sg = shared("gate", inter, hidden)?;
+            let su = shared("up", inter, hidden)?;
+            let sd = shared("down", hidden, inter)?;
+            let activated = alloc(
+                self.device,
+                DType::F32,
+                vec![self.rows, 7, inter],
+                "decode experts",
+            )?;
+            let sum = alloc(
+                self.device,
+                DType::F32,
+                vec![self.rows, hidden],
+                "decode update",
+            )?;
+            self.session.barrier_between(
+                &[
+                    input,
+                    &routes.safe_ids,
+                    &routes.weights,
+                    gate,
+                    up,
+                    down,
+                    sg,
+                    su,
+                    sd,
+                    self.invalid,
+                ],
+                &[&activated, &sum, self.invalid],
+            );
+            dispatch_deepseek41_served_decode_experts(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                &routes.safe_ids,
+                &routes.weights,
+                [gate, up, down],
+                [sg, su, sd],
+                &activated,
+                &sum,
+                self.invalid,
+                self.shape,
+            )?;
+            return Ok(sum);
+        }
+        let activated = alloc(
+            self.device,
+            DType::F32,
+            vec![rows, inter],
+            "weighted experts",
+        )?;
+        let routed = alloc(
+            self.device,
+            DType::F32,
+            vec![rows, hidden],
+            "routed experts",
+        )?;
+        self.session.barrier_between(
+            &[input, &routes.safe_ids, &routes.weights, gate, up, down],
+            &[&activated, &routed],
+        );
+        dispatch_deepseek41_served_experts(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            input,
+            &routes.safe_ids,
+            &routes.weights,
+            [gate, up, down],
+            &activated,
+            &routed,
+            self.shape,
+        )?;
+        Ok(routed)
+    }
+}

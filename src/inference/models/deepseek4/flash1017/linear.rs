@@ -10,12 +10,18 @@ use mlx_native::ops::deepseek41_projection::{
 };
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::dense_gemv_bf16::{dense_gemv_bf16_f32, dense_gemv_bf16_f32_tiled4};
-use mlx_native::ops::dense_mm_bf16::DenseMmBf16F32Params;
+use mlx_native::ops::dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params};
 use mlx_native::ops::elementwise::{cast, CastDirection};
 use mlx_native::GgmlType;
 
 use super::super::forward_support::alloc_persistent;
 use super::*;
+use mlx_native::ops::deepseek41_served_dense::{
+    dispatch_deepseek41_served_dense, dispatch_deepseek41_served_dense_slice,
+};
+use mlx_native::ops::deepseek41_served_linear::dispatch_deepseek41_served_linear;
+use mlx_native::ops::deepseek41_served_norm::{dispatch_deepseek41_served_norm, ServedNorm};
+use mlx_native::ops::deepseek41_served_qmv::dispatch_deepseek41_served_qmv;
 
 fn matrix_shape(shape: &[usize], name: &str) -> Result<(usize, usize)> {
     let &[rows, width] = shape else {
@@ -71,7 +77,7 @@ impl Encode<'_, '_> {
     }
 
     // A fresh projection or norm has no other reader of its unrounded values.
-    fn round_owned(&mut self, out: MlxBuffer) -> Result<MlxBuffer> {
+    pub(super) fn round_owned(&mut self, out: MlxBuffer) -> Result<MlxBuffer> {
         let rounded = self.bf16(&out)?;
         self.cast_into(&rounded, &out)?;
         Ok(out)
@@ -201,7 +207,9 @@ impl Encode<'_, '_> {
             src1_batch: 1,
         };
         self.session.barrier_between(&[x, weight], &[out]);
-        let dispatch = if rows == 1 {
+        let dispatch = if self.served.is_some() && rows >= 8 {
+            dense_matmul_bf16_f32_tensor
+        } else if rows == 1 {
             dense_gemv_bf16_f32
         } else {
             dense_gemv_bf16_f32_tiled4
@@ -237,7 +245,7 @@ impl Encode<'_, '_> {
             x.shape()
         );
         let quantized;
-        let input = if fp8_input {
+        let input = if fp8_input && self.served.is_none() {
             quantized = self.fake_quant(x, DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32)?;
             #[cfg(test)]
             trace::quant(name, x, &quantized)?;
@@ -249,10 +257,138 @@ impl Encode<'_, '_> {
         // Preserve the reference reduction for control projections and
         // unquantized BF16 inputs. A single BF16 tie before indexer K norm
         // can change the published key even when this append's logits match.
-        // DSpark's block is a matrix even for a single committed token.
-        // Its F32 controls and decoded FP8 linears use matrix reduction
-        // order, but the shared vocabulary head remains a target projection.
-        if matches!(self.weights, GraphWeights::Draft(_)) && name != "output.weight" {
+        // The lossless MTP pack stores decoded MXFP8 as BF16. Dispatch by
+        // source operation, not by the expanded matrix's storage width.
+        let served = self.served.is_some();
+        let decoded = weight.ggml_type == GgmlType::F32;
+        let target = matches!(self.weights, GraphWeights::Target(_));
+        let shared = name.ends_with("_shexp.weight");
+        let mxfp8 = served && (decoded || !target) && (fp8_input || shared);
+        let short = mxfp8
+            && target
+            && self.floor.is_none()
+            && rows <= 6
+            // Main and index Q-B share the same striped reduction before
+            // BF16 rounding. An index tie can change the selected KV set.
+            && matches!(
+                (k, n),
+                (5120, 1280 | 512) | (1280, 4096 | 32768) | (8192, 5120)
+            )
+            && fp8_input
+            && round_output;
+        // Engram follows the quantized source linear even at decode width.
+        // The gate consumes BF16, not a scalar block32 approximation.
+        let engram = name.ends_with(".engram_kv.weight");
+        // Unlike the paired target Q-A/KV projection, the standalone
+        // DSpark window projection is too narrow for the striped kernel.
+        // Retained verification rows 6..=11 still use the vector fold.
+        let vector = mxfp8
+            && ((!target && n == 512 && rows < 12)
+                || ((!target || shared || engram) && rows <= 5));
+        let wide = mxfp8 && rows >= 6 && !short && !vector && n % 32 == 0 && k % 16 == 0;
+        // Compressor spans retain their own split-K schedule even inside
+        // a longer prefill. Only the gated pair consumes unrounded products.
+        let control_weight = served
+            && target
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && weight.ggml_type == GgmlType::BF16
+            && (name.ends_with(".attn_compressor_kv.weight")
+                || name.ends_with(".attn_compressor_gate.weight")
+                || name.ends_with(".indexer.proj.weight"));
+        let control = control_weight
+            && self.floor.is_none()
+            && (rows <= 6 || (round_output && rows <= 15));
+        let span = control_weight && (rows > 16 || (round_output && rows == 16));
+        // The index query is projected per attention span. Its 4096 columns
+        // split K through 128 rows; longer tails match the full-span fold.
+        // Engram also runs per span but only changes reduction through 16.
+        let tail = rows % SPAN;
+        let split_tail = wide
+            && rows > SPAN
+            && tail != 0
+            && ((engram && tail <= 16)
+                || (tail <= 128 && name.ends_with(".indexer.attn_q_b.weight")));
+        if control {
+            self.session
+                .barrier_between(&[input, weight.buffer], &[&out]);
+            mlx_native::ops::deepseek41_served_linear::dispatch_deepseek41_served_linear_bf16(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weight.buffer,
+                &out,
+                round_output,
+            )
+            .with_context(|| format!("served short control {name}"))?;
+        } else if span {
+            use mlx_native::ops::deepseek41_served_dense::{
+                dispatch_deepseek41_served_pool_mm, dispatch_deepseek41_served_span_mm,
+            };
+            let project = if round_output {
+                dispatch_deepseek41_served_span_mm
+            } else {
+                dispatch_deepseek41_served_pool_mm
+            };
+            self.session
+                .barrier_between(&[input, weight.buffer], &[&out]);
+            project(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weight.buffer,
+                &out,
+            )
+            .with_context(|| format!("served compressor span {name}"))?;
+        } else if split_tail {
+            self.project_spans(input, weight.buffer, &out, tail, tail <= 5)?;
+        } else if short || vector || wide {
+            let project = if short {
+                dispatch_deepseek41_served_linear
+            } else if vector {
+                dispatch_deepseek41_served_qmv
+            }
+            // Split storage must not change the source split-K order. The trunk
+            // fuses Q-A with KV; both the trunk and DSpark pair gate with up.
+            else if target
+                && (name.ends_with(".attn_q_a.weight") || name.ends_with(".attn_kv.weight"))
+            {
+                dispatch_deepseek41_served_dense_slice::<{ 1280 + 512 }>
+            } else if name.ends_with(".ffn_gate_shexp.weight")
+                || name.ends_with(".ffn_up_shexp.weight")
+            {
+                dispatch_deepseek41_served_dense_slice::<{ 2 * 2304 }>
+            } else {
+                dispatch_deepseek41_served_dense
+            };
+            self.session
+                .barrier_between(&[input, weight.buffer], &[&out]);
+            project(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weight.buffer,
+                &out,
+            )
+            .with_context(|| format!("served projection {name}"))?;
+        } else if served && weight.ggml_type == GgmlType::BF16 && round_output {
+            self.dense_bf16_into(input, weight.buffer, &out)?;
+        } else if served && decoded && rows >= 8 && round_output {
+            super::super::forward_support::raw_matmul(
+                self.session,
+                self.registry,
+                self.device,
+                input,
+                &weight,
+                &out,
+                rows,
+                n,
+                k,
+                name,
+            )?;
+        } else if matches!(self.weights, GraphWeights::Draft(_)) && name != "output.weight" {
             self.session
                 .barrier_between(&[input, weight.buffer], &[&out]);
             dispatch_deepseek41_dspark_projection(
@@ -296,7 +432,7 @@ impl Encode<'_, '_> {
             )
             .with_context(|| format!("encode V4.1 block projection {name}"))?;
         }
-        let out = if round_output {
+        let out = if round_output && !control && !span && !short && !vector && !wide {
             self.round_owned(out)?
         } else {
             out
@@ -320,16 +456,61 @@ impl Encode<'_, '_> {
         );
         let out = alloc(self.device, DType::F32, vec![rows, width], name)?;
         self.session.barrier_between(&[x, weight], &[&out]);
-        dispatch_deepseek41_rms(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            x,
-            RmsOperand::Weights(weight),
-            &out,
-            self.cfg.rms_norm_eps,
-        )?;
-        let out = self.round_owned(out)?;
+        let out = if self.served.is_some() {
+            let decode = self.rows <= 6
+                && matches!(self.weights, GraphWeights::Target(_))
+                && self.floor.is_none();
+            if decode
+                && matches!(self.shape, DeepSeek41Shape::Main)
+                && name.ends_with(".ffn_norm.weight")
+            {
+                mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_ffn_norm(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    x,
+                    weight,
+                    &out,
+                    self.cfg.rms_norm_eps,
+                )?;
+            } else {
+                let mode = if decode
+                    && (name.ends_with(".attn_norm.weight")
+                        || name.ends_with(".attn_q_a_norm.weight"))
+                {
+                    ServedNorm::Decode
+                } else if name.ends_with(".attn_kv_a_norm.weight")
+                    || name.ends_with(".attn_norm.weight")
+                    || name.ends_with(".ffn_norm.weight")
+                {
+                    ServedNorm::Strided
+                } else {
+                    ServedNorm::Matrix
+                };
+                dispatch_deepseek41_served_norm(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    x,
+                    weight,
+                    &out,
+                    self.cfg.rms_norm_eps,
+                    mode,
+                )?;
+            }
+            out
+        } else {
+            dispatch_deepseek41_rms(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                x,
+                RmsOperand::Weights(weight),
+                &out,
+                self.cfg.rms_norm_eps,
+            )?;
+            self.round_owned(out)?
+        };
         #[cfg(test)]
         {
             trace::hold(&format!("{name}.input"), x)?;
@@ -384,6 +565,8 @@ mod tests {
             device: &device,
             cfg: &cfg,
             weights: GraphWeights::Target(&weights),
+            served: None,
+            floor: None,
             shape: DeepSeek41Shape::Main,
             start: 0,
             rows: ROWS,

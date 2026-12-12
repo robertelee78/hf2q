@@ -201,3 +201,105 @@ fn corrupt_or_foreign_snapshots_are_not_admitted_even_with_valid_checksum() {
         saved[offset] ^= 0x80;
     }
 }
+
+#[test]
+fn verified_prefix_keeps_original_rows_across_wrap_and_restores_both_pool_slots() -> Result<()> {
+    let device = MlxDevice::new()?;
+    let mut cache = Cache::allocate(&device, Arc::new(test_config()), 150, mode())?;
+    let start = 125;
+    fill(&mut cache, start, 7);
+    let seed = image(&cache);
+    let anchor = cache.snapshot()?;
+    for keep in [1, 2, 4, 14] {
+        let rows = 15;
+        let mut hashes = vec![0; hash_config(&cache.config)?.output_len(rows)?];
+        let mut pools = Vec::new();
+        let mut tokens = vec![17; rows];
+        tokens[keep..].fill(18);
+        cache.append(
+            &tokens,
+            None,
+            Progress {
+                decoder: start + rows,
+                draft: start,
+            },
+            &mut hashes,
+            |storage, _, _| {
+                storage.sections_mut(start, false, |kind, dst| {
+                    match kind {
+                        Section::Window(_) => {
+                            for i in 0..rows {
+                                let offset = (start + i) % 128 * 1024;
+                                dst[offset..offset + 1024].fill(100 + i as u8);
+                            }
+                        }
+                        Section::PendingKv(layer) => {
+                            let project = |bias: usize| -> Result<MlxBuffer> {
+                                let mut data = device.alloc_buffer(
+                                    rows * 512 * 4,
+                                    mlx_native::DType::F32,
+                                    vec![rows, 512],
+                                )?;
+                                for (i, row) in data
+                                    .as_mut_slice::<f32>()?
+                                    .chunks_exact_mut(512)
+                                    .enumerate()
+                                {
+                                    row.fill((layer + bias + i) as f32);
+                                }
+                                Ok(data)
+                            };
+                            pools.push((layer, [project(100)?, project(200)?]));
+                            dst.fill(255);
+                        }
+                        Section::PendingScore(_) => dst.fill(255),
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        cache.retain_verified(&anchor, keep, pools)?;
+        assert_eq!(
+            cache.progress(),
+            Progress {
+                decoder: start + keep,
+                draft: start
+            }
+        );
+        assert_eq!(cache.committed_tokens(), vec![17; start + keep]);
+        let mut original = anchor.overwrite.as_slice();
+        cache
+            .storage
+            .sections(start + keep, false, |kind, actual| {
+                let (before, rest) = original.split_at(actual.len());
+                original = rest;
+                let mut expected = before.to_vec();
+                for i in 0..keep {
+                    match kind {
+                        Section::Window(_) => {
+                            let offset = (start + i) % 128 * 1024;
+                            expected[offset..offset + 1024].fill(100 + i as u8);
+                        }
+                        Section::PendingKv(layer) | Section::PendingScore(layer) => {
+                            let bias = if matches!(kind, Section::PendingKv(_)) {
+                                100
+                            } else {
+                                200
+                            };
+                            let offset = (start + i) % 2 * 2048;
+                            for v in expected[offset..offset + 2048].chunks_exact_mut(4) {
+                                v.copy_from_slice(&((layer + bias + i) as f32).to_ne_bytes());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(actual == expected, "wrong {kind:?} at {keep}");
+                Ok(())
+            })?;
+        cache.restore(&anchor)?;
+        ensure!(image(&cache) == seed, "verification anchor changed");
+    }
+    Ok(())
+}

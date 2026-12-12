@@ -8,7 +8,7 @@ use super::super::{
     identity::{AttentionPrecision, CacheIdentity, DraftPolicy, OutputHead, ReplayPolicy},
     image::Decoded,
 };
-use super::{Cache, Key, PrefixSource, Turn};
+use super::{Cache, Execution, Key, PrefixSource, Turn};
 use crate::core::{
     bounded_file::StableRegularFile,
     split_artifact::{text_set_identity, BundleFileRecord},
@@ -18,7 +18,7 @@ use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
 /// Content identity, not provenance. Use the converter's ordered-set domain
 /// and hash each retained file only once. The Engram digest covers its GGUF
 /// tensor directory (including the wire type), not just the payload bytes.
-pub(super) fn identity(gguf: &GgufFile, flash_attention: bool) -> Result<CacheIdentity> {
+pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIdentity> {
     let table = gguf
         .tensor_info(ENGRAM_TABLE_NAME)
         .context("missing Flash-1017 Engram table")?;
@@ -63,13 +63,27 @@ pub(super) fn identity(gguf: &GgufFile, flash_attention: bool) -> Result<CacheId
     let mut engram_sha256 = [0; 32];
     hex::decode_to_slice(text_set_identity(&members)?, &mut model_sha256)?;
     hex::decode_to_slice(&members[table.shard_index].sha256, &mut engram_sha256)?;
+    let (replay, attention, flash_attention, output_head) = match execution {
+        Execution::Diagnostic { flash } => (
+            ReplayPolicy::Exact,
+            AttentionPrecision::Bf16,
+            flash,
+            OutputHead::AsLoaded,
+        ),
+        Execution::Served => (
+            ReplayPolicy::CedLastWindow,
+            AttentionPrecision::F16,
+            true,
+            OutputHead::Q8Group64,
+        ),
+    };
     Ok(CacheIdentity {
         model_sha256,
         engram_sha256,
-        replay: ReplayPolicy::Exact,
-        attention: AttentionPrecision::Bf16,
+        replay,
+        attention,
         flash_attention,
-        output_head: OutputHead::AsLoaded,
+        output_head,
         draft: DraftPolicy::Disabled,
     })
 }

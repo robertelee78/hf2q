@@ -18,12 +18,16 @@ struct Lane<'a> {
     image: Option<&'a ImageRows>,
     start: usize,
     selected: std::ops::Range<usize>,
+    step: Step,
+    replaying: bool,
+    cropped: Option<MlxBuffer>,
     pass: Forward<'a>,
     append: PendingAppend<'a>,
 }
 
 impl<'a> Encode<'a, '_> {
     fn select_lane(&mut self, lane: &Lane<'_>, phases: &'a [Option<Rotary>; MAX_SLOTS]) {
+        self.floor = None;
         self.start = lane.start;
         self.rows = lane.tokens.len();
         self.rotary = phases[lane.order].as_ref().expect("prepared lane");
@@ -66,29 +70,61 @@ impl Flash1017 {
     }
 
     pub(crate) fn forward_batch(&mut self, requests: &[(usize, &[u32])]) -> Result<Vec<MlxBuffer>> {
-        self.forward_lanes(requests.iter().map(|&(slot, ids)| (slot, ids, &[][..])))
+        self.forward_lanes(
+            requests
+                .iter()
+                .map(|&(slot, ids)| (slot, ids, &[][..], Intent::All)),
+        )?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .context("missing Flash-1017 joint logits")
     }
 
+    #[cfg(test)]
     pub(crate) fn forward_batch_vision(
         &mut self,
         lanes: &[(usize, &[u32], &[ImageSpan])],
     ) -> Result<Vec<MlxBuffer>> {
-        self.forward_lanes(lanes.iter().copied())
+        self.forward_lanes(
+            lanes
+                .iter()
+                .map(|&(slot, ids, images)| (slot, ids, images, Intent::All)),
+        )?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .context("missing Flash-1017 vision logits")
+    }
+
+    pub(crate) fn serve_batch(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.forward_lanes(lanes.iter().map(|&(slot, ids, images, remaining)| {
+            (
+                slot,
+                ids,
+                images,
+                remaining.map_or(Intent::All, |remaining| Intent::Prompt { remaining }),
+            )
+        }))
     }
 
     fn forward_lanes<'a>(
         &mut self,
-        requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan])>,
-    ) -> Result<Vec<MlxBuffer>> {
+        requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        let lane_budget = self.max_rows / self.slot_count();
         let count = requests.len();
         let mut order = [None; MAX_SLOTS];
         let mut total = 0;
         ensure!(count > 0, "empty Flash-1017 cohort");
         ensure!(!self.identity.has_draft(), "DSpark requires target capture");
-        for (index, (slot, tokens, images)) in requests.enumerate() {
+        for (index, (slot, tokens, images, intent)) in requests.enumerate() {
             ensure!(
                 slot <= self.extra_slots.len()
-                    && order[slot].replace((index, tokens, images)).is_none(),
+                    && order[slot]
+                        .replace((index, tokens, images, intent))
+                        .is_none(),
                 "unavailable or duplicate Flash-1017 slot {slot}"
             );
             ensure!(
@@ -107,6 +143,7 @@ impl Flash1017 {
         let device = executor.device();
         let mut offset = 0;
         let mut phases = [const { None }; MAX_SLOTS];
+        let mut tails = [const { None }; MAX_SLOTS];
         let mut chunks = [const { None }; MAX_SLOTS];
         let mut lanes = Vec::with_capacity(count);
         let slots = std::iter::once((&mut self.arena, &mut self.cache)).chain(
@@ -114,12 +151,23 @@ impl Flash1017 {
                 .iter_mut()
                 .map(|s| (&mut s.arena, &mut s.cache)),
         );
-        for (((arena, cache), request), chunk) in slots.zip(order).zip(&mut chunks) {
-            let Some((index, tokens, images)) = request else {
+        for (slot, (((arena, cache), request), chunk)) in
+            slots.zip(order).zip(&mut chunks).enumerate()
+        {
+            let Some((index, tokens, images, intent)) = request else {
                 continue;
             };
             let rows = tokens.len();
             let start = cache.position();
+            let step = Step::plan(cache, self.served.is_some(), rows, intent, lane_budget)?;
+            tracing::debug!(
+                slot,
+                start,
+                rows,
+                ?step,
+                served = self.served.is_some(),
+                "Flash-1017 joint route"
+            );
             let pass = arena.begin_forward(start, rows)?;
             *chunk = ImageRows::prepare(device, &self.weights, self.shape, cache, tokens, images)?;
             let image = chunk.as_ref();
@@ -128,14 +176,19 @@ impl Flash1017 {
                 tokens,
                 image.map(|input| input.text.as_slice()),
                 Progress {
-                    decoder: start + rows,
+                    decoder: step.decoder(cache, start + rows),
                     draft: 0,
                 },
                 &mut self.hashes[offset..end],
             )?;
-            phases[index] = Some(Rotary::new(device, cfg, start, rows)?);
+            let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
+            tails[index] = step.tail(&rotary, rows)?;
+            phases[index] = Some(rotary);
             lanes.push(Lane {
                 order: index,
+                step,
+                replaying: false,
+                cropped: None,
                 tokens,
                 image,
                 start,
@@ -158,6 +211,8 @@ impl Flash1017 {
                 device,
                 cfg,
                 weights: GraphWeights::Target(&self.weights),
+                served: self.served.as_ref(),
+                floor: None,
                 shape: self.shape,
                 start: lanes[0].start,
                 rows: lanes[0].tokens.len(),
@@ -166,32 +221,73 @@ impl Flash1017 {
             };
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
+                graph.prepare_phases(graph.rotary, lane.start)?;
                 states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
             }
             let selected = prefetch.wait()?;
+            let mut scratch = MlxBufferPool::new();
             for layer in 0..cfg.layer_plans.len() {
                 for lane in &mut lanes {
                     graph.select_lane(lane, &phases);
                     let state = &mut states[lane.order];
-                    *state = Some(graph.layer(
-                        layer,
-                        lane.append.storage(),
-                        &mut lane.pass,
-                        state.take().expect("embedded lane"),
-                        &selected[lane.selected.clone()],
-                        width,
-                        self.flash,
-                        None,
-                        lane.image.map(|input| &input.mask),
-                    )?);
+                    if matches!(lane.step, Step::Encode | Step::Replay) {
+                        let split = graph.served.expect("CED profile").split;
+                        if layer == split {
+                            let input = state.take().expect("encoder output");
+                            graph.compress_split(
+                                layer,
+                                lane.append.storage(),
+                                &mut lane.pass,
+                                &input,
+                            )?;
+                            if lane.step == Step::Encode {
+                                continue;
+                            }
+                            lane.cropped = ced::tail_mask(lane.image.map(|x| &x.mask), graph.rows)?;
+                            *state = Some(graph.replay_tail(
+                                &mut lane.pass,
+                                &input,
+                                tails[lane.order].as_ref().expect("decoder phases"),
+                            )?);
+                            lane.replaying = true;
+                        } else if layer > split {
+                            if lane.step == Step::Encode {
+                                continue;
+                            }
+                            graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+                        }
+                    }
+                    *state = Some(
+                        graph.layer(
+                            layer,
+                            &mut scratch,
+                            lane.append.storage(),
+                            &mut lane.pass,
+                            state.take().expect("embedded lane"),
+                            &selected[lane.selected.clone()],
+                            width,
+                            self.flash,
+                            None,
+                            lane.cropped
+                                .as_ref()
+                                .or_else(|| lane.image.map(|input| &input.mask)),
+                        )?,
+                    );
                 }
             }
             for lane in &mut lanes {
                 graph.select_lane(lane, &phases);
                 let state = &mut states[lane.order];
-                *state = Some(graph.forward_logits(
+                if lane.step == Step::Encode {
+                    continue;
+                }
+                if lane.replaying {
+                    graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+                }
+                *state = Some(graph.logits(
                     state.as_ref().expect("last layer"),
-                    lane.pass.head_pre_mix()?,
+                    &lane.pass,
+                    lane.step,
                 )?);
             }
             Ok(())
@@ -205,10 +301,6 @@ impl Flash1017 {
         for lane in lanes {
             lane.append.commit();
         }
-        Ok(states
-            .into_iter()
-            .take(count)
-            .map(|v| v.expect("completed lane"))
-            .collect())
+        Ok(states.into_iter().take(count).collect())
     }
 }

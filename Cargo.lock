@@ -1734,6 +1734,7 @@ dependencies = [
  "image",
  "indicatif",
  "libc",
+ "libm",
  "memmap2",
  "minijinja",
  "minijinja-contrib",
@@ -2545,9 +2546,9 @@ dependencies = [
 
 [[package]]
 name = "mlx-native"
-version = "0.28.8"
+version = "0.28.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0db250ff14d1cfc19b2d596ea15453c109b1a2bb156ad57e27febcb22e45a051"
+checksum = "99f6d43f27e0b98a41bc25ba5471af8a3de2959365be6f7b953abc1e369ddbd0"
 dependencies = [
  "block",
  "bytemuck",

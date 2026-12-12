@@ -60,7 +60,7 @@ fn cycle(
     let anchor = model.cache().snapshot()?;
     let result: Result<Verified> = (|| {
         let start = Instant::now();
-        let (mut logits, taps) = model.forward_with_taps(inputs)?;
+        let (mut logits, taps, pools) = model.verify_block(inputs)?;
         receipt.verify += start.elapsed();
         let [rows, width] = *logits.shape() else {
             anyhow::bail!("invalid DSpark verification logits")
@@ -76,21 +76,13 @@ fn cycle(
             draw(rows.next().context("missing verification row")?)
         })?;
         let keep = verified.consumed;
-        let start = Instant::now();
-        if keep == inputs.len() {
-            draft.capture(model, &taps, 0..keep)?;
-        } else {
-            // Restore the entire overwrite set before replay. A cursor-only
-            // truncation would retain rejected keys in sliding windows, an
-            // open ratio-two group or Engram history.
-            model.cache().restore(&anchor)?;
+        if keep < inputs.len() {
+            let start = Instant::now();
+            model.cache().retain_verified(&anchor, keep, pools)?;
             receipt.rollback += start.elapsed();
-            let replay = Instant::now();
-            let (_, taps) = model.forward_with_taps(&inputs[..keep])?;
-            draft.capture(model, &taps, 0..keep)?;
-            receipt.commit += replay.elapsed();
-            return Ok(verified);
         }
+        let start = Instant::now();
+        draft.capture(model, &taps, 0..keep)?;
         receipt.commit += start.elapsed();
         Ok(verified)
     })();
@@ -118,6 +110,8 @@ pub(super) fn run(
     let draft = loaded.draft.as_ref().context("DSpark is not bound")?;
     let model = loaded.session.decode_model()?;
     let mut receipt = Receipt::default();
+    let mut policy = super::super::policy::Policy::default();
+    let adaptive = loaded.plain_cost.is_some();
     let k = draft.block_size().min(5);
     let mut inputs = [0; 6];
     loop {
@@ -128,13 +122,15 @@ pub(super) fn run(
             remaining > 0 && available > 0,
             "DSpark decode exceeded its token budget"
         );
-        let depth = if available >= k {
+        let start_round = Instant::now();
+        let mut depth = if available >= k {
             k.min(remaining - 1).min(available - 1)
         } else {
             0
         };
         inputs[0] = token;
-        if depth > 0 {
+        let proposed = depth > 0 && (!adaptive || policy.draft());
+        if proposed {
             let start = Instant::now();
             let block = supervised_gpu_call(supervisor, "deepseek41_draft", || {
                 draft.propose(model, token)
@@ -144,13 +140,21 @@ pub(super) fn run(
                 ids.len() == k + 1 && ids[0] == token as i32,
                 "DSpark proposal block changed"
             );
-            for (dst, &id) in inputs[1..=depth].iter_mut().zip(&ids[1..]) {
+            if adaptive {
+                let confidence = block.confidence.as_logical_slice::<f32>()?;
+                ensure!(confidence.len() == k, "DSpark confidence block changed");
+                depth = policy.choose(&confidence[..depth]);
+            }
+            for (dst, &id) in inputs[1..][..depth].iter_mut().zip(&ids[1..]) {
                 *dst = id.try_into()?;
             }
             receipt.proposed += depth;
             receipt.draft += start.elapsed();
+        } else {
+            depth = 0;
         }
         check_client(events)?;
+        let start_verify = Instant::now();
         let verified = supervised_gpu_call(supervisor, "deepseek41_verify", || {
             cycle(model, draft, &inputs[..=depth], &mut receipt, |row| {
                 check_client(events)?;
@@ -159,7 +163,21 @@ pub(super) fn run(
                 decode.draw(params, None, &loaded.tokenizer, &loaded.eos_token_ids, row)
             })
         })?;
-        if depth > 0 {
+        if let Some(plain) = &mut loaded.plain_cost {
+            if depth == 0 {
+                plain.sample(start_verify.elapsed());
+            }
+            if proposed {
+                policy.record(
+                    plain,
+                    depth,
+                    verified.accepted,
+                    verified.consumed,
+                    start_round.elapsed(),
+                );
+            }
+        }
+        if proposed {
             receipt.histogram[verified.accepted] += 1;
             receipt.accepted += verified.accepted;
         }
@@ -167,7 +185,7 @@ pub(super) fn run(
         let Some(next) = verified.next else { break };
         token = next;
     }
-    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, proposed = receipt.proposed,
+    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, adaptive, skipped=policy.skipped, proposed = receipt.proposed,
         accepted = receipt.accepted, histogram = ?receipt.histogram, delivered = decode.generated.len(),
         draft_us = receipt.draft.as_micros() as u64, verify_us = receipt.verify.as_micros() as u64,
         commit_us = receipt.commit.as_micros() as u64, rollback_us = receipt.rollback.as_micros() as u64,

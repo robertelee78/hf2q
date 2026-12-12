@@ -86,7 +86,13 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
             .tensor_info(ENGRAM_TABLE_NAME)
             .context("missing Engram")?
             .shard_index;
-        let mut session = PrefixSession::load(gguf, GpuContext::new()?, 128, 1, false)?;
+        let mut session = PrefixSession::load(
+            gguf,
+            GpuContext::new()?,
+            128,
+            1,
+            Execution::Diagnostic { flash: false },
+        )?;
         let identity = session.model.cache().identity;
         let text = &bundle.manifest().text;
         assert_eq!(hex::encode(identity.model_sha256), text.identity_sha256);
@@ -118,8 +124,20 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
     session.commit_token(output)?;
     committed.push(output);
     session.persist(&path)?;
+    // Interrupt a cached follow-up after it has overwritten live windows.
+    // The next attempt must restore the last prompt, not the partial suffix.
+    let mut advanced = false;
+    let cancelled = session.prefill_with(&third, &options, None, None, |model, chunk, remaining| {
+        ensure!(!advanced, "client disconnected");
+        advanced = true;
+        model.prompt_chunk(chunk, &[], remaining, None)
+    });
+    assert_eq!(cancelled.err().unwrap().to_string(), "client disconnected");
+    assert!(session.commit_token(0).is_err());
+    assert!(session.persist(&path).is_err());
     let prompt = session.prefill(&third, &options, None)?;
     assert_eq!(prompt.source, PrefixSource::Prompt);
+    assert_eq!(prompt.cached_tokens, second.len());
     assert_bound(&prompt, &second, &committed, &third);
     let third_logits = logits(prompt)?;
     let third_image = image(session.model.cache())?;

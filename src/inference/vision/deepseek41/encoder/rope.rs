@@ -46,3 +46,22 @@ pub(super) fn table(device: &MlxDevice, positions: usize) -> Result<MlxBuffer> {
     }
     Ok(data)
 }
+
+/// The served encoder forms each phase in double precision and stores
+/// the interleaved cosine/sine pair in F32 for both axes.
+pub(super) fn served_table(device: &MlxDevice, positions: usize) -> Result<MlxBuffer> {
+    let inv: [f64; 16] = std::array::from_fn(|i| f64::from(ROPE_THETA).powf(-(i as f64) / 16.));
+    let mut data = device.alloc_buffer(positions * 32 * 4, DType::F32, vec![positions, 16, 2])?;
+    for (pos, row) in data
+        .as_logical_mut_slice::<f32>()?
+        .chunks_exact_mut(32)
+        .enumerate()
+    {
+        for (pair, freq) in row.chunks_exact_mut(2).zip(&inv) {
+            let (sin, cos) = (pos as f64 * freq).sin_cos();
+            pair[0] = cos as f32;
+            pair[1] = sin as f32;
+        }
+    }
+    Ok(data)
+}

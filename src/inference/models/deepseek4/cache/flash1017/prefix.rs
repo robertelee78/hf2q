@@ -1,6 +1,6 @@
-//! One exact Flash-1017 slot. The graph owns the only token ledger.
+//! One Flash-1017 slot. The graph owns the only token ledger.
 //! Output can be retokenized by the client, so retain the prompt boundary as
-//! well as a point just before the mutable assistant header. Neither is a
+//! well as a recovery point inside or before the assistant header. Neither is a
 //! speculative checkpoint or an HTTP admission path.
 
 pub(crate) mod cohort;
@@ -24,6 +24,45 @@ use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext}
 const HEADER_TAIL: usize = 4;
 const _: () = assert!(HEADER_TAIL <= RECOVERY_TAIL_TOKENS);
 
+// The served snapshot is armed immediately before the final prompt ID.
+// This is a numerical boundary: changing it changes the verification width.
+// Keep the diagnostic's conservative allowance for a rewritten task header.
+fn recovery_split(served: bool, len: usize, cached: usize) -> usize {
+    let tail = if served { 1 } else { HEADER_TAIL };
+    len.saturating_sub(tail).max(cached)
+}
+
+// When no previous chunk can have prefetched the Engram rows, send a
+// span-aligned lead. The rest must still end exactly at the snapshot.
+fn next_chunk(served: bool, cursor: usize, boundary: usize, budget: usize) -> usize {
+    let rows = budget.min(boundary - cursor);
+    if served && cursor == 0 && rows >= 4096 {
+        rows / 2 / 256 * 256
+    } else {
+        rows
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Execution {
+    Diagnostic { flash: bool },
+    Served,
+}
+
+impl Execution {
+    pub(crate) fn served_bytes(self, cfg: &super::Deepseek4Config) -> Result<u64> {
+        if self != Self::Served {
+            return Ok(0);
+        }
+        let k = u64::from(cfg.hidden_size);
+        ensure!(k % 64 == 0, "Head8 requires complete groups of 64");
+        u64::from(cfg.vocab_size)
+            .checked_mul(k + k / 64 * 4)
+            .and_then(|size| size.checked_add(2 * 32 * 4))
+            .context("Head8 and period tables overflow")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrefixSource {
     Cold,
@@ -37,7 +76,7 @@ pub struct Prefill {
     pub source: PrefixSource,
     /// Actual cache cursor immediately before the first suffix forward.
     pub cached_tokens: usize,
-    /// The final suffix chunk; its last row predicts the next token.
+    /// The last projected row predicts the next token.
     pub logits: MlxBuffer,
 }
 
@@ -68,11 +107,57 @@ impl Key {
 
 struct Turn {
     key: Key,
+    // A pending append may overwrite the live windows. Only the previous
+    // compatible checkpoint is reusable until the entire prompt commits.
+    restore_only: bool,
     prompt: Snapshot,
     recovery: Option<Snapshot>,
 }
 
 impl Turn {
+    fn suspend(previous: Option<Self>, source: PrefixSource) -> Option<Self> {
+        let turn = previous?;
+        let prompt = match source {
+            PrefixSource::Live | PrefixSource::Prompt => turn.prompt,
+            // Restoring the shorter checkpoint invalidated the old prompt.
+            PrefixSource::Recovery => turn.recovery?,
+            PrefixSource::Cold | PrefixSource::Disk => return None,
+        };
+        Some(Self {
+            key: turn.key,
+            restore_only: true,
+            prompt,
+            recovery: None,
+        })
+    }
+
+    fn checkpoint(cache: &mut Cache, prior: &Option<Self>) -> Result<Option<Snapshot>> {
+        // On a short retry the rollback point is also the recovery split.
+        // Leave it in place until publication rather than copying the windows.
+        if cache.position() == 0
+            || prior.as_ref().is_some_and(|t| t.prompt.position == cache.position())
+        {
+            return Ok(None);
+        }
+        Ok(Some(cache.snapshot()?))
+    }
+
+    fn publish(
+        prior: &mut Option<Self>,
+        cache: &mut Cache,
+        key: Key,
+        recovery: Option<Snapshot>,
+    ) -> Result<()> {
+        let recovery = recovery.or(prior.take().map(|t| t.prompt));
+        *prior = Some(Self {
+            key,
+            restore_only: false,
+            prompt: cache.snapshot()?,
+            recovery,
+        });
+        Ok(())
+    }
+
     fn probe(&self, cache: &Cache, input: &[u32], key: Key) -> Option<(PrefixSource, Option<&Snapshot>)> {
         if key != self.key {
             return None;
@@ -82,7 +167,7 @@ impl Turn {
         let matches = |n: usize| {
             n < input.len() && cache.tokens.get(..n).is_some_and(|prefix| input.starts_with(prefix))
         };
-        if !cache.poisoned && matches(cache.position()) {
+        if !self.restore_only && !cache.poisoned && matches(cache.position()) {
             return Some((PrefixSource::Live, None));
         }
         if matches(self.prompt.position) {
@@ -155,9 +240,9 @@ impl PrefixSession {
         ctx: GpuContext,
         context: usize,
         max_rows: usize,
-        flash_attention: bool,
+        execution: Execution,
     ) -> Result<Self> {
-        let identity = disk::identity(&gguf, flash_attention)?;
+        let identity = disk::identity(&gguf, execution)?;
         let model = Flash1017::load(gguf, ctx, identity, context, max_rows)?;
         Ok(Self {
             model,
@@ -174,8 +259,9 @@ impl PrefixSession {
         max_rows: usize,
         text_digest: &str,
         draft_digest: &str,
+        execution: Execution,
     ) -> Result<(Self, Draft)> {
-        let mut identity = disk::identity(&gguf, true)?;
+        let mut identity = disk::identity(&gguf, execution)?;
         ensure!(
             hex::encode(identity.model_sha256) == text_digest,
             "DSpark target identity mismatch"
@@ -184,8 +270,8 @@ impl PrefixSession {
         hex::decode_to_slice(draft_digest, &mut artifact_sha256)?;
         identity.draft = super::identity::DraftPolicy::Dspark {
             artifact_sha256,
-            exact_rows: true,
-            adaptive: false,
+            exact_rows: execution != Execution::Served,
+            adaptive: execution == Execution::Served,
             depth: 5,
         };
         let (model, draft) =
@@ -202,7 +288,7 @@ impl PrefixSession {
 
     pub(crate) fn decode_model(&mut self) -> Result<&mut Flash1017> {
         ensure!(
-            self.turn.is_some(),
+            self.turn.as_ref().is_some_and(|turn| !turn.restore_only),
             "Flash-1017 decode without a committed prompt"
         );
         Ok(&mut self.model)
@@ -217,7 +303,9 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
     ) -> Result<Prefill> {
-        self.prefill_with(input, options, disk, None, Flash1017::forward)
+        self.prefill_with(input, options, disk, None, |model, chunk, remaining| {
+            model.prompt_chunk(chunk, &[], remaining, None)
+        })
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {
@@ -232,7 +320,7 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
         vision: Option<[u8; 32]>,
-        mut forward: impl FnMut(&mut Flash1017, &[u32]) -> Result<MlxBuffer>,
+        mut forward: impl FnMut(&mut Flash1017, &[u32], usize) -> Result<Option<MlxBuffer>>,
     ) -> Result<Prefill> {
         let cache = self.model.cache();
         ensure!(
@@ -244,11 +332,10 @@ impl PrefixSession {
             "invalid Flash-1017 prompt ID"
         );
         let key = Key { vision, ..Key::new(cache, options) };
-        // Revoke the old turn before mutating its slot. Partial prefill, even
-        // if one or more chunks succeeded, never becomes a reusable prefix.
+        // Never publish partial prefill, including a stale CED decoder.
         let previous = self.turn.take();
         let disk_allowed = previous.as_ref().is_none_or(|turn| turn.key == key);
-        let memory = match previous {
+        let memory = match &previous {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
         };
@@ -263,30 +350,27 @@ impl PrefixSession {
                 PrefixSource::Cold
             }
         };
+        self.turn = Turn::suspend(previous, source);
         let cached_tokens = cache.position();
-        let split = input.len().saturating_sub(HEADER_TAIL).max(cached_tokens);
-        for chunk in input[cached_tokens..split].chunks(self.max_rows) {
-            forward(&mut self.model, chunk)?;
+        let served = cache.identity.replay == super::identity::ReplayPolicy::CedLastWindow;
+        let split = recovery_split(served, input.len(), cached_tokens);
+        let mut cursor = cached_tokens;
+        while cursor < split {
+            let end = cursor + next_chunk(served, cursor, split, self.max_rows);
+            forward(&mut self.model, &input[cursor..end], split - end)?;
+            cursor = end;
         }
-        let recovery = if split > 0 {
-            Some(self.model.cache().snapshot()?)
-        } else {
-            None
-        };
+        let recovery = Turn::checkpoint(self.model.cache(), &self.turn)?;
         let mut tail = input[split..].chunks(self.max_rows);
         let last = tail
             .next_back()
             .context("missing Flash-1017 prompt suffix")?;
         for chunk in tail {
-            forward(&mut self.model, chunk)?;
+            let remaining = input.len() - self.model.cache().position() - chunk.len();
+            forward(&mut self.model, chunk, remaining)?;
         }
-        let logits = forward(&mut self.model, last)?;
-        let prompt = self.model.cache().snapshot()?;
-        self.turn = Some(Turn {
-            key,
-            prompt,
-            recovery,
-        });
+        let logits = forward(&mut self.model, last, 0)?.context("missing V4.1 final prompt row")?;
+        Turn::publish(&mut self.turn, self.model.cache(), key, recovery)?;
         Ok(Prefill {
             source,
             cached_tokens,
@@ -306,6 +390,7 @@ impl PrefixSession {
         let turn = self
             .turn
             .as_ref()
+            .filter(|turn| !turn.restore_only)
             .context("no committed Flash-1017 prompt")?;
         disk::persist(self.model.cache(), path, turn)
     }

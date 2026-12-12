@@ -7,6 +7,10 @@ use mlx_native::ops::deepseek41_hc::{
     dispatch_hc_post, dispatch_hc_pre, dispatch_hc_split_sinkhorn,
 };
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
+use mlx_native::ops::deepseek41_served_hc::{
+    dispatch_served_hc_decode_dot, dispatch_served_hc_dot, dispatch_served_hc_ffn_split,
+    dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_sinkhorn,
+};
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
 
 const MIX_WIDTH: usize = (2 + LANES) * LANES;
@@ -26,7 +30,12 @@ impl Encode<'_, '_> {
         )?;
         self.session
             .barrier_between(&[residual, pre_mix], &[&collapsed]);
-        dispatch_hc_pre(
+        let dispatch = if self.served.is_some() {
+            dispatch_served_hc_pre
+        } else {
+            dispatch_hc_pre
+        };
+        dispatch(
             self.session.encoder_mut(),
             self.registry,
             self.device,
@@ -54,17 +63,55 @@ impl Encode<'_, '_> {
                 && u32::try_from(residual.element_count()).is_ok(),
             "V4.1 HC requires an F32 [rows, 4, hidden] stream within Metal indexing"
         );
-        let flat = residual.with_shape(vec![self.rows, LANES * hidden])?;
         let prefix = format!("blk.{layer}.hc_{sub}");
-        let projection = self.linear(&flat, &format!("{prefix}_fn.weight"), false, false)?;
-        let mixes = scale_projection(
-            self.session,
-            self.registry,
-            self.device,
-            &flat,
-            &projection,
-            self.cfg.rms_norm_eps,
-        )?;
+        let decode = self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && self.rows <= 6
+            && self.floor.is_none();
+        let mixes = if self.served.is_some() {
+            let weight = self.weights.raw_matrix(&format!("{prefix}_fn.weight"))?;
+            let mixes = alloc(
+                self.device,
+                DType::F32,
+                vec![self.rows, MIX_WIDTH],
+                "served HC projections",
+            )?;
+            self.session.barrier_between(&[residual, weight], &[&mixes]);
+            if decode {
+                dispatch_served_hc_decode_dot(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    residual,
+                    weight,
+                    &mixes,
+                    self.cfg.rms_norm_eps,
+                    sub == "ffn",
+                )?;
+            } else {
+                dispatch_served_hc_dot(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    residual,
+                    weight,
+                    &mixes,
+                    self.cfg.rms_norm_eps,
+                )?;
+            }
+            mixes
+        } else {
+            let flat = residual.with_shape(vec![self.rows, LANES * hidden])?;
+            let projection = self.linear(&flat, &format!("{prefix}_fn.weight"), false, false)?;
+            scale_projection(
+                self.session,
+                self.registry,
+                self.device,
+                &flat,
+                &projection,
+                self.cfg.rms_norm_eps,
+            )?
+        };
         let scale = self.weights.f32_state(&format!("{prefix}_scale.weight"))?;
         let base = self.weights.f32_state(&format!("{prefix}_base.weight"))?;
         let post = alloc(self.device, DType::F32, vec![self.rows, LANES], "HC post")?;
@@ -76,7 +123,14 @@ impl Encode<'_, '_> {
         )?;
         self.session
             .barrier_between(&[&mixes, scale, base], &[next, &post, &comb]);
-        dispatch_hc_split_sinkhorn(
+        let dispatch = if decode && sub == "ffn" {
+            dispatch_served_hc_ffn_split
+        } else if self.served.is_some() {
+            dispatch_served_hc_split_sinkhorn
+        } else {
+            dispatch_hc_split_sinkhorn
+        };
+        dispatch(
             self.session.encoder_mut(),
             self.registry,
             self.device,
@@ -126,9 +180,26 @@ impl Encode<'_, '_> {
             vec![self.rows, LANES, hidden],
             "HC expansion",
         )?;
+        self.hc_post_into(residual, y, post, comb, &output)?;
+        Ok(output)
+    }
+
+    pub(super) fn hc_post_into(
+        &mut self,
+        residual: &MlxBuffer,
+        y: &MlxBuffer,
+        post: &MlxBuffer,
+        comb: &MlxBuffer,
+        output: &MlxBuffer,
+    ) -> Result<()> {
         self.session
-            .barrier_between(&[y, residual, post, comb], &[&output]);
-        dispatch_hc_post(
+            .barrier_between(&[y, residual, post, comb], &[output]);
+        let dispatch = if self.served.is_some() {
+            dispatch_served_hc_post
+        } else {
+            dispatch_hc_post
+        };
+        dispatch(
             self.session.encoder_mut(),
             self.registry,
             self.device,
@@ -136,11 +207,11 @@ impl Encode<'_, '_> {
             residual,
             post,
             comb,
-            &output,
+            output,
             u32::try_from(self.rows)?,
-            hidden as u32,
+            self.shape.hidden_dim() as u32,
         )?;
-        Ok(output)
+        Ok(())
     }
 
     pub(super) fn forward_logits(
@@ -150,7 +221,7 @@ impl Encode<'_, '_> {
     ) -> Result<MlxBuffer> {
         let input = self.collapse(residual, pre_mix)?;
         let normalized = self.norm(&input, "output_norm.weight")?;
-        self.linear(&normalized, "output.weight", false, false)
+        self.vocabulary(&normalized)
     }
 
     pub(super) fn inject_engram(
@@ -189,6 +260,7 @@ impl Encode<'_, '_> {
             weight,
             text_mask,
             self.cfg.rms_norm_eps,
+            self.served.is_some(),
         )?;
         self.f32(&injected)
     }
@@ -230,6 +302,7 @@ fn engram_gate(
     weight: &MlxBuffer,
     text_mask: Option<&MlxBuffer>,
     epsilon: f32,
+    served: bool,
 ) -> Result<MlxBuffer> {
     let rows = stream.shape()[0];
     let hidden = stream.shape()[2];
@@ -241,7 +314,12 @@ fn engram_gate(
         Some(mask) => session.barrier_between(&[&input, &kv, weight, mask], &[&output]),
         None => session.barrier_between(&[&input, &kv, weight], &[&output]),
     }
-    dispatch_deepseek41_engram_gate_bf16(
+    let dispatch = if served {
+        mlx_native::ops::deepseek41_engram::dispatch_deepseek41_engram_served
+    } else {
+        dispatch_deepseek41_engram_gate_bf16
+    };
+    dispatch(
         session.encoder_mut(),
         registry,
         device,
@@ -346,6 +424,7 @@ mod tests {
                 &weight,
                 text_mask,
                 eps,
+                false,
             )?;
             session.finish()?;
             for (i, lane) in output

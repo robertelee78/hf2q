@@ -30,7 +30,7 @@ impl Encode<'_, '_> {
         let projection = weights.tensor("conf_proj.weight")?.buffer;
         let x = self.collapse(state, pre_mix)?;
         let normalized = self.norm(&x, "output_norm.weight")?;
-        let logits = self.linear(&normalized, "output.weight", false, false)?;
+        let logits = self.vocabulary(&normalized)?;
 
         // Confidence uses the pre-norm hidden state. Gather each Markov row
         // directly into its suffix so the final dot spans both inputs once.
@@ -59,15 +59,38 @@ impl Encode<'_, '_> {
         let n = u32::try_from(vocab)?;
         count.as_mut_slice::<u32>()?[0] = n;
         let peak = alloc(self.device, DType::F32, vec![1], "draft maximum")?;
-        let bias = alloc(self.device, DType::F32, vec![1, vocab], "Markov logits")?;
+        let bias = self
+            .served
+            .is_none()
+            .then(|| alloc(self.device, DType::F32, vec![1, vocab], "Markov logits"))
+            .transpose()?;
         let gather = EmbeddingDenseParams {
             vocab_size: vocab,
             embed_dim: rank,
             n_tokens: 1,
         };
         let id = |i: usize| ids.slice_view((i * size_of::<u32>()) as u64, 1);
+        #[cfg(test)]
+        let teacher = if let Some(values) = TEACHER.get() {
+            ensure!(values.len() == self.rows, "wrong teacher width");
+            let mut buf = alloc_host_input(
+                self.device,
+                DType::U32,
+                vec![self.rows],
+                "teacher predecessors",
+            )?;
+            buf.as_mut_slice::<u32>()?.copy_from_slice(&values);
+            Some(buf)
+        } else {
+            None
+        };
         for i in 0..self.rows {
             let token = id(i);
+            #[cfg(test)]
+            let token = match &teacher {
+                Some(values) => values.slice_view((i * size_of::<u32>()) as u64, 1),
+                None => token,
+            };
             let next = id(i + 1);
             let offset = (i * width + hidden) * size_of::<f32>();
             let embed = features
@@ -83,27 +106,39 @@ impl Encode<'_, '_> {
                 &embed,
                 &gather,
             )?;
-            self.session.barrier_between(&[&embed, head], &[&bias]);
-            dispatch_deepseek41_projection(
-                self.session.encoder_mut(),
-                self.registry,
-                self.device,
-                &embed,
-                head,
-                &bias,
-            )?;
             let row = logits.slice_view((i * vocab * size_of::<f32>()) as u64, vocab);
-            self.session.barrier_between(&[&row, &bias], &[&row]);
-            elementwise_add(
-                self.session.encoder_mut(),
-                self.registry,
-                self.device.metal_device(),
-                &row,
-                &bias,
-                &row,
-                vocab,
-                DType::F32,
-            )?;
+            if let Some(bias) = &bias {
+                self.session.barrier_between(&[&embed, head], &[bias]);
+                dispatch_deepseek41_projection(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &embed,
+                    head,
+                    bias,
+                )?;
+                self.session.barrier_between(&[&row, bias], &[&row]);
+                elementwise_add(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device.metal_device(),
+                    &row,
+                    bias,
+                    &row,
+                    vocab,
+                    DType::F32,
+                )?;
+            } else {
+                self.session.barrier_between(&[&embed, head, &row], &[&row]);
+                mlx_native::ops::deepseek41_served_markov::dispatch_deepseek41_served_markov(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &embed,
+                    head,
+                    &row,
+                )?;
+            }
             // Native argmax breaks ties by lower ID. Keep its nonfinite
             // sentinel (signed -1) in the block for validation after finish.
             self.session
@@ -136,5 +171,35 @@ impl Encode<'_, '_> {
             logits,
             confidence: confidence.with_shape(vec![self.rows])?,
         })
+    }
+}
+
+// At a fixed teacher state score all five conditionals under the same
+// predecessors, even if the candidate would have chosen a different argmax.
+#[cfg(test)]
+thread_local! {
+    static TEACHER: std::cell::Cell<Option<[u32;5]>>=const{std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+impl Draft {
+    pub(crate) fn teacher_block(
+        &self,
+        model: &mut Flash1017,
+        predecessors: [u32; 5],
+    ) -> Result<DraftBlock> {
+        ensure!(
+            predecessors.iter().all(|&id| id < model.cfg.vocab_size),
+            "invalid teacher predecessor"
+        );
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEACHER.set(None);
+            }
+        }
+        ensure!(TEACHER.get().is_none(), "nested teacher block");
+        TEACHER.set(Some(predecessors));
+        let _reset = Reset;
+        self.propose(model, predecessors[0])
     }
 }

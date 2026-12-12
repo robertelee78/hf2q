@@ -142,8 +142,8 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let path = dir.path().join("slot.anchor");
     let a = table(&dir.path().join("a.gguf"), GgmlType::BF16)?;
     let b = table(&dir.path().join("b.gguf"), GgmlType::F16)?;
-    let a = disk::identity(&a, false)?;
-    let b = disk::identity(&b, false)?;
+    let a = disk::identity(&a, Execution::Diagnostic { flash: false })?;
+    let b = disk::identity(&b, Execution::Diagnostic { flash: false })?;
     assert_ne!(a.engram_sha256, b.engram_sha256);
     let device = MlxDevice::new()?;
     let cfg = Arc::new(test_config());
@@ -159,6 +159,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let prompt_image = image(&cache)?;
     let turn = Turn {
         key,
+        restore_only: false,
         prompt: cache.snapshot()?,
         recovery: Some(recovery),
     };
@@ -229,4 +230,107 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     assert_eq!(disk::resume(&mut restart, &path, &input, key)?, None);
     assert_eq!(image(&restart)?, prompt_image);
     Ok(())
+}
+
+#[test]
+fn served_lead_and_recovery_preserve_the_committed_suffix() {
+    let spans = |served, cached, len, budget| {
+        let split = recovery_split(served, len, cached);
+        let mut cursor = cached;
+        let mut spans = Vec::new();
+        for end in [split, len] {
+            while cursor < end {
+                let n = next_chunk(served, cursor, end, budget);
+                assert!(n > 0 && n <= budget);
+                spans.push(n);
+                cursor += n;
+            }
+        }
+        spans
+    };
+    assert_eq!(spans(true, 0, 4418, 8192), [2048, 2369, 1]);
+    assert_eq!(spans(true, 0, 4418, 2048), [2048, 2048, 321, 1]);
+    assert_eq!(spans(true, 4436, 4617, 8192), [180, 1]);
+    assert_eq!(spans(true, 4616, 4617, 8192), [1]);
+    assert_eq!(spans(true, 0, 1, 8192), [1]);
+    assert_eq!(spans(false, 0, 4418, 8192), [4414, 4]);
+}
+
+// Teacher forcing compares the exact served block schedule. The live
+// scheduler can reuse a longer valid prompt than the captured reference.
+// Rewind only to a real, compatible, pre-final checkpoint; never synthesize
+// an anchor from a token LCP or change production slot selection.
+impl PrefixSession {
+    pub(crate) fn teacher_anchor(
+        &mut self,
+        input: &[u32],
+        options: &EncodeOptions,
+        vision: Option<[u8; 32]>,
+        cached: usize,
+    ) -> Result<()> {
+        let Some(turn) = self.turn.as_ref() else {
+            return Ok(());
+        };
+        let Some(anchor) = turn.recovery.as_ref().filter(|x| x.position == cached) else {
+            return Ok(());
+        };
+        let cache = self.model.cache();
+        let key = Key {
+            vision,
+            ..Key::new(cache, options)
+        };
+        ensure!(
+            key == turn.key
+                && cached < input.len()
+                && cache.committed_tokens().starts_with(&input[..cached]),
+            "teacher anchor identity mismatch"
+        );
+        cache.restore(anchor)
+    }
+}
+
+// Reproduce only the observer's explicit approximate text slice. This is
+// not an exact restore and cannot create a production prefix hit. The donor
+// already materialized every global row. Rebuild all rolling windows from
+// the cut's own tokens without writing to the compressor or its index keys.
+impl PrefixSession {
+    pub(crate) fn teacher_slice(
+        &mut self,
+        input: &[u32],
+        cut: usize,
+        options: &EncodeOptions,
+        draft: &Draft,
+    ) -> Result<()> {
+        let turn = self.turn.take().context("teacher slice needs a donor")?;
+        let cache = self.model.cache();
+        let key = Key::new(cache, options);
+        ensure!(
+            turn.key == key
+                && !cache.poisoned
+                && cut >= 128
+                && cut % 2 == 0
+                && cut < input.len()
+                && cut < cache.position()
+                && cache.committed_tokens().starts_with(&input[..cut]),
+            "incompatible sliced prefix"
+        );
+        let start = cut - 128;
+        cache.anchors.clear();
+        cache.tokens.truncate(start);
+        cache.images.truncate(start);
+        cache.progress = Progress {
+            decoder: 0,
+            draft: 0,
+        };
+        cache.restore_history()?;
+        self.model.teacher_window(&input[start..cut], draft)?;
+        let prompt = self.model.cache().snapshot()?;
+        self.turn = Some(Turn {
+            key,
+            restore_only: false,
+            prompt,
+            recovery: None,
+        });
+        Ok(())
+    }
 }

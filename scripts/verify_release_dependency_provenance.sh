@@ -13,10 +13,10 @@ readonly EXPECTED_PACKAGE_VERSION
   exit 1
 }
 readonly EXPECTED_DEPENDENCY_NAME=mlx-native
-readonly EXPECTED_DEPENDENCY_VERSION=0.28.8
-readonly EXPECTED_DEPENDENCY_REQUIREMENT='=0.28.8'
+readonly EXPECTED_DEPENDENCY_VERSION=0.28.21
+readonly EXPECTED_DEPENDENCY_REQUIREMENT='=0.28.21'
 readonly EXPECTED_DEPENDENCY_SOURCE='registry+https://github.com/rust-lang/crates.io-index'
-readonly EXPECTED_DEPENDENCY_CHECKSUM=0db250ff14d1cfc19b2d596ea15453c109b1a2bb156ad57e27febcb22e45a051
+readonly EXPECTED_DEPENDENCY_CHECKSUM=99f6d43f27e0b98a41bc25ba5471af8a3de2959365be6f7b953abc1e369ddbd0
 
 fail() {
   echo "release dependency provenance: $*" >&2
