@@ -53,6 +53,9 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+/// Schema inspection only; the runtime bank reader below remains v1.
+pub mod envelope;
+
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_VERSION: u32 = 3;
 const MAX_METADATA: u64 = 4096;
@@ -329,8 +332,15 @@ struct TensorInfo {
     offset: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    Prefix,
+    Regions,
+}
+
 fn parse_gguf(
     bytes: &[u8],
+    schema: Schema,
 ) -> Result<(BTreeMap<String, MetaValue>, Vec<TensorInfo>, u64), GraftError> {
     let mut reader = Reader::new(bytes);
     if reader.take(4)? != GGUF_MAGIC {
@@ -360,8 +370,22 @@ fn parse_gguf(
     for _ in 0..metadata_count {
         let key = reader.string()?;
         let value_type = reader.u32()?;
+        // V2 is closed and typed. In particular, neither last-key-wins nor
+        // the legacy signed/wide integer conversions can select a version.
+        if schema == Schema::Regions
+            && (metadata.contains_key(&key) || !matches!(value_type, 4 | 8 | 9))
+        {
+            return Err(GraftError::Malformed(format!(
+                "duplicate or wrongly typed region metadata {key}"
+            )));
+        }
         if value_type == 9 {
             let elem_type = reader.u32()?;
+            if schema == Schema::Regions && !matches!(elem_type, 4 | 5) {
+                return Err(GraftError::Malformed(format!(
+                    "unsupported region array type for {key}"
+                )));
+            }
             let count = reader.u64()?;
             if let Some(value) = read_meta_array(&mut reader, elem_type, count)? {
                 metadata.insert(key, value);
@@ -477,7 +501,7 @@ impl GraftBank {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GraftError> {
-        let (mut metadata, tensors, data_offset) = parse_gguf(bytes)?;
+        let (mut metadata, tensors, data_offset) = parse_gguf(bytes, Schema::Prefix)?;
 
         // Gate 1: mode — REQUIRED (a graft is cache-integrity state; a
         // missing operation is refused, not defaulted — deliberate
