@@ -36,15 +36,30 @@ impl CheckpointIdentity {
     }
 
     fn from_metadata<'a>(get: impl Fn(&str) -> Option<&'a MetadataValue>) -> Result<Self> {
-        if let Some(count) = get("general.base_model.count") {
-            if count.as_u32() != Some(1) {
-                bail!("GLP checkpoint binding requires exactly one declared base model");
-            }
+        Self::from_fields(
+            get("general.base_model.count").is_none_or(|count| count.as_u32() == Some(1)),
+            |key| match get(key) {
+                None => Ok(None),
+                Some(MetadataValue::String(value)) => Ok(Some(value.as_str())),
+                Some(_) => bail!("{key} must be a string when supplied"),
+            },
+        )
+    }
+
+    /// Share the exact ADR-053 identity rules with the in-memory envelope reader.
+    pub(super) fn from_fields<'a>(
+        single_base: bool,
+        get: impl Fn(&str) -> Result<Option<&'a str>>,
+    ) -> Result<Self> {
+        if !single_base {
+            bail!("GLP checkpoint binding requires exactly one declared base model");
         }
+        let declared = |value: &str| value != "unknown" && !value.trim().is_empty();
+        let field = |key| Ok::<_, anyhow::Error>(get(key)?.filter(|s| declared(s)).map(str::to_owned));
         let mut identity = Self {
-            name: string_metadata(&get, "general.base_model.0.name")?,
-            organization: string_metadata(&get, "general.base_model.0.organization")?,
-            repository: string_metadata(&get, "general.base_model.0.repo_url")?
+            name: field("general.base_model.0.name")?,
+            organization: field("general.base_model.0.organization")?,
+            repository: field("general.base_model.0.repo_url")?
                 .map(|url| {
                     let reference = HfModelReference::parse(&url, None)
                         .context("invalid base_model.0.repo_url")?;
@@ -54,9 +69,9 @@ impl CheckpointIdentity {
                     Ok(reference.repo_id().to_owned())
                 })
                 .transpose()?,
-            revision: string_metadata(&get, "general.base_model.0.version")?,
+            revision: field("general.base_model.0.version")?,
         };
-        if get("general.base_model.0.version").is_some() && identity.revision.is_none() {
+        if get("general.base_model.0.version")?.is_some() && identity.revision.is_none() {
             bail!("declared GLP base_model.0.version must name an exact HF commit");
         }
         if let Some(revision) = identity.revision.as_mut() {
@@ -164,20 +179,6 @@ fn normalize_name(name: &str) -> String {
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn string_metadata<'a>(
-    get: &impl Fn(&str) -> Option<&'a MetadataValue>,
-    key: &str,
-) -> Result<Option<String>> {
-    match get(key) {
-        None => Ok(None),
-        Some(MetadataValue::String(value)) if value == "unknown" || value.trim().is_empty() => {
-            Ok(None)
-        }
-        Some(MetadataValue::String(value)) => Ok(Some(value.clone())),
-        Some(_) => bail!("{key} must be a string when supplied"),
-    }
 }
 
 /// Validate local and downloaded vectors through the same loader boundary.

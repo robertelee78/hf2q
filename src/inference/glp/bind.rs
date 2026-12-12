@@ -36,42 +36,15 @@ pub struct BoundGlp {
 }
 
 impl BoundGlp {
-    /// Bind a loaded vector to the device for one model family.
-    ///
-    /// `family_hooks` is the set of spec hook sites that family supports
-    /// (ADR-053 dual hook sites: both the Qwen and DeepSeek engines pass
-    /// `[residual_stream_post_layer, ffn_out_pre_residual]`). Per
-    /// spec/GLP.md, a vector is calibrated for one site and "a reader whose
-    /// hook does not match must refuse the file rather than apply it
-    /// somewhere else" — the hooks are different tensors, not synonyms, so
-    /// a vector whose `glp.hook_point` is outside the family's supported
-    /// set is fatal here (naming the supported sites) instead of a silent
-    /// reinterpretation at the apply point. `attn_out_pre_residual` is
-    /// refused globally: spec-recognized, no hf2q family implements it.
-    /// Binding a site does not by itself prove the family's forward graph
-    /// applies it — an engine with no apply arm for a bound site fails its
-    /// load by name rather than serving silently unsteered.
-    ///
-    /// Alpha precedence: request/CLI override > the file's
-    /// `glp.alpha_default`.
-    ///
-    /// `residual_site` declares the state this family's
-    /// `residual_stream_post_layer` site steers (ADR-053 dual hook
-    /// sites). `Dense` accepts `hidden`-width directions only and puts
-    /// no further mode constraint on any site; `MhcStreams` additionally
-    /// accepts `hc*hidden` per-stream directions at that site and
-    /// refuses `add` mode there with a named error — the mHC kernel
-    /// implements the per-stream projection only, so refusing at bind
-    /// beats failing (or silently no-oping) at runtime.
-    pub fn bind_for_family(
-        vector: GlpVector,
+    /// The shipped ADR-053 bind contract, also usable before allocating a device.
+    pub(super) fn preflight(
+        vector: &GlpVector,
         alpha_override: Option<f32>,
-        device: &MlxDevice,
         family_hooks: &[GlpHookPoint],
         model_num_layers: u32,
         model_hidden: u32,
         residual_site: GlpResidualSite,
-    ) -> Result<Self, GlpError> {
+    ) -> Result<f32, GlpError> {
         // S8: model compatibility is enforced BEFORE serving. A vector
         // naming layers the model does not have would be silently unused;
         // a direction whose width differs from the site's steering slice
@@ -154,12 +127,63 @@ impl BoundGlp {
                     .into(),
             ));
         }
+        Self::dose(vector, alpha_override)
+    }
+
+    pub(super) fn dose(vector: &GlpVector, alpha_override: Option<f32>) -> Result<f32, GlpError> {
         let alpha = alpha_override.unwrap_or(vector.alpha_default);
         if !alpha.is_finite() || alpha < 0.0 {
             return Err(GlpError::Conformance(format!(
                 "glp alpha {alpha} must be a finite non-negative number"
             )));
         }
+        Ok(alpha)
+    }
+
+    /// Bind a loaded vector to the device for one model family.
+    ///
+    /// `family_hooks` is the set of spec hook sites that family supports
+    /// (ADR-053 dual hook sites: both the Qwen and DeepSeek engines pass
+    /// `[residual_stream_post_layer, ffn_out_pre_residual]`). Per
+    /// spec/GLP.md, a vector is calibrated for one site and "a reader whose
+    /// hook does not match must refuse the file rather than apply it
+    /// somewhere else" — the hooks are different tensors, not synonyms, so
+    /// a vector whose `glp.hook_point` is outside the family's supported
+    /// set is fatal here (naming the supported sites) instead of a silent
+    /// reinterpretation at the apply point. `attn_out_pre_residual` is
+    /// refused globally: spec-recognized, no hf2q family implements it.
+    /// Binding a site does not by itself prove the family's forward graph
+    /// applies it — an engine with no apply arm for a bound site fails its
+    /// load by name rather than serving silently unsteered.
+    ///
+    /// Alpha precedence: request/CLI override > the file's
+    /// `glp.alpha_default`.
+    ///
+    /// `residual_site` declares the state this family's
+    /// `residual_stream_post_layer` site steers (ADR-053 dual hook
+    /// sites). `Dense` accepts `hidden`-width directions only and puts
+    /// no further mode constraint on any site; `MhcStreams` additionally
+    /// accepts `hc*hidden` per-stream directions at that site and
+    /// refuses `add` mode there with a named error — the mHC kernel
+    /// implements the per-stream projection only, so refusing at bind
+    /// beats failing (or silently no-oping) at runtime.
+    pub fn bind_for_family(
+        vector: GlpVector,
+        alpha_override: Option<f32>,
+        device: &MlxDevice,
+        family_hooks: &[GlpHookPoint],
+        model_num_layers: u32,
+        model_hidden: u32,
+        residual_site: GlpResidualSite,
+    ) -> Result<Self, GlpError> {
+        let alpha = Self::preflight(
+            &vector,
+            alpha_override,
+            family_hooks,
+            model_num_layers,
+            model_hidden,
+            residual_site,
+        )?;
         let mut device_directions = std::collections::BTreeMap::new();
         for (layer, direction) in &vector.layers {
             // Non-finite elements are fatal in BOTH modes before any GPU

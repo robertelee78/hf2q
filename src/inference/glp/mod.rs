@@ -19,6 +19,7 @@ pub mod apply_gpu;
 pub mod bind;
 pub mod compatibility;
 pub mod discovery;
+pub mod envelope;
 pub mod reader;
 mod source_identity;
 
