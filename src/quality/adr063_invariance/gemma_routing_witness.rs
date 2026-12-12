@@ -139,7 +139,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.28.0 -> 0.28.1 (`0692477` -> `43e4ddb`): both witness
 /// ops and all four selection shaders remain byte-identical. The new IQ
 /// formats do not change the Gemma routing witness protocol.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.1";
+/// Re-reviewed 0.28.1 -> 0.28.2 (`43e4ddb` -> `e6cb27c`): the new V4.1
+/// candidate and Engram kernels leave both witness ops and all four selection
+/// shaders byte-identical.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.2";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
