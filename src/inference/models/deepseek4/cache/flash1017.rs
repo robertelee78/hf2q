@@ -164,6 +164,10 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn committed_tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
     pub fn mapped_history(&self) -> &[i32] {
         self.history.mapped_history()
     }

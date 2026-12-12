@@ -37,6 +37,7 @@ pub mod engine_qwen35;
 pub mod engine_qwen3vl;
 mod engine_supervisor;
 mod frontend_timing;
+mod omp_trace;
 mod gcd_policy;
 pub mod grammar;
 pub mod handlers;

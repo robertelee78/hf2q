@@ -89,6 +89,7 @@ impl FrozenParams {
             reasoning_forced_open:self.reasoning_forced_open,thinking_token_budget:self.thinking_token_budget,
             reasoning_end_tokens:self.reasoning_end_tokens.clone().map(Arc::new),reasoning_close_tokens:self.reasoning_close_tokens.clone().map(Arc::new),
             v41_options:None,
+            omp_trace:None,
             stable_prompt_prefix_tokens:self.stable_prompt_prefix_tokens,gemma_full_input_checkpoint:None,vision_fingerprint:None,
             #[cfg(test)]
             c2_ticket:None,

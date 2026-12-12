@@ -2484,6 +2484,7 @@ where
         reasoning_close_tokens,
         stable_prompt_prefix_tokens,
         v41_options,
+        omp_trace: None,
         gemma_full_input_checkpoint,
         vision_fingerprint,
         #[cfg(test)]
@@ -2983,10 +2984,21 @@ async fn chat_completions_stream(
             }
         }
     }
+    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let mut params = prepared.params;
+    params.omp_trace = match super::omp_trace::start(
+        &engine, &params, &req.reasoning_effort, &request_id, &events_tx,
+    ) {
+        Ok(trace) => trace,
+        Err(error) => {
+            tracing::error!(%error, "private E6 witness unavailable");
+            return ApiError::generation_error("E6 witness unavailable".to_owned()).into_response();
+        }
+    };
     if let Err(e) = engine
         .generate_stream_with_deepstack(
             prepared.prompt_tokens,
-            prepared.params,
+            params,
             events_tx,
             cancellation_counter,
             prepared.soft_tokens,
@@ -3024,7 +3036,6 @@ async fn chat_completions_stream(
         system_fingerprint: state.config.system_fingerprint.clone(),
     };
 
-    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = chrono_seconds();
     let events_rx = frontend_timing.relay_stream(engine.supervise_stream_events(events_rx));
     let sse = generation_events_to_sse_with_metrics_and_guard(

@@ -49,15 +49,23 @@ impl Deepseek41LoadedModel {
         &mut self,
         prompt: &[u32],
         options: &EncodeOptions,
+        trace: Option<&super::super::omp_trace::Witness>,
         events: Option<&mpsc::Sender<GenerationEvent>>,
         supervisor: &EngineSupervisor,
     ) -> Result<Prefill> {
         // Bound each GPU transaction, not the sum of all prompt chunks. E5
         // revokes the old turn before writing and publishes only a full prompt.
-        self.session
+        let mut first = true;
+        let result = self.session
             .prefill_with(prompt, options, None, |model, chunk| {
                 check_client(events)?;
-                supervised_gpu_call(supervisor, "deepseek41_prefill", || {
+                if first {
+                    if let Some(trace) = trace {
+                        trace.restored(model.cache().committed_tokens(), "pending");
+                    }
+                    first = false;
+                }
+                let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
                     if let Some(draft) = &self.draft {
                         let (logits, taps) = model.forward_with_taps(chunk)?;
                         draft.capture(model, &taps, 0..chunk.len())?;
@@ -65,8 +73,16 @@ impl Deepseek41LoadedModel {
                     } else {
                         model.forward(chunk)
                     }
-                })
-            })
+                })?;
+                if let Some(trace) = trace {
+                    trace.prefill(model.cache().position(), prompt.len());
+                }
+                Ok(result)
+            })?;
+        if let Some(trace) = trace {
+            trace.set_action(super::super::omp_trace::action(result.source));
+        }
+        Ok(result)
     }
 
     pub(in crate::serve::api) fn warmup(&mut self, supervisor: &EngineSupervisor) -> Result<()> {
@@ -80,6 +96,7 @@ impl Deepseek41LoadedModel {
         self.prefill(
             &prompt[..rows],
             &EncodeOptions::new(ThinkingMode::Chat),
+            None,
             None,
             supervisor,
         )
@@ -301,7 +318,7 @@ fn generate(
         mut logits,
         cached_tokens,
         source,
-    } = loaded.prefill(prompt_tokens, options, events, supervisor)?;
+    } = loaded.prefill(prompt_tokens, options, params.omp_trace.as_deref(), events, supervisor)?;
     tracing::info!(
         ?source,
         cached_tokens,
@@ -332,6 +349,9 @@ fn generate(
         logits = supervised_gpu_call(supervisor, "deepseek41_decode", || {
             loaded.session.commit_token(token)
         })?;
+    }
+    if let Some(trace) = &params.omp_trace {
+        trace.complete(prompt_tokens, loaded.session.decode_model()?.cache().committed_tokens(), cached_tokens)?;
     }
     decode.finish(params, events, &loaded.tokenizer)
 }

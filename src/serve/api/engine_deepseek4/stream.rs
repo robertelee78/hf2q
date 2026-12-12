@@ -442,6 +442,7 @@ pub(in crate::serve::api) fn generate_stream(
 ) -> SerialStreamResult {
     let scratch_guard = RequestScratchGuard::new();
     let mut progress = RequestProgress::start("stream", prompt_tokens.len(), params.max_tokens);
+    progress.trace = params.omp_trace.clone();
     let run = (|| -> Result<()> {
         let request_started = Instant::now();
         let prefill_started = request_started;
@@ -529,6 +530,9 @@ pub(in crate::serve::api) fn generate_stream(
             finish_reason = "tool_calls";
         }
         validate_grammar_terminal(runtime.as_ref(), params.grammar_kind, finish_reason)?;
+        if let Some(trace) = &params.omp_trace {
+            trace.complete(prompt_tokens, &loaded.committed_tokens, cached_tokens)?;
+        }
         let decode_duration = decode_started.elapsed();
         let semantic_ttft = router.first_visible_at().unwrap_or_else(|| request_started.elapsed());
         events

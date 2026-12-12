@@ -83,6 +83,10 @@ impl Cohort {
         })
     }
 
+    pub(crate) fn committed_tokens(&mut self, slot: usize) -> Result<&[u32]> {
+        Ok(self.model.cache_at(slot)?.committed_tokens())
+    }
+
     pub(crate) fn max_rows(&self) -> usize {
         self.max_rows
     }

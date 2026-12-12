@@ -1,0 +1,125 @@
+"""CPU-only E6 refusal controls; no provider, transcript or gate pass is simulated."""
+import unittest
+
+from adr066_reference_wire import encode
+from deepseek_omp_cache import check_prefix, check_transaction, token_hash
+from deepseek_omp_compare import fairness, limit
+from deepseek_omp_task import parity, semantic_call
+from deepseek_omp_wire import StreamFraming, TaskStream
+
+
+class WireEdges(unittest.TestCase):
+    head = b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n'
+
+    @staticmethod
+    def chunk(data):
+        return f'{len(data):x}\r\n'.encode() + data + b'\r\n'
+
+    @staticmethod
+    def event(delta):
+        value = {'id': 'r', 'object': 'chat.completion.chunk', 'model': 'm',
+                 'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]}
+        return b'data: ' + encode(value) + b'\n\n'
+
+    def test_semantic_time_is_the_read_completing_the_event(self):
+        stream = TaskStream()
+        parser = StreamFraming(stream)
+        parser.feed(self.head + self.chunk(self.event({'role': 'assistant'})), 10)
+        parser.feed(self.chunk(self.event({'content': ' \n'})), 11)
+        parser.feed(self.chunk(self.event({'tool_calls': [{'index': 0, 'id': 'call', 'type': 'function'}]})), 12)
+        tool = self.event({'tool_calls': [{'index': 0, 'function': {'name': 'read'}}]})
+        parser.feed(self.chunk(tool[:-1]), 20)
+        self.assertNotIn('semantic', stream.first)
+        parser.feed(self.chunk(tool[-1:]) + self.chunk(self.event({'content': 'x'})), 27)
+        self.assertEqual(stream.first['semantic'], 27)
+        self.assertEqual(stream.first['tool'], 27)
+        with self.assertRaisesRegex(ValueError, 'truncated chunked'):
+            parser.finish()
+
+    def test_framing_smuggling_and_truncation_are_fatal(self):
+        for malformed in (self.head.replace(b'Transfer', b'Content-Length: 0\r\nTransfer'),
+                          self.head + b'0\r\n\r\ntrailing', self.head + b'5\r\nabcdeXX'):
+            with self.assertRaises(ValueError):
+                StreamFraming().feed(malformed)
+
+    def test_duplicate_terminal_and_mixed_stream_ids(self):
+        stream = TaskStream()
+        stream.feed(self.event({'role': 'assistant'}), 10)
+        with self.assertRaisesRegex(ValueError, 'ID changed'):
+            stream.feed(self.event({'content': 'foreign'}).replace(b'"r"', b'"s"'), 11)
+        stream.finish = 'stop'
+        stream.dispatch('[DONE]', 12)
+        with self.assertRaisesRegex(ValueError, 'DONE'):
+            stream.dispatch('[DONE]', 13)
+
+    def test_semantic_payload_cannot_be_repaired_by_replay(self):
+        expected = {'name': 'write', 'arguments': {'path': 'src/lib.rs', 'content': 'Result<()>\n'}}
+        parameters = {'type': 'object', 'required': ['path', 'content'],
+                      'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}}}
+        body = {'tools': [{'type': 'function', 'function': {'name': 'write', 'parameters': parameters}}]}
+        changed = {'name': 'write', 'arguments': {'path': 'src/lib.rs', 'content': 'Result<()>'}}
+        with self.assertRaisesRegex(ValueError, 'semantically wrong'):
+            semantic_call([changed], body, expected)
+        source = {'usage': {'prompt_tokens': 10}, 'finish_reason': 'tool_calls', 'content': '', 'reasoning': '',
+                  'calls': [expected]}
+        with self.assertRaisesRegex(ValueError, 'unary/SSE tool mismatch'):
+            parity(source, {**source, 'calls': [changed]})
+
+
+class PrefixEdges(unittest.TestCase):
+    def check(self, count, *, family='1017', action='live', prompt=None, **overrides):
+        prior = {'prompt_token_ids': list(range(20)), 'committed_token_ids': list(range(23)), 'fingerprint': 'ac'}
+        if prompt is None:
+            prompt = list(range(24))
+        usage = {'prompt_tokens': len(prompt), 'completion_tokens': 1, 'total_tokens': len(prompt) + 1,
+                 'prompt_tokens_details': {'cached_tokens': count}}
+        row = {'event': 'complete', 'cache_action': action, 'prompt_token_ids': prompt,
+               'committed_token_ids': prompt, 'cached_tokens': count, 'fingerprint': 'ac',
+               'restored_sha256': token_hash(prompt[:count]), **overrides}
+        return check_prefix(family, usage, row, prior, [])
+
+    def test_append_uses_prior_output_without_overclaim(self):
+        self.assertEqual(self.check(22)['lcp'], 23)
+        for count in (0, 19, 24):
+            with self.assertRaises(ValueError):
+                self.check(count)
+        with self.assertRaisesRegex(ValueError, 'restored state'):
+            self.check(22, restored_sha256=token_hash([1] * 22))
+        with self.assertRaisesRegex(ValueError, 'fingerprint'):
+            self.check(22, fingerprint='01')
+
+    def test_rewrite_is_not_an_append_or_blanket_0731_slack(self):
+        prompt = [*range(18), 900, 901]
+        self.assertEqual(self.check(17, prompt=prompt)['policy'], 'B6-rewrite')
+        with self.assertRaisesRegex(ValueError, 'rewritten tail'):
+            self.check(16, prompt=prompt)
+        self.assertEqual(self.check(12, family='0731', action='recovery-anchor')['policy'], '0731-native-anchor')
+        for count in (11, 13):
+            with self.assertRaisesRegex(ValueError, 'checkpoint'):
+                self.check(count, family='0731', action='recovery-anchor')
+        with self.assertRaisesRegex(ValueError, 'append'):
+            self.check(12, action='recovery-anchor')
+
+    def test_same_cursor_is_not_another_transaction(self):
+        events = []
+        row = {'event': 'prefill', 'response_id': 'x', 'cached_tokens': 10, 'processed_tokens': 20, 'prompt_tokens': 50}
+        check_transaction(events, row)
+        for changed in (row, {**row, 'processed_tokens': 30, 'response_id': 'other'}):
+            with self.assertRaisesRegex(ValueError, 'discontinuous'):
+                check_transaction(events, changed)
+
+
+class MatchedLimits(unittest.TestCase):
+    def test_one_slow_reference_cannot_buy_slack(self):
+        self.assertEqual(limit([10, 10, 10, 10, 1000])['limit'], 10)
+        self.assertAlmostEqual(limit([1, 2, 3, 4, 5])['limit'], 3 * 1.025)
+
+    def test_worst_slot_spike_fails_without_median_regression(self):
+        def block(value):
+            return {(i, 0): {'semantic_ttft_ms': value if i == 3 else 10} for i in range(4)}
+        with self.assertRaisesRegex(ValueError, 'safety cap'):
+            fairness([block(10)] * 5, [block(10)] * 4 + [block(16)], 'semantic_ttft_ms')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -436,6 +436,7 @@ pub struct SamplingParams {
     pub stable_prompt_prefix_tokens: Option<usize>,
     /// Exact native prompt controls for Flash-1017 prefix compatibility.
     pub v41_options: Option<crate::core::deepseek_v41_encoding::EncodeOptions>,
+    pub(crate) omp_trace: Option<Arc<super::omp_trace::Witness>>,
     pub(crate) gemma_full_input_checkpoint: Option<gemma_full_input::Checkpoint>,
 
     /// Digest of the authoritative vision embeddings and image-grid layout
@@ -480,6 +481,7 @@ impl Default for SamplingParams {
             reasoning_close_tokens: None,
             stable_prompt_prefix_tokens: None,
             v41_options: None,
+            omp_trace: None,
             gemma_full_input_checkpoint: None,
             vision_fingerprint: None,
             #[cfg(test)]

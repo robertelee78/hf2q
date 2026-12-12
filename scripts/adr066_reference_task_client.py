@@ -130,7 +130,8 @@ def sandbox_policy(root: Path, binary: Path, env: dict, proxy_port: int) -> str:
 
 
 def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
-                   thinking: str, sentinel: str, request_settings: dict | None = None) -> dict:
+                   thinking: str, sentinel: str, request_settings: dict | None = None,
+                   *, hf2q: bool = False) -> dict:
     """Prepare one entirely new client; the collection owner verifies the shared binary once."""
     if thinking not in ('off', 'low', 'high', 'max'):
         raise ValueError('thinking must be off, low, high, or max')
@@ -147,61 +148,15 @@ def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
     session_dir.mkdir()
     (root / 'turns').mkdir()
     session_id = str(uuid.uuid4())
-    # Explicit compatibility selects the wire dialect without online detection/probe completions.
-    extra = dict(request_settings or {})
-    extra['enable_thinking'] = thinking != 'off'
-    if thinking != 'off':
-        extra['reasoning_effort'] = thinking
-    else:
-        extra.pop('reasoning_effort', None)
-    output_tokens = extra.get('max_tokens', 2048)
-    if not isinstance(output_tokens, int) or output_tokens <= 0:
-        raise ValueError('max_tokens must be a positive integer')
-    compat = {'supportsStore': False, 'supportsDeveloperRole': False,
-              'supportsReasoningEffort': False, 'supportsUsageInStreaming': True,
-              'maxTokensField': 'max_tokens', 'supportsStrictMode': False,
-              'toolStrictMode': 'none', 'thinkingFormat': 'chat-template',
-              'reasoningDisableMode': 'chat-template-thinking-false',
-              'extraBody': extra}
-    models = {'providers': {'b6-reference': {
-        'type': 'vllm', 'api': 'openai-completions',
-        'baseUrl': f'http://127.0.0.1:{proxy_port}/v1',
-        'apiKey': 'b6-isolated-nonsecret', 'authHeader': False,
-        'disableStrictTools': True,
-        'models': [{'id': model, 'name': 'B6 pinned reference task', 'reasoning': True,
-                    'thinking': {'mode': 'effort', 'efforts': ['low', 'high', 'max'], 'defaultLevel': 'low'},
-                    'input': ['text'], 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
-                    'contextWindow': 131072, 'maxTokens': output_tokens, 'compat': compat}],
-    }}}
-    settings = {
-        'auth': {'encrypt': False},
-        'modelRoles': {'default': f'b6-reference/{model}', 'smol': f'b6-reference/{model}',
-                       'slow': f'b6-reference/{model}'},
-        'defaultThinkingLevel': thinking,
-        'retry': {'enabled': False, 'maxRetries': 0, 'modelFallback': False,
-                  'usageAwareFallback': False, 'fallbackChains': {}},
-        'contextPromotion': {'enabled': False},
-        'compaction': {'enabled': False, 'midTurnEnabled': False, 'asyncEnabled': False,
-                       'idleEnabled': False, 'autoContinue': False, 'supersedeReads': False,
-                       'dropUseless': False},
-        'providers': {'cacheWarming': 'off',
-                      'openaiWebsockets': 'off', 'openaiResponsesWebsockets': False},
-        'prewalk': {'enabled': False, 'auto': 'off'},
-        'tools': {'intentTracing': True, 'maxTimeout': 30, 'outputMaxColumns': 0},
-        'edit': {'autoRepair': {'enabled': False}},
-        'shellMinimizer': {'enabled': False}, 'bash': {'direnv': 'off'},
-        'autolearn': {'enabled': False}, 'memory': {'backend': 'off'},
-        'ttsr': {'enabled': False, 'judge': 'off', 'builtinRules': False},
-        'features': {'unexpectedStopDetection': 'none'},
-        'includeWorkspaceTree': False, 'images': {'describeForTextModels': False},
-    }
-    # JSON is valid YAML. Only these new isolated files are read by OMP.
+    provider = 'hf2q' if hf2q else 'b6-reference'
+    models, settings = client_config(proxy_port, model, thinking, request_settings, provider)
     _save(root / 'agent/models.yml', models)
     _save(root / 'agent/config.yml', settings)
     config_sha256 = {name: sha256(root / 'agent' / name) for name in ('models.yml', 'config.yml')}
     policy = root / 'sandbox.sb'
     policy.write_text(sandbox_policy(root, binary, env, proxy_port))
     record = {'root': str(root), 'workspace': str(workspace), 'session_dir': str(session_dir),
+              'provider': provider,
               'session_id': session_id, 'sentinel': sentinel, 'model': model, 'thinking': thinking,
               'config_sha256': config_sha256, 'env': env, 'binary': str(binary.resolve(strict=True)),
               'file_identity': list(file_identity(binary.stat())),
@@ -279,7 +234,7 @@ def run_turn(client: dict, binary: Path, turn: int, timeout: float) -> dict:
         raise ValueError('turn must be bootstrap -1 or coding 0..5')
     root = Path(client['root'])
     evidence = root / 'turns' / ('bootstrap' if turn == -1 else f'{turn:02d}')
-    argv = [str(binary.resolve()), *FLAGS, '--provider', 'b6-reference',
+    argv = [str(binary.resolve()), *FLAGS, '--provider', client['provider'],
             '--model', client['model'], '--thinking', client['thinking'],
             '--session-dir', client['session_dir']]
     prelaunch_error, before = None, {}
@@ -330,3 +285,57 @@ def run_turn(client: dict, binary: Path, turn: int, timeout: float) -> dict:
     if 'error' in receipt:
         raise ValueError(f'{receipt["error"]}; retained {evidence / "receipt.json"}')
     return receipt
+
+
+def client_config(proxy_port: int, model: str, thinking: str,
+                  request_settings: dict | None, provider: str) -> tuple[dict, dict]:
+    # Explicit compatibility selects the wire dialect without online detection/probe completions.
+    extra = dict(request_settings or {})
+    extra['hf2q_enable_thinking' if provider == 'hf2q' else 'enable_thinking'] = thinking != 'off'
+    if thinking != 'off':
+        extra['reasoning_effort'] = thinking
+    else:
+        extra.pop('reasoning_effort', None)
+    output_tokens = extra.get('max_tokens', 2048)
+    if not isinstance(output_tokens, int) or output_tokens <= 0:
+        raise ValueError('max_tokens must be a positive integer')
+    compat = {'supportsStore': False, 'supportsDeveloperRole': False,
+              'supportsReasoningEffort': False, 'supportsUsageInStreaming': True,
+              'maxTokensField': 'max_tokens', 'supportsStrictMode': False,
+              'toolStrictMode': 'none', 'thinkingFormat': 'chat-template',
+              'reasoningDisableMode': 'chat-template-thinking-false',
+              'extraBody': extra}
+    models = {'providers': {provider: {
+        'type': 'vllm', 'api': 'openai-completions',
+        'baseUrl': f'http://127.0.0.1:{proxy_port}/v1',
+        'apiKey': 'b6-isolated-nonsecret', 'authHeader': False,
+        'disableStrictTools': True,
+        'models': [{'id': model, 'name': 'B6 pinned reference task' if provider == 'b6-reference' else 'E6 hf2q',
+                    'reasoning': True,
+                    'thinking': {'mode': 'effort', 'efforts': ['low', 'high', 'max'], 'defaultLevel': 'low'},
+                    'input': ['text'], 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
+                    'contextWindow': 131072, 'maxTokens': output_tokens, 'compat': compat}],
+    }}}
+    settings = {
+        'auth': {'encrypt': False},
+        'modelRoles': {role: f'{provider}/{model}' for role in ('default', 'smol', 'slow')},
+        'defaultThinkingLevel': thinking,
+        'retry': {'enabled': False, 'maxRetries': 0, 'modelFallback': False,
+                  'usageAwareFallback': False, 'fallbackChains': {}},
+        'contextPromotion': {'enabled': False},
+        'compaction': {'enabled': False, 'midTurnEnabled': False, 'asyncEnabled': False,
+                       'idleEnabled': False, 'autoContinue': False, 'supersedeReads': False,
+                       'dropUseless': False},
+        'providers': {'cacheWarming': 'off',
+                      'openaiWebsockets': 'off', 'openaiResponsesWebsockets': False},
+        'prewalk': {'enabled': False, 'auto': 'off'},
+        'tools': {'intentTracing': True, 'maxTimeout': 30, 'outputMaxColumns': 0},
+        'edit': {'autoRepair': {'enabled': False}},
+        'shellMinimizer': {'enabled': False}, 'bash': {'direnv': 'off'},
+        'autolearn': {'enabled': False}, 'memory': {'backend': 'off'},
+        'ttsr': {'enabled': False, 'judge': 'off', 'builtinRules': False},
+        'features': {'unexpectedStopDetection': 'none'},
+        'includeWorkspaceTree': False, 'images': {'describeForTextModels': False},
+    }
+    # JSON is valid YAML. Only these new isolated files are read by OMP.
+    return models, settings

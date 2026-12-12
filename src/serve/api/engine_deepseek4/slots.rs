@@ -105,6 +105,7 @@ impl Deepseek4PrefillState {
             prompt_tokens.len(),
             params.max_tokens,
         );
+        progress.trace = params.omp_trace.clone();
         let plan = loaded.begin_resumable_cold_prefill(
             &prompt_tokens,
             params.max_tokens,
@@ -139,6 +140,7 @@ impl Deepseek4PrefillState {
             prompt_tokens.len(),
             params.max_tokens,
         );
+        progress.trace = params.omp_trace.clone();
         let plan = loaded.begin_resumable_cached_prefill(
             &prompt_tokens,
             params.max_tokens,
@@ -297,7 +299,7 @@ impl Deepseek4PrefillState {
         debug_assert_eq!(plan.start, self.plan.cursor);
         debug_assert!(plan.end() <= self.plan.recovery_position);
         self.plan.cursor = plan.end();
-        self.progress.advance_prefill(plan.token_count);
+        self.progress.advance_prefill(plan.token_count, plan.end());
         if plan.captures_anchor() {
             self.progress
                 .recovery_anchor_captured(self.plan.recovery_position);
@@ -377,6 +379,7 @@ pub(crate) struct Deepseek4SlotState {
     thinking_budget: Option<Deepseek4ThinkingBudgetState>,
     max_tokens: usize,
     generated: Vec<u32>,
+    witness_ledger: Option<Vec<u32>>,
     logprobs: Option<Vec<TokenLogprobRecord>>,
     decode_ids: Vec<u32>,
     decode_prefix: String,
@@ -466,6 +469,7 @@ impl Deepseek4SlotState {
             params.max_tokens,
         );
         let prefill_started = Instant::now();
+        progress.trace = params.omp_trace.clone();
         let (logits, cached_tokens) = loaded.prefill_suffix(
             &prompt_tokens,
             params.max_tokens,
@@ -527,6 +531,7 @@ impl Deepseek4SlotState {
             thinking_budget,
             max_tokens,
             generated: Vec::with_capacity(max_tokens),
+            witness_ledger: None,
             logprobs,
             decode_ids: Vec::new(),
             decode_prefix: String::new(),
@@ -600,6 +605,9 @@ impl Deepseek4SlotState {
         {
             self.finish_reason = "stop";
             self.finished = true;
+            if self.params.omp_trace.is_some() {
+                self.witness_ledger = Some(loaded.committed_tokens.clone());
+            }
             return Ok(None);
         }
 
@@ -657,6 +665,9 @@ impl Deepseek4SlotState {
         }
 
         if self.finished {
+            if self.params.omp_trace.is_some() {
+                self.witness_ledger = Some(loaded.committed_tokens.clone());
+            }
             self.progress.advance_decode(self.generated.len());
             Ok(None)
         } else {
@@ -708,6 +719,10 @@ impl Deepseek4SlotState {
             self.params.grammar_kind,
             self.finish_reason,
         )?;
+        if let Some(trace) = &self.params.omp_trace {
+            trace.complete(&self.prompt_tokens, self.witness_ledger.as_deref()
+                .context("missing E6 committed slot ledger")?, self.cached_tokens)?;
+        }
         let semantic_ttft = self
             .stream_router
             .as_ref()

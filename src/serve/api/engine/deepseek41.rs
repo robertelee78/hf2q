@@ -131,6 +131,10 @@ impl Worker {
             Ok(pending) => pending,
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
         };
+        if let Some(trace) = &params.omp_trace {
+            let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
+            trace.restored(ledger, super::super::omp_trace::action(pending.source));
+        }
         self.scheduler
             .advance_after_prefill(handle, pending.cached_tokens as u32);
         reply.accept_stream_admission();
@@ -319,6 +323,10 @@ impl Worker {
                     .map_err(SlotAwareGpuFatal::invariant)?;
                 self.scheduler
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
+                if let Some(trace) = &slot.params.omp_trace {
+                    let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
+                    trace.prefill(ledger.len(), slot.prompt.len());
+                }
                 if !complete {
                     continue;
                 }
@@ -344,6 +352,9 @@ impl Worker {
             }
             let slot = lane.take().unwrap();
             let result = sample.and_then(|_| {
+                if let Some(trace) = &slot.params.omp_trace {
+                    trace.complete(&slot.prompt, self.cohort.committed_tokens(idx)?, slot.pending.cached_tokens)?;
+                }
                 slot.decode
                     .finish(&slot.params, events(&slot.reply), &self.tokenizer)
             });
