@@ -541,6 +541,11 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
+# Experimental DeepSeek-V4.1-Flash-1017: lossless split set, one text slot.
+# Add CHECK_ONLY=1 for static checks without loading the model.
+HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1017.hf2q.json \
+  ./scripts/serve_deepseek41_opencode.sh --ctx 8192
+
 curl http://127.0.0.1:8081/v1/models
 ```
 

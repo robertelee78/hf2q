@@ -1,0 +1,218 @@
+//! Experimental, single-slot DeepSeek-V4.1-Flash-1017 text serving.
+//! Only the exact BF16 verifier owns an execution context; companion files
+//! participate in artifact validation, not graph or cache construction.
+
+mod artifact;
+mod generate;
+
+pub(super) use generate::{generate_once, generate_stream};
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use mlx_native::{gguf::GgufFile, MlxDevice};
+use tokenizers::Tokenizer;
+
+use super::engine::{EngineMode, LoadOptions};
+use crate::convert::quant_selector::Deepseek41Profile;
+use crate::core::provenance;
+use crate::inference::gguf_storage;
+use crate::inference::models::deepseek4::{
+    cache::flash1017::prefix::PrefixSession,
+    resource_admission::{CapacitySnapshot, SharedKvPlan},
+    Deepseek4Config, ARCH_DEEPSEEK41,
+};
+use crate::serve::{
+    deepseek_encoding::{require_v41_serving, DeepseekEncoding},
+    gpu::GpuContext,
+    load_info::{
+        self, ArchFamily, ChatTemplateSource, LoadInfo, LoadInfoBuilder, MoeShape, TokenizerSource,
+    },
+    load_resource_admission::{self, AllocationProfile, ServingAdmission},
+};
+
+pub struct Deepseek41LoadedModel {
+    pub session: PrefixSession,
+    pub device: MlxDevice,
+    pub cfg: Deepseek4Config,
+    pub tokenizer: Tokenizer,
+    pub eos_token_ids: Vec<u32>,
+    pub model_id: String,
+    pub model_path: PathBuf,
+    pub context_length: Option<usize>,
+    pub chat_template: String,
+    pub provenance: provenance::Provenance,
+    pub load_duration: Duration,
+    pub quant_type: Option<String>,
+    kv: SharedKvPlan,
+    on_disk_bytes: u64,
+    resident_weight_bytes: u64,
+}
+
+/// `info` runs this same header contract and reports L4 separately. No Metal
+/// context, cache, reader, tensor mapping or model fingerprint is constructed.
+pub(crate) fn preflight(gguf: &GgufFile, path: &Path, context: u32) -> Result<Deepseek4Config> {
+    require_v41_serving()?;
+    Ok(artifact::inspect(gguf, path, Some(context))?.cfg)
+}
+
+impl Deepseek41LoadedModel {
+    pub(crate) fn load_with_context(
+        opts: &LoadOptions,
+        effective_context: Option<u32>,
+        admission: Option<ServingAdmission<'_>>,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        require_v41_serving()?;
+        ensure!(
+            opts.glp_path.is_none() && opts.glp_alpha.is_none(),
+            "DeepSeek-V4.1 does not yet support GLP steering (--glp or --glp-alpha)"
+        );
+        ensure!(
+            opts.kv_graft_path.is_none(),
+            "DeepSeek-V4.1 does not yet support KV grafts (--kv-graft)"
+        );
+        ensure!(
+            opts.kv_persist_dir.is_none(),
+            "DeepSeek-V4.1 serves in-memory prefixes only; --kv-persist is not supported"
+        );
+        ensure!(
+            opts.tokenizer_path.is_none() && opts.config_path.is_none(),
+            "DeepSeek-V4.1 requires its embedded GGUF tokenizer and config; remove --tokenizer and --config"
+        );
+        ensure!(
+            opts.dwq_overlay_path.is_none(),
+            "DeepSeek-V4.1 lossless serving does not support --dwq-overlay"
+        );
+        if let Some(load) = &admission {
+            ensure!(
+                matches!(load.config.engine_mode, EngineMode::SerialFifo),
+                "DeepSeek-V4.1 requires --scheduler fifo-serial --max-slots 1"
+            );
+        }
+
+        let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
+        let mut prepared = artifact::inspect(&gguf, &opts.model_path, effective_context)?;
+        let context = prepared.context;
+        let plan = match &admission {
+            Some(load) => load.plan(&gguf, context, opts)?,
+            None => load_resource_admission::plan(
+                &gguf,
+                context,
+                EngineMode::SerialFifo,
+                AllocationProfile::default(),
+                CapacitySnapshot::for_info().physical_memory_bytes()?,
+            )?,
+        };
+        let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
+        ensure!(
+            kv.resident_bytes_per_slot == prepared.cache_bytes,
+            "DeepSeek-V4.1 admission and target cache layouts disagree"
+        );
+        if let Some(limit) = admission.as_ref().and_then(|a| a.config.kv_cache_budget_bytes) {
+            ensure!(
+                limit == 0 || limit >= prepared.cache_bytes,
+                "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold the {}-byte cache at context {context}",
+                prepared.cache_bytes
+            );
+        }
+        prepared.verify_companions()?;
+
+        let model_id = gguf
+            .metadata_string("general.name")
+            .filter(|name| name.to_ascii_lowercase().contains("deepseek"))
+            .map(|name| gguf_storage::model_name(name).to_owned())
+            .or_else(|| gguf_storage::path_model_id(&opts.model_path))
+            .context("missing DeepSeek-V4.1 model identity")?;
+        let provenance = provenance::detect(&gguf);
+        let on_disk_bytes = gguf_storage::file_bytes(&gguf)?;
+        let model_path = prepared.bundle.first_shard_path().to_owned();
+        let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
+        let device = ctx.device().clone();
+        // Even a direct constructor without a serving ledger must pass the
+        // same actual-device capacity gate before E5 fingerprints/maps the set.
+        if let Some(load) = admission {
+            load.reserve(&plan, &device)?;
+        } else {
+            plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
+        }
+        let context = context as usize;
+        let max_rows = context.min(usize::try_from(plan.envelope.prefill_rows)?);
+        let session = PrefixSession::load(gguf, ctx, context, max_rows, true)
+            .context("load exact DeepSeek-V4.1 Flash-1017 text verifier")?;
+        Ok(Self {
+            session,
+            device,
+            cfg: prepared.cfg,
+            tokenizer: prepared.tokenizer,
+            eos_token_ids: vec![prepared.eos],
+            model_id,
+            model_path,
+            context_length: Some(context),
+            chat_template: DeepseekEncoding::V41Flash1017.template().to_owned(),
+            provenance,
+            load_duration: started.elapsed(),
+            quant_type: Some(Deepseek41Profile::Lossless.name().to_owned()),
+            kv,
+            on_disk_bytes,
+            resident_weight_bytes: prepared.resident_weight_bytes,
+        })
+    }
+}
+
+impl LoadInfoBuilder for Deepseek41LoadedModel {
+    fn build_load_info(
+        &self,
+        gguf: &GgufFile,
+        load_wall_clock: Duration,
+        kv_cache_budget_bytes: Option<u64>,
+        _kv_spill_active: bool,
+    ) -> LoadInfo {
+        LoadInfo {
+            model_id: self.model_id.clone(),
+            arch_str: ARCH_DEEPSEEK41.to_owned(),
+            arch_family: ArchFamily::Deepseek41,
+            model_path: self.model_path.clone(),
+            on_disk_bytes: self.on_disk_bytes,
+            backend_chip: self.device.name(),
+            backend: "mlx-native",
+            n_layers: self.cfg.num_hidden_layers,
+            hidden_size: self.cfg.hidden_size,
+            vocab_size: self.cfg.vocab_size,
+            n_attention_heads: self.cfg.num_attention_heads,
+            n_key_value_heads: self.cfg.num_key_value_heads,
+            head_dim: self.cfg.head_dim,
+            sliding_window: Some(self.cfg.sliding_window),
+            full_attention_interval: None,
+            max_context_length: Some(self.cfg.max_position_embeddings),
+            moe: Some(MoeShape {
+                n_experts: self.cfg.num_experts,
+                n_experts_per_tok: self.cfg.num_experts_per_tok,
+            }),
+            quant_label: self.quant_type.clone(),
+            quant_bpw: load_info::compute_bpw(gguf),
+            tokenizer_source: TokenizerSource::GgufEmbedded,
+            eos_token_ids: self.eos_token_ids.clone(),
+            bos_token_id: gguf.metadata_u32("tokenizer.ggml.bos_token_id"),
+            chat_template_source: ChatTemplateSource::NativeEncoding {
+                name: "DEEPSEEK_V41_FLASH_1017",
+            },
+            provenance: self.provenance.clone(),
+            vision_projector: None,
+            load_wall_clock,
+            resident_weight_bytes: Some(self.resident_weight_bytes),
+            kv_cache_budget_bytes,
+            kv_spill_active: false,
+            tq_kv_active: false,
+            // G3 allocates compressed KV and index keys per producer, not
+            // per consumer. Windows and pending ratio-two pools are fixed.
+            kv_bytes_per_token_override: Some(self.kv.bytes_per_token),
+            kv_fixed_bytes_per_slot_override: Some(
+                self.kv.window_bytes + self.kv.compressor_state_bytes,
+            ),
+            gemma_warm_attention_kernel: None,
+            default_routes: Vec::new(),
+        }
+    }
+}

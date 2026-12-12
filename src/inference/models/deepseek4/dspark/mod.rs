@@ -23,7 +23,8 @@ use thiserror::Error;
 pub use metadata::{DsparkConfig, DsparkStorage, TokenMapIdentity};
 pub use target::{inspect_target, DsparkTargetWeights};
 
-use catalog::{tensor_specs, validate_catalog, validate_ranges};
+pub(crate) use catalog::validate_ranges;
+use catalog::{tensor_specs, validate_catalog};
 use metadata::{validate_drafter, Contract};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,7 +262,7 @@ pub fn inspect_drafter(gguf: &GgufFile) -> Result<(DsparkConfig, DsparkStorage),
     Ok((contract.config, storage))
 }
 
-fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
+pub(crate) fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
     // Preserve native's canonical split-name classification while explicitly
     // refusing every drafter split member before pathless bounded parsing.
     // Metadata declarations are independently refused by validate_drafter.

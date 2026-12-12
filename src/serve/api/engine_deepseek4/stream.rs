@@ -356,6 +356,16 @@ impl StreamRouter {
         registration: Option<&ModelRegistration>,
         events: &mpsc::Sender<GenerationEvent>,
     ) -> Result<bool> {
+        self.finish_with_length_cut(runtime, registration, events, false)
+    }
+
+    pub(in crate::serve::api) fn finish_with_length_cut(
+        &mut self,
+        runtime: &mut Option<GrammarRuntime>,
+        registration: Option<&ModelRegistration>,
+        events: &mpsc::Sender<GenerationEvent>,
+        length_cut: bool,
+    ) -> Result<bool> {
         if let Some(splitter) = self.reasoning.as_mut() {
             if let Some((slot, text)) = splitter.finish() {
                 match slot {
@@ -388,9 +398,10 @@ impl StreamRouter {
             // A complete parameter delimiter can leave no buffered tail
             // even though the outer calls block is still unfinished.
             if splitter.in_tool_call() {
-                anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
-            }
-            if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
+                if !length_cut {
+                    anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
+                }
+            } else if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
                 emit_or_buffer_content(
                     text,
                     &mut self.pending_content_whitespace,
@@ -414,7 +425,7 @@ impl StreamRouter {
         Ok(self.saw_tool)
     }
 
-    pub(super) fn first_visible_at(&self) -> Option<Duration> {
+    pub(in crate::serve::api) fn first_visible_at(&self) -> Option<Duration> {
         self.first_visible_at
     }
 }

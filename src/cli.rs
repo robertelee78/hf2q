@@ -856,6 +856,10 @@ pub struct InfoArgs {
     )]
     pub mmproj: Option<PathBuf>,
 
+    /// Inspect an optional V4.1 DSpark companion without activating it.
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    pub dspark: Option<PathBuf>,
+
     #[command(flatten)]
     pub planning: ServePlanningArgs,
 }

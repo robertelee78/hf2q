@@ -145,7 +145,7 @@ impl ResourcePlan {
             )?;
         }
         if self.architecture == "deepseek41" {
-            writeln!(text, "Serving remains unsupported: resource fit does not qualify the V4.1 inference graph")?;
+            writeln!(text, "V4.1 capacity estimate only: resource fit does not authorize serving")?;
         }
         writeln!(text, "Static load accounting does not bound arbitrary accumulated logprob results or grammar/container complexity")?;
         writeln!(text, "No iogpu/sysctl writes or implicit changes to context, slots, numerical profile or quality")?;

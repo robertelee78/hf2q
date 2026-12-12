@@ -34,7 +34,7 @@ pub(super) fn sampler_config(params: &SamplingParams) -> sampler_pure::SamplingP
     }
 }
 
-pub(super) fn decode_token_limit(
+pub(in crate::serve::api) fn decode_token_limit(
     requested: usize,
     prompt_tokens: usize,
     context_limit: usize,

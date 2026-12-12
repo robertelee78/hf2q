@@ -904,36 +904,7 @@ async fn chat_completions_with_prepared(
             // engine's tokenizer (skip_special_tokens=false, matching the
             // decode loop) and report each token's raw bytes, which differ
             // from the text for lone byte-fallback/byte-level pieces (#553).
-            logprobs: result.logprobs.as_ref().map(|records| {
-                let tokenizer = engine.tokenizer();
-                let decode_id = |id: u32| tokenizer.decode(&[id], false).unwrap_or_default();
-                let raw_bytes = |id: u32| super::token_text::token_raw_bytes(tokenizer, id);
-                ChoiceLogprobs {
-                    content: records
-                        .iter()
-                        .map(|record| {
-                            let token_text = decode_id(record.token_id);
-                            TokenLogprob {
-                                bytes: Some(raw_bytes(record.token_id)),
-                                token: token_text,
-                                logprob: record.logprob,
-                                top_logprobs: record
-                                    .top
-                                    .iter()
-                                    .map(|(id, lp)| {
-                                        let alt_text = decode_id(*id);
-                                        TopLogprobEntry {
-                                            bytes: Some(raw_bytes(*id)),
-                                            token: alt_text,
-                                            logprob: *lp,
-                                        }
-                                    })
-                                    .collect(),
-                            }
-                        })
-                        .collect(),
-                }
-            }),
+            logprobs: result.logprobs.as_deref().map(|records| choice_logprobs(engine.tokenizer(), records)),
         }],
         usage: UsageStats {
             prompt_tokens: result.prompt_tokens,
@@ -966,6 +937,39 @@ async fn chat_completions_with_prepared(
         vit_soft_tokens_total,
     );
     response
+}
+
+pub(super) fn choice_logprobs(
+    tokenizer: &tokenizers::Tokenizer,
+    records: &[engine::TokenLogprobRecord],
+) -> ChoiceLogprobs {
+    let decode_id = |id: u32| tokenizer.decode(&[id], false).unwrap_or_default();
+    let raw_bytes = |id: u32| super::token_text::token_raw_bytes(tokenizer, id);
+    ChoiceLogprobs {
+        content: records
+            .iter()
+            .map(|record| {
+                let token_text = decode_id(record.token_id);
+                TokenLogprob {
+                    bytes: Some(raw_bytes(record.token_id)),
+                    token: token_text,
+                    logprob: record.logprob,
+                    top_logprobs: record
+                        .top
+                        .iter()
+                        .map(|(id, lp)| {
+                            let alt_text = decode_id(*id);
+                            TopLogprobEntry {
+                                bytes: Some(raw_bytes(*id)),
+                                token: alt_text,
+                                logprob: *lp,
+                            }
+                        })
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
 }
 
 /// Parsed result of running text through the tool-call splitter chain.
@@ -2137,6 +2141,10 @@ where
         reasoning_controls.effort,
     );
     let template_kwargs = resolved_template_kwargs.as_ref();
+    let v41_options = v41
+        .then(|| crate::serve::deepseek_encoding::v41_options(enable_thinking, template_kwargs))
+        .transpose()
+        .map_err(render_error)?;
     let (prompt_tokens, _prompt_len, summarized_messages, summary_tokens) =
         match apply_overflow_policy(
             engine,
@@ -2475,6 +2483,7 @@ where
         reasoning_end_tokens,
         reasoning_close_tokens,
         stable_prompt_prefix_tokens,
+        v41_options,
         gemma_full_input_checkpoint,
         vision_fingerprint,
         #[cfg(test)]
@@ -3271,21 +3280,9 @@ async fn apply_overflow_policy(
 ) -> std::result::Result<(Vec<u32>, usize, Option<usize>, Option<usize>), Response> {
     use super::schema::OverflowPolicy;
 
-    // Same render + tokenize as `render_and_tokenize_for_overflow`, split so
-    // the opt-in C5 spans see the primary render and tokenization apart.
-    let span = timing.start();
-    let rendered = render_chat_prompt_or_400(
-        engine.chat_encoding(),
-        messages,
-        tools,
-        enable_thinking,
-        template_kwargs,
+    let tokens = render_http_tokens(
+        engine, messages, tools, enable_thinking, template_kwargs, timing,
     )?;
-    timing.record(FrontendSpan::Render, span);
-    timing.set_rendered_bytes(rendered.len());
-    let span = timing.start();
-    let tokens = tokenize_http_prompt(engine.tokenizer(), &rendered)?;
-    timing.record(FrontendSpan::Tokenize, span);
     let n = tokens.len();
     let ctx_len = match engine.context_length() {
         Some(c) => c,
@@ -3350,16 +3347,50 @@ fn render_and_tokenize_for_overflow(
     enable_thinking: bool,
     template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(Vec<u32>, usize), Response> {
+    let tokens = render_http_tokens(
+        engine, msgs, tools, enable_thinking, template_kwargs, &mut FrontendTiming::disabled(),
+    )?;
+    let n = tokens.len();
+    Ok((tokens, n))
+}
+
+fn render_http_tokens(
+    engine: &engine::Engine,
+    messages: &[super::schema::ChatMessage],
+    tools: Option<&[super::schema::Tool]>,
+    enable_thinking: bool,
+    template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+    timing: &mut FrontendTiming,
+) -> Result<Vec<u32>, Response> {
+    use crate::serve::deepseek_encoding::{encode_v41, DeepseekEncoding};
+    let span = timing.start();
+    if let engine::ChatEncoding::Native(DeepseekEncoding::V41Flash1017) = engine.chat_encoding() {
+        // Never flatten trusted controls and literal user/tool text before BPE.
+        engine::validate_template_kwargs(template_kwargs).map_err(render_error)?;
+        let prompt = encode_v41(messages, tools, enable_thinking, template_kwargs).map_err(render_error)?;
+        timing.record(FrontendSpan::Render, span);
+        timing.set_rendered_bytes(prompt.as_str().len());
+        let span = timing.start();
+        let tokens = engine.tokenize_v41(&prompt).map_err(|error| {
+            tracing::warn!(%error, "Flash-1017 tokenization failed");
+            ApiError::internal_error().into_response()
+        })?;
+        timing.record(FrontendSpan::Tokenize, span);
+        return Ok(tokens);
+    }
     let rendered = render_chat_prompt_or_400(
         engine.chat_encoding(),
-        msgs,
+        messages,
         tools,
         enable_thinking,
         template_kwargs,
     )?;
+    timing.record(FrontendSpan::Render, span);
+    timing.set_rendered_bytes(rendered.len());
+    let span = timing.start();
     let tokens = tokenize_http_prompt(engine.tokenizer(), &rendered)?;
-    let n = tokens.len();
-    Ok((tokens, n))
+    timing.record(FrontendSpan::Tokenize, span);
+    Ok(tokens)
 }
 
 /// Tokenize the fully rendered HTTP prompt; chat templates already own BOS/EOS.
@@ -3416,14 +3447,16 @@ fn render_chat_prompt_or_400_with_generation_prompt<'a>(
         template_kwargs,
         add_generation_prompt,
     )
-    .map_err(|e| {
-        tracing::warn!(error = %e, "chat template render failed");
-        ApiError::invalid_request(
-            format!("chat template render failed: {e:#}"),
-            Some("messages".into()),
-        )
-        .into_response()
-    })
+    .map_err(render_error)
+}
+
+fn render_error(e: anyhow::Error) -> Response {
+    tracing::warn!(error = %e, "chat template render failed");
+    ApiError::invalid_request(
+        format!("chat template render failed: {e:#}"),
+        Some("messages".into()),
+    )
+    .into_response()
 }
 
 /// TruncateLeft branch helper. Iteratively drop oldest non-system

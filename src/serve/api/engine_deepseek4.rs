@@ -803,6 +803,9 @@ impl Deepseek4LoadedModel {
         // This constructor also has direct callers. Reject before touching
         // the 0731 tokenizer, device or recovery-anchor directory.
         let architecture = gguf.metadata_string("general.architecture").unwrap_or_default();
+        crate::serve::deepseek_encoding::DeepseekEncoding::for_architecture(architecture)
+            .context("expected a DeepSeek-V4 text architecture")?
+            .require_graph()?;
         let template = Self::serving_chat_template(architecture)
             .context("expected a DeepSeek-V4 text architecture")?;
         super::engine::LoadedModel::validate_architecture_for_load(architecture, &opts.model_path)?;

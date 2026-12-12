@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Experimental DeepSeek-V4.1-Flash-1017, lossless text only. Supply MODEL
+# (local GGUF, first shard or split document) and HF2Q_UNSAFE_EXPERIMENTS=1.
+# CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
+# DSPARK is inspection-only. An explicit MMPROJ requests vision and is refused;
+# companions declared by a split generation are validated, never activated.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$SCRIPT_DIR/hf2q_process_guard.sh"
+
+fail() {
+    echo "$2" >&2
+    exit "$1"
+}
+
+[[ ${HF2Q_UNSAFE_EXPERIMENTS:-} == 1 ]] ||
+    fail 3 'deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1'
+
+HF2Q_BIN=${HF2Q_BIN:-/opt/hf2q/target/release/hf2q}
+HOST=${HOST:-127.0.0.1}
+PORT=${PORT-8081}
+CHECK_ONLY=${CHECK_ONLY-0}
+CONTEXT_TOKENS=8192
+while (( $# )); do
+    case "$1" in
+        --ctx)
+            (( $# >= 2 )) || fail 3 '--ctx requires a token count'
+            CONTEXT_TOKENS=$2
+            shift 2 ;;
+        --ctx=*) CONTEXT_TOKENS=${1#*=}; shift ;;
+        --glp|--glp=*|--glp-alpha|--glp-alpha=*|--kv-graft|--kv-graft=*|--kv-persist|--kv-persist=*)
+            fail 3 "capability_unsupported: deepseek41 does not support ${1%%=*}" ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS]" ;;
+    esac
+done
+[[ $CHECK_ONLY == 0 || $CHECK_ONLY == 1 ]] || fail 3 'CHECK_ONLY must be 0 or 1'
+[[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) ||
+    fail 3 'PORT must be an integer from 1 through 65535'
+[[ $CONTEXT_TOKENS =~ ^[1-9][0-9]{0,6}$ ]] && (( CONTEXT_TOKENS >= 128 && CONTEXT_TOKENS <= 1048576 )) ||
+    fail 3 '--ctx must be 128 through 1048576 and within the declared GGUF context'
+[[ ${MAX_SLOTS-1} == 1 && ${SCHEDULER-fifo-serial} == fifo-serial ]] ||
+    fail 3 'capability_unsupported: deepseek41 requires --scheduler fifo-serial --max-slots 1'
+for option in GLP GLP_ALPHA KV_GRAFT KV_PERSIST; do
+    [[ -z ${!option:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support $option"
+done
+[[ ${VISION_MODE-off} == off ]] || fail 3 'capability_unsupported: deepseek41 is text-only'
+[[ -n ${MODEL:-} && -f $MODEL && -r $MODEL ]] || fail 3 'MODEL must name a readable local GGUF or split document'
+[[ -f $HF2Q_BIN && -x $HF2Q_BIN ]] || fail 3 "hf2q binary not executable: $HF2Q_BIN"
+
+PLAN=(--model "$MODEL" --ctx "$CONTEXT_TOKENS" --scheduler fifo-serial --max-slots 1)
+if [[ -n ${KV_CACHE_BUDGET_BYTES:-} ]]; then
+    [[ $KV_CACHE_BUDGET_BYTES =~ ^[0-9]+$ ]] || fail 3 'KV_CACHE_BUDGET_BYTES must be a non-negative integer'
+    PLAN+=(--kv-cache-budget "$KV_CACHE_BUDGET_BYTES")
+fi
+INSPECT=(info "${PLAN[@]}")
+if [[ -n ${DSPARK:-} ]]; then
+    [[ -f $DSPARK && -r $DSPARK ]] || fail 3 "DSpark GGUF not readable: $DSPARK"
+    INSPECT+=(--dspark "$DSPARK")
+fi
+if [[ -n ${MMPROJ:-} ]]; then
+    [[ -f $MMPROJ && -r $MMPROJ ]] || fail 3 "mmproj GGUF not readable: $MMPROJ"
+    INSPECT+=(--mmproj "$MMPROJ")
+fi
+
+# Refuse before touching any model when the listener or host is occupied.
+if command -v lsof >/dev/null 2>&1; then
+    if listener=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>&1); then
+        fail 2 "$HOST:$PORT is already in use — refusing before model load"
+    elif [[ $? != 1 || -n $listener ]]; then
+        fail 2 "could not check port $PORT: $listener"
+    fi
+elif command -v nc >/dev/null 2>&1; then
+    if nc -z "$HOST" "$PORT" >/dev/null 2>&1; then
+        fail 2 "$HOST:$PORT is already in use — refusing before model load"
+    fi
+else
+    fail 2 'cannot check port: lsof or nc is required'
+fi
+for tool in pgrep ps; do
+    command -v "$tool" >/dev/null || fail 3 "cannot check competing model runtimes: $tool is required"
+done
+[[ -z $(hf2q_active_serve_pids) ]] || fail 1 'another hf2q server is already running — refusing before model load'
+if pgrep -x 'llama-server|llama-cli' >/dev/null; then
+    fail 1 'another inference runtime is already running — refusing before model load'
+elif [[ $? != 1 ]]; then
+    fail 1 'could not check competing inference runtimes'
+fi
+
+# Native info resolves every shard and the excluded Engram table, validates
+# optional companions and compares the exact cache plan with host capacity.
+# Its last line is authoritative: a generic "ready" from another family (or
+# a name embedded in untrusted metadata) must never launch a different graph.
+if ! report=$("$HF2Q_BIN" "${INSPECT[@]}"); then
+    printf '%s\n' "$report"
+    exit 3
+fi
+printf '%s\n' "$report"
+[[ ${report##*$'\n'} == 'Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)' ]] ||
+    fail 3 'expected acknowledged experimental deepseek41 text support from hf2q info'
+if ! awk '
+    /^Model storage bytes: [1-9][0-9]*$/ { storage++ }
+    /^Resident body bytes: [1-9][0-9]*$/ { body++ }
+    /^Engram storage bytes: [1-9][0-9]* \(excluded from Metal residency\)$/ { engram++ }
+    /^Planned KV for configured context and slots bytes: [1-9][0-9]*$/ { kv++ }
+    /^Total required load bytes: [1-9][0-9]*$/ { total++ }
+    /^Physical hw.memsize=[1-9][0-9]* / { host++ }
+    /^Refusal:/ { refused++ }
+    END { exit !(storage == 1 && body == 1 && engram == 1 && kv == 1 && total == 1 && host == 1 && !refused) }
+' <<<"$report"; then
+    fail 4 'missing, ambiguous or refused native storage/Engram/resource plan'
+fi
+[[ -z ${MMPROJ:-} ]] || fail 3 'capability_unsupported: deepseek41 cannot execute --mmproj'
+if [[ $CHECK_ONLY == 1 ]]; then
+    exit 0
+fi
+[[ -z ${DSPARK:-} ]] || fail 3 'capability_unsupported: DSpark execution is unavailable; use CHECK_ONLY=1 for inspection'
+
+# The serving factory checks actual Metal headroom before mapping weights.
+if [[ -n ${LOG_FILTER:-} ]]; then
+    export RUST_LOG="$LOG_FILTER"
+    VERBOSITY=(serve)
+else
+    VERBOSITY=(-v serve)
+fi
+exec "$HF2Q_BIN" "${VERBOSITY[@]}" "${PLAN[@]}" --host "$HOST" --port "$PORT" --overflow-policy reject

@@ -1,0 +1,127 @@
+use super::*;
+use crate::serve::api::{engine::ToolCallPolicy, registry::DEEPSEEK41, sse::DeltaKind};
+
+#[test]
+fn split_stop_never_publishes_the_marker_or_the_rest_of_the_piece() -> Result<()> {
+    let params = SamplingParams {
+        stop_strings: vec!["".into(), "界END".into(), "END".into()],
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut stream = Output::new(&params, None, Some(&tx), Instant::now());
+    let mut unary = Output::new(&params, None, None, Instant::now());
+    for output in [&mut stream, &mut unary] {
+        assert!(!output.push("before界E")?);
+        assert!(!output.push("x界")?);
+        assert!(output.push("ENDafter")?);
+    }
+    let answer = unary.finish("stop")?;
+    assert_eq!(answer.text, "before界Ex");
+    stream.finish("stop")?;
+    let mut text = String::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            GenerationEvent::Delta { kind: DeltaKind::Content, text: part } => text.push_str(&part),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert_eq!(text, answer.text);
+    Ok(())
+}
+
+#[test]
+fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
+    let params = SamplingParams {
+        reasoning_forced_open: true,
+        tool_call_policy: ToolCallPolicy::Constrained,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
+    let mut unary = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
+    for fragment in [
+        "inspect",
+        "</thi",
+        "nk>\n\n<｜DSML｜ ca",
+        "lls>\n<｜DSML｜ invoke name=\"read\">\n",
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">src/lib.rs",
+        "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    ] {
+        assert!(!stream.push(fragment)?);
+        assert!(!unary.push(fragment)?);
+    }
+    let answer = unary.finish("tool_calls")?;
+    assert_eq!(answer.reasoning_text.as_deref(), Some("inspect"));
+    assert_eq!(answer.reasoning_tokens, Some(1));
+    assert!(answer.text.starts_with(CALLS_START));
+    let streamed = stream.finish("tool_calls")?;
+    assert_eq!(streamed.finish_reason, "tool_calls");
+    assert_eq!(streamed.reasoning_tokens, answer.reasoning_tokens);
+    assert!(streamed.first_visible.is_some());
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            GenerationEvent::Delta { kind: DeltaKind::Reasoning, text } => reasoning.push_str(&text),
+            GenerationEvent::ToolCallDelta {
+                index: 0, id: Some(id), name: Some(name), arguments: Some(args), ..
+            } => {
+                assert!(!id.is_empty());
+                calls.push((name, serde_json::from_str::<serde_json::Value>(&args)?));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert_eq!(reasoning, "inspect");
+    assert_eq!(calls, [("read".to_string(), serde_json::json!({"path":"src/lib.rs"}))]);
+    Ok(())
+}
+
+#[test]
+fn length_cut_withholds_unfinished_spaced_tools_but_releases_non_stop_text() -> Result<()> {
+    let params = SamplingParams {
+        tool_call_policy: ToolCallPolicy::AutoLazyGrammar,
+        ..Default::default()
+    };
+    for suffix in ["<｜DSML｜ ca", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut output = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
+        output.push("answer")?;
+        output.push(suffix)?;
+        assert_eq!(output.finish("length")?.finish_reason, "length");
+        let mut text = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                GenerationEvent::Delta { kind: DeltaKind::Content, text: part } => text.push_str(&part),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(text, "answer");
+    }
+    let mut output = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
+    output.push("if i <")?;
+    assert_eq!(output.finish("length")?.text, "if i <");
+    let params = SamplingParams {
+        stop_strings: vec!["<end>".into()],
+        ..Default::default()
+    };
+    let mut output = Output::new(&params, None, None, Instant::now());
+    output.push("literal <en")?;
+    assert_eq!(output.finish("length")?.text, "literal <en");
+    Ok(())
+}
+
+#[test]
+fn flushing_incomplete_utf8_does_not_charge_another_reasoning_token() -> Result<()> {
+    let params = SamplingParams {
+        reasoning_forced_open: true,
+        ..Default::default()
+    };
+    let mut output = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
+    output.push("")?;
+    output.push_text("\u{fffd}")?;
+    let answer = output.finish("length")?;
+    assert_eq!(answer.reasoning_text.as_deref(), Some("\u{fffd}"));
+    assert_eq!(answer.reasoning_tokens, Some(1));
+    Ok(())
+}

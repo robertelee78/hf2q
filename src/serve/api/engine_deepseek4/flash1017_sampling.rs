@@ -27,7 +27,7 @@ pub(in crate::serve::api) struct Flash1017Sampler<'a> {
 
 /// The registered close has exactly one '<', at byte zero, so a mismatch
 /// can restart only at that byte. Return the unconsumed answer suffix.
-fn close_reasoning(matched: &mut usize, bytes: &[u8]) -> Option<usize> {
+pub(in crate::serve::api) fn close_reasoning(matched: &mut usize, bytes: &[u8]) -> Option<usize> {
     let marker = THINK_END.as_bytes();
     for (i, &byte) in bytes.iter().enumerate() {
         if byte == marker[*matched] {

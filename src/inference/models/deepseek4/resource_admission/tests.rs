@@ -159,7 +159,7 @@ fn body_114_gib_names_the_needed_limit_without_tuning_or_lowering_quality() {
     assert_eq!(assessment.required_physical_bytes, 127 * gib + gib / 8);
     assert!(report.contains("Binding limit: configured Metal working-set limit"));
     assert!(report.contains("PROVISIONAL V4.1"));
-    assert!(report.contains("Serving remains unsupported"));
+    assert!(report.contains("resource fit does not authorize serving"));
     assert_eq!(plan.envelope.slots, 4);
     assert_eq!(plan.envelope.context_tokens, 1024);
 }
@@ -370,7 +370,7 @@ fn standard_policy_refuses_114_gib_body_on_128_gib_physical_limit() {
     assert!(plan.require_admission(&capacity).is_err());
     let report = plan.report(&capacity, None).unwrap();
     assert!(report.contains("Refusal: physical memory minus OS reserve is insufficient"));
-    assert!(report.contains("Serving remains unsupported"));
+    assert!(report.contains("resource fit does not authorize serving"));
 }
 
 #[test]
@@ -458,5 +458,5 @@ fn shared_plan_report_preserves_both_explicit_kv_budget_warnings() {
     // These reports are the verbatim DeepSeek branch rendered by info, even
     // though V4.1's legacy flat bytes/token field is deliberately unavailable.
     assert!(below_one.contains("V4.1 shared-source KV bytes per slot"));
-    assert!(below_one.contains("Serving remains unsupported"));
+    assert!(below_one.contains("resource fit does not authorize serving"));
 }

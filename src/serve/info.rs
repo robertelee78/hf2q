@@ -56,7 +56,7 @@ pub(super) struct StaticInspection {
     pub(super) kv_fixed_bytes_per_slot: u64,
     pub(super) vision: String,
     pub(super) projector: Option<PathBuf>,
-    pub(super) support: std::result::Result<&'static str, String>,
+    pub(super) support: Result<&'static str>,
 }
 
 pub fn cmd_info(
@@ -76,23 +76,46 @@ pub fn cmd_info(
                     "explicit projector differs from the selected immutable split generation",
                 );
             }
+            if let Some(explicit) = args.dspark.as_deref() {
+                use crate::core::split_artifact::SplitCompanionRole;
+                if let Some(drafter) = snapshot.manifest().companions.iter()
+                    .find(|entry| entry.role == SplitCompanionRole::DsparkDrafter)
+                {
+                    let member = snapshot.generation_dir().join(&drafter.file.name);
+                    anyhow::ensure!(
+                        std::fs::canonicalize(explicit)? == std::fs::canonicalize(member)?,
+                        "explicit DSpark differs from the selected immutable split generation"
+                    );
+                }
+            }
             args.model = snapshot.first_shard_path().to_owned();
-            args.mmproj = snapshot.projector_path().map(Path::to_owned);
+            // The 1017 preflight checks the immutable generation's companions
+            // as data. Their presence must not request vision execution.
+            if snapshot.manifest().text.architecture != "deepseek41" {
+                args.mmproj = snapshot.projector_path().map(Path::to_owned);
+            }
         }
         let report = inspect(&args, operator_defaults)?;
-        if snapshot.is_some() {
+        if let Some(snapshot) = snapshot.as_ref() {
+            anyhow::ensure!(
+                snapshot.manifest().text.architecture == report.architecture,
+                "split document architecture differs from the text GGUF"
+            );
             println!("Split document: {}", requested_model.display());
             println!("Split authority: unverified-local membership; payloads not authenticated");
+        }
+        if let Some(path) = &args.dspark {
+            println!(
+                "DSpark: {} (validated for inspection only; execution disabled)",
+                path.display()
+            );
         }
         Ok::<_, anyhow::Error>(report)
     })();
     match inspected {
         Ok(report) => {
             super::info_report::print_report(&report);
-            match report.support {
-                Ok(_) => Ok(()),
-                Err(reason) => Err(anyhow::anyhow!(reason)),
-            }
+            report.support.map(|_| ())
         }
         Err(error) => {
             if report_rejection {
@@ -153,8 +176,22 @@ fn inspect(
         "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"
     ) {
         anyhow::bail!(
-            "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, and deepseek4"
+            "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and experimental deepseek41"
         );
+    }
+    if let Some(path) = &args.dspark {
+        use crate::inference::models::deepseek4::dspark;
+        anyhow::ensure!(
+            architecture == "deepseek41",
+            "capability_unsupported: --dspark inspection requires a deepseek41 target"
+        );
+        anyhow::ensure!(path.is_file(), "DSpark GGUF not found: {}", path.display());
+        let drafter = dspark::open_header(path, dspark::ArtifactRole::Drafter)
+            .with_context(|| format!("open DSpark GGUF {}", path.display()))?;
+        // Both validators bind the token map and geometry to the same fixed
+        // 1017 contract. Neither constructs a device or maps a tensor.
+        dspark::inspect_drafter(&drafter)?;
+        dspark::inspect_target(&gguf)?;
     }
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
@@ -175,12 +212,6 @@ fn inspect(
         default_tool_thinking_token_budget: None,
     })
     .map_err(anyhow::Error::msg)?;
-    // ADR-062 D3: `resolve_scheduler` above is the 1-MAX_SUPPORTED_SLOTS
-    // authority for the CLI and config, so a resolved mode is ready on
-    // every family.
-    let scheduler_support: Result<&str, String> = match engine_mode {
-        EngineMode::SerialFifo | EngineMode::SlotAware { .. } => Ok("ready"),
-    };
     let kv_budget = operator_settings::resolve_kv_cache_budget(
         args.planning.kv_cache_budget.as_deref(),
         operator_defaults,
@@ -240,25 +271,36 @@ fn inspect(
         }
     }
 
+    let mut v41_admission = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
         let report = (|| -> Result<String> {
             let capacity = CapacitySnapshot::for_info();
-            super::load_resource_admission::plan(
+            let plan = super::load_resource_admission::plan(
                 &gguf, context.effective_tokens, engine_mode,
                 super::load_resource_admission::AllocationProfile {
                     persistence: args.planning.kv_persist_path.is_some(),
                     ..Default::default()
                 },
                 capacity.physical_memory_bytes()?,
-            )?.report(&capacity, kv_budget.bytes)
+            )?;
+            let text = plan.report(&capacity, kv_budget.bytes)?;
+            if architecture == "deepseek41" {
+                // `for_info` deliberately has no Metal sample. Reject a known
+                // host deficit now; device headroom is checked before mapping.
+                v41_admission = Some((
+                    plan.planned_kv_bytes,
+                    plan.assess(&capacity)?.violates_physical,
+                ));
+            }
+            Ok(text)
         })();
         Some(report.unwrap_or_else(|error| format!("Resource admission: unavailable — {error:#}\n")))
     } else {
         None
     };
 
-    let mut support = scheduler_support;
+    let mut support = Ok("ready");
     let (family, kv_bytes_per_token, kv_fixed_bytes_per_slot, vision_contract) = match architecture
         .as_str()
     {
@@ -339,31 +381,66 @@ fn inspect(
             )
         }
         "deepseek41" => {
-            support = Err(super::deepseek_encoding::V41_REFUSAL.to_owned());
-            ("DeepSeek V4.1 Flash (metadata only)", 0, 0, None)
+            use crate::inference::models::deepseek4::cache::flash1017::storage::Plan;
+            support = (|| -> Result<&'static str> {
+                let cfg = super::api::engine_deepseek41::preflight(
+                    &gguf,
+                    &args.model,
+                    context.effective_tokens,
+                )?;
+                anyhow::ensure!(
+                    matches!(engine_mode, EngineMode::SerialFifo),
+                    "capability_unsupported: deepseek41 requires --scheduler fifo-serial --max-slots 1"
+                );
+                anyhow::ensure!(
+                    args.planning.kv_persist_path.is_none(),
+                    "capability_unsupported: deepseek41 does not support --kv-persist"
+                );
+                let (kv_bytes, insufficient) = v41_admission
+                    .context("resource_admission_failed: deepseek41 host plan unavailable")?;
+                anyhow::ensure!(
+                    !insufficient,
+                    "resource_admission_failed: physical memory minus OS reserve is insufficient"
+                );
+                let cache = Plan::new(&cfg, context.effective_tokens as usize, false)?;
+                anyhow::ensure!(
+                    kv_bytes == u64::try_from(cache.bytes())?,
+                    "resource_admission_failed: planned KV differs from the 1017 cache layout"
+                );
+                if let Some(budget) = kv_budget.bytes {
+                    anyhow::ensure!(
+                        budget >= kv_bytes,
+                        "resource_admission_failed: --kv-cache-budget {budget} is below the deepseek41 slot requirement of {kv_bytes} bytes"
+                    );
+                }
+                Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
+            })();
+            // The exact shared-source plan owns sizing, including the partial
+            // ratio-two group at odd contexts. There is no linear estimate.
+            ("DeepSeek V4.1 Flash", 0, 0, None)
         }
         "qwen3_vl" | "qwen3vl" => {
-            support = Err(format!(
+            support = Err(anyhow::anyhow!(
                     "Qwen3-VL architecture {architecture:?} is recognized, but the serve engine seam is not wired (ADR-041 iter-9b); serving would reject this model before tensor loading"
                 ));
             ("Qwen 3 VL", 0, 0, None)
         }
         "qwen3_vl_moe" | "qwen3vlmoe" => {
-            support = Err(format!(
+            support = Err(anyhow::anyhow!(
                     "Qwen3-VL MoE architecture {architecture:?} is recognized, but no supported hf2q serve pipeline can consume it"
                 ));
             ("Qwen 3 VL MoE", 0, 0, None)
         }
         other => {
-            support = Err(format!(
-                "unsupported GGUF general.architecture={other:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, and deepseek4"
+            support = Err(anyhow::anyhow!(
+                "unsupported GGUF general.architecture={other:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and experimental deepseek41"
             ));
             ("Unsupported", 0, 0, None)
         }
     };
 
     let projector = if let Some(path) = args.mmproj.as_deref() {
-        if support.is_ok() {
+        if support.is_ok() || architecture == "deepseek41" {
             validate_projector(
                 &gguf,
                 path,
@@ -384,10 +461,9 @@ fn inspect(
         (false, false) => "not supported by this text model".to_owned(),
     };
     if support.is_ok() && projector.is_some() && vision_contract.is_none() {
-        support = Err(
+        support = Err(anyhow::anyhow!(
             "capability_unsupported: the text artifact has no exact vision-consumer contract"
-                .to_owned(),
-        );
+        ));
     }
 
     let model_id = gguf
@@ -471,8 +547,34 @@ fn validate_projector(
     anyhow::ensure!(path.is_file(), "mmproj GGUF not found: {}", path.display());
     let gguf = crate::inference::gguf_storage::open(path)
         .map_err(|error| anyhow::anyhow!("mmproj GGUF header parse failed: {error}"))?;
-    crate::core::provenance::artifact_identity::validate_pair_authority(text_gguf, &gguf)?;
     validate_tensor_headers(&gguf).context("mmproj tensor directory validation failed")?;
+    if text_gguf.metadata_string("general.architecture") == Some("deepseek41") {
+        anyhow::ensure!(
+            gguf.metadata_string("clip.projector_type")
+                == Some(crate::inference::vision::deepseek41::PROJECTOR),
+            "deepseek41 requires a deepseek41v mmproj"
+        );
+        // This is static inspection only. A split verifier has no single-file
+        // digest: check the declared companion, never grant pair authority.
+        use crate::core::paired_artifact::KEY_PAIR_GENERATION;
+        crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
+        let expected = crate::core::provenance::projector_sha256(text_gguf)
+            .map_err(anyhow::Error::msg)?
+            .context("deepseek41 text does not declare an mmproj digest")?;
+        let generation = text_gguf.metadata_string(KEY_PAIR_GENERATION)
+            .context("deepseek41 text lacks a split generation")?;
+        anyhow::ensure!(
+            gguf.metadata_string(KEY_PAIR_GENERATION) == Some(generation)
+                && crate::core::sha256::compute_file_sha256(path)? == expected,
+            "deepseek41 mmproj does not match the selected text generation"
+        );
+        crate::inference::vision::deepseek41::ValidatedProjector::new(&gguf)?
+            .validate_text(text_gguf)?;
+        anyhow::bail!(
+            "capability_unsupported: deepseek41 --mmproj validated, but experimental serving is text-only"
+        );
+    }
+    crate::core::provenance::artifact_identity::validate_pair_authority(text_gguf, &gguf)?;
     let cfg = MmprojConfig::from_gguf(&gguf).context("mmproj config validation failed")?;
     let names = gguf.tensor_names();
     mmproj::validate_tensor_set(&cfg, &names).context("mmproj tensor-set validation failed")?;

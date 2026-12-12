@@ -156,6 +156,22 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
     ) -> Result<Prefill> {
+        self.prefill_with(input, options, disk, Flash1017::forward)
+    }
+
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        self.turn = None;
+        self.model.cache().reset_text_slot()
+    }
+
+    /// Let the serving worker supervise and cancel each bounded GPU transaction.
+    pub(crate) fn prefill_with(
+        &mut self,
+        input: &[u32],
+        options: &EncodeOptions,
+        disk: Option<&Path>,
+        mut forward: impl FnMut(&mut Flash1017, &[u32]) -> Result<MlxBuffer>,
+    ) -> Result<Prefill> {
         let cache = self.model.cache();
         ensure!(
             !input.is_empty() && input.len() <= cache.plan().context(),
@@ -188,7 +204,7 @@ impl PrefixSession {
         let cached_tokens = cache.position();
         let split = input.len().saturating_sub(HEADER_TAIL).max(cached_tokens);
         for chunk in input[cached_tokens..split].chunks(self.max_rows) {
-            self.model.forward(chunk)?;
+            forward(&mut self.model, chunk)?;
         }
         let recovery = if split > 0 {
             Some(self.model.cache().snapshot()?)
@@ -200,9 +216,9 @@ impl PrefixSession {
             .next_back()
             .context("missing Flash-1017 prompt suffix")?;
         for chunk in tail {
-            self.model.forward(chunk)?;
+            forward(&mut self.model, chunk)?;
         }
-        let logits = self.model.forward(last)?;
+        let logits = forward(&mut self.model, last)?;
         let prompt = self.model.cache().snapshot()?;
         self.turn = Some(Turn {
             key,

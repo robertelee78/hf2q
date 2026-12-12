@@ -2334,6 +2334,13 @@ The owner requested execution-ready tasks after mission-aligned Opus review on 2
 
 Execution targets the latest unpruned model, full-quality-first ordering and matching the working mlx-serve Lossless baseline. No approval here claims an implementation gate passed or permits weakening a quality/performance threshold.
 
+For the experimental text path, `scripts/serve_deepseek41_opencode.sh`
+selects one serial slot and the lossless split verifier. Static inspection
+does not grant live memory admission. DSpark forward parity is separate
+from permission to speculate: `scripts/adr066_replay/dspark.py` measures
+the converted target and drafter against B3 with the frozen B6 limits.
+It does not qualify rollback, acceptance rates or served performance.
+
 1. **Numerical contracts.** Full-forward diagnostics retain exact-input/tolerance proofs. Production adopts only the B6-declared served modes with G7/Q2a quality evidence; approximate replay is never called exact.
 2. **Storage.** Measure current host inventory and the first-target staging budget in Q1. The old whole-program 8 TB recommendation is not a prerequisite to the existing Lossless baseline.
 3. **General availability.** The primary profile stays experimental until its own Q2a/Q3/Q4/Q5/E7b gates pass; unqualified additional artifacts remain gated.

@@ -4121,6 +4121,16 @@ fn load_and_spawn_on_route(
             .map(|s| s.to_string())
             .unwrap_or_default();
         api::engine::LoadedModel::validate_architecture_for_load(&arch, path)?;
+        if arch == "deepseek41" {
+            anyhow::ensure!(
+                matches!(config.engine_mode, api::engine::EngineMode::SerialFifo),
+                "deepseek41 requires --scheduler fifo-serial --max-slots 1"
+            );
+            anyhow::ensure!(
+                config.glp_reference.is_none() && config.glp_alpha.is_none() && config.kv_graft_path.is_none(),
+                "deepseek41 does not yet support GLP or KV grafts"
+            );
+        }
         let resolved = operator_settings::resolve_context_for_gguf(&gguf, config.requested_context)
             .map_err(anyhow::Error::msg)?;
         info_catalog::validate_family_context_floor(&gguf, resolved).map_err(anyhow::Error::msg)?;
@@ -4210,7 +4220,7 @@ fn load_and_spawn_on_route(
             api::engine::LoadedModel::Qwen3VlText(_) => {
                 // Qwen3VlText path doesn't have an LCP probe yet.
             }
-            api::engine::LoadedModel::Deepseek4(_) => {
+            api::engine::LoadedModel::Deepseek4(_) | api::engine::LoadedModel::Deepseek41(_) => {
                 // DeepSeek-V4 accounts exact-prefix hits in generation stats.
             }
         }
@@ -4222,7 +4232,9 @@ fn load_and_spawn_on_route(
         match &mut loaded {
             api::engine::LoadedModel::Qwen35(q) => q.slot_spill_budget_bytes = bytes,
             api::engine::LoadedModel::Gemma(g) => g.slot_spill_budget_bytes = bytes,
-            api::engine::LoadedModel::Qwen3VlText(_) | api::engine::LoadedModel::Deepseek4(_) => {}
+            api::engine::LoadedModel::Qwen3VlText(_)
+            | api::engine::LoadedModel::Deepseek4(_)
+            | api::engine::LoadedModel::Deepseek41(_) => {}
         }
     }
     // ADR-040 Phase C iter-4 (C4) — route through `spawn_with_mode` so
@@ -4564,6 +4576,13 @@ pub fn cmd_serve(
     if repository_spec.is_none() && args.output.is_some() {
         anyhow::bail!("serve --output requires a repository MODEL operand");
     }
+    // Pin the selected generation once, before pool identity, projector
+    // discovery and loading can independently reopen a mutable descriptor.
+    if let Some(path) = args.model.as_deref() {
+        if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
+            args.model = Some(bundle.first_shard_path().to_owned());
+        }
+    }
 
     let (mut chat_parent_lifeline, chat_owned_listener, mut chat_startup_progress) = match (
         args.chat_parent_lifeline_fd,
@@ -4627,6 +4646,27 @@ pub fn cmd_serve(
 
     let engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
+    let flash1017 = if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
+        let header = crate::inference::gguf_storage::open(path)?;
+        header.metadata_string("general.architecture") == Some("deepseek41")
+    } else {
+        false
+    };
+    if flash1017 {
+        deepseek_encoding::require_v41_serving()?;
+        anyhow::ensure!(
+            args.mmproj.is_none(),
+            "deepseek41 is text-only; --mmproj execution is unsupported"
+        );
+        anyhow::ensure!(
+            args.glp.is_none() && args.glp_alpha.is_none() && args.kv_graft.is_none(),
+            "deepseek41 does not yet support GLP or KV grafts"
+        );
+        anyhow::ensure!(
+            matches!(engine_mode, api::engine::EngineMode::SerialFifo),
+            "deepseek41 requires --scheduler fifo-serial --max-slots 1"
+        );
+    }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.
     let scheduler_origins =
@@ -4883,7 +4923,7 @@ pub fn cmd_serve(
         }
     }
 
-    if repository_spec.is_none() && args.mmproj.is_none() {
+    if !flash1017 && repository_spec.is_none() && args.mmproj.is_none() {
         if let Some(model) = args.model.as_ref() {
             match managed_artifacts::resolve_local_path_projector(model) {
                 Ok(Some(projector)) => {
@@ -5134,9 +5174,10 @@ pub fn cmd_serve(
             if let Some(encoding) = operator_arch.as_deref()
                 .and_then(deepseek_encoding::DeepseekEncoding::for_architecture)
             {
-                // Do not register a 0731 anchor hook (or a Gemma spill
-                // fallback) for an architecture without a serving graph.
-                encoding.require_graph()?;
+                anyhow::ensure!(
+                    encoding == deepseek_encoding::DeepseekEncoding::V4Flash0731,
+                    "deepseek41 does not support 0731 anchor persistence; disable KV persistence"
+                );
                 use crate::serve::kv_persist::families::deepseek4_anchor::Deepseek4AnchorSpill;
                 let hook = Arc::new(Deepseek4AnchorSpill);
                 let hook_for_spiller: Arc<Mutex<dyn crate::serve::kv_persist::KvCacheSpill>> =
@@ -8139,7 +8180,11 @@ mod tests {
         );
         let v41 = write_minimal_gguf_with_arch("deepseek41");
         let error = super::load_engine(v41.path(), &cfg).err().unwrap();
-        assert!(format!("{error:#}").contains(super::deepseek_encoding::V41_REFUSAL));
+        if super::deepseek_encoding::require_v41_serving().is_err() {
+            assert!(error.is::<super::deepseek_encoding::V41AcknowledgementRequired>(), "{error:#}");
+        } else {
+            assert!(!format!("{error:#}").contains(super::deepseek_encoding::V41_REFUSAL));
+        }
     }
 
     #[test]

@@ -88,6 +88,7 @@ impl FrozenParams {
             tool_argument_wire_kinds:self.has_tool_argument_wire_kinds.then(||registry::qwen35_tool_argument_wire_kinds(tools).map(Arc::new).map_err(anyhow::Error::msg)).transpose()?,
             reasoning_forced_open:self.reasoning_forced_open,thinking_token_budget:self.thinking_token_budget,
             reasoning_end_tokens:self.reasoning_end_tokens.clone().map(Arc::new),reasoning_close_tokens:self.reasoning_close_tokens.clone().map(Arc::new),
+            v41_options:None,
             stable_prompt_prefix_tokens:self.stable_prompt_prefix_tokens,gemma_full_input_checkpoint:None,vision_fingerprint:None,
             #[cfg(test)]
             c2_ticket:None,
