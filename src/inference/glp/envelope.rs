@@ -138,6 +138,15 @@ const V41: Family = Family {
     ],
 };
 
+/// Source identity for a model independently verified against the 1017 lock.
+pub(super) fn flash1017_checkpoint() -> CheckpointIdentity {
+    CheckpointIdentity {
+        repository: Some(V41.repository.to_owned()),
+        revision: Some(V41.revision.to_owned()),
+        ..Default::default()
+    }
+}
+
 impl Family {
     fn validate(
         &self,
@@ -263,6 +272,32 @@ impl Envelope {
             alpha,
             cache_identity: cache_identity(bytes, target, alpha),
         })
+    }
+
+    /// Only `read` can admit this family's checkpoint, geometry and site table.
+    /// Preserve raw directions for provenance; write unit slices directly into
+    /// shared device storage. A writer has one slice, a residual has four.
+    pub(crate) fn bind_flash1017(self, device: &mlx_native::MlxDevice) -> Result<BoundGlp> {
+        ensure!(
+            self.coordinates.as_ref().is_some_and(|c| c.architecture == V41.architecture),
+            "Flash-1017 GLP binding requires a validated deepseek41 envelope"
+        );
+        let mut device_directions = std::collections::BTreeMap::new();
+        for (&layer, direction) in &self.vector.layers {
+            let mut buffer = device.alloc_buffer(
+                std::mem::size_of_val(direction.as_slice()),
+                mlx_native::DType::F32,
+                vec![direction.len()],
+            )?;
+            let output = buffer.as_logical_mut_slice::<f32>()?;
+            for (src, dst) in direction.chunks_exact(self.hidden).zip(output.chunks_exact_mut(self.hidden)) {
+                for (out, value) in dst.iter_mut().zip(super::bind::unit_direction(layer, src)?) {
+                    *out = value;
+                }
+            }
+            device_directions.insert(layer, buffer);
+        }
+        Ok(BoundGlp { vector: self.vector, alpha: self.alpha, device_directions })
     }
 
     /// Resolve one stream at a logical graph step, never a collapsed direction.
