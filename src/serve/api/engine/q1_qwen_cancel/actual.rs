@@ -124,7 +124,7 @@ pub(super) fn run() {
         kv_graft_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
-    let loaded = LoadedModel::load_with_context(&opts, Some(packet.configured_context)).unwrap();
+    let loaded = LoadedModel::load_with_context(&opts, Some(packet.configured_context), None).unwrap();
     let LoadedModel::Qwen35(mut model) = loaded else {
         panic!("Qwen family fallback refused")
     };

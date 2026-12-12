@@ -36,6 +36,9 @@ mod output_forward;
 mod prefill_annotations;
 mod prefill_flash_attention;
 pub mod residency;
+pub(crate) mod resource_admission;
+#[cfg(test)]
+mod resource_scratch_tests;
 pub mod rope;
 mod route_defaults;
 pub mod routing;

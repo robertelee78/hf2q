@@ -788,12 +788,13 @@ impl Deepseek4LoadedModel {
     }
 
     pub fn load(opts: &LoadOptions) -> Result<Self> {
-        Self::load_with_context(opts, None)
+        Self::load_with_context(opts, None, None)
     }
 
     pub(crate) fn load_with_context(
         opts: &LoadOptions,
         effective_context: Option<u32>,
+        admission: Option<crate::serve::load_resource_admission::ServingAdmission<'_>>,
     ) -> Result<Self> {
         let started = Instant::now();
         let gguf = crate::inference::gguf_storage::open(&opts.model_path)
@@ -821,8 +822,25 @@ impl Deepseek4LoadedModel {
         let eos = gguf
             .metadata_u32("tokenizer.ggml.eos_token_id")
             .unwrap_or(1);
-        let model =
-            Deepseek4Model::load_from_gguf(&gguf).context("load native DeepSeek-V4 model")?;
+        let prepared = Deepseek4Model::prepare_from_gguf(&gguf)
+            .context("prepare native DeepSeek-V4 model")?;
+        let context_length =
+            effective_context.unwrap_or(prepared.config().max_position_embeddings) as usize;
+        anyhow::ensure!(context_length > 0, "DeepSeek-V4 context must be nonzero");
+        anyhow::ensure!(
+            context_length >= prepared.config().sliding_window as usize,
+            "DeepSeek-V4 serving context {context_length} must be at least the {}-token native window",
+            prepared.config().sliding_window
+        );
+        let resource_plan = admission.as_ref()
+            .map(|load| load.plan(&gguf, u32::try_from(context_length)?, opts))
+            .transpose()?;
+        let ctx = crate::serve::gpu::GpuContext::new()
+            .map_err(|source| anyhow::anyhow!("DeepSeek-V4 Metal initialization: {source}"))?;
+        if let Some((load, plan)) = admission.zip(resource_plan) {
+            load.reserve(&plan, ctx.device())?;
+        }
+        let model = prepared.map(ctx).context("load native DeepSeek-V4 model")?;
         tracing::debug!(glp_path = ?opts.glp_path, "DeepSeek-V4 model loaded; binding GLP if requested");
 
         // ADR-053: bind a GLP steering vector when the operator supplied one.
@@ -931,14 +949,6 @@ impl Deepseek4LoadedModel {
             anonymous_weight_bytes = model.weights.anonymous_bytes(),
             mapped_weight_segments = model.weights.mapped_segment_count(),
             "DeepSeek-V4 weight residency established"
-        );
-        let context_length =
-            effective_context.unwrap_or(model.cfg.max_position_embeddings) as usize;
-        anyhow::ensure!(context_length > 0, "DeepSeek-V4 context must be nonzero");
-        anyhow::ensure!(
-            context_length >= model.cfg.sliding_window as usize,
-            "DeepSeek-V4 serving context {context_length} must be at least the {}-token native window",
-            model.cfg.sliding_window
         );
         let initial_cache_length = context_length.min(INITIAL_CACHE_LENGTH);
         let mut cache = model
