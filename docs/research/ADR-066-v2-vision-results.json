@@ -1,0 +1,533 @@
+{
+  "schema": "hf2q.adr066-v2.v1",
+  "source": "ae092080bb1ee531c923c55aa2cd63fca7705a7d",
+  "host": {
+    "memory_size": 549755813888,
+    "device_name": "Apple M5 Ultra",
+    "macos_build": "26B131",
+    "macos_version": "27.2.1"
+  },
+  "mlx_native": "0.28.7",
+  "projector": {
+    "family": "deepseek41v",
+    "bytes": 972208064,
+    "sha256": "fe4d71d44140044cebc5c186bc0a48ebc2d8f33c46a3e33c556762a680e4b1f2"
+  },
+  "oracle": {
+    "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "files": {
+      "engram.py": {
+        "git_blob_sha1": "a36bc6c6b8cbf2d3dbac850863c23b55a7ecb5c7",
+        "sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897",
+        "bytes": 8138
+      },
+      "vision.py": {
+        "git_blob_sha1": "77af0bdef9f4649edebac2876cd1df50a147ce98",
+        "sha256": "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c",
+        "bytes": 4457
+      },
+      "image_processor.py": {
+        "git_blob_sha1": "a50311ece615b72be2c9d4b649a05619c27681e7",
+        "sha256": "482759e3bcc4e9bb5ee582b244cc563f5d0e163d8b48dda91ebb7106e62f9272",
+        "bytes": 7699
+      },
+      "model.py": {
+        "git_blob_sha1": "46cc8310bb64852f3c36c9cc5dd13d47acabf6ee",
+        "sha256": "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d",
+        "bytes": 61669
+      },
+      "kernel.py": {
+        "git_blob_sha1": "6fa7bd5aafbe1bc62887080963cc9fdd838d89f5",
+        "sha256": "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455",
+        "bytes": 23790
+      },
+      "convert.py": {
+        "git_blob_sha1": "61bd2943648920ce599c4c86dc9bf6316e152fe8",
+        "sha256": "035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76",
+        "bytes": 9458
+      },
+      "config.json": {
+        "git_blob_sha1": "7a915cc69e21abbc6d7fb939cef5d09c72aa0d24",
+        "sha256": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809",
+        "bytes": 1982
+      }
+    },
+    "inventory_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b"
+  },
+  "oracle_environment": {
+    "python": "3.13.18",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "dependencies": {
+      "torch": "2.15.0",
+      "numpy": "2.5.5",
+      "safetensors": "0.8.0",
+      "sympy": "1.14.0",
+      "Pillow": "13.0.0"
+    },
+    "device": "cpu",
+    "threads": 1,
+    "deterministic_algorithms": true
+  },
+  "shards": {
+    "model-00002-of-00048.safetensors": "43616eebd88dd4f1f1b642772356fc160478d1d9d04edd240431e7d065d2eda7",
+    "model-00001-of-00048.safetensors": "13bd121075f0b68cb7e8e8021a1011d42a81a83f557a2602fd9c07d52fddb0ec"
+  },
+  "bounds": "From identical decoded RGB bytes report preprocessing separately against Pillow (dimensions, layout, patch values, BF16 normalization and token types); require zero differing patch/type bytes. Then from identical official patches require zero U on the tower, aligner and merged embeddings, and enforce the separate vision LLM caps. The reversal did not perturb the small vision path; it is not evidence on 32 real layers or other images.",
+  "case_files": {
+    "aligned.bf16": {
+      "bytes": 1834560,
+      "sha256": "3f3c9375ca3f2c3448c347538c1bcc2592d7c5aceb3b078f9119844b1e48060b"
+    },
+    "aligned.rgb": {
+      "bytes": 917280,
+      "sha256": "84e5d6492372336fd01aa338733d68cc6499281faaa9f03e0a4cdd9c828c1a21"
+    },
+    "aligned.types": {
+      "bytes": 197,
+      "sha256": "50a554900c4a0114521fc397112d3885f241fd0f2b476034fb331075691c748e"
+    },
+    "below_min.bf16": {
+      "bytes": 1788696,
+      "sha256": "bf351762ac6744da6ed13c557c27f1d8f89f997137a9ae7921490730411e4010"
+    },
+    "below_min.rgb": {
+      "bytes": 886176,
+      "sha256": "ce992cce906468bdf49ce2de559e70fa14ae9566c7fd88ffb8762747929a9e69"
+    },
+    "below_min.types": {
+      "bytes": 184,
+      "sha256": "3076122816f1699ff96ead40b5a2e8e43d99a0861a19ffdc07ee33438bf4a95a"
+    },
+    "boundary.safetensors": {
+      "bytes": 45710960,
+      "sha256": "bdb7329ca1f8f889cc7c5acacc077123c706399197c32c44079a0219ba6c1839"
+    },
+    "cases.json": {
+      "bytes": 1506,
+      "sha256": "acf6e37aa8e6e9d47d72a2bca2fd8b9e64d72df91b6b758d2bcea66a0e781fad"
+    },
+    "landscape.bf16": {
+      "bytes": 1803984,
+      "sha256": "c3da1ba344a7f8eccf301bbd5e2a5bfdf095e2bf841c897947e168165853f60b"
+    },
+    "landscape.rgb": {
+      "bytes": 304803,
+      "sha256": "c0a06a4f8a87a1416765547693f5c99f41d8a6a1533f88e52480762bb35c5499"
+    },
+    "landscape.types": {
+      "bytes": 191,
+      "sha256": "4007104094147c74ff2a73530c837a44f1ab98d74fb8fd81d09225599ecceaa9"
+    },
+    "min.bf16": {
+      "bytes": 1788696,
+      "sha256": "13811b8007957adfc0c5ccbd4d3b0de5cc200481d7bfc2956a0d643920602cf1"
+    },
+    "min.rgb": {
+      "bytes": 887808,
+      "sha256": "a43f6b98e6e044523f8f4913616c9dfa15985a74043edf559b15fd21b46eaaca"
+    },
+    "min.types": {
+      "bytes": 184,
+      "sha256": "3076122816f1699ff96ead40b5a2e8e43d99a0861a19ffdc07ee33438bf4a95a"
+    },
+    "odd.safetensors": {
+      "bytes": 1373176,
+      "sha256": "a3865a98dc88e760570ad3a898225a6efcb2d7a8c0fa9cd87b4d3db7b698ab35"
+    },
+    "ordinary.bf16": {
+      "bytes": 1881600,
+      "sha256": "0ed2bc9a813232e5e49194eb657f8664d006a467012e2ee1a43fa803509e049b"
+    },
+    "ordinary.rgb": {
+      "bytes": 917319,
+      "sha256": "80d4fd731032288aeaa8bdac0a8751589ef3a91be9dc0a3aeaa7101a3ee72e17"
+    },
+    "ordinary.types": {
+      "bytes": 212,
+      "sha256": "566530bd95403b4b3f4587d47b03eb22cb986fe9bf69a404bc4f320fd974540f"
+    },
+    "over_max.bf16": {
+      "bytes": 10054800,
+      "sha256": "b244808afc71d5f14d8848858a306402021b3b82f6ff381bf5221534b43c1266"
+    },
+    "over_max.rgb": {
+      "bytes": 6087639,
+      "sha256": "268668873022a688ed2829c65fa5682f5ba332a7cff7e91383c9a8c9c16a75ad"
+    },
+    "over_max.types": {
+      "bytes": 977,
+      "sha256": "939445b9512600fe6eefa829c75d2c649847728bfae7fe83c0a7c2063bc6e432"
+    },
+    "portrait.bf16": {
+      "bytes": 1803984,
+      "sha256": "e64b99c1b5c87aa4bb3e18f192fe6d0224b978a974c3ae1e4e1f4e8574542a52"
+    },
+    "portrait.rgb": {
+      "bytes": 304803,
+      "sha256": "204d3bf05106a574747e6bc3005a944d8edc9e8f9c8c803c8523f90be46e792d"
+    },
+    "portrait.types": {
+      "bytes": 202,
+      "sha256": "314857d989b248f5d753d8fc5dce03c7909dbc8959641aa247547e3d538122eb"
+    },
+    "portrait_reduce.bf16": {
+      "bytes": 9176328,
+      "sha256": "657feef5b39390e50425a27911507c32f3074f8398db180477ad974429fdf732"
+    },
+    "portrait_reduce.rgb": {
+      "bytes": 9437184,
+      "sha256": "c2fb60fd50df3d8754ddb7a5fbd056743d716ebd110887da670f08aa9c279aa7"
+    },
+    "portrait_reduce.types": {
+      "bytes": 920,
+      "sha256": "7950ba1834c935262f671b7bd5fcc73336313e08c6e5da0b2bbb92196eab1248"
+    },
+    "single.bf16": {
+      "bytes": 1788696,
+      "sha256": "d382673a6380a37978d63f386385d8fa24bf8771d1d3fa7bd9c82829d2524f15"
+    },
+    "single.rgb": {
+      "bytes": 3,
+      "sha256": "01fba4a351548a475b369944bd2c4b70a4aa92cb4f63d02503bb057041f00952"
+    },
+    "single.types": {
+      "bytes": 184,
+      "sha256": "3076122816f1699ff96ead40b5a2e8e43d99a0861a19ffdc07ee33438bf4a95a"
+    },
+    "tall.bf16": {
+      "bytes": 5408424,
+      "sha256": "ad0b90a8152256879762c5728b02c42766a449c55bdd6147b1c18fb0962afb72"
+    },
+    "tall.rgb": {
+      "bytes": 75003,
+      "sha256": "84679436dfc2d64cbab9c05576ab160a9c8c8d9f6af15c351ff018596b77c8f0"
+    },
+    "tall.types": {
+      "bytes": 1024,
+      "sha256": "4e7d05ee884e735d6a08d9a8e36004c7d5993c40f46ef86130ce8ad9531863dc"
+    },
+    "tiny.safetensors": {
+      "bytes": 1870616,
+      "sha256": "4ad69766000bf7c68e1a7d5825f5c335757d1684236aa9642b0eca0f0bc1cdc4"
+    },
+    "wide.bf16": {
+      "bytes": 10806264,
+      "sha256": "18955e2f2c5a23c7a30d98a505c8ee4fc80f98a20377a7bd6a1a63a491ff393e"
+    },
+    "wide.rgb": {
+      "bytes": 150003,
+      "sha256": "cfcfa08482747e42272fb8c57ae4ad2caf2d0f817c87fb6ac42abc07b69a7f66"
+    },
+    "wide.types": {
+      "bytes": 1024,
+      "sha256": "4b494817a61e287859e9c4553a12e10116cf8208466e280b13cc5842c3c2beca"
+    },
+    "ordinary.safetensors": {
+      "bytes": 142421136,
+      "sha256": "5e34eaa46a58ae2c30ffe98339ce61712f730f5a586e53ba4e7bc019ebb75570"
+    }
+  },
+  "preprocessing": [
+    {
+      "name": "single",
+      "width": 1,
+      "height": 1,
+      "vit_h": 39,
+      "vit_w": 39,
+      "llm_h": 13,
+      "llm_w": 13,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "below_min",
+      "width": 543,
+      "height": 544,
+      "vit_h": 39,
+      "vit_w": 39,
+      "llm_h": 13,
+      "llm_w": 13,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "min",
+      "width": 544,
+      "height": 544,
+      "vit_h": 39,
+      "vit_w": 39,
+      "llm_h": 13,
+      "llm_w": 13,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "aligned",
+      "width": 560,
+      "height": 546,
+      "vit_h": 39,
+      "vit_w": 40,
+      "llm_h": 13,
+      "llm_w": 14,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "portrait",
+      "width": 213,
+      "height": 477,
+      "vit_h": 59,
+      "vit_w": 26,
+      "llm_h": 20,
+      "llm_w": 9,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "landscape",
+      "width": 477,
+      "height": 213,
+      "vit_h": 26,
+      "vit_w": 59,
+      "llm_h": 9,
+      "llm_w": 20,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "portrait_reduce",
+      "width": 1024,
+      "height": 3072,
+      "vit_h": 153,
+      "vit_w": 51,
+      "llm_h": 51,
+      "llm_w": 17,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "over_max",
+      "width": 1763,
+      "height": 1151,
+      "vit_h": 75,
+      "vit_w": 114,
+      "llm_h": 25,
+      "llm_w": 38,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "tall",
+      "width": 1,
+      "height": 25001,
+      "vit_h": 1533,
+      "vit_w": 3,
+      "llm_h": 511,
+      "llm_w": 1,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "wide",
+      "width": 50001,
+      "height": 1,
+      "vit_h": 3,
+      "vit_w": 3063,
+      "llm_h": 1,
+      "llm_w": 1021,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    },
+    {
+      "name": "ordinary",
+      "width": 559,
+      "height": 547,
+      "vit_h": 40,
+      "vit_w": 40,
+      "llm_h": 14,
+      "llm_w": 14,
+      "differing_patch_bytes": 0,
+      "differing_type_bytes": 0
+    }
+  ],
+  "trained": [
+    {
+      "case": "tiny",
+      "grid": "4x5",
+      "bf16_elements": {
+        "vision.patch_embed": 20480,
+        "vision.blocks.0": 20480,
+        "vision.blocks.1": 20480,
+        "vision.blocks.2": 20480,
+        "vision.blocks.3": 20480,
+        "vision.blocks.4": 20480,
+        "vision.blocks.5": 20480,
+        "vision.blocks.6": 20480,
+        "vision.blocks.7": 20480,
+        "vision.blocks.8": 20480,
+        "vision.blocks.9": 20480,
+        "vision.blocks.10": 20480,
+        "vision.blocks.11": 20480,
+        "vision.blocks.12": 20480,
+        "vision.blocks.13": 20480,
+        "vision.blocks.14": 20480,
+        "vision.blocks.15": 20480,
+        "vision.blocks.16": 20480,
+        "vision.blocks.17": 20480,
+        "vision.blocks.18": 20480,
+        "vision.blocks.19": 20480,
+        "vision.blocks.20": 20480,
+        "vision.blocks.21": 20480,
+        "vision.blocks.22": 20480,
+        "vision.blocks.23": 20480,
+        "vision.blocks.24": 20480,
+        "vision.blocks.25": 20480,
+        "vision.blocks.26": 20480,
+        "vision.blocks.27": 20480,
+        "vision.blocks.28": 20480,
+        "vision.blocks.29": 20480,
+        "vision.blocks.30": 20480,
+        "vision.blocks.31": 20480,
+        "tower": 20480,
+        "aligner": 20480,
+        "merged": 40960
+      },
+      "differing_elements": 0,
+      "max_abs": 0
+    },
+    {
+      "case": "odd",
+      "grid": "3x5",
+      "bf16_elements": {
+        "vision.patch_embed": 15360,
+        "vision.blocks.0": 15360,
+        "vision.blocks.1": 15360,
+        "vision.blocks.2": 15360,
+        "vision.blocks.3": 15360,
+        "vision.blocks.4": 15360,
+        "vision.blocks.5": 15360,
+        "vision.blocks.6": 15360,
+        "vision.blocks.7": 15360,
+        "vision.blocks.8": 15360,
+        "vision.blocks.9": 15360,
+        "vision.blocks.10": 15360,
+        "vision.blocks.11": 15360,
+        "vision.blocks.12": 15360,
+        "vision.blocks.13": 15360,
+        "vision.blocks.14": 15360,
+        "vision.blocks.15": 15360,
+        "vision.blocks.16": 15360,
+        "vision.blocks.17": 15360,
+        "vision.blocks.18": 15360,
+        "vision.blocks.19": 15360,
+        "vision.blocks.20": 15360,
+        "vision.blocks.21": 15360,
+        "vision.blocks.22": 15360,
+        "vision.blocks.23": 15360,
+        "vision.blocks.24": 15360,
+        "vision.blocks.25": 15360,
+        "vision.blocks.26": 15360,
+        "vision.blocks.27": 15360,
+        "vision.blocks.28": 15360,
+        "vision.blocks.29": 15360,
+        "vision.blocks.30": 15360,
+        "vision.blocks.31": 15360,
+        "tower": 15360,
+        "aligner": 10240,
+        "merged": 25600
+      },
+      "differing_elements": 0,
+      "max_abs": 0
+    },
+    {
+      "case": "boundary",
+      "grid": "19x27",
+      "bf16_elements": {
+        "vision.patch_embed": 525312,
+        "vision.blocks.0": 525312,
+        "vision.blocks.1": 525312,
+        "vision.blocks.2": 525312,
+        "vision.blocks.3": 525312,
+        "vision.blocks.4": 525312,
+        "vision.blocks.5": 525312,
+        "vision.blocks.6": 525312,
+        "vision.blocks.7": 525312,
+        "vision.blocks.8": 525312,
+        "vision.blocks.9": 525312,
+        "vision.blocks.10": 525312,
+        "vision.blocks.11": 525312,
+        "vision.blocks.12": 525312,
+        "vision.blocks.13": 525312,
+        "vision.blocks.14": 525312,
+        "vision.blocks.15": 525312,
+        "vision.blocks.16": 525312,
+        "vision.blocks.17": 525312,
+        "vision.blocks.18": 525312,
+        "vision.blocks.19": 525312,
+        "vision.blocks.20": 525312,
+        "vision.blocks.21": 525312,
+        "vision.blocks.22": 525312,
+        "vision.blocks.23": 525312,
+        "vision.blocks.24": 525312,
+        "vision.blocks.25": 525312,
+        "vision.blocks.26": 525312,
+        "vision.blocks.27": 525312,
+        "vision.blocks.28": 525312,
+        "vision.blocks.29": 525312,
+        "vision.blocks.30": 525312,
+        "vision.blocks.31": 525312,
+        "tower": 525312,
+        "aligner": 322560,
+        "merged": 368640
+      },
+      "differing_elements": 0,
+      "max_abs": 0
+    },
+    {
+      "case": "ordinary",
+      "grid": "40x40",
+      "bf16_elements": {
+        "vision.patch_embed": 1638400,
+        "vision.blocks.0": 1638400,
+        "vision.blocks.1": 1638400,
+        "vision.blocks.2": 1638400,
+        "vision.blocks.3": 1638400,
+        "vision.blocks.4": 1638400,
+        "vision.blocks.5": 1638400,
+        "vision.blocks.6": 1638400,
+        "vision.blocks.7": 1638400,
+        "vision.blocks.8": 1638400,
+        "vision.blocks.9": 1638400,
+        "vision.blocks.10": 1638400,
+        "vision.blocks.11": 1638400,
+        "vision.blocks.12": 1638400,
+        "vision.blocks.13": 1638400,
+        "vision.blocks.14": 1638400,
+        "vision.blocks.15": 1638400,
+        "vision.blocks.16": 1638400,
+        "vision.blocks.17": 1638400,
+        "vision.blocks.18": 1638400,
+        "vision.blocks.19": 1638400,
+        "vision.blocks.20": 1638400,
+        "vision.blocks.21": 1638400,
+        "vision.blocks.22": 1638400,
+        "vision.blocks.23": 1638400,
+        "vision.blocks.24": 1638400,
+        "vision.blocks.25": 1638400,
+        "vision.blocks.26": 1638400,
+        "vision.blocks.27": 1638400,
+        "vision.blocks.28": 1638400,
+        "vision.blocks.29": 1638400,
+        "vision.blocks.30": 1638400,
+        "vision.blocks.31": 1638400,
+        "tower": 1638400,
+        "aligner": 1003520,
+        "merged": 1085440
+      },
+      "differing_elements": 0,
+      "max_abs": 0
+    }
+  ],
+  "metal_log_sha256": "ca9c3468ee1a85b579f414e1dbc6defcd98632f5cff2119b344ca58e4b8a6daa"
+}
