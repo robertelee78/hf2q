@@ -1,0 +1,291 @@
+//! Exact single-slot V4.1 full forward. This graph is deliberately not a
+//! route on the 0731 server. No execution state is shared across slots.
+
+mod attention;
+mod compressor;
+mod ffn;
+mod hc;
+mod index;
+mod linear;
+#[cfg(test)]
+mod tests;
+
+use super::cache::flash1017::{
+    arena::{Forward, ForwardArena},
+    identity::*,
+    storage::Storage,
+    Cache, Progress,
+};
+use super::engram::{
+    reader::{EngramReader, EngramReaderConfig, ENGRAM_TABLE_NAME},
+    MAX_ENGRAM_CHUNK_TOKENS,
+};
+use super::forward::EmbeddingArena;
+use super::forward_support::alloc;
+use super::layer_plan::LayerPlan;
+use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
+use crate::serve::gpu::GpuContext;
+use anyhow::{ensure, Context, Result};
+use attention::Rotary;
+use half::slice::HalfFloatSliceExt;
+use mlx_native::gguf::GgufFile;
+use mlx_native::graph::GraphSession;
+use mlx_native::ops::deepseek41::DeepSeek41Shape;
+use mlx_native::ops::deepseek41_activation_quant::DeepSeek41ActivationFormat;
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+use std::sync::Arc;
+
+pub struct Flash1017 {
+    cfg: Arc<Deepseek4Config>,
+    shape: DeepSeek41Shape,
+    weights: Deepseek4Weights,
+    ctx: GpuContext,
+    reader: EngramReader,
+    hashes: Vec<u64>,
+    arena: ForwardArena,
+    cache: Cache,
+    flash: bool,
+}
+
+struct Encode<'a, 'g> {
+    session: &'a mut GraphSession<'g>,
+    registry: &'a mut KernelRegistry,
+    device: &'a MlxDevice,
+    cfg: &'a Deepseek4Config,
+    weights: &'a Deepseek4Weights,
+    shape: DeepSeek41Shape,
+    start: usize,
+    rows: usize,
+    invalid: &'a MlxBuffer,
+    rotary: &'a Rotary,
+}
+
+impl Flash1017 {
+    /// The caller has authenticated the ordered shard set, its excluded table
+    /// member, and reserved the requested context and scratch envelope.
+    pub fn load(
+        gguf: GgufFile,
+        ctx: GpuContext,
+        identity: CacheIdentity,
+        context: usize,
+        max_rows: usize,
+    ) -> Result<Self> {
+        ensure!(
+            identity.replay == ReplayPolicy::Exact
+                && identity.attention == AttentionPrecision::Bf16
+                && identity.output_head == OutputHead::AsLoaded
+                && !identity.has_draft(),
+            "V4.1 full forward requires exact BF16 target-only execution"
+        );
+        ensure!(
+            (1..=MAX_ENGRAM_CHUNK_TOKENS.min(context)).contains(&max_rows),
+            "invalid V4.1 query capacity"
+        );
+        ensure!(
+            gguf.metadata_string("hf2q.quantization.profile")
+                == Some(crate::convert::quant_selector::Deepseek41Profile::Lossless.name()),
+            "V4.1 full forward requires lossless weights"
+        );
+        let cfg = Arc::new(Deepseek4Config::from_gguf(&gguf)?);
+        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+            anyhow::bail!("expected DeepSeek-V4.1")
+        };
+        let shape = [DeepSeek41Shape::Main, DeepSeek41Shape::SyntheticMain]
+            .into_iter()
+            .find(|s| {
+                cfg.hidden_size as usize == s.hidden_dim()
+                    && cfg.num_experts as usize == s.experts()
+                    && cfg.expert_intermediate_size as usize == s.intermediate_dim()
+                    && cfg.num_experts_per_tok as usize == s.top_k()
+            })
+            .context("unsupported V4.1 verifier geometry")?;
+        ensure!(
+            cfg.num_attention_heads == 64
+                && cfg.sliding_window == 128
+                && cfg.rope_head_dim == 64
+                && cfg.hyper_connection_sinkhorn_iterations == 20
+                && cfg.hyper_connection_epsilon == 1e-6,
+            "unsupported V4.1 attention or HC geometry"
+        );
+        let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
+        let max_selected_rows = extra.engram.output_len(max_rows)?;
+        let reader = EngramReader::new(
+            &gguf,
+            EngramReaderConfig {
+                max_selected_rows,
+                workers: max_selected_rows.min(4),
+                ..Default::default()
+            },
+        )?;
+        let device = ctx.device();
+        let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
+        let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
+        let weights = Deepseek4Weights::load_flash1017(&gguf, &cfg, device.clone())?;
+        Ok(Self {
+            cfg,
+            shape,
+            weights,
+            ctx,
+            reader,
+            hashes: vec![0; max_selected_rows],
+            arena,
+            cache,
+            flash: identity.flash_attention,
+        })
+    }
+
+    pub fn cache(&mut self) -> &mut Cache {
+        &mut self.cache
+    }
+
+    /// A single token uses the same layer loop and cache as a matrix append.
+    /// Publish neither hashes nor cursors until all GPU work has completed.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        let rows = tokens.len();
+        let start = self.cache.position();
+        let mut pass = self.arena.begin_forward(start, rows)?;
+        let cfg = &self.cfg;
+        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+            unreachable!()
+        };
+        let hashes = &mut self.hashes[..extra.engram.output_len(rows)?];
+        let (executor, registry) = self.ctx.split();
+        let device = executor.device();
+        let rotary = Rotary::new(device, cfg, start, rows)?;
+        let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
+        let mut logits = None;
+        self.cache.append(
+            tokens,
+            None,
+            Progress {
+                decoder: start + rows,
+                draft: 0,
+            },
+            hashes,
+            |storage, start, hashes| {
+                let prefetch = self.reader.prefetch(hashes)?;
+                let mut session = executor
+                    .begin()
+                    .map(crate::inference::native_observation::session)?;
+                let mut graph = Encode {
+                    session: &mut session,
+                    registry,
+                    device,
+                    cfg,
+                    weights: &self.weights,
+                    shape: self.shape,
+                    start,
+                    rows,
+                    invalid: &invalid,
+                    rotary: &rotary,
+                };
+                let encoded = (|| {
+                    let state = graph.embed(tokens)?;
+                    let selected = prefetch.wait()?;
+                    let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
+                    graph.layers(storage, &mut pass, state, selected, width, self.flash)
+                })();
+                // Settle even a partially encoded pass before allowing rollback.
+                session.finish()?;
+                let result = encoded?;
+                ensure!(
+                    invalid.as_slice::<u32>()?[0] == 0,
+                    "invalid V4.1 activation, route or attention"
+                );
+                logits = Some(result);
+                Ok(())
+            },
+        )?;
+        logits.context("V4.1 append produced no logits")
+    }
+}
+
+impl Encode<'_, '_> {
+    fn embed(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        let embedding = self.weights.raw_matrix_ref("token_embd.weight")?;
+        let hidden = self.shape.hidden_dim();
+        let mut ids = alloc(self.device, DType::U32, vec![self.rows], "token IDs")?;
+        ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
+        let arena = EmbeddingArena {
+            ids,
+            gathered: alloc(
+                self.device,
+                DType::F32,
+                vec![self.rows, 1, hidden],
+                "gathered embeddings",
+            )?,
+            state: alloc(
+                self.device,
+                DType::F32,
+                vec![self.rows, 4, hidden],
+                "HC embeddings",
+            )?,
+        };
+        Deepseek4Model::encode_embedding_hyper_state(
+            self.session,
+            self.registry,
+            self.device,
+            embedding.buffer,
+            embedding.ggml_type,
+            embedding.shape,
+            &arena,
+            self.rows,
+            self.cfg.vocab_size as usize,
+            hidden,
+            4,
+        )?;
+        Ok(arena.state)
+    }
+
+    fn layers(
+        &mut self,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        mut state: MlxBuffer,
+        selected: &[half::bf16],
+        width: usize,
+        flash: bool,
+    ) -> Result<MlxBuffer> {
+        for (layer, plan) in self.cfg.layer_plans.iter().enumerate() {
+            if let LayerPlan::Flash1017 {
+                engram_slot: Some(slot),
+                ..
+            } = *plan
+            {
+                let mut gathered = alloc(
+                    self.device,
+                    DType::BF16,
+                    vec![self.rows, width],
+                    "Engram layer rows",
+                )?;
+                let per_token = selected.len() / self.rows;
+                for (dest, token) in gathered
+                    .as_mut_slice::<u16>()?
+                    .chunks_exact_mut(width)
+                    .zip(selected.chunks_exact(per_token))
+                {
+                    dest.copy_from_slice(
+                        token[slot * width..(slot + 1) * width].reinterpret_cast(),
+                    );
+                }
+                state = self.inject_engram(layer, &state, &gathered, None)?;
+            }
+            let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
+                self.hc_pre(layer, "attn", &state, prev, next)
+            })?;
+            let buffers = storage.layer(layer, self.start + self.rows)?;
+            let y = self
+                .attention(layer, &x, pass, &buffers, flash)
+                .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+            state = self.hc_post(&state, &y, &post, &comb)?;
+            let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
+                self.hc_pre(layer, "ffn", &state, prev, next)
+            })?;
+            let y = self
+                .ffn(layer, &x, None)
+                .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
+            state = self.hc_post(&state, &y, &post, &comb)?;
+        }
+        self.forward_logits(&state, pass.head_pre_mix()?)
+    }
+}

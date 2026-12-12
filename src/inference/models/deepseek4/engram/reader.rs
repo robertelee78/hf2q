@@ -203,6 +203,18 @@ pub struct EngramReader {
     selected_rows: usize,
 }
 
+pub(in crate::inference::models::deepseek4) fn table_decoder(gguf: &GgufFile) -> Result<GgufRowDecoder> {
+    let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
+    let info = source.tensor_info();
+    let &[rows, width] = info.shape.as_slice() else {
+        return Err(EngramReadError::InvalidConfig("expected a two-dimensional Engram table"));
+    };
+    let range = source.range();
+    Ok(GgufRowDecoder::with_width(
+        info.ggml_type, rows as u64, width, range.start, range.end - range.start,
+    )?)
+}
+
 impl EngramReader {
     /// Exact constructor allocation plan, without opening the table, allocating
     /// staging or starting workers. Stack reservations are included separately.
@@ -278,7 +290,7 @@ impl EngramReader {
         }
         let allocation = Self::planned_staging(config)?;
         let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
-        let decoder = source.row_decoder()?;
+        let decoder = table_decoder(gguf)?;
         let source_range = source.range();
         let file = source.try_clone_file()?;
         apply_policy(&file, config.io_policy)?;
@@ -468,6 +480,7 @@ impl EngramReader {
 
     fn finish(&mut self) -> Result<&[bf16]> {
         self.join_jobs(false)?;
+        let width = self.decoder.width();
         // Each unique row is read exactly once. Scatter its BF16 bits to every
         // original selection position, preserving duplicates without decoding.
         let mut index = 0;
@@ -475,16 +488,15 @@ impl EngramReader {
             let staging = lock(worker);
             for row_index in 0..staging.row_count {
                 let row = staging.rows[row_index];
-                let values = &staging.values
-                    [row_index * ENGRAM_ROW_WIDTH..(row_index + 1) * ENGRAM_ROW_WIDTH];
+                let values = &staging.values[row_index * width..(row_index + 1) * width];
                 while index < self.selected_rows && self.selection[index].row == row {
-                    let start = self.selection[index].output_index * ENGRAM_ROW_WIDTH;
-                    self.output[start..start + ENGRAM_ROW_WIDTH].copy_from_slice(values);
+                    let start = self.selection[index].output_index * width;
+                    self.output[start..start + width].copy_from_slice(values);
                     index += 1;
                 }
             }
         }
-        Ok(&self.output[..self.selected_rows * ENGRAM_ROW_WIDTH])
+        Ok(&self.output[..self.selected_rows * width])
     }
 }
 
@@ -553,6 +565,7 @@ fn read_partition(
         row_count,
         workspace,
     } = &mut *staging;
+    let width = decoder.width();
     for index in 0..*row_count {
         if cancellation.is_cancelled() {
             return Err(EngramReadError::Cancelled);
@@ -578,7 +591,7 @@ fn read_partition(
                 Ok(())
             },
             &rows[index..index + 1],
-            &mut values[index * ENGRAM_ROW_WIDTH..(index + 1) * ENGRAM_ROW_WIDTH],
+            &mut values[index * width..(index + 1) * width],
             workspace,
         );
         if cancelled_at_boundary {

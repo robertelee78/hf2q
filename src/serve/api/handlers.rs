@@ -485,24 +485,18 @@ pub async fn chat_completions(
             let constrained = request.grammar.is_some()
                 || request.response_format.is_some()
                 || request.structured_outputs.is_some()
-                || request.json_schema.is_some();
+                || request.json_schema.is_some()
+                // V4.1 native tools install an eager or lazy grammar even
+                // when there is no explicit response constraint.
+                || (!request.extra.is_empty()
+                    && super::gcd_policy::native_tool_constraint(&request)
+                    && registry::DEEPSEEK41.matches(&request.model));
             if constrained && !request.extra.is_empty() {
-                let mut keys: Vec<&str> = request.extra.keys().map(String::as_str).collect();
-                keys.sort_unstable();
                 state
                     .metrics
                     .requests_rejected_total
                     .fetch_add(1, Ordering::Relaxed);
-                return ApiError::invalid_request(
-                    format!(
-                        "unknown request parameter(s) [{}] with a grammar/structured-output \
-                         constraint attached: the stack cannot honor undeclared parameters, \
-                         and silently dropping them could detach the constraint",
-                        keys.join(", ")
-                    ),
-                    Some(keys.join(",").into()),
-                )
-                .into_response();
+                return super::gcd_policy::unknown_parameters(&request).into_response();
             }
             request
         }
@@ -5222,6 +5216,13 @@ fn compile_tool_grammar_for_request(
             "DeepSeek-V4.1 requests require a deepseek41 model, not a 0731 engine",
             Some("model".into()),
         ).into_response());
+    }
+    // An alias may not have identified a native V4.1 grammar at ingress.
+    if !req.extra.is_empty()
+        && registration.is_some_and(|r| r.family == "deepseek41")
+        && super::gcd_policy::native_tool_constraint(req)
+    {
+        return Err(super::gcd_policy::unknown_parameters(req).into_response());
     }
     if has_output_constraint && matches!(tool_choice, super::schema::ToolChoiceValue::Auto) {
         return Ok(None);
@@ -13711,6 +13712,10 @@ mod prefix_post_oracle_tests;
 #[cfg(test)]
 #[path = "handlers_deepseek_dsml_boundary_tests.rs"]
 mod deepseek_dsml_boundary_tests;
+
+#[cfg(test)]
+#[path = "handlers_deepseek41_gcd_tests.rs"]
+mod deepseek41_gcd_tests;
 
 #[cfg(test)]
 #[path = "handlers_gemma_prefix_post_oracle_tests.rs"]

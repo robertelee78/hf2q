@@ -229,18 +229,18 @@ fn owner(source: Source, layer: usize) -> usize {
 impl Forward<'_> {
     /// Begin the layer. Collapse with the first binding and write the next
     /// sublayer's F32 pre-mix into the second, disjoint binding.
-    pub fn attention_pre_mix(
+    pub fn attention_pre_mix<T>(
         &mut self,
         layer: usize,
-        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<()>,
-    ) -> Result<()> {
+        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             layer == self.layer && layer < self.plans.len() && !self.in_attention,
             "out-of-order V4.1 attention pre-mix at layer {layer}"
         );
-        encode(&self.ffn_mix, &self.attention_mix)?;
+        let result = encode(&self.ffn_mix, &self.attention_mix)?;
         self.in_attention = true;
-        Ok(())
+        Ok(result)
     }
 
     fn attention(&self, layer: usize) -> Result<SharedAttention> {
@@ -342,11 +342,11 @@ impl Forward<'_> {
 
     /// Finish attention, consuming its mix and producing the next layer's
     /// input (or the output head's mix on the last layer).
-    pub fn ffn_pre_mix(
+    pub fn ffn_pre_mix<T>(
         &mut self,
         layer: usize,
-        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<()>,
-    ) -> Result<()> {
+        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             self.in_attention && self.layer == layer,
             "out-of-order V4.1 FFN pre-mix at layer {layer}"
@@ -355,10 +355,10 @@ impl Forward<'_> {
             self.shared_rows(layer)?;
             self.top_k(layer)?;
         }
-        encode(&self.attention_mix, &self.ffn_mix)?;
+        let result = encode(&self.attention_mix, &self.ffn_mix)?;
         self.in_attention = false;
         self.layer += 1;
-        Ok(())
+        Ok(result)
     }
 
     pub fn head_pre_mix(&self) -> Result<&MlxBuffer> {

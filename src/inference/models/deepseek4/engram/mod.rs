@@ -19,7 +19,7 @@ use reader::{EngramIoPolicy, EngramPrefetch, EngramReader, EngramReaderConfig};
 pub const MAX_ENGRAM_CHUNK_TOKENS: usize = 2048;
 
 /// Binds the serialized hash geometry to its exact, excluded CPU table owner.
-/// Output is token, layer, n-gram/head, then 256 BF16 embedding values.
+/// Output is token, layer, n-gram/head, then the table's BF16 embedding row.
 pub struct EngramInputs {
     hash: EngramHashConfig,
     reader: EngramReader,
@@ -41,10 +41,7 @@ impl EngramInputs {
         let hash = EngramHashConfig::from_gguf(gguf)?;
         Self::planned_staging(&hash, max_tokens, workers, io_policy)?;
         let row_capacity = hash.output_len(max_tokens)?;
-        let table_rows = gguf
-            .tensor_source(reader::ENGRAM_TABLE_NAME)?
-            .row_decoder()?
-            .row_count();
+        let table_rows = reader::table_decoder(gguf)?.row_count();
         ensure!(
             table_rows == hash.total_table_rows(),
             "Engram: table rows differ from serialized hash bucket geometry"

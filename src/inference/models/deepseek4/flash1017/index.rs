@@ -1,0 +1,228 @@
+//! V4.1 shared attention publication. IDs are compressed-row numbers, not
+//! addresses in a particular consumer's window/attention layout.
+
+use std::borrow::Cow;
+
+use super::*;
+use crate::inference::models::deepseek4::cache::flash1017::{
+    arena::{Candidates, Forward, IndexStep},
+    storage::LayerBuffers,
+};
+use crate::inference::models::deepseek4::layer_plan::{LayerPlan, Source};
+use crate::inference::models::deepseek4::Deepseek4Variant;
+use mlx_native::ops::deepseek41_candidates::{
+    dispatch_deepseek41_candidates, dispatch_deepseek41_masked_topk_into, DeepSeek41CandidateLayout,
+};
+use mlx_native::ops::deepseek41_indexer::{
+    deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
+    DeepSeek41IndexerParams, DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
+    DEEPSEEK41_INDEXER_TOP_K as TOP_K,
+};
+use mlx_native::ops::{elementwise::scalar_mul_f32_with_precision, ActivationPrecision};
+
+impl Encode<'_, '_> {
+    pub(super) fn shared_attention(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+        qr: &MlxBuffer,
+        arena: &mut Forward<'_>,
+        buffers: &LayerBuffers<'_>,
+    ) -> Result<()> {
+        let route = self.cfg.layer_plans[layer];
+        let LayerPlan::Flash1017 { attention, .. } = route else {
+            anyhow::bail!("0731 layer in V4.1 shared attention");
+        };
+        let Some(plan) = attention else { return Ok(()) };
+        // Every KV producer is also an index source. Other layers either
+        // refresh just the selection or consume the previous publication.
+        if plan.index != Source::Produce {
+            return Ok(());
+        }
+        let ratio = route.ratio();
+        let end = self.start + self.rows;
+        ensure!(
+            buffers.compressed_rows == end / ratio as usize,
+            "wrong V4.1 compressed prefix at layer {layer}"
+        );
+        if plan.kv == Source::Produce {
+            self.publish_compressed_rows(layer, plan.compressor, x, arena, buffers)?;
+        }
+        // The arena suppresses this dispatch only when the *whole prefix*
+        // has no completed group, not merely when this append has no pair.
+        arena.publish_index(layer, |step| {
+            let keys = tile(
+                buffers.index.context("missing V4.1 index key history")?,
+                0,
+                [1, buffers.compressed_rows, DIM],
+            )?;
+            let q = self.linear(
+                qr,
+                &format!("blk.{layer}.indexer.attn_q_b.weight"),
+                true,
+                true,
+            )?;
+            let q = self.rope(
+                &q.with_shape(vec![self.rows, HEADS, DIM])?,
+                &self.rotary.compressed,
+                false,
+            )?;
+            let q = self.quant_bf16(
+                &q.with_shape(vec![self.rows * HEADS, DIM])?,
+                DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
+            )?;
+            let weights =
+                self.linear(x, &format!("blk.{layer}.indexer.proj.weight"), false, true)?;
+            // The BF16 projection and the scaled weights are distinct
+            // rounding boundaries. The score kernel receives widened values.
+            self.session.barrier_between(&[&weights], &[&weights]);
+            scalar_mul_f32_with_precision(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device.metal_device(),
+                &weights,
+                &weights,
+                weights.element_count(),
+                ((DIM * HEADS) as f32).sqrt().recip(),
+                ActivationPrecision::Bf16,
+            )?;
+            self.select_index_tiles(&q, &keys, &weights, ratio, step)
+        })
+    }
+
+    fn select_index_tiles(
+        &mut self,
+        query: &MlxBuffer,
+        keys: &MlxBuffer,
+        weights: &MlxBuffer,
+        ratio: u32,
+        step: IndexStep<'_>,
+    ) -> Result<()> {
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            anyhow::bail!("missing V4.1 candidate geometry");
+        };
+        // Keep the full key prefix but bound both workspaces to one native
+        // query tile. Candidate IDs, unlike the scores, outlive this layer.
+        let capacity = self.rows.min(256);
+        let width = keys.shape()[1];
+        let bank_width = deepseek41_indexer_topk_scratch_elements(1, 1, width)?;
+        let scores = alloc(
+            self.device,
+            DType::F32,
+            vec![1, capacity, width],
+            "V4.1 index scores",
+        )?;
+        let banks = alloc(
+            self.device,
+            DType::I32,
+            vec![1, capacity, bank_width],
+            "V4.1 top-k merge banks",
+        )?;
+        for first in (0..self.rows).step_by(capacity) {
+            let rows = capacity.min(self.rows - first);
+            let params = DeepSeek41IndexerParams {
+                batch: 1,
+                query_len: rows as u32,
+                kv_len: width as u32,
+                start_pos: (self.start + first) as u32,
+                ratio,
+                heads: HEADS as u32,
+                head_dim: DIM as u32,
+                top_k: TOP_K as u32,
+                offset: 0,
+            };
+            let q = tile(query, first, [1, rows, HEADS, DIM])?;
+            let weights = tile(weights, first, [1, rows, HEADS])?;
+            let scores = tile(&scores, 0, [1, rows, width])?;
+            let banks = tile(&banks, 0, [1, rows, bank_width])?;
+            let ids = tile(step.top_k, first, [1, rows, TOP_K])?;
+            self.session
+                .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
+            dispatch_deepseek41_indexer_into_bf16(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &q,
+                keys,
+                &weights,
+                &scores,
+                &banks,
+                &ids,
+                TOP_K,
+                0,
+                &params,
+            )?;
+
+            let Some(candidates) = &step.candidates else {
+                continue;
+            };
+            let layout = DeepSeek41CandidateLayout::new(
+                &params,
+                extra.candidate_block_size,
+                extra.candidate_top_k_blocks,
+            )?;
+            match candidates {
+                Candidates::Produce(mask) => {
+                    let mask = tile(mask, first, layout.candidates_shape())?;
+                    // The indexer retains the scores but has finished with
+                    // both merge banks. Together they hold at least `width`
+                    // words per query, enough for all the F32 block maxima.
+                    let scratch = banks.view_dtype(DType::F32)?;
+                    let maxima = tile(&scratch, 0, layout.block_scores_shape())?;
+                    self.session.barrier_between(&[&scores], &[&maxima, &mask]);
+                    dispatch_deepseek41_candidates(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        &scores,
+                        &maxima,
+                        &mask,
+                        layout,
+                    )?;
+                }
+                Candidates::Reuse(mask) => {
+                    let mask = tile(mask, first, layout.candidates_shape())?;
+                    // Replace the unmasked result with this layer's masked
+                    // selection. Reachable -inf entries can still win ties.
+                    self.session.barrier_between(&[&scores, &mask], &[&ids]);
+                    dispatch_deepseek41_masked_topk_into(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        &scores,
+                        &mask,
+                        &ids,
+                        TOP_K,
+                        0,
+                        layout,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exact logical span required by the native indexer and candidate kernels.
+/// `shape` is [1, rows, ...] even for inputs that were projected as matrices.
+fn tile<const N: usize>(
+    buffer: &MlxBuffer,
+    first: usize,
+    shape: [usize; N],
+) -> Result<Cow<'_, MlxBuffer>> {
+    let stride = shape[2..].iter().product::<usize>();
+    let count = shape[1] * stride;
+    let bytes = buffer.dtype().size_of();
+    if first == 0 && buffer.shape() == shape && buffer.data_byte_len() == count * bytes {
+        return Ok(Cow::Borrowed(buffer));
+    }
+    ensure!(
+        first * stride + count <= buffer.element_count(),
+        "V4.1 index tile exceeds its plane"
+    );
+    Ok(Cow::Owned(
+        buffer
+            .slice_view((first * stride * bytes) as u64, count)
+            .with_shape(shape.to_vec())?,
+    ))
+}

@@ -142,7 +142,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.28.1 -> 0.28.2 (`43e4ddb` -> `e6cb27c`): the new V4.1
 /// candidate and Engram kernels leave both witness ops and all four selection
 /// shaders byte-identical.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.2";
+/// Re-reviewed 0.28.2 -> 0.28.4 (`e6cb27c` -> `1e00ee1`): the V4.1
+/// diagnostic, indexer and compact Engram changes leave both witness ops
+/// and all four selection shaders byte-identical.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.4";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

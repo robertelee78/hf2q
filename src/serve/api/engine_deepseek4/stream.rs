@@ -294,7 +294,7 @@ fn route_stream_fragment(
 /// Per-request DeepSeek stream protocol state, separated from the verifier
 /// loop so SlotAware can interleave several generations without losing DSML
 /// tool-call framing, reasoning boundaries, or semantic-TTFT accounting.
-pub(super) struct StreamRouter {
+pub(in crate::serve::api) struct StreamRouter {
     reasoning: Option<ReasoningSplitter>,
     tools: Option<ToolCallSplitter>,
     tool_body: String,
@@ -306,7 +306,7 @@ pub(super) struct StreamRouter {
 }
 
 impl StreamRouter {
-    pub(super) fn new(
+    pub(in crate::serve::api) fn new(
         registration: Option<&ModelRegistration>,
         reasoning_forced_open: bool,
         request_started: Instant,
@@ -325,7 +325,7 @@ impl StreamRouter {
         }
     }
 
-    pub(super) fn push(
+    pub(in crate::serve::api) fn push(
         &mut self,
         fragment: &str,
         decoded_running: &str,
@@ -350,7 +350,7 @@ impl StreamRouter {
         )
     }
 
-    pub(super) fn finish(
+    pub(in crate::serve::api) fn finish(
         &mut self,
         runtime: &mut Option<GrammarRuntime>,
         registration: Option<&ModelRegistration>,
