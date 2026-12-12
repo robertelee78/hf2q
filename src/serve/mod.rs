@@ -9,6 +9,7 @@ pub mod auto_pipeline;
 pub mod cache;
 pub mod config;
 mod deepseek4_cli;
+pub(crate) mod deepseek_encoding;
 pub(crate) mod dflash2_policy;
 pub(crate) mod resident_memory;
 pub(crate) mod load_resource_admission;
@@ -471,6 +472,11 @@ pub(crate) const FALLBACK_GEMMA4_API_CHAT_TEMPLATE: &str = concat!(
 /// >  Thinking is determined by the model class and what is available
 /// >  in the gguf file."
 pub(crate) fn template_supports_enable_thinking(template_str: &str) -> bool {
+    // V4.1 has a native thinking mode; never probe the interoperability
+    // Jinja, whose branches do not define hf2q's rendering behavior.
+    if template_str == deepseek_encoding::DeepseekEncoding::V41Flash1017.template() {
+        return true;
+    }
     let render_true = render_jinja_template(template_str, "x", Some(true));
     let render_false = render_jinja_template(template_str, "x", Some(false));
     match (render_true, render_false) {
@@ -931,14 +937,15 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                 tracing::info!("Detected architecture '{}' → routing to Qwen3.5 path", arch);
                 return cmd_generate_qwen35(args, gguf_peek);
             }
-            if arch == "deepseek4" {
-                tracing::info!("Detected architecture 'deepseek4' → routing to native path");
+            if let Some(encoding) = deepseek_encoding::DeepseekEncoding::for_architecture(arch) {
+                encoding.require_graph()?;
+                tracing::info!("Detected architecture '{arch}' → routing to native path");
                 return deepseek4_cli::cmd_generate(args, gguf_peek);
             }
             if arch != "gemma4" {
                 anyhow::bail!(
                     "unsupported GGUF general.architecture={arch:?}; `hf2q generate` supports \
-                     gemma4 and the explicitly dispatched Qwen families in this build. Model: {}",
+                     gemma4, deepseek4 and the explicitly dispatched Qwen families in this build. Model: {}",
                     model_path.display(),
                 );
             }
@@ -5124,7 +5131,12 @@ pub fn cmd_serve(
             } else {
                 None
             };
-            if operator_arch.as_deref() == Some("deepseek4") {
+            if let Some(encoding) = operator_arch.as_deref()
+                .and_then(deepseek_encoding::DeepseekEncoding::for_architecture)
+            {
+                // Do not register a 0731 anchor hook (or a Gemma spill
+                // fallback) for an architecture without a serving graph.
+                encoding.require_graph()?;
                 use crate::serve::kv_persist::families::deepseek4_anchor::Deepseek4AnchorSpill;
                 let hook = Arc::new(Deepseek4AnchorSpill);
                 let hook_for_spiller: Arc<Mutex<dyn crate::serve::kv_persist::KvCacheSpill>> =
@@ -8125,6 +8137,36 @@ mod tests {
                 && !msg.contains("missing blk.0.ffn_gate_up_exps.weight"),
             "DeepSeek-V4 must not reach the Gemma loader; got: {msg}"
         );
+        let v41 = write_minimal_gguf_with_arch("deepseek41");
+        let error = super::load_engine(v41.path(), &cfg).err().unwrap();
+        assert!(format!("{error:#}").contains(super::deepseek_encoding::V41_REFUSAL));
+    }
+
+    #[test]
+    fn deepseek_direct_loader_rejects_1017_before_0731_tokenizer_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        for (arch, expected) in [
+            ("deepseek4", "load tokenizer"),
+            ("deepseek41", super::deepseek_encoding::V41_REFUSAL),
+        ] {
+            let file = write_minimal_gguf_with_arch(arch);
+            let options = super::api::engine::LoadOptions {
+                model_path: file.path().to_owned(),
+                tokenizer_path: Some(dir.path().join("absent-tokenizer.json")),
+                config_path: None,
+                dwq_overlay_path: None,
+                kv_persist_dir: Some(dir.path().join("anchors")),
+                kv_persist_budget_bytes: 0,
+                glp_path: None,
+                glp_alpha: None,
+                kv_graft_path: None,
+                lcp_resume_budget: super::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
+            };
+            let error = super::api::engine_deepseek4::Deepseek4LoadedModel::load(&options)
+                .err().unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!dir.path().join("anchors").exists());
+        }
     }
 
     /// Iter-227 regression guard for the existing qwen35 / qwen35moe
@@ -8733,6 +8775,21 @@ mod tests {
             enable_thinking: false,
             no_thinking: false,
             ignore_eos: false,
+        }
+    }
+
+    #[test]
+    fn deepseek_generate_distinguishes_native_0731_from_unadmitted_1017() {
+        for (arch, diagnostic) in [
+            ("deepseek4", "DeepSeek-V4 native generation currently supports greedy"),
+            ("deepseek41", super::deepseek_encoding::V41_REFUSAL),
+        ] {
+            let file = write_minimal_gguf_with_arch(arch);
+            let mut args = test_args_default();
+            args.model = file.path().to_owned();
+            args.temperature = 0.7;
+            let error = super::cmd_generate(args).unwrap_err();
+            assert!(format!("{error:#}").contains(diagnostic), "{arch}: {error:#}");
         }
     }
 

@@ -1341,7 +1341,7 @@ fn deepseek_required_tool_thinking_eligible(
     logprobs: bool,
     explicit_thinking_budget: Option<usize>,
 ) -> bool {
-    registration.is_some_and(|registration| registration.family == "deepseek4")
+    registration.and_then(registry::ModelRegistration::deepseek_encoding).is_some()
         && reasoning_forced_open
         && constrained_tool_choice
         && tool_count == 1
@@ -1769,7 +1769,7 @@ pub(crate) fn resolve_api_template_kwargs(
             .entry("preserve_thinking")
             .or_insert(serde_json::Value::Bool(true));
     }
-    if registration.is_some_and(|candidate| candidate.family == "deepseek4") {
+    if registration.and_then(registry::ModelRegistration::deepseek_encoding).is_some() {
         if let Some(tier) = deepseek_reasoning_effort {
             // ADR-062 D5: the one effort table maps every level onto
             // DeepSeek-V4's native tiers (`medium` -> `high`; `none`/`minimal`
@@ -2147,7 +2147,7 @@ where
     ) {
         let span = frontend_timing.start();
         let stable = render_chat_prompt_or_400_with_generation_prompt(
-            engine.chat_template(),
+            engine.chat_encoding(),
             &messages_for_render,
             req_tools,
             enable_thinking,
@@ -2221,7 +2221,7 @@ where
             // failure indicates template pathology the operator must see.
             let span = frontend_timing.start();
             let rendered = render_chat_prompt_or_400(
-                engine.chat_template(),
+                engine.chat_encoding(),
                 &probe_msgs,
                 req_tools,
                 enable_thinking,
@@ -3258,7 +3258,7 @@ async fn apply_overflow_policy(
     // the opt-in C5 spans see the primary render and tokenization apart.
     let span = timing.start();
     let rendered = render_chat_prompt_or_400(
-        engine.chat_template(),
+        engine.chat_encoding(),
         messages,
         tools,
         enable_thinking,
@@ -3334,7 +3334,7 @@ fn render_and_tokenize_for_overflow(
     template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(Vec<u32>, usize), Response> {
     let rendered = render_chat_prompt_or_400(
-        engine.chat_template(),
+        engine.chat_encoding(),
         msgs,
         tools,
         enable_thinking,
@@ -3366,8 +3366,8 @@ fn tokenize_http_prompt(
 /// `{e:#}` (alternate) prints the whole anyhow chain so the template's
 /// own `raise_exception` message reaches the 400 body instead of only
 /// the outermost "Failed to render chat template" context.
-fn render_chat_prompt_or_400(
-    template: &str,
+fn render_chat_prompt_or_400<'a>(
+    template: impl Into<engine::ChatEncoding<'a>>,
     msgs: &[super::schema::ChatMessage],
     tools: Option<&[super::schema::Tool]>,
     enable_thinking: bool,
@@ -3383,8 +3383,8 @@ fn render_chat_prompt_or_400(
     )
 }
 
-fn render_chat_prompt_or_400_with_generation_prompt(
-    template: &str,
+fn render_chat_prompt_or_400_with_generation_prompt<'a>(
+    template: impl Into<engine::ChatEncoding<'a>>,
     msgs: &[super::schema::ChatMessage],
     tools: Option<&[super::schema::Tool]>,
     enable_thinking: bool,
@@ -5097,8 +5097,8 @@ fn compile_tool_grammar_with_registration(
     //     correctness" in
     //     /tmp/cfa-cfa-20260427-adr005-wave3/codex-review-last.txt.
     let auto_lazy = matches!(tool_choice, ToolChoiceValue::Auto);
-    let deepseek_multi = reg.family == "deepseek4" && matching_tools.len() > 1;
-    let per_fn_shape = if deepseek_multi {
+    let deepseek_multi = reg.deepseek_encoding().filter(|_| matching_tools.len() > 1);
+    let per_fn_shape = if deepseek_multi.is_some() {
         // DeepSeek parallel calls share one outer DSML block. Emit only each
         // function's invoke body here; the family-specific combiner below
         // owns the single outer marker pair.
@@ -5152,8 +5152,8 @@ fn compile_tool_grammar_with_registration(
     //     the open marker to reconstruct the chat-template emission
     //     shape — except for the FIRST call, where the splitter has
     //     already consumed the open marker (awaiting_trigger gate).
-    let combined_gbnf = if deepseek_multi {
-        combine_deepseek4_function_grammars(fn_gbnfs, auto_lazy, parallel)
+    let combined_gbnf = if let Some(encoding) = deepseek_multi {
+        combine_deepseek4_function_grammars(encoding, fn_gbnfs, auto_lazy, parallel)
     } else if fn_gbnfs.len() == 1 {
         Ok(fn_gbnfs.into_iter().next().unwrap())
     } else {
@@ -5192,6 +5192,14 @@ fn compile_tool_grammar_for_request(
     registration: Option<&registry::ModelRegistration>,
     has_output_constraint: bool,
 ) -> std::result::Result<Option<grammar::Grammar>, Response> {
+    // A client may address a loaded engine via an alias. A V4.1 id must
+    // never select a 0731 prompt, even when tool grammar is suppressed.
+    if registration.is_some_and(|r| r.family == "deepseek4") && registry::DEEPSEEK41.matches(&req.model) {
+        return Err(ApiError::invalid_request(
+            "DeepSeek-V4.1 requests require a deepseek41 model, not a 0731 engine",
+            Some("model".into()),
+        ).into_response());
+    }
     if has_output_constraint && matches!(tool_choice, super::schema::ToolChoiceValue::Auto) {
         return Ok(None);
     }
@@ -6828,8 +6836,9 @@ fn combine_function_grammars(
 
 /// Combine multiple DeepSeek invoke grammars under one official DSML outer
 /// block. Unlike Gemma/Qwen, DeepSeek represents parallel calls as sibling
-/// `<invoke>` elements inside a single `<tool_calls>` marker pair.
+/// `<invoke>` elements inside a single variant-specific marker pair.
 fn combine_deepseek4_function_grammars(
+    encoding: crate::serve::deepseek_encoding::DeepseekEncoding,
     gbnfs: Vec<String>,
     auto_lazy: bool,
     parallel: bool,
@@ -6843,10 +6852,11 @@ fn combine_deepseek4_function_grammars(
         .collect::<Vec<_>>()
         .join(" | ");
     let mut combined = format!("dsml-alt ::= {alternatives}\n");
+    let tags = encoding.tags();
     let open = if auto_lazy {
         String::new()
     } else {
-        r#""<｜DSML｜tool_calls>" "#.to_string()
+        format!("\"{}\" ", tags.calls_open)
     };
     let invokes = if parallel {
         r#"dsml-alt ( "\n" dsml-alt )*"#
@@ -6854,7 +6864,7 @@ fn combine_deepseek4_function_grammars(
         "dsml-alt"
     };
     combined.push_str(&format!(
-        "root ::= {open}\"\\n\" {invokes} \"\\n\" \"</｜DSML｜tool_calls>\"\n"
+        "root ::= {open}\"\\n\" {invokes} \"\\n\" \"{}\"\n", tags.calls_close
     ));
 
     for (index, gbnf) in gbnfs.iter().enumerate() {

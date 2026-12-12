@@ -56,6 +56,8 @@ mod dsml_string;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::serve::deepseek_encoding::DeepseekEncoding;
+
 /// Boundary markers + optional preamble string for a single model family.
 ///
 /// ~15-30 LOC per model per ADR-005 Decision #21's target. Co-located with
@@ -125,9 +127,35 @@ impl ModelRegistration {
     /// Case-insensitive substring scan over `id_substrings`.
     pub fn matches(&self, model_id: &str) -> bool {
         let lower = model_id.to_ascii_lowercase();
+        // The 0731 needles are prefixes of the 1017 ids. Fail closed even
+        // if a caller checks the 0731 registration directly or out of order.
+        if matches!(self.family, "deepseek4" | "deepseek41") {
+            // A context suffix such as "DeepSeek-V4-128K" is not V4.1.
+            let is_v41 = DEEPSEEK41.id_substrings.iter().any(|needle| {
+                if !needle.ends_with("-1") && !needle.ends_with("_1") && !needle.ends_with(" 1") {
+                    return lower.contains(*needle);
+                }
+                lower.match_indices(*needle).any(|(start, matched)| {
+                    !lower
+                        .as_bytes()
+                        .get(start + matched.len())
+                        .is_some_and(u8::is_ascii_digit)
+                })
+            });
+            if self.family == "deepseek41" {
+                return is_v41;
+            }
+            if is_v41 {
+                return false;
+            }
+        }
         self.id_substrings
             .iter()
             .any(|s| lower.contains(&s.to_ascii_lowercase()))
+    }
+
+    pub(super) fn deepseek_encoding(&self) -> Option<DeepseekEncoding> {
+        DeepseekEncoding::for_architecture(self.family)
     }
 
     /// Returns `true` if this registration has a usable reasoning span.
@@ -189,15 +217,15 @@ impl ModelRegistration {
             if self.family != "qwen3vl" {
                 validate_native_tool_schema_compat(&variant, "")?;
             }
-            let grammar = match self.family {
-                "gemma4" => gemma4_tool_call_gbnf(fn_name, &variant, shape)
+            let grammar = match (self.family, self.deepseek_encoding()) {
+                ("gemma4", _) => gemma4_tool_call_gbnf(fn_name, &variant, shape)
                     .map_err(|error| error.to_string())?,
-                "qwen35" => qwen35_tool_call_gbnf(fn_name, &variant, shape)
+                ("qwen35", _) => qwen35_tool_call_gbnf(fn_name, &variant, shape)
                     .map_err(|error| error.to_string())?,
-                "qwen3vl" => qwen3vl_tool_call_gbnf(fn_name, &variant, shape)?,
-                "deepseek4" => deepseek4_tool_call_gbnf(fn_name, &variant, shape)
+                ("qwen3vl", _) => qwen3vl_tool_call_gbnf(fn_name, &variant, shape)?,
+                (_, Some(encoding)) => deepseek4_tool_call_gbnf(encoding, fn_name, &variant, shape)
                     .map_err(|error| error.to_string())?,
-                other => {
+                (other, None) => {
                     return Err(format!(
                         "tool_call_gbnf: no per-model grammar emitter for family '{}'",
                         other
@@ -227,7 +255,7 @@ impl ModelRegistration {
             "gemma4" => "",
             "qwen35" => "\n",
             "qwen3vl" => "\n",
-            "deepseek4" => "\n",
+            "deepseek4" | "deepseek41" => "\n",
             _ => "",
         }
     }
@@ -265,7 +293,7 @@ impl ModelRegistration {
             // DeepSeek puts multiple invokes inside one outer block. The
             // dedicated emitter carries that repetition; multi-function
             // combination uses a newline between body alternatives.
-            "deepseek4" => "\n",
+            "deepseek4" | "deepseek41" => "\n",
             _ => "",
         }
     }
@@ -457,6 +485,21 @@ pub const QWEN3VL: ModelRegistration = ModelRegistration {
     tool_preamble: None,
 };
 
+/// DeepSeek-V4.1-Flash-1017 emits spaced DSML, including the outer `calls` tag.
+pub const DEEPSEEK41: ModelRegistration = ModelRegistration {
+    family: "deepseek41",
+    id_substrings: &[
+        "deepseek-v4.1", "deepseek v4.1", "deepseek_v4.1", "deepseek4.1", "deepseekv4.1",
+        "deepseek-v41", "deepseek v41", "deepseek_v41", "deepseek41", "deepseekv41",
+        "deepseek-v4-1", "deepseek_v4_1", "deepseek v4 1", "deepseek4_1",
+    ],
+    reasoning_open: Some(crate::core::deepseek_v41_encoding::THINK_START),
+    reasoning_close: Some(crate::core::deepseek_v41_encoding::THINK_END),
+    tool_open: Some(DeepseekEncoding::V41Flash1017.tags().calls_open),
+    tool_close: Some(DeepseekEncoding::V41Flash1017.tags().calls_close),
+    tool_preamble: None,
+};
+
 /// DeepSeek-V4-Flash-0731. Tool calls use one outer DSML block containing
 /// one or more invoke elements; the body parser therefore returns a vector
 /// rather than assuming one marker pair equals one function call.
@@ -465,15 +508,14 @@ pub const DEEPSEEK4: ModelRegistration = ModelRegistration {
     id_substrings: &["deepseek-v4", "deepseek v4", "deepseek4", "deepseek_v4"],
     reasoning_open: Some("<think>"),
     reasoning_close: Some("</think>"),
-    tool_open: Some("<｜DSML｜tool_calls>"),
-    tool_close: Some("</｜DSML｜tool_calls>"),
+    tool_open: Some(DeepseekEncoding::V4Flash0731.tags().calls_open),
+    tool_close: Some(DeepseekEncoding::V4Flash0731.tags().calls_close),
     tool_preamble: None,
 };
 
-/// All built-in registrations in priority order. Later entries override
-/// earlier ones when substrings overlap — but day-one substrings are
-/// disjoint.
-pub const BUILTIN_REGISTRATIONS: &[ModelRegistration] = &[GEMMA4, QWEN3VL, QWEN35, DEEPSEEK4];
+/// First match wins. Match the specific V4.1 spelling before the V4 prefix.
+pub const BUILTIN_REGISTRATIONS: &[ModelRegistration] =
+    &[GEMMA4, QWEN3VL, QWEN35, DEEPSEEK41, DEEPSEEK4];
 
 // ---------------------------------------------------------------------------
 // Registry (process-global)
@@ -1360,12 +1402,19 @@ const ALL_FAMILY_LEAK_MARKERS: &[&str] = &[
     "<tool_call>",
     "</tool_call>",
     // DeepSeek-V4 DSML tool block + inner records
-    "<｜DSML｜tool_calls>",
-    "</｜DSML｜tool_calls>",
-    "<｜DSML｜invoke",
-    "</｜DSML｜invoke>",
-    "<｜DSML｜parameter",
-    "</｜DSML｜parameter>",
+    DeepseekEncoding::V4Flash0731.tags().calls_open,
+    DeepseekEncoding::V4Flash0731.tags().calls_close,
+    DeepseekEncoding::V4Flash0731.tags().invoke_prefix,
+    DeepseekEncoding::V4Flash0731.tags().invoke_close,
+    DeepseekEncoding::V4Flash0731.tags().parameter_prefix,
+    DeepseekEncoding::V4Flash0731.tags().parameter_close,
+    DeepseekEncoding::V41Flash1017.tags().calls_open,
+    DeepseekEncoding::V41Flash1017.tags().calls_close,
+    DeepseekEncoding::V41Flash1017.tags().invoke_prefix,
+    DeepseekEncoding::V41Flash1017.tags().invoke_close,
+    DeepseekEncoding::V41Flash1017.tags().parameter_prefix,
+    DeepseekEncoding::V41Flash1017.tags().parameter_close,
+    crate::core::deepseek_v41_encoding::SYSTEM,
 ];
 
 /// Scrub all registered family special-token markers from `body` so they
@@ -1472,6 +1521,21 @@ pub fn parse_tool_call_bodies_with_wire_kinds(
                     })
                     .collect()
             }),
+        "deepseek41" => {
+            let calls = crate::core::deepseek_v41_encoding::parse_tool_calls_body(body).ok()?;
+            if calls.is_empty() {
+                return None;
+            }
+            calls.into_iter().map(|call| {
+                // The OpenAI surface does not support namespaces. Never
+                // silently dispatch a qualified call as its bare name.
+                (call.namespace.is_none() && is_valid_tool_name(&call.function.name))
+                    .then_some(ParsedToolCall {
+                        name: call.function.name,
+                        arguments_json: call.function.arguments,
+                    })
+            }).collect()
+        }
         _ => None,
     }
 }
@@ -3394,6 +3458,7 @@ fn qwen35_tool_call_gbnf(
 }
 
 fn deepseek4_value_variants(
+    encoding: DeepseekEncoding,
     fn_name: &str,
     path: &str,
     schema: &serde_json::Value,
@@ -3408,13 +3473,14 @@ fn deepseek4_value_variants(
     };
     let Some(object) = schema.as_object() else {
         return Ok(vec![(true, "dsml-string-val".into()), (false,
-            nested_value_rule(fn_name, path, schema, rules, rule_counter, 1, NestedSurface::DeepSeek)?)]);
+            nested_value_rule(fn_name, path, schema, rules, rule_counter, 1, NestedSurface::DeepSeek(encoding))?)]);
     };
     for keyword in ["anyOf", "oneOf"] {
         if let Some(branches) = object.get(keyword).and_then(serde_json::Value::as_array) {
             let mut variants = Vec::new();
             for (index, branch) in branches.iter().enumerate() {
                 variants.extend(deepseek4_value_variants(
+                    encoding,
                     fn_name,
                     &format!("{path}/{keyword}/{index}"),
                     branch,
@@ -3436,7 +3502,7 @@ fn deepseek4_value_variants(
         for value in values {
             match value {
                 serde_json::Value::String(value) => {
-                    if value.contains(dsml_string::CLOSE) {
+                    if value.contains(encoding.tags().parameter_close) {
                         return Err(unsupported("DeepSeek literal contains reserved parameter close delimiter".into()));
                     }
                     string_values.push(gbnf_literal(value));
@@ -3453,7 +3519,7 @@ fn deepseek4_value_variants(
                             feature: format!("enum serialize: {error}"),
                         }
                     })?;
-                    if serialized.contains(dsml_string::CLOSE) {
+                    if serialized.contains(encoding.tags().parameter_close) {
                         return Err(unsupported("DeepSeek JSON literal contains reserved parameter close delimiter".into()));
                     }
                     json_values.push(gbnf_literal(&serialized));
@@ -3474,7 +3540,7 @@ fn deepseek4_value_variants(
             let body = compile_string_assertion(fn_name, path, object,
                 crate::serve::api::grammar::regex_gbnf::Surface::DeepSeekRawString)?
                 .ok_or_else(|| unsupported("DeepSeek pattern/format has no compiled body".into()))?;
-            if !dsml_string::alphabet_excludes_close(&body) {
+            if !dsml_string::alphabet_excludes_close(&body, encoding) {
                 return Err(unsupported("DeepSeek pattern/format alphabet cannot exclude parameter delimiter; unsupported".into()));
             }
             return Ok(vec![(true, body)]);
@@ -3487,20 +3553,19 @@ fn deepseek4_value_variants(
         let value = if min == 0 && max.is_none() {
             "dsml-string-val".to_string()
         } else {
-            *rule_counter = rule_counter.checked_add(1)
-                .ok_or_else(|| unsupported("DeepSeek string rule counter overflow".into()))?;
-            dsml_string::emit(rules, &format!("dsml-bounded-{rule_counter}"), min, max)
+            dsml_string::emit(rules, encoding, min, max)
                 .map_err(unsupported)?
         };
         return Ok(vec![(true, value)]);
     }
-    Ok(vec![(false, nested_value_rule(fn_name, path, schema, rules, rule_counter, 1, NestedSurface::DeepSeek)?)])
+    Ok(vec![(false, nested_value_rule(fn_name, path, schema, rules, rule_counter, 1, NestedSurface::DeepSeek(encoding))?)])
 }
 
 /// Emit DeepSeek-V4's native DSML tool-call syntax. The outer marker pair
 /// contains one or more invoke elements; parameter names are restricted to
 /// the declared schema and non-string values are constrained to valid JSON.
 fn deepseek4_tool_call_gbnf(
+    encoding: DeepseekEncoding,
     fn_name: &str,
     params_schema: &serde_json::Value,
     shape: GrammarShape,
@@ -3544,12 +3609,12 @@ fn deepseek4_tool_call_gbnf(
             r#"qwen35-json-str | qwen35-num-val | qwen35-bool-val | qwen35-null-val | qwen35-json-obj | qwen35-json-arr"#.into(),
         ),
     ];
-    let safe_string = dsml_string::emit(&mut rules, "dsml-safe", 0, None)
+    let safe_string = dsml_string::emit(&mut rules, encoding, 0, None)
         .map_err(|feature| EmitterError::UnsupportedSchemaFeature {
             fn_name: fn_name.to_string(), param_path: "/".to_string(), feature,
         })?;
     rules.push(("dsml-string-val".into(), safe_string));
-    let safe_json = dsml_string::emit_json(&mut rules, "dsml-json-safe", 0, None)
+    let safe_json = dsml_string::emit_json(&mut rules, encoding, 0, None)
         .map_err(|feature| EmitterError::UnsupportedSchemaFeature { fn_name:fn_name.into(), param_path:"/".into(), feature })?;
     let json_string = format!("{} {} {}", gbnf_literal("\""), safe_json, gbnf_literal("\""));
     rules.iter_mut().find(|(name, _)| name == "qwen35-json-str").unwrap().1 = json_string;
@@ -3557,7 +3622,8 @@ fn deepseek4_tool_call_gbnf(
 
 
     let newline = gbnf_literal("\n");
-    let parameter_close = gbnf_literal("</｜DSML｜parameter>");
+    let tags = encoding.tags();
+    let parameter_close = gbnf_literal(tags.parameter_close);
     let required_set: std::collections::HashSet<String> = params_schema
         .as_object()
         .and_then(|object| object.get("required"))
@@ -3590,6 +3656,7 @@ fn deepseek4_tool_call_gbnf(
         for key in keys {
             let schema = &properties[key];
             let variants = deepseek4_value_variants(
+                encoding,
                 fn_name,
                 &format!("/{key}"),
                 schema,
@@ -3601,8 +3668,8 @@ fn deepseek4_tool_call_gbnf(
                 .into_iter()
                 .map(|(is_string, value_rule)| {
                     let open = gbnf_literal(&format!(
-                        "<｜DSML｜parameter name=\"{}\" string=\"{}\">",
-                        key, is_string
+                        "{} name=\"{}\" string=\"{}\">",
+                        tags.parameter_prefix, key, is_string
                     ));
                     format!("{} {} {} {}", open, value_rule, parameter_close, newline)
                 })
@@ -3647,8 +3714,8 @@ fn deepseek4_tool_call_gbnf(
             }
         };
 
-    let invoke_open = gbnf_literal(&format!("<｜DSML｜invoke name=\"{}\">", fn_name));
-    let invoke_close = gbnf_literal("</｜DSML｜invoke>");
+    let invoke_open = gbnf_literal(&format!("{} name=\"{}\">", tags.invoke_prefix, fn_name));
+    let invoke_close = gbnf_literal(tags.invoke_close);
     let invoke = if let Some(parameters) = parameter_sequence {
         format!(
             "{} {} {} {}",
@@ -3661,8 +3728,8 @@ fn deepseek4_tool_call_gbnf(
     };
     rules.push(("dsml-invoke".into(), invoke));
 
-    let open = gbnf_literal("<｜DSML｜tool_calls>");
-    let close = gbnf_literal("</｜DSML｜tool_calls>");
+    let open = gbnf_literal(tags.calls_open);
+    let close = gbnf_literal(tags.calls_close);
     let full_body = match shape {
         GrammarShape::SingleBody => "dsml-invoke".to_string(),
         GrammarShape::OneOrMoreCalls { parallel } => {
@@ -4049,7 +4116,7 @@ fn bounded_array_body(
 /// json_schema.rs's deferred-feature list.
 ///
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NestedSurface { Qwen, DeepSeek }
+enum NestedSurface { Qwen, DeepSeek(DeepseekEncoding) }
 
 fn qwen35_nested_value_rule(
     fn_name: &str, path: &str, schema: &serde_json::Value,
@@ -4138,7 +4205,7 @@ fn nested_value_rule(
     // enum → literal alternation of every JSON-serialized value (compact
     // tojson form; strings keep their JSON quotes).
     let constant;
-    let choices = if surface == NestedSurface::DeepSeek && obj.contains_key("const") {
+    let choices = if matches!(surface, NestedSurface::DeepSeek(_)) && obj.contains_key("const") {
         constant = vec![obj["const"].clone()];
         Some(&constant)
     } else { obj.get("enum").and_then(serde_json::Value::as_array) };
@@ -4154,7 +4221,7 @@ fn nested_value_rule(
                     param_path: path.to_string(),
                     feature: format!("enum serialize: {}", e),
                 })?;
-            if surface == NestedSurface::DeepSeek && text.contains(dsml_string::CLOSE) {
+            if matches!(surface, NestedSurface::DeepSeek(kind) if text.contains(kind.tags().parameter_close)) {
                 return Err(EmitterError::UnsupportedSchemaFeature {
                     fn_name: fn_name.into(), param_path: path.into(),
                     feature: "DeepSeek nested literal contains reserved parameter close delimiter".into(),
@@ -4194,13 +4261,13 @@ fn nested_value_rule(
         }
         Some(serde_json::Value::String(t)) => match t.as_str() {
             "string" => {
-                if surface == NestedSurface::DeepSeek {
+                if let NestedSurface::DeepSeek(encoding) = surface {
                     if obj.contains_key("pattern") || obj.contains_key("format") {
                         let body = compile_string_assertion(fn_name, path, obj,
                             crate::serve::api::grammar::regex_gbnf::Surface::QwenJsonString)?
                             .ok_or_else(|| EmitterError::UnsupportedSchemaFeature {
                                 fn_name:fn_name.into(), param_path:path.into(), feature:"DeepSeek pattern/format has no compiled body".into() })?;
-                        if !dsml_string::alphabet_excludes_close(&body) {
+                        if !dsml_string::alphabet_excludes_close(&body, encoding) {
                             return Err(EmitterError::UnsupportedSchemaFeature {
                                 fn_name:fn_name.into(), param_path:path.into(), feature:"DeepSeek nested pattern/format alphabet cannot exclude parameter delimiter".into(),
                             });
@@ -4209,10 +4276,7 @@ fn nested_value_rule(
                     }
                     let bound = |key: &str| obj.get(key).map(|n| n.as_u64().ok_or_else(||
                         EmitterError::UnsupportedSchemaFeature { fn_name:fn_name.into(), param_path:path.into(), feature:format!("invalid {key}") })).transpose();
-                    *rule_counter = rule_counter.checked_add(1).ok_or_else(|| EmitterError::UnsupportedSchemaFeature {
-                        fn_name:fn_name.into(), param_path:path.into(), feature:"DeepSeek rule counter overflow".into(),
-                    })?;
-                    let body = dsml_string::emit_json(rules, &format!("dsml-json-bounded-{rule_counter}"),
+                    let body = dsml_string::emit_json(rules, encoding,
                         bound("minLength")?.unwrap_or(0), bound("maxLength")?)
                         .map_err(|feature| EmitterError::UnsupportedSchemaFeature { fn_name:fn_name.into(), param_path:path.into(), feature })?;
                     return Ok(format!("{} {} {}", gbnf_literal("\""), body, gbnf_literal("\"")));
@@ -4329,7 +4393,7 @@ fn qwen35_nested_object(
     let mut sorted_keys: Vec<&String> = props.keys().collect();
     sorted_keys.sort();
     for key in sorted_keys {
-        if surface == NestedSurface::DeepSeek && key.contains(dsml_string::CLOSE) {
+        if matches!(surface, NestedSurface::DeepSeek(kind) if key.contains(kind.tags().parameter_close)) {
             return Err(EmitterError::UnsupportedSchemaFeature {
                 fn_name:fn_name.into(), param_path:path.into(), feature:"DeepSeek property name contains reserved close delimiter".into(),
             });
@@ -4367,10 +4431,10 @@ fn qwen35_nested_object(
         let names = props.keys().cloned().collect::<Vec<_>>();
         let key_body = crate::serve::api::grammar::json_schema::json_string_excluding_gbnf_with_raw_lt_policy(
             &names,
-            if surface == NestedSurface::DeepSeek { "dsml-json-key-char" } else { "qwen35-json-char" },
+            if matches!(surface, NestedSurface::DeepSeek(_)) { "dsml-json-key-char" } else { "qwen35-json-char" },
             true,
             true,
-            surface == NestedSurface::DeepSeek,
+            matches!(surface, NestedSurface::DeepSeek(_)),
         )
         .map_err(|feature| EmitterError::UnsupportedSchemaFeature {
             fn_name: fn_name.to_string(),
@@ -4601,6 +4665,27 @@ mod tests {
             assert_eq!(find_for_architecture(arch).unwrap().family, "qwen3vl");
         }
         assert!(find_for_architecture("llama").is_none());
+    }
+
+    #[test]
+    fn deepseek41_ids_never_match_0731_or_leak_either_dsml_surface() {
+        for id in [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "DeepSeek V4.1 Flash",
+            "deepseek41", "deepseek_v41", "DeepseekV41ForCausalLM", "deepseek4.1",
+        ] {
+            assert_eq!(find_for(id), Some(DEEPSEEK41), "{id}");
+            assert!(!DEEPSEEK4.matches(id), "{id}");
+        }
+        assert_eq!(find_for_architecture("deepseek41"), Some(DEEPSEEK41));
+        assert_eq!(find_for("DeepSeek-V4-Flash-0731"), Some(DEEPSEEK4));
+        assert!(!DEEPSEEK41.matches("DeepSeek-V4-Flash-0731"));
+        for markers in [
+            "<｜DSML｜tool_calls><｜DSML｜invoke<｜DSML｜parameter</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+            "<｜System｜><｜DSML｜ calls><｜DSML｜ invoke<｜DSML｜ parameter</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            assert_eq!(scrub_special_tokens(&format!("before{markers}after")), "beforeafter");
+        }
     }
 
     // ---- ADR-005 iter-230 B — forced-open seeding (AC-B1/AC-B2) ----
@@ -5804,8 +5889,9 @@ mod tests {
                 "arguments": payload
             }))
             .expect("serialize Qwen3-VL fixture"),
-            "deepseek4" => {
-                let mut output = format!("<｜DSML｜invoke name=\"{fn_name}\">\n");
+            "deepseek4" | "deepseek41" => {
+                let gap = if registration.family == "deepseek41" { " " } else { "" };
+                let mut output = format!("<｜DSML｜{gap}invoke name=\"{fn_name}\">\n");
                 for (key, value) in object {
                     let (is_string, body) = match value.as_str() {
                         Some(value) => (true, value.to_string()),
@@ -5815,10 +5901,10 @@ mod tests {
                         ),
                     };
                     output.push_str(&format!(
-                        "<｜DSML｜parameter name=\"{key}\" string=\"{is_string}\">{body}</｜DSML｜parameter>\n"
+                        "<｜DSML｜{gap}parameter name=\"{key}\" string=\"{is_string}\">{body}</｜DSML｜{gap}parameter>\n"
                     ));
                 }
-                output.push_str("</｜DSML｜invoke>");
+                output.push_str(&format!("</｜DSML｜{gap}invoke>"));
                 output
             }
             family => panic!("unexpected fixture family {family}"),
@@ -5832,7 +5918,7 @@ mod tests {
         rejected_json: &[&str],
     ) {
         let schema: serde_json::Value = serde_json::from_str(schema_json).expect("schema fixture");
-        for registration in [&GEMMA4, &QWEN35, &QWEN3VL, &DEEPSEEK4] {
+        for registration in [&GEMMA4, &QWEN35, &QWEN3VL, &DEEPSEEK4, &DEEPSEEK41] {
             let grammar = registration
                 .tool_call_gbnf(fn_name, &schema, GrammarShape::SingleBody)
                 .unwrap_or_else(|error| panic!("{} schema compile: {error}", registration.family));
@@ -5957,7 +6043,7 @@ mod tests {
 
     #[test]
     fn native_tool_wires_reject_property_count_and_tuple_assertions_instead_of_widening() {
-        for registration in [&GEMMA4, &QWEN35, &DEEPSEEK4] {
+        for registration in [&GEMMA4, &QWEN35, &DEEPSEEK4, &DEEPSEEK41] {
             for schema in [
                 serde_json::json!({"type":"object","minProperties":1}),
                 serde_json::json!({"type":"array","prefixItems":[{"type":"string"}]}),
@@ -8713,8 +8799,15 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) fn dsml_string_for_test(rules:&mut Vec<(String,String)>,min:u64,max:Option<u64>,json:bool)->Result<String,String>{
-    if json {dsml_string::emit_json(rules,"control",min,max)}else{dsml_string::emit(rules,"control",min,max)}
+pub(super) fn dsml_string_for_test(
+    rules: &mut Vec<(String, String)>, min: u64, max: Option<u64>, json: bool,
+    encoding: DeepseekEncoding,
+) -> Result<String, String> {
+    if json {
+        dsml_string::emit_json(rules, encoding, min, max)
+    } else {
+        dsml_string::emit(rules, encoding, min, max)
+    }
 }
 #[cfg(test)]
 pub(super) fn gbnf_literal_for_test(value:&str)->String{gbnf_literal(value)}

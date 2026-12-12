@@ -4,63 +4,77 @@
 use super::parser::{parse, Grammar, GretType};
 use super::sampler::GrammarCandidate;
 use super::sampler::Pos;
-const CLOSE: &[u32] = &[
-    '<' as u32,
-    '/' as u32,
-    '｜' as u32,
-    'D' as u32,
-    'S' as u32,
-    'M' as u32,
-    'L' as u32,
-    '｜' as u32,
-    'p' as u32,
-    'a' as u32,
-    'r' as u32,
-    'a' as u32,
-    'm' as u32,
-    'e' as u32,
-    't' as u32,
-    'e' as u32,
-    'r' as u32,
-    '>' as u32,
-];
+use crate::serve::deepseek_encoding::DeepseekEncoding;
+
+const RAW_41_NAME: &str = "hf2q_dsml_41_data_raw";
+const JSON_41_NAME: &str = "hf2q_dsml_41_json_raw";
 pub(crate) const RAW_NAME: &str = "hf2q_dsml_data_raw";
 pub(crate) const JSON_NAME: &str = "hf2q_dsml_json_raw";
 pub(crate) const END_NAME: &str = "hf2q_dsml_raw_end";
 pub(crate) const END_BODY: &str = "\"\"";
 pub(crate) const RAW_BODY: &str = ".";
 pub(crate) const JSON_BODY: &str = r#"[^"\\\x00-\x1F]"#;
+
+pub(crate) fn data_rules(encoding: DeepseekEncoding) -> (&'static str, &'static str) {
+    match encoding {
+        DeepseekEncoding::V4Flash0731 => (RAW_NAME, JSON_NAME),
+        DeepseekEncoding::V41Flash1017 => (RAW_41_NAME, JSON_41_NAME),
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Guard {
     rules: Vec<u8>,
+    encoding: Option<DeepseekEncoding>,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct Scan {
+    encoding: Option<DeepseekEncoding>,
     prefix: u8,
     escaped: bool,
 }
 impl Scan {
     pub(super) fn advance(self, ch: u32) -> Self {
         Self {
-            prefix: Guard::advance(self.prefix, ch).0,
+            encoding: self.encoding,
+            prefix: self.next_prefix(ch).0,
             escaped: ch == u32::from('\\') && !self.escaped,
         }
     }
     pub(super) fn through(self, chars: &[u32]) -> Self {
         chars.iter().fold(self, |s, &ch| s.advance(ch))
     }
+
+    // Prefix is a byte boundary in the selected marker. Its only '<' is
+    // initial, so a mismatch can restart only at that scalar.
+    fn next_prefix(self, ch: u32) -> (u8, bool) {
+        let Some(encoding) = self.encoding else { return (0, false) };
+        if self.prefix == 0 {
+            return (u8::from(ch == u32::from('<')), false);
+        }
+        let close = encoding.tags().parameter_close;
+        let expected = close[self.prefix as usize..].chars().next().unwrap();
+        if ch != u32::from(expected) {
+            return (u8::from(ch == u32::from('<')), false);
+        }
+        let next = self.prefix as usize + expected.len_utf8();
+        if next == close.len() { (0, true) } else { (next as u8, false) }
+    }
 }
-fn kind(name: &str) -> Result<Option<&'static str>, ()> {
+fn kind(name: &str, encoding: &mut Option<DeepseekEncoding>) -> Result<Option<&'static str>, ()> {
     let mut local = name;
     loop {
         if local == END_NAME {
             return Ok(Some(END_BODY));
         }
-        if local == RAW_NAME {
-            return Ok(Some(RAW_BODY));
-        }
-        if local == JSON_NAME {
-            return Ok(Some(JSON_BODY));
+        for variant in [DeepseekEncoding::V4Flash0731, DeepseekEncoding::V41Flash1017] {
+            let (raw, json) = data_rules(variant);
+            if local == raw || local == json {
+                if encoding.replace(variant).is_some_and(|prior| prior != variant) {
+                    return Err(());
+                }
+                return Ok(Some(if local == raw { RAW_BODY } else { JSON_BODY }));
+            }
         }
         let rest = local
             .strip_prefix("fn-")
@@ -80,6 +94,8 @@ fn kind(name: &str) -> Result<Option<&'static str>, ()> {
     if name.ends_with("-hf2q_dsml_raw_end")
         || name.ends_with("-hf2q_dsml_data_raw")
         || name.ends_with("-hf2q_dsml_json_raw")
+        || name.ends_with("-hf2q_dsml_41_data_raw")
+        || name.ends_with("-hf2q_dsml_41_json_raw")
     {
         Err(())
     } else {
@@ -92,8 +108,9 @@ impl Guard {
     /// collision is a refused runtime, never a differently guarded language.
     pub(super) fn from_grammar(grammar: &Grammar) -> Result<Option<Self>, ()> {
         let mut rules = Vec::new();
+        let mut encoding = None;
         for (name, &id) in &grammar.symbol_ids {
-            if let Some(body) = kind(name)? {
+            if let Some(body) = kind(name, &mut encoding)? {
                 let expected = parse(&format!("root ::= {body}\n")).map_err(|_| ())?;
                 let root = expected.rule_id("root").ok_or(())?;
                 if grammar.rules.get(id as usize) != expected.rules.get(root as usize) {
@@ -128,11 +145,14 @@ impl Guard {
         {
             return Err(());
         }
-        Ok((!rules.is_empty()).then_some(Self { rules }))
+        Ok((!rules.is_empty()).then_some(Self { rules, encoding }))
+    }
+    pub(super) fn initial_scan(&self) -> Scan {
+        Scan { encoding: self.encoding, ..Scan::default() }
     }
     pub(super) fn allows(&self, _grammar: &Grammar, pos: Pos, ch: u32, scan: Scan) -> bool {
         let kind = self.rules.get(pos.rule_id as usize).copied().unwrap_or(0);
-        if kind != 0 && Self::advance(scan.prefix, ch).1 {
+        if kind != 0 && scan.next_prefix(ch).1 {
             return false;
         }
         if kind == 1 && scan.escaped && ch < 0x20 {
@@ -144,20 +164,6 @@ impl Guard {
     /// Literal enum/const branches never traverse it, even in mixed grammars.
     pub(super) fn allows_rule(&self, rule: u32, scan: Scan) -> bool {
         self.rules.get(rule as usize).copied() != Some(3) || !scan.escaped
-    }
-    /// Marker has a unique '<', so mismatch can only restart at that scalar.
-    pub(super) fn advance(prefix: u8, ch: u32) -> (u8, bool) {
-        let n = prefix as usize;
-        if CLOSE.get(n) == Some(&ch) {
-            let next = n + 1;
-            if next == CLOSE.len() {
-                (0, true)
-            } else {
-                (next as u8, false)
-            }
-        } else {
-            (u8::from(ch == CLOSE[0]), false)
-        }
     }
     /// One O(total candidate scalars) pass, no per-branch escape counters.
     pub(super) fn scans(

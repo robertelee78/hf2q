@@ -317,7 +317,7 @@ pub(super) fn reasoning_channel_for(
 ) -> ReasoningChannel {
     match registration.map(|registration| registration.family) {
         Some("qwen35") if template_supports_thinking => ReasoningChannel::QwenBudget,
-        Some("deepseek4") => ReasoningChannel::DeepSeekTier,
+        Some("deepseek4" | "deepseek41") => ReasoningChannel::DeepSeekTier,
         _ => ReasoningChannel::None,
     }
 }

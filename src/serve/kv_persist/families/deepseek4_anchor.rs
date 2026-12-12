@@ -252,6 +252,10 @@ impl Deepseek4DiskPersistor {
         quant_label: Option<&str>,
         budget_bytes: u64,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            matches!(cfg.variant, crate::inference::models::deepseek4::Deepseek4Variant::V4Flash0731),
+            "DeepSeek-V4.1 cannot read or write 0731 recovery anchors"
+        );
         let model_dir = cache_dir.join(format!("ds4-{}", model_fingerprint_hex(cfg, quant_label)));
         fs::create_dir_all(&model_dir).with_context(|| {
             format!(

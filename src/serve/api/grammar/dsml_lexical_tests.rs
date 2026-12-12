@@ -1,10 +1,16 @@
 //! Actual emitted grammar, acceptance and collective-mask controls; no device.
 use super::{dsml_lexical::*, mask::mask_invalid_tokens, parser::parse, sampler::GrammarRuntime};
 use crate::serve::api::registry;
+use crate::serve::deepseek_encoding::DeepseekEncoding;
 const CLOSE_TEXT: &str = "</｜DSML｜parameter>";
 fn source(min: u64, max: Option<u64>, json: bool, structural: bool) -> String {
+    source_for(DeepseekEncoding::V4Flash0731, min, max, json, structural)
+}
+fn source_for(
+    kind: DeepseekEncoding, min: u64, max: Option<u64>, json: bool, structural: bool,
+) -> String {
     let mut rules = Vec::new();
-    let body = registry::dsml_string_for_test(&mut rules, min, max, json).unwrap();
+    let body = registry::dsml_string_for_test(&mut rules, min, max, json, kind).unwrap();
     let root = if json {
         format!("\"\\\"\" {body} \"\\\"\"")
     } else {
@@ -13,7 +19,7 @@ fn source(min: u64, max: Option<u64>, json: bool, structural: bool) -> String {
     let suffix = if structural {
         format!(
             " {} \"END\"",
-            super::super::registry::gbnf_literal_for_test(CLOSE_TEXT)
+            super::super::registry::gbnf_literal_for_test(kind.tags().parameter_close)
         )
     } else {
         String::new()
@@ -267,4 +273,40 @@ fn dsml_compact_reserved_rule_collision_refuses_no_guard_default() {
     assert!(plain.dsml_guard.is_none());
     assert!(plain.accept_bytes(CLOSE_TEXT.as_bytes()));
     assert!(plain.is_accepted());
+}
+
+#[test]
+fn deepseek41_guard_tracks_only_its_own_close_through_lazy_activation_and_masking() {
+    let spaced = "</｜DSML｜ parameter>";
+    for (kind, close, other) in [
+        (DeepseekEncoding::V41Flash1017, spaced, CLOSE_TEXT),
+        (DeepseekEncoding::V4Flash0731, CLOSE_TEXT, spaced),
+    ] {
+        for json in [false, true] {
+            let src = source_for(kind, 0, Some(256), json, !json);
+            let value = |data: &str| if json {
+                format!("\"{data}\"")
+            } else {
+                format!("{data}{close}END")
+            };
+            assert!(accepts(&src, &value(other)));
+            assert!(!accepts(&src, &value(&format!("x{close}y"))));
+            let mut rt = runtime(&src);
+            rt.set_awaiting_trigger(true);
+            rt.trigger();
+            let prefix = if json { "\"" } else { "" };
+            let text = format!("{prefix}x{}", close.trim_end_matches('>'));
+            for &byte in text.as_bytes() {
+                assert!(rt.accept_token(0, &[byte]));
+            }
+            // A duplicate splitter trigger cannot forget a partial close.
+            rt.trigger();
+            let candidates = [b">y".to_vec(), b"xy".to_vec()];
+            let mut logits = [1.0, 1.0];
+            mask_invalid_tokens(&rt, &candidates, &mut logits);
+            assert!(!logits[0].is_finite());
+            assert!(logits[1].is_finite());
+            assert!(!rt.accept_token(0, b">y"));
+        }
+    }
 }

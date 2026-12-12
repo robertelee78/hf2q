@@ -69,11 +69,12 @@ fn argv_items_max_length_4096_compiles_for_every_native_tool_family() {
     }
 }
 
-const FAMILY_MODELS: [&str; 4] = [
+const FAMILY_MODELS: [&str; 5] = [
     "gemma4-27b-it",
     "Qwen3.8 27B",
     "Qwen/Qwen3-VL-2B-Instruct",
     "DeepSeek-V4-Flash-0731",
+    "DeepSeek-V4.1-Flash-1017",
 ];
 
 fn bounded_tool(name: &str, bound: u64) -> serde_json::Value {
@@ -184,7 +185,7 @@ fn private_dsml_names_do_not_capture_public_properties_or_function_names() {
             // control, rather than inferring absence from successful creation.
             assert_eq!(
                 runtime.has_dsml_guard_for_test(),
-                registration.family == "deepseek4"
+                matches!(registration.family, "deepseek4" | "deepseek41")
             );
             runtime.set_awaiting_trigger(false);
         }
@@ -201,6 +202,7 @@ fn private_dsml_names_do_not_capture_public_properties_or_function_names() {
             "qwen35"=>format!("<function={name}>\n{}</function>",keys.iter().map(|key|format!("<parameter={key}>\nok\n</parameter>\n")).collect::<String>()),
             "qwen3vl"=>json!({"name":name,"arguments":keys.iter().map(|k|((*k).to_owned(),json!("ok"))).collect::<serde_json::Map<_,_>>()}).to_string(),
             "deepseek4"=>format!("<｜DSML｜invoke name=\"{name}\">\n{}</｜DSML｜invoke>",keys.iter().map(|key|format!("<｜DSML｜parameter name=\"{key}\" string=\"true\">ok</｜DSML｜parameter>\n")).collect::<String>()),
+            "deepseek41"=>format!("<｜DSML｜ invoke name=\"{name}\">\n{}</｜DSML｜ invoke>",keys.iter().map(|key|format!("<｜DSML｜ parameter name=\"{key}\" string=\"true\">ok</｜DSML｜ parameter>\n")).collect::<String>()),
             family=>panic!("unexpected test family {family}"),
         };
         assert!(

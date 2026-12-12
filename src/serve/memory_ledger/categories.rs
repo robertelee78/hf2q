@@ -10,6 +10,7 @@ pub enum Family {
     Qwen36,
     Gemma4,
     Deepseek4,
+    Deepseek41,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,8 +76,11 @@ impl FrozenShape {
                 kind,
             });
         }
+        if self.family == Family::Deepseek41 {
+            keys.insert(CategoryKey { owner: Owner::Process, kind: EngramTables });
+        }
         let mut owners: Vec<_> = (0..self.slots).map(Owner::Slot).collect();
-        if self.family == Family::Deepseek4 {
+        if matches!(self.family, Family::Deepseek4 | Family::Deepseek41) {
             owners.push(Owner::Boot);
         }
         for owner in owners {
@@ -100,7 +104,7 @@ impl FrozenShape {
         }
         for thread in 0..self.dispatch_threads {
             let pools: &[Category] = match self.family {
-                Family::Deepseek4 => &[PrefillPool, SubmissionPool, DecodePool],
+                Family::Deepseek4 | Family::Deepseek41 => &[PrefillPool, SubmissionPool, DecodePool],
                 Family::Qwen38 | Family::Qwen36 => &[DecodePool, WeightPool],
                 Family::Gemma4 => &[DirectScratch],
             };
@@ -126,6 +130,7 @@ pub enum Owner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Category {
     WeightResources,
+    EngramTables,
     ExpandedWeights,
     LoadStaging,
     HostBaseline,

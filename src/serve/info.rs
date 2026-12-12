@@ -339,9 +339,7 @@ fn inspect(
             )
         }
         "deepseek41" => {
-            support = Err(
-                "DeepSeek V4.1 metadata/storage inspection only; the deepseek41 inference graph is not qualified or admitted by this build".to_owned()
-            );
+            support = Err(super::deepseek_encoding::V41_REFUSAL.to_owned());
             ("DeepSeek V4.1 Flash (metadata only)", 0, 0, None)
         }
         "qwen3_vl" | "qwen3vl" => {
@@ -398,7 +396,8 @@ fn inspect(
         // general.name. Mirror the serving loader: prefer that metadata only
         // when it is descriptive, otherwise expose the stable file stem.
         .filter(|name| {
-            architecture != "deepseek4" || name.to_ascii_lowercase().contains("deepseek")
+            !matches!(architecture.as_str(), "deepseek4" | "deepseek41")
+                || name.to_ascii_lowercase().contains("deepseek")
         })
         .map(|name| crate::inference::gguf_storage::model_name(name).to_owned())
         .or_else(|| crate::inference::gguf_storage::path_model_id(&args.model))

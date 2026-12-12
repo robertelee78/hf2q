@@ -95,8 +95,13 @@ fn family_schema_contains_boot_slots_anchor_roles_and_all_thread_pools() {
         Family::Qwen36,
         Family::Gemma4,
         Family::Deepseek4,
+        Family::Deepseek41,
     ] {
         let keys = shape(family).required_keys().unwrap();
+        assert_eq!(
+            keys.contains(&CategoryKey { owner: Owner::Process, kind: Category::EngramTables }),
+            family == Family::Deepseek41
+        );
         for slot in 0..4 {
             for kind in [
                 Category::LiveCache,
@@ -117,10 +122,10 @@ fn family_schema_contains_boot_slots_anchor_roles_and_all_thread_pools() {
                 owner: Owner::Boot,
                 kind: Category::LiveCache
             }),
-            family == Family::Deepseek4
+            matches!(family, Family::Deepseek4 | Family::Deepseek41)
         );
         let pool = match family {
-            Family::Deepseek4 => Category::SubmissionPool,
+            Family::Deepseek4 | Family::Deepseek41 => Category::SubmissionPool,
             Family::Gemma4 => Category::DirectScratch,
             _ => Category::WeightPool,
         };
@@ -150,12 +155,22 @@ fn family_schema_contains_boot_slots_anchor_roles_and_all_thread_pools() {
 }
 
 #[test]
+fn deepseek_vision_inventory_is_specific_to_1017() {
+    for family in [Family::Deepseek4, Family::Deepseek41] {
+        let mut frozen = shape(family);
+        frozen.vision = true;
+        assert_eq!(frozen.required_keys().is_ok(), family == Family::Deepseek41);
+    }
+}
+
+#[test]
 fn unknown_real_packet_rejects_for_each_family() {
     for family in [
         Family::Qwen38,
         Family::Qwen36,
         Family::Gemma4,
         Family::Deepseek4,
+        Family::Deepseek41,
     ] {
         let frozen = shape(family);
         let inventory = Inventory::unknown(frozen.clone()).unwrap();

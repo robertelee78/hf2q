@@ -448,15 +448,9 @@ pub(in crate::serve::api) fn generate_stream(
         release_completed_prefill_scratch();
         let sampler = sampler_config(params);
         let mut runtime = grammar_runtime(params, registration)?;
-        let mut reasoning = registration.and_then(|registration| {
-            registry::make_reasoning_splitter(registration, params.reasoning_forced_open)
-        });
-        let mut tools = registration.and_then(ToolCallSplitter::from_registration);
-        let mut tool_body = String::new();
-        let mut pending_content_whitespace = String::new();
-        let mut tool_index = 0usize;
-        let mut saw_tool = false;
-        let mut first_visible_at = None;
+        // Serial and slot-aware generation must activate the same grammar
+        // and drain the same variant's splitter, including split DSML tags.
+        let mut router = StreamRouter::new(registration, params.reasoning_forced_open, request_started);
         let max_tokens = decode_token_limit(
             params.max_tokens,
             prompt_tokens.len(),
@@ -497,25 +491,8 @@ pub(in crate::serve::api) fn generate_stream(
                 .map_err(|error| anyhow::anyhow!("decode DeepSeek-V4 token {token}: {error}"))?
             {
                 decoded_running.push_str(&fragment);
-                // Activate the lazy tool grammar at the raw decoded marker,
-                // before the reasoning splitter's boundary tail can delay the
-                // structured ToolCallOpen event by several bytes.
-                trigger_tool_grammar_on_raw_marker(&decoded_running, &mut runtime, registration)?;
-                route_stream_fragment(
-                    &fragment,
-                    &mut reasoning,
-                    &mut tools,
-                    &mut tool_body,
-                    &mut pending_content_whitespace,
-                    &mut tool_index,
-                    &mut saw_tool,
-                    &mut runtime,
-                    registration,
-                    events,
-                    request_started,
-                    &mut first_visible_at,
-                )?;
-                if let Some(ttft) = first_visible_at {
+                router.push(&fragment, &decoded_running, &mut runtime, registration, events)?;
+                if let Some(ttft) = router.first_visible_at() {
                     progress.first_semantic_token(ttft);
                 }
             }
@@ -539,69 +516,12 @@ pub(in crate::serve::api) fn generate_stream(
             progress.advance_decode(generated.len());
         }
 
-        if let Some(splitter) = reasoning.as_mut() {
-            if let Some((slot, text)) = splitter.finish() {
-                match slot {
-                    SplitSlot::Reasoning => send_visible(
-                        events,
-                        GenerationEvent::Delta {
-                            kind: DeltaKind::Reasoning,
-                            text,
-                        },
-                        request_started,
-                        &mut first_visible_at,
-                    )?,
-                    SplitSlot::Content => route_tool_content(
-                        text,
-                        &mut tools,
-                        &mut tool_body,
-                        &mut pending_content_whitespace,
-                        &mut tool_index,
-                        &mut saw_tool,
-                        &mut runtime,
-                        registration,
-                        events,
-                        request_started,
-                        &mut first_visible_at,
-                    )?,
-                }
-            }
-        }
-        if let Some(splitter) = tools.as_mut() {
-            if let Some(event) = splitter.finish() {
-                match event {
-                    ToolCallEvent::Content(text) => emit_or_buffer_content(
-                        text,
-                        &mut pending_content_whitespace,
-                        events,
-                        request_started,
-                        &mut first_visible_at,
-                    )?,
-                    ToolCallEvent::ToolCallText(text) => {
-                        tool_body.push_str(&text);
-                        anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
-                    }
-                    ToolCallEvent::ToolCallOpen | ToolCallEvent::ToolCallClose => {}
-                }
-            }
-        }
-        if !saw_tool && !pending_content_whitespace.is_empty() {
-            send_visible(
-                events,
-                GenerationEvent::Delta {
-                    kind: DeltaKind::Content,
-                    text: std::mem::take(&mut pending_content_whitespace),
-                },
-                request_started,
-                &mut first_visible_at,
-            )?;
-        }
-        if saw_tool {
+        if router.finish(&mut runtime, registration, events)? {
             finish_reason = "tool_calls";
         }
         validate_grammar_terminal(runtime.as_ref(), params.grammar_kind, finish_reason)?;
         let decode_duration = decode_started.elapsed();
-        let semantic_ttft = first_visible_at.unwrap_or_else(|| request_started.elapsed());
+        let semantic_ttft = router.first_visible_at().unwrap_or_else(|| request_started.elapsed());
         events
             .blocking_send(GenerationEvent::Done {
                 finish_reason,
@@ -733,6 +653,52 @@ mod tests {
         )
         .expect("send second visible event");
         assert_eq!(first_visible_at, Some(first));
+    }
+
+    #[test]
+    fn deepseek_stream_splits_every_marker_and_emits_only_native_calls() {
+        for (arch, outer, gap) in [
+            ("deepseek4", "tool_calls", ""),
+            ("deepseek41", " calls", " "),
+        ] {
+            let registration = registry::find_for_architecture(arch).unwrap();
+            let reg = Some(&registration);
+            let mut router = super::StreamRouter::new(reg, true, Instant::now());
+            let (events, mut rx) = mpsc::channel(64);
+            let mut runtime = None;
+            let raw = format!(
+                "inspect</think>\n\n<｜DSML｜{outer}>\n\
+                 <｜DSML｜{gap}invoke name=\"read_file\">\n\
+                 <｜DSML｜{gap}parameter name=\"path\" string=\"true\">src/lib.rs</｜DSML｜{gap}parameter>\n\
+                 </｜DSML｜{gap}invoke>\n\
+                 <｜DSML｜{gap}invoke name=\"test\">\n\n</｜DSML｜{gap}invoke>\n\
+                 </｜DSML｜{outer}>"
+            );
+            for (start, ch) in raw.char_indices() {
+                let end = start + ch.len_utf8();
+                router.push(&raw[start..end], &raw[..end], &mut runtime, reg, &events).unwrap();
+            }
+            assert!(router.finish(&mut runtime, reg, &events).unwrap());
+            let mut reasoning = String::new();
+            let mut calls = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    GenerationEvent::Delta { kind: DeltaKind::Reasoning, text } => reasoning.push_str(&text),
+                    GenerationEvent::ToolCallDelta {
+                        index, name: Some(name), arguments: Some(arguments), ..
+                    } => {
+                        assert_eq!(index, calls.len());
+                        calls.push((name, serde_json::from_str::<serde_json::Value>(&arguments).unwrap()));
+                    }
+                    _ => panic!("{arch} leaked content or emitted a malformed tool delta"),
+                }
+            }
+            assert_eq!(reasoning, "inspect");
+            assert_eq!(calls, [
+                ("read_file".to_owned(), serde_json::json!({"path":"src/lib.rs"})),
+                ("test".to_owned(), serde_json::json!({})),
+            ]);
+        }
     }
 
     #[test]

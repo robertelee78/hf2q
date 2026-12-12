@@ -622,8 +622,9 @@ impl Deepseek4Session {
 
 impl Deepseek4LoadedModel {
     /// Authoritative text prompt encoder selection, usable without a model load.
-    pub(crate) fn serving_chat_template() -> &'static str {
-        crate::core::chat_templates::DEEPSEEK_V4_FLASH_0731
+    pub(crate) fn serving_chat_template(architecture: &str) -> Option<&'static str> {
+        crate::serve::deepseek_encoding::DeepseekEncoding::for_architecture(architecture)
+            .map(|encoding| encoding.template())
     }
 
     pub(super) fn commit_generated_tokens_cohort(
@@ -799,6 +800,12 @@ impl Deepseek4LoadedModel {
         let started = Instant::now();
         let gguf = crate::inference::gguf_storage::open(&opts.model_path)
             .map_err(|error| anyhow::anyhow!("GGUF open: {error}"))?;
+        // This constructor also has direct callers. Reject before touching
+        // the 0731 tokenizer, device or recovery-anchor directory.
+        let architecture = gguf.metadata_string("general.architecture").unwrap_or_default();
+        let template = Self::serving_chat_template(architecture)
+            .context("expected a DeepSeek-V4 text architecture")?;
+        super::engine::LoadedModel::validate_architecture_for_load(architecture, &opts.model_path)?;
         let tokenizer = if let Some(path) = opts.tokenizer_path.as_deref() {
             Tokenizer::from_file(path)
                 .map_err(|error| anyhow::anyhow!("load tokenizer {}: {error}", path.display()))?
@@ -1004,7 +1011,7 @@ impl Deepseek4LoadedModel {
             quant_type,
             tokenizer,
             // Routes the shared renderer through the stateful native encoder.
-            chat_template: Self::serving_chat_template().to_string(),
+            chat_template: template.to_string(),
             eos_token_ids: vec![eos],
             load_duration: started.elapsed(),
             provenance,

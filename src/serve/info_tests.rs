@@ -15,6 +15,29 @@ fn write(path: &Path, metadata: &[(String, MetaValue)], names: &[&str]) {
     writer.finalize().unwrap();
 }
 
+#[test]
+fn deepseek_info_uses_only_the_selected_architectures_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    for arch in ["deepseek4", "deepseek41"] {
+        write(&path, &[
+            ("general.architecture".into(), MetaValue::String(arch.into())),
+            (format!("{arch}.context_length"), MetaValue::U32(1024)),
+            ("deepseek4.attention.sliding_window".into(), MetaValue::U32(32)),
+            ("deepseek41.attention.sliding_window".into(), MetaValue::U32(128)),
+        ], &["token_embd.weight"]);
+        let gguf = crate::inference::gguf_storage::open(&path).unwrap();
+        let requested = operator_settings::requested_context(Some(64), None).unwrap();
+        let context = operator_settings::resolve_context_for_gguf(&gguf, requested).unwrap();
+        let error = validate_family_context_floor(&gguf, context).unwrap_err();
+        if arch == "deepseek41" {
+            assert!(error.contains("DeepSeek-V4.1") && error.contains("128-token"), "{error}");
+        } else {
+            assert!(error.contains("DeepSeek-V4 metadata/config validation failed"), "{error}");
+        }
+    }
+}
+
 fn projector_set(root: &Path) -> Vec<PathBuf> {
     let names = ["v.patch_embd.weight", "v.position_embd.weight", "mm.0.weight",
         "v.blk.0.attn_q.weight", "v.blk.0.attn_k.weight", "v.blk.0.attn_v.weight",

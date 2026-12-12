@@ -3,38 +3,41 @@
 #[cfg(test)]
 use super::gbnf_literal;
 
-pub(super) const CLOSE: &str = "</｜DSML｜parameter>";
+use crate::serve::deepseek_encoding::DeepseekEncoding;
+
 /// Character-count composition stays in the established exact repetition
 /// compiler. The private runtime guard excludes only COMPLETE raw sentinels
 /// consumed by these reserved DATA terminals; structural closing stays legal.
 pub(super) fn emit(
     rules: &mut Vec<(String, String)>,
-    _prefix: &str,
+    encoding: DeepseekEncoding,
     min: u64,
     max: Option<u64>,
 ) -> Result<String, String> {
     validate_bounds(min, max)?;
-    use crate::serve::api::grammar::dsml_lexical::{END_BODY, END_NAME, RAW_BODY, RAW_NAME};
-    insert(rules, RAW_NAME, RAW_BODY)?;
+    use crate::serve::api::grammar::dsml_lexical::{data_rules, END_BODY, END_NAME, RAW_BODY};
+    let (raw, _) = data_rules(encoding);
+    insert(rules, raw, RAW_BODY)?;
     insert(rules, END_NAME, END_BODY)?;
     Ok(format!(
         "{} {END_NAME}",
-        super::bounded_repeat(RAW_NAME, min, max, rules)
+        super::bounded_repeat(raw, min, max, rules)
     ))
 }
 pub(super) fn emit_json(
     rules: &mut Vec<(String, String)>,
-    _prefix: &str,
+    encoding: DeepseekEncoding,
     min: u64,
     max: Option<u64>,
 ) -> Result<String, String> {
     validate_bounds(min, max)?;
-    use crate::serve::api::grammar::dsml_lexical::{JSON_BODY, JSON_NAME};
-    insert(rules, JSON_NAME, JSON_BODY)?;
+    use crate::serve::api::grammar::dsml_lexical::{data_rules, JSON_BODY};
+    let (_, json) = data_rules(encoding);
+    insert(rules, json, JSON_BODY)?;
     insert(
         rules,
         "hf2q_dsml_json_char",
-        r#"hf2q_dsml_json_raw | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4})"#,
+        &format!(r#"{json} | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{{4}})"#),
     )?;
     Ok(super::bounded_repeat(
         "hf2q_dsml_json_char",
@@ -68,13 +71,13 @@ fn insert(rules: &mut Vec<(String, String)>, name: &str, body: &str) -> Result<(
 /// If its complete terminal alphabet omits any sentinel scalar, no word in
 /// that language can contain the sentinel. We inspect even unreachable rules:
 /// over-approximation can refuse a safe language, never bless an unsafe one.
-pub(super) fn alphabet_excludes_close(body: &str) -> bool {
+pub(super) fn alphabet_excludes_close(body: &str, encoding: DeepseekEncoding) -> bool {
     use crate::serve::api::grammar::parser::{parse, GretType};
     use crate::serve::api::grammar::sampler::{match_char, Pos};
     let Ok(grammar) = parse(&format!("root ::= {body}\n")) else {
         return false;
     };
-    let marker: Vec<u32> = CLOSE.chars().map(u32::from).collect();
+    let marker: Vec<u32> = encoding.tags().parameter_close.chars().map(u32::from).collect();
     let mut emitted = vec![false; marker.len()];
     for (rule_id, rule) in grammar.rules.iter().enumerate() {
         for (offset, element) in rule.iter().enumerate() {
@@ -106,12 +109,17 @@ mod tests {
     use super::*;
     #[test]
     fn dsml_alphabet_proof_uses_actual_ranges_and_negation() {
-        assert!(alphabet_excludes_close("[a-z0-9]+"));
-        assert!(alphabet_excludes_close("[^<]*"));
-        assert!(!alphabet_excludes_close("[^z]*"));
-        assert!(!alphabet_excludes_close("."));
-        assert!(!alphabet_excludes_close(&gbnf_literal(CLOSE)));
-        assert!(!alphabet_excludes_close(r"[\uFF5C] | [</>a-zA-Z]"));
-        assert!(!alphabet_excludes_close("not-a-defined-rule"));
+        for kind in [DeepseekEncoding::V4Flash0731, DeepseekEncoding::V41Flash1017] {
+            assert!(alphabet_excludes_close("[a-z0-9]+", kind));
+            assert!(alphabet_excludes_close("[^<]*", kind));
+            assert!(!alphabet_excludes_close("[^z]*", kind));
+            assert!(!alphabet_excludes_close(".", kind));
+            assert!(!alphabet_excludes_close(&gbnf_literal(kind.tags().parameter_close), kind));
+            assert_eq!(
+                alphabet_excludes_close(r"[\uFF5C] | [</>a-zA-Z]", kind),
+                kind == DeepseekEncoding::V41Flash1017
+            );
+            assert!(!alphabet_excludes_close("not-a-defined-rule", kind));
+        }
     }
 }
