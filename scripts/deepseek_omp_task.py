@@ -142,7 +142,7 @@ def metrics(reply):
     return {k: v for k, v in reply.items() if k not in ('content', 'reasoning', 'calls', 'tool_fragments')}
 
 
-def collect_clients(output, binary, port, model, count, thinking, report):
+def collect_clients(output, binary, port, family, model, count, thinking, report):
     clients, proxies = [], []
     try:
         with ExitStack() as stack:
@@ -151,7 +151,7 @@ def collect_clients(output, binary, port, model, count, thinking, report):
                 proxy = stack.enter_context(HF2QProxy(output / f'proxy-{rank}', port, sentinel, TIMEOUT))
                 proxies.append(proxy)
                 client = prepare_client(output / f'client-{rank}', binary, proxy.port, model, thinking,
-                                        sentinel, SETTINGS, hf2q=True)
+                                        sentinel, SETTINGS, hf2q_family=family)
                 for name, config in zip(('models.yml', 'config.yml'),
                                         client_config(proxy.port, model, thinking, SETTINGS, 'hf2q')):
                     require(loads((Path(client['root']) / 'agent' / name).read_bytes()) == config,
@@ -182,7 +182,7 @@ def collect_clients(output, binary, port, model, count, thinking, report):
 def cohort(output, binary, port, trace, family, model, count, thinking, report):
     report.update(clients=[], observations=[], direct=[], recovery=[], config_pin=config_pin(thinking),
                   thinking=thinking, count=count, sampling=SETTINGS)
-    clients, proxies = collect_clients(output, binary, port, model, count, thinking, report)
+    clients, proxies = collect_clients(output, binary, port, family, model, count, thinking, report)
     sentinels = {c['sentinel'] for c in clients}
     require(len(sentinels) == count and len({c['session_id'] for c in clients}) == count, 'shared session')
     streams = []

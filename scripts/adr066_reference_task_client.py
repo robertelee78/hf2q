@@ -131,7 +131,7 @@ def sandbox_policy(root: Path, binary: Path, env: dict, proxy_port: int) -> str:
 
 def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
                    thinking: str, sentinel: str, request_settings: dict | None = None,
-                   *, hf2q: bool = False) -> dict:
+                   *, hf2q_family: str | None = None) -> dict:
     """Prepare one entirely new client; the collection owner verifies the shared binary once."""
     if thinking not in ('off', 'low', 'high', 'max'):
         raise ValueError('thinking must be off, low, high, or max')
@@ -148,7 +148,7 @@ def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
     session_dir.mkdir()
     (root / 'turns').mkdir()
     session_id = str(uuid.uuid4())
-    provider = 'hf2q' if hf2q else 'b6-reference'
+    provider = 'hf2q' if hf2q_family else 'b6-reference'
     models, settings = client_config(proxy_port, model, thinking, request_settings, provider)
     _save(root / 'agent/models.yml', models)
     _save(root / 'agent/config.yml', settings)
@@ -163,7 +163,9 @@ def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
               'sandbox': {'path': str(policy), 'sha256': sha256(policy), 'enforced': True,
                           'text': policy.read_text()},
               'pin': PIN, 'fixture_initial': fixture, 'source_limitations': SOURCE_LIMITATIONS,
-              'bootstrap_prompt': bootstrap_prompt(workspace, sentinel, thinking=hf2q and thinking != 'off'),
+              # Preserve identical prompts on both sides of the B6 1017 comparison.
+              'bootstrap_prompt': bootstrap_prompt(workspace, sentinel,
+                  thinking=hf2q_family == '0731' and thinking != 'off'),
               'prompts': [turn_prompt(turn, workspace, sentinel) for turn in range(len(TURNS))]}
     record['env_sha256'] = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
     record['directory_identity'] = {
