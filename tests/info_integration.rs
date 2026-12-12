@@ -107,6 +107,7 @@ fn info_help_matches_the_serve_planning_surface() {
         .success()
         .stdout(predicate::str::contains("--model"))
         .stdout(predicate::str::contains("--mmproj"))
+        .stdout(predicate::str::contains("--dspark"))
         .stdout(predicate::str::contains("--ctx"))
         .stdout(predicate::str::contains("--scheduler"))
         .stdout(predicate::str::contains("--max-slots"))
@@ -141,13 +142,14 @@ fn generate_kv_bits_is_a_typed_setting_not_an_environment_warning() {
 fn split_info(model: &std::path::Path) -> std::process::Output {
     let state = tempfile::tempdir().unwrap();
     Command::cargo_bin("hf2q").unwrap()
+        .env_remove("HF2Q_UNSAFE_EXPERIMENTS")
         .args(["--state-root", state.path().to_str().unwrap(), "info", "--model"])
         .arg(model)
         .output().unwrap()
 }
 
 #[test]
-fn info_reports_all_local_shards_but_never_admits_the_v41_graph() {
+fn info_reports_all_local_shards_without_activating_experimental_serving() {
     let directory = tempfile::tempdir().unwrap();
     let paths = gguf_split::split_set(directory.path(), "local-lossless");
     let output = split_info(&paths[0]);
@@ -155,6 +157,10 @@ fn info_reports_all_local_shards_but_never_admits_the_v41_graph() {
     assert!(output.stderr.is_empty());
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("Model ID: local-lossless\n"), "{report}");
+    assert!(
+        report.contains("Scheduler: inflight-batched (built-in); max concurrent slots: 4 (built-in)"),
+        "{report}"
+    );
     assert!(report.contains("Default tool-thinking token budget: 512"), "{report}");
     let total: u64 = paths.iter().map(|path| std::fs::metadata(path).unwrap().len()).sum();
     assert!(report.contains(&format!("Model storage bytes: {total}\n")), "{report}");
@@ -169,9 +175,284 @@ fn info_reports_all_local_shards_but_never_admits_the_v41_graph() {
     assert!(report.contains("Engram range [") && report.contains("Body range ["), "{report}");
     assert!(report.contains("local identity unverified-local"), "{report}");
     assert!(report.contains("Metal not initialized"), "{report}");
-    assert!(report.trim_end().lines().last().unwrap().starts_with(
-        "Serve support: rejected — DeepSeek V4.1 metadata/storage inspection only"
-    ), "{report}");
+    assert_missing_ack(&report);
+}
+
+fn assert_missing_ack(report: &str) {
+    assert_eq!(
+        report.trim_end().lines().last(),
+        Some("Serve support: rejected — deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1"),
+        "{report}"
+    );
+}
+
+#[test]
+fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "storage-only");
+    let wrong = directory.path().join("wrong.gguf");
+    gguf_split::write_file(&wrong, None, &[("not.a.companion", 64)]);
+    for (option, reason) in [
+        (None, "Resource admission: unavailable"),
+        (Some("--dspark"), "DSpark"),
+        (Some("--mmproj"), "deepseek41v mmproj"),
+    ] {
+        let mut command = Command::cargo_bin("hf2q").unwrap();
+        command
+            .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_DEEPSEEK41_VISION")
+            .arg("--state-root")
+            .arg(directory.path())
+            .args(["info", "--model"])
+            .arg(&paths[0])
+            .args(["--ctx", "128"]);
+        if let Some(option) = option {
+            command.arg(option).arg(&wrong);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{option:?}");
+        assert!(output.stderr.is_empty(), "{option:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(reason), "{report}");
+        assert!(report.contains("Metal not initialized"), "{report}");
+        let verdict = report.trim_end().lines().last().unwrap();
+        assert!(verdict.starts_with("Serve support: rejected — "), "{report}");
+        assert!(!verdict.contains("requires HF2Q_UNSAFE_EXPERIMENTS"), "{report}");
+    }
+}
+
+#[test]
+fn deepseek41_rejects_loose_projector_and_invalid_modes_before_activation() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "storage-only");
+    let wrong = directory.path().join("loose.gguf");
+    std::fs::write(&wrong, b"not a projector").unwrap();
+    std::fs::copy(&wrong, directory.path().join("mmproj.gguf")).unwrap();
+    for command in ["info", "serve"] {
+        for (mode, reason) in [
+            ("off", "requires HF2Q_DEEPSEEK41_VISION=on"),
+            ("on", "explicit projector differs from the selected immutable split generation"),
+            ("", "HF2Q_DEEPSEEK41_VISION must be on or off"),
+            ("true", "HF2Q_DEEPSEEK41_VISION must be on or off"),
+        ] {
+            let output = Command::cargo_bin("hf2q").unwrap()
+                .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+                .env("HF2Q_DEEPSEEK41_VISION", mode)
+                .arg("--state-root").arg(directory.path())
+                .args([command, "--model"]).arg(&paths[0])
+                .arg("--mmproj").arg(&wrong)
+                .output().unwrap();
+            assert!(!output.status.success(), "{command} {mode:?}");
+            let report = String::from_utf8_lossy(if command == "info" {
+                &output.stdout
+            } else {
+                &output.stderr
+            });
+            assert!(report.contains(reason), "{command} {mode:?}: {report}");
+        }
+    }
+}
+
+#[test]
+fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "storage-only");
+    let launcher = || {
+        let mut cmd = Command::new("bash");
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HF2Q_BIN", env!("CARGO_BIN_EXE_hf2q"))
+            .env("MODEL", &paths[0])
+            .env("CHECK_ONLY", "1")
+            .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/serve_deepseek41_opencode.sh"
+            ));
+        cmd
+    };
+    for (setting, value, reason) in [
+        ("HF2Q_UNSAFE_EXPERIMENTS", "true", "requires HF2Q_UNSAFE_EXPERIMENTS=1"),
+        ("PORT", "65536", "PORT must be"),
+        ("MAX_SLOTS", "0", "--max-slots 1 through 4"),
+        ("MAX_SLOTS", "5", "--max-slots 1 through 4"),
+        ("SCHEDULER", "auto", "--scheduler must be"),
+        ("GLP", "auto", "does not support GLP"),
+        ("KV_GRAFT", "bank.gguf", "does not support KV_GRAFT"),
+        ("VISION_MODE", "auto", "VISION_MODE must be on or off"),
+        ("VISION_MODE", "", "VISION_MODE must be on or off"),
+        ("HF2Q_DEEPSEEK41_VISION", "1", "must be on or off"),
+        ("MMPROJ", "/definitely/missing", "mmproj GGUF not readable"),
+        ("DSPARK", "/definitely/missing", "DSpark GGUF not readable"),
+    ] {
+        launcher()
+            .env(setting, value)
+            .assert()
+            .code(3)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(reason));
+    }
+    launcher()
+        .env("VISION_MODE", "off")
+        .env("HF2Q_DEEPSEEK41_VISION", "on")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("disagree"));
+    launcher()
+        .arg("--mmproj")
+        .arg(&paths[1])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("MMPROJ requires VISION_MODE=on"));
+    launcher()
+        .args(["--scheduler", "fifo-serial", "--max-slots=2"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("fifo-serial requires --max-slots 1"));
+    for option in ["--glp", "--kv-graft", "--kv-persist"] {
+        launcher()
+            .arg(option)
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains(format!("does not support {option}")));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        launcher()
+            .env("PORT", listener.local_addr().unwrap().port().to_string())
+            .env("VISION_MODE", "on")
+            .env("MMPROJ", &paths[1])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("already in use"));
+        for args in [
+            &[][..],
+            &["--max-slots", "1"],
+            &["--max-slots=2"],
+            &["--max-slots", "3"],
+            &["--scheduler=inflight-batched", "--max-slots", "4"],
+            &["--scheduler", "fifo-serial"],
+        ] {
+            launcher()
+                .env("PORT", listener.local_addr().unwrap().port().to_string())
+                .args(args)
+                .assert()
+                .code(2)
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains("already in use"));
+        }
+    }
+}
+
+#[test]
+fn serve_refuses_unqualified_deepseek41_width_before_model_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "storage-only");
+    Command::cargo_bin("hf2q")
+        .unwrap()
+        .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg("--state-root")
+        .arg(directory.path())
+        .args(["serve", "--model"])
+        .arg(&paths[0])
+        .args(["--max-slots", "5"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4",
+        ));
+}
+
+#[test]
+#[ignore = "requires MODEL pointing to a serving-compatible lossless 1017 GGUF or split document"]
+fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
+    let state = tempfile::tempdir().unwrap();
+    let model = std::env::var_os("MODEL").expect("set MODEL to the local 1017 artifact");
+    // The same descriptor must reach the serving gate, not a raw GGUF magic check.
+    Command::cargo_bin("hf2q")
+        .unwrap()
+        .env_remove("HF2Q_UNSAFE_EXPERIMENTS")
+        .arg("--state-root")
+        .arg(state.path())
+        .args(["serve", "--model"])
+        .arg(&model)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    let inspect = |options: &[&str]| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_DEEPSEEK41_VISION")
+            .arg("--state-root")
+            .arg(state.path())
+            .args(["info", "--model"])
+            .arg(&model)
+            .args(["--ctx", "128"])
+            .args(options);
+        cmd
+    };
+    let serial = ["--scheduler", "fifo-serial", "--max-slots", "1"];
+    let accepted = inspect(&serial).assert().success();
+    let report = std::str::from_utf8(&accepted.get_output().stdout).unwrap();
+    assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(
+        report.contains("Scheduler: fifo-serial (CLI); max concurrent slots: 1;"),
+        "{report}"
+    );
+    assert!(report.contains("V4.1 shared-source KV bytes per slot:"), "{report}");
+    assert_eq!(
+        report.trim_end().lines().last(),
+        Some("Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
+    );
+    let per_slot: u64 = report
+        .lines()
+        .find_map(|line| line.strip_prefix("Planned KV for configured context and slots bytes: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cases: [(&[&str], u64); 5] = [
+        (&serial, 1),
+        (&["--max-slots", "1"], 1),
+        (&["--scheduler", "inflight-batched", "--max-slots", "2"], 2),
+        (&["--max-slots", "3"], 3),
+        (&[], 4),
+    ];
+    for (options, slots) in cases {
+        let bytes = per_slot * slots;
+        let accepted = inspect(options)
+            .arg("--kv-cache-budget")
+            .arg(bytes.to_string())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "Planned KV for configured context and slots bytes: {bytes}\n"
+            )));
+        if options != serial.as_slice() {
+            accepted.stdout(predicate::str::contains("Scheduler: inflight-batched"));
+        }
+        inspect(options)
+            .arg("--kv-cache-budget")
+            .arg((bytes - 1).to_string())
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(
+                "Serve support: rejected — resource_admission_failed: --kv-cache-budget",
+            ))
+            .stdout(predicate::str::contains("admission remains demand-based").not());
+    }
+    inspect(&["--max-slots", "5"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("requires --max-slots 1 through 4"));
+    let disk = state.path().join("kv");
+    inspect(&[])
+        .arg("--kv-persist")
+        .arg(&disk)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("does not support --kv-persist"));
+    assert!(!disk.exists());
 }
 
 #[test]
@@ -205,10 +486,10 @@ fn info_reports_pinned_unsloth_shard1_metadata_with_synthetic_body() {
     let output = split_info(&entry);
     assert!(!output.status.success());
     let report = String::from_utf8(output.stdout).unwrap();
-    assert!(report.contains("Architecture: deepseek41 (DeepSeek V4.1 Flash (metadata only))"), "{report}");
+    assert!(report.contains("Architecture: deepseek41 (DeepSeek V4.1 Flash)"), "{report}");
     assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
     assert!(report.contains("Shard 1:") && report.contains("Body range ["), "{report}");
-    assert!(report.contains("inference graph is not qualified or admitted"), "{report}");
+    assert_missing_ack(&report);
 }
 
 /// Parent stages only the pinned 5.8 MB metadata-only first member. All body
@@ -253,7 +534,7 @@ fn info_inspects_complete_pinned_unsloth_shard1_metadata() {
     let resident: u64 = report.lines().find_map(|line| line.strip_prefix("Resident body bytes: "))
         .unwrap().parse().unwrap();
     assert!(resident > 0 && resident < bytes.len() as u64, "metadata shard is not a resident floor");
-    assert!(report.contains("inference graph is not qualified or admitted"), "{report}");
+    assert_missing_ack(&report);
 }
 
 #[test]
@@ -270,8 +551,7 @@ fn info_resolves_public_and_portable_split_documents_without_serving_authority()
         assert!(report.contains("Split authority: unverified-local membership; payloads not authenticated"), "{report}");
         assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
         assert!(report.contains("Shard 4:") && report.contains("Metal not initialized"), "{report}");
-        assert!(report.trim_end().lines().last().unwrap().starts_with(
-            "Serve support: rejected — DeepSeek V4.1 metadata/storage inspection only"), "{report}");
+        assert_missing_ack(&report);
     }
 }
 

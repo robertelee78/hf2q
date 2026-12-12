@@ -1,0 +1,531 @@
+//! DSpark forward_spec. Only confirmed main features enter the three windows;
+//! block KV dies with the dispatch. Verification and acceptance are separate.
+use super::super::dspark::{DsparkStorage, DsparkWeights};
+use super::super::forward_support::{alloc_host_input, alloc_persistent};
+use super::super::residency::{MatvecKernels, RawMatrixRef};
+use super::*;
+use mlx_native::ops::deepseek41_attention::dispatch_deepseek41_dspark_attention;
+use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
+use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
+use std::ops::Range;
+
+const WINDOW: usize = 128;
+const DIM: usize = 512;
+const STAGES: usize = 3;
+
+#[derive(Clone, Copy)]
+pub(super) enum GraphWeights<'a> {
+    Target(&'a Deepseek4Weights),
+    Draft(&'a DsparkWeights),
+}
+
+impl<'a> GraphWeights<'a> {
+    pub(super) fn raw_matrix_ref(self, name: &str) -> Result<RawMatrixRef<'a>> {
+        let weights = match self {
+            Self::Target(weights) => return Ok(weights.raw_matrix_ref(name)?),
+            Self::Draft(weights) => weights,
+        };
+        let matrix = match name {
+            "token_embd.weight" => weights.target_embedding(),
+            "output.weight" => weights.target_head(),
+            _ => weights.tensor(name)?,
+        };
+        Ok(RawMatrixRef {
+            buffer: matrix.buffer,
+            ggml_type: matrix.ggml_type,
+            shape: matrix.shape,
+            matvec: MatvecKernels::Stock,
+        })
+    }
+
+    pub(super) fn raw_matrix(self, name: &str) -> Result<&'a MlxBuffer> {
+        Ok(self.raw_matrix_ref(name)?.buffer)
+    }
+
+    pub(super) fn f32_state(self, name: &str) -> Result<&'a MlxBuffer> {
+        match self {
+            Self::Target(weights) => Ok(weights.f32_state(name)?),
+            Self::Draft(weights) => {
+                let buf = weights.tensor(name)?.buffer;
+                ensure!(buf.dtype() == DType::F32, "expected F32 DSpark {name}");
+                Ok(buf)
+            }
+        }
+    }
+}
+
+/// Owned concatenation of the last three post-Engram attention inputs.
+/// The owning slot and absolute positions are carried through chunk slicing.
+pub struct MainTaps {
+    slot: Arc<Deepseek4Config>,
+    start: usize,
+    values: MlxBuffer,
+    mean: MlxBuffer,
+}
+
+impl MainTaps {
+    pub(super) fn allocate(model: &Flash1017, rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=MAX_ENGRAM_CHUNK_TOKENS).contains(&rows),
+            "invalid tap length"
+        );
+        let device = model.ctx.device();
+        let width = model.shape.hidden_dim() * STAGES;
+        let mut mean = alloc_host_input(device, DType::F32, vec![rows, 4], "HC mean")?;
+        mean.as_mut_slice::<f32>()?.fill(0.25);
+        Ok(Self {
+            slot: model.cfg.clone(),
+            start: model.cache.position(),
+            values: alloc_persistent(device, DType::F32, vec![rows, width], "DSpark main inputs")?,
+            mean,
+        })
+    }
+
+    fn committed_end(&self, model: &Flash1017, start: usize, rows: &Range<usize>) -> Result<usize> {
+        ensure!(Arc::ptr_eq(&self.slot, &model.cfg), "foreign DSpark taps");
+        ensure!(
+            !rows.is_empty()
+                && rows.end <= self.values.shape()[0]
+                && self.start + rows.start == start
+                && self.start + rows.end <= model.cache.position(),
+            "noncontiguous DSpark main input"
+        );
+        Ok(self.start + rows.end)
+    }
+
+    fn features(&self, rows: Range<usize>) -> Result<MlxBuffer> {
+        let width = self.values.shape()[1];
+        let offset = rows.start * width * size_of::<f32>();
+        Ok(self
+            .values
+            .slice_view(offset as u64, rows.len() * width)
+            .with_shape(vec![rows.len(), width])?)
+    }
+
+    pub(super) fn record(
+        &self,
+        graph: &mut Encode<'_, '_>,
+        layer: usize,
+        state: &MlxBuffer,
+    ) -> Result<()> {
+        let Some(index) = layer.checked_sub(self.slot.layer_plans.len() - STAGES) else {
+            return Ok(());
+        };
+        let mean = graph.collapse(state, &self.mean)?;
+        let hidden = graph.shape.hidden_dim();
+        graph.session.barrier_between(&[&mean], &[&self.values]);
+        dispatch_feature_concat_f32(
+            graph.session.encoder_mut(),
+            graph.registry,
+            graph.device.metal_device(),
+            &mean,
+            &self.values,
+            graph.rows.try_into()?,
+            hidden as u32,
+            (index * hidden) as u32,
+            (STAGES * hidden) as u32,
+        )?;
+        Ok(())
+    }
+}
+
+pub struct DraftBlock {
+    /// Seed followed by the greedy Markov-conditioned tokens.
+    pub ids: MlxBuffer,
+    pub logits: MlxBuffer,
+    pub confidence: MlxBuffer,
+}
+
+pub struct Draft {
+    slot: Arc<Deepseek4Config>,
+    weights: Arc<DsparkWeights>,
+    shape: DeepSeek41Shape,
+    // A bound draft borrows its windows and cursor from the current cache on
+    // every call. Only standalone oracle replay owns a second set of rings.
+    standalone: Option<Standalone>,
+}
+
+struct Standalone {
+    rings: [MlxBuffer; STAGES],
+    position: Option<usize>,
+}
+
+impl Draft {
+    /// The caller authenticates the companion against this target publication.
+    pub fn new(model: &Flash1017, weights: Arc<DsparkWeights>) -> Result<Self> {
+        let cfg = weights.config();
+        let shape = match model.shape {
+            DeepSeek41Shape::Main => DeepSeek41Shape::Dspark,
+            DeepSeek41Shape::SyntheticMain => DeepSeek41Shape::SyntheticDspark,
+            _ => anyhow::bail!("expected V4.1 target geometry"),
+        };
+        let layers = model.cfg.layer_plans.len();
+        ensure!(
+            weights.storage() == DsparkStorage::Bf16
+                && weights.target_embedding().buffer.dtype() == DType::BF16
+                && weights.target_head().buffer.dtype() == DType::BF16,
+            "DSpark exact forward requires lossless companion and target"
+        );
+        ensure!(
+            cfg.hidden_size == shape.hidden_dim()
+                && cfg.vocab_size == model.cfg.vocab_size as usize
+                && cfg.experts == shape.experts()
+                && cfg.experts_per_token == shape.top_k()
+                && cfg.feed_forward_size == shape.intermediate_dim()
+                && cfg.output_lora_rank == model.cfg.o_lora_rank as usize
+                && cfg.output_groups == model.cfg.output_groups as usize
+                && cfg.target_layers.map(|i| i as usize) == [layers - 3, layers - 2, layers - 1],
+            "incompatible DSpark target"
+        );
+        let ring = || {
+            alloc_persistent(
+                model.ctx.device(),
+                DType::BF16,
+                vec![1, WINDOW, DIM],
+                "DSpark KV",
+            )
+        };
+        let standalone = if model.identity.has_draft() {
+            None
+        } else {
+            Some(Standalone {
+                rings: [ring()?, ring()?, ring()?],
+                position: Some(0),
+            })
+        };
+        Ok(Self {
+            slot: model.cfg.clone(),
+            weights,
+            shape,
+            standalone,
+        })
+    }
+
+    /// Number of proposals, excluding the target-sampled anchor.
+    pub fn block_size(&self) -> usize {
+        self.weights.config().block_size
+    }
+
+    fn bound_position(&self, model: &Flash1017) -> Result<usize> {
+        ensure!(
+            Arc::ptr_eq(&self.slot, &model.cfg) && model.identity.has_draft(),
+            "expected the bound DSpark cache"
+        );
+        Ok(model.cache.progress().draft)
+    }
+
+    /// Append only the retained target rows. The transaction owner restores
+    /// the cache on failure, including any partially written draft windows.
+    pub fn capture(
+        &self,
+        model: &mut Flash1017,
+        taps: &MainTaps,
+        rows: Range<usize>,
+    ) -> Result<()> {
+        let start = self.bound_position(model)?;
+        let end = taps.committed_end(model, start, &rows)?;
+        ensure!(
+            end <= self.weights.config().context_length,
+            "DSpark context exhausted"
+        );
+        // Nothing reads a window mid-capture. Earlier rows of a long chunk
+        // would be overwritten before the next proposal, so skip their FC too.
+        let keep = rows.len().min(WINDOW);
+        let features = taps.features(rows.end - keep..rows.end)?;
+        let rings = model.cache.draft_views()?;
+        submit(
+            model,
+            &self.weights,
+            self.shape,
+            end - keep,
+            keep,
+            |graph| {
+                let main = graph.draft_main(&features)?;
+                graph.capture_windows(&main, &rings)?;
+                Ok(None)
+            },
+        )?;
+        model.cache.publish_draft(end)
+    }
+
+    /// The anchor is not in the cache yet. Block KV is temporary; neither
+    /// the draft windows nor any target state advance on this path.
+    pub fn propose(&self, model: &mut Flash1017, first: u32) -> Result<DraftBlock> {
+        let position = self.bound_position(model)?;
+        ensure!(
+            position != 0 && position == model.cache.position(),
+            "DSpark windows are not current"
+        );
+        let cfg = self.weights.config();
+        ensure!(
+            (first as usize) < cfg.vocab_size && position + cfg.block_size <= cfg.context_length,
+            "DSpark seed or context out of range"
+        );
+        let rings = model.cache.draft_views()?;
+        submit(
+            model,
+            &self.weights,
+            self.shape,
+            position,
+            cfg.block_size,
+            |graph| graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary)),
+        )?
+        .context("missing DSpark proposal")
+    }
+
+    /// Seed with a prompt prefix at zero. Subsequent calls advance one main
+    /// token, not one draft block. A failed submission invalidates the rings.
+    pub fn forward(
+        &mut self,
+        model: &mut Flash1017,
+        taps: &MainTaps,
+        rows: Range<usize>,
+        first: u32,
+    ) -> Result<Option<DraftBlock>> {
+        ensure!(Arc::ptr_eq(&self.slot, &model.cfg), "foreign DSpark slot");
+        let standalone = self
+            .standalone
+            .as_mut()
+            .context("expected standalone DSpark")?;
+        let start = standalone.position.context("discard failed DSpark state")?;
+        let end = taps.committed_end(model, start, &rows)?;
+        ensure!(
+            start == 0 || rows.len() == 1,
+            "expected one DSpark main row"
+        );
+        let cfg = self.weights.config();
+        ensure!(
+            (first as usize) < cfg.vocab_size
+                && end <= cfg.context_length
+                && (start == 0 || end + cfg.block_size <= cfg.context_length),
+            "DSpark seed or context out of range"
+        );
+        let features = taps.features(rows)?;
+        let block = (start != 0)
+            .then(|| Rotary::new(model.ctx.device(), &self.slot, end, cfg.block_size))
+            .transpose()?;
+        let result = submit(
+            model,
+            &self.weights,
+            self.shape,
+            start,
+            end - start,
+            |graph| {
+                standalone.position = None;
+                let main = graph.draft_main(&features)?;
+                // The standalone B3 seed trace includes initial residuals and HC
+                // mixes, even though it does not produce predictions.
+                if block.is_none() && !cfg!(test) {
+                    graph.capture_windows(&main, &standalone.rings)?;
+                    return Ok(None);
+                }
+                graph.draft_stages(
+                    first,
+                    &self.weights,
+                    &standalone.rings,
+                    Some(&main),
+                    block.as_ref(),
+                )
+            },
+        )?;
+        standalone.position = Some(end);
+        Ok(result)
+    }
+}
+
+fn submit(
+    model: &mut Flash1017,
+    weights: &DsparkWeights,
+    shape: DeepSeek41Shape,
+    start: usize,
+    rows: usize,
+    encode: impl FnOnce(&mut Encode<'_, '_>) -> Result<Option<DraftBlock>>,
+) -> Result<Option<DraftBlock>> {
+    let (executor, registry) = model.ctx.split();
+    let device = executor.device();
+    let rotary = Rotary::new(device, &model.cfg, start, rows)?;
+    let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
+    let mut session = executor
+        .begin()
+        .map(crate::inference::native_observation::session)?;
+    let encoded = encode(&mut Encode {
+        session: &mut session,
+        registry,
+        device,
+        cfg: &model.cfg,
+        weights: GraphWeights::Draft(weights),
+        shape,
+        start,
+        rows,
+        invalid: &invalid,
+        rotary: &rotary,
+    });
+    // Even a partially encoded window update must settle before rollback.
+    session.finish()?;
+    let result = encoded?;
+    ensure!(
+        invalid.as_slice::<u32>()?[0] == 0,
+        "invalid DSpark activation, route or attention"
+    );
+    if let Some(output) = &result {
+        let cfg = weights.config();
+        ensure!(
+            output
+                .ids
+                .as_logical_slice::<i32>()?
+                .iter()
+                .all(|&id| (id as usize) < cfg.vocab_size)
+                && output
+                    .confidence
+                    .as_logical_slice::<f32>()?
+                    .iter()
+                    .all(|x| x.is_finite()),
+            "invalid DSpark prediction"
+        );
+    }
+    Ok(result)
+}
+
+impl Encode<'_, '_> {
+    fn draft_main(&mut self, features: &MlxBuffer) -> Result<MlxBuffer> {
+        let projection = self.linear(features, "fc.weight", true, true)?;
+        self.norm(&projection, "enc.output_norm.weight")
+    }
+
+    fn capture_windows(&mut self, main: &MlxBuffer, rings: &[MlxBuffer; STAGES]) -> Result<()> {
+        for (layer, ring) in rings.iter().enumerate() {
+            self.capture_window(layer, main, ring)?;
+        }
+        Ok(())
+    }
+
+    fn capture_window(&mut self, layer: usize, main: &MlxBuffer, ring: &MlxBuffer) -> Result<()> {
+        #[cfg(test)]
+        let kv = trace::main_kv(layer, || self.window(layer, main, &self.rotary.base))?;
+        #[cfg(not(test))]
+        let kv = self.window(layer, main, &self.rotary.base)?;
+        let keep = self.rows.min(WINDOW);
+        let skip = self.rows - keep;
+        let tail = kv.slice_view((skip * DIM * 2) as u64, keep * DIM);
+        self.session.barrier_between(&[&tail], &[ring]);
+        dispatch_kv_cache_copy(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device.metal_device(),
+            &tail,
+            ring,
+            ((self.start + skip) % WINDOW) as u32,
+            DIM as u32,
+            keep as u32,
+            WINDOW as u32,
+            true,
+        )?;
+        Ok(())
+    }
+
+    // Standalone replay interleaves main projections and block attention.
+    // Bound proposals instead start at the already published main cursor.
+    fn draft_stages(
+        &mut self,
+        first: u32,
+        weights: &DsparkWeights,
+        rings: &[MlxBuffer; STAGES],
+        main: Option<&MlxBuffer>,
+        block: Option<&Rotary>,
+    ) -> Result<Option<DraftBlock>> {
+        let cfg = weights.config();
+        let main_rows = if main.is_some() { self.rows } else { 0 };
+        let committed = self.start + main_rows;
+        let mut tokens = [cfg.noise_token_id; 5];
+        tokens[0] = first;
+        self.rows = cfg.block_size;
+        let mut state = self.embed(&tokens[..self.rows])?;
+        let mut previous = alloc_host_input(
+            self.device,
+            DType::F32,
+            vec![self.rows, 4],
+            "DSpark pre-mix",
+        )?;
+        for row in previous.as_mut_slice::<f32>()?.chunks_exact_mut(4) {
+            row.copy_from_slice(&[1., 0., 0., 0.]);
+        }
+        let next = alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, 4],
+            "DSpark next mix",
+        )?;
+        for (layer, ring) in rings.iter().enumerate() {
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.residual_in"), &state)?;
+            if let Some(main) = main {
+                self.rows = main_rows;
+                self.capture_window(layer, main, ring)?;
+                self.rows = cfg.block_size;
+            }
+            if let Some(block) = block {
+                let (x, post, comb) = self.hc_pre(layer, "attn", &state, &previous, &next)?;
+                let y = self.draft_attention(layer, &x, ring, &block.base, committed)?;
+                state = self.hc_post(&state, &y, &post, &comb)?;
+                let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &next, &previous)?;
+                let y = self.ffn(layer, &x, None)?;
+                state = self.hc_post(&state, &y, &post, &comb)?;
+            } else {
+                #[cfg(test)]
+                for key in ["hc_attn.previous", "hc_ffn.next"] {
+                    trace::hold(&format!("blk.{layer}.{key}"), &previous)?;
+                }
+            }
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
+        }
+        block
+            .map(|_| self.draft_heads(&state, &previous, first, weights))
+            .transpose()
+    }
+
+    fn draft_attention(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+        ring: &MlxBuffer,
+        phases: &MlxBuffer,
+        committed: usize,
+    ) -> Result<MlxBuffer> {
+        let (_, q) = self.query(layer, x, phases)?;
+        let block = self.window(layer, x, phases)?;
+        let sinks = self
+            .weights
+            .f32_state(&format!("blk.{layer}.attn_sinks.weight"))?;
+        let output = alloc(
+            self.device,
+            DType::BF16,
+            q.shape().to_vec(),
+            "DSpark attention",
+        )?;
+        self.session
+            .barrier_between(&[&q, ring, &block, sinks], &[&output, self.invalid]);
+        dispatch_deepseek41_dspark_attention(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            &q,
+            ring,
+            &block,
+            sinks,
+            self.invalid,
+            &output,
+            committed.min(WINDOW) as u32,
+        )?;
+        #[cfg(test)]
+        for (name, view) in [
+            ("q", &q),
+            ("output", &output),
+            ("sinks", sinks),
+            ("ring", ring),
+        ] {
+            trace::hold(&format!("blk.{layer}.{name}"), view)?;
+        }
+        self.attention_output(layer, &output, phases)
+    }
+}

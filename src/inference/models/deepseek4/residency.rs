@@ -142,7 +142,32 @@ impl Deepseek4Weights {
         if !matches!(cfg.variant, super::Deepseek4Variant::V4Flash0731) {
             return Err(WeightResidencyError::UnsupportedVariant);
         }
-        let specs = validate_tensor_catalog(gguf, cfg)?;
+        Self::load_resident(gguf, cfg, device, false)
+    }
+
+    pub(super) fn load_flash1017(
+        gguf: &GgufFile,
+        cfg: &Deepseek4Config,
+        device: MlxDevice,
+    ) -> Result<Self, WeightResidencyError> {
+        if !matches!(cfg.variant, super::Deepseek4Variant::V41Flash1017(_))
+            || !gguf.is_tensor_excluded(super::engram::reader::ENGRAM_TABLE_NAME)
+        {
+            return Err(WeightResidencyError::UnsupportedVariant);
+        }
+        Self::load_resident(gguf, cfg, device, true)
+    }
+
+    fn load_resident(
+        gguf: &GgufFile,
+        cfg: &Deepseek4Config,
+        device: MlxDevice,
+        flash: bool,
+    ) -> Result<Self, WeightResidencyError> {
+        let mut specs = validate_tensor_catalog(gguf, cfg)?;
+        if flash {
+            specs.retain(|spec| spec.name != super::engram::reader::ENGRAM_TABLE_NAME);
+        }
         for spec in &specs {
             let info = gguf.tensor_info(&spec.name).ok_or_else(|| {
                 WeightResidencyError::MissingAfterCatalog {
@@ -201,6 +226,22 @@ impl Deepseek4Weights {
                 }
             };
             validate_loaded_buffer(&spec.name, spec.role, info.byte_len, &buffer)?;
+            // convert.py rounds the FP8 grouped projection to BF16 on load.
+            // The lossless file keeps all F32 values, including subnormals.
+            let (buffer, ggml_type) = if flash
+                && spec.name.ends_with(".attn_output_a.weight")
+                && info.ggml_type == GgmlType::F32
+            {
+                let rounded = output_a_bf16(&device, &buffer).map_err(|source| {
+                    WeightResidencyError::Load {
+                        name: spec.name.clone(),
+                        source,
+                    }
+                })?;
+                (rounded, GgmlType::BF16)
+            } else {
+                (buffer, info.ggml_type)
+            };
             let bytes = u64::try_from(buffer.data_byte_len()).map_err(|_| {
                 WeightResidencyError::ByteOverflow {
                     name: spec.name.clone(),
@@ -228,7 +269,7 @@ impl Deepseek4Weights {
                 spec.name,
                 ResidentTensor {
                     role: spec.role,
-                    ggml_type: info.ggml_type,
+                    ggml_type,
                     shape: info.shape.clone(),
                     buffer,
                 },
@@ -336,6 +377,19 @@ impl Deepseek4Weights {
     }
 }
 
+fn output_a_bf16(device: &MlxDevice, weight: &MlxBuffer) -> Result<MlxBuffer, MlxError> {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    let mut out = device.alloc_buffer(
+        weight.element_count() * 2,
+        DType::BF16,
+        weight.shape().to_vec(),
+    )?;
+    out.as_mut_slice::<u16>()?
+        .reinterpret_cast_mut::<half::bf16>()
+        .convert_from_f32_slice(weight.as_slice::<f32>()?);
+    Ok(out)
+}
+
 fn validate_storage_type(
     name: &str,
     role: TensorRole,
@@ -376,7 +430,10 @@ fn validate_loaded_buffer(
                 actual: buffer.dtype(),
             });
         }
-    } else if !matches!(buffer.dtype(), DType::F32 | DType::F16 | DType::U8) {
+    } else if !matches!(
+        buffer.dtype(),
+        DType::F32 | DType::F16 | DType::BF16 | DType::U8
+    ) {
         return Err(WeightResidencyError::LoadedDtype {
             name: name.to_string(),
             expected: DType::U8,

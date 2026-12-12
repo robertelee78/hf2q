@@ -159,7 +159,7 @@ fn body_114_gib_names_the_needed_limit_without_tuning_or_lowering_quality() {
     assert_eq!(assessment.required_physical_bytes, 127 * gib + gib / 8);
     assert!(report.contains("Binding limit: configured Metal working-set limit"));
     assert!(report.contains("PROVISIONAL V4.1"));
-    assert!(report.contains("Serving remains unsupported"));
+    assert!(report.contains("resource fit does not authorize serving"));
     assert_eq!(plan.envelope.slots, 4);
     assert_eq!(plan.envelope.context_tokens, 1024);
 }
@@ -370,7 +370,7 @@ fn standard_policy_refuses_114_gib_body_on_128_gib_physical_limit() {
     assert!(plan.require_admission(&capacity).is_err());
     let report = plan.report(&capacity, None).unwrap();
     assert!(report.contains("Refusal: physical memory minus OS reserve is insufficient"));
-    assert!(report.contains("Serving remains unsupported"));
+    assert!(report.contains("resource fit does not authorize serving"));
 }
 
 #[test]
@@ -434,29 +434,21 @@ fn parsed_header_logical_weights_replace_norm_storage_and_exclude_engram() {
 }
 
 #[test]
-fn shared_plan_report_preserves_both_explicit_kv_budget_warnings() {
+fn shared_plan_report_requires_all_configured_flash1017_slots() {
     let (_directory, gguf) = fixture(true);
     let plan = ResourcePlan::from_gguf(&gguf, 129, 4, policy()).unwrap();
     let capacity = capacity(1 << 40, 0, 1 << 40);
     let one_slot = plan.planned_kv_bytes / 4;
-    let one_message =
-        "Warning: one full-context slot is estimated to exceed the shared KV-cache budget";
-    let all_message = "Warning: all 4 slots at full context are estimated to exceed the shared KV-cache budget; admission remains demand-based";
-    let below_one = plan.report(&capacity, Some(one_slot - 1)).unwrap();
-    assert!(below_one.contains(one_message));
-    assert!(!below_one.contains(all_message));
-    for budget in [one_slot, plan.planned_kv_bytes - 1] {
+    for budget in [one_slot - 1, one_slot, plan.planned_kv_bytes - 1] {
         let report = plan.report(&capacity, Some(budget)).unwrap();
-        assert!(!report.contains(one_message));
-        assert!(report.contains(all_message));
+        assert!(report.contains("V4.1 reserves all 4 slots at load"));
+        assert!(!report.contains("admission remains demand-based"));
     }
-    for budget in [None, Some(plan.planned_kv_bytes)] {
+    for budget in [None, Some(0), Some(plan.planned_kv_bytes)] {
         let report = plan.report(&capacity, budget).unwrap();
-        assert!(!report.contains(one_message));
-        assert!(!report.contains(all_message));
+        assert!(!report.contains("Insufficient KV-cache budget"));
     }
-    // These reports are the verbatim DeepSeek branch rendered by info, even
-    // though V4.1's legacy flat bytes/token field is deliberately unavailable.
+    let below_one = plan.report(&capacity, Some(one_slot - 1)).unwrap();
     assert!(below_one.contains("V4.1 shared-source KV bytes per slot"));
-    assert!(below_one.contains("Serving remains unsupported"));
+    assert!(below_one.contains("resource fit does not authorize serving"));
 }

@@ -9,10 +9,10 @@ mod joint_decode;
 #[cfg(test)]
 mod mixed_step_tests;
 mod progress;
-mod sampling;
+pub(super) mod sampling;
 mod slot_provision;
 mod slots;
-mod stream;
+pub(super) mod stream;
 
 pub(super) use sampling::generate_once;
 pub(super) use slots::{
@@ -803,6 +803,9 @@ impl Deepseek4LoadedModel {
         // This constructor also has direct callers. Reject before touching
         // the 0731 tokenizer, device or recovery-anchor directory.
         let architecture = gguf.metadata_string("general.architecture").unwrap_or_default();
+        crate::serve::deepseek_encoding::DeepseekEncoding::for_architecture(architecture)
+            .context("expected a DeepSeek-V4 text architecture")?
+            .require_graph()?;
         let template = Self::serving_chat_template(architecture)
             .context("expected a DeepSeek-V4 text architecture")?;
         super::engine::LoadedModel::validate_architecture_for_load(architecture, &opts.model_path)?;
@@ -1403,6 +1406,9 @@ impl Deepseek4LoadedModel {
             cache_grew,
         );
         self.reset_live_cache_preserving_turn_anchor()?;
+        if let Some(trace) = &progress.trace {
+            trace.restored(&self.committed_tokens, "reset");
+        }
         progress.plan_prefill(
             0,
             prompt_tokens.len(),
@@ -1500,6 +1506,9 @@ impl Deepseek4LoadedModel {
             self.committed_tokens.len()
         );
         self.live_logits = None;
+        if let Some(trace) = &progress.trace {
+            trace.restored(&self.committed_tokens, cache_action);
+        }
         progress.plan_prefill(
             cached_tokens,
             prompt_tokens.len().saturating_sub(cached_tokens),
@@ -1588,7 +1597,7 @@ impl Deepseek4LoadedModel {
                 );
                 self.committed_tokens.extend_from_slice(tokens);
                 plan.cursor += tokens.len();
-                progress.advance_prefill(tokens.len());
+                progress.advance_prefill(tokens.len(), self.committed_tokens.len());
             }
             let state = state.context("DeepSeek-V4 recovery-tail prefill produced no state")?;
             anyhow::ensure!(
@@ -1624,7 +1633,7 @@ impl Deepseek4LoadedModel {
         self.committed_tokens
             .extend_from_slice(&prompt_tokens[plan.cursor..end]);
         plan.cursor = end;
-        progress.advance_prefill(batch);
+        progress.advance_prefill(batch, self.committed_tokens.len());
         anyhow::ensure!(
             !cancelled(),
             "DeepSeek-V4 generation cancelled after committed prefill chunk"
@@ -1686,7 +1695,7 @@ impl Deepseek4LoadedModel {
             self.committed_tokens
                 .extend_from_slice(&tokens[offset..offset + batch]);
             offset += batch;
-            progress.advance_prefill(batch);
+            progress.advance_prefill(batch, self.committed_tokens.len());
         }
         while offset < tokens.len() {
             // Width per chunk, as in the resumable path.
@@ -1702,7 +1711,7 @@ impl Deepseek4LoadedModel {
             );
             self.committed_tokens.extend_from_slice(chunk);
             offset += rows;
-            progress.advance_prefill(rows);
+            progress.advance_prefill(rows, self.committed_tokens.len());
         }
         Ok(state)
     }
@@ -1812,6 +1821,9 @@ impl Deepseek4LoadedModel {
                     .then_some(recovery_position)
                     .unwrap_or(0),
             );
+        if let Some(trace) = &progress.trace {
+            trace.restored(&self.committed_tokens, cache_action);
+        }
         progress.plan_prefill(cached_tokens, work_tokens, cache_action);
         if prompt_tokens.len() == cached_tokens {
             return self

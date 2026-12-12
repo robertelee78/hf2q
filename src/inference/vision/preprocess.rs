@@ -82,7 +82,7 @@ fn validate_decoded_image_extent(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-fn validate_decode_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+pub(crate) fn validate_decode_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| anyhow!("inspect image header: {error}"))?;

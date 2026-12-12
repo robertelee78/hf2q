@@ -294,7 +294,7 @@ fn route_stream_fragment(
 /// Per-request DeepSeek stream protocol state, separated from the verifier
 /// loop so SlotAware can interleave several generations without losing DSML
 /// tool-call framing, reasoning boundaries, or semantic-TTFT accounting.
-pub(super) struct StreamRouter {
+pub(in crate::serve::api) struct StreamRouter {
     reasoning: Option<ReasoningSplitter>,
     tools: Option<ToolCallSplitter>,
     tool_body: String,
@@ -306,7 +306,7 @@ pub(super) struct StreamRouter {
 }
 
 impl StreamRouter {
-    pub(super) fn new(
+    pub(in crate::serve::api) fn new(
         registration: Option<&ModelRegistration>,
         reasoning_forced_open: bool,
         request_started: Instant,
@@ -325,7 +325,7 @@ impl StreamRouter {
         }
     }
 
-    pub(super) fn push(
+    pub(in crate::serve::api) fn push(
         &mut self,
         fragment: &str,
         decoded_running: &str,
@@ -350,11 +350,21 @@ impl StreamRouter {
         )
     }
 
-    pub(super) fn finish(
+    pub(in crate::serve::api) fn finish(
         &mut self,
         runtime: &mut Option<GrammarRuntime>,
         registration: Option<&ModelRegistration>,
         events: &mpsc::Sender<GenerationEvent>,
+    ) -> Result<bool> {
+        self.finish_with_length_cut(runtime, registration, events, false)
+    }
+
+    pub(in crate::serve::api) fn finish_with_length_cut(
+        &mut self,
+        runtime: &mut Option<GrammarRuntime>,
+        registration: Option<&ModelRegistration>,
+        events: &mpsc::Sender<GenerationEvent>,
+        length_cut: bool,
     ) -> Result<bool> {
         if let Some(splitter) = self.reasoning.as_mut() {
             if let Some((slot, text)) = splitter.finish() {
@@ -388,9 +398,10 @@ impl StreamRouter {
             // A complete parameter delimiter can leave no buffered tail
             // even though the outer calls block is still unfinished.
             if splitter.in_tool_call() {
-                anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
-            }
-            if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
+                if !length_cut {
+                    anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
+                }
+            } else if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
                 emit_or_buffer_content(
                     text,
                     &mut self.pending_content_whitespace,
@@ -414,7 +425,7 @@ impl StreamRouter {
         Ok(self.saw_tool)
     }
 
-    pub(super) fn first_visible_at(&self) -> Option<Duration> {
+    pub(in crate::serve::api) fn first_visible_at(&self) -> Option<Duration> {
         self.first_visible_at
     }
 }
@@ -431,6 +442,7 @@ pub(in crate::serve::api) fn generate_stream(
 ) -> SerialStreamResult {
     let scratch_guard = RequestScratchGuard::new();
     let mut progress = RequestProgress::start("stream", prompt_tokens.len(), params.max_tokens);
+    progress.trace = params.omp_trace.clone();
     let run = (|| -> Result<()> {
         let request_started = Instant::now();
         let prefill_started = request_started;
@@ -518,6 +530,9 @@ pub(in crate::serve::api) fn generate_stream(
             finish_reason = "tool_calls";
         }
         validate_grammar_terminal(runtime.as_ref(), params.grammar_kind, finish_reason)?;
+        if let Some(trace) = &params.omp_trace {
+            trace.complete(prompt_tokens, &loaded.committed_tokens, cached_tokens)?;
+        }
         let decode_duration = decode_started.elapsed();
         let semantic_ttft = router.first_visible_at().unwrap_or_else(|| request_started.elapsed());
         events

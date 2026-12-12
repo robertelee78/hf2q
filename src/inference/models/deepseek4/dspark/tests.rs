@@ -33,6 +33,7 @@ fn synthetic_contract() -> Contract {
     Contract {
         config: c,
         merge_count: 2,
+        padding_token_id: 1,
         target: TargetGeometry {
             layers: 40,
             experts: 384,

@@ -100,6 +100,14 @@ pub fn build_metadata(
     let display_name = ids.name.clone().unwrap_or_else(|| raw_name.into());
     let mut output =
         emit_general_prelude("deepseek41", display_name, &ids, None, model_card, sampling);
+    // A text-only export of a vision-capable checkpoint still owns its VL
+    // routing biases. Only a source explicitly without vision omits them.
+    if wrapper.get("vision_enabled") == Some(&Value::Bool(false)) {
+        if wrapper.get("vision_config").is_some() {
+            return Err("vision-disabled deepseek_v41 cannot declare vision_config".into());
+        }
+        output.push(("deepseek41.vision_enabled".into(), MetaValue::Bool(false)));
+    }
     for (key, source) in [
         ("block_count", "num_hidden_layers"),
         ("context_length", "max_position_embeddings"),

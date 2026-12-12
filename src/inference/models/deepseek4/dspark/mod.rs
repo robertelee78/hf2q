@@ -23,7 +23,8 @@ use thiserror::Error;
 pub use metadata::{DsparkConfig, DsparkStorage, TokenMapIdentity};
 pub use target::{inspect_target, DsparkTargetWeights};
 
-use catalog::{tensor_specs, validate_catalog, validate_ranges};
+pub(crate) use catalog::validate_ranges;
+use catalog::{tensor_specs, validate_catalog};
 use metadata::{validate_drafter, Contract};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,7 +262,7 @@ pub fn inspect_drafter(gguf: &GgufFile) -> Result<(DsparkConfig, DsparkStorage),
     Ok((contract.config, storage))
 }
 
-fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
+pub(crate) fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
     // Preserve native's canonical split-name classification while explicitly
     // refusing every drafter split member before pathless bounded parsing.
     // Metadata declarations are independently refused by validate_drafter.
@@ -306,6 +307,7 @@ pub(crate) fn load_converted_b3(
     device: MlxDevice,
     token_map: TokenMapIdentity,
     merge_count: usize,
+    padding_token_id: usize,
 ) -> Result<DsparkWeights, DsparkLoadError> {
     let mut config = DsparkConfig::reference();
     config.context_length = 16;
@@ -324,6 +326,7 @@ pub(crate) fn load_converted_b3(
         target: metadata::TargetGeometry { layers: 8, experts: 16, experts_per_token: 6 },
         token_map,
         merge_count,
+        padding_token_id,
     };
     let target = Arc::new(DsparkTargetWeights::load_synthetic_path(target_path, device.clone(), &contract)?);
     let drafter = open_header(drafter_path, ArtifactRole::Drafter)?;

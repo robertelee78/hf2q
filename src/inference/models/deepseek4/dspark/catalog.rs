@@ -166,7 +166,7 @@ pub(super) fn storage_error(
 
 /// The native parser checks sizes/types, but non-wire43 directories can still
 /// describe overlapping or unaligned extents. Refuse those before any mapping.
-pub(super) fn validate_ranges(gguf: &GgufFile, role: ArtifactRole) -> Result<(), DsparkLoadError> {
+pub(crate) fn validate_ranges(gguf: &GgufFile, role: ArtifactRole) -> Result<(), DsparkLoadError> {
     let mut infos: Vec<&TensorInfo> = gguf
         .tensor_names()
         .into_iter()

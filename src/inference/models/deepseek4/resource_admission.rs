@@ -245,10 +245,7 @@ impl ResourcePlan {
                     policy.engram_workers,
                     policy.engram_io_policy,
                 )?;
-                let table_rows = gguf
-                    .tensor_source(super::engram::reader::ENGRAM_TABLE_NAME)?
-                    .row_decoder()?
-                    .row_count();
+                let table_rows = super::engram::reader::table_decoder(gguf)?.row_count();
                 ensure!(
                     table_rows == hash.total_table_rows(),
                     "Engram: table rows differ from serialized hash bucket geometry"

@@ -1693,6 +1693,20 @@ Acceptance:
 - After a prefix-cache hit, the drafter's acceptance rate matches a cold run on the same prompt within the B6 envelope.
 - Block size clamped to 5.
 
+Single-slot transaction: use the pending target token as the seed. Read the
+three confirmed hidden-state windows without advancing them. Verify the seed
+and up to five greedy proposals together. Draw in target order with the same
+request-local sampler, masks, penalties and forced transitions as ordinary
+decode; the drafter consumes no target randomness. Stop at the first mismatch
+or terminal decision, or draw one bonus on full acceptance. The mismatch or
+bonus is the next seed unless terminal. Commit only the inputs that produced
+reachable decisions, not the last prediction. Restore overwriteable state and
+replay that input prefix on partial acceptance. Publish streamed bytes only
+after all retained target and draft rows commit. Cancellation before commit
+restores the block checkpoint; fatal Metal failures retire the worker. Fingerprint
+the exact draft digest, depth and row policy. Prompt and recovery anchors
+include all three draft windows. This diagnostic is not a performance default.
+
 Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.
@@ -1838,6 +1852,13 @@ Acceptance:
 
 - Synthetic parity for mixed text/image prompts; image-bearing prefixes never collide with text-only prefixes.
 - The reference's single-chunk image prefill constraint (`model.py:1258`) is either preserved or lifted with its own parity proof.
+
+Execution policy: the lossless experimental server opts into its generation's
+projector with `VISION_MODE=on`. Images may cross prefill chunks. The mixed
+oracle (`scripts/adr066_replay/mixed.py`) compares one-shot, serial and
+3/2/3-token appends, splitting before the image end, with flash attention
+both off and on for matrix and chunked runs. Prefix reuse is memory-only
+and requires the same decoded RGB pixels, geometry, positions and types.
 
 Repository ownership: hf2q.
 
@@ -2333,6 +2354,17 @@ DeepSeek-V4-Flash-0731 remains supported in the same binary. The canonical V4.1 
 The owner requested execution-ready tasks after mission-aligned Opus review on 2026-12-07. That independent review passed with no blocking design findings. The accepted defaults below retain the earlier design choices while superseding the former IQ1-first sequence; this is design approval, not implementation acceptance.
 
 Execution targets the latest unpruned model, full-quality-first ordering and matching the working mlx-serve Lossless baseline. No approval here claims an implementation gate passed or permits weakening a quality/performance threshold.
+
+For the experimental text path, `scripts/serve_deepseek41_opencode.sh`
+selects the lossless split verifier and four full-context slots by default.
+One to four slots share a layer-major GPU transaction; each keeps its own
+attention arena, Engram history, prefix anchors and output state. Solo and
+joint rows retain identical projection shapes. Use `--scheduler fifo-serial`
+for the one-slot serial fallback. Static inspection does not grant live
+memory admission. DSpark forward parity is separate
+from permission to speculate: `scripts/adr066_replay/dspark.py` measures
+the converted target and drafter against B3 with the frozen B6 limits.
+It does not qualify rollback, acceptance rates or served performance.
 
 1. **Numerical contracts.** Full-forward diagnostics retain exact-input/tolerance proofs. Production adopts only the B6-declared served modes with G7/Q2a quality evidence; approximate replay is never called exact.
 2. **Storage.** Measure current host inventory and the first-target staging budget in Q1. The old whole-program 8 TB recommendation is not a prerequisite to the existing Lossless baseline.

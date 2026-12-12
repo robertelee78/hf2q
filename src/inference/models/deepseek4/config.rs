@@ -381,7 +381,8 @@ impl Deepseek4Config {
             || self.rms_norm_eps <= 0.0
             || self.hash_layer_count > self.num_hidden_layers
             || self.rope_factor <= 0.0
-            || self.original_context_length == 0
+            || (self.original_context_length == 0
+                && matches!(self.variant, Deepseek4Variant::V4Flash0731))
             || self.yarn_beta_fast <= 0.0
             || self.yarn_beta_slow <= 0.0
         {

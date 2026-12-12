@@ -856,6 +856,10 @@ pub struct InfoArgs {
     )]
     pub mmproj: Option<PathBuf>,
 
+    /// Inspect an optional V4.1 DSpark companion without activating it.
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    pub dspark: Option<PathBuf>,
+
     #[command(flatten)]
     pub planning: ServePlanningArgs,
 }
@@ -1575,11 +1579,9 @@ pub struct ServePlanningArgs {
     pub scheduler: Option<SchedulerArg>,
 
     /// Maximum concurrent active conversations under `inflight-batched`.
-    /// Overrides `[serve] max_slots`. “Maximum” means slots are admitted on
-    /// demand; this does not divide the context available to each slot.
-    /// The default is 4 under inflight-batched and the accepted range is 1-8
-    /// on every family; a value above 8 is rejected because raising the bound
-    /// requires a hands-on qualification at the new width.
+    /// Overrides `[serve] max_slots`. Each slot keeps the full context.
+    /// Default: 4. DeepSeek-V4.1 accepts 1–4 and reserves all slots at load;
+    /// other families accept 1–8 with demand-based admission.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_slots: Option<u32>,
 

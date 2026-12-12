@@ -17,7 +17,18 @@ pub(crate) struct DsmlTags {
     pub parameter_close: &'static str,
 }
 
-pub(crate) const V41_REFUSAL: &str = "DeepSeek V4.1 metadata/storage inspection only; the deepseek41 inference graph is not qualified or admitted by this build";
+pub(crate) const V41_REFUSAL: &str = "deepseek41 is not supported by the DeepSeek-V4 0731 graph; use experimental text serving";
+
+#[derive(Debug, thiserror::Error)]
+#[error("deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1")]
+pub(crate) struct V41AcknowledgementRequired;
+
+pub(crate) fn require_v41_serving() -> anyhow::Result<()> {
+    if std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() != Ok("1") {
+        return Err(V41AcknowledgementRequired.into());
+    }
+    Ok(())
+}
 
 impl DeepseekEncoding {
     pub(crate) fn for_architecture(arch: &str) -> Option<Self> {
@@ -88,6 +99,15 @@ pub(super) fn render_v41(
     enable_thinking: bool,
     kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> anyhow::Result<String> {
+    Ok(encode_v41(messages, tools, enable_thinking, kwargs)?.into_text())
+}
+
+pub(super) fn encode_v41(
+    messages: &[super::api::schema::ChatMessage],
+    tools: Option<&[super::api::schema::Tool]>,
+    enable_thinking: bool,
+    kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<v41::EncodedPrompt> {
     let mut messages: Vec<v41::Message> = serde_json::from_value(serde_json::to_value(messages)?)?;
     // Offline render callers do not pass through HTTP request preparation.
     normalize_v41_roles(messages.iter_mut().map(|message| &mut message.role));
@@ -97,6 +117,14 @@ pub(super) fn render_v41(
         }
         messages[0].tools = serde_json::from_value(serde_json::to_value(tools)?)?;
     }
+    let options = v41_options(enable_thinking, kwargs)?;
+    Ok(v41::encode_messages_with_context(&messages, &[], options)?)
+}
+
+pub(super) fn v41_options(
+    enable_thinking: bool,
+    kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<v41::EncodeOptions> {
     let mut options = v41::EncodeOptions::new(if enable_thinking {
         v41::ThinkingMode::Thinking
     } else {
@@ -111,5 +139,5 @@ pub(super) fn render_v41(
             anyhow::anyhow!("DeepSeek-V4.1 drop_thinking must be boolean")
         })?;
     }
-    Ok(v41::encode_messages(&messages, options)?)
+    Ok(options)
 }

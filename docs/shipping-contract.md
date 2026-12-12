@@ -403,10 +403,23 @@ good operator UX merely because a release script exports it.
 Documented knobs for controlled measurement. Activating them requires
 an explicit acknowledgment: `HF2Q_UNSAFE_EXPERIMENTS=1`.
 
-DeepSeek-V4.1 source conversion (`deepseek_v41` → `deepseek41`) is
-experimental under this acknowledgment. It emits a base text artifact and
-records excluded vision and DSpark tensors. This does not admit native
-generation or serving, and never selects the 0731 loader as a fallback.
+DeepSeek-V4.1 source conversion (`deepseek_v41` → `deepseek41`) and
+experimental serving both require this acknowledgment. The
+`scripts/serve_deepseek41_opencode.sh` launcher accepts a complete lossless
+split generation with its Engram shard. Use `CHECK_ONLY=1` for static
+inspection; loading also requires actual Metal capacity. The default
+`--scheduler inflight-batched --max-slots 4` reserves the full cache for
+each configured slot (1–4) at load. Use `--scheduler fifo-serial --max-slots 1`
+for serial execution. Both routes support in-memory prefix reuse.
+Companion validation alone does not activate DSpark or vision. To enable
+OpenAI chat images, set `VISION_MODE=on` on the launcher or
+`HF2Q_DEEPSEEK41_VISION=on` on the server. The projector must belong to
+the selected generation; `--mmproj` may assert its path, not substitute
+another file. Each request accepts up to four `image_url` parts. Expanded
+images count against the context limit. An oversized multimodal request
+returns HTTP 400 rather than truncating or summarizing across an image.
+GLP, KV grafts, disk persistence and standalone generation remain unsupported.
+No path falls back to the 0731 graph.
 
 | Var | Unsafe-ack | Purpose |
 |---|---|---|

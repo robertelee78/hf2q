@@ -30,6 +30,39 @@ pub struct DsparkTargetWeights {
 }
 
 impl DsparkTargetWeights {
+    /// Bind only the loaded verifier's validated BF16 views, never a second
+    /// mapping or caller-supplied embedding/head buffers.
+    pub(in crate::inference::models::deepseek4) fn from_resident(
+        gguf: &GgufFile,
+        weights: &super::super::Deepseek4Weights,
+        device: MlxDevice,
+    ) -> anyhow::Result<Self> {
+        let contract = Contract::reference();
+        let token_map = validate_target(gguf, &contract)?;
+        let view = |name| -> anyhow::Result<Tensor> {
+            let matrix = weights.raw_matrix_ref(name)?;
+            anyhow::ensure!(
+                matrix.ggml_type == GgmlType::BF16,
+                "expected resident BF16 {name}"
+            );
+            Ok(Tensor {
+                buffer: matrix
+                    .buffer
+                    .slice_view(0, matrix.shape.iter().product())
+                    .with_shape(matrix.shape.to_vec())?,
+                ggml_type: matrix.ggml_type,
+            })
+        };
+        Ok(Self {
+            config: contract.config,
+            target_geometry: contract.target,
+            token_map,
+            embedding: view("token_embd.weight")?,
+            head: view("output.weight")?,
+            _device: device,
+        })
+    }
+
     pub fn load_path(path: &Path, device: MlxDevice) -> Result<Self, DsparkLoadError> {
         Self::load_path_with_contract(path, device, &Contract::reference())
     }
@@ -211,7 +244,7 @@ pub(super) fn validate_target(
         expect_f32(gguf, role, &format!("deepseek41.{key}"), expected)?;
     }
     super::metadata::expect_bool(gguf, role, "deepseek41.expert_weights_norm", true)?;
-    validate_token_settings(gguf, role)?;
+    validate_token_settings(gguf, role, contract.padding_token_id)?;
     let token_map = validate_token_map(gguf, contract, role)?;
     if c.target_layers
         .iter()

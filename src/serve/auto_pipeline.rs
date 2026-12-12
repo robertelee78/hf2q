@@ -125,6 +125,11 @@ fn map_quant_to_cli(quant: QuantType) -> Result<&'static str> {
         QuantType::Q5_K_M => "q5_k_m",
         QuantType::Q4_K_M => "q4_k_m",
         QuantType::Q3_K_M => "q3_k_m",
+        QuantType::MXFP4_MOE => {
+            return Err(anyhow!(
+                "MXFP4_MOE does not select a unique conversion profile; supply the converted split model"
+            ))
+        }
         QuantType::IQ2_XXS => {
             return Err(anyhow!(
                 "hf2q convert has no IQ2_XXS target; IQ2_XXS identifies external GGUF files only"
@@ -756,6 +761,7 @@ mod tests {
         assert_eq!(map_quant_to_cli(QuantType::Q4_K_M).unwrap(), "q4_k_m");
         assert_eq!(map_quant_to_cli(QuantType::Q3_K_M).unwrap(), "q3_k_m");
         assert!(map_quant_to_cli(QuantType::IQ2_XXS).is_err());
+        assert!(map_quant_to_cli(QuantType::MXFP4_MOE).is_err());
     }
 
     #[test]

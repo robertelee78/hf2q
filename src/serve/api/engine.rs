@@ -434,9 +434,13 @@ pub struct SamplingParams {
     /// This deliberately does not participate in `PromptCacheKey`: it
     /// describes prompt layout, not generation semantics.
     pub stable_prompt_prefix_tokens: Option<usize>,
+    /// Exact native prompt controls for Flash-1017 prefix compatibility.
+    pub v41_options: Option<crate::core::deepseek_v41_encoding::EncodeOptions>,
+    pub(crate) v41_images: Option<Arc<super::engine_deepseek41::vision::PromptImages>>,
+    pub(crate) omp_trace: Option<Arc<super::omp_trace::Witness>>,
     pub(crate) gemma_full_input_checkpoint: Option<gemma_full_input::Checkpoint>,
 
-    /// Digest of the authoritative vision embeddings and image-grid layout
+    /// Digest of the authoritative vision inputs and image-grid layout
     /// used to replace placeholder tokens in this request. `None` is the
     /// text-only contract. Prompt/KV caches include this value so identical
     /// placeholder token streams backed by different images cannot collide.
@@ -477,6 +481,9 @@ impl Default for SamplingParams {
             reasoning_end_tokens: None,
             reasoning_close_tokens: None,
             stable_prompt_prefix_tokens: None,
+            v41_options: None,
+            v41_images: None,
+            omp_trace: None,
             gemma_full_input_checkpoint: None,
             vision_fingerprint: None,
             #[cfg(test)]
@@ -857,6 +864,7 @@ pub enum LoadedArch {
     Qwen3VlText,
     /// DeepSeek-V4-Flash native compressed-attention runtime.
     Deepseek4,
+    Deepseek41,
 }
 
 /// Text-model contract for a separately loaded vision projector.
@@ -1379,6 +1387,7 @@ pub(crate) fn make_synthetic_kv_engine_for_test(
 
     Engine {
         inner: Arc::new(EngineInner {
+            v41_tokenizer: Default::default(),
             tx,
             supervisor: EngineSupervisor::new(),
             route_decision: None,
@@ -1439,6 +1448,7 @@ pub(crate) fn make_synthetic_engine_for_test(arch: LoadedArch) -> Engine {
 
     Engine {
         inner: Arc::new(EngineInner {
+            v41_tokenizer: Default::default(),
             tx,
             supervisor: EngineSupervisor::new(),
             route_decision: None,
@@ -1516,6 +1526,7 @@ pub(crate) fn make_synthetic_engine_over_budget(
 
     Engine {
         inner: Arc::new(EngineInner {
+            v41_tokenizer: Default::default(),
             tx,
             supervisor: EngineSupervisor::new(),
             route_decision: None,
@@ -1583,6 +1594,7 @@ pub(crate) fn make_synthetic_engine_aggregate_stream_pressure(arch: LoadedArch) 
 
     Engine {
         inner: Arc::new(EngineInner {
+            v41_tokenizer: Default::default(),
             tx,
             supervisor: EngineSupervisor::new(),
             route_decision: None,
@@ -1671,6 +1683,7 @@ pub(crate) fn make_synthetic_engine_that_panics(
 
     let engine = Engine {
         inner: Arc::new(EngineInner {
+            v41_tokenizer: Default::default(),
             tx,
             supervisor,
             route_decision: None,
@@ -1761,6 +1774,7 @@ pub(crate) fn make_synthetic_engine_with_slot_budget_exceeded_worker(
 
     Engine {
         inner: Arc::new(EngineInner {
+            v41_tokenizer: Default::default(),
             tx,
             supervisor: EngineSupervisor::new(),
             route_decision: None,
@@ -1897,6 +1911,7 @@ struct EngineInner {
     eos_token_ids: Vec<u32>,
     /// Tokenizer cloned per-request so handlers can tokenize without a lock.
     tokenizer: Arc<Tokenizer>,
+    v41_tokenizer: std::sync::OnceLock<Result<crate::core::deepseek_v41_encoding::V41PromptTokenizer, String>>,
     /// Chat-template string (GGUF metadata or fallback). Rendered per request
     /// using `minijinja`.
     chat_template: Arc<String>,
@@ -2060,6 +2075,8 @@ mod f2_work_state;
 
 #[path = "engine/deepseek4_joint_decode.rs"]
 mod deepseek4_joint_decode;
+#[path = "engine/deepseek41.rs"]
+mod deepseek41;
 #[path = "engine/qwen35_dflash2.rs"]
 pub(in crate::serve::api) mod qwen35_dflash2;
 
@@ -2327,6 +2344,7 @@ pub enum LoadedModel {
     Qwen3VlText(super::engine_qwen3vl::Qwen3VlTextLoadedModel),
     /// DeepSeek-V4-Flash native verifier + persistent appendable cache.
     Deepseek4(super::engine_deepseek4::Deepseek4LoadedModel),
+    Deepseek41(Box<super::engine_deepseek41::Deepseek41LoadedModel>),
 }
 
 /// Gemma 4 (and Gemma-shaped) artifacts.  Pre-iter-215 these were the
@@ -2550,6 +2568,7 @@ impl LoadedModel {
                 .unwrap_or_default(),
             Self::Qwen3VlText(v) => vec![v.model.ctx.device().clone()],
             Self::Deepseek4(d) => vec![d.model.ctx.device().clone()],
+            Self::Deepseek41(d) => vec![d.device.clone()],
         }
     }
 
@@ -2584,7 +2603,7 @@ impl LoadedModel {
         }
 
         match arch {
-            "deepseek41" => anyhow::bail!(crate::serve::deepseek_encoding::V41_REFUSAL),
+            "deepseek41" => crate::serve::deepseek_encoding::require_v41_serving(),
             supported if crate::inference::gguf_contract::runtime_contract(supported).is_some() => {
                 Ok(())
             }
@@ -2595,7 +2614,7 @@ impl LoadedModel {
             ),
             other => anyhow::bail!(
                 "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, and deepseek4. Model: {}",
+                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and experimental deepseek41. Model: {}",
                 model_path.display()
             ),
         }
@@ -2607,6 +2626,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => &q.model_id,
             LoadedModel::Qwen3VlText(v) => &v.model_id,
             LoadedModel::Deepseek4(d) => &d.model_id,
+            LoadedModel::Deepseek41(d) => &d.model_id,
         }
     }
 
@@ -2623,6 +2643,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(model) => model.model_id = model_id,
             LoadedModel::Qwen3VlText(model) => model.model_id = model_id,
             LoadedModel::Deepseek4(model) => model.model_id = model_id,
+            LoadedModel::Deepseek41(model) => model.model_id = model_id,
         }
     }
     pub fn context_length(&self) -> Option<usize> {
@@ -2631,6 +2652,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => q.context_length,
             LoadedModel::Qwen3VlText(v) => v.context_length,
             LoadedModel::Deepseek4(d) => d.context_length,
+            LoadedModel::Deepseek41(d) => d.context_length,
         }
     }
     pub fn quant_type(&self) -> Option<&str> {
@@ -2639,6 +2661,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => q.quant_type.as_deref(),
             LoadedModel::Qwen3VlText(v) => v.quant_type.as_deref(),
             LoadedModel::Deepseek4(d) => d.quant_type.as_deref(),
+            LoadedModel::Deepseek41(d) => d.quant_type.as_deref(),
         }
     }
     pub fn model_path(&self) -> &Path {
@@ -2647,6 +2670,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => &q.model_path,
             LoadedModel::Qwen3VlText(v) => &v.model_path,
             LoadedModel::Deepseek4(d) => &d.model_path,
+            LoadedModel::Deepseek41(d) => &d.model_path,
         }
     }
     pub fn hidden_size(&self) -> usize {
@@ -2655,6 +2679,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => q.hidden_size,
             LoadedModel::Qwen3VlText(v) => v.hidden_size,
             LoadedModel::Deepseek4(d) => d.model.cfg.hidden_size as usize,
+            LoadedModel::Deepseek41(d) => d.cfg.hidden_size as usize,
         }
     }
     pub fn vocab_size(&self) -> usize {
@@ -2663,6 +2688,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => q.vocab_size,
             LoadedModel::Qwen3VlText(v) => v.vocab_size,
             LoadedModel::Deepseek4(d) => d.model.cfg.vocab_size as usize,
+            LoadedModel::Deepseek41(d) => d.cfg.vocab_size as usize,
         }
     }
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -2671,6 +2697,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => &q.tokenizer,
             LoadedModel::Qwen3VlText(v) => &v.tokenizer,
             LoadedModel::Deepseek4(d) => &d.tokenizer,
+            LoadedModel::Deepseek41(d) => &d.tokenizer,
         }
     }
     pub fn chat_template(&self) -> &str {
@@ -2679,6 +2706,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => &q.chat_template,
             LoadedModel::Qwen3VlText(v) => &v.chat_template,
             LoadedModel::Deepseek4(d) => &d.chat_template,
+            LoadedModel::Deepseek41(d) => &d.chat_template,
         }
     }
 
@@ -2693,6 +2721,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => q.provenance.clone(),
             LoadedModel::Qwen3VlText(v) => v.provenance.clone(),
             LoadedModel::Deepseek4(d) => d.provenance.clone(),
+            LoadedModel::Deepseek41(d) => d.provenance.clone(),
         }
     }
     pub fn eos_token_ids(&self) -> &[u32] {
@@ -2701,6 +2730,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => &q.eos_token_ids,
             LoadedModel::Qwen3VlText(v) => &v.eos_token_ids,
             LoadedModel::Deepseek4(d) => &d.eos_token_ids,
+            LoadedModel::Deepseek41(d) => &d.eos_token_ids,
         }
     }
     pub fn load_duration(&self) -> Duration {
@@ -2709,6 +2739,7 @@ impl LoadedModel {
             LoadedModel::Qwen35(q) => q.load_duration,
             LoadedModel::Qwen3VlText(v) => v.load_duration,
             LoadedModel::Deepseek4(d) => d.load_duration,
+            LoadedModel::Deepseek41(d) => d.load_duration,
         }
     }
 
@@ -2742,7 +2773,7 @@ impl LoadedModel {
                     expected_projector_sha256: q.expected_projector_sha256.clone(),
                 })
             }
-            LoadedModel::Qwen35(_) | LoadedModel::Qwen3VlText(_) | LoadedModel::Deepseek4(_) => {
+            LoadedModel::Qwen35(_) | LoadedModel::Qwen3VlText(_) | LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => {
                 None
             }
         }
@@ -2758,7 +2789,7 @@ impl LoadedModel {
             LoadedModel::Gemma(g) => Some(&g.prompt_cache),
             LoadedModel::Qwen35(_) => None,
             LoadedModel::Qwen3VlText(_) => None,
-            LoadedModel::Deepseek4(_) => None,
+            LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => None,
         }
     }
 }
@@ -3443,7 +3474,15 @@ impl LoadedModel {
                 let g = GemmaLoadedModel::load_with_context(opts, effective_context)?;
                 Ok(LoadedModel::Gemma(g))
             }
-            "deepseek4" | "deepseek41" => {
+            "deepseek41" => {
+                let d = super::engine_deepseek41::Deepseek41LoadedModel::load_with_context(
+                    opts,
+                    effective_context,
+                    admission,
+                )?;
+                Ok(LoadedModel::Deepseek41(Box::new(d)))
+            }
+            "deepseek4" => {
                 let d = super::engine_deepseek4::Deepseek4LoadedModel::load_with_context(
                     opts,
                     effective_context,
@@ -3458,7 +3497,7 @@ impl LoadedModel {
             ),
             other => anyhow::bail!(
                 "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, and deepseek4. Model: {}",
+                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and experimental deepseek41. Model: {}",
                 model_path.display()
             ),
         }
@@ -4214,6 +4253,12 @@ impl LoadInfoBuilder for LoadedModel {
                 kv_cache_budget_bytes,
                 kv_spill_active,
             ),
+            LoadedModel::Deepseek41(d) => d.build_load_info(
+                gguf,
+                load_wall_clock,
+                kv_cache_budget_bytes,
+                kv_spill_active,
+            ),
         }
     }
 }
@@ -4279,6 +4324,7 @@ impl Engine {
             LoadedModel::Qwen35(_) => LoadedArch::Qwen35,
             LoadedModel::Qwen3VlText(_) => LoadedArch::Qwen3VlText,
             LoadedModel::Deepseek4(_) => LoadedArch::Deepseek4,
+            LoadedModel::Deepseek41(_) => LoadedArch::Deepseek41,
         };
         let vision_consumer_contract = loaded.vision_consumer_contract();
 
@@ -4346,7 +4392,7 @@ impl Engine {
                 // forward wiring will revisit (mirror the gemma branch
                 // shape against the dense Qwen3-VL KV cache).
                 LoadedModel::Qwen3VlText(_) => None,
-                LoadedModel::Deepseek4(_) => None,
+                LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => None,
             };
 
         // **ADR-017 §B-tq.4 iter-4** — capture the per-layer TQ-active
@@ -4384,7 +4430,7 @@ impl Engine {
                     // (per family-scoping discipline established by B-dense.1).
                     LoadedModel::Qwen35(_)
                     | LoadedModel::Qwen3VlText(_)
-                    | LoadedModel::Deepseek4(_) => None,
+                    | LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => None,
                 }
             } else {
                 None
@@ -4486,6 +4532,7 @@ impl Engine {
         let token_bytes = build_token_bytes_table(&tokenizer, vocab_size);
         Engine {
             inner: Arc::new(EngineInner {
+                v41_tokenizer: Default::default(),
                 tx,
                 supervisor,
                 route_decision: None,
@@ -4868,6 +4915,21 @@ impl Engine {
                 );
                 Ok(engine)
             }
+            LoadedModel::Deepseek41(d) => {
+                if d.session.slot_count() != max_slots as usize {
+                    return Err(EngineSpawnError::Deepseek4SlotAwareProvisionFailed {
+                        max_slots,
+                        cause: "Flash-1017 worker width differs from the admitted cache plan".into(),
+                    });
+                }
+                Ok(Self::spawn_inner_with_slot_aware(
+                    LoadedModel::Deepseek41(d),
+                    queue_capacity,
+                    kv_cache_budget_bytes,
+                    max_slots,
+                    memory.take(),
+                ))
+            }
             LoadedModel::Deepseek4(mut d) => {
                 if max_slots == 0 {
                     return Err(EngineSpawnError::ModeNotYetWired {
@@ -4935,6 +4997,7 @@ impl Engine {
             LoadedModel::Qwen35(_) => LoadedArch::Qwen35,
             LoadedModel::Qwen3VlText(_) => LoadedArch::Qwen3VlText,
             LoadedModel::Deepseek4(_) => LoadedArch::Deepseek4,
+            LoadedModel::Deepseek41(_) => LoadedArch::Deepseek41,
         };
         let vision_consumer_contract = loaded.vision_consumer_contract();
 
@@ -4979,7 +5042,7 @@ impl Engine {
                 }
                 LoadedModel::Qwen35(_) => None,
                 LoadedModel::Qwen3VlText(_) => None,
-                LoadedModel::Deepseek4(_) => None,
+                LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => None,
             };
 
         let tq_packed_descriptor: Option<super::tq_packed_descriptor::TqPackedSpillDescriptor> =
@@ -5010,7 +5073,7 @@ impl Engine {
                     }
                     LoadedModel::Qwen35(_)
                     | LoadedModel::Qwen3VlText(_)
-                    | LoadedModel::Deepseek4(_) => None,
+                    | LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => None,
                 }
             } else {
                 None
@@ -5109,6 +5172,7 @@ impl Engine {
         let token_bytes = build_token_bytes_table(&tokenizer, vocab_size);
         Engine {
             inner: Arc::new(EngineInner {
+                v41_tokenizer: Default::default(),
                 tx,
                 supervisor,
                 route_decision: None,
@@ -5455,6 +5519,17 @@ impl Engine {
     }
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.inner.tokenizer
+    }
+    pub(super) fn tokenize_v41(
+        &self,
+        prompt: &crate::core::deepseek_v41_encoding::EncodedPrompt,
+    ) -> Result<Vec<u32>> {
+        use crate::core::deepseek_v41_encoding::V41PromptTokenizer;
+        let tokenizer = self.inner.v41_tokenizer.get_or_init(|| {
+            V41PromptTokenizer::new(self.tokenizer().clone()).map_err(|e| e.to_string())
+        });
+        let tokenizer = tokenizer.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(tokenizer.encode(prompt)?)
     }
     pub fn chat_template(&self) -> &str {
         match self.chat_encoding() {
@@ -8371,6 +8446,9 @@ fn worker_run_slot_aware(
         LoadedModel::Qwen3VlText(_) => {
             run_slot_aware_qwen3vl_unsupported(rx);
         }
+        LoadedModel::Deepseek41(d) => deepseek41::run(
+            d, rx, registration, scheduler, scheduler_stats_snapshot, supervisor,
+        ),
         LoadedModel::Deepseek4(d) => run_slot_aware_deepseek4(
             d,
             rx,
@@ -11032,7 +11110,11 @@ fn try_decode_batch_deepseek4_cohort(
                     lane.handle,
                 ));
             }
-            Deepseek4DecodeOwnership::Finalize => match lane.state.finish(registration, None) {
+            Deepseek4DecodeOwnership::Finalize => match lane.state.finish(
+                sessions[lane.slot_index].committed_tokens(),
+                registration,
+                None,
+            ) {
                 Ok(completion) => {
                     let delivered = fire_deepseek4_completion(lane.reply, completion);
                     if delivered {
@@ -11471,7 +11553,7 @@ fn settle_deepseek4_decode_lane(
                 SlotReply::Unary(_) => None,
                 SlotReply::Stream { events, .. } => Some(events),
             };
-            match state.finish(registration, events) {
+            match state.finish(sessions[slot_index].committed_tokens(), registration, events) {
                 Ok(completion) => {
                     let delivered = fire_deepseek4_completion(reply, completion);
                     if delivered {
@@ -11732,7 +11814,7 @@ fn reject_stream_before_sse(
 /// Preserve the same usage and timing contract for SlotAware SSE responses as
 /// unary responses.  In particular, a full-context slot cache hit must not be
 /// flattened back to `cached_tokens = 0` at the stream boundary.
-fn slot_stream_stats(result: &GenerationResult) -> super::sse::StreamStats {
+pub(super) fn slot_stream_stats(result: &GenerationResult) -> super::sse::StreamStats {
     let prefill_seconds = result.prefill_duration.as_secs_f64();
     let decode_seconds = result.decode_duration.as_secs_f64();
     let prefill_work_tokens = result.prompt_tokens.saturating_sub(result.cached_tokens);
@@ -12120,7 +12202,7 @@ pub(super) enum SerialStreamEnd {
 
 pub(super) type SerialStreamResult = Result<SerialStreamEnd>;
 
-fn serial_stream_client_closed(
+pub(super) fn serial_stream_client_closed(
     cancellation_counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> SerialStreamResult {
     if let Some(counter) = cancellation_counter {
@@ -12169,7 +12251,7 @@ fn validate_serial_prefill_family(family: &str, prompt_tokens: usize) -> Result<
     let limit = match family {
         "Gemma4" => GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize,
         "Qwen35" | "Qwen3VL" => QWEN35_SLOT_PREFILL_CHUNK_TOKENS as usize,
-        "DeepSeek4" => return Ok(()),
+        "DeepSeek4" | "DeepSeek4.1" => return Ok(()),
         other => anyhow::bail!("unsupported SerialFifo model family {other}"),
     };
     // ADR-062 D2: the D0 `serial_prompt_limit` sentinel is absorbed into
@@ -12319,6 +12401,7 @@ fn loaded_model_family(loaded: &LoadedModel) -> &'static str {
         LoadedModel::Qwen35(_) => "Qwen35",
         LoadedModel::Qwen3VlText(_) => "Qwen3VL",
         LoadedModel::Deepseek4(_) => "DeepSeek4",
+        LoadedModel::Deepseek41(_) => "DeepSeek4.1",
     }
 }
 
@@ -22200,50 +22283,28 @@ fn worker_run(
         "hf2q-engine worker thread started"
     );
 
-    // ADR-040 Phase F M1 (F1) — SlotAware now runs a SEPARATE
-    // scheduler-driven, admit-while-decoding worker loop
-    // (`worker_run_slot_aware`) that drives `scheduler.step()` and
-    // interleaves up to `max_slots` concurrent requests across decode
-    // ticks. Dispatching here — BEFORE the SerialFifo scheduler is even
-    // constructed — keeps the legacy `blocking_recv` drain below
-    // byte-identical for SerialFifo (the production default): zero edits
-    // to that body, so `engine_serial_fifo_byte_equivalent_to_pre_phase_c`
-    // holds by construction. The inlined SlotId(N>0) arms further down in
-    // the SerialFifo body become dead for SerialFifo (it only ever sees
-    // SlotId(0) from the FIFO adapter); they are retained as-is for the
-    // SerialFifo path's existing source-introspection pins and removed as
-    // M1-completion hygiene, not here.
+    // A single-slot DSpark request owns an entire speculative transaction.
+    // Keep the selected scheduler's admission and stats but use the common
+    // run-to-completion worker below, not the joint target-only stepper.
+    let dspark = matches!(&loaded, LoadedModel::Deepseek41(d) if d.draft.is_some());
     if let EngineMode::SlotAware { max_slots } = mode {
-        worker_run_slot_aware(
-            loaded,
-            rx,
-            registration,
-            max_slots,
-            queue_capacity,
-            scheduler_stats_snapshot,
-            per_slot_kv_budget_bytes,
-            kv_bytes_per_token,
-            kv_fixed_bytes_per_slot,
-            supervisor,
-        );
-        return;
+        if !dspark {
+            worker_run_slot_aware(
+                loaded,
+                rx,
+                registration,
+                max_slots,
+                queue_capacity,
+                scheduler_stats_snapshot,
+                per_slot_kv_budget_bytes,
+                kv_bytes_per_token,
+                kv_fixed_bytes_per_slot,
+                supervisor,
+            );
+            return;
+        }
     }
 
-    // ADR-040 Phase C iter-2a (C2b) — construct the scheduler at thread
-    // entry per dossier §2.3 + §4 iter-2a step 3. Under Shape A the
-    // scheduler is owned exclusively by the worker thread (no `Send +
-    // Sync` Arc<Mutex<...>> contention). The `SlotAware` arm is
-    // genuinely unreachable here because `Engine::spawn_with_mode`
-    // (iter-1.5 F1, engine.rs:2636-2667) rejects it with
-    // `EngineSpawnError::ModeNotYetWired` BEFORE the worker thread is
-    // spawned — the `unreachable!` macro is the defensive surface that
-    // surfaces any future caller that bypasses the spawn-time
-    // rejection. Per ADR-040 §7 the macro is permissible in
-    // genuinely-unreachable branches (matches existing codebase
-    // patterns); typed sentinel errors handle the operator-actionable
-    // surface, `unreachable!` handles the compile-time-impossible
-    // surface.
-    //
     // Per dossier §2.9 / §2.8: the `Scheduler` trait surface
     // (`policy`/`admit`/`step`/`release`/`stats`) deliberately does NOT
     // include `advance_after_prefill` / `advance_after_decode` — those
@@ -22329,8 +22390,12 @@ fn worker_run(
                     // "model is loaded".
                     LoadedModel::Qwen3VlText(_) => Ok(()),
                     LoadedModel::Deepseek4(d) => d.warmup(&supervisor),
+                    LoadedModel::Deepseek41(d) => d.warmup(&supervisor),
                 };
-                let deepseek_warmup = matches!(loaded, LoadedModel::Deepseek4(_));
+                let deepseek_warmup = matches!(
+                    loaded,
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_)
+                );
                 let result = match result {
                     Err(error) if deepseek_warmup || is_worker_fatal(&supervisor, &error) => {
                         fail_stop_serial_fifo_worker(
@@ -22811,6 +22876,13 @@ fn worker_run(
                         )
                     }
                     LoadedModel::Deepseek4(d) => super::engine_deepseek4::generate_once(
+                        d,
+                        &prompt_tokens,
+                        &params,
+                        registration.as_ref(),
+                        &supervisor,
+                    ),
+                    LoadedModel::Deepseek41(d) => super::engine_deepseek41::generate_once(
                         d,
                         &prompt_tokens,
                         &params,
@@ -23468,6 +23540,26 @@ fn worker_run(
                             )
                         }
                     }
+                    LoadedModel::Deepseek41(d) => {
+                        if !injections.is_empty()
+                            || ds_borrow_stream.is_some()
+                            || positions_flat.is_some()
+                        {
+                            Err(anyhow::anyhow!(
+                                "DeepSeek-V4.1 does not support multimodal soft-token or DeepStack injections"
+                            ))
+                        } else {
+                            super::engine_deepseek41::generate_stream(
+                                d,
+                                &prompt_tokens,
+                                &params,
+                                &events,
+                                registration.as_ref(),
+                                cancellation_counter.as_deref(),
+                                &supervisor,
+                            )
+                        }
+                    }
                 };
 
                 match classify_serial_stream_result(&supervisor, stream_result) {
@@ -23909,6 +24001,10 @@ fn worker_run(
                     }
                     LoadedModel::Deepseek4(_) => Err(EngineRequestError::EmbeddingsUnsupported {
                         family: "DeepSeek-V4",
+                    }
+                    .into_anyhow()),
+                    LoadedModel::Deepseek41(_) => Err(EngineRequestError::EmbeddingsUnsupported {
+                        family: "DeepSeek-V4.1",
                     }
                     .into_anyhow()),
                 };
@@ -24531,6 +24627,23 @@ fn worker_run(
                             )
                         }
                     }
+                    LoadedModel::Deepseek41(d) => {
+                        if !injections.is_empty() || ds_borrow.is_some() || positions_flat.is_some()
+                        {
+                            Err(anyhow::anyhow!(
+                                "DeepSeek-V4.1 does not support multimodal soft-token or \
+                                 DeepStack injections"
+                            ))
+                        } else {
+                            super::engine_deepseek41::generate_once(
+                                d,
+                                &prompt_tokens,
+                                &params,
+                                registration.as_ref(),
+                                &supervisor,
+                            )
+                        }
+                    }
                 };
                 let result = match result {
                     Err(error) if is_worker_fatal(&supervisor, &error) => {
@@ -24594,7 +24707,7 @@ fn worker_run(
                     // hook treats it as "no snapshot available" rather
                     // than an error.
                     LoadedModel::Qwen3VlText(_) => Ok(None),
-                    LoadedModel::Deepseek4(_) => Ok(None),
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => Ok(None),
                 };
                 let _ = reply.send(result);
             }
@@ -24620,7 +24733,7 @@ fn worker_run(
                         "kv_restore: not yet supported on Qwen3-VL text variant \
                          (iter-228a is load-only; KV cache allocation lands in iter-228b)"
                     )),
-                    LoadedModel::Deepseek4(_) => Err(anyhow::anyhow!(
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => Err(anyhow::anyhow!(
                         "kv_restore: dense-KV restore is not applicable to DeepSeek-V4's \
                          compressed/recurrent serving cache"
                     )),
@@ -24653,7 +24766,7 @@ fn worker_run(
                         "tq_packed_kv_snapshot: not supported on Qwen3-VL text \
                          variant (iter-228 is load-only; TQ-active wiring deferred)"
                     )),
-                    LoadedModel::Deepseek4(_) => Err(anyhow::anyhow!(
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => Err(anyhow::anyhow!(
                         "tq_packed_kv_snapshot: not supported on DeepSeek-V4"
                     )),
                 };
@@ -24684,7 +24797,7 @@ fn worker_run(
                     LoadedModel::Qwen3VlText(_) => Err(anyhow::anyhow!(
                         "tq_packed_kv_restore: not supported on Qwen3-VL text variant"
                     )),
-                    LoadedModel::Deepseek4(_) => Err(anyhow::anyhow!(
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => Err(anyhow::anyhow!(
                         "tq_packed_kv_restore: not supported on DeepSeek-V4"
                     )),
                 };
@@ -24706,7 +24819,7 @@ fn worker_run(
                     ),
                     LoadedModel::Qwen35(_) => Ok(None),
                     LoadedModel::Qwen3VlText(_) => Ok(None),
-                    LoadedModel::Deepseek4(_) => Ok(None),
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => Ok(None),
                 };
                 let _ = reply.send(result);
             }
@@ -24737,7 +24850,7 @@ fn worker_run(
                     LoadedModel::Qwen3VlText(_) => Err(anyhow::anyhow!(
                         "prompt_cache_restore: not yet supported on Qwen3-VL text variant"
                     )),
-                    LoadedModel::Deepseek4(_) => Err(anyhow::anyhow!(
+                    LoadedModel::Deepseek4(_) | LoadedModel::Deepseek41(_) => Err(anyhow::anyhow!(
                         "prompt_cache_restore: use DeepSeek-V4's live exact-prefix cache; \
                          serialized prompt-cache restore is not supported"
                     )),
@@ -32364,6 +32477,21 @@ impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for ChatEncoding<'a> {
     }
 }
 
+pub(super) fn validate_template_kwargs(
+    chat_template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<()> {
+    // ADR-005 iter-229 Decision 4 step (a): reject renderer-owned keys
+    // up front so the merge below can let kwargs win unconditionally.
+    if let Some(kwargs) = chat_template_kwargs {
+        for key in kwargs.keys() {
+            if RESERVED_TEMPLATE_KWARGS.contains(&key.as_str()) {
+                anyhow::bail!("reserved chat_template_kwargs key: {key}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Internal renderer seam used to identify a family template's stable
 /// conversation boundary. Production generation continues to call
 /// [`render_chat_prompt_with_tools`], which always passes `true`.
@@ -32377,15 +32505,7 @@ pub(crate) fn render_chat_prompt_with_tools_generation_prompt<'a>(
 ) -> Result<String> {
     use super::schema::MessageContent;
 
-    // ADR-005 iter-229 Decision 4 step (a): reject renderer-owned keys
-    // up front so the merge below can let kwargs win unconditionally.
-    if let Some(kwargs) = chat_template_kwargs {
-        for key in kwargs.keys() {
-            if RESERVED_TEMPLATE_KWARGS.contains(&key.as_str()) {
-                anyhow::bail!("reserved chat_template_kwargs key: {key}");
-            }
-        }
-    }
+    validate_template_kwargs(chat_template_kwargs)?;
 
     use crate::serve::deepseek_encoding::{render_v41, DeepseekEncoding};
     let template_str = match encoding.into() {
@@ -35781,6 +35901,7 @@ assistant:
 
         Engine {
             inner: Arc::new(EngineInner {
+                v41_tokenizer: Default::default(),
                 tx,
                 supervisor: EngineSupervisor::new(),
                 route_decision: None,
@@ -37672,6 +37793,7 @@ assistant:
 
         Engine {
             inner: Arc::new(EngineInner {
+                v41_tokenizer: Default::default(),
                 tx,
                 supervisor: EngineSupervisor::new(),
                 route_decision: None,
@@ -48063,8 +48185,10 @@ mod qwen35_bounded_prefill_watchdog_tests {
             assert!(error.starts_with(SERIAL_PROMPT_LIMIT_SENTINEL), "{error}");
             assert!(error.contains("inflight-batched"), "{error}");
         }
-        validate_serial_prefill_family("DeepSeek4", usize::MAX)
-            .expect("DeepSeek has inner resumable transaction leases");
+        for family in ["DeepSeek4", "DeepSeek4.1"] {
+            validate_serial_prefill_family(family, usize::MAX)
+                .expect("DeepSeek has inner resumable transaction leases");
+        }
     }
 
     #[test]

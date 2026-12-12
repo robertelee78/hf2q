@@ -5,12 +5,13 @@
 pub mod arena;
 pub mod identity;
 mod image;
+pub mod prefix;
 pub mod storage;
 
 use std::sync::{Arc, Weak};
 
 use anyhow::{ensure, Context, Result};
-use mlx_native::MlxDevice;
+use mlx_native::{MlxBuffer, MlxDevice};
 
 use super::Deepseek4Config;
 use crate::inference::models::deepseek4::{
@@ -57,10 +58,38 @@ pub struct Cache {
     anchors: Vec<Weak<()>>,
 }
 
+/// All fallible host work precedes the first GPU write. A cohort prepares
+/// every member before encoding, then publishes all members after one fence.
+pub(crate) struct PendingAppend<'a> {
+    cache: &'a mut Cache,
+    tokens: &'a [u32],
+    text_mask: Option<&'a [bool]>,
+    history: EngramHashState,
+    progress: Progress,
+}
+
+impl PendingAppend<'_> {
+    pub(crate) fn storage(&mut self) -> &mut Storage {
+        self.cache.poisoned = true;
+        &mut self.cache.storage
+    }
+
+    pub(crate) fn commit(self) {
+        let cache = self.cache;
+        cache.tokens.extend_from_slice(self.tokens);
+        match self.text_mask {
+            Some(mask) => cache.images.extend(mask.iter().map(|text| !text)),
+            None => cache.images.resize(cache.tokens.len(), false),
+        }
+        cache.history = self.history;
+        cache.progress = self.progress;
+        cache.poisoned = false;
+    }
+}
+
 pub struct Snapshot {
     key: Arc<()>,
     overwrite: Vec<u8>,
-    history: EngramHashState,
     progress: Progress,
     position: usize,
 }
@@ -111,6 +140,34 @@ impl Cache {
         self.progress
     }
 
+    pub(crate) fn draft_views(&self) -> Result<[MlxBuffer; 3]> {
+        ensure!(!self.poisoned, "cannot access a poisoned draft window");
+        let view = |stage| -> Result<MlxBuffer> {
+            Ok(self
+                .storage
+                .draft_window(stage)?
+                .slice_view(0, 128 * 512)
+                .with_shape(vec![1, 128, 512])?)
+        };
+        Ok([view(0)?, view(1)?, view(2)?])
+    }
+
+    pub(crate) fn publish_draft(&mut self, end: usize) -> Result<()> {
+        ensure!(
+            !self.poisoned
+                && self.identity.has_draft()
+                && end == self.position()
+                && end >= self.progress.draft,
+            "invalid Flash-1017 draft publication"
+        );
+        self.progress.draft = end;
+        Ok(())
+    }
+
+    pub(crate) fn committed_tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
     pub fn mapped_history(&self) -> &[i32] {
         self.history.mapped_history()
     }
@@ -135,6 +192,20 @@ impl Cache {
         hash_rows: &mut [u64],
         write: impl FnOnce(&mut Storage, usize, &[u64]) -> Result<()>,
     ) -> Result<()> {
+        let start = self.position();
+        let mut append = self.prepare_append(tokens, text_mask, progress, hash_rows)?;
+        write(append.storage(), start, hash_rows)?;
+        append.commit();
+        Ok(())
+    }
+
+    pub(crate) fn prepare_append<'a>(
+        &'a mut self,
+        tokens: &'a [u32],
+        text_mask: Option<&'a [bool]>,
+        progress: Progress,
+        hash_rows: &mut [u64],
+    ) -> Result<PendingAppend<'a>> {
         ensure!(!self.poisoned, "V4.1 cache requires rollback");
         let start = self.position();
         let end = start
@@ -159,17 +230,13 @@ impl Cache {
         )?;
         self.tokens.try_reserve(tokens.len())?;
         self.images.try_reserve(tokens.len())?;
-        self.poisoned = true;
-        write(&mut self.storage, start, hash_rows)?;
-        self.tokens.extend_from_slice(tokens);
-        match text_mask {
-            Some(mask) => self.images.extend(mask.iter().map(|text| !text)),
-            None => self.images.resize(end, false),
-        }
-        self.history = history;
-        self.progress = progress;
-        self.poisoned = false;
-        Ok(())
+        Ok(PendingAppend {
+            cache: self,
+            tokens,
+            text_mask,
+            history,
+            progress,
+        })
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
@@ -193,18 +260,25 @@ impl Cache {
             key,
             overwrite,
             position,
-            history: self.history.clone(),
             progress: self.progress,
         })
     }
 
-    pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
+    fn anchor_index(&self, anchor: &Snapshot) -> Result<usize> {
         let key = Arc::downgrade(&anchor.key);
-        let index = self
-            .anchors
+        self.anchors
             .iter()
             .position(|w| w.ptr_eq(&key))
-            .context("foreign or superseded V4.1 snapshot")?;
+            .context("foreign or superseded V4.1 snapshot")
+    }
+
+    fn restore_history(&mut self) -> Result<()> {
+        self.history = hash_config(&self.config)?.restore_sequence(&self.tokens, &self.images)?;
+        Ok(())
+    }
+
+    pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
+        let index = self.anchor_index(anchor)?;
         self.poisoned = true;
         let mut bytes = anchor.overwrite.as_slice();
         self.storage
@@ -216,7 +290,7 @@ impl Cache {
             })?;
         self.tokens.truncate(anchor.position);
         self.images.truncate(anchor.position);
-        self.history = anchor.history.clone();
+        self.restore_history()?;
         self.progress = anchor.progress;
         self.anchors.truncate(index + 1);
         self.poisoned = false;

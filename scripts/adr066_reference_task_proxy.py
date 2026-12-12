@@ -104,6 +104,9 @@ class RecordingProxy:
     Handler count, transaction count, bytes and absolute deadlines are bounded.
     """
 
+    # A different upstream may use an explicitly inspected framing dialect.
+    response_framing = _ResponseFraming
+
     def __init__(self, root: Path, upstream_port: int, client_id: str,
                  timeout: float = 30, max_bytes: int = 8 * 1024 * 1024):
         _require(type(upstream_port) is int and 0 < upstream_port < 65536,
@@ -322,7 +325,7 @@ class RecordingProxy:
                 upstream.sendall(request)
                 record["send_finished_ns"] = time.monotonic_ns()
                 del request
-                framing = _ResponseFraming()
+                framing = self.response_framing()
                 total = 0
                 while not framing.framed:
                     self._budget(upstream, deadline)

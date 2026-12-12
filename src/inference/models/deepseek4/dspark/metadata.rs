@@ -94,6 +94,7 @@ pub(super) struct Contract {
     pub target: TargetGeometry,
     pub token_map: TokenMapIdentity,
     pub merge_count: usize,
+    pub padding_token_id: usize,
 }
 
 impl Contract {
@@ -114,6 +115,7 @@ impl Contract {
                     .into(),
             },
             merge_count: 127_741,
+            padding_token_id: 1,
         }
     }
 }
@@ -224,6 +226,7 @@ fn expect_array(gguf: &GgufFile, key: &str, expected: &[u32]) -> Result<(), Dspa
 pub(super) fn validate_token_settings(
     gguf: &GgufFile,
     role: ArtifactRole,
+    padding_token_id: usize,
 ) -> Result<(), DsparkLoadError> {
     expect_string(gguf, role, "tokenizer.ggml.model", "gpt2")?;
     // Both evidenced labels describe this exact token-map contract. The three
@@ -243,7 +246,7 @@ pub(super) fn validate_token_settings(
     for (key, value) in [
         ("bos_token_id", 0),
         ("eos_token_id", 1),
-        ("padding_token_id", 1),
+        ("padding_token_id", padding_token_id),
     ] {
         expect_u32(gguf, role, &format!("tokenizer.ggml.{key}"), value)?;
     }
@@ -359,7 +362,7 @@ pub(super) fn validate_drafter(
             ));
         }
     }
-    validate_token_settings(gguf, role)?;
+    validate_token_settings(gguf, role, contract.padding_token_id)?;
     expect_u32(
         gguf,
         role,
