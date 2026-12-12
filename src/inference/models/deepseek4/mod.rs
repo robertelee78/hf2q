@@ -24,6 +24,7 @@ pub mod dspark;
 pub mod engram;
 mod expert_union;
 mod ffn_forward;
+pub mod flash1017;
 pub mod forward;
 mod forward_support;
 pub mod hyper_connection;

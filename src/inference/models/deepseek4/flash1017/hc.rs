@@ -1,0 +1,352 @@
+//! V4.1 carries just the pre-mix across sublayers. Post and combination
+//! coefficients belong to the sublayer that produced them.
+
+use super::*;
+use mlx_native::ops::deepseek41_engram::dispatch_deepseek41_engram_gate_bf16;
+use mlx_native::ops::deepseek41_hc::{
+    dispatch_hc_post, dispatch_hc_pre, dispatch_hc_split_sinkhorn,
+};
+use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
+use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
+
+const MIX_WIDTH: usize = (2 + LANES) * LANES;
+
+impl Encode<'_, '_> {
+    fn collapse(&mut self, residual: &MlxBuffer, pre_mix: &MlxBuffer) -> Result<MlxBuffer> {
+        let hidden = self.shape.hidden_dim();
+        let collapsed = alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, hidden],
+            "HC collapse",
+        )?;
+        self.session
+            .barrier_between(&[residual, pre_mix], &[&collapsed]);
+        dispatch_hc_pre(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            residual,
+            pre_mix,
+            &collapsed,
+            u32::try_from(self.rows)?,
+            hidden as u32,
+        )?;
+        Ok(collapsed)
+    }
+
+    pub(super) fn hc_pre(
+        &mut self,
+        layer: usize,
+        sub: &str,
+        residual: &MlxBuffer,
+        previous: &MlxBuffer,
+        next: &MlxBuffer,
+    ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
+        let hidden = self.shape.hidden_dim();
+        ensure!(
+            residual.shape() == [self.rows, LANES, hidden]
+                && residual.dtype() == DType::F32
+                && u32::try_from(residual.element_count()).is_ok(),
+            "V4.1 HC requires an F32 [rows, 4, hidden] stream within Metal indexing"
+        );
+        let flat = residual.with_shape(vec![self.rows, LANES * hidden])?;
+        let prefix = format!("blk.{layer}.hc_{sub}");
+        let projection = self.linear(&flat, &format!("{prefix}_fn.weight"), false, false)?;
+        let mixes = scale_projection(
+            self.session,
+            self.registry,
+            self.device,
+            &flat,
+            &projection,
+            self.cfg.rms_norm_eps,
+        )?;
+        let scale = self.weights.f32_state(&format!("{prefix}_scale.weight"))?;
+        let base = self.weights.f32_state(&format!("{prefix}_base.weight"))?;
+        let post = alloc(self.device, DType::F32, vec![self.rows, LANES], "HC post")?;
+        let comb = alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, LANES, LANES],
+            "HC comb",
+        )?;
+        self.session
+            .barrier_between(&[&mixes, scale, base], &[next, &post, &comb]);
+        dispatch_hc_split_sinkhorn(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            &mixes,
+            scale,
+            base,
+            next,
+            &post,
+            &comb,
+            self.rows as u32,
+        )?;
+
+        // The forward arena lends two disjoint [rows, 4] bindings. The
+        // current input consumes the previous one, never the new split.
+        let input = self.collapse(residual, previous)?;
+        let normalized = self.norm(&input, &format!("blk.{layer}.{sub}_norm.weight"))?;
+        Ok((normalized, post, comb))
+    }
+
+    pub(super) fn hc_post(
+        &mut self,
+        residual: &MlxBuffer,
+        y: &MlxBuffer,
+        post: &MlxBuffer,
+        comb: &MlxBuffer,
+    ) -> Result<MlxBuffer> {
+        let hidden = self.shape.hidden_dim();
+        let output = alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, LANES, hidden],
+            "HC expansion",
+        )?;
+        self.session
+            .barrier_between(&[y, residual, post, comb], &[&output]);
+        dispatch_hc_post(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            y,
+            residual,
+            post,
+            comb,
+            &output,
+            u32::try_from(self.rows)?,
+            hidden as u32,
+        )?;
+        Ok(output)
+    }
+
+    pub(super) fn forward_logits(
+        &mut self,
+        residual: &MlxBuffer,
+        pre_mix: &MlxBuffer,
+    ) -> Result<MlxBuffer> {
+        let input = self.collapse(residual, pre_mix)?;
+        let normalized = self.norm(&input, "output_norm.weight")?;
+        self.linear(&normalized, "output.weight", false, false)
+    }
+
+    pub(super) fn inject_engram(
+        &mut self,
+        layer: usize,
+        residual: &MlxBuffer,
+        gathered: &MlxBuffer,
+        text_mask: Option<&MlxBuffer>,
+    ) -> Result<MlxBuffer> {
+        ensure!(
+            gathered.dtype() == DType::BF16
+                && matches!(gathered.shape(), [rows, _] if *rows == self.rows)
+                && residual.shape() == [self.rows, LANES, self.shape.hidden_dim()],
+            "invalid V4.1 Engram gather or stream layout"
+        );
+        let input = self.f32(gathered)?;
+        // wkv has an FP8 source. Round the completed projection directly
+        // into the gate's BF16 binding, not an intermediate F32 stream.
+        let kv = self.linear(
+            &input,
+            &format!("blk.{layer}.engram_kv.weight"),
+            true,
+            false,
+        )?;
+        let projected = self.bf16(&kv)?;
+        let stream = self.bf16(residual)?;
+        let weight = self
+            .weights
+            .f32_state(&format!("blk.{layer}.engram_gate.weight"))?;
+        let injected = engram_gate(
+            self.session,
+            self.registry,
+            self.device,
+            &stream,
+            &projected,
+            weight,
+            text_mask,
+            self.cfg.rms_norm_eps,
+        )?;
+        self.f32(&injected)
+    }
+}
+
+/// model.py:953–957 computes a single statistic across *all* lanes, then
+/// scales the completed F32 dot products. Normalizing before the dot changes
+/// the reduction operands; normalizing each lane changes the statistic.
+fn scale_projection(
+    session: &mut GraphSession<'_>,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    flat: &MlxBuffer,
+    projection: &MlxBuffer,
+    epsilon: f32,
+) -> Result<MlxBuffer> {
+    let rows = flat.shape()[0];
+    let mixes = alloc(device, DType::F32, vec![rows, MIX_WIDTH], "HC mixes")?;
+    session.barrier_between(&[flat, projection], &[&mixes]);
+    dispatch_deepseek41_rms(
+        session.encoder_mut(),
+        registry,
+        device,
+        flat,
+        RmsOperand::HcProjection(projection),
+        &mixes,
+        epsilon,
+    )?;
+    Ok(mixes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn engram_gate(
+    session: &mut GraphSession<'_>,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    stream: &MlxBuffer,
+    projected: &MlxBuffer,
+    weight: &MlxBuffer,
+    text_mask: Option<&MlxBuffer>,
+    epsilon: f32,
+) -> Result<MlxBuffer> {
+    let rows = stream.shape()[0];
+    let hidden = stream.shape()[2];
+    let shape = vec![1, rows, LANES, hidden];
+    let input = stream.with_shape(shape.clone())?;
+    let kv = projected.with_shape(vec![1, rows, (LANES + 1) * hidden])?;
+    let output = alloc(device, DType::BF16, shape, "Engram gated stream")?;
+    match text_mask {
+        Some(mask) => session.barrier_between(&[&input, &kv, weight, mask], &[&output]),
+        None => session.barrier_between(&[&input, &kv, weight], &[&output]),
+    }
+    dispatch_deepseek41_engram_gate_bf16(
+        session.encoder_mut(),
+        registry,
+        device,
+        &input,
+        &kv,
+        weight,
+        text_mask,
+        &output,
+        epsilon,
+    )?;
+    Ok(output.with_shape(vec![rows, LANES, hidden])?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::gpu::GpuContext;
+    use half::bf16;
+
+    const H: usize = DeepSeek41Shape::Main.hidden_dim();
+
+    #[test]
+    fn real_width_hc_scales_all_24_mixes_by_one_full_stream_statistic_per_row() -> Result<()> {
+        let _gpu = crate::inference::hf2q_gpu_test_lock();
+        let mut context = GpuContext::new()?;
+        let (executor, registry) = context.split();
+        let device = executor.device();
+        let mut flat = alloc(device, DType::F32, vec![2, LANES * H], "stream")?;
+        // With eps = 1/16 these unequal lane energies give exact RMS 1 and 2.
+        for (lane, value) in flat
+            .as_logical_mut_slice::<f32>()?
+            .chunks_exact_mut(H)
+            .zip([0.5, 1.5, 1.0, 0.5, 1.5, 1.5, 1.5, 3.0])
+        {
+            lane.fill(value);
+        }
+        let mut projection = alloc(device, DType::F32, vec![2, MIX_WIDTH], "projection")?;
+        for (i, x) in projection
+            .as_logical_mut_slice::<f32>()?
+            .iter_mut()
+            .enumerate()
+        {
+            *x = 1.0 + i as f32 / 1024.0;
+        }
+        let mut session = executor.begin()?;
+        let mixes = scale_projection(&mut session, registry, device, &flat, &projection, 0.0625)?;
+        session.finish()?;
+        for (i, &x) in mixes.as_logical_slice::<f32>()?.iter().enumerate() {
+            let rms = if i < MIX_WIDTH { 1.0 } else { 2.0 };
+            assert_eq!(x, (1.0 + i as f32 / 1024.0) / rms, "mix {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_width_engram_normalizes_lanes_and_preserves_masked_rows() -> Result<()> {
+        let _gpu = crate::inference::hf2q_gpu_test_lock();
+        let mut context = GpuContext::new()?;
+        let (executor, registry) = context.split();
+        let device = executor.device();
+        let mut stream = alloc(device, DType::BF16, vec![2, LANES, H], "stream")?;
+        let mut kv = alloc(device, DType::BF16, vec![2, (LANES + 1) * H], "kv")?;
+        let mut weight = alloc(device, DType::F32, vec![LANES, H], "gate")?;
+        let mut mask = alloc(device, DType::U8, vec![1, 2], "mask")?;
+        mask.as_logical_mut_slice::<u8>()?.copy_from_slice(&[1, 0]);
+        // Positive, negative, exactly zero (near-cancelling update), and
+        // sign-flipped by the folded q*k weight. Both rows share inputs.
+        let streams = [1.0f32, -2.0, 0.5, 0.25];
+        let keys = [0.5f32, 0.5, 0.0, -1.0];
+        let weights = [1.0f32 / 64.0, 1.0 / 32.0, 0.5, -1.0 / 16.0];
+        for (i, lane) in stream
+            .as_logical_mut_slice::<bf16>()?
+            .chunks_exact_mut(H)
+            .enumerate()
+        {
+            lane.fill(bf16::from_f32(streams[i % LANES]));
+        }
+        for (i, lane) in kv
+            .as_logical_mut_slice::<bf16>()?
+            .chunks_exact_mut(H)
+            .enumerate()
+        {
+            let j = i % (LANES + 1);
+            lane.fill(bf16::from_f32(if j == LANES { -1.0 } else { keys[j] }));
+        }
+        for (lane, w) in weight
+            .as_logical_mut_slice::<f32>()?
+            .chunks_exact_mut(H)
+            .zip(weights)
+        {
+            lane.fill(w);
+        }
+        let eps = 1e-6f32;
+        for text_mask in [Some(&mask), None] {
+            let mut session = executor.begin()?;
+            let output = engram_gate(
+                &mut session,
+                registry,
+                device,
+                &stream,
+                &kv,
+                &weight,
+                text_mask,
+                eps,
+            )?;
+            session.finish()?;
+            for (i, lane) in output
+                .as_logical_slice::<bf16>()?
+                .chunks_exact(H)
+                .enumerate()
+            {
+                let j = i % LANES;
+                let (x, k) = (streams[j], keys[j]);
+                let rstd = (x * x + eps).sqrt().recip() * (k * k + eps).sqrt().recip();
+                let dot = x * weights[j] * k * H as f32 * rstd * (H as f32).sqrt().recip();
+                let root = dot.abs().max(1e-6).sqrt().copysign(dot);
+                let expected = if text_mask.is_some() && i >= LANES {
+                    x
+                } else {
+                    x - 1.0 / (1.0 + (-root).exp())
+                };
+                let bits = bf16::from_f32(expected).to_bits();
+                assert!(lane.iter().all(|y| y.to_bits() == bits), "row/lane {i}");
+            }
+        }
+        Ok(())
+    }
+}

@@ -2545,9 +2545,9 @@ dependencies = [
 
 [[package]]
 name = "mlx-native"
-version = "0.28.2"
+version = "0.28.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2082cea070b5eedd93f59c9b14cc82cda41d0f698ad28a98f62a7c925a795798"
+checksum = "8e2e271c1d2725f0572b50cb3f4bdfa585908c008aaff98681248b7628b102c3"
 dependencies = [
  "block",
  "bytemuck",
