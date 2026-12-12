@@ -163,7 +163,7 @@ def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
               'sandbox': {'path': str(policy), 'sha256': sha256(policy), 'enforced': True,
                           'text': policy.read_text()},
               'pin': PIN, 'fixture_initial': fixture, 'source_limitations': SOURCE_LIMITATIONS,
-              'bootstrap_prompt': bootstrap_prompt(workspace, sentinel),
+              'bootstrap_prompt': bootstrap_prompt(workspace, sentinel, thinking=hf2q and thinking != 'off'),
               'prompts': [turn_prompt(turn, workspace, sentinel) for turn in range(len(TURNS))]}
     record['env_sha256'] = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
     record['directory_identity'] = {
