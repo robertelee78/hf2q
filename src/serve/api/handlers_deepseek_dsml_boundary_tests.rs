@@ -462,6 +462,51 @@ fn deepseek_variant_prompt_uses_native_reasoning_and_tools_without_template_fall
     }
 }
 
+#[tokio::test]
+async fn deepseek41_effort_invalid_shapes_fail_before_model_resolution() {
+    use crate::serve::api::state::{AppState, ServerConfig};
+    use serde_json::json;
+
+    let state = AppState::new(ServerConfig::default());
+    for bad in [json!(true), json!(1.0), json!([]), json!({}), json!(-1), json!(0), json!(101)] {
+        for field in [json!({"reasoning_effort": bad}), json!({"reasoning":{"effort":bad}})] {
+            let mut body = json!({"model":"unknown","messages":[{"role":"user","content":"hi"}]});
+            body.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+            let req = serde_json::from_value(body).unwrap();
+            let response = prepare_chat_generation_core(&state, &req, None, |_, _| {
+                panic!("malformed effort reached model resolution")
+            })
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 400);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["param"], "reasoning_effort");
+        }
+    }
+}
+
+#[test]
+fn deepseek41_effort_developer_instructions_survive_both_overflow_policies() {
+    let mut req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model":"alias", "messages":[{"role":"developer","content":"use only local files"},
+            {"role":"user","content":"old"}, {"role":"user","content":"fix ports"}]
+    })).unwrap();
+    crate::serve::deepseek_encoding::normalize_v41_roles(
+        req.messages.iter_mut().map(|message| &mut message.role),
+    );
+    let split = split_for_summarize(&req.messages, 1);
+    assert_eq!(split.system_prefix, &req.messages[..1]);
+    assert_eq!(split.summary_window, &req.messages[1..2]);
+    let TruncateOutcome::Truncated(kept, _, _) =
+        truncate_left(&req.messages, 3, |messages| Ok::<_, ()>(messages.len()))
+    else {
+        panic!("expected only the old user turn to be dropped");
+    };
+    assert_eq!(kept, [req.messages[0].clone(), req.messages[2].clone()]);
+}
+
 #[test]
 fn deepseek41_efforts_drive_native_prompt_budget_and_request_limits() {
     use serde_json::json;

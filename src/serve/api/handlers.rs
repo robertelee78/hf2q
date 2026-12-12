@@ -1873,6 +1873,25 @@ where
         .into_response());
     }
 
+    // A numeric effort is family-specific, but no model accepts a float,
+    // boolean, collection or integer outside the V4.1 range. Reject these
+    // before a resolver can download a model or fetch vision inputs.
+    for effort in [
+        req.reasoning_effort.as_ref(),
+        req.reasoning.as_ref().and_then(|r| r.effort.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !effort.is_string() && !matches!(effort.as_u64(), Some(1..=100)) {
+            return Err(ApiError::invalid_request(
+                "reasoning_effort must be a named effort or an integer from 1 to 100",
+                Some("reasoning_effort".into()),
+            )
+            .into_response());
+        }
+    }
+
     // Normalize public tool and output controls before model resolution.
     // Malformed tool choices and declarations are ordinary request errors;
     // grammar/schema compilation errors retain the existing grammar_error
@@ -1925,7 +1944,7 @@ where
     // inputs are exactly the prompt tokens the engine sees.
     let span = frontend_timing.start();
     let (
-        messages_for_render,
+        mut messages_for_render,
         vision_embeddings,
         vision_fingerprint,
         vit_forward_ms_v,
@@ -2069,6 +2088,13 @@ where
     // no thinking channel rejects every reasoning control instead of
     // accepting-and-ignoring it.
     let v41 = engine.registration().is_some_and(|reg| reg.family == "deepseek41");
+    if v41 {
+        // Protect developer instructions as system messages when shrinking
+        // the context, before either overflow policy can discard them.
+        crate::serve::deepseek_encoding::normalize_v41_roles(
+            messages_for_render.iter_mut().map(|message| &mut message.role),
+        );
+    }
     let reasoning_controls = reasoning_controls_from_request(req, engine.registration()).map_err(|error| {
         ApiError::invalid_request(error.message, Some(error.param.into())).into_response()
     })?;
