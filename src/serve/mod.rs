@@ -4666,10 +4666,12 @@ pub fn cmd_serve(
     };
     if flash1017 {
         deepseek_encoding::require_v41_serving()?;
-        anyhow::ensure!(
-            args.mmproj.is_none(),
-            "deepseek41 is text-only; --mmproj execution is unsupported"
-        );
+        // The family loader resolves the pinned companion, never the
+        // operator's path. Consume this assertion before generic discovery.
+        api::engine_deepseek41::validate_vision_request(
+            args.model.as_deref().expect("Flash-1017 first shard"),
+            args.mmproj.take().as_deref(),
+        )?;
         anyhow::ensure!(
             args.glp.is_none() && args.glp_alpha.is_none() && args.kv_graft.is_none(),
             "deepseek41 does not yet support GLP or KV grafts"
@@ -6009,8 +6011,11 @@ pub fn cmd_serve(
         if let Some(nonce) = phase_trace::native_control_nonce() {
             anyhow::ensure!(startup_synchronous_warmup_completed,
                 "phase-control requires completed synchronous startup warmup");
-            anyhow::ensure!(state_for_warmup.mmproj.is_none(),
-                "phase-control multi-device projector coverage is unqualified");
+            anyhow::ensure!(
+                state_for_warmup.mmproj.is_none()
+                    && startup_engine_for_banner.as_ref().is_none_or(|engine| engine.info().vision_projector.is_none()),
+                "phase-control multi-device projector coverage is unqualified"
+            );
             anyhow::ensure!(state_for_warmup.embedding_config.is_none(),
                 "phase-control separate embedding-device coverage is unqualified");
             let loaded_count = state_for_warmup.pool.read()
@@ -6078,7 +6083,9 @@ pub fn cmd_serve(
         if let Some(engine) = startup_engine_for_banner.as_ref() {
             let mut stdout = std::io::stdout();
             let mut banner_info = engine.info().clone();
-            banner_info.vision_projector = startup_vision_projector.clone();
+            if startup_vision_projector.is_some() {
+                banner_info.vision_projector = startup_vision_projector.clone();
+            }
             if let Err(error) = maybe_print_serve_banner(
                 &banner_info,
                 &mut stdout,

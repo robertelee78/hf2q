@@ -1,10 +1,13 @@
-//! Experimental DeepSeek-V4.1-Flash-1017 text serving.
-//! Exact BF16 verifier with optional, generation-bound single-slot DSpark.
+//! Experimental DeepSeek-V4.1-Flash-1017 serving.
+//! Exact BF16 verifier with optional generation-bound vision and single-slot DSpark.
 
 mod artifact;
 mod generate;
+pub(super) mod vision;
+mod vision_admission;
 
 pub(super) use generate::{generate_once, generate_stream, Decode};
+pub(in crate::serve) use vision_admission::validate_vision_request;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,6 +37,8 @@ use crate::serve::{
 pub struct Deepseek41LoadedModel {
     pub session: PrefixSession,
     pub(super) draft: Option<crate::inference::models::deepseek4::flash1017::Draft>,
+    pub(in crate::serve::api) vision: Option<crate::inference::vision::deepseek41::VisionEncoder>,
+    vision_projector: Option<load_info::VisionProjector>,
     pub device: MlxDevice,
     pub cfg: Deepseek4Config,
     pub tokenizer: Tokenizer,
@@ -52,9 +57,14 @@ pub struct Deepseek41LoadedModel {
 
 /// `info` runs this same header contract and reports L4 separately. No Metal
 /// context, cache, reader, tensor mapping or model fingerprint is constructed.
-pub(crate) fn preflight(gguf: &GgufFile, path: &Path, context: u32) -> Result<artifact::Prepared> {
+pub(crate) fn preflight(
+    gguf: &GgufFile,
+    path: &Path,
+    context: u32,
+    mmproj: Option<&Path>,
+) -> Result<artifact::Prepared> {
     require_v41_serving()?;
-    artifact::inspect(gguf, path, Some(context))
+    artifact::inspect(gguf, path, Some(context), mmproj)
 }
 
 impl Deepseek41LoadedModel {
@@ -90,7 +100,7 @@ impl Deepseek41LoadedModel {
         )?;
 
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
-        let mut prepared = artifact::inspect(&gguf, &opts.model_path, effective_context)?;
+        let mut prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?;
         let context = prepared.context;
         let mut plan = match &admission {
             Some(load) => load.plan(&gguf, context, opts)?,
@@ -102,7 +112,7 @@ impl Deepseek41LoadedModel {
                 CapacitySnapshot::for_info().physical_memory_bytes()?,
             )?,
         };
-        prepared.plan_draft(&mut plan)?;
+        prepared.plan_companions(&mut plan)?;
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(
             kv.resident_bytes_per_slot == prepared.cache_bytes,
@@ -138,6 +148,13 @@ impl Deepseek41LoadedModel {
         let context = context as usize;
         let max_rows = context.min(usize::try_from(plan.envelope.prefill_rows)?);
         ensure!(max_rows >= slots as usize, "DeepSeek-V4.1 requires at least one row per slot");
+        let (vision, vision_projector) = match prepared.vision {
+            Some(projector) => {
+                let (encoder, metadata) = projector.load()?;
+                (Some(encoder), Some(metadata))
+            }
+            None => (None, None),
+        };
         let (mut session, draft) = if let Some(draft) = prepared.draft {
             let (session, draft) = PrefixSession::load_dspark(
                 gguf,
@@ -160,6 +177,8 @@ impl Deepseek41LoadedModel {
         Ok(Self {
             session,
             draft,
+            vision,
+            vision_projector,
             device,
             cfg: prepared.cfg,
             tokenizer: prepared.tokenizer,
@@ -216,7 +235,7 @@ impl LoadInfoBuilder for Deepseek41LoadedModel {
                 name: "DEEPSEEK_V41_FLASH_1017",
             },
             provenance: self.provenance.clone(),
-            vision_projector: None,
+            vision_projector: self.vision_projector.clone(),
             load_wall_clock,
             resident_weight_bytes: Some(self.resident_weight_bytes),
             kv_cache_budget_bytes,

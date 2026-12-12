@@ -1,0 +1,114 @@
+//! Flash-1017 uses one generation-bound projector and one serial ViT worker.
+//! Neither the CLI path assertion nor the static resource plan maps weights.
+
+use std::path::Path;
+
+use anyhow::{bail, ensure, Context, Result};
+use mlx_native::gguf::GgufFile;
+
+use super::{vision::MAX_IMAGES, ResourcePlan};
+use crate::core::bounded_file::StableRegularFile;
+use crate::inference::vision::deepseek41::{ValidatedProjector, VisionEncoder, MAX_IMAGE_TOKENS};
+use crate::serve::load_info::VisionProjector;
+
+/// `--mmproj` can only assert the canonical member of the pinned first
+/// shard's generation. The split manifest, not this path, supplies the file.
+pub(in crate::serve) fn validate_vision_request(model: &Path, explicit: Option<&Path>) -> Result<bool> {
+    let enabled = match std::env::var_os("HF2Q_DEEPSEEK41_VISION").as_deref() {
+        None => false,
+        Some(value) if value == "off" => false,
+        Some(value) if value == "on" => true,
+        _ => bail!("HF2Q_DEEPSEEK41_VISION must be on or off"),
+    };
+    if let Some(path) = explicit {
+        ensure!(enabled, "deepseek41v mmproj requires HF2Q_DEEPSEEK41_VISION=on");
+        let selected = model.with_file_name("mmproj.gguf");
+        ensure!(
+            selected.canonicalize().context("missing generation-bound deepseek41v mmproj")?
+                == path.canonicalize().context("resolve explicit deepseek41v mmproj")?,
+            "explicit projector differs from the selected immutable split generation"
+        );
+    }
+    Ok(enabled)
+}
+
+pub(super) struct Projector {
+    header: GgufFile,
+    file: StableRegularFile,
+    metadata: VisionProjector,
+    pub resident_bytes: u64,
+}
+
+impl Projector {
+    pub fn new(header: GgufFile, mut file: StableRegularFile, path: &Path, digest: &str) -> Result<Self> {
+        let resident_bytes = mapped_bytes(&header)?;
+        // `info` also checks the payload when vision is explicitly requested.
+        // The header's cloned FD and every subsequent mmap share this inode.
+        ensure!(
+            file.sha256()?.as_deref() == Some(digest),
+            "DeepSeek-V4.1 mmproj changed or failed its SHA-256 binding"
+        );
+        Ok(Self {
+            header,
+            file,
+            metadata: VisionProjector {
+                mmproj_path: path.to_owned(),
+                mmproj_sha256: Some(digest.to_owned()),
+            },
+            resident_bytes,
+        })
+    }
+
+    pub fn plan(&self, plan: &mut ResourcePlan) -> Result<()> {
+        plan.resident_body_bytes = plan.resident_body_bytes.checked_add(self.resident_bytes)
+            .context("DeepSeek-V4.1 projector residency overflow")?;
+        let scratch = plan.prefill_scratch_bytes.as_mut().context("missing Flash-1017 scratch plan")?;
+        *scratch = scratch.checked_add(scratch_bytes(plan.envelope.slots))
+            .context("DeepSeek-V4.1 vision scratch overflow")?;
+        Ok(())
+    }
+
+    pub fn load(self) -> Result<(VisionEncoder, VisionProjector)> {
+        ensure!(self.file.is_stable()?, "DeepSeek-V4.1 mmproj changed before activation");
+        let encoder = VisionEncoder::load(&ValidatedProjector::new(&self.header)?)
+            .context("load DeepSeek-V4.1 vision encoder")?;
+        ensure!(self.file.is_stable()?, "DeepSeek-V4.1 mmproj changed during activation");
+        Ok((encoder, self.metadata))
+    }
+}
+
+/// V2 uses `load_tensor_mapped`, not the verifier's coalesced map. Each
+/// tensor registers a distinct Metal resource, even for shared file pages.
+fn mapped_bytes(header: &GgufFile) -> Result<u64> {
+    // SAFETY: sysconf has no pointer arguments or side effects.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    let base = header.shard_info(0).context("missing projector shard")?.tensor_data_offset;
+    let mut total = 0u64;
+    for name in header.tensor_names() {
+        let tensor = header.tensor_info(name).expect("validated projector tensor");
+        let start = base.checked_add(tensor.offset).context("projector offset overflow")?;
+        let extent = (start % page).checked_add(u64::try_from(tensor.byte_len)?)
+            .and_then(|bytes| bytes.checked_next_multiple_of(page))
+            .context("projector mapping overflow")?;
+        total = total.checked_add(extent).context("projector residency overflow")?;
+    }
+    Ok(total)
+}
+
+pub(super) fn scratch_bytes(slots: u32) -> u64 {
+    const TOKENS: u64 = MAX_IMAGE_TOKENS as u64;
+    const ROWS: u64 = 9 * TOKENS;
+    const WIDTH: u64 = 1024;
+    // One serial encoder. The largest pass (finish_block) holds input,
+    // attention, out, residual, norm, down, final residual and gate/up/hidden.
+    // This dominates QKV, input expansion and the lower-row 3x3 aligner.
+    const BLOCK: u64 = ROWS * (7 * WIDTH + 3 * 2816) * 4;
+    // One axis table plus 512 queries of partial, mass and scalar tiles,
+    // including the at-most-three trailing attention keys.
+    const TILES: u64 = ROWS.div_ceil(512);
+    const ATTENTION: u64 = 512 * (WIDTH * (TILES + 3) + 16 * (TILES + TILES - 1 + 3)) * 4;
+    const AXIS: u64 = 3 * TOKENS * 32 * 4;
+    // Each lane retains its own BF16 patch inputs, token types and spans.
+    const LANE: u64 = MAX_IMAGES as u64 * (ROWS * 588 * 2 + TOKENS * (1 + 5120 * 2));
+    BLOCK + ATTENTION + AXIS + u64::from(slots) * LANE
+}

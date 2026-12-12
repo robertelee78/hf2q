@@ -2,7 +2,7 @@ use super::*;
 use crate::core::split_artifact::resolve_split_bundle;
 use serde_json::json;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The Python companion authenticates both generations, the original checkpoint
 /// and the frozen per-position envelopes. Never substitute generated weights.
@@ -10,6 +10,41 @@ use std::path::PathBuf;
 #[ignore = "requires the converted B3 main checkpoint and Metal; run scripts/adr066_replay/main.py prepare first"]
 fn converted_main_logits() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("HF2Q_G4_REPLAY").context("set HF2Q_G4_REPLAY")?);
+    replay(&root, &[])
+}
+
+#[test]
+#[ignore = "requires Metal and scripts/adr066_replay/mixed.py prepare; run compare on the resulting traces"]
+fn converted_mixed_logits() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("HF2Q_V3_REPLAY").context("set HF2Q_V3_REPLAY")?);
+    replay(&root, &[b3_image(&root)?])
+}
+
+pub(super) fn b3_image(root: &Path) -> Result<ImageSpan> {
+    use safetensors::{Dtype, SafeTensors};
+    let bytes = fs::read(root.join("vision.safetensors"))?;
+    let data = SafeTensors::deserialize(&bytes)?;
+    let embeddings = data.tensor("vision.embeddings")?;
+    let types = data.tensor("vision.types")?;
+    ensure!(
+        embeddings.dtype() == Dtype::BF16
+            && embeddings.shape() == [1, 4, 1024]
+            && types.dtype() == Dtype::I64
+            && types.shape() == [4]
+            && types.data() == bytemuck::cast_slice::<i64, u8>(&[0, 1, 2, 3]),
+        "expected B3 start, patch, newline and end"
+    );
+    Ok(ImageSpan {
+        start: 0,
+        embeddings: embeddings
+            .data()
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_le_bytes([b[0], b[1]]))
+            .collect(),
+    })
+}
+
+fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
     let bundle =
         resolve_split_bundle(&root.join("model.hf2q.json"))?.context("missing B3 publication")?;
     let tokens: Vec<u32> = serde_json::from_slice(&fs::read(root.join("tokens.json"))?)?;
@@ -61,6 +96,7 @@ fn converted_main_logits() -> Result<()> {
                 let block = trace::append(
                     &mut model,
                     &tokens[start..start + count],
+                    images,
                     &root.join(format!("{name}-{start}.safetensors")),
                 )
                 .with_context(|| format!("{name} at {start}"))?;

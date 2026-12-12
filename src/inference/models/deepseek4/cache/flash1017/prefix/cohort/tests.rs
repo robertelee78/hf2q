@@ -26,8 +26,8 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     let thinking = EncodeOptions::new(ThinkingMode::Thinking);
 
     // Distinct recovery boundaries in the same submission, in reverse order.
-    let mut a = cohort.begin(0, &ids, &chat)?;
-    let mut b = cohort.begin(1, &ids[..7], &chat)?;
+    let mut a = cohort.begin(0, &ids, &chat, None)?;
+    let mut b = cohort.begin(1, &ids[..7], &chat, None)?;
     let budget = cohort.max_rows();
     assert_eq!(a.next(budget), 0..4);
     assert_eq!(b.next(budget), 0..3);
@@ -45,12 +45,12 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     rewritten.push(1);
     let mut edited = ids;
     edited[5] ^= 1;
-    assert_eq!(cohort.best_slot(&[1, 0], &edited, &chat)?, 0);
-    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &chat)?, 0);
-    assert_eq!(cohort.best_slot(&[0, 1], &ids, &chat)?, 1);
-    assert!(cohort.begin(0, &[u32::MAX], &chat).is_err());
-    let mut prompt = cohort.begin(0, &rewritten, &chat)?;
-    let mut live = cohort.begin(1, &ids, &chat)?;
+    assert_eq!(cohort.best_slot(&[1, 0], &edited, &chat, None)?, 0);
+    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &chat, None)?, 0);
+    assert_eq!(cohort.best_slot(&[0, 1], &ids, &chat, None)?, 1);
+    assert!(cohort.begin(0, &[u32::MAX], &chat, None).is_err());
+    let mut prompt = cohort.begin(0, &rewritten, &chat, None)?;
+    let mut live = cohort.begin(1, &ids, &chat, None)?;
     assert_eq!(
         (prompt.source, prompt.cached_tokens),
         (PrefixSource::Prompt, 8)
@@ -66,7 +66,7 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
 
     // A one-token continuation needs its recovery snapshot at begin, before
     // that token overwrites the live state. Replaying it must be bitwise exact.
-    let mut retry = cohort.begin(1, &ids, &chat)?;
+    let mut retry = cohort.begin(1, &ids, &chat, None)?;
     assert_eq!(
         (retry.source, retry.cached_tokens),
         (PrefixSource::Recovery, 7)
@@ -77,12 +77,12 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
 
     // Change only controls, cancel at the recovery split, then reuse the same
     // physical lane. Even at a matching cursor the cancelled turn cannot win.
-    let mut cancelled = cohort.begin(0, &rewritten, &thinking)?;
+    let mut cancelled = cohort.begin(0, &rewritten, &thinking, None)?;
     assert_eq!(cancelled.source, PrefixSource::Cold);
     cohort.forward(&[(0, &rewritten[cancelled.next(budget)])])?;
     assert!(!cohort.advance(0, &mut cancelled)?);
     cohort.reset(0)?;
-    let mut fresh = cohort.begin(0, &rewritten, &thinking)?;
+    let mut fresh = cohort.begin(0, &rewritten, &thinking, None)?;
     assert_eq!((fresh.source, fresh.cached_tokens), (PrefixSource::Cold, 0));
     for range in [0..2, 2..5] {
         assert_eq!(fresh.next(range.len()), range);
@@ -93,7 +93,7 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     assert!(cohort.advance(0, &mut cancelled).is_err());
     assert!(cohort.advance(0, &mut fresh)?);
     rewritten.push(2);
-    assert_eq!(cohort.best_slot(&[0, 1], &rewritten, &chat)?, 1);
-    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &thinking)?, 0);
+    assert_eq!(cohort.best_slot(&[0, 1], &rewritten, &chat, None)?, 1);
+    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &thinking, None)?, 0);
     Ok(())
 }

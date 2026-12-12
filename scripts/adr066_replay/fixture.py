@@ -23,7 +23,9 @@ def write_json(path, obj):
 
 def converter_name(name):
     # Invert B3's exporter, not a fuzzy match against GGUF tensor names.
-    key = name.removeprefix('model.').replace('.self_attn.', '.attn.').replace('.mlp.', '.ffn.')
+    key = name.removeprefix('model.').replace('.self_attn.', '.attn.')
+    if not key.startswith('vision.'):
+        key = key.replace('.mlp.', '.ffn.')
     key = key.replace('.gate.e_score_correction_bias', '.gate.bias').replace('.weight_scale_inv', '.scale')
     require(hf_name(key) == name, name)
     return key

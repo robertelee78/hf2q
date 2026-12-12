@@ -2,8 +2,8 @@
 //!
 //! Model and projector compatibility is derived from GGUF metadata and tensor
 //! directories without decoding tensors or initializing Metal. When the text
-//! GGUF declares an exact projector digest, the explicitly supplied projector
-//! is additionally streamed as bytes to verify that checksum.
+//! GGUF declares an exact projector digest, the requested projector is
+//! additionally streamed as bytes to verify that checksum.
 
 use std::path::{Path, PathBuf};
 
@@ -272,9 +272,15 @@ fn inspect(
     }
 
     let v41 = (architecture == "deepseek41").then(|| {
-        super::api::engine_deepseek41::preflight(&gguf, &args.model, context.effective_tokens)
+        super::api::engine_deepseek41::preflight(
+            &gguf,
+            &args.model,
+            context.effective_tokens,
+            args.mmproj.as_deref(),
+        )
     });
     let mut v41_admission = None;
+    let mut v41_vision = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
         let report = (|| -> Result<String> {
@@ -288,7 +294,8 @@ fn inspect(
                 capacity.physical_memory_bytes()?,
             )?;
             if let Some(Ok(prepared)) = &v41 {
-                prepared.plan_draft(&mut plan)?;
+                prepared.plan_companions(&mut plan)?;
+                v41_vision = prepared.vision_summary(plan.envelope.slots);
             }
             let text = plan.report(&capacity, kv_budget.bytes)?;
             if architecture == "deepseek41" {
@@ -417,7 +424,11 @@ fn inspect(
                         "resource_admission_failed: --kv-cache-budget {budget} is below the deepseek41 requirement of {kv_bytes} bytes ({slots} slots at {per_slot} bytes each)"
                     );
                 }
-                Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
+                if v41_vision.is_some() {
+                    Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text + vision; Metal admission pending)")
+                } else {
+                    Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
+                }
             })();
             // The exact shared-source plan owns sizing, including the partial
             // ratio-two group at odd contexts. There is no linear estimate.
@@ -443,8 +454,12 @@ fn inspect(
         }
     };
 
-    let projector = if let Some(path) = args.mmproj.as_deref() {
-        if support.is_ok() || architecture == "deepseek41" {
+    // Flash-1017 has a generation-bound encoder, not a generic mmproj
+    // contract. Keep the experimental admission verdict even when enabled.
+    let projector = if architecture == "deepseek41" {
+        None
+    } else if let Some(path) = args.mmproj.as_deref() {
+        if support.is_ok() {
             validate_projector(
                 &gguf,
                 path,
@@ -458,11 +473,15 @@ fn inspect(
     } else {
         None
     };
-    let vision = match (vision_contract.is_some(), projector.is_some()) {
-        (true, true) => "supported; explicit compatible projector supplied".to_owned(),
-        (true, false) => "supported by text model; image input requires --mmproj".to_owned(),
-        (false, true) => "projector supplied but text model has no vision contract".to_owned(),
-        (false, false) => "not supported by this text model".to_owned(),
+    let vision = if architecture == "deepseek41" {
+        v41_vision.unwrap_or_else(|| "deepseek41v not admitted; requires HF2Q_DEEPSEEK41_VISION=on and a paired generation".to_owned())
+    } else {
+        match (vision_contract.is_some(), projector.is_some()) {
+            (true, true) => "supported; explicit compatible projector supplied".to_owned(),
+            (true, false) => "supported by text model; image input requires --mmproj".to_owned(),
+            (false, true) => "projector supplied but text model has no vision contract".to_owned(),
+            (false, false) => "not supported by this text model".to_owned(),
+        }
     };
     if support.is_ok() && projector.is_some() && vision_contract.is_none() {
         support = Err(anyhow::anyhow!(
@@ -552,32 +571,6 @@ fn validate_projector(
     let gguf = crate::inference::gguf_storage::open(path)
         .map_err(|error| anyhow::anyhow!("mmproj GGUF header parse failed: {error}"))?;
     validate_tensor_headers(&gguf).context("mmproj tensor directory validation failed")?;
-    if text_gguf.metadata_string("general.architecture") == Some("deepseek41") {
-        anyhow::ensure!(
-            gguf.metadata_string("clip.projector_type")
-                == Some(crate::inference::vision::deepseek41::PROJECTOR),
-            "deepseek41 requires a deepseek41v mmproj"
-        );
-        // This is static inspection only. A split verifier has no single-file
-        // digest: check the declared companion, never grant pair authority.
-        use crate::core::paired_artifact::KEY_PAIR_GENERATION;
-        crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
-        let expected = crate::core::provenance::projector_sha256(text_gguf)
-            .map_err(anyhow::Error::msg)?
-            .context("deepseek41 text does not declare an mmproj digest")?;
-        let generation = text_gguf.metadata_string(KEY_PAIR_GENERATION)
-            .context("deepseek41 text lacks a split generation")?;
-        anyhow::ensure!(
-            gguf.metadata_string(KEY_PAIR_GENERATION) == Some(generation)
-                && crate::core::sha256::compute_file_sha256(path)? == expected,
-            "deepseek41 mmproj does not match the selected text generation"
-        );
-        crate::inference::vision::deepseek41::ValidatedProjector::new(&gguf)?
-            .validate_text(text_gguf)?;
-        anyhow::bail!(
-            "capability_unsupported: deepseek41 --mmproj validated, but experimental serving is text-only"
-        );
-    }
     crate::core::provenance::artifact_identity::validate_pair_authority(text_gguf, &gguf)?;
     let cfg = MmprojConfig::from_gguf(&gguf).context("mmproj config validation failed")?;
     let names = gguf.tensor_names();

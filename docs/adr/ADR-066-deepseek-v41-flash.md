@@ -1853,6 +1853,13 @@ Acceptance:
 - Synthetic parity for mixed text/image prompts; image-bearing prefixes never collide with text-only prefixes.
 - The reference's single-chunk image prefill constraint (`model.py:1258`) is either preserved or lifted with its own parity proof.
 
+Execution policy: the lossless experimental server opts into its generation's
+projector with `VISION_MODE=on`. Images may cross prefill chunks. The mixed
+oracle (`scripts/adr066_replay/mixed.py`) compares one-shot, serial and
+3/2/3-token appends, splitting before the image end, with flash attention
+both off and on for matrix and chunked runs. Prefix reuse is memory-only
+and requires the same decoded RGB pixels, geometry, positions and types.
+
 Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.

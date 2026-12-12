@@ -541,12 +541,14 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
-# Experimental DeepSeek-V4.1-Flash-1017: lossless split set, four text slots.
+# Experimental DeepSeek-V4.1-Flash-1017: lossless split set, text by default.
 # Set MAX_SLOTS=1..4 or SCHEDULER=fifo-serial for a single serial slot.
 # Add CHECK_ONLY=1 for static checks without loading the model.
 # For single-slot speculative decoding, add MAX_SLOTS=1 and
 # HF2Q_DEEPSEEK41_SPECULATION=dspark (requires the bundled lossless drafter).
 # Speculation is off by default; DSPARK alone only inspects a file.
+# Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
+# per chat request). Requires mmproj.gguf in this exact split generation.
 HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1017.hf2q.json \
   ./scripts/serve_deepseek41_opencode.sh --ctx 8192
 

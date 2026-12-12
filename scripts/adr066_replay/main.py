@@ -110,11 +110,20 @@ def compare(output, proof, source, tokens, reference, identities, target):
             'fixture source or converted model changed')
     raw = (output / 'logits.json').read_bytes()
     result = load(raw)
+    require(tokens == prep['tokens'] == load((output / 'tokens.json').read_bytes()), 'fixture tokens changed')
+    calibration = load((proof / 'main/calibration.json').read_bytes())
+    routes = compare_routes(output, result, tokens, reference, target, inventory.reference(source), calibration)
+    return {'schema': 'hf2q.adr066-g4-main-trace.v1', 'scope': 'B6 main trajectory and full target logits',
+            'inputs': identities, 'environment': runner.environment(), 'tokens': tokens, 'chunks': CHUNKS,
+            'provenance_sha256': digest(provenance), 'logits_sha256': hashlib.sha256(raw).hexdigest(),
+            'routes': routes, 'passed': all(r['passed'] for r in routes.values())}
+
+
+def compare_routes(output, result, tokens, reference, target, oracle, calibration, *, position=inventory.Position):
     require(result.keys() == {'tokens', 'chunks', *ROUTES}, 'incomplete or unknown harness routes')
-    require(result['tokens'] == tokens == prep['tokens'] == load((output / 'tokens.json').read_bytes())
+    require(result['tokens'] == tokens
             and result['chunks'] == CHUNKS and all(type(v) is int for v in result['tokens'] + result['chunks']),
             'wrong teacher-forced IDs or chunk boundaries')
-    calibration = load((proof / 'main/calibration.json').read_bytes())
     require(target['rows'] == target['top1_hits_min'] == len(reference), 'B6 target dimensions')
     caps = {}
     for pos, key in enumerate(reference):
@@ -125,7 +134,6 @@ def compare(output, proof, source, tokens, reference, identities, target):
         caps[key] = {'bf16_rounding_units': floating['bf16_rounding_units'], 'kl_nats': record['kl'],
                      'max_absolute_error': floating['max_absolute_error']}
     routes = {}
-    oracle = inventory.reference(source)
     for route in ROUTES:
         values = result[route]
         require(isinstance(values, list) and len(values) == len(reference)
@@ -135,13 +143,10 @@ def compare(output, proof, source, tokens, reference, identities, target):
         require(torch.isfinite(logits).all(), f'{route}: nonfinite logits')
         rows = [compare_row(key, ref, logits[i:i + 1], caps[key]) for i, (key, ref) in enumerate(reference.items())]
         chunks = [1] * len(tokens) if route == 'serial' else CHUNKS if route.startswith('chunked') else [len(tokens)]
-        trace = inventory.compare(output, route, chunks, logits, oracle, calibration)
+        trace = inventory.compare(output, route, chunks, logits, oracle, calibration, position=position)
         routes[route] = {'rows': rows, 'top1_hits': sum(r['reference_top1'] == r['candidate_top1'] for r in rows),
                          'inventory': trace, 'passed': trace['passed'] and not any(r['failures'] for r in rows)}
-    return {'schema': 'hf2q.adr066-g4-main-trace.v1', 'scope': 'B6 main trajectory and full target logits',
-            'inputs': identities, 'environment': runner.environment(), 'tokens': tokens, 'chunks': CHUNKS,
-            'provenance_sha256': digest(provenance), 'logits_sha256': hashlib.sha256(raw).hexdigest(),
-            'routes': routes, 'passed': all(r['passed'] for r in routes.values())}
+    return routes
 
 
 def main():

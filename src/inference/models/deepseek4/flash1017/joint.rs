@@ -15,6 +15,7 @@ pub(super) struct Slot {
 struct Lane<'a> {
     order: usize,
     tokens: &'a [u32],
+    image: Option<&'a ImageRows>,
     start: usize,
     selected: std::ops::Range<usize>,
     pass: Forward<'a>,
@@ -65,12 +66,29 @@ impl Flash1017 {
     }
 
     pub(crate) fn forward_batch(&mut self, requests: &[(usize, &[u32])]) -> Result<Vec<MlxBuffer>> {
+        self.forward_lanes(requests.iter().map(|&(slot, ids)| (slot, ids, &[][..])))
+    }
+
+    pub(crate) fn forward_batch_vision(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan])],
+    ) -> Result<Vec<MlxBuffer>> {
+        self.forward_lanes(lanes.iter().copied())
+    }
+
+    fn forward_lanes<'a>(
+        &mut self,
+        requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan])>,
+    ) -> Result<Vec<MlxBuffer>> {
+        let count = requests.len();
         let mut order = [None; MAX_SLOTS];
         let mut total = 0;
-        ensure!(!requests.is_empty(), "empty Flash-1017 cohort");
-        for (index, &(slot, tokens)) in requests.iter().enumerate() {
+        ensure!(count > 0, "empty Flash-1017 cohort");
+        ensure!(!self.identity.has_draft(), "DSpark requires target capture");
+        for (index, (slot, tokens, images)) in requests.enumerate() {
             ensure!(
-                slot <= self.extra_slots.len() && order[slot].replace(index).is_none(),
+                slot <= self.extra_slots.len()
+                    && order[slot].replace((index, tokens, images)).is_none(),
                 "unavailable or duplicate Flash-1017 slot {slot}"
             );
             ensure!(
@@ -89,22 +107,26 @@ impl Flash1017 {
         let device = executor.device();
         let mut offset = 0;
         let mut phases = [const { None }; MAX_SLOTS];
-        let mut lanes = Vec::with_capacity(requests.len());
+        let mut chunks = [const { None }; MAX_SLOTS];
+        let mut lanes = Vec::with_capacity(count);
         let slots = std::iter::once((&mut self.arena, &mut self.cache)).chain(
             self.extra_slots
                 .iter_mut()
                 .map(|s| (&mut s.arena, &mut s.cache)),
         );
-        for ((arena, cache), index) in slots.zip(order) {
-            let Some(index) = index else { continue };
-            let tokens = requests[index].1;
+        for (((arena, cache), request), chunk) in slots.zip(order).zip(&mut chunks) {
+            let Some((index, tokens, images)) = request else {
+                continue;
+            };
             let rows = tokens.len();
             let start = cache.position();
             let pass = arena.begin_forward(start, rows)?;
+            *chunk = ImageRows::prepare(device, &self.weights, self.shape, cache, tokens, images)?;
+            let image = chunk.as_ref();
             let end = offset + extra.engram.output_len(rows)?;
             let append = cache.prepare_append(
                 tokens,
-                None,
+                image.map(|input| input.text.as_slice()),
                 Progress {
                     decoder: start + rows,
                     draft: 0,
@@ -115,6 +137,7 @@ impl Flash1017 {
             lanes.push(Lane {
                 order: index,
                 tokens,
+                image,
                 start,
                 selected: offset * head..end * head,
                 pass,
@@ -143,7 +166,7 @@ impl Flash1017 {
             };
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
-                states[lane.order] = Some(graph.embed(lane.tokens)?);
+                states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
             }
             let selected = prefetch.wait()?;
             for layer in 0..cfg.layer_plans.len() {
@@ -159,6 +182,7 @@ impl Flash1017 {
                         width,
                         self.flash,
                         None,
+                        lane.image.map(|input| &input.mask),
                     )?);
                 }
             }
@@ -183,7 +207,7 @@ impl Flash1017 {
         }
         Ok(states
             .into_iter()
-            .take(requests.len())
+            .take(count)
             .map(|v| v.expect("completed lane"))
             .collect())
     }

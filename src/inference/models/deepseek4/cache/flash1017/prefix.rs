@@ -1,4 +1,4 @@
-//! One exact Flash-1017 text slot. The graph owns the only token ledger.
+//! One exact Flash-1017 slot. The graph owns the only token ledger.
 //! Output can be retokenized by the client, so retain the prompt boundary as
 //! well as a point just before the mutable assistant header. Neither is a
 //! speculative checkpoint or an HTTP admission path.
@@ -45,6 +45,7 @@ pub struct Prefill {
 struct Key {
     fingerprint: [u8; 32],
     controls: [u8; 3],
+    vision: Option<[u8; 32]>,
 }
 
 impl Key {
@@ -55,6 +56,7 @@ impl Key {
         };
         Self {
             fingerprint: cache.fingerprint,
+            vision: None,
             controls: [
                 thinking,
                 options.reasoning_effort.budget(),
@@ -215,7 +217,7 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
     ) -> Result<Prefill> {
-        self.prefill_with(input, options, disk, Flash1017::forward)
+        self.prefill_with(input, options, disk, None, Flash1017::forward)
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {
@@ -229,6 +231,7 @@ impl PrefixSession {
         input: &[u32],
         options: &EncodeOptions,
         disk: Option<&Path>,
+        vision: Option<[u8; 32]>,
         mut forward: impl FnMut(&mut Flash1017, &[u32]) -> Result<MlxBuffer>,
     ) -> Result<Prefill> {
         let cache = self.model.cache();
@@ -240,7 +243,7 @@ impl PrefixSession {
             input.iter().all(|&id| id < cache.config.vocab_size),
             "invalid Flash-1017 prompt ID"
         );
-        let key = Key::new(cache, options);
+        let key = Key { vision, ..Key::new(cache, options) };
         // Revoke the old turn before mutating its slot. Partial prefill, even
         // if one or more chunks succeeded, never becomes a reusable prefix.
         let previous = self.turn.take();

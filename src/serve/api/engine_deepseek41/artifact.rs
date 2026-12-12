@@ -12,6 +12,7 @@ use mlx_native::{
 };
 use tokenizers::Tokenizer;
 
+use super::vision_admission::{self, Projector};
 use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::{
     bounded_file::StableRegularFile,
@@ -43,8 +44,17 @@ pub(super) struct Companion {
     bytes: u64,
 }
 
+#[derive(Default)]
+struct Companions {
+    draft: Option<Companion>,
+    vision: Option<Projector>,
+    // Active vision owns and checks its own retained descriptor at preflight.
+    pending: Vec<(usize, StableRegularFile)>,
+}
+
 pub(crate) struct Prepared {
     pub(super) draft: Option<Companion>,
+    pub(super) vision: Option<Projector>,
     pub cfg: Deepseek4Config,
     pub context: u32,
     pub cache_bytes: u64,
@@ -52,14 +62,32 @@ pub(crate) struct Prepared {
     pub tokenizer: Tokenizer,
     pub eos: u32,
     pub bundle: ResolvedSplitBundle,
-    companions: Vec<StableRegularFile>,
+    pending: Vec<(usize, StableRegularFile)>,
 }
 
 impl Prepared {
     /// The host report and the actual Metal reservation use the same plan.
+    pub(crate) fn plan_companions(&self, plan: &mut super::ResourcePlan) -> Result<()> {
+        if let Some(vision) = &self.vision {
+            vision.plan(plan)?;
+        }
+        self.plan_draft(plan)
+    }
+
+    pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
+        let vision = self.vision.as_ref()?;
+        let path = self.bundle.projector_path().expect("selected vision companion");
+        Some(format!(
+            "deepseek41v enabled; generation-bound projector {} ({} resident bytes; {} scratch bytes)",
+            path.display(),
+            vision.resident_bytes,
+            vision_admission::scratch_bytes(slots)
+        ))
+    }
+
     /// The target head and embedding are shared. The drafter retains its own
     /// weights, three BF16 windows, hidden taps and an overwrite checkpoint.
-    pub(crate) fn plan_draft(&self, plan: &mut super::ResourcePlan) -> Result<()> {
+    fn plan_draft(&self, plan: &mut super::ResourcePlan) -> Result<()> {
         let Some(draft) = &self.draft else {
             return Ok(());
         };
@@ -111,10 +139,10 @@ impl Prepared {
         Ok(())
     }
 
-    /// `info` validates directory, generation, role and declared bindings.
-    /// Activation also verifies the actual companion bytes on the same FDs.
+    /// Activation checks remaining companion bytes on the header FDs.
     pub fn verify_companions(&mut self) -> Result<()> {
-        for (file, companion) in self.companions.iter_mut().zip(&self.bundle.manifest().companions) {
+        for (index, file) in &mut self.pending {
+            let companion = &self.bundle.manifest().companions[*index];
             ensure!(
                 file.sha256()?.as_deref() == Some(companion.file.sha256.as_str()),
                 "DeepSeek-V4.1 companion {} changed or failed its SHA-256 binding",
@@ -125,7 +153,13 @@ impl Prepared {
     }
 }
 
-pub(super) fn inspect(gguf: &GgufFile, path: &Path, context: Option<u32>) -> Result<Prepared> {
+pub(super) fn inspect(
+    gguf: &GgufFile,
+    path: &Path,
+    context: Option<u32>,
+    mmproj: Option<&Path>,
+) -> Result<Prepared> {
+    let enable_vision = vision_admission::validate_vision_request(path, mmproj)?;
     ensure!(
         gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41),
         "expected the deepseek41 text verifier"
@@ -151,14 +185,16 @@ pub(super) fn inspect(gguf: &GgufFile, path: &Path, context: Option<u32>) -> Res
     let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
     let resident_weight_bytes = validate_weights(gguf, &cfg)?;
     let bundle = selected_bundle(gguf, path, &cfg)?;
-    let (companions, draft) = inspect_companions(gguf, &bundle, speculate)?;
+    let Companions { draft, vision, pending } =
+        inspect_companions(gguf, &bundle, speculate, enable_vision)?;
     ensure!(
         !speculate || draft.is_some(),
         "DSpark requires a bound lossless companion"
     );
     let resident_weight_bytes = resident_weight_bytes
         .checked_add(draft.as_ref().map_or(0, |d| d.bytes))
-        .context("DSpark resident weights overflow")?;
+        .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))
+        .context("DeepSeek-V4.1 resident weights overflow")?;
     let tokenizer = build_tokenizer_from_gguf(gguf).context("embedded DeepSeek-V4.1 tokenizer")?;
     let controls = tokenizer.get_added_vocabulary().get_vocab();
     for atom in [
@@ -184,7 +220,8 @@ pub(super) fn inspect(gguf: &GgufFile, path: &Path, context: Option<u32>) -> Res
         tokenizer,
         eos,
         bundle,
-        companions,
+        pending,
+        vision,
         draft,
     })
 }
@@ -318,10 +355,15 @@ fn inspect_companions(
     text: &GgufFile,
     bundle: &ResolvedSplitBundle,
     speculate: bool,
-) -> Result<(Vec<StableRegularFile>, Option<Companion>)> {
-    let mut draft = None;
+    enable_vision: bool,
+) -> Result<Companions> {
+    let mut result = Companions::default();
     let manifest = bundle.manifest();
     let has_projector = bundle.projector_path().is_some();
+    ensure!(
+        !enable_vision || has_projector,
+        "HF2Q_DEEPSEEK41_VISION=on requires a generation-bound deepseek41v mmproj"
+    );
     let has_drafter = manifest.companions.iter().any(|c| c.role == SplitCompanionRole::DsparkDrafter);
     ensure!(
         has_projector == text.metadata(KEY_MMPROJ_SHA256).is_some()
@@ -335,8 +377,7 @@ fn inspect_companions(
     } else {
         dspark::validate_ranges(text, dspark::ArtifactRole::Target)?;
     }
-    let mut files = Vec::with_capacity(manifest.companions.len());
-    for companion in &manifest.companions {
+    for (index, companion) in manifest.companions.iter().enumerate() {
         let path = bundle.generation_dir().join(&companion.file.name);
         let file = StableRegularFile::open_exact(&path, companion.file.bytes)?
             .with_context(|| format!("invalid DeepSeek-V4.1 companion {}", path.display()))?;
@@ -369,6 +410,10 @@ fn inspect_companions(
                 provenance::artifact_identity::require_file_authority(&header)?;
                 ValidatedProjector::new(&header)?.validate_text(text)?;
                 dspark::validate_ranges(&header, dspark::ArtifactRole::Target)?;
+                if enable_vision {
+                    result.vision = Some(Projector::new(header, file, &path, &companion.file.sha256)?);
+                    continue;
+                }
             }
             SplitCompanionRole::DsparkDrafter => {
                 let (_, storage) = dspark::inspect_drafter(&header).context("DSpark companion")?;
@@ -378,7 +423,7 @@ fn inspect_companions(
                     "expected the lossless DeepSeek-V4.1 DSpark companion"
                 );
                 if speculate {
-                    draft = Some(Companion {
+                    result.draft = Some(Companion {
                         header,
                         digest: companion.file.sha256.clone(),
                         bytes: companion.file.bytes,
@@ -386,7 +431,7 @@ fn inspect_companions(
                 }
             }
         }
-        files.push(file);
+        result.pending.push((index, file));
     }
-    Ok((files, draft))
+    Ok(result)
 }

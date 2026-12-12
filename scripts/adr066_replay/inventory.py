@@ -221,7 +221,7 @@ def reference(source):
     return tensors
 
 
-def compare(output, route, chunks, logits, reference, calibration):
+def compare(output, route, chunks, logits, reference, calibration, *, position=Position):
     actual, files, pairs = {}, {}, {}
     start = 0
     tokens = []
@@ -233,7 +233,7 @@ def compare(output, route, chunks, logits, reference, calibration):
         tokens.append(tensors['tokens'])
         planes = {k[:-6]: fp8(tensors, k[:-6]) for k in tensors if k.endswith('.codes')}
         for row in range(rows):
-            Position(actual, tensors, planes, start, row, pairs).capture()
+            position(actual, tensors, planes, start, row, pairs).capture()
         start += rows
     require(not pairs, 'incomplete final pair')
     actual['position.00000.teacher_forced.tokens'] = torch.cat(tokens).long().unsqueeze(0)

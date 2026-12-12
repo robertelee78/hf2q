@@ -112,9 +112,41 @@ fn view(x: &MlxBuffer) -> Result<TensorView<'_>> {
     Ok(TensorView::new(dtype, x.shape().to_vec(), bytes)?)
 }
 
-pub(super) fn append(model: &mut Flash1017, tokens: &[u32], path: &Path) -> Result<MlxBuffer> {
+/// Record the inverse of the actual native text mask, not a second
+/// classification based on fixture IDs. No intersection means all text.
+pub(super) fn image_mask(
+    device: &MlxDevice,
+    rows: usize,
+    text: Option<&MlxBuffer>,
+) -> Result<()> {
+    if !ACTIVE.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+    let mut mask = alloc(device, DType::U8, vec![rows], "B3 image mask")?;
+    let dest = mask.as_logical_mut_slice::<u8>()?;
+    if let Some(text) = text {
+        for (out, &value) in dest.iter_mut().zip(text.as_logical_slice::<u8>()?) {
+            *out = u8::from(value == 0);
+        }
+    } else {
+        dest.fill(0);
+    }
+    hold("image_mask", &mask)
+}
+
+pub(super) fn append(
+    model: &mut Flash1017,
+    tokens: &[u32],
+    images: &[ImageSpan],
+    path: &Path,
+) -> Result<MlxBuffer> {
     capture_main(model, tokens, path, |model, tokens| {
-        model.forward(tokens).map(|logits| (logits, ()))
+        let logits = if images.is_empty() {
+            model.forward(tokens)?
+        } else {
+            model.forward_vision(tokens, images)?
+        };
+        Ok((logits, ()))
     })
     .map(|(logits, ())| logits)
 }

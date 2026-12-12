@@ -200,6 +200,7 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
         let mut command = Command::cargo_bin("hf2q").unwrap();
         command
             .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_DEEPSEEK41_VISION")
             .arg("--state-root")
             .arg(directory.path())
             .args(["info", "--model"])
@@ -217,6 +218,38 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
         let verdict = report.trim_end().lines().last().unwrap();
         assert!(verdict.starts_with("Serve support: rejected — "), "{report}");
         assert!(!verdict.contains("requires HF2Q_UNSAFE_EXPERIMENTS"), "{report}");
+    }
+}
+
+#[test]
+fn deepseek41_rejects_loose_projector_and_invalid_modes_before_activation() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "storage-only");
+    let wrong = directory.path().join("loose.gguf");
+    std::fs::write(&wrong, b"not a projector").unwrap();
+    std::fs::copy(&wrong, directory.path().join("mmproj.gguf")).unwrap();
+    for command in ["info", "serve"] {
+        for (mode, reason) in [
+            ("off", "requires HF2Q_DEEPSEEK41_VISION=on"),
+            ("on", "explicit projector differs from the selected immutable split generation"),
+            ("", "HF2Q_DEEPSEEK41_VISION must be on or off"),
+            ("true", "HF2Q_DEEPSEEK41_VISION must be on or off"),
+        ] {
+            let output = Command::cargo_bin("hf2q").unwrap()
+                .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+                .env("HF2Q_DEEPSEEK41_VISION", mode)
+                .arg("--state-root").arg(directory.path())
+                .args([command, "--model"]).arg(&paths[0])
+                .arg("--mmproj").arg(&wrong)
+                .output().unwrap();
+            assert!(!output.status.success(), "{command} {mode:?}");
+            let report = String::from_utf8_lossy(if command == "info" {
+                &output.stdout
+            } else {
+                &output.stderr
+            });
+            assert!(report.contains(reason), "{command} {mode:?}: {report}");
+        }
     }
 }
 
@@ -246,6 +279,9 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         ("SCHEDULER", "auto", "--scheduler must be"),
         ("GLP", "auto", "does not support GLP"),
         ("KV_GRAFT", "bank.gguf", "does not support KV_GRAFT"),
+        ("VISION_MODE", "auto", "VISION_MODE must be on or off"),
+        ("VISION_MODE", "", "VISION_MODE must be on or off"),
+        ("HF2Q_DEEPSEEK41_VISION", "1", "must be on or off"),
         ("MMPROJ", "/definitely/missing", "mmproj GGUF not readable"),
         ("DSPARK", "/definitely/missing", "DSpark GGUF not readable"),
     ] {
@@ -256,6 +292,18 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
             .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains(reason));
     }
+    launcher()
+        .env("VISION_MODE", "off")
+        .env("HF2Q_DEEPSEEK41_VISION", "on")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("disagree"));
+    launcher()
+        .arg("--mmproj")
+        .arg(&paths[1])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("MMPROJ requires VISION_MODE=on"));
     launcher()
         .args(["--scheduler", "fifo-serial", "--max-slots=2"])
         .assert()
@@ -271,6 +319,13 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
     #[cfg(target_os = "macos")]
     {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        launcher()
+            .env("PORT", listener.local_addr().unwrap().port().to_string())
+            .env("VISION_MODE", "on")
+            .env("MMPROJ", &paths[1])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("already in use"));
         for args in [
             &[][..],
             &["--max-slots", "1"],
@@ -328,6 +383,7 @@ fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
     let inspect = |options: &[&str]| {
         let mut cmd = Command::cargo_bin("hf2q").unwrap();
         cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_DEEPSEEK41_VISION")
             .arg("--state-root")
             .arg(state.path())
             .args(["info", "--model"])

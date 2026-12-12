@@ -169,6 +169,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let foreign = Key::new(&other, &options);
     for wrong in [
         foreign,
+        Key { vision: Some([7; 32]), ..key },
         Key::new(&cache, &EncodeOptions::new(ThinkingMode::Thinking)),
         Key::new(
             &cache,

@@ -9,6 +9,7 @@ mod draft_heads;
 pub(crate) mod draft_tests;
 mod ffn;
 mod hc;
+mod image;
 mod index;
 mod joint;
 #[cfg(test)]
@@ -39,6 +40,8 @@ use attention::Rotary;
 use draft::GraphWeights;
 pub use draft::{Draft, DraftBlock, MainTaps};
 use half::slice::HalfFloatSliceExt;
+use image::ImageRows;
+pub(crate) use image::ImageSpan;
 use mlx_native::gguf::GgufFile;
 use mlx_native::graph::GraphSession;
 use mlx_native::ops::deepseek41::DeepSeek41Shape;
@@ -199,18 +202,39 @@ impl Flash1017 {
     /// A single token uses the same layer loop and cache as a matrix append.
     /// Publish neither hashes nor cursors until all GPU work has completed.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        self.forward_vision(tokens, &[])
+    }
+
+    pub(crate) fn forward_vision(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+    ) -> Result<MlxBuffer> {
         ensure!(!self.identity.has_draft(), "DSpark requires target capture");
-        self.forward_inner(tokens, None)
+        self.forward_inner(tokens, images, None)
     }
 
     /// Retain the three attention inputs only when a drafter consumes them.
     pub fn forward_with_taps(&mut self, tokens: &[u32]) -> Result<(MlxBuffer, MainTaps)> {
+        self.forward_vision_with_taps(tokens, &[])
+    }
+
+    pub(crate) fn forward_vision_with_taps(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+    ) -> Result<(MlxBuffer, MainTaps)> {
         let taps = MainTaps::allocate(self, tokens.len())?;
-        let logits = self.forward_inner(tokens, Some(&taps))?;
+        let logits = self.forward_inner(tokens, images, Some(&taps))?;
         Ok((logits, taps))
     }
 
-    fn forward_inner(&mut self, tokens: &[u32], taps: Option<&MainTaps>) -> Result<MlxBuffer> {
+    fn forward_inner(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+        taps: Option<&MainTaps>,
+    ) -> Result<MlxBuffer> {
         let rows = tokens.len();
         let start = self.cache.position();
         let mut pass = self.arena.begin_forward(start, rows)?;
@@ -221,12 +245,18 @@ impl Flash1017 {
         let hashes = &mut self.hashes[..extra.engram.output_len(rows)?];
         let (executor, registry) = self.ctx.split();
         let device = executor.device();
+        let image = ImageRows::prepare(device, &self.weights, self.shape, &self.cache, tokens, images)?;
+        let text_mask = image.as_ref().map(|input| &input.mask);
+        #[cfg(test)]
+        if !images.is_empty() {
+            trace::image_mask(device, rows, text_mask)?;
+        }
         let rotary = Rotary::new(device, cfg, start, rows)?;
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let mut logits = None;
         self.cache.append(
             tokens,
-            None,
+            image.as_ref().map(|input| input.text.as_slice()),
             Progress {
                 decoder: start + rows,
                 draft: self.cache.progress().draft,
@@ -250,10 +280,12 @@ impl Flash1017 {
                     rotary: &rotary,
                 };
                 let encoded = (|| {
-                    let state = graph.embed(tokens)?;
+                    let state = graph.embed_target(tokens, image.as_ref())?;
                     let selected = prefetch.wait()?;
                     let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
-                    graph.layers(storage, &mut pass, state, selected, width, self.flash, taps)
+                    graph.layers(
+                        storage, &mut pass, state, selected, width, self.flash, taps, text_mask,
+                    )
                 })();
                 // Settle even a partially encoded pass before allowing rollback.
                 session.finish()?;
@@ -307,6 +339,7 @@ impl Encode<'_, '_> {
         Ok(arena.state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layers(
         &mut self,
         storage: &Storage,
@@ -316,9 +349,12 @@ impl Encode<'_, '_> {
         width: usize,
         flash: bool,
         taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
     ) -> Result<MlxBuffer> {
         for layer in 0..self.cfg.layer_plans.len() {
-            state = self.layer(layer, storage, pass, state, selected, width, flash, taps)?;
+            state = self.layer(
+                layer, storage, pass, state, selected, width, flash, taps, text_mask,
+            )?;
         }
         self.forward_logits(&state, pass.head_pre_mix()?)
     }
@@ -334,6 +370,7 @@ impl Encode<'_, '_> {
         width: usize,
         flash: bool,
         taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
     ) -> Result<MlxBuffer> {
         let plan = &self.cfg.layer_plans[layer];
         if let LayerPlan::Flash1017 {
@@ -357,7 +394,7 @@ impl Encode<'_, '_> {
                     token[slot * width..(slot + 1) * width].reinterpret_cast(),
                 );
             }
-            state = self.inject_engram(layer, &state, &gathered, None)?;
+            state = self.inject_engram(layer, &state, &gathered, text_mask)?;
         }
         if let Some(taps) = taps {
             taps.record(self, layer, &state)?;
@@ -376,7 +413,7 @@ impl Encode<'_, '_> {
             self.hc_pre(layer, "ffn", &state, prev, next)
         })?;
         let y = self
-            .ffn(layer, &x, None)
+            .ffn(layer, &x, text_mask)
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
         state = self.hc_post(&state, &y, &post, &comb)?;
         #[cfg(test)]

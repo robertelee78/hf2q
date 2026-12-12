@@ -49,14 +49,16 @@ def check_table(shards, source, layers):
                 require(blocks[:, 1:].tobytes() == tensors[name].read(0, 256 * 32), name + ' codes')
 
 
-def verify(shards, source, tokens, token_map):
+def verify(shards, source, tokens, token_map, *, image_prefix=0):
     # Pinned engram.py: the first eight unused primes starting at 17. The
     # oracle's second table starts at local row zero, not at sum(primes[:4]).
     layers = [1, 5]
     primes = [17, 19, 23, 29, 31, 37, 41, 43]
     offsets, multipliers = [], []
     bound = ((2**63 - 1) // len(set(token_map))) // 2
-    history = [token_map[2], token_map[2], *(token_map[t] for t in tokens)]
+    # A leading DEAD span pads both the current position and any lookback
+    # through it. There is no earlier live text to cross in this fixture.
+    history = [token_map[2]] * (2 + image_prefix) + [token_map[t] for t in tokens[image_prefix:]]
     local = [[] for _ in tokens]
     for slot, layer in enumerate(layers):
         rng = np.random.default_rng(10007 * layer)

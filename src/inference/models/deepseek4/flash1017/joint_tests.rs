@@ -5,7 +5,7 @@
 use super::super::cache::flash1017::Snapshot;
 use super::*;
 use crate::core::split_artifact::resolve_split_bundle;
-use std::{fs, mem, path::PathBuf};
+use std::{fs, mem, path::{Path, PathBuf}};
 
 const ROWS: usize = 14;
 const VOCAB: usize = 64;
@@ -47,12 +47,31 @@ impl Proof<'_> {
             .joint
             .forward_batch(lanes)
             .with_context(|| format!("joint append {lanes:?}"))?;
+        self.compare(lanes.iter().map(|&(id, ids)| (id, ids, &[][..])), outputs)
+    }
+
+    fn mixed_step(&mut self, lanes: &[(usize, &[u32], &[ImageSpan])]) -> Result<()> {
+        let outputs = self.joint.forward_batch_vision(lanes)?;
+        self.compare(lanes.iter().copied(), outputs)
+    }
+
+    fn compare<'a>(
+        &mut self,
+        lanes: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan])>,
+        outputs: Vec<MlxBuffer>,
+    ) -> Result<()> {
         ensure!(outputs.len() == lanes.len(), "missing or extra lane logits");
-        for (&(slot, tokens), output) in lanes.iter().zip(outputs) {
+        for ((slot, tokens, images), output) in lanes.zip(outputs) {
             let control = &mut self.controls[slot];
             let start = control.position();
             mem::swap(self.solo.cache(), control);
-            let reference = self.solo.forward(tokens);
+            let reference = if images.is_empty() {
+                self.solo.forward(tokens)
+            } else {
+                self.solo
+                    .forward_vision_with_taps(tokens, images)
+                    .map(|(logits, _)| logits)
+            };
             mem::swap(self.solo.cache(), control);
             let reference = reference.with_context(|| format!("solo slot {slot} at {start}"))?;
             let end = start + tokens.len();
@@ -110,6 +129,24 @@ impl Proof<'_> {
         self.step(&[(1, &b[..4]), (0, &a[..3])])?;
         self.step(&[(0, &a[3..5]), (1, &b[4..7])])?;
         self.step(&[(1, &b[7..]), (0, &a[5..])])?;
+        self.step(&[(0, &[13]), (1, &[39])])
+    }
+
+    fn mixed_slots(&mut self, a: &[u32; 8], b: &[u32; 8], images: &[ImageSpan]) -> Result<()> {
+        // The image is on a nonzero slot with a text-only neighbor. A bad
+        // second lane must not advance, poison or alter the first lane.
+        ensure!(self
+            .joint
+            .forward_batch_vision(&[(0, &b[..4], &[]), (1, &b[..3], images)])
+            .is_err());
+        self.check_caches()?;
+        self.mixed_step(&[(1, &a[..3], images), (0, &b[..4], &[])])?;
+        let history = self.joint.cache_at(1)?.mapped_history();
+        ensure!(!history.is_empty() && history.iter().all(|&id| id == -1));
+        self.mixed_step(&[(0, &b[4..7], &[]), (1, &a[3..5], images)])?;
+        let history = self.joint.cache_at(1)?.mapped_history();
+        ensure!(history[0] >= 0 && history[1] == -1);
+        self.mixed_step(&[(1, &a[5..], images), (0, &b[7..], &[])])?;
         self.step(&[(0, &[13]), (1, &[39])])
     }
 
@@ -174,6 +211,17 @@ impl Proof<'_> {
 #[ignore = "requires Metal and the converted B3 main from scripts/adr066_replay/main.py prepare"]
 fn converted_joint_routes_match_solo() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("HF2Q_G4_REPLAY").context("set HF2Q_G4_REPLAY")?);
+    joint_proof(&root, &[])
+}
+
+#[test]
+#[ignore = "requires Metal and the converted B3 vision model from scripts/adr066_replay/mixed.py prepare"]
+fn converted_mixed_joint_routes_match_solo() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("HF2Q_V3_REPLAY").context("set HF2Q_V3_REPLAY")?);
+    joint_proof(&root, &[tests::b3_image(&root)?])
+}
+
+fn joint_proof(root: &Path, images: &[ImageSpan]) -> Result<()> {
     let bundle =
         resolve_split_bundle(&root.join("model.hf2q.json"))?.context("missing B3 publication")?;
     let tokens: [u32; 8] = serde_json::from_slice(&fs::read(root.join("tokens.json"))?)?;
@@ -216,7 +264,8 @@ fn converted_joint_routes_match_solo() -> Result<()> {
             )
         };
         let mut solo = load()?;
-        for count in [2, 4] {
+        let counts: &[usize] = if images.is_empty() { &[2, 4] } else { &[2] };
+        for &count in counts {
             let mut joint = load()?;
             joint.provision_slots(count)?;
             let controls = (0..count)
@@ -228,7 +277,9 @@ fn converted_joint_routes_match_solo() -> Result<()> {
                 controls,
                 images: Default::default(),
             };
-            if count == 2 {
+            if !images.is_empty() {
+                proof.mixed_slots(&tokens, &other, images)
+            } else if count == 2 {
                 proof.two_slots(&tokens, &other)
             } else {
                 proof.four_slots(&tokens, &other, window)

@@ -436,10 +436,11 @@ pub struct SamplingParams {
     pub stable_prompt_prefix_tokens: Option<usize>,
     /// Exact native prompt controls for Flash-1017 prefix compatibility.
     pub v41_options: Option<crate::core::deepseek_v41_encoding::EncodeOptions>,
+    pub(crate) v41_images: Option<Arc<super::engine_deepseek41::vision::PromptImages>>,
     pub(crate) omp_trace: Option<Arc<super::omp_trace::Witness>>,
     pub(crate) gemma_full_input_checkpoint: Option<gemma_full_input::Checkpoint>,
 
-    /// Digest of the authoritative vision embeddings and image-grid layout
+    /// Digest of the authoritative vision inputs and image-grid layout
     /// used to replace placeholder tokens in this request. `None` is the
     /// text-only contract. Prompt/KV caches include this value so identical
     /// placeholder token streams backed by different images cannot collide.
@@ -481,6 +482,7 @@ impl Default for SamplingParams {
             reasoning_close_tokens: None,
             stable_prompt_prefix_tokens: None,
             v41_options: None,
+            v41_images: None,
             omp_trace: None,
             gemma_full_input_checkpoint: None,
             vision_fingerprint: None,

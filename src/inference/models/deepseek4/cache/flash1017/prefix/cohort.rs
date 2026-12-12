@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use crate::inference::models::deepseek4::flash1017::ImageSpan;
+
 use anyhow::{ensure, Context, Result};
 
 use super::{
@@ -98,12 +100,14 @@ impl Cohort {
         free: &[usize],
         input: &[u32],
         options: &EncodeOptions,
+        vision: Option<[u8; 32]>,
     ) -> Result<usize> {
         let mut best = None;
         for &slot in free {
             let cache = self.model.cache_at(slot)?;
             let turn = self.slots[slot].turn.as_ref();
-            let cached = match turn.and_then(|t| t.probe(cache, input, Key::new(cache, options))) {
+            let key = Key { vision, ..Key::new(cache, options) };
+            let cached = match turn.and_then(|t| t.probe(cache, input, key)) {
                 Some((_, Some(anchor))) => anchor.position,
                 Some((_, None)) => cache.position(),
                 None => 0,
@@ -122,6 +126,7 @@ impl Cohort {
         slot: usize,
         input: &[u32],
         options: &EncodeOptions,
+        vision: Option<[u8; 32]>,
     ) -> Result<Pending> {
         let cache = self.model.cache_at(slot)?;
         ensure!(
@@ -132,7 +137,7 @@ impl Cohort {
             input.iter().all(|&id| id < cache.config.vocab_size),
             "invalid Flash-1017 prompt ID"
         );
-        let key = Key::new(cache, options);
+        let key = Key { vision, ..Key::new(cache, options) };
         let state = &mut self.slots[slot];
         let previous = state.revoke();
         let memory = match &previous {
@@ -174,6 +179,13 @@ impl Cohort {
 
     pub(crate) fn forward(&mut self, lanes: &[(usize, &[u32])]) -> Result<Vec<MlxBuffer>> {
         self.model.forward_batch(lanes)
+    }
+
+    pub(crate) fn forward_vision(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan])],
+    ) -> Result<Vec<MlxBuffer>> {
+        self.model.forward_batch_vision(lanes)
     }
 
     /// Called for each prefill lane after a successful joint forward. Only

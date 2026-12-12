@@ -49,6 +49,7 @@ impl Deepseek41LoadedModel {
         &mut self,
         prompt: &[u32],
         options: &EncodeOptions,
+        images: Option<&super::vision::PromptImages>,
         trace: Option<&super::super::omp_trace::Witness>,
         events: Option<&mpsc::Sender<GenerationEvent>>,
         supervisor: &EngineSupervisor,
@@ -56,22 +57,30 @@ impl Deepseek41LoadedModel {
         // Bound each GPU transaction, not the sum of all prompt chunks. E5
         // revokes the old turn before writing and publishes only a full prompt.
         let mut first = true;
+        let mut spans = Vec::new();
+        let fingerprint = images.map(|images| images.fingerprint);
         let result = self.session
-            .prefill_with(prompt, options, None, |model, chunk| {
+            .prefill_with(prompt, options, None, fingerprint, |model, chunk| {
                 check_client(events)?;
                 if first {
                     if let Some(trace) = trace {
                         trace.restored(model.cache().committed_tokens(), "pending");
                     }
+                    if let Some(images) = images {
+                        spans = supervised_gpu_call(supervisor, "deepseek41_vision", || {
+                            images.encode(self.vision.as_mut(), model.cache().position())
+                        })?;
+                        check_client(events)?;
+                    }
                     first = false;
                 }
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
                     if let Some(draft) = &self.draft {
-                        let (logits, taps) = model.forward_with_taps(chunk)?;
+                        let (logits, taps) = model.forward_vision_with_taps(chunk, &spans)?;
                         draft.capture(model, &taps, 0..chunk.len())?;
                         Ok(logits)
                     } else {
-                        model.forward(chunk)
+                        model.forward_vision(chunk, &spans)
                     }
                 })?;
                 if let Some(trace) = trace {
@@ -96,6 +105,7 @@ impl Deepseek41LoadedModel {
         self.prefill(
             &prompt[..rows],
             &EncodeOptions::new(ThinkingMode::Chat),
+            None,
             None,
             None,
             supervisor,
@@ -162,8 +172,9 @@ impl Decode {
         check_client(events)?;
         ensure!(params.max_tokens > 0, "DeepSeek-V4.1 requires max_tokens > 0");
         ensure!(
-            params.vision_fingerprint.is_none(),
-            "DeepSeek-V4.1 supports text only"
+            params.vision_fingerprint == params.v41_images.as_ref().map(|images| images.fingerprint)
+                && (params.v41_images.is_none() || params.v41_options.is_some()),
+            "DeepSeek-V4.1 requires native image spans and matching content identity"
         );
         let registration = if params.v41_options.is_some() {
             ensure!(
@@ -318,7 +329,14 @@ fn generate(
         mut logits,
         cached_tokens,
         source,
-    } = loaded.prefill(prompt_tokens, options, params.omp_trace.as_deref(), events, supervisor)?;
+    } = loaded.prefill(
+        prompt_tokens,
+        options,
+        params.v41_images.as_deref(),
+        params.omp_trace.as_deref(),
+        events,
+        supervisor,
+    )?;
     tracing::info!(
         ?source,
         cached_tokens,

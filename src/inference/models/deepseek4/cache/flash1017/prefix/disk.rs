@@ -83,6 +83,7 @@ fn scope(key: Key) -> [u8; 11] {
 }
 
 pub(super) fn persist(cache: &Cache, path: &Path, turn: &Turn) -> Result<()> {
+    ensure!(turn.key.vision.is_none(), "image prompts are memory-only");
     ensure!(
         cache.fingerprint == turn.key.fingerprint,
         "foreign Flash-1017 prompt"
@@ -115,6 +116,10 @@ pub(super) fn resume(
     input: &[u32],
     key: Key,
 ) -> Result<Option<PrefixSource>> {
+    // The on-disk text scope cannot authenticate image content.
+    if key.vision.is_some() {
+        return Ok(None);
+    }
     let mapped = match map(path) {
         Ok(image) => image,
         Err(error) => {

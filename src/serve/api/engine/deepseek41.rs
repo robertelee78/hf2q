@@ -1,6 +1,8 @@
 //! Flash-1017 inflight worker. One scheduler handle owns one complete E5
 //! history. Only the GPU submission is shared; sampling and replies are not.
 use super::*;
+use crate::inference::models::deepseek4::flash1017::ImageSpan;
+use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending};
 use crate::serve::api::{
@@ -17,6 +19,7 @@ struct Slot {
     params: SamplingParams,
     prompt: Vec<u32>,
     pending: Pending,
+    images: Vec<ImageSpan>,
     decode: Decode,
     token: Option<u32>,
 }
@@ -30,6 +33,7 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 
 struct Worker {
     cohort: Cohort,
+    vision: Option<VisionEncoder>,
     slots: Vec<Option<Slot>>,
     tokenizer: tokenizers::Tokenizer,
     device: mlx_native::MlxDevice,
@@ -45,7 +49,7 @@ impl Worker {
     fn admit(
         &mut self,
         prompt: Vec<u32>,
-        params: SamplingParams,
+        mut params: SamplingParams,
         mut reply: SlotReply,
     ) -> std::result::Result<(), SlotAwareGpuFatal> {
         if reply.client_closed() {
@@ -102,7 +106,7 @@ impl Worker {
             }
         }
         let mut reserve = || -> Result<SlotHandle> {
-            let preferred = self.cohort.best_slot(&free[..count], &prompt, options)?;
+            let preferred = self.cohort.best_slot(&free[..count], &prompt, options, params.vision_fingerprint)?;
             // All physical KV is reserved up front. A flat per-token estimate
             // cannot account for the ragged shared compressor/index pools.
             let admitted = self
@@ -127,7 +131,7 @@ impl Worker {
             }
         };
         let idx = handle.slot_id.0 as usize;
-        let pending = match self.cohort.begin(idx, &prompt, options) {
+        let pending = match self.cohort.begin(idx, &prompt, options, params.vision_fingerprint) {
             Ok(pending) => pending,
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
         };
@@ -137,6 +141,15 @@ impl Worker {
         }
         self.scheduler
             .advance_after_prefill(handle, pending.cached_tokens as u32);
+        let images = match params.v41_images.take() {
+            Some(inputs) => match supervised_gpu_call(&self.supervisor, "deepseek41_vision", || {
+                inputs.encode(self.vision.as_mut(), pending.cached_tokens)
+            }) {
+                Ok(images) => images,
+                Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
+            },
+            None => Vec::new(),
+        };
         reply.accept_stream_admission();
         self.slots[idx] = Some(Slot {
             handle,
@@ -144,6 +157,7 @@ impl Worker {
             params,
             prompt,
             pending,
+            images,
             decode,
             token: None,
         });
@@ -200,7 +214,7 @@ impl Worker {
                 }
                 slot_fire_done(
                     reply,
-                    Err(anyhow::anyhow!("{FAMILY} accepts text only")),
+                    Err(anyhow::anyhow!("{FAMILY} requires native image spans")),
                     false,
                 );
             }
@@ -231,7 +245,7 @@ impl Worker {
                 .into_anyhow()));
             }
             Request::GenerateWithSoftTokens { reply, .. } => {
-                let _ = reply.send(Err(anyhow::anyhow!("{FAMILY} accepts text only")));
+                let _ = reply.send(Err(anyhow::anyhow!("{FAMILY} requires native image spans")));
             }
             Request::Shutdown => unreachable!("worker loop drains accepted work"),
             control => reject_slotaware_control_request(FAMILY, control),
@@ -254,7 +268,7 @@ impl Worker {
     fn tick(&mut self) -> std::result::Result<(), SlotAwareGpuFatal> {
         let mut sizes = [0usize; 4];
         let (indices, count, logits) = {
-            let mut lanes: [(usize, &[u32]); 4] = [(0, &[]); 4];
+            let mut lanes: [(usize, &[u32], &[ImageSpan]); 4] = [(0, &[], &[]); 4];
             let mut indices = [0; 4];
             let mut count = 0;
             let mut prompts = 0;
@@ -287,7 +301,7 @@ impl Worker {
                 };
                 sizes[idx] = input.len();
                 indices[count] = idx;
-                lanes[count] = (idx, input);
+                lanes[count] = (idx, input, &slot.images);
                 count += 1;
             }
             let _trace = crate::serve::phase_trace::enabled().then(|| {
@@ -303,7 +317,7 @@ impl Worker {
                 )
             });
             let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
-                self.cohort.forward(&lanes[..count])
+                self.cohort.forward_vision(&lanes[..count])
             })
             .map_err(|error| SlotAwareGpuFatal {
                 error,
@@ -330,6 +344,7 @@ impl Worker {
                 if !complete {
                     continue;
                 }
+                slot.images.clear();
                 tracing::info!(slot = idx, source = ?slot.pending.source, cached_tokens = slot.pending.cached_tokens,
                     prompt_tokens = slot.prompt.len(), "DeepSeek-V4.1 prefill complete");
             }
@@ -435,6 +450,7 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
+        vision: model.vision,
         cohort,
         scheduler,
         registration,

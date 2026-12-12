@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Experimental DeepSeek-V4.1-Flash-1017, lossless text only. Supply MODEL
+# Experimental DeepSeek-V4.1-Flash-1017, lossless text by default. Supply MODEL
 # (local GGUF, first shard or split document) and HF2Q_UNSAFE_EXPERIMENTS=1.
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
 # Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
 # HF2Q_DEEPSEEK41_SPECULATION=dspark with MAX_SLOTS=1 activates only the
 # selected generation's drafter. DSPARK alone requests header inspection.
+# VISION_MODE=on loads only this generation's deepseek41v projector.
+# MMPROJ or --mmproj may assert its path but never enable image serving.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -42,9 +44,17 @@ while (( $# )); do
             MAX_SLOTS=$2
             shift 2 ;;
         --max-slots=*) MAX_SLOTS=${1#*=}; shift ;;
+        --mmproj)
+            (( $# >= 2 )) && [[ -n $2 ]] || fail 3 '--mmproj requires a path'
+            MMPROJ=$2
+            shift 2 ;;
+        --mmproj=*)
+            MMPROJ=${1#*=}
+            [[ -n $MMPROJ ]] || fail 3 '--mmproj requires a path'
+            shift ;;
         --glp|--glp=*|--glp-alpha|--glp-alpha=*|--kv-graft|--kv-graft=*|--kv-persist|--kv-persist=*)
             fail 3 "capability_unsupported: deepseek41 does not support ${1%%=*}" ;;
-        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N]" ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH]" ;;
     esac
 done
 [[ $CHECK_ONLY == 0 || $CHECK_ONLY == 1 ]] || fail 3 'CHECK_ONLY must be 0 or 1'
@@ -66,7 +76,18 @@ esac
 for option in GLP GLP_ALPHA KV_GRAFT KV_PERSIST; do
     [[ -z ${!option:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support $option"
 done
-[[ ${VISION_MODE-off} == off ]] || fail 3 'capability_unsupported: deepseek41 is text-only'
+VISION_MODE=${VISION_MODE-${HF2Q_DEEPSEEK41_VISION-off}}
+case "$VISION_MODE" in
+    on|off) ;;
+    *) fail 3 'VISION_MODE must be on or off' ;;
+esac
+case "${HF2Q_DEEPSEEK41_VISION-$VISION_MODE}" in
+    on|off) ;;
+    *) fail 3 'HF2Q_DEEPSEEK41_VISION must be on or off' ;;
+esac
+[[ ${HF2Q_DEEPSEEK41_VISION-$VISION_MODE} == "$VISION_MODE" ]] ||
+    fail 3 'VISION_MODE and HF2Q_DEEPSEEK41_VISION disagree'
+export HF2Q_DEEPSEEK41_VISION=$VISION_MODE
 [[ -n ${MODEL:-} && -f $MODEL && -r $MODEL ]] || fail 3 'MODEL must name a readable local GGUF or split document'
 [[ -f $HF2Q_BIN && -x $HF2Q_BIN ]] || fail 3 "hf2q binary not executable: $HF2Q_BIN"
 
@@ -75,14 +96,15 @@ if [[ -n ${KV_CACHE_BUDGET_BYTES:-} ]]; then
     [[ $KV_CACHE_BUDGET_BYTES =~ ^[0-9]+$ ]] || fail 3 'KV_CACHE_BUDGET_BYTES must be a non-negative integer'
     PLAN+=(--kv-cache-budget "$KV_CACHE_BUDGET_BYTES")
 fi
+if [[ -n ${MMPROJ:-} ]]; then
+    [[ -f $MMPROJ && -r $MMPROJ ]] || fail 3 "mmproj GGUF not readable: $MMPROJ"
+    [[ $VISION_MODE == on ]] || fail 3 'MMPROJ requires VISION_MODE=on'
+    PLAN+=(--mmproj "$MMPROJ")
+fi
 INSPECT=(info "${PLAN[@]}")
 if [[ -n ${DSPARK:-} ]]; then
     [[ -f $DSPARK && -r $DSPARK ]] || fail 3 "DSpark GGUF not readable: $DSPARK"
     INSPECT+=(--dspark "$DSPARK")
-fi
-if [[ -n ${MMPROJ:-} ]]; then
-    [[ -f $MMPROJ && -r $MMPROJ ]] || fail 3 "mmproj GGUF not readable: $MMPROJ"
-    INSPECT+=(--mmproj "$MMPROJ")
 fi
 
 # Refuse before touching any model when the listener or host is occupied.
@@ -118,8 +140,12 @@ if ! report=$("$HF2Q_BIN" "${INSPECT[@]}"); then
     exit 3
 fi
 printf '%s\n' "$report"
-[[ ${report##*$'\n'} == 'Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)' ]] ||
-    fail 3 'expected acknowledged experimental deepseek41 text support from hf2q info'
+support=text-only
+if [[ $VISION_MODE == on ]]; then
+    support='text + vision'
+fi
+[[ ${report##*$'\n'} == "Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; $support; Metal admission pending)" ]] ||
+    fail 3 "expected acknowledged experimental deepseek41 $support support from hf2q info"
 if ! awk '
     /^Model storage bytes: [1-9][0-9]*$/ { storage++ }
     /^Resident body bytes: [1-9][0-9]*$/ { body++ }
@@ -132,7 +158,6 @@ if ! awk '
 ' <<<"$report"; then
     fail 4 'missing, ambiguous or refused native storage/Engram/resource plan'
 fi
-[[ -z ${MMPROJ:-} ]] || fail 3 'capability_unsupported: deepseek41 cannot execute --mmproj'
 if [[ $CHECK_ONLY == 1 ]]; then
     exit 0
 fi
