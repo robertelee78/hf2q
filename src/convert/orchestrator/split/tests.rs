@@ -94,6 +94,10 @@ fn greedy_complete_set_uses_metadata_only_first_and_exact_inclusive_boundary() {
     let gguf = GgufFile::open(&dir.path().join(members[0].name())).unwrap();
     assert_eq!(gguf.shard_count(), 4);
     assert_eq!(gguf.tensor_count(), 5);
+    assert!(matches!(
+        gguf.metadata("split.tensors.count"),
+        Some(mlx_native::gguf::MetadataValue::Int32(5))
+    ));
     assert_eq!(
         gguf.metadata_string("general.architecture"),
         Some("deepseek41")
