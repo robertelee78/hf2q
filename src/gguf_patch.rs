@@ -35,17 +35,6 @@ const TYPE_UINT64: u32 = 10;
 const TYPE_INT64: u32 = 11;
 const TYPE_FLOAT64: u32 = 12;
 
-const GGML_TYPE_F32: u32 = 0;
-const GGML_TYPE_F16: u32 = 1;
-const GGML_TYPE_Q4_0: u32 = 2;
-const GGML_TYPE_Q5_1: u32 = 7;
-const GGML_TYPE_Q8_0: u32 = 8;
-const GGML_TYPE_Q4_K: u32 = 12;
-const GGML_TYPE_Q5_K: u32 = 13;
-const GGML_TYPE_Q6_K: u32 = 14;
-const GGML_TYPE_I16: u32 = 17;
-const GGML_TYPE_IQ4_NL: u32 = 20;
-
 #[derive(Debug)]
 pub struct GgufPatchOptions {
     pub input: PathBuf,
@@ -126,7 +115,7 @@ pub fn patch_chat_template_from_arch(opts: GgufPatchOptions) -> Result<PatchOutc
     let arch_from_reader = reader_view.metadata_string(KEY_ARCH).map(str::to_owned);
     let already_from_reader = reader_view.metadata_string(KEY_CHAT_TEMPLATE).is_some();
 
-    let mut parsed = parse_gguf(&opts.input)?;
+    let mut parsed = parse_gguf(&reader_view)?;
     let arch = arch_from_reader.or_else(|| metadata_string(&parsed.metadata, KEY_ARCH));
 
     if already_from_reader || metadata_string(&parsed.metadata, KEY_CHAT_TEMPLATE).is_some() {
@@ -193,7 +182,7 @@ pub fn patch_chat_template_from_arch(opts: GgufPatchOptions) -> Result<PatchOutc
         output.clone()
     };
 
-    write_patched_gguf(&opts.input, &write_path, &mut parsed)
+    write_patched_gguf(&reader_view, &write_path, &mut parsed)
         .with_context(|| format!("write patched GGUF {}", write_path.display()))?;
 
     if opts.in_place {
@@ -246,8 +235,9 @@ fn metadata_string(metadata: &[MetadataKv], key: &str) -> Option<String> {
     })
 }
 
-fn parse_gguf(path: &Path) -> Result<ParsedGguf> {
-    let file = File::open(path).with_context(|| format!("open GGUF {}", path.display()))?;
+fn parse_gguf(reader: &GgufFile) -> Result<ParsedGguf> {
+    let mut file = reader.try_clone_shard_file(0)?;
+    file.rewind()?;
     let mut r = BufReader::new(file);
 
     let magic = read_u32(&mut r)?;
@@ -291,8 +281,9 @@ fn parse_gguf(path: &Path) -> Result<ParsedGguf> {
         }
         let ggml_type = read_u32(&mut r)?;
         let old_offset = read_u64(&mut r)?;
-        let byte_len = tensor_byte_len(&dims, ggml_type)
-            .with_context(|| format!("tensor '{name}' byte length"))?;
+        // Preserve the wire directory, but use the native reader's validated
+        // payload extent rather than maintaining a second GGML type table.
+        let byte_len = reader.tensor_source(&name)?.tensor_info().byte_len as u64;
         tensors.push(TensorInfoRaw {
             name,
             dims,
@@ -328,9 +319,8 @@ fn metadata_as_u64(value: &MetadataValue) -> Option<u64> {
     }
 }
 
-fn write_patched_gguf(input: &Path, output: &Path, parsed: &mut ParsedGguf) -> Result<()> {
-    let input_file =
-        File::open(input).with_context(|| format!("open input {}", input.display()))?;
+fn write_patched_gguf(input: &GgufFile, output: &Path, parsed: &mut ParsedGguf) -> Result<()> {
+    let input_file = input.try_clone_shard_file(0)?;
     let mut input_reader = BufReader::new(input_file);
     let output_file =
         File::create(output).with_context(|| format!("create output {}", output.display()))?;
@@ -541,36 +531,6 @@ fn write_metadata_array_element<W: Write>(w: &mut W, value: &MetadataValue) -> R
     Ok(())
 }
 
-fn tensor_byte_len(dims: &[u64], ggml_type: u32) -> Result<u64> {
-    let total = dims.iter().try_fold(1u64, |acc, dim| {
-        acc.checked_mul(*dim)
-            .ok_or_else(|| anyhow!("tensor element count overflow"))
-    })?;
-    if total == 0 {
-        return Ok(0);
-    }
-
-    let (block_values, block_bytes) = match ggml_type {
-        GGML_TYPE_F32 => (1, 4),
-        GGML_TYPE_F16 => (1, 2),
-        GGML_TYPE_Q4_0 => (32, 18),
-        // ADR-022 Phase 1 — Q5_1 (legacy 5-bit asymmetric, 32-element block).
-        GGML_TYPE_Q5_1 => (32, 24),
-        GGML_TYPE_Q8_0 => (32, 34),
-        GGML_TYPE_Q4_K => (256, 144),
-        GGML_TYPE_Q5_K => (256, 176),
-        GGML_TYPE_Q6_K => (256, 210),
-        GGML_TYPE_I16 => (1, 2),
-        // ADR-022 Phase 1 — IQ4_NL (4-bit codebook, 32-element block).
-        GGML_TYPE_IQ4_NL => (32, 18),
-        other => bail!("unsupported GGML type ID {other}"),
-    };
-    if total % block_values != 0 {
-        bail!("total elements {total} not divisible by GGML block size {block_values}");
-    }
-    Ok((total / block_values) * block_bytes)
-}
-
 fn align_up(offset: u64, alignment: u64) -> u64 {
     let rem = offset % alignment;
     if rem == 0 {
@@ -656,6 +616,11 @@ mod tests {
     use super::*;
     use crate::core::chat_templates::QWEN3_CHATML;
 
+    const GGML_TYPE_F32: u32 = 0;
+    const GGML_TYPE_Q4_0: u32 = 2;
+    const GGML_TYPE_IQ2_XXS: u32 = 16;
+    const GGML_TYPE_I16: u32 = 25;
+
     fn synthetic_gguf(path: &Path, arch: &str, chat_template: Option<&str>) -> Result<()> {
         let mut metadata = vec![
             MetadataKv {
@@ -694,6 +659,22 @@ mod tests {
                 byte_len: 64,
             },
             TensorInfoRaw {
+                name: "blk.0.ffn_up_exps.weight".to_string(),
+                dims: vec![256, 2],
+                ggml_type: GGML_TYPE_IQ2_XXS,
+                old_offset: 0,
+                new_offset: 0,
+                byte_len: 132,
+            },
+            TensorInfoRaw {
+                name: "indices".to_string(),
+                dims: vec![3],
+                ggml_type: GGML_TYPE_I16,
+                old_offset: 0,
+                new_offset: 0,
+                byte_len: 6,
+            },
+            TensorInfoRaw {
                 name: "blk.0.attn_q.weight".to_string(),
                 dims: vec![32, 1],
                 ggml_type: GGML_TYPE_Q4_0,
@@ -703,6 +684,8 @@ mod tests {
             },
         ];
         let data0: Vec<u8> = (0..64).map(|i| i as u8).collect();
+        let iq: Vec<u8> = (0..132).map(|i| 255 - i).collect();
+        let indices = vec![1, 0, 2, 0, 3, 0];
         let data1: Vec<u8> = (0..18).map(|i| 200u8 - i as u8).collect();
 
         let mut parsed = ParsedGguf {
@@ -712,7 +695,7 @@ mod tests {
             alignment: 32,
         };
         let tmp_input = tempfile::NamedTempFile::new()?;
-        write_minimal_gguf(tmp_input.path(), &mut parsed, &[data0, data1])?;
+        write_minimal_gguf(tmp_input.path(), &mut parsed, &[data0, iq, indices, data1])?;
         fs::copy(tmp_input.path(), path)?;
         Ok(())
     }
@@ -758,7 +741,7 @@ mod tests {
     }
 
     fn raw_tensor_bytes(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-        let parsed = parse_gguf(path)?;
+        let parsed = parse_gguf(&GgufFile::open(path)?)?;
         let mut file = File::open(path)?;
         let mut out = Vec::new();
         for tensor in parsed.tensors {
@@ -780,6 +763,8 @@ mod tests {
         synthetic_gguf(&input, "qwen35moe", None).unwrap();
 
         let before_tensors = raw_tensor_bytes(&input).unwrap();
+        assert_eq!(before_tensors[1].1.len(), 132);
+        assert_eq!(before_tensors[2].1, [1, 0, 2, 0, 3, 0]);
         let outcome = patch_chat_template_from_arch(GgufPatchOptions {
             input: input.clone(),
             output: Some(output.clone()),
