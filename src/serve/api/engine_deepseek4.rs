@@ -9,10 +9,10 @@ mod joint_decode;
 #[cfg(test)]
 mod mixed_step_tests;
 mod progress;
-mod sampling;
+pub(super) mod sampling;
 mod slot_provision;
 mod slots;
-mod stream;
+pub(super) mod stream;
 
 pub(super) use sampling::generate_once;
 pub(super) use slots::{
