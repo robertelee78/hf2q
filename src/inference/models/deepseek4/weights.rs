@@ -314,15 +314,13 @@ pub fn validate_tensor_catalog(
     gguf: &GgufFile,
     cfg: &Deepseek4Config,
 ) -> Result<Vec<TensorSpec>, WeightCatalogError> {
-    use crate::convert::quant_selector::{Deepseek41Profile, EngramEncoding};
+    use crate::convert::quant_selector::Deepseek41Profile;
     use mlx_native::GgmlType;
 
     let v41 = matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_));
     let profile = if v41 {
-        let marker = gguf.metadata_string("hf2q.quantization.profile");
-        [Deepseek41Profile::Lossless, Deepseek41Profile::Reduced]
-            .into_iter()
-            .find(|profile| marker == Some(profile.name()))
+        gguf.metadata_string("hf2q.quantization.profile")
+            .and_then(Deepseek41Profile::from_name)
     } else {
         None
     };
@@ -348,13 +346,26 @@ pub fn validate_tensor_catalog(
                 TensorRole::ElementwiseF32 => ty == GgmlType::F32,
                 TensorRole::IntegerLookupI32 => false,
                 TensorRole::RawMatrix if entry.name.ends_with("_exps.weight") => {
-                    ty == GgmlType::MXFP4
+                    use Deepseek41Profile::*;
+                    let down = entry.name.ends_with(".ffn_down_exps.weight");
+                    ty == match profile {
+                        Lossless | Reduced => GgmlType::MXFP4,
+                        Iq3 if down => GgmlType::IQ3_S,
+                        Iq3 => GgmlType::IQ3_XXS,
+                        Iq2 if down => GgmlType::IQ2_S,
+                        Iq2 => GgmlType::IQ2_XXS,
+                    }
                 }
                 TensorRole::RawMatrix if entry.name == super::engram::reader::ENGRAM_TABLE_NAME => {
-                    let (expected, encoding) = if lossless {
-                        (GgmlType::MXFP8, EngramEncoding::Mxfp8)
-                    } else {
-                        (GgmlType::Q8_0, EngramEncoding::Q8_0)
+                    // Native type 43 is marker-dependent; its enum discriminant
+                    // is not the GGUF wire type.
+                    use crate::convert::quant_selector::EngramEncoding;
+                    let encoding = profile.engram();
+                    let expected = match encoding {
+                        EngramEncoding::Mxfp8 => GgmlType::MXFP8,
+                        EngramEncoding::Q8_0 => GgmlType::Q8_0,
+                        EngramEncoding::Q6_K => GgmlType::Q6_K,
+                        EngramEncoding::Q5_K => GgmlType::Q5_K,
                     };
                     ty == expected
                         && gguf.metadata_string("deepseek41.engram.encoding") == Some(encoding.name())

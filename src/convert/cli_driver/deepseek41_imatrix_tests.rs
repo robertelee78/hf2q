@@ -314,6 +314,24 @@ fn c7a_fail_closed_inputs_preserve_existing_publication() {
 }
 
 #[test]
+fn iq_profiles_reject_missing_calibration_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    source(dir.path());
+    for profile in ["deepseek41-iq3", "deepseek41-iq2"] {
+        let mut request = args(dir.path(), None, false, profile);
+        request.selector = QuantSelector::from_name(profile).unwrap();
+        let output = request.output.clone();
+        std::fs::write(&output, b"previous").unwrap();
+        for corpus in [None, Some("generic".to_owned())] {
+            request.imatrix_corpus = corpus;
+            let error = run_convert(request.clone()).unwrap_err().to_string();
+            assert!(error.contains(profile) && error.contains("--imatrix <path>"), "{error}");
+            assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        }
+    }
+}
+
+#[test]
 fn c7a_does_not_auto_select_neighboring_calibration_and_rejects_projector_input() {
     let dir = tempfile::tempdir().unwrap();
     source(dir.path());

@@ -1213,6 +1213,7 @@ fn plan_native_quant_products(
         reference,
         prepared.source_bundle_sha256().to_owned(),
         projector.is_some(),
+        None,
     )?;
     text.checked_add(projector.unwrap_or(0))
         .context("native text plus projector product size overflowed u64")

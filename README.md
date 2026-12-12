@@ -300,6 +300,16 @@ hf2q's native reader and the Unsloth fork understand this layout; the
 upstream peer instead interprets type 43 as unscaled F8_E4M3 and silently
 misreads it. Do not load these artifacts with the upstream peer.
 
+Experimental `deepseek41-iq3` and `deepseek41-iq2` require explicit
+`--imatrix <path>` pointing to the [pinned Unsloth calibration](docs/research/adr066-reference-inventory.json).
+Both use Q8_0 for other matrices and F32 for controls. These are conversion
+profiles, not quality-qualified serving modes.
+
+| `--quant` | Routed gate/up | Routed down | Engram |
+|---|---|---|---|
+| `deepseek41-iq3` | IQ3_XXS | IQ3_S | Q6_K |
+| `deepseek41-iq2` | IQ2_XXS | IQ2_S | Q5_K |
+
 V4.1 text/default conversion writes a `.hf2q.json` descriptor selecting a
 complete immutable split generation, including its real paired projector.
 Use `--text-only` for intentional vision omission; `--mmproj` still writes

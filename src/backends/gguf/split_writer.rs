@@ -44,7 +44,9 @@ pub(crate) fn split_metadata(
     [
         ("split.no".into(), MetaValue::U16(ordinal as u16)),
         ("split.count".into(), MetaValue::U16(count as u16)),
-        ("split.tensors.count".into(), MetaValue::U64(tensors)),
+        // The peer reads this key as GGUF_TYPE_INT32, not a generic integer.
+        // Split planning caps the complete catalog at 100,000 tensors.
+        ("split.tensors.count".into(), MetaValue::I32(tensors as i32)),
     ]
 }
 

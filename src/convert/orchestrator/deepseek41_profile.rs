@@ -1,4 +1,4 @@
-//! ADR-066 C8a. Never delegate a whole-model profile to a size-based fallback.
+//! ADR-066 C8. Never delegate a whole-model profile to a size-based fallback.
 use super::{
     Deepseek41Profile, GgmlType, OrchestratorError, PlanEntry, QuantizeError, SourceDtype,
 };
@@ -18,15 +18,12 @@ impl Deepseek41Profile {
             if rank != 3 || entry.source_dtype != SourceDtype::Mxfp4E2M1 {
                 return Err(invalid("expected original packed E2M1/E8M0 experts").into());
             }
-            GgmlType::MXFP4
+            self.expert_type(&entry.name)
         } else if entry.name == "per_layer_token_embd.weight" {
             if rank != 2 || entry.source_dtype != SourceDtype::Fp8E4M3 {
                 return Err(invalid("expected original FP8 E4M3/E8M0 Engram tables").into());
             }
-            match self {
-                Self::Lossless => GgmlType::MXFP8,
-                Self::Reduced => GgmlType::Q8_0,
-            }
+            self.engram().ggml_type()
         } else {
             if !matches!(
                 entry.source_dtype,
@@ -40,7 +37,7 @@ impl Deepseek41Profile {
                 GgmlType::F32
             } else {
                 match self {
-                    Self::Reduced => GgmlType::Q8_0,
+                    Self::Reduced | Self::Iq3 | Self::Iq2 => GgmlType::Q8_0,
                     Self::Lossless if entry.source_dtype == SourceDtype::BF16 => GgmlType::BF16,
                     // Neither F16 mantissas nor all scaled FP8 subnormals fit BF16.
                     Self::Lossless => GgmlType::F32,

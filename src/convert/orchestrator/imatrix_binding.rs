@@ -86,6 +86,19 @@ impl ConvertOrchestrator {
             });
         }
         validate_targets(data, &targets)?;
+        if self
+            .deepseek41_profile
+            .is_some_and(Deepseek41Profile::requires_imatrix)
+        {
+            for p in &self.planned {
+                if p.name.ends_with("_exps.weight") && data.loaded.registry.get(&p.name).is_none() {
+                    return Err(crate::quantize::imatrix::ImatrixError::Parse {
+                        detail: format!("missing expert calibration for {}", p.name),
+                    }
+                    .into());
+                }
+            }
+        }
         receipt.bindings.clear();
         for (name, acc) in data.loaded.registry.iter() {
             let (tensor_idx, first_row, rows, member) =

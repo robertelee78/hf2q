@@ -20,6 +20,7 @@ mod profile_tests;
 #[path = "deepseek41_split_test_support.rs"]
 mod split_test_support;
 use split_test_support::{canonical_receipt, open_split};
+pub(super) use split_test_support::single_stored_engram;
 
 fn fixture_config() -> Value {
     let mut config: Value = serde_json::from_str(include_str!(

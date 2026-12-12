@@ -500,6 +500,7 @@ pub(crate) fn plan_text_output_bytes(
     reference: crate::input::hf_reference::ResolvedHfModelReference,
     source_sha256: String,
     paired: bool,
+    imatrix: Option<&Path>,
 ) -> Result<u64, ConvertError> {
     let remote_source = RemoteConversionSource::from_planning_identity(reference, source_sha256)?;
     let projector_sha256 = paired.then(|| "0".repeat(64));
@@ -511,7 +512,7 @@ pub(crate) fn plan_text_output_bytes(
             output: hf_dir.join("unused-planning-output.hf2q.json"),
             no_clobber: true,
             dry_run: true,
-            imatrix: None,
+            imatrix: imatrix.map(Path::to_owned),
             imatrix_corpus: None,
             imatrix_out: None,
             imatrix_n_ctx: None,
@@ -925,13 +926,13 @@ fn run_convert_internal_with_imatrix_loader(
             let ftype = crate::quantize::ggml_quants::GgufFtype::MostlyMXFP4_MOE;
             (ConvertOrchestrator::new(ftype, arch, hparams).with_engram_encoding(*encoding), ftype)
         }
-        QuantSelector::Deepseek41Mxfp4(profile) => {
+        QuantSelector::Deepseek41(profile) => {
             if arch != ArchName::Deepseek41 {
                 return Err(ConvertError::UnsupportedArch {
                     arch_name: format!("--quant {} requires deepseek_v41", profile.name()),
                 });
             }
-            let ftype = crate::quantize::ggml_quants::GgufFtype::MostlyMXFP4_MOE;
+            let ftype = profile.file_type();
             (ConvertOrchestrator::new(ftype, arch, hparams).with_deepseek41_profile(*profile), ftype)
         }
         QuantSelector::Deepseek4AgenticQ2 => {
@@ -4396,6 +4397,7 @@ mod tests {
             resolved.clone(),
             "b".repeat(64),
             false,
+            None,
         )
         .unwrap();
         let sparse = tempfile::tempdir().unwrap();
@@ -4419,6 +4421,7 @@ mod tests {
             resolved,
             "b".repeat(64),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(

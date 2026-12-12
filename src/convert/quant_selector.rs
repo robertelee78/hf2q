@@ -28,7 +28,7 @@
 use std::path::PathBuf;
 
 use crate::quantize::ggml_quants::apex::{ApexTier, SUPPORTED_APEX_TIERS};
-use crate::quantize::ggml_quants::{GgufFtype, DEEPSEEK4_AGENTIC_Q2_NAME};
+use crate::quantize::ggml_quants::{GgmlType, GgufFtype, DEEPSEEK4_AGENTIC_Q2_NAME};
 
 /// Explicit Engram storage selection. MXFP8 preserves original source bytes;
 /// it is not a float quantizer or a declaration of whole-model losslessness.
@@ -76,6 +76,8 @@ impl EngramEncoding {
 pub enum Deepseek41Profile {
     Lossless,
     Reduced,
+    Iq3,
+    Iq2,
 }
 
 impl Deepseek41Profile {
@@ -83,6 +85,45 @@ impl Deepseek41Profile {
         match self {
             Self::Lossless => "deepseek41-mxfp4-lossless",
             Self::Reduced => "deepseek41-mxfp4",
+            Self::Iq3 => "deepseek41-iq3",
+            Self::Iq2 => "deepseek41-iq2",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        [Self::Lossless, Self::Reduced, Self::Iq3, Self::Iq2]
+            .into_iter()
+            .find(|profile| profile.name() == name)
+    }
+
+    pub(crate) fn requires_imatrix(self) -> bool {
+        matches!(self, Self::Iq3 | Self::Iq2)
+    }
+
+    pub(super) fn file_type(self) -> GgufFtype {
+        match self {
+            Self::Lossless | Self::Reduced => GgufFtype::MostlyMXFP4_MOE,
+            Self::Iq3 => GgufFtype::MostlyIQ3_XXS,
+            Self::Iq2 => GgufFtype::MostlyIQ2_XXS,
+        }
+    }
+
+    pub(crate) fn expert_type(self, name: &str) -> GgmlType {
+        match self {
+            Self::Lossless | Self::Reduced => GgmlType::MXFP4,
+            Self::Iq3 if name.ends_with(".ffn_down_exps.weight") => GgmlType::IQ3_S,
+            Self::Iq3 => GgmlType::IQ3_XXS,
+            Self::Iq2 if name.ends_with(".ffn_down_exps.weight") => GgmlType::IQ2_S,
+            Self::Iq2 => GgmlType::IQ2_XXS,
+        }
+    }
+
+    pub(crate) fn engram(self) -> EngramEncoding {
+        match self {
+            Self::Lossless => EngramEncoding::Mxfp8,
+            Self::Reduced => EngramEncoding::Q8_0,
+            Self::Iq3 => EngramEncoding::Q6_K,
+            Self::Iq2 => EngramEncoding::Q5_K,
         }
     }
 }
@@ -104,7 +145,7 @@ pub enum QuantSelector {
     Deepseek4AgenticQ2,
     /// Original MXFP4 expert body, with explicitly chosen Engram storage.
     Deepseek41Engram(EngramEncoding),
-    Deepseek41Mxfp4(Deepseek41Profile),
+    Deepseek41(Deepseek41Profile),
     /// Apex algorithmic tier. The driver builds an `ApexPolicy { tier,
     /// n_layers, n_expert }` from the source model's `config.json`.
     /// `general.file_type` carries the closest standard GgufFtype
@@ -224,7 +265,7 @@ impl QuantSelector {
             QuantSelector::Standard(ftype) => ftype.name().to_string(),
             QuantSelector::Deepseek4AgenticQ2 => DEEPSEEK4_AGENTIC_Q2_NAME.to_string(),
             QuantSelector::Deepseek41Engram(encoding) => encoding.selector().into(),
-            QuantSelector::Deepseek41Mxfp4(profile) => profile.name().into(),
+            QuantSelector::Deepseek41(profile) => profile.name().into(),
             QuantSelector::Apex(tier) => format!("apex-{}", tier.cli_name()),
             QuantSelector::ApexCustom(path) => format!("apex-custom:{}", path.display()),
         }
@@ -242,12 +283,9 @@ impl QuantSelector {
     /// Per [[feedback-no-backwards-compat-2026-05-18]]: no compat aliases
     /// for legacy `--quant` values.
     pub fn from_name(s: &str) -> Result<Self, QuantSelectorError> {
-        // Reduced remains an explicit experimental input, not an advertised
-        // compatibility option until peer qualification.
-        for profile in [Deepseek41Profile::Lossless, Deepseek41Profile::Reduced] {
-            if s == profile.name() {
-                return Ok(Self::Deepseek41Mxfp4(profile));
-            }
+        // Reduced profiles remain explicit experiments until qualification.
+        if let Some(profile) = Deepseek41Profile::from_name(s) {
+            return Ok(Self::Deepseek41(profile));
         }
         for encoding in [
             EngramEncoding::Q8_0, EngramEncoding::Q6_K,
