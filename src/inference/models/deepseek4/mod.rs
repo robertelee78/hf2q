@@ -46,7 +46,7 @@ pub mod tokenizer;
 mod verifier_forward;
 pub mod weights;
 
-pub use config::Deepseek4Config;
+pub use config::{Deepseek4Config, Deepseek4Variant};
 pub(crate) use forward_support::{
     decode_scratch_stats, prefill_scratch_stats, release_decode_scratch, release_prefill_scratch,
     TransientScratchStats,
@@ -120,6 +120,7 @@ mod moe_schedule_tests;
 mod ds4_tail_rows_microbench_tests;
 
 pub const ARCH_DEEPSEEK4: &str = "deepseek4";
+pub const ARCH_DEEPSEEK41: &str = "deepseek41";
 
 #[cfg(test)]
 mod bounded_map_ledger;

@@ -53,6 +53,7 @@ const GROUP_B_ROWS: usize = 4609;
 /// The ds4 file's first five layers at its real geometry.
 fn config() -> Deepseek4Config {
     Deepseek4Config {
+        variant: super::Deepseek4Variant::V4Flash0731,
         hidden_size: 4096,
         hidden_size_out: 16384,
         num_hidden_layers: 5,

@@ -79,6 +79,10 @@ impl Deepseek4Model {
     /// verifier catalog and belong in their own artifact.
     pub fn load_from_gguf(gguf: &GgufFile) -> Result<Self> {
         let cfg = Deepseek4Config::from_gguf(gguf).context("Deepseek4Config::from_gguf")?;
+        anyhow::ensure!(
+            matches!(cfg.variant, super::Deepseek4Variant::V4Flash0731),
+            "DeepSeek-V4.1 graph is not admitted; refusing the 0731 execution path"
+        );
         // An invalid switch refuses the load before any allocation.
         let routes = super::route_defaults::DefaultRoutes::from_env()?;
         let ctx = GpuContext::new()

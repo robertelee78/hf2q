@@ -11,7 +11,7 @@ const MAX_LAYERS: usize = 64;
 const MAX_TOKEN_MAP_ENTRIES: usize = 131_072;
 const DEAD: i32 = -1;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct HashMetadata {
     layers: Vec<u32>,
     ngram_size: usize,
@@ -30,7 +30,7 @@ struct HashMetadata {
 ///
 /// Supports 1..=64 layers, 2..=4-grams, and 1..=8 heads per n-gram. Clones
 /// share metadata; they never copy the vocabulary map or sequence history.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngramHashConfig {
     metadata: Arc<HashMetadata>,
 }
@@ -203,6 +203,10 @@ impl EngramHashConfig {
 
     pub fn total_table_rows(&self) -> u64 {
         self.metadata.total_table_rows
+    }
+
+    pub(in crate::inference::models::deepseek4) fn token_map(&self) -> &[i32] {
+        &self.metadata.token_map
     }
 
     /// Retained metadata storage, shared by config/state clones. Allocator
