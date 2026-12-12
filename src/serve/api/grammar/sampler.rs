@@ -884,6 +884,7 @@ impl GrammarRuntime {
     /// `stacks` from the start rule's alternatives.
     pub fn new(grammar: Grammar, start_rule_id: u32) -> Option<Self> {
         let dsml_guard = super::dsml_lexical::Guard::from_grammar(&grammar).ok()?.map(Arc::new);
+        let dsml_scan = dsml_guard.as_ref().map(|g| g.initial_scan()).unwrap_or_default();
         let start_rule = grammar.rules.get(start_rule_id as usize)?;
         if start_rule.is_empty() {
             return None;
@@ -900,7 +901,7 @@ impl GrammarRuntime {
             }
             let mut advanced: Stacks = Vec::new();
             if !advance_stack_guarded(&grammar,stack,&mut advanced,dsml_guard.as_deref(),
-                super::dsml_lexical::Scan::default()) {
+                dsml_scan) {
                 return None;
             }
             for s in advanced {
@@ -930,7 +931,7 @@ impl GrammarRuntime {
             }
         }
         Some(Self {
-            dsml_guard, dsml_scan: super::dsml_lexical::Scan::default(),
+            dsml_guard, dsml_scan,
             grammar: Arc::new(grammar),
             stacks,
             partial_utf8: PartialUtf8::default(),
@@ -1034,7 +1035,11 @@ impl GrammarRuntime {
     pub fn trigger(&mut self) {
         // Already-active duplicate router triggers must not erase a partial
         // delimiter. A fresh suspended stream has consumed no grammar data.
-        if self.awaiting_trigger { self.dsml_scan = super::dsml_lexical::Scan::default(); }
+        if self.awaiting_trigger {
+            if let Some(guard) = &self.dsml_guard {
+                self.dsml_scan = guard.initial_scan();
+            }
+        }
         self.awaiting_trigger = false;
         self.lazy_trigger_tail.clear();
         if let Some(lazy) = self.public_lazy.as_mut() {

@@ -155,6 +155,7 @@ fn info_reports_all_local_shards_but_never_admits_the_v41_graph() {
     assert!(output.stderr.is_empty());
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("Model ID: local-lossless\n"), "{report}");
+    assert!(report.contains("Default tool-thinking token budget: 512"), "{report}");
     let total: u64 = paths.iter().map(|path| std::fs::metadata(path).unwrap().len()).sum();
     assert!(report.contains(&format!("Model storage bytes: {total}\n")), "{report}");
     // Host-page rounding belongs to body mappings, not to excluded Engram or

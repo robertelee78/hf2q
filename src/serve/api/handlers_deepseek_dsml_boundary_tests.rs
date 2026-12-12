@@ -364,3 +364,204 @@ fn deepseek_literal_trailing_backslash_survives_other_raw_tool_and_union() {
             "literal escape ending must not inherit another raw branch's end guard");
     }
 }
+
+#[test]
+fn deepseek_variant_grammar_and_unary_extraction_agree_on_parallel_calls() {
+    let compact = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read_file\">\n<｜DSML｜parameter name=\"path\" string=\"true\">src/lib.rs</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"run_tests\">\n<｜DSML｜parameter name=\"target\" string=\"true\">all</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let spaced = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">src/lib.rs</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"run_tests\">\n<｜DSML｜ parameter name=\"target\" string=\"true\">all</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for (model, wire, foreign) in [
+        ("DeepSeek-V4-Flash-0731", compact, spaced),
+        ("DeepSeek-V4.1-Flash-1017", spaced, compact),
+    ] {
+        let registration = registry::find_for(model).unwrap();
+        let reg = Some(&registration);
+        let mut req = request();
+        req.model = model.into();
+        req.parallel_tool_calls = Some(true);
+        let extracted = extract_tool_calls_from_text(wire, reg, ToolCallPolicy::Constrained);
+        assert!(extracted.content.is_empty() && extracted.constrained_parse_failure.is_none());
+        assert_eq!(extracted.tool_calls.len(), 2);
+        for (call, (name, args)) in extracted.tool_calls.iter().zip([
+            ("read_file", serde_json::json!({"path":"src/lib.rs"})),
+            ("run_tests", serde_json::json!({"target":"all"})),
+        ]) {
+            assert_eq!(call.function.name, name);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&call.function.arguments).unwrap(), args);
+        }
+        let foreign_body = &foreign[foreign.find('\n').unwrap()..=foreign.rfind('\n').unwrap()];
+        assert!(registry::parse_tool_call_bodies(&registration, foreign_body).is_none());
+        let eager = compile_tool_grammar_for_request(&req, &ToolChoiceValue::Required, reg, false)
+            .unwrap().unwrap();
+        let root = eager.rule_id("root").unwrap();
+        let mut runtime = grammar::GrammarRuntime::new(eager, root).unwrap();
+        assert!(!runtime.clone().accept_bytes(foreign.as_bytes()));
+        assert!(runtime.accept_bytes(wire.as_bytes()) && runtime.is_accepted());
+
+        let split = wire.find('>').unwrap() + 2;
+        let table = Arc::new(vec![
+            b"preface<".to_vec(), "｜DSML｜".as_bytes().to_vec(),
+            wire["<｜DSML｜".len()..split].as_bytes().to_vec(),
+            wire[split..].as_bytes().to_vec(),
+        ]);
+        for parallel in [true, false] {
+            req.parallel_tool_calls = Some(parallel);
+            let grammar = compile_tool_grammar_for_request(&req, &ToolChoiceValue::Auto, reg, false)
+                .unwrap().unwrap();
+            let params = SamplingParams {
+                grammar: Some(grammar), token_bytes: Some(Arc::clone(&table)),
+                grammar_kind: GrammarKind::ToolCallBodyAuto,
+                tool_call_policy: ToolCallPolicy::AutoLazyGrammar,
+                parallel_tool_calls: parallel, ..Default::default()
+            };
+            let mut runtime = grammar_runtime_for_request(&params, reg).unwrap();
+            for token in 0..3 {
+                accept_grammar_token(&mut runtime, Some(table.as_slice()), &[], token).unwrap();
+                assert_eq!(runtime.as_ref().unwrap().is_awaiting_trigger(), token < 2);
+            }
+            let accepted = accept_grammar_token(&mut runtime, Some(table.as_slice()), &[], 3).is_ok()
+                && runtime.as_ref().unwrap().is_accepted();
+            assert_eq!(accepted, parallel, "{model}");
+        }
+    }
+}
+
+#[test]
+fn deepseek_variant_prompt_uses_native_reasoning_and_tools_without_template_fallback() {
+    use crate::serve::api::engine_deepseek4::Deepseek4LoadedModel;
+    let req = request();
+    for (arch, marker, foreign) in [
+        ("deepseek4", "<｜DSML｜tool_calls>", "<｜DSML｜ calls>"),
+        ("deepseek41", "<｜DSML｜ calls>", "<｜DSML｜tool_calls>"),
+    ] {
+        let registration = registry::find_for_architecture(arch).unwrap();
+        let reg = Some(&registration);
+        let template = Deepseek4LoadedModel::serving_chat_template(arch).unwrap();
+        let supports = crate::serve::template_supports_enable_thinking(template);
+        assert_eq!(reasoning_channel_for(reg, supports), ReasoningChannel::DeepSeekTier);
+        assert!(deepseek_required_tool_thinking_eligible(reg, true, true, 1, false, false, None));
+        let controls = reasoning_controls_from_request(&req).unwrap();
+        let kwargs = resolve_api_template_kwargs(reg, None, controls.deepseek_reasoning_effort_tier());
+        assert_eq!(kwargs.as_ref().unwrap()["reasoning_effort"], "max");
+        let rendered = render_chat_prompt_or_400(
+            template, &req.messages, req.tools.as_deref(), true, kwargs.as_ref(),
+        ).unwrap();
+        let loaded = render_chat_prompt_or_400(
+            engine::ChatEncoding::for_model(reg, "{{ raise_exception('foreign Jinja') }}"),
+            &req.messages, req.tools.as_deref(), true, kwargs.as_ref(),
+        ).unwrap();
+        assert_eq!(loaded, rendered);
+        assert!(registry::prompt_seeds_reasoning_open(&rendered, &registration));
+        assert!(rendered.contains(marker) && !rendered.contains(foreign), "{rendered}");
+        if arch == "deepseek41" {
+            assert!(supports);
+            assert!(rendered.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 "));
+        } else {
+            assert!(!rendered.contains("<｜System｜>"));
+        }
+    }
+}
+
+#[test]
+fn deepseek41_refuses_wrong_engine_and_reserved_literals_before_generation() {
+    let mut req = request();
+    req.model = "DeepSeek-V4.1-Flash-1017".into();
+    for output_constraint in [false, true] {
+        let result = compile_tool_grammar_for_request(
+            &req, &ToolChoiceValue::Auto, Some(&registry::DEEPSEEK4), output_constraint,
+        );
+        assert_eq!(result.err().unwrap().status().as_u16(), 400);
+    }
+    for schema in [
+        serde_json::json!({"type":"string","const":"</｜DSML｜ parameter>"}),
+        serde_json::json!({"enum":[{"x":"</｜DSML｜ parameter>"}]}),
+        serde_json::json!({"type":"array","items":{"type":"string","enum":["</｜DSML｜ parameter>"]}}),
+        serde_json::json!({"type":"object","properties":{"</｜DSML｜ parameter>":{"type":"string"}}}),
+    ] {
+        req.tools.as_mut().unwrap()[0].function.parameters.as_mut().unwrap()["properties"]["path"] = schema;
+        let result = compile_tool_grammar_for_request(
+            &req, &ToolChoiceValue::Required, Some(&registry::DEEPSEEK41), false,
+        );
+        assert_eq!(result.err().unwrap().status().as_u16(), 400);
+    }
+}
+
+#[test]
+fn deepseek_optional_only_arguments_match_native_empty_and_populated_forms() {
+    for (model, outer, gap, empty) in [
+        ("DeepSeek-V4-Flash-0731", "tool_calls", "", ""),
+        ("DeepSeek-V4.1-Flash-1017", " calls", " ", "\n"),
+    ] {
+        let reg = registry::find_for(model).unwrap();
+        let mut req = request();
+        req.model = model.into();
+        let tools = req.tools.as_mut().unwrap();
+        tools.truncate(1);
+        tools[0].function.parameters = Some(serde_json::json!({
+            "type":"object", "properties":{"path":{"type":"string"}}
+        }));
+        let grammar = compile_tool_grammar_for_request(
+            &req, &ToolChoiceValue::Required, Some(&reg), false,
+        ).unwrap().unwrap();
+        let root = grammar.rule_id("root").unwrap();
+        let runtime = grammar::GrammarRuntime::new(grammar, root).unwrap();
+        let wire = |args: &str| format!(
+            "<｜DSML｜{outer}>\n<｜DSML｜{gap}invoke name=\"read_file\">\n{args}\
+             </｜DSML｜{gap}invoke>\n</｜DSML｜{outer}>"
+        );
+        let path = format!("before</｜DSML｜{outer}>after");
+        let parameter = format!(
+            "<｜DSML｜{gap}parameter name=\"path\" string=\"true\">{path}</｜DSML｜{gap}parameter>\n"
+        );
+        for (args, expected) in [
+            (empty, serde_json::json!({})),
+            (parameter.as_str(), serde_json::json!({"path":path})),
+        ] {
+            let text = wire(args);
+            let mut active = runtime.clone();
+            assert!(active.accept_bytes(text.as_bytes()) && active.is_accepted(), "{text}");
+            let output = extract_tool_calls_from_text(&text, Some(&reg), ToolCallPolicy::Constrained);
+            assert!(output.content.is_empty() && output.constrained_parse_failure.is_none());
+            assert_eq!(output.tool_calls.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&output.tool_calls[0].function.arguments).unwrap(),
+                expected,
+            );
+        }
+        if !empty.is_empty() {
+            let bare = wire("");
+            assert!(!runtime.clone().accept_bytes(bare.as_bytes()));
+            let output = extract_tool_calls_from_text(&bare, Some(&reg), ToolCallPolicy::Constrained);
+            assert!(output.constrained_parse_failure.is_some());
+        }
+    }
+}
+
+#[test]
+fn deepseek41_rejects_unrepresentable_parameter_names_before_generation() {
+    let mut req = request();
+    req.tools.as_mut().unwrap()[0].function.parameters = Some(serde_json::json!({
+        "type":"object", "properties":{"a\"b":{"type":"string"}}, "required":["a\"b"]
+    }));
+    for choice in [ToolChoiceValue::Auto, ToolChoiceValue::Required] {
+        req.model = "DeepSeek-V4.1-Flash-1017".into();
+        let result = compile_tool_grammar_for_request(&req, &choice, Some(&registry::DEEPSEEK41), false);
+        assert_eq!(result.err().unwrap().status().as_u16(), 400);
+        req.model = "DeepSeek-V4-Flash-0731".into();
+        let grammar = compile_tool_grammar_for_request(&req, &choice, Some(&registry::DEEPSEEK4), false)
+            .unwrap().unwrap();
+        let root = grammar.rule_id("root").unwrap();
+        let mut runtime = grammar::GrammarRuntime::new(grammar, root).unwrap();
+        let wire = format!("<｜DSML｜tool_calls>\n{}\n</｜DSML｜tool_calls>", invoke("source").replace("path", "a\"b"));
+        let body = match choice {
+            ToolChoiceValue::Auto => wire.strip_prefix("<｜DSML｜tool_calls>").unwrap(),
+            _ => wire.as_str(),
+        };
+        assert!(runtime.accept_bytes(body.as_bytes()) && runtime.is_accepted());
+        let output = extract_tool_calls_from_text(&wire, Some(&registry::DEEPSEEK4), ToolCallPolicy::Constrained);
+        assert_eq!(output.tool_calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output.tool_calls[0].function.arguments).unwrap(),
+            serde_json::json!({"a\"b":"source"}),
+        );
+    }
+}

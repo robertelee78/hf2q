@@ -63,5 +63,5 @@ fn gguf_template_is_checked_per_selected_file_and_never_served(){
     assert!(check_gguf_template(ds4,Some("{{ other }}")).is_err());
     assert!(check_gguf_template(ds4,None).is_err());
     assert!(SERVED_TEMPLATE.contains("DEEPSEEK_V4_FLASH_0731")&&SERVED_TEMPLATE.contains("never served"));
-    assert_eq!(crate::serve::api::engine_deepseek4::Deepseek4LoadedModel::serving_chat_template(),compiled);
+    assert_eq!(crate::serve::api::engine_deepseek4::Deepseek4LoadedModel::serving_chat_template("deepseek4"),Some(compiled));
 }

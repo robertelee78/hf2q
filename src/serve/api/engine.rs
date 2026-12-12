@@ -2584,6 +2584,7 @@ impl LoadedModel {
         }
 
         match arch {
+            "deepseek41" => anyhow::bail!(crate::serve::deepseek_encoding::V41_REFUSAL),
             supported if crate::inference::gguf_contract::runtime_contract(supported).is_some() => {
                 Ok(())
             }
@@ -3442,7 +3443,7 @@ impl LoadedModel {
                 let g = GemmaLoadedModel::load_with_context(opts, effective_context)?;
                 Ok(LoadedModel::Gemma(g))
             }
-            "deepseek4" => {
+            "deepseek4" | "deepseek41" => {
                 let d = super::engine_deepseek4::Deepseek4LoadedModel::load_with_context(
                     opts,
                     effective_context,
@@ -5456,7 +5457,13 @@ impl Engine {
         &self.inner.tokenizer
     }
     pub fn chat_template(&self) -> &str {
-        &self.inner.chat_template
+        match self.chat_encoding() {
+            ChatEncoding::Native(encoding) => encoding.template(),
+            ChatEncoding::Jinja(template) => template,
+        }
+    }
+    pub(super) fn chat_encoding(&self) -> ChatEncoding<'_> {
+        ChatEncoding::for_model(self.registration(), &self.inner.chat_template)
     }
     pub fn eos_token_ids(&self) -> &[u32] {
         &self.inner.eos_token_ids
@@ -32329,11 +32336,39 @@ pub fn render_chat_prompt_with_tools(
     )
 }
 
+/// Serving chooses a protocol from the loaded registration, never by
+/// inspecting GGUF Jinja. Offline callers can also supply a canonical
+/// template directly, without an engine or a device.
+#[derive(Clone, Copy)]
+pub(crate) enum ChatEncoding<'a> {
+    Native(crate::serve::deepseek_encoding::DeepseekEncoding),
+    Jinja(&'a str),
+}
+
+impl<'a> ChatEncoding<'a> {
+    pub(super) fn for_model(
+        registration: Option<&super::registry::ModelRegistration>,
+        template: &'a str,
+    ) -> Self {
+        registration
+            .and_then(super::registry::ModelRegistration::deepseek_encoding)
+            .map_or(Self::Jinja(template), Self::Native)
+    }
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for ChatEncoding<'a> {
+    fn from(template: &'a T) -> Self {
+        let template = template.as_ref();
+        crate::serve::deepseek_encoding::DeepseekEncoding::for_template(template)
+            .map_or(Self::Jinja(template), Self::Native)
+    }
+}
+
 /// Internal renderer seam used to identify a family template's stable
 /// conversation boundary. Production generation continues to call
 /// [`render_chat_prompt_with_tools`], which always passes `true`.
-pub(crate) fn render_chat_prompt_with_tools_generation_prompt(
-    template_str: &str,
+pub(crate) fn render_chat_prompt_with_tools_generation_prompt<'a>(
+    encoding: impl Into<ChatEncoding<'a>>,
     messages: &[super::schema::ChatMessage],
     tools: Option<&[super::schema::Tool]>,
     enable_thinking: bool,
@@ -32352,14 +32387,16 @@ pub(crate) fn render_chat_prompt_with_tools_generation_prompt(
         }
     }
 
-    // DeepSeek-V4's published encoder is stateful: it merges consecutive
-    // tool results into a user turn, sorts results by call order, and drops
-    // old reasoning unless tools are active. Run the Rust behavioral port
-    // instead of attempting to approximate those transitions through
-    // minijinja. The GGUF still carries the Jinja form for external readers.
-    if template_str == crate::core::chat_templates::DEEPSEEK_V4_FLASH_0731 {
-        return render_deepseek_v4_prompt(messages, tools, enable_thinking, chat_template_kwargs);
-    }
+    use crate::serve::deepseek_encoding::{render_v41, DeepseekEncoding};
+    let template_str = match encoding.into() {
+        ChatEncoding::Native(DeepseekEncoding::V4Flash0731) => {
+            return render_deepseek_v4_prompt(messages, tools, enable_thinking, chat_template_kwargs);
+        }
+        ChatEncoding::Native(DeepseekEncoding::V41Flash1017) => {
+            return render_v41(messages, tools, enable_thinking, chat_template_kwargs);
+        }
+        ChatEncoding::Jinja(template) => template,
+    };
 
     // Only hf2q's own fallback renders `<|turn>{{ m.role }}` directly and
     // needs the Gemma `assistant`→`model` rename. Official / embedded

@@ -193,7 +193,7 @@ pub(crate) fn family_serve_profile(family: Option<&str>) -> FamilyServeProfile {
         // retirement of its 8-token budget (ADR-062 D1/D5): no repetition
         // penalty (1.05 distorted constrained tool strings), a 512-token
         // tool-thinking budget, and no base thinking budget.
-        Some("deepseek4") => FamilyServeProfile {
+        Some("deepseek4" | "deepseek41") => FamilyServeProfile {
             repetition_penalty: 1.0,
             thinking_token_budget: None,
             tool_thinking_token_budget: Some(512),
@@ -843,6 +843,14 @@ mod tests {
             default_tool_thinking_token_budget: None,
         })
         .unwrap();
+        for architecture in ["deepseek4", "deepseek41"] {
+            let registration = crate::serve::api::registry::find_for_architecture(architecture).unwrap();
+            let profile = resolve_effective_serve_behavior(&empty_cli_layer, Some(registration.family));
+            assert_eq!(profile.repetition_penalty, 1.0);
+            assert_eq!(profile.thinking_token_budget, None);
+            assert_eq!(profile.tool_thinking_token_budget, Some(512));
+            assert_eq!(profile.tool_thinking_token_budget_origin, Some(SettingOrigin::BuiltIn));
+        }
         // The qwen35 registration covers the qwen35 and qwen35moe GGUF
         // architectures; its profile supplies every key.
         let qwen = resolve_effective_serve_behavior(&empty_cli_layer, Some("qwen35"));

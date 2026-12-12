@@ -60,11 +60,10 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn capture_template<'a>(architecture: &str, embedded: Option<&'a str>) -> (&'a str, &'static str) {
-    if architecture == "deepseek4" {
-        (
-            crate::serve::api::engine_deepseek4::Deepseek4LoadedModel::serving_chat_template(),
-            "native_encoding",
-        )
+    if let Some(template) =
+        crate::serve::api::engine_deepseek4::Deepseek4LoadedModel::serving_chat_template(architecture)
+    {
+        (template, "native_encoding")
     } else {
         (
             embedded.expect("explicit embedded template required"),
@@ -403,4 +402,8 @@ fn deepseek_capture_cannot_be_redirected_by_a_foreign_embedded_template() {
         crate::core::chat_templates::DEEPSEEK_V4_FLASH_0731
     );
     assert_ne!(template, "foreign protocol");
+    let (v41, source) = capture_template("deepseek41", Some(template));
+    assert_eq!(source, "native_encoding");
+    assert_eq!(v41, crate::convert::arch::deepseek41::CHAT_TEMPLATE);
+    assert_ne!(v41, template);
 }

@@ -1,0 +1,105 @@
+//! DeepSeek wire identity is available before model allocation. Never infer a
+//! loaded model's protocol from a display name or execute its embedded Jinja.
+use crate::core::deepseek_v41_encoding as v41;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DeepseekEncoding {
+    V4Flash0731,
+    V41Flash1017,
+}
+
+pub(crate) struct DsmlTags {
+    pub calls_open: &'static str,
+    pub calls_close: &'static str,
+    pub invoke_prefix: &'static str,
+    pub invoke_close: &'static str,
+    pub parameter_prefix: &'static str,
+    pub parameter_close: &'static str,
+}
+
+pub(crate) const V41_REFUSAL: &str = "DeepSeek V4.1 metadata/storage inspection only; the deepseek41 inference graph is not qualified or admitted by this build";
+
+impl DeepseekEncoding {
+    pub(crate) fn for_architecture(arch: &str) -> Option<Self> {
+        match arch {
+            "deepseek4" => Some(Self::V4Flash0731),
+            "deepseek41" => Some(Self::V41Flash1017),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn require_graph(self) -> anyhow::Result<()> {
+        match self {
+            Self::V4Flash0731 => Ok(()),
+            Self::V41Flash1017 => anyhow::bail!(V41_REFUSAL),
+        }
+    }
+
+    /// Canonical template bytes are also used for provenance and by offline
+    /// prompt callers. Neither template is interpreted by the serving engine.
+    pub(crate) fn template(self) -> &'static str {
+        match self {
+            Self::V4Flash0731 => crate::core::chat_templates::DEEPSEEK_V4_FLASH_0731,
+            Self::V41Flash1017 => crate::convert::arch::deepseek41::CHAT_TEMPLATE,
+        }
+    }
+
+    pub(crate) fn for_template(template: &str) -> Option<Self> {
+        [Self::V4Flash0731, Self::V41Flash1017]
+            .into_iter()
+            .find(|kind| kind.template() == template)
+    }
+
+    pub(crate) const fn tags(self) -> &'static DsmlTags {
+        match self {
+            Self::V4Flash0731 => &DsmlTags {
+                calls_open: "<｜DSML｜tool_calls>",
+                calls_close: "</｜DSML｜tool_calls>",
+                invoke_prefix: "<｜DSML｜invoke",
+                invoke_close: "</｜DSML｜invoke>",
+                parameter_prefix: "<｜DSML｜parameter",
+                parameter_close: "</｜DSML｜parameter>",
+            },
+            Self::V41Flash1017 => &DsmlTags {
+                calls_open: v41::CALLS_START,
+                calls_close: v41::CALLS_END,
+                invoke_prefix: "<｜DSML｜ invoke",
+                invoke_close: "</｜DSML｜ invoke>",
+                parameter_prefix: "<｜DSML｜ parameter",
+                parameter_close: "</｜DSML｜ parameter>",
+            },
+        }
+    }
+}
+
+/// The E1 encoder owns the native controls, ordered arguments and DSML. Pass
+/// only native options here, without applying 0731's string-tier defaults.
+pub(super) fn render_v41(
+    messages: &[super::api::schema::ChatMessage],
+    tools: Option<&[super::api::schema::Tool]>,
+    enable_thinking: bool,
+    kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<String> {
+    let mut messages: Vec<v41::Message> = serde_json::from_value(serde_json::to_value(messages)?)?;
+    if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
+        if messages.first().is_none_or(|message| message.role != "system") {
+            messages.insert(0, v41::Message::new("system", ""));
+        }
+        messages[0].tools = serde_json::from_value(serde_json::to_value(tools)?)?;
+    }
+    let mut options = v41::EncodeOptions::new(if enable_thinking {
+        v41::ThinkingMode::Thinking
+    } else {
+        v41::ThinkingMode::Chat
+    });
+    if let Some(value) = kwargs.and_then(|v| v.get("reasoning_effort")) {
+        let effort: v41::OrderedValue = serde::Deserialize::deserialize(value)?;
+        options.reasoning_effort = v41::ReasoningEffort::try_from(&effort)?;
+    }
+    if let Some(value) = kwargs.and_then(|v| v.get("drop_thinking")) {
+        options.drop_thinking = value.as_bool().ok_or_else(|| {
+            anyhow::anyhow!("DeepSeek-V4.1 drop_thinking must be boolean")
+        })?;
+    }
+    Ok(v41::encode_messages(&messages, options)?)
+}
