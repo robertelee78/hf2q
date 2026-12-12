@@ -817,16 +817,17 @@ fn plan_remote_native_product_bytes(
     text_only: bool,
     projector_only: bool,
 ) -> anyhow::Result<Option<u64>> {
-    let crate::convert::QuantSelector::Standard(ftype) = selector else {
+    use crate::convert::QuantSelector;
+    if !matches!(selector, QuantSelector::Standard(_) | QuantSelector::Deepseek41Mxfp4(_)) {
         return Ok(None);
-    };
+    }
     let projector_planned = projector_only || (requires_projector && !text_only);
     let text = if projector_only {
         0
     } else {
-        crate::convert::cli_driver::plan_standard_text_output_bytes(
+        crate::convert::cli_driver::plan_text_output_bytes(
             hf_dir,
-            *ftype,
+            selector.clone(),
             reference.clone(),
             source_sha256.to_owned(),
             projector_planned,

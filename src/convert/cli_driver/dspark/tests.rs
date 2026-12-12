@@ -1,7 +1,7 @@
 //! Owned conversion proofs. No external artifact is treated as an owned output.
 use super::*;
 use crate::backends::gguf::writer::GgufWriter;
-use crate::core::split_artifact::{resolve_split_bundle, SplitCompanionRole};
+use crate::core::split_artifact::{resolve_split_bundle, ResolvedSplitBundle, SplitCompanionRole};
 use crate::inference::models::deepseek4::dspark::{
     load_converted_b3, DsparkStorage, TokenMapIdentity,
 };
@@ -263,6 +263,52 @@ fn b3_records() -> Vec<Record> {
     records
 }
 
+// D1a's independent B3 loader requires hidden width 1024 (V1a requires
+// 5120). Exercise the full eight-layer verifier catalog alongside the draft.
+fn profile_records() -> Vec<Record> {
+    let mut records = b3_records();
+    records.retain(|r| {
+        !matches!(r.name.as_str(), "embed.weight" | "head.weight")
+            && !r.name.ends_with(".engram.embed.weight")
+    });
+    for (name, bits) in [("embed.weight", 0x3f80_u16), ("head.weight", 0xc000)] {
+        let mut matrix = record(name, "BF16", vec![64, 1024]);
+        matrix.pattern = bits.to_le_bytes().to_vec();
+        records.push(matrix);
+    }
+    for layer in [1, 5] {
+        let base = format!("layers.{layer}.engram.embed");
+        records.push(record(format!("{base}.weight"), "F8_E4M3", vec![256, 32]));
+        records.push(record(format!("{base}.scale"), "F8_E8M0", vec![256, 1]));
+    }
+    for r in records.iter_mut().filter(|r| r.name.starts_with("mtp.")) {
+        r.pattern = match r.dtype {
+            "F32" => [70001.0_f32, -0.0, -70001.0, 1.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+            "BF16" => [0x4781_u16, 0xc800, 0x8000, 0x2b80]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            "F8_E4M3" => vec![0x38, 0xc0, 0x30, 0x3c],
+            "F8_E8M0" => vec![127, 144],
+            // Adjacent nibbles in the source, including both zero codes.
+            "I8" => vec![
+                0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+                0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            ],
+            "U8" => {
+                let (_, suffix) = r.name.split_once(".experts.").unwrap();
+                let expert = suffix.split('.').next().unwrap().parse::<u8>().unwrap();
+                vec![126 + expert, 127 + expert]
+            }
+            other => panic!("unsupported B3 fixture source {other}"),
+        };
+    }
+    records
+}
+
 // Two real safetensors shards, with every scale pair split across descriptors.
 // Payload construction itself is bounded and never materializes the model.
 fn write_source(
@@ -397,38 +443,8 @@ fn owned_b3_cli_bundle_preserves_every_payload_receipt_and_loads_through_d1a() {
         .iter()
         .enumerate()
         .all(|(i, &v)| v.to_bits() == ((if i % 2 == 0 { 64.0 } else { 127.0 }) * scale).to_bits()));
-    assert!(bundle.projector_path().is_none());
-    let companion = bundle
-        .manifest()
-        .companions
-        .iter()
-        .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
-        .unwrap();
-    assert_eq!(
-        companion.target_identity_sha256,
-        bundle.manifest().text.identity_sha256
-    );
-    let drafter_path = bundle.generation_dir().join(&companion.file.name);
+    let (drafter_path, receipt, gguf) = assert_drafter_identity(&bundle);
     let drafter = drafter_path.as_path();
-    assert_eq!(digest(drafter), companion.file.sha256);
-    let receipt: Lineage =
-        serde_json::from_slice(&std::fs::read(bundle.generation_dir().join(LINEAGE)).unwrap())
-            .unwrap();
-    assert_eq!(receipt.drafter_sha256, companion.file.sha256);
-    assert_eq!(
-        receipt.target_text_identity_sha256,
-        bundle.manifest().text.identity_sha256
-    );
-    assert_eq!(
-        receipt.expert_receipt_sha256,
-        digest(&bundle.generation_dir().join(RAW_RECEIPT))
-    );
-    assert_eq!(receipt.tensors.len(), 69);
-    assert_eq!(receipt.text_only_biases.len(), 3);
-    assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
-    assert!(receipt.peak_chunk_bound.max_input_f32_bytes <= 4 * 64 * 1024);
-    assert!(receipt.peak_chunk_bound.max_working_vec_bytes <= 2 * 1024 * 1024);
-    let gguf = mlx_native::gguf::GgufFile::open(drafter).unwrap();
     let c = arch::config(&config).unwrap();
     for t in arch::tensors(&c) {
         let info = gguf.tensor_info(&t.name).unwrap();
@@ -493,7 +509,204 @@ fn owned_b3_cli_bundle_preserves_every_payload_receipt_and_loads_through_d1a() {
         .to_string()
         .contains("differs from text bias"));
     assert_eq!(std::fs::read(&a.output).unwrap(), committed);
+    assert_eq!(digest(drafter), receipt.drafter_sha256);
+}
+
+fn assert_drafter_identity(
+    bundle: &ResolvedSplitBundle,
+) -> (PathBuf, Lineage, mlx_native::gguf::GgufFile) {
+    assert!(bundle.projector_path().is_none());
+    let companion = bundle
+        .manifest()
+        .companions
+        .iter()
+        .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
+        .unwrap();
+    assert_eq!(
+        companion.target_identity_sha256,
+        bundle.manifest().text.identity_sha256
+    );
+    let drafter_path = bundle.generation_dir().join(&companion.file.name);
+    let drafter = drafter_path.as_path();
     assert_eq!(digest(drafter), companion.file.sha256);
+    let receipt: Lineage =
+        serde_json::from_slice(&std::fs::read(bundle.generation_dir().join(LINEAGE)).unwrap())
+            .unwrap();
+    assert_eq!(receipt.drafter_sha256, companion.file.sha256);
+    assert_eq!(
+        receipt.target_text_identity_sha256,
+        bundle.manifest().text.identity_sha256
+    );
+    assert_eq!(receipt.tensors.len(), 69);
+    assert_eq!(receipt.text_only_biases.len(), 3);
+    assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
+    assert!(receipt.peak_chunk_bound.max_input_f32_bytes <= 4 * 64 * 1024);
+    assert!(receipt.peak_chunk_bound.max_working_vec_bytes <= 2 * 1024 * 1024);
+    let gguf = mlx_native::gguf::GgufFile::open(drafter).unwrap();
+    assert_eq!(companion.file.bytes, std::fs::metadata(drafter).unwrap().len());
+    assert_eq!(receipt.drafter_bytes, companion.file.bytes);
+    assert_eq!(receipt.profile, "dspark-bf16-mxfp4-lossless");
+    assert_eq!(
+        gguf.metadata_string("hf2q.quantization.profile"),
+        Some(receipt.profile.as_str())
+    );
+    assert_eq!(
+        gguf.metadata_string(KEY_PAIR_GENERATION),
+        Some(bundle.manifest().generation.as_str())
+    );
+    assert_eq!(
+        gguf.metadata_string(KEY_SOURCE_SHA256),
+        receipt.source_identity["bundle_sha256"].as_str()
+    );
+    for name in [LINEAGE, RAW_RECEIPT] {
+        let member = bundle.manifest().evidence.iter().find(|r| r.name == name).unwrap();
+        let path = bundle.generation_dir().join(name);
+        assert_eq!(member.bytes, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(member.sha256, digest(&path));
+        if name == RAW_RECEIPT {
+            assert_eq!(receipt.expert_receipt_sha256, member.sha256);
+        }
+    }
+    let raw: Value = serde_json::from_slice(
+        &std::fs::read(bundle.generation_dir().join(RAW_RECEIPT)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw["output_sha256"], companion.file.sha256);
+    assert_eq!(raw["output_bytes"], companion.file.bytes);
+    assert_eq!(raw["experts"].as_array().unwrap().len(), 3 * 3 * 8);
+    (drafter_path, receipt, gguf)
+}
+
+fn assert_expert_values(gguf: &mlx_native::gguf::GgufFile, name: &str) {
+    // Independent wire oracle: GGML pairs columns i and i+16. The
+    // negative zero code survives repacking even though it decodes to 0.
+    const WIRE: [u8; 16] = [
+        0x90, 0x81, 0xb2, 0xa3, 0xd4, 0xc5, 0xf6, 0xe7,
+        0x18, 0x09, 0x3a, 0x2b, 0x5c, 0x4d, 0x7e, 0x6f,
+    ];
+    const VALUES: [f32; 32] = [
+        0., 0.5, 1., 1.5, 2., 3., 4., 6., 0., -0.5, -1., -1.5, -2., -3., -4., -6.,
+        -0.5, 0., -1.5, -1., -3., -2., -6., -4., 0.5, 0., 1.5, 1., 3., 2., 6., 4.,
+    ];
+    let packed = gguf.read_tensor_bytes_host(name).unwrap();
+    let decoded = gguf.read_tensor_f32_host(name).unwrap();
+    let blocks_per_expert = 1024 * 512 / 32;
+    assert_eq!(packed.len(), 8 * blocks_per_expert * 17);
+    assert_eq!(decoded.len(), 8 * blocks_per_expert * 32);
+    for (i, block) in packed.chunks_exact(17).enumerate() {
+        let exponent = (i / blocks_per_expert + i % 2) as i32 - 1;
+        assert_eq!(block[0], (127 + exponent) as u8, "{name} scale {i}");
+        assert_eq!(block[1..], WIRE, "{name} codes {i}");
+        let scale = 2.0_f32.powi(exponent);
+        let values = &decoded[i * 32..][..32];
+        assert!(
+            values.iter().zip(VALUES).all(|(&v, x)| v == x * scale),
+            "{name} decoded block {i}"
+        );
+    }
+}
+
+#[test]
+fn deepseek41_mxfp4_profiles_load_original_dspark_values_with_native_target() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let source = tempfile::tempdir().unwrap();
+    let records = profile_records();
+    write_source(source.path(), &b3_config(), &records, false);
+    for (profile, target_type) in [
+        ("deepseek41-mxfp4-lossless", mlx_native::GgmlType::BF16),
+        ("deepseek41-mxfp4", mlx_native::GgmlType::Q8_0),
+    ] {
+        let dest = tempfile::tempdir().unwrap();
+        let mut a = args(source.path());
+        a.output = dest.path().join("model.hf2q.json");
+        a.selector = QuantSelector::from_name(profile).unwrap();
+        let reference = crate::input::hf_reference::HfModelReference::parse("fixture/owned-b3", None)
+            .unwrap().resolve(&"a".repeat(40)).unwrap();
+        let planned = crate::plan_remote_native_product_bytes(
+            source.path(), &a.selector, reference, &"b".repeat(64), false, true, false,
+        ).unwrap().unwrap();
+        run_convert(a.clone()).unwrap();
+        let bundle = resolve_split_bundle(&a.output).unwrap().unwrap();
+        let manifest = bundle.manifest();
+        let text_bytes: u64 = manifest.text.shards.iter().map(|file| file.bytes).sum();
+        assert_eq!(planned, text_bytes + manifest.companions[0].file.bytes);
+        assert_eq!(bundle.manifest().profile, profile);
+        let target = crate::inference::gguf_storage::open(&a.output).unwrap();
+        let config = crate::inference::models::deepseek4::Deepseek4Model::load_config_only(&target)
+            .unwrap();
+        crate::inference::models::deepseek4::weights::validate_tensor_catalog(&target, &config)
+            .unwrap();
+        let (path, receipt, gguf) = assert_drafter_identity(&bundle);
+        let weights = load_converted_b3(
+            &a.output,
+            &path,
+            mlx_native::MlxDevice::new().unwrap(),
+            token_identity(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(weights.storage(), DsparkStorage::Bf16);
+        assert_eq!(weights.target_embedding().ggml_type, target_type);
+        assert_eq!(weights.target_head().ggml_type, target_type);
+        for layer in 0..3 {
+            for role in ["gate", "down", "up"] {
+                assert_expert_values(&gguf, &format!("blk.{layer}.ffn_{role}_exps.weight"));
+            }
+        }
+        let mut checked = BTreeSet::new();
+        for entry in &receipt.tensors {
+            let name = &entry.tensor_name;
+            assert!(checked.insert(name));
+            let original = records.iter().find(|r| r.name == entry.source_name).unwrap();
+            let view = weights.tensor(name).unwrap();
+            assert_eq!(view.shape, original.shape);
+            let values = gguf.read_tensor_f32_host(name).unwrap();
+            // Expected values are constants from the source patterns, not
+            // the conversion decoder, quantizer, or lineage hashes.
+            let expected = match original.dtype {
+                "F32" => [70001.0_f32, -0.0, -70001.0, 1.0],
+                "BF16" => [66048.0, -131072.0, -0.0, 2.0_f32.powi(-40)],
+                "F8_E4M3" => [1.0, -2.0, 0.5, 1.5],
+                other => panic!("unexpected dense source {other}"),
+            };
+            let scaled = original.dtype == "F8_E4M3";
+            if scaled {
+                // Even tile counts on every B3 row: each row starts with 2^0.
+                assert_eq!(original.shape[1] % 64, 0);
+            }
+            assert!(
+                values.iter().enumerate().all(|(i, v)| {
+                    let scale = if scaled && i / 32 % 2 == 1 { 131072.0 } else { 1.0 };
+                    v.to_bits() == (expected[i % 4] * scale).to_bits()
+                }),
+                "{name}: {} decoded source mismatch",
+                entry.source_name
+            );
+            assert_eq!(entry.decoded_f32_sha256, hash_f32(&values));
+        }
+    }
+}
+
+#[test]
+fn deepseek41_mxfp4_profiles_refuse_inexact_dspark_narrowing_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut records = profile_records();
+    records.retain(|r| r.name != "mtp.0.attn.wkv.scale");
+    let matrix = records.iter_mut().find(|r| r.name == "mtp.0.attn.wkv.weight").unwrap();
+    matrix.dtype = "F32";
+    matrix.pattern = 70001.0_f32.to_le_bytes().to_vec();
+    write_source(dir.path(), &b3_config(), &records, false);
+    for profile in ["deepseek41-mxfp4-lossless", "deepseek41-mxfp4"] {
+        // A failed pre-seal transaction intentionally retains its recovery stage.
+        let dest = tempfile::tempdir().unwrap();
+        let mut a = args(dir.path());
+        a.output = dest.path().join("model.hf2q.json");
+        a.selector = QuantSelector::from_name(profile).unwrap();
+        let error = run_convert(a.clone()).unwrap_err().to_string();
+        assert!(error.contains("mtp.0.attn.wkv.weight"), "{error}");
+        assert!(error.contains("not exactly BF16 representable"), "{error}");
+        assert!(!a.output.exists());
+    }
 }
 
 fn write_reduced(

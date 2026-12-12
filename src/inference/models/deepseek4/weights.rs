@@ -35,6 +35,12 @@ pub enum WeightCatalogError {
     Missing { name: String },
     #[error("unexpected tensor '{name}' in verifier artifact")]
     Unexpected { name: String },
+    #[error("tensor '{name}' violates {profile} storage (got {actual:?})")]
+    ProfileStorage {
+        name: String,
+        profile: &'static str,
+        actual: mlx_native::GgmlType,
+    },
     #[error("tensor '{name}' requires Q8_0 or BF16 compressor/indexer storage, got {actual:?}")]
     ProjectionStorage {
         name: String,
@@ -308,6 +314,18 @@ pub fn validate_tensor_catalog(
     gguf: &GgufFile,
     cfg: &Deepseek4Config,
 ) -> Result<Vec<TensorSpec>, WeightCatalogError> {
+    use crate::convert::quant_selector::{Deepseek41Profile, EngramEncoding};
+    use mlx_native::GgmlType;
+
+    let v41 = matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_));
+    let profile = if v41 {
+        let marker = gguf.metadata_string("hf2q.quantization.profile");
+        [Deepseek41Profile::Lossless, Deepseek41Profile::Reduced]
+            .into_iter()
+            .find(|profile| marker == Some(profile.name()))
+    } else {
+        None
+    };
     let specs = required_tensor_specs(cfg);
     let expected: HashSet<&str> = specs.iter().map(|entry| entry.name.as_str()).collect();
     for entry in &specs {
@@ -323,13 +341,38 @@ pub fn validate_tensor_catalog(
                 actual: info.shape.clone(),
             });
         }
-        if matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_))
+        if let Some(profile) = profile {
+            let lossless = profile == Deepseek41Profile::Lossless;
+            let ty = info.ggml_type;
+            let valid = match entry.role {
+                TensorRole::ElementwiseF32 => ty == GgmlType::F32,
+                TensorRole::IntegerLookupI32 => false,
+                TensorRole::RawMatrix if entry.name.ends_with("_exps.weight") => {
+                    ty == GgmlType::MXFP4
+                }
+                TensorRole::RawMatrix if entry.name == super::engram::reader::ENGRAM_TABLE_NAME => {
+                    let (expected, encoding) = if lossless {
+                        (GgmlType::MXFP8, EngramEncoding::Mxfp8)
+                    } else {
+                        (GgmlType::Q8_0, EngramEncoding::Q8_0)
+                    };
+                    ty == expected
+                        && gguf.metadata_string("deepseek41.engram.encoding") == Some(encoding.name())
+                }
+                TensorRole::RawMatrix if lossless => matches!(ty, GgmlType::BF16 | GgmlType::F32),
+                TensorRole::RawMatrix => ty == GgmlType::Q8_0,
+            };
+            if !valid {
+                return Err(WeightCatalogError::ProfileStorage {
+                    name: entry.name.clone(),
+                    profile: profile.name(),
+                    actual: ty,
+                });
+            }
+        } else if v41
             && entry.role == TensorRole::RawMatrix
             && (entry.name.contains(".attn_compressor_") || entry.name.contains(".indexer."))
-            && !matches!(
-                info.ggml_type,
-                mlx_native::GgmlType::Q8_0 | mlx_native::GgmlType::BF16
-            )
+            && !matches!(info.ggml_type, GgmlType::Q8_0 | GgmlType::BF16)
         {
             return Err(WeightCatalogError::ProjectionStorage {
                 name: entry.name.clone(),

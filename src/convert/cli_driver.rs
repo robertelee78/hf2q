@@ -494,9 +494,9 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), ConvertError> {
 /// tensor payload or creating an output. The caller supplies an exact remote
 /// identity so GGUF metadata length is byte-identical to the eventual remote
 /// conversion.
-pub(crate) fn plan_standard_text_output_bytes(
+pub(crate) fn plan_text_output_bytes(
     hf_dir: &Path,
-    ftype: GgufFtype,
+    selector: QuantSelector,
     reference: crate::input::hf_reference::ResolvedHfModelReference,
     source_sha256: String,
     paired: bool,
@@ -507,7 +507,7 @@ pub(crate) fn plan_standard_text_output_bytes(
     let outcome = run_convert_internal(
         ConvertArgs {
             hf_dir: hf_dir.to_path_buf(),
-            selector: QuantSelector::Standard(ftype),
+            selector,
             output: hf_dir.join("unused-planning-output.hf2q.json"),
             no_clobber: true,
             dry_run: true,
@@ -924,6 +924,15 @@ fn run_convert_internal_with_imatrix_loader(
             }
             let ftype = crate::quantize::ggml_quants::GgufFtype::MostlyMXFP4_MOE;
             (ConvertOrchestrator::new(ftype, arch, hparams).with_engram_encoding(*encoding), ftype)
+        }
+        QuantSelector::Deepseek41Mxfp4(profile) => {
+            if arch != ArchName::Deepseek41 {
+                return Err(ConvertError::UnsupportedArch {
+                    arch_name: format!("--quant {} requires deepseek_v41", profile.name()),
+                });
+            }
+            let ftype = crate::quantize::ggml_quants::GgufFtype::MostlyMXFP4_MOE;
+            (ConvertOrchestrator::new(ftype, arch, hparams).with_deepseek41_profile(*profile), ftype)
         }
         QuantSelector::Deepseek4AgenticQ2 => {
             if arch != ArchName::Deepseek4 {
@@ -4381,9 +4390,9 @@ mod tests {
         .unwrap()
         .resolve(&"a".repeat(40))
         .unwrap();
-        let expected_plan = plan_standard_text_output_bytes(
+        let expected_plan = plan_text_output_bytes(
             dir.path(),
-            GgufFtype::MostlyQ2_K_S,
+            QuantSelector::Standard(GgufFtype::MostlyQ2_K_S),
             resolved.clone(),
             "b".repeat(64),
             false,
@@ -4404,9 +4413,9 @@ mod tests {
         sparse_file
             .set_len(source_safetensors.len() as u64)
             .unwrap();
-        let sparse_plan = plan_standard_text_output_bytes(
+        let sparse_plan = plan_text_output_bytes(
             sparse.path(),
-            GgufFtype::MostlyQ2_K_S,
+            QuantSelector::Standard(GgufFtype::MostlyQ2_K_S),
             resolved,
             "b".repeat(64),
             false,

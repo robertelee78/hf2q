@@ -223,7 +223,17 @@ fn exact_source_owners_and_projection_storage() {
     for forbidden in ["output_hc_", "tid2eid", "_ape.", "indexer_compressor"] {
         assert!(!specs.iter().any(|s| s.name.contains(forbidden)));
     }
-    for storage in [GgmlType::Q8_0, GgmlType::BF16, GgmlType::F16] {
+    for (storage, lossless) in [
+        (GgmlType::Q8_0, false),
+        (GgmlType::BF16, false),
+        (GgmlType::F16, false),
+        (GgmlType::F32, false),
+        (GgmlType::F32, true),
+    ] {
+        let mut kv = kv.clone();
+        if lossless {
+            kv.push(("hf2q.quantization.profile".into(), M::String("deepseek41-mxfp4-lossless".into())));
+        }
         let mut file = tempfile::tempfile().unwrap();
         let mut writer = GgufWriter::new(&mut file);
         writer
@@ -253,7 +263,10 @@ fn exact_source_owners_and_projection_storage() {
         writer.finalize().unwrap();
         let gguf = GgufFile::from_file(file).unwrap();
         let result = validate_tensor_catalog(&gguf, &cfg);
-        if storage == GgmlType::F16 {
+        if lossless {
+            // A label alone cannot turn all-F32 matrices into an MXFP4 artifact.
+            assert!(matches!(result, Err(WeightCatalogError::ProfileStorage { .. })));
+        } else if matches!(storage, GgmlType::F16 | GgmlType::F32) {
             assert!(matches!(
                 result,
                 Err(WeightCatalogError::ProjectionStorage { .. })

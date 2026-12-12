@@ -71,6 +71,22 @@ impl EngramEncoding {
     }
 }
 
+/// Whole-model storage contracts, distinct from an Engram-only override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deepseek41Profile {
+    Lossless,
+    Reduced,
+}
+
+impl Deepseek41Profile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lossless => "deepseek41-mxfp4-lossless",
+            Self::Reduced => "deepseek41-mxfp4",
+        }
+    }
+}
+
 /// One resolved `--quant <name>` selector.
 ///
 /// The CLI layer parses the operator-supplied string into this enum via
@@ -88,6 +104,7 @@ pub enum QuantSelector {
     Deepseek4AgenticQ2,
     /// Original MXFP4 expert body, with explicitly chosen Engram storage.
     Deepseek41Engram(EngramEncoding),
+    Deepseek41Mxfp4(Deepseek41Profile),
     /// Apex algorithmic tier. The driver builds an `ApexPolicy { tier,
     /// n_layers, n_expert }` from the source model's `config.json`.
     /// `general.file_type` carries the closest standard GgufFtype
@@ -198,6 +215,7 @@ impl QuantSelector {
         "mxfp4_moe-engram-q6_k",
         "mxfp4_moe-engram-q5_k",
         "mxfp4_moe-engram-mxfp8",
+        Deepseek41Profile::Lossless.name(),
     ];
 
     /// Canonical spelling persisted in conversion receipts.
@@ -206,6 +224,7 @@ impl QuantSelector {
             QuantSelector::Standard(ftype) => ftype.name().to_string(),
             QuantSelector::Deepseek4AgenticQ2 => DEEPSEEK4_AGENTIC_Q2_NAME.to_string(),
             QuantSelector::Deepseek41Engram(encoding) => encoding.selector().into(),
+            QuantSelector::Deepseek41Mxfp4(profile) => profile.name().into(),
             QuantSelector::Apex(tier) => format!("apex-{}", tier.cli_name()),
             QuantSelector::ApexCustom(path) => format!("apex-custom:{}", path.display()),
         }
@@ -223,6 +242,13 @@ impl QuantSelector {
     /// Per [[feedback-no-backwards-compat-2026-05-18]]: no compat aliases
     /// for legacy `--quant` values.
     pub fn from_name(s: &str) -> Result<Self, QuantSelectorError> {
+        // Reduced remains an explicit experimental input, not an advertised
+        // compatibility option until peer qualification.
+        for profile in [Deepseek41Profile::Lossless, Deepseek41Profile::Reduced] {
+            if s == profile.name() {
+                return Ok(Self::Deepseek41Mxfp4(profile));
+            }
+        }
         for encoding in [
             EngramEncoding::Q8_0, EngramEncoding::Q6_K,
             EngramEncoding::Q5_K, EngramEncoding::Mxfp8,

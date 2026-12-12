@@ -53,7 +53,7 @@ fn raw_source(rows: usize) -> Vec<SourceTensor> {
     tensors
 }
 
-fn args(dir: &Path, selector: &str, remote: bool) -> ConvertArgs {
+pub(super) fn args(dir: &Path, selector: &str, remote: bool) -> ConvertArgs {
     ConvertArgs {
         hf_dir: dir.into(),
         selector: QuantSelector::from_name(selector).unwrap(),
@@ -86,7 +86,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 // Source E2M1 semantics, not the implementation's dequantizer/repacker.
-fn source_value(code: u8, exponent: u8) -> f32 {
+pub(super) fn source_value(code: u8, exponent: u8) -> f32 {
     let magnitude = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(code & 7) as usize];
     let value = if code > 8 { -magnitude } else { magnitude };
     let scale = f32::from_bits(if exponent == 0 {

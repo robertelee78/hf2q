@@ -151,7 +151,7 @@ impl DrafterPlan {
         ));
         if let Some(remote) = &args.remote_source {
             metadata.push((
-                "hf2q.source.sha256".into(),
+                crate::core::provenance::KEY_SOURCE_SHA256.into(),
                 MetaValue::String(remote.source_sha256().into()),
             ));
         }

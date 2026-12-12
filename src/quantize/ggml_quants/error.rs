@@ -36,6 +36,9 @@ pub enum QuantizeError {
     #[error("src len {src_len} not a multiple of n_per_row {n_per_row}")]
     NotRowAligned { src_len: usize, n_per_row: usize },
 
+    #[error("Q8_0 block {block} scale cannot be represented as finite F16")]
+    NonFiniteQ8Scale { block: usize },
+
     /// Imatrix vector length doesn't match `n_per_row`. Per
     /// the peer's convention (and codex's 0bd0e7eb review), the
     /// imatrix is per-row (length `n_per_row`), reused across rows
