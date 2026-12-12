@@ -4,6 +4,7 @@
 - **Date:** 2026-11-02
 - **Updated:** 2026-12-07 — owner priority: latest full-quality V4.1-Flash-1017, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
 - **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
+- **Amendment (2026-12-12):** [Owner decision](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7640633166): the full B1 comparison is an ad hoc diagnostic, not a development, CI, merge or release requirement. References to the B1/S4 invariance gate mean the change-specific 0731 regression checks below.
 - **History (2026-11-02):** the owner added UD-IQ1_S serving on a 128 GiB M5 Max after a peer field report of about 360 tok/s prefill and 35 tok/s decode. It was then the first target; the 2026-12-07 priority supersedes that ordering.
 - **History (2026-11-03):** N-IQ2XXS was pulled ahead for ADR-063 Q4-DS4-RACE (#667), with owner approval of `docs/research/adr066-iq2xxs-subset-design.md` §3. Its types and kernels are reused, not implemented again.
 - **Deciders:** Robert E. Lee (product owner)
@@ -139,7 +140,7 @@ The first release MUST deliver the latest full-quality `deepseek41-mxfp4-lossles
 
 The first full-quality release additionally MUST pass F1–F5's feature-continuity contract. Existing 0731/Qwen/Gemma feature support and controls remain intact. A GLP vector or graft bank changes the target policy intentionally; speculative verification must follow that modified target, not silently bypass the modifier to match an unmodified baseline.
 
-The program MUST preserve every product boundary in AGENTS.md: Rust-owned conversion, quantization and inference; no Python, peer engine or vendor converter at runtime; hosted GGUF bytes never satisfy `convert`; downloads only through `hf-hub` or operator scripts. Python and peer engines appear only in developer parity harnesses. The program MUST NOT regress DeepSeek-V4-Flash-0731 serving (the 0731 invariance gate).
+The program MUST preserve every product boundary in AGENTS.md: Rust-owned conversion, quantization and inference; no Python, peer engine or vendor converter at runtime; hosted GGUF bytes never satisfy `convert`; downloads only through `hf-hub` or operator scripts. Python and peer engines appear only in developer parity harnesses. The program MUST NOT regress DeepSeek-V4-Flash-0731 serving.
 
 Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private tensor and row layouts and any ds4-produced V4.1 file (the standard-ggml ds4 DeepSeek-V4-Flash-0731 GGUF, IQ2_XXS/Q2_K/Q8_0/F16, is served under ADR-063 Q4-DS4-RACE using N-IQ2XXS, not by this ADR's V4.1 work); GPU-resident Engram tables; SSD expert streaming for 128 GiB hosts (successor watchlist); tool namespaces; executing a GGUF's embedded Jinja template; a hosted admission contract for `deepseek4` (0731); substituting untrained or cross-family draft weights. Compatible alternative drafters are in scope through D5, not silently treated as DSpark.
 
@@ -152,7 +153,8 @@ Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private ten
 - **Reference semantics (full-forward diagnostics).** DeepSeek's `inference/model.py`, `engram.py`, `vision.py` and `image_processor.py` at the pinned source revision define V4.1. hf2q MUST reproduce its activation fake-quantization: window KV FP8 E4M3 with E8M0 scale per 32 over all 512 dims including the RoPE tail (`model.py:708`); compressed KV FP4 E2M1 with an E4M3 scale per 16 (`:761`); indexer query and key MXFP4 per 32 without Hadamard rotation (`:546,553`); attention output FP8 per 32 before `wo_a` (`:787`); and FP8 per 32 activation quantization of every linear input whose checkpoint weight is FP8 or FP4 (`:181-205`), applied by tensor class regardless of GGUF storage type. The routed-expert down-projection input is the routing-weighted activation rounded to BF16 and then FP8-quantized (`:852-853`). Candidate selection pins the newest block to +inf and returns final indices in position order (`:580,584-611`).
 - **BF16 rounding points.** The reference keeps activations in BF16; hf2q keeps DeepSeek state in F32. B3 MUST enumerate every BF16 rounding point in the reference forward. hf2q MUST reproduce each rounding point that feeds a quantization, a selection (routing, top-k, candidates) or a hash, and MAY keep F32 elsewhere; each remaining F32-for-BF16 deviation is listed in B3 with its measured effect on the synthetic oracle. KV is stored as BF16 holding fake-quantized values.
 - **Ties.** Top-k, candidate and routing selections break exact ties toward the lower index in both hf2q and the B3 oracle (the reference's `torch.topk` tie order is unspecified).
-- **0731 invariance gate.** After every change that touches shared DeepSeek code: (a) logits, transcripts and serialized anchor images on the B1 production-route corpus (serial decode, matrix prefill, cooperative prefill, 4-lane joint decode, mixed steps) and the B1 diagnostic per-layer dumps MUST be byte-identical between the candidate binary and the pre-change main binary, both run in the same reserved window on the same macOS and Metal build; (b) performance MUST pass a paired, interleaved comparison with the pre-change binary: the candidate's decode and prefill medians are not slower by more than the larger of 2% and the noise floor of a same-window A/A run (one-sided; speedups pass); (c) the frozen B1 golden is a drift detector and is re-captured with the pre-change binary whenever the OS or Metal build changes. A story that deliberately changes 0731 arithmetic MUST say so, and then the fallback criterion (identical greedy transcripts, logit max-abs ≤ 1e-3, top-5 agreement) applies only after independent review.
+- **0731 regression checks.** Exercise the behavior at risk. For configuration and loading, test admission and rejection, including device fit where affected. For serving, use the served checks below. For core execution changes (forward arithmetic, kernels, dispatch or state transitions), prove correctness on the affected routes and measure performance where at risk. Do not leave a suspected regression unresolved.
+- **Optional B1 comparison.** Use the full 480-observation comparison only when a change to core 0731 execution raises a specific correctness or performance question that warrants it. Record the question first. Neither touching shared files nor cutting a release triggers it. When selected, compare the candidate and pre-change main in the same reserved window on the same macOS and Metal build. Require byte-identical logits, transcripts, serialized anchor images and diagnostic per-layer dumps across the B1 corpus. Only a declared intentional arithmetic change with independent review may instead use identical greedy transcripts, logit max-abs ≤ 1e-3 and top-5 agreement. In paired interleaved runs, decode and prefill medians must not slow by more than the larger of 2% and the same-window A/A noise floor (speedups pass). The frozen golden detects drift; if investigating across OS or Metal builds, recapture the baseline with the pre-change binary on the comparison host.
 - **Synthetic oracle parity.** Quantization, selection and hash kernels fed the oracle's own inputs MUST produce bit-identical outputs. Floating-point ops MUST stay within a norm-wise relative error bound expressed in BF16 rounding units. End-to-end comparisons on the B3 models are teacher-forced: per-position KL divergence and top-1 agreement within bounds. All bounds are calibrated in B3 from oracle-versus-oracle perturbation (for example a different reduction order) and frozen in B6 before the first Metal comparison.
 - **Route references.** Within one declared numerical mode, joint decode is bitwise equal to serial decode; cooperative prefill is bitwise equal to solo prefill with the same chunk plan; a mixed step is bitwise equal to its solo parts. Matrix and chunked full-forward prefill use the token-serial oracle and B6 bounds. Speculative greedy tokens MUST be bitwise identical to non-speculative tokens under that same mode, including tie, grammar and stopping policy; a B6 tolerance between different engines or modes cannot excuse a speculative decision mismatch. Sampling MUST preserve the target distribution under the declared seed/policy; draft randomness is separate from target randomness and both state transitions are specified. Approximate CED is not claimed byte-identical to full-forward, nor are different engines' sampled transcripts claimed identical.
 - **Real-model correctness.** Q2a runs the lossless profile's full-forward diagnostic through the B3 real-dimension, teacher-forced comparison for layers 0, 1, 2, 14, 20, 24 and 39, one resident layer at a time. G7 separately localizes served-mode deviations against that diagnostic and the pinned mlx-serve reference. The oracle independently decodes the same weights, so implementation error is not confused with quantization loss. M2 applies the diagnostic rules to UD-IQ1_S.
@@ -167,7 +169,7 @@ A story closes by type:
 | Story type | Closes on |
 |---|---|
 | Native primitive | mlx-native contract and CPU-oracle parity tests through both precompiled and runtime metallib paths; a merged and published release; verified crates.io bytes; exact pin in hf2q from a clean registry build. |
-| hf2q implementation | Focused tests; the 0731 invariance gate where shared DeepSeek code changed; the 0731 served gates (`test_deepseek4_agentic.sh`, `_structured_tools.sh`, `_cached_suffix.sh`, and E6 in 0731 mode once it exists) where shared serving code changed; synthetic parity where V4.1 behaviour changed; independent review. |
+| hf2q implementation | Focused tests, including affected 0731 regression checks; the 0731 served gates (`test_deepseek4_agentic.sh`, `_structured_tools.sh`, `_cached_suffix.sh`, and E6 in 0731 mode once it exists) where shared serving code changed; synthetic parity where V4.1 behaviour changed; independent review. |
 | Conversion | Byte-level tests against fixtures (unsloth metadata, ggml reference quantizers, synthetic checkpoints); receipt fields; bounded-RSS evidence. |
 | Threshold or decision | A record applying stated rules to cited evidence, approved by the owner where this ADR says so, independently reviewed. |
 | Hardware qualification | Receipts with identities, reproducible commands, independent verdict. |
@@ -196,7 +198,7 @@ Acceptance:
 - Serialized anchor-image SHA-256 after prefill.
 - Diagnostic route, recorded separately: per-layer state dump hashes (`HF2Q_DEEPSEEK_DUMP_LAYER_DIR`, which selects a non-production route and is refused by joint decode).
 - Decode and prefill medians over 5 runs.
-- Hashes, corpus, macOS/Metal build and small top-k logit excerpts are checked in; large dumps stay local; a checked-in command runs the 0731 invariance gate.
+- Hashes, corpus, macOS/Metal build and small top-k logit excerpts are checked in; large dumps stay local; a checked-in command runs the optional 0731 comparison.
 
 Repository ownership: hf2q.
 
@@ -210,7 +212,7 @@ resolved routes, five-run medians, top-k excerpts and host/build identities.
 `check-golden RAW_CAPTURE GOLDEN_JSON` checks numerical drift, not performance.
 Raw logits, anchor images, transcripts and layer dumps remain local.
 
-The live invariance command takes prebuilt binaries and their exact JSON build
+The ad hoc comparison command takes prebuilt binaries and their exact JSON build
 proofs; `--help` describes the receipt schemas. Each corpus/route runs five
 interleaved A1/A2/B blocks, reversing arm order in alternate blocks. Frozen
 timings never substitute for this same-window comparison:
@@ -241,7 +243,7 @@ Predecessors: B4.
 
 Priority: High.
 
-Delivery boundary: Golden, corpus and gate command merged to main.
+Delivery boundary: Golden, corpus and diagnostic command merged to main.
 
 ### B2. Pin the V4.1 reference identities
 
@@ -652,14 +654,13 @@ Delivery boundary: Released and pinned in hf2q.
 
 Outcome: The shared-code changes V4.1 needs are proven inert for 0731.
 
-Requirement: The program MUST pass the 0731 invariance gate after the S1 pin bump and the G2 refactor.
+Requirement: Prove 0731 behavior after the S1 pin bump and the G2 refactor with the hosted, Metal, real-artifact and served checks below.
 
 Acceptance:
 
 - Hosted checks: `cargo check --locked --all-targets --all-features`; `cargo test --locked --bin hf2q deepseek4` with CI skips; mlx-native `tests/deepseek_*`.
 - Metal synthetic tests without skips, including the G2 0731 plan-table test; the 5 ignored real-artifact tests, one at a time.
 - The 0731 served gates.
-- The 0731 invariance gate against the pre-change main binary.
 
 Repository ownership: hf2q.
 
@@ -872,7 +873,7 @@ Acceptance:
 
 - A test asserts the full 0731 plan table.
 - No `_ =>` arm hides V4.1 behind V4 semantics.
-- Hosted and synthetic DeepSeek tests pass. (The 0731 invariance proof is S4.)
+- Hosted and synthetic DeepSeek tests pass. (The 0731 regression proof is S4.)
 
 Repository ownership: hf2q.
 
@@ -2236,7 +2237,7 @@ Delivery boundary: Qualification receipts merged to main before Q3/Q4/E7b/Q6 com
 
 ## Coverage and sequencing
 
-The full-quality target is first. B4 precedes B1, and the 0731 invariance guard precedes shared DeepSeek edits. B2 binds every reference; B3/B6 freeze the oracle and served-mode thresholds. N1 now admits baseline storage only, with additional IQ registrations in N3–N5. Existing IQ2_XXS infrastructure is reused. Q1 records the working reference host rather than waiting for a historical arrival date.
+The full-quality target is first. B4 precedes B1, and B1 froze the 0731 baseline before shared DeepSeek edits. B2 binds every reference; B3/B6 freeze the oracle and served-mode thresholds. N1 now admits baseline storage only, with additional IQ registrations in N3–N5. Existing IQ2_XXS infrastructure is reused. Q1 records the working reference host rather than waiting for a historical arrival date.
 
 The implementation order is the table under Current full-quality target and implementation plan. Text correctness precedes DSpark/vision integration, which precedes the matched production qualification. Native primitives are published and pinned before dependent hf2q results count as reproducible.
 
@@ -2260,7 +2261,7 @@ Reduced-quality section M and other profiles remain independently managed after 
 
 ### Positive
 
-hf2q gains DeepSeek-V4.1-Flash-1017 on its target hardware through both an owned conversion path and third-party GGUFs, plus split-set loading, MXFP4 and IQ kernels and off-GPU table reads that later families can reuse. The 0731 invariance gate and B1 golden close a gap that exists today: no frozen output oracle protects 0731 production routes.
+hf2q gains DeepSeek-V4.1-Flash-1017 on its target hardware through both an owned conversion path and third-party GGUFs, plus split-set loading, MXFP4 and IQ kernels and off-GPU table reads that later families can reuse. The B1 golden provides a frozen output oracle for investigating 0731 production-route regressions.
 
 ### Negative
 

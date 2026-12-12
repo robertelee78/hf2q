@@ -7,6 +7,10 @@
 - task: [https://github.com/robertelee78/hf2q/issues/495](https://github.com/robertelee78/hf2q/issues/495)
 - milestone: [https://github.com/robertelee78/hf2q/milestone/6](https://github.com/robertelee78/hf2q/milestone/6)
 
+## 0731 validation scope
+
+- [Owner decision, 2026-12-12](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7640633166): ADR-066 reserves the 480-observation B1 comparison for a specific regression question after a core 0731 execution change. Do not schedule it for ordinary work, shared-file edits, CI, merges or releases. Keep the affected-route, real-device and served checks. The stopped admission comparison has no verdict; the original B1 baseline remains available.
+
 ## Validated ADR-066 implementation boundaries
 
 - B1 measured the exact pre-change `6155f107a1ee8d7de6c8acaf2cd285efd2c33255` test binary, SHA-256 `be529a08f2662373b359d75e4c047268983f29ff4a4eac226723456e79beaebf`, with published native `0.27.2` and canonical 0731 model SHA-256 `90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147`. On the Q1 M5 Ultra 512 GiB/macOS `27.2.1` (`26B131`), Metal `32023.922`, both complete sweeps passed all 64 actual invocations with five measured runs each. Logits, transcripts, serialized anchor images and diagnostic dumps reproduced exactly. Exhaustive raw replay, compact export and all 32 frozen-route drift checks passed. The checked-in corpus SHA-256 is `c3e928c0c53173951a3cfff4347449e09b8f9cb8044d748406317e1e9da05d32`; `scripts/fixtures/deepseek4-golden-v1/golden.json` SHA-256 is `f258174a74a31f29c6bb4e80aeff755911f942f31e0c3498c3f21ef71d0beb82`. Explicit witnessed recovery retained 30 completed invocations and executed the remaining 34; the original interrupted controller remains partial evidence. These are 0731 numerical/timing observations, not a V4.1 performance result or a substitute for the live paired invariance gate.
