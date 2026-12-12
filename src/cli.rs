@@ -860,6 +860,15 @@ pub struct InfoArgs {
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub dspark: Option<PathBuf>,
 
+    /// Validate a local GLP vector against DeepSeek V4.1 Flash 1017 without
+    /// activating it. Inspection does not discover or download vectors.
+    #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+    pub glp: Option<PathBuf>,
+
+    /// Override the inspected vector's default steering dose.
+    #[arg(long, requires = "glp")]
+    pub glp_alpha: Option<f32>,
+
     #[command(flatten)]
     pub planning: ServePlanningArgs,
 }

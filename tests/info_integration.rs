@@ -108,6 +108,8 @@ fn info_help_matches_the_serve_planning_surface() {
         .stdout(predicate::str::contains("--model"))
         .stdout(predicate::str::contains("--mmproj"))
         .stdout(predicate::str::contains("--dspark"))
+        .stdout(predicate::str::contains("--glp <PATH>"))
+        .stdout(predicate::str::contains("--glp-alpha"))
         .stdout(predicate::str::contains("--ctx"))
         .stdout(predicate::str::contains("--scheduler"))
         .stdout(predicate::str::contains("--max-slots"))
@@ -116,6 +118,39 @@ fn info_help_matches_the_serve_planning_surface() {
         .stdout(predicate::str::contains("--kv-persist-budget"))
         .stdout(predicate::str::contains("--input").not())
         .stdout(predicate::str::contains("--repo").not());
+}
+
+#[test]
+fn info_glp_requires_an_explicit_file_and_a_1017_target() {
+    let state = tempfile::tempdir().unwrap();
+    let model = state.path().join("model.gguf");
+    gguf_split::write_file(&model, None, &[("token_embd.weight", 32)]);
+    let inspect = || {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.arg("--state-root").arg(state.path()).args(["info", "--model"]).arg(&model);
+        cmd
+    };
+    for args in [&["--glp"][..], &["--glp-alpha", "0"]] {
+        inspect().args(args).assert().code(2).stderr(predicate::str::contains("--glp"));
+    }
+    inspect()
+        .args(["--glp", "auto"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("requires an explicit local GGUF file"));
+
+    // Keep the header offsets intact while changing only the architecture.
+    let mut bytes = std::fs::read(&model).unwrap();
+    let start = bytes.windows(10).position(|s| s == b"deepseek41").unwrap();
+    bytes[start..start + 10].copy_from_slice(b"qwen3vlmoe");
+    std::fs::write(&model, bytes).unwrap();
+    inspect()
+        .arg("--glp")
+        .arg(&model)
+        .args(["--glp-alpha", "0"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("--glp inspection requires a deepseek41 target"));
 }
 
 #[test]
@@ -277,7 +312,9 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         ("MAX_SLOTS", "0", "--max-slots 1 through 4"),
         ("MAX_SLOTS", "5", "--max-slots 1 through 4"),
         ("SCHEDULER", "auto", "--scheduler must be"),
-        ("GLP", "auto", "does not support GLP"),
+        ("GLP", "auto", "GLP requires an explicit local path"),
+        ("GLP", "/definitely/missing", "GLP GGUF not readable"),
+        ("GLP_ALPHA", "0", "GLP_ALPHA requires GLP"),
         ("KV_GRAFT", "bank.gguf", "does not support KV_GRAFT"),
         ("VISION_MODE", "auto", "VISION_MODE must be on or off"),
         ("VISION_MODE", "", "VISION_MODE must be on or off"),
@@ -309,7 +346,20 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         .assert()
         .code(3)
         .stderr(predicate::str::contains("fifo-serial requires --max-slots 1"));
-    for option in ["--glp", "--kv-graft", "--kv-persist"] {
+    launcher()
+        .arg("--glp")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("--glp requires a path"));
+    launcher()
+        .env("GLP", "auto")
+        .arg("--glp")
+        .arg(&paths[1])
+        .arg("--glp-alpha=")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("--glp-alpha requires a dose"));
+    for option in ["--kv-graft", "--kv-persist"] {
         launcher()
             .arg(option)
             .assert()
@@ -362,6 +412,42 @@ fn serve_refuses_unqualified_deepseek41_width_before_model_load() {
         .stderr(predicate::str::contains(
             "deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4",
         ));
+}
+
+#[test]
+#[ignore = "requires MODEL and a matching local 1017 GLP vector in GLP"]
+fn info_glp_binds_dose_and_identity_without_metal() {
+    let state = tempfile::tempdir().unwrap();
+    let model = std::env::var_os("MODEL").unwrap();
+    let glp = std::env::var_os("GLP").unwrap();
+    let inspect = |alpha: &str| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_DEEPSEEK41_VISION")
+            .env_remove("HF2Q_DEEPSEEK41_SPECULATION")
+            .arg("--state-root")
+            .arg(state.path())
+            .args(["info", "--model"])
+            .arg(&model)
+            .args(["--ctx", "128", "--scheduler", "fifo-serial", "--glp"])
+            .arg(&glp)
+            .args(["--glp-alpha", alpha]);
+        cmd
+    };
+    let identity = |alpha: &str| {
+        let result = inspect(alpha).assert().success();
+        let report = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        assert!(report.contains("Metal not initialized"), "{report}");
+        let line = report.lines().find(|s| s.starts_with("GLP: hook=")).unwrap();
+        assert!(line.contains(&format!(" alpha={alpha} layers=[")), "{line}");
+        let digest = line.split_once("cache_identity=").unwrap().1.split_whitespace().next().unwrap();
+        hex::decode(digest).unwrap()
+    };
+    assert_ne!(identity("0"), identity("1"));
+    inspect("NaN")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Serve support: rejected"));
 }
 
 #[test]
