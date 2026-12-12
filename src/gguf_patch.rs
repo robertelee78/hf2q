@@ -6,6 +6,8 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -153,17 +155,28 @@ pub fn patch_chat_template_from_arch(opts: GgufPatchOptions) -> Result<PatchOutc
     });
 
     let output = resolve_output_path(&opts)?;
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create output directory {}", parent.display()))?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create output directory {}", parent.display()))?;
+    let mut builder = tempfile::Builder::new();
+    let permissions = match fs::metadata(&output) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            builder.permissions(fs::Permissions::from_mode(0o666));
+            None
         }
-    }
-
-    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        Err(e) => return Err(e).context("read GGUF destination permissions"),
+    };
+    let mut tmp = builder.tempfile_in(parent)?;
     write_patched_gguf(&reader_view, tmp.as_file_mut(), &parsed)
         .with_context(|| format!("write patched GGUF {}", output.display()))?;
+    if let Some(permissions) = permissions {
+        tmp.as_file().set_permissions(permissions)?;
+    }
     tmp.persist(&output)
         .with_context(|| format!("publish patched GGUF {}", output.display()))?;
 
@@ -243,6 +256,8 @@ fn parse_gguf(reader: &GgufFile) -> Result<ParsedGguf> {
     let directory_start = r.stream_position()?;
     for _ in 0..tensor_count {
         let name = read_gguf_string(&mut r)?;
+        // The unsplit reader defers ordinary payload bounds checks until access.
+        reader.tensor_source(&name)?;
         let n_dims = read_u32(&mut r)? as usize;
         if n_dims > 8 {
             bail!("tensor '{name}' has {n_dims} dimensions; max supported is 8");
@@ -662,6 +677,8 @@ mod tests {
         let mut payload = vec![0x42; 1152];
         payload[1089..].fill(0xab);
         write_minimal_gguf(&input, &metadata, &[tensor], 64, std::slice::from_ref(&payload))?;
+        #[cfg(unix)]
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o644))?;
         let outcome = patch_chat_template_from_arch(GgufPatchOptions {
             input: input.clone(),
             output: None,
@@ -669,9 +686,43 @@ mod tests {
             dry_run: false,
         })?;
         assert!(matches!(outcome, PatchOutcome::Patched { .. }));
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&input)?.permissions().mode() & 0o777, 0o644);
         let patched = GgufFile::open(&input)?;
         assert_eq!(patched.tensor_info("weight").unwrap().ggml_type, mlx_native::GgmlType::MXFP8);
         assert_eq!(raw_tensor_bytes(&input)?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_patch_truncated_f32_never_replaces_destination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let input = tmp.path().join("truncated.gguf");
+        let output = tmp.path().join("existing.gguf");
+        let arch = MetadataKv {
+            key: KEY_ARCH.into(),
+            value: MetadataValue::String("qwen35moe".into()),
+        };
+        let tensor = TensorInfoRaw {
+            name: "weight".into(),
+            dims: vec![4],
+            ggml_type: GGML_TYPE_F32,
+            offset: 0,
+        };
+        write_minimal_gguf(&input, &[arch], &[tensor], 32, &[vec![0; 15]])?;
+        let original = fs::read(&input)?;
+        fs::write(&output, b"preserve")?;
+        for in_place in [false, true] {
+            let result = patch_chat_template_from_arch(GgufPatchOptions {
+                input: input.clone(),
+                output: (!in_place).then(|| output.clone()),
+                in_place,
+                dry_run: false,
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&input)?, original);
+            assert_eq!(fs::read(&output)?, b"preserve");
+        }
         Ok(())
     }
 
