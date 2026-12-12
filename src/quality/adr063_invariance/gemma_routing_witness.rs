@@ -133,7 +133,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// both witness ops and all four selection shaders are byte-identical.
 /// Additive retained shard descriptors do not change this witness protocol;
 /// model, memory and serving qualification still require the exact new pin.
-pub const WITNESS_NATIVE_VERSION: &str = "0.27.2";
+/// Re-reviewed 0.27.2 -> 0.28.0 (`8b97a89` -> `0692477`): both witness
+/// ops and all four selection shaders are byte-identical. IQ expert kernels
+/// and changed native enum discriminants do not qualify other model paths.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.0";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

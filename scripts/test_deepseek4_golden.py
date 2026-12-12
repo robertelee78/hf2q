@@ -123,6 +123,27 @@ class ConsumerEdges(unittest.TestCase):
         save(root, report)
         return golden.validate_report(root, corpus, SHA, "prompt128", report["route"], runs, {SHA})
 
+    def test_old_native_report_only_replays_against_its_original_build(self):
+        root = self.root / "capture"
+        report, corpus = fixture(root)
+        old = golden.B1_NATIVE
+        report["native_version"] = old[0]
+        with self.assertRaisesRegex(golden.Refusal, "inputs/native"):
+            self.consume(root, report, corpus)
+        replay = golden.validate_report(root, corpus, SHA, "prompt128", "one_shot", 1, {SHA},
+                                        native_version=old[0])
+        self.assertEqual(replay["runs"][0]["payload"], report["runs"][0]["payload"])
+        proof = {"schema": golden.BUILD_SCHEMA, "source": "a" * 40, "binary_sha256": SHA,
+                 "native_version": old[0], "native_checksum": old[1],
+                 "build": {"profile": "release", "target": "aarch64-apple-darwin", "features": ["default"],
+                           "rustc": "rustc", "cargo": "cargo", "metal": "metal"},
+                 "metallibs": [{"path": "/default.metallib", "sha256": SHA}]}
+        with self.assertRaisesRegex(golden.Refusal, "wrong native dependency"):
+            golden.validate_build(proof, SHA, proof["source"])
+        proof["native_checksum"] = golden.NATIVE_CHECKSUM
+        with self.assertRaisesRegex(golden.Refusal, "wrong native dependency"):
+            golden.validate_build(proof, SHA, proof["source"], native=old)
+
     def test_actual_raw_mutation_is_not_hidden_by_reported_hash(self):
         root = self.root / "capture"
         report, corpus = fixture(root)

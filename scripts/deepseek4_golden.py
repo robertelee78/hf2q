@@ -27,8 +27,12 @@ import time
 MODEL_SHA = "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147"
 MODEL_BYTES = 107431343264
 AGENTIC_SHA = "daaada048f48d613f7e98181eae6c3849253147fed0181c3831a4cfba3de9a86"
-NATIVE_VERSION = "0.27.2"
-NATIVE_CHECKSUM = "1fbdcdfaa713fe5d96d74bb58762a012c461843c2ec94dac75b95d0c0eb904c4"
+NATIVE_VERSION = "0.28.0"
+NATIVE_CHECKSUM = "1df03eda4577fdb6bd0d32dc86479813e67722a3195ffef2407e9662db4ff2a7"
+CURRENT_NATIVE = (NATIVE_VERSION, NATIVE_CHECKSUM)
+# Offline replay must still verify B1's original raw captures. Live launches
+# and recovery use only the current pin; a window never mixes native builds.
+B1_NATIVE = ("0.27.2", "1fbdcdfaa713fe5d96d74bb58762a012c461843c2ec94dac75b95d0c0eb904c4")
 LENGTHS = {"agentic": 6684, "prompt128": 128, "prompt2048": 2048, "prompt9000": 9000}
 ROUTES = ("serial", "one_shot", "sequential", "cooperative2", "cooperative4", "joint4", "mixed", "diagnostic")
 INVENTORY = tuple((corpus, route) for corpus in LENGTHS for route in ROUTES)
@@ -509,13 +513,13 @@ def validate_pipelines(identities, metallib_hashes):
     require(labels == sorted(set(labels)), "duplicate/unsorted actual cached pipeline identities")
 
 
-def validate_report(root, corpus_value, corpus_sha, corpus_id, route, runs, metallib_hashes):
+def validate_report(root, corpus_value, corpus_sha, corpus_id, route, runs, metallib_hashes, *, native_version=NATIVE_VERSION):
     root = physical(root, directory=True)
     report = load_json(root / "report.json")
     keys(report, ("schema", "corpus_id", "route", "mode", "corpus_sha256", "native_version", "resolved_routes", "runs", "medians_ms"), "report")
     require(report["schema"] == REPORT_SCHEMA and report["corpus_id"] == corpus_id and report["route"] == route
             and report["mode"] == ("diagnostic" if route == "diagnostic" else "production"), "wrong report route/corpus/mode")
-    require(report["corpus_sha256"] == corpus_sha and report["native_version"] == NATIVE_VERSION, "changed report inputs/native")
+    require(report["corpus_sha256"] == corpus_sha and report["native_version"] == native_version, "changed report inputs/native")
     resolved = report["resolved_routes"]
     keys(resolved, RESOLVED_FIELDS, "resolved routes")
     validate_pipelines(resolved["pipeline_identities"], metallib_hashes)
@@ -570,11 +574,11 @@ def validate_file_identity(value):
         integer(value[key], high=2**64 - 1)
 
 
-def validate_build(proof, binary_sha, source):
+def validate_build(proof, binary_sha, source, *, native=CURRENT_NATIVE):
     keys(proof, ("schema", "binary_sha256", "source", "native_version", "native_checksum", "build", "metallibs"), "build proof")
     require(proof["schema"] == BUILD_SCHEMA and proof["binary_sha256"] == digest(binary_sha)
             and proof["source"] == source and re.fullmatch(r"[0-9a-f]{40}", source), "binary/source proof mismatch")
-    require(proof["native_version"] == NATIVE_VERSION and proof["native_checksum"] == NATIVE_CHECKSUM, "wrong native dependency")
+    require((proof["native_version"], proof["native_checksum"]) == native, "wrong native dependency")
     build = proof["build"]
     keys(build, ("profile", "target", "features", "rustc", "cargo", "metal"), "build identity")
     for key in ("profile", "target", "rustc", "cargo", "metal"):
@@ -783,7 +787,8 @@ def validate_window(root):
     envelope = manifest["envelope"]
     keys(envelope, ("host", "native_version", "native_checksum", "model", "corpus_sha256",
                     "binaries", "reservation_session", "receipts", "started_unix_ns", "finished_unix_ns"), "envelope")
-    require(envelope["native_version"] == NATIVE_VERSION and envelope["native_checksum"] == NATIVE_CHECKSUM, "wrong window native")
+    native = (envelope["native_version"], envelope["native_checksum"])
+    require(native in (CURRENT_NATIVE, B1_NATIVE), "wrong window native")
     host = envelope["host"]
     keys(host, ("host_uuid", "machine", "macos", "kernel", "hardware", "metal_devices"), "host identity")
     require(host["machine"] == "arm64" and type(host["metal_devices"]) is list and host["metal_devices"], "incomplete host identity")
@@ -808,7 +813,7 @@ def validate_window(root):
     for binary in binaries.values():
         keys(binary, ("sha256", "file_identity", "build", "dynamic_dependencies"), "binary identity")
         validate_file_identity(binary["file_identity"])
-        validate_build(binary["build"], digest(binary["sha256"]), binary["build"].get("source"))
+        validate_build(binary["build"], digest(binary["sha256"]), binary["build"].get("source"), native=native)
         require(text(binary["dynamic_dependencies"]).strip(), "missing runtime dependency identities")
     if kind == "invariance":
         require(build_numerical_identity(binaries["baseline"]["build"])
@@ -865,7 +870,8 @@ def validate_window(root):
         require(sha_file(report_path) == digest(entry["report_sha256"]), "changed invocation report receipt")
         require(sha_file(relative(root, entry["log"])) == digest(entry["log_sha256"]), "changed process log receipt")
         report = validate_report(root / expected_dir, corpus[corpus_id], corpus_sha, corpus_id, route, runs,
-                                 {item["sha256"] for item in binaries[expected_binary]["build"]["metallibs"]})
+                                 {item["sha256"] for item in binaries[expected_binary]["build"]["metallibs"]},
+                                 native_version=envelope["native_version"])
         reports.append(report)
         expected_files.add(entry["log"])
         expected_files.add(f"{expected_dir}/report.json")
