@@ -4139,8 +4139,8 @@ fn load_and_spawn_on_route(
         if arch == "deepseek41" {
             deepseek41_slots(config.engine_mode)?;
             anyhow::ensure!(
-                config.glp_reference.is_none() && config.glp_alpha.is_none() && config.kv_graft_path.is_none(),
-                "deepseek41 does not yet support GLP or KV grafts"
+                config.kv_graft_path.is_none(),
+                "deepseek41 does not yet support KV grafts"
             );
         }
         let resolved = operator_settings::resolve_context_for_gguf(&gguf, config.requested_context)
@@ -4673,8 +4673,8 @@ pub fn cmd_serve(
             args.mmproj.take().as_deref(),
         )?;
         anyhow::ensure!(
-            args.glp.is_none() && args.glp_alpha.is_none() && args.kv_graft.is_none(),
-            "deepseek41 does not yet support GLP or KV grafts"
+            args.kv_graft.is_none(),
+            "deepseek41 does not yet support KV grafts"
         );
         deepseek41_slots(engine_mode)?;
     }

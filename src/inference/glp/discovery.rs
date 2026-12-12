@@ -32,9 +32,10 @@ pub struct ResolvedGlp {
 /// passes that single-site family set at bind, so a writer-site
 /// (`ffn_out_pre_residual`) vector is refused by name on gemma4 even though
 /// the architecture itself is servable with `--glp`.
-pub const GLP_SERVING_ARCHITECTURES: &[&str] = &["qwen35", "qwen35moe", "deepseek4", "gemma4"];
+pub const GLP_SERVING_ARCHITECTURES: &[&str] =
+    &["qwen35", "qwen35moe", "deepseek4", "gemma4", "deepseek41"];
 
-type LoadResolutionKey = (PathBuf, PathBuf);
+type LoadResolutionKey = (PathBuf, PathBuf, bool);
 
 fn load_resolutions(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<LoadResolutionKey, PathBuf>> {
@@ -98,13 +99,19 @@ pub fn resolve_glp_for_load(
             model_path: model_path.to_path_buf(),
         });
     }
-    resolve_cached(reference, model_path).map_err(GlpLoadError::Unusable)
+    let split = architecture == "deepseek41";
+    if split && reference == Path::new("auto") {
+        return Err(GlpLoadError::Unusable(anyhow::anyhow!(
+            "DeepSeek-V4.1 GLP requires an explicit file or Hub reference; auto is unsupported"
+        )));
+    }
+    resolve_cached(reference, model_path, split).map_err(GlpLoadError::Unusable)
 }
 
-fn resolve_cached(reference: &Path, model_path: &Path) -> Result<PathBuf> {
+fn resolve_cached(reference: &Path, model_path: &Path, split: bool) -> Result<PathBuf> {
     let model_key = std::fs::canonicalize(model_path)
         .with_context(|| format!("canonicalize model {} for GLP", model_path.display()))?;
-    let key = (reference.to_path_buf(), model_key);
+    let key = (reference.to_path_buf(), model_key, split);
     if let Some(path) = load_resolutions()
         .lock()
         .map_err(|_| anyhow::anyhow!("GLP resolution cache poisoned"))?
@@ -114,9 +121,15 @@ fn resolve_cached(reference: &Path, model_path: &Path) -> Result<PathBuf> {
     {
         return Ok(path);
     }
-    let resolved = resolve_glp(reference, model_path, &ProgressReporter::new())
-        .with_context(|| format!("resolve GLP modifier {}", reference.display()))?
-        .path;
+    // Flash binds the envelope to the entire retained set in the family
+    // loader. The legacy single-file reader cannot authenticate that set.
+    let resolved = if split {
+        resolve_with(reference, model_path, &mut LiveHub { api: None })
+    } else {
+        resolve_glp(reference, model_path, &ProgressReporter::new())
+    }
+    .with_context(|| format!("resolve GLP modifier {}", reference.display()))?
+    .path;
     load_resolutions()
         .lock()
         .map_err(|_| anyhow::anyhow!("GLP resolution cache poisoned"))?

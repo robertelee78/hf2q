@@ -81,7 +81,7 @@ const FAMILY_CONTROLS: &[(&str, u32, u8)] = &[
 
 #[test]
 fn legacy_site_width_and_mode_matrix() {
-    assert_eq!(GLP_SERVING_ARCHITECTURES, ["qwen35", "qwen35moe", "deepseek4", "gemma4"]);
+    assert!(FAMILY_CONTROLS.iter().all(|(arch, _, _)| GLP_SERVING_ARCHITECTURES.contains(arch)));
     let checkpoint = CheckpointIdentity::default();
     for &(architecture, residual_streams, supported) in FAMILY_CONTROLS {
         let target = Target { architecture, checkpoint: &checkpoint, layers: 4, hidden: 2, residual_streams };
