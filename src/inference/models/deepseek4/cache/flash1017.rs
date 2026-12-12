@@ -5,6 +5,7 @@
 pub mod arena;
 pub mod identity;
 mod image;
+pub mod prefix;
 pub mod storage;
 
 use std::sync::{Arc, Weak};
@@ -60,7 +61,6 @@ pub struct Cache {
 pub struct Snapshot {
     key: Arc<()>,
     overwrite: Vec<u8>,
-    history: EngramHashState,
     progress: Progress,
     position: usize,
 }
@@ -193,18 +193,25 @@ impl Cache {
             key,
             overwrite,
             position,
-            history: self.history.clone(),
             progress: self.progress,
         })
     }
 
-    pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
+    fn anchor_index(&self, anchor: &Snapshot) -> Result<usize> {
         let key = Arc::downgrade(&anchor.key);
-        let index = self
-            .anchors
+        self.anchors
             .iter()
             .position(|w| w.ptr_eq(&key))
-            .context("foreign or superseded V4.1 snapshot")?;
+            .context("foreign or superseded V4.1 snapshot")
+    }
+
+    fn restore_history(&mut self) -> Result<()> {
+        self.history = hash_config(&self.config)?.restore_sequence(&self.tokens, &self.images)?;
+        Ok(())
+    }
+
+    pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
+        let index = self.anchor_index(anchor)?;
         self.poisoned = true;
         let mut bytes = anchor.overwrite.as_slice();
         self.storage
@@ -216,7 +223,7 @@ impl Cache {
             })?;
         self.tokens.truncate(anchor.position);
         self.images.truncate(anchor.position);
-        self.history = anchor.history.clone();
+        self.restore_history()?;
         self.progress = anchor.progress;
         self.anchors.truncate(index + 1);
         self.poisoned = false;
