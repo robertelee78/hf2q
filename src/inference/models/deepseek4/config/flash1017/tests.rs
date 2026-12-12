@@ -13,6 +13,44 @@ use crate::inference::models::deepseek4::{
 };
 use crate::quantize::ggml_quants::GgmlType;
 
+// Production cache geometry with a small, many-to-one token map. Build it
+// through the regular metadata parser so layer ownership is not hand-wired.
+pub(crate) fn cache_config() -> Deepseek4Config {
+    let mut kv = fixture();
+    let mut ratios = vec![0; 43];
+    ratios[2..20].fill(2);
+    ratios[20..40].fill(1);
+    for (suffix, value) in [
+        ("block_count", M::U32(40)),
+        ("embedding_length", M::U32(5120)),
+        ("context_length", M::U32(1 << 20)),
+        ("swiglu_clamp_exp", M::ArrayF32(vec![10.0; 40])),
+        ("swiglu_clamp_shexp", M::ArrayF32(vec![10.0; 40])),
+        ("attention.key_length", M::U32(512)),
+        ("attention.value_length", M::U32(512)),
+        ("attention.indexer.head_count", M::U32(32)),
+        ("attention.indexer.key_length", M::U32(128)),
+        ("attention.indexer.top_k", M::U32(512)),
+        ("attention.compress_ratios", M::ArrayU32(ratios)),
+        ("attention.kv_source_layers", M::ArrayU32(vec![2, 8, 14, 20])),
+        ("attention.indexer.source_layers", M::ArrayU32(vec![2, 8, 14, 20, 24, 28, 32, 36])),
+        ("attention.indexer.candidate_source_layer", M::U32(20)),
+        ("attention.indexer.candidate_block_size", M::U32(8)),
+        ("attention.indexer.candidate_top_k_blocks", M::U32(2048)),
+        ("ple.layers", M::ArrayU32(vec![1, 14])),
+        ("ple.ngram_size", M::U32(4)),
+        ("ple.layer_multipliers", M::ArrayU64(vec![1, 3, 5, 7, 9, 11, 13, 15])),
+        ("ple.head_offsets", M::ArrayU64(vec![0, 5, 10, 15, 20, 25])),
+        ("ple.head_vocab_sizes", M::ArrayU64(vec![5; 6])),
+    ] {
+        let key = format!("deepseek41.{suffix}");
+        kv.retain(|(k, _)| *k != key);
+        kv.push((key, value));
+    }
+    let (_dir, gguf) = open_fixture(&kv);
+    Deepseek4Model::load_config_only(&gguf).unwrap()
+}
+
 // B3's eight-layer schedule with a reduced matrix width for real GGUF I/O.
 fn fixture() -> Vec<(String, M)> {
     let mut cfg = tiny_config();
