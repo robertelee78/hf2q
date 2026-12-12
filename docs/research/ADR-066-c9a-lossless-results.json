@@ -1,0 +1,479 @@
+{
+  "audit": {
+    "files": 84,
+    "inventory_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+    "output_tensors": 1419,
+    "proof": {
+      "dense": {
+        "classes": {
+          "drafter.attention:F8_E4M3+F8_E8M0->BF16": {
+            "output_bytes": 759693312,
+            "output_tensors": 15,
+            "source_bytes": 380217600,
+            "source_tensors": 30,
+            "values": 379846656
+          },
+          "drafter.confidence:BF16->F32": {
+            "output_bytes": 21504,
+            "output_tensors": 1,
+            "source_bytes": 10752,
+            "source_tensors": 1,
+            "values": 5376
+          },
+          "drafter.hyperconnection:F32->F32": {
+            "output_bytes": 11797128,
+            "output_tensors": 18,
+            "source_bytes": 11797128,
+            "source_tensors": 18,
+            "values": 2949282
+          },
+          "drafter.main_projection:F8_E4M3+F8_E8M0->BF16": {
+            "output_bytes": 157286400,
+            "output_tensors": 1,
+            "source_bytes": 78720000,
+            "source_tensors": 2,
+            "values": 78643200
+          },
+          "drafter.markov_embedding:BF16->BF16": {
+            "output_bytes": 66191360,
+            "output_tensors": 1,
+            "source_bytes": 66191360,
+            "source_tensors": 1,
+            "values": 33095680
+          },
+          "drafter.markov_head:BF16->BF16": {
+            "output_bytes": 66191360,
+            "output_tensors": 1,
+            "source_bytes": 66191360,
+            "source_tensors": 1,
+            "values": 33095680
+          },
+          "drafter.norm:BF16->F32": {
+            "output_bytes": 185344,
+            "output_tensors": 14,
+            "source_bytes": 92672,
+            "source_tensors": 14,
+            "values": 46336
+          },
+          "drafter.router:BF16->F32": {
+            "output_bytes": 7864320,
+            "output_tensors": 3,
+            "source_bytes": 3932160,
+            "source_tensors": 3,
+            "values": 1966080
+          },
+          "drafter.routing_bias:F32->F32": {
+            "output_bytes": 1536,
+            "output_tensors": 3,
+            "source_bytes": 1536,
+            "source_tensors": 3,
+            "values": 384
+          },
+          "drafter.shared_expert:F8_E4M3+F8_E8M0->BF16": {
+            "output_bytes": 212336640,
+            "output_tensors": 9,
+            "source_bytes": 106272000,
+            "source_tensors": 18,
+            "values": 106168320
+          },
+          "drafter.sinks:F32->F32": {
+            "output_bytes": 768,
+            "output_tensors": 3,
+            "source_bytes": 768,
+            "source_tensors": 3,
+            "values": 192
+          },
+          "projector.aligner:BF16->BF16": {
+            "output_bytes": 146800640,
+            "output_tensors": 2,
+            "source_bytes": 146800640,
+            "source_tensors": 2,
+            "values": 73400320
+          },
+          "projector.aligner:BF16->F32": {
+            "output_bytes": 40960,
+            "output_tensors": 2,
+            "source_bytes": 20480,
+            "source_tensors": 2,
+            "values": 10240
+          },
+          "projector.attention:BF16->BF16": {
+            "output_bytes": 268435456,
+            "output_tensors": 64,
+            "source_bytes": 268435456,
+            "source_tensors": 64,
+            "values": 134217728
+          },
+          "projector.attention:BF16->F32": {
+            "output_bytes": 524288,
+            "output_tensors": 64,
+            "source_bytes": 262144,
+            "source_tensors": 64,
+            "values": 131072
+          },
+          "projector.ffn_down:BF16->BF16": {
+            "output_bytes": 184549376,
+            "output_tensors": 32,
+            "source_bytes": 184549376,
+            "source_tensors": 32,
+            "values": 92274688
+          },
+          "projector.norm:BF16->F32": {
+            "output_bytes": 266240,
+            "output_tensors": 65,
+            "source_bytes": 133120,
+            "source_tensors": 65,
+            "values": 66560
+          },
+          "projector.patch_bias:BF16->F32": {
+            "output_bytes": 4096,
+            "output_tensors": 1,
+            "source_bytes": 2048,
+            "source_tensors": 1,
+            "values": 1024
+          },
+          "projector.patch_reshape:BF16->F32": {
+            "output_bytes": 2408448,
+            "output_tensors": 1,
+            "source_bytes": 1204224,
+            "source_tensors": 1,
+            "values": 602112
+          },
+          "projector.sentinel:BF16->F32": {
+            "output_bytes": 61440,
+            "output_tensors": 3,
+            "source_bytes": 30720,
+            "source_tensors": 3,
+            "values": 15360
+          },
+          "projector.swiglu_split:BF16->BF16": {
+            "output_bytes": 369098752,
+            "output_tensors": 64,
+            "source_bytes": 369098752,
+            "source_tensors": 32,
+            "values": 184549376
+          },
+          "text.attention:F8_E4M3+F8_E8M0->F32": {
+            "output_bytes": 20258488320,
+            "output_tensors": 200,
+            "source_bytes": 5069568000,
+            "source_tensors": 400,
+            "values": 5064622080
+          },
+          "text.compressor:BF16->BF16": {
+            "output_bytes": 36700160,
+            "output_tensors": 7,
+            "source_bytes": 36700160,
+            "source_tensors": 7,
+            "values": 18350080
+          },
+          "text.compressor:BF16->F32": {
+            "output_bytes": 8192,
+            "output_tensors": 4,
+            "source_bytes": 4096,
+            "source_tensors": 4,
+            "values": 2048
+          },
+          "text.embedding:BF16->BF16": {
+            "output_bytes": 1323827200,
+            "output_tensors": 1,
+            "source_bytes": 1323827200,
+            "source_tensors": 1,
+            "values": 661913600
+          },
+          "text.engram_gate:BF16+BF16->F32": {
+            "output_bytes": 163840,
+            "output_tensors": 2,
+            "source_bytes": 163840,
+            "source_tensors": 4,
+            "values": 40960
+          },
+          "text.engram_projection:F8_E4M3+F8_E8M0->F32": {
+            "output_bytes": 1258291200,
+            "output_tensors": 2,
+            "source_bytes": 314880000,
+            "source_tensors": 4,
+            "values": 314572800
+          },
+          "text.head:BF16->BF16": {
+            "output_bytes": 1323827200,
+            "output_tensors": 1,
+            "source_bytes": 1323827200,
+            "source_tensors": 1,
+            "values": 661913600
+          },
+          "text.hyperconnection:F32->F32": {
+            "output_bytes": 157295040,
+            "output_tensors": 240,
+            "source_bytes": 157295040,
+            "source_tensors": 240,
+            "values": 39323760
+          },
+          "text.indexer:BF16->BF16": {
+            "output_bytes": 3145728,
+            "output_tensors": 12,
+            "source_bytes": 3145728,
+            "source_tensors": 12,
+            "values": 1572864
+          },
+          "text.indexer:BF16->F32": {
+            "output_bytes": 2048,
+            "output_tensors": 4,
+            "source_bytes": 1024,
+            "source_tensors": 4,
+            "values": 512
+          },
+          "text.indexer:F8_E4M3+F8_E8M0->F32": {
+            "output_bytes": 167772160,
+            "output_tensors": 8,
+            "source_bytes": 41984000,
+            "source_tensors": 16,
+            "values": 41943040
+          },
+          "text.norm:BF16->F32": {
+            "output_bytes": 1945600,
+            "output_tensors": 161,
+            "source_bytes": 972800,
+            "source_tensors": 161,
+            "values": 486400
+          },
+          "text.router:BF16->BF16": {
+            "output_bytes": 157286400,
+            "output_tensors": 40,
+            "source_bytes": 157286400,
+            "source_tensors": 40,
+            "values": 78643200
+          },
+          "text.routing_bias:F32->F32": {
+            "output_bytes": 61440,
+            "output_tensors": 40,
+            "source_bytes": 61440,
+            "source_tensors": 40,
+            "values": 15360
+          },
+          "text.shared_expert:F8_E4M3+F8_E8M0->F32": {
+            "output_bytes": 5662310400,
+            "output_tensors": 120,
+            "source_bytes": 1416960000,
+            "source_tensors": 240,
+            "values": 1415577600
+          },
+          "text.sinks:F32->F32": {
+            "output_bytes": 10240,
+            "output_tensors": 40,
+            "source_bytes": 10240,
+            "source_tensors": 40,
+            "values": 2560
+          },
+          "text.vision_routing_bias:F32->F32": {
+            "output_bytes": 61440,
+            "output_tensors": 40,
+            "source_bytes": 61440,
+            "source_tensors": 40,
+            "values": 15360
+          }
+        },
+        "comparison": "exact finite F32 bits after independent decoding; Engram gate is F32 q*k",
+        "excluded": [
+          {
+            "bytes": 512,
+            "name": "mtp.0.ffn.gate.bias_vl",
+            "reason": "bit-identical to mtp.0.ffn.gate.bias in text-only DSpark"
+          },
+          {
+            "bytes": 512,
+            "name": "mtp.1.ffn.gate.bias_vl",
+            "reason": "bit-identical to mtp.1.ffn.gate.bias in text-only DSpark"
+          },
+          {
+            "bytes": 512,
+            "name": "mtp.2.ffn.gate.bias_vl",
+            "reason": "bit-identical to mtp.2.ffn.gate.bias in text-only DSpark"
+          }
+        ],
+        "output_bytes": 32604955976,
+        "output_tensors": 1289,
+        "source_bytes": 11530714440,
+        "source_tensors": 1617,
+        "values": 9420081490
+      },
+      "packed": {
+        "classes": {
+          "drafter_MXFP4": {
+            "codes_checked": 13589544960,
+            "decoded_values_checked": 13589544960,
+            "output_bytes": 7219445760,
+            "output_tensors": 9,
+            "scales_checked": 424673280,
+            "source_bytes": 7219445760,
+            "source_tensors": 2304
+          },
+          "text_MXFP4": {
+            "codes_checked": 543581798400,
+            "decoded_values_checked": 543581798400,
+            "output_bytes": 288777830400,
+            "output_tensors": 120,
+            "scales_checked": 16986931200,
+            "source_bytes": 288777830400,
+            "source_tensors": 92160
+          },
+          "text_MXFP8": {
+            "codes_checked": 196613849600,
+            "decoded_values_checked": 196613849600,
+            "output_bytes": 202758032400,
+            "output_tensors": 1,
+            "scales_checked": 6144182800,
+            "source_bytes": 202758032400,
+            "source_tensors": 4
+          }
+        },
+        "codebooks": {
+          "MXFP4": {
+            "code_scale_pairs": 4080,
+            "decoded_f64le_sha256": "f15a4360c169cbab55389803a825a488ff2cd786fac85f17bd94e06d63e92fe6",
+            "finite_codes": 16,
+            "valid_scales": 255
+          },
+          "MXFP8": {
+            "code_scale_pairs": 64770,
+            "decoded_f64le_sha256": "8ae66dae844a07129d837e30e64dc98d31c97b6ca91e0ed9326612a15c29d9f2",
+            "finite_codes": 254,
+            "valid_scales": 255
+          }
+        },
+        "decoded_values_checked": 753785192960,
+        "method": "exact logical codes and E8M0 scales plus exhaustive decoded pair equivalence",
+        "output_bytes": 498755308560,
+        "output_tensors": 130,
+        "source_bytes": 498755308560,
+        "source_tensors": 94468
+      }
+    },
+    "publication": {
+      "bytes": 531431405340,
+      "conversion_receipt_present": false,
+      "descriptor_sha256": "36ea9e9b368834e4d0b29ccf6fee849b6780d0a3c468612a17f56016d7dd5f15",
+      "generation": "102a2411-a917-462d-becb-11a2c7aa3815",
+      "members": [
+        {
+          "bytes": 3251,
+          "name": "manifest.hf2q.json",
+          "sha256": "65bedf0620ac9c2812e15c84af582bb4134b7f00d036f7b4717cadfaa16cb403"
+        },
+        {
+          "bytes": 5779072,
+          "name": "model-00001-of-00009.gguf",
+          "sha256": "9ef3e123d8e6cb01e78dd25ca539d6a575b4296b24f50665caf1d7addbcbe8a1"
+        },
+        {
+          "bytes": 48103520928,
+          "name": "model-00002-of-00009.gguf",
+          "sha256": "5c33359970b9acd489ee681c5f4850ff45d5f1875a47e37acee3dc61690b9478"
+        },
+        {
+          "bytes": 49886546048,
+          "name": "model-00003-of-00009.gguf",
+          "sha256": "74d755a41aa49876e167d85625fa1e5cd7bf143f730b029fa65676f08e844c87"
+        },
+        {
+          "bytes": 48275214400,
+          "name": "model-00004-of-00009.gguf",
+          "sha256": "5ab3bce97579d0765e34b5bbc25d108d1e65c269431dfd4818a8b01cb5e5eed0"
+        },
+        {
+          "bytes": 49732644192,
+          "name": "model-00005-of-00009.gguf",
+          "sha256": "f2eb4d37de8ee0fc5a9821b5efe8892c3ec34f9b3e0154d03d9188849a0738e0"
+        },
+        {
+          "bytes": 49752519488,
+          "name": "model-00006-of-00009.gguf",
+          "sha256": "8f8b593d89c435a8052301e1ca94ccf326e586684aaf9d4d66dc6873c09e5fa5"
+        },
+        {
+          "bytes": 49897225760,
+          "name": "model-00007-of-00009.gguf",
+          "sha256": "f5cdcadbdae551fdcb08396b21775931a97f284ed3e27398547e2923a4f0ce33"
+        },
+        {
+          "bytes": 23481423840,
+          "name": "model-00008-of-00009.gguf",
+          "sha256": "61bed04b25354fa7e112ffaa26bffece29bb225ff6e905af407b3bd2e1d39ead"
+        },
+        {
+          "bytes": 202758032608,
+          "name": "model-00009-of-00009.gguf",
+          "sha256": "c7abaaf0947b2c4e2db1e443278a7053b58765b575233a3b954f0d6544c65119"
+        },
+        {
+          "bytes": 972208064,
+          "name": "mmproj.gguf",
+          "sha256": "fe4d71d44140044cebc5c186bc0a48ebc2d8f33c46a3e33c556762a680e4b1f2"
+        },
+        {
+          "bytes": 8506279424,
+          "name": "dspark.gguf",
+          "sha256": "037cf6505175026d57a42266ce6157c45ba6c4e48a57969d53c41cb712fc727a"
+        },
+        {
+          "bytes": 1285823,
+          "name": "dspark.gguf.tensor-conversion.json",
+          "sha256": "739171249f7d20aeb047bc030791fe81e6c7eeab33e994cf1f23eb7860f62579"
+        },
+        {
+          "bytes": 60850,
+          "name": "dspark.source-receipt.json",
+          "sha256": "6f7652c810994fb58f6c88a12b174aef3b772dab49ba8f5d1e0e40528e4c9d28"
+        },
+        {
+          "bytes": 58661285,
+          "name": "conversion.tensor-receipt.json",
+          "sha256": "49fe363dd8209360b67710d8e6891232df922930d11524fadea3aea9892ff434"
+        }
+      ],
+      "profile": "deepseek41-mxfp4-lossless",
+      "source_verification": "offline B2 inventory: LFS SHA-256 and Git blob SHA-1",
+      "text_identity_sha256": "942dc3b67b5cb54db2db160a7ae2244d9472f90ec1a88ae1c529ed317835678b"
+    },
+    "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "schema": "hf2q.adr066.c9a.v1",
+    "source_bytes": 510311062017,
+    "source_tensors": 96085
+  },
+  "audit_command": "uv run --offline --no-project --python 3.13 --with numpy==2.5.5 python -B scripts/verify_adr066_lossless.py \"$SOURCE\" \"$DESCRIPTOR\"",
+  "audit_sha256": "1ef1910554470c2465b72493f705e2c5c8ab4c8e6d818527d336056d81755520",
+  "audit_source_sha256": {
+    "adr066_lossless_dense.py": "f05838e4447b8ce18ee462f82e87db00212b3a2d78af32ffb5481af70ff92627",
+    "adr066_lossless_packed.py": "2026e6c72bc7bbfe418cab0c30a1f8fea8c757904c6681c6c08ae63239041bd9",
+    "verify_adr066_lossless.py": "c412c328cdb09eb1bf7b1f83c46ccacb2b50f0e3e35d96f26a78ec727570d25c"
+  },
+  "conversion": {
+    "allocated_kib": 519042356,
+    "binary_sha256": "f769c2cc0f3446a573b6979408dd44a4c3b2c3f2cc962f3fec51a8bd86de7e49",
+    "build": "cargo +1.89.0 build --release --locked --bin hf2q",
+    "cargo": "cargo 1.89.0 (c24e10642 2025-06-23)",
+    "command": "HF2Q_UNSAFE_EXPERIMENTS=1 /usr/bin/time -l hf2q convert \"$SOURCE\" --quant deepseek41-mxfp4-lossless --no-clobber -o \"$DESCRIPTOR\"",
+    "elapsed_seconds": 1574.79,
+    "gguf_bytes": 531371393824,
+    "maximum_rss_bytes": 6342098944,
+    "metallib_sha256": "bbc0282b6ef1d609d64f67356ed75b76a67cc702acd63731aa71cfb1bb906c30",
+    "native_checksum": "22baaacb09b4e36878a566edce598db67ddaa4c77ce0f353794014b6a2ea7cf3",
+    "native_version": "0.28.1",
+    "peak_footprint_bytes": 6168810512,
+    "rustc": "rustc 1.89.0 (29483883e 2025-08-04)",
+    "source": "d09c88ee660727f580e09b66d503dfadf71a86cf",
+    "source_metadata_unchanged": true
+  },
+  "host": {
+    "build": "26B131",
+    "device": "Apple M5 Ultra",
+    "macos": "27.2.1",
+    "metal": "32023.922 (metalfe-32023.922.4)",
+    "physical_bytes": 549755813888,
+    "q1": "docs/research/ADR-066-q1-m5ultra-results.json",
+    "q1_sha256": "4ef24ba0335203313394769206a51bb49890ac03048ba4a0c9431da338d46500"
+  },
+  "schema": "hf2q.adr066.c9a.conversion.v1",
+  "scope": "Owned conversion and exact stored values only. Local source verified offline, no Hub conversion receipt, runtime or inference verdict."
+}
