@@ -212,7 +212,8 @@ fn capture() -> Result<()> {
     }
     let report = json!({"schema":"hf2q-deepseek4-golden-capture-v1","corpus_id":settings.corpus_id,
         "route":settings.route,"mode":settings.mode,"corpus_sha256":settings.corpus_sha256,
-        "native_version":"0.27.2","resolved_routes":resolved_routes,"runs":runs,"medians_ms":medians});
+        "native_version":env!("HF2Q_MLX_NATIVE_VERSION"),"resolved_routes":resolved_routes,
+        "runs":runs,"medians_ms":medians});
     fs::write(
         settings.output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,
