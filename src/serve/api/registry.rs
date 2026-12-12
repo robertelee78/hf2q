@@ -977,6 +977,52 @@ fn family_resync_markers(open_marker: &str) -> &'static [&'static str] {
     }
 }
 
+/// Only the parameter terminator ends a DSML value. In particular, source
+/// text (including JSON strings) may contain an entire calls closing tag.
+/// Keep just the framing state here; the native parser validates the body.
+#[derive(Debug, Clone, Copy)]
+enum DsmlPhase {
+    BetweenParameters,
+    ParameterName,
+    ParameterValue,
+}
+
+impl DsmlPhase {
+    /// Return the byte position of the outer close, or the end of the last
+    /// consumed delimiter if the next one may span fragments.
+    fn scan(&mut self, encoding: DeepseekEncoding, text: &str) -> (usize, bool) {
+        let tags = encoding.tags();
+        let mut cursor = 0;
+        loop {
+            let rest = &text[cursor..];
+            let (marker, next) = match self {
+                Self::BetweenParameters => {
+                    let Some((offset, _)) = rest.match_indices('<').find(|(offset, _)| {
+                        let tail = &rest[*offset..];
+                        tail.starts_with(tags.calls_close) || tail.starts_with(tags.parameter_prefix)
+                    }) else {
+                        return (cursor, false);
+                    };
+                    cursor += offset;
+                    if rest[offset..].starts_with(tags.calls_close) {
+                        return (cursor, true);
+                    }
+                    cursor += tags.parameter_prefix.len();
+                    *self = Self::ParameterName;
+                    continue;
+                }
+                Self::ParameterName => ("\" string=\"", Self::ParameterValue),
+                Self::ParameterValue => (tags.parameter_close, Self::BetweenParameters),
+            };
+            let Some(offset) = rest.find(marker) else {
+                return (cursor, false);
+            };
+            cursor += offset + marker.len();
+            *self = next;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolCallSplitter {
     open_marker: &'static str,
@@ -987,6 +1033,7 @@ pub struct ToolCallSplitter {
     /// construction.
     in_call_resync: &'static [&'static str],
     in_tool_call: bool,
+    dsml: Option<(DeepseekEncoding, DsmlPhase)>,
     /// Sliding tail of decoded text — long enough to see either marker span
     /// across token boundaries. See `ReasoningSplitter::tail_buf` for the
     /// identical mechanism. iter-219c: tail_cap now must accommodate the
@@ -1010,11 +1057,17 @@ impl ToolCallSplitter {
         for m in in_call_resync {
             cap = cap.max(m.len());
         }
+        let dsml = reg.deepseek_encoding().map(|encoding| {
+            let tags = encoding.tags();
+            cap = cap.max(tags.parameter_prefix.len()).max(tags.parameter_close.len());
+            (encoding, DsmlPhase::BetweenParameters)
+        });
         Some(Self {
             open_marker: open,
             close_marker: close,
             in_call_resync,
             in_tool_call: false,
+            dsml,
             tail_buf: String::with_capacity(cap * 2),
             tail_cap: cap,
         })
@@ -1067,7 +1120,13 @@ impl ToolCallSplitter {
                 StateFlip(&'static str),
                 Swallow(&'static str),
             }
-            let hit: Option<(usize, Hit)> = if self.in_tool_call {
+            let hit: Option<(usize, Hit)> = if let (true, Some((encoding, phase))) =
+                (self.in_tool_call, &mut self.dsml)
+            {
+                let (consumed, closed) = phase.scan(*encoding, &scan[scan_cursor..]);
+                scan_cursor += consumed;
+                closed.then_some((0, Hit::StateFlip(self.close_marker)))
+            } else if self.in_tool_call {
                 let mut best: Option<(usize, Hit)> = scan[scan_cursor..]
                     .find(self.close_marker)
                     .map(|r| (r, Hit::StateFlip(self.close_marker)));
@@ -1143,7 +1202,8 @@ impl ToolCallSplitter {
                     // which we hold back in case they're the start of a
                     // next-fragment marker.
                     let total_len = scan.len();
-                    let emit_end = total_len.saturating_sub(self.tail_cap);
+                    // Never replay a consumed DSML delimiter in the next phase.
+                    let emit_end = total_len.saturating_sub(self.tail_cap).max(scan_cursor);
                     if emit_end > out_cursor {
                         let emit_end = snap_down_char_boundary(&scan, emit_end);
                         if emit_end > out_cursor {
@@ -3654,6 +3714,15 @@ fn deepseek4_tool_call_gbnf(
         let mut keys = properties.keys().collect::<Vec<_>>();
         keys.sort();
         for key in keys {
+            // V4.1 reads the name verbatim up to `" string="` and rejects
+            // embedded quotes. JSON escaping cannot encode them in this field.
+            if encoding == DeepseekEncoding::V41Flash1017 && key.contains('"') {
+                return Err(EmitterError::UnsupportedSchemaFeature {
+                    fn_name: fn_name.to_string(),
+                    param_path: format!("/{key}"),
+                    feature: "DeepSeek V4.1 parameter names cannot contain double quotes".into(),
+                });
+            }
             let schema = &properties[key];
             let variants = deepseek4_value_variants(
                 encoding,
@@ -3695,7 +3764,13 @@ fn deepseek4_tool_call_gbnf(
                 format!("( {} )", optional_parameter_rules.join(" | ")),
             ));
             let list = "dsml-param-list".to_string();
-            rules.push((list.clone(), format!("{}*", item)));
+            let body = match encoding {
+                DeepseekEncoding::V4Flash0731 => format!("{item}*"),
+                // The invoke opener already supplies the first newline.
+                // V4.1 requires a second one iff the argument map is empty.
+                DeepseekEncoding::V41Flash1017 => format!("{newline} | {item}+"),
+            };
+            rules.push((list.clone(), body));
             Some(list)
         } else {
             let required =

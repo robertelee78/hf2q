@@ -484,3 +484,84 @@ fn deepseek41_refuses_wrong_engine_and_reserved_literals_before_generation() {
         assert_eq!(result.err().unwrap().status().as_u16(), 400);
     }
 }
+
+#[test]
+fn deepseek_optional_only_arguments_match_native_empty_and_populated_forms() {
+    for (model, outer, gap, empty) in [
+        ("DeepSeek-V4-Flash-0731", "tool_calls", "", ""),
+        ("DeepSeek-V4.1-Flash-1017", " calls", " ", "\n"),
+    ] {
+        let reg = registry::find_for(model).unwrap();
+        let mut req = request();
+        req.model = model.into();
+        let tools = req.tools.as_mut().unwrap();
+        tools.truncate(1);
+        tools[0].function.parameters = Some(serde_json::json!({
+            "type":"object", "properties":{"path":{"type":"string"}}
+        }));
+        let grammar = compile_tool_grammar_for_request(
+            &req, &ToolChoiceValue::Required, Some(&reg), false,
+        ).unwrap().unwrap();
+        let root = grammar.rule_id("root").unwrap();
+        let runtime = grammar::GrammarRuntime::new(grammar, root).unwrap();
+        let wire = |args: &str| format!(
+            "<｜DSML｜{outer}>\n<｜DSML｜{gap}invoke name=\"read_file\">\n{args}\
+             </｜DSML｜{gap}invoke>\n</｜DSML｜{outer}>"
+        );
+        let path = format!("before</｜DSML｜{outer}>after");
+        let parameter = format!(
+            "<｜DSML｜{gap}parameter name=\"path\" string=\"true\">{path}</｜DSML｜{gap}parameter>\n"
+        );
+        for (args, expected) in [
+            (empty, serde_json::json!({})),
+            (parameter.as_str(), serde_json::json!({"path":path})),
+        ] {
+            let text = wire(args);
+            let mut active = runtime.clone();
+            assert!(active.accept_bytes(text.as_bytes()) && active.is_accepted(), "{text}");
+            let output = extract_tool_calls_from_text(&text, Some(&reg), ToolCallPolicy::Constrained);
+            assert!(output.content.is_empty() && output.constrained_parse_failure.is_none());
+            assert_eq!(output.tool_calls.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&output.tool_calls[0].function.arguments).unwrap(),
+                expected,
+            );
+        }
+        if !empty.is_empty() {
+            let bare = wire("");
+            assert!(!runtime.clone().accept_bytes(bare.as_bytes()));
+            let output = extract_tool_calls_from_text(&bare, Some(&reg), ToolCallPolicy::Constrained);
+            assert!(output.constrained_parse_failure.is_some());
+        }
+    }
+}
+
+#[test]
+fn deepseek41_rejects_unrepresentable_parameter_names_before_generation() {
+    let mut req = request();
+    req.tools.as_mut().unwrap()[0].function.parameters = Some(serde_json::json!({
+        "type":"object", "properties":{"a\"b":{"type":"string"}}, "required":["a\"b"]
+    }));
+    for choice in [ToolChoiceValue::Auto, ToolChoiceValue::Required] {
+        req.model = "DeepSeek-V4.1-Flash-1017".into();
+        let result = compile_tool_grammar_for_request(&req, &choice, Some(&registry::DEEPSEEK41), false);
+        assert_eq!(result.err().unwrap().status().as_u16(), 400);
+        req.model = "DeepSeek-V4-Flash-0731".into();
+        let grammar = compile_tool_grammar_for_request(&req, &choice, Some(&registry::DEEPSEEK4), false)
+            .unwrap().unwrap();
+        let root = grammar.rule_id("root").unwrap();
+        let mut runtime = grammar::GrammarRuntime::new(grammar, root).unwrap();
+        let wire = format!("<｜DSML｜tool_calls>\n{}\n</｜DSML｜tool_calls>", invoke("source").replace("path", "a\"b"));
+        let body = match choice {
+            ToolChoiceValue::Auto => wire.strip_prefix("<｜DSML｜tool_calls>").unwrap(),
+            _ => wire.as_str(),
+        };
+        assert!(runtime.accept_bytes(body.as_bytes()) && runtime.is_accepted());
+        let output = extract_tool_calls_from_text(&wire, Some(&registry::DEEPSEEK4), ToolCallPolicy::Constrained);
+        assert_eq!(output.tool_calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output.tool_calls[0].function.arguments).unwrap(),
+            serde_json::json!({"a\"b":"source"}),
+        );
+    }
+}

@@ -385,21 +385,19 @@ impl StreamRouter {
             }
         }
         if let Some(splitter) = self.tools.as_mut() {
-            if let Some(event) = splitter.finish() {
-                match event {
-                    ToolCallEvent::Content(text) => emit_or_buffer_content(
-                        text,
-                        &mut self.pending_content_whitespace,
-                        events,
-                        self.request_started,
-                        &mut self.first_visible_at,
-                    )?,
-                    ToolCallEvent::ToolCallText(text) => {
-                        self.tool_body.push_str(&text);
-                        anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
-                    }
-                    ToolCallEvent::ToolCallOpen | ToolCallEvent::ToolCallClose => {}
-                }
+            // A complete parameter delimiter can leave no buffered tail
+            // even though the outer calls block is still unfinished.
+            if splitter.in_tool_call() {
+                anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
+            }
+            if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
+                emit_or_buffer_content(
+                    text,
+                    &mut self.pending_content_whitespace,
+                    events,
+                    self.request_started,
+                    &mut self.first_visible_at,
+                )?;
             }
         }
         if !self.saw_tool && !self.pending_content_whitespace.is_empty() {
@@ -666,10 +664,11 @@ mod tests {
             let mut router = super::StreamRouter::new(reg, true, Instant::now());
             let (events, mut rx) = mpsc::channel(64);
             let mut runtime = None;
+            let path = format!("src/</｜DSML｜{gap}invoke>\n</｜DSML｜{outer}>/lib.rs");
             let raw = format!(
                 "inspect</think>\n\n<｜DSML｜{outer}>\n\
                  <｜DSML｜{gap}invoke name=\"read_file\">\n\
-                 <｜DSML｜{gap}parameter name=\"path\" string=\"true\">src/lib.rs</｜DSML｜{gap}parameter>\n\
+                 <｜DSML｜{gap}parameter name=\"path\" string=\"true\">{path}</｜DSML｜{gap}parameter>\n\
                  </｜DSML｜{gap}invoke>\n\
                  <｜DSML｜{gap}invoke name=\"test\">\n\n</｜DSML｜{gap}invoke>\n\
                  </｜DSML｜{outer}>"
@@ -695,7 +694,7 @@ mod tests {
             }
             assert_eq!(reasoning, "inspect");
             assert_eq!(calls, [
-                ("read_file".to_owned(), serde_json::json!({"path":"src/lib.rs"})),
+                ("read_file".to_owned(), serde_json::json!({"path":path})),
                 ("test".to_owned(), serde_json::json!({})),
             ]);
         }
