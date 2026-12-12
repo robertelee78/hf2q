@@ -3,6 +3,7 @@ use super::super::attention::{
     append_prefill_window_indices, compressed_attention_index_plan, compressed_indices,
     window_indices,
 };
+use super::super::layer_plan::Route0731;
 use anyhow::{ensure, Context, Result};
 
 pub(crate) struct AttentionLayout {
@@ -19,7 +20,7 @@ pub(crate) struct AttentionLayout {
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_layout(
-    ratio: u32,
+    route: Route0731,
     rows: usize,
     start_position: usize,
     graft: usize,
@@ -52,7 +53,7 @@ pub(crate) fn prepare_layout(
     let max_width = window_capacity
         .checked_add(graft)
         .and_then(|v| {
-            v.checked_add(if ratio == 4 {
+            v.checked_add(if route.indexed() {
                 index_top_k
             } else {
                 graft.checked_add(valid_compressed)?
@@ -81,7 +82,7 @@ pub(crate) fn prepare_layout(
         // ratio-4 indexer output region (the indexer kernel writes
         // its top-k slots at `indexer_output_offset`, past the
         // graft block, so the graft indices survive it).
-        let tail_width = if ratio == 4 {
+        let tail_width = if route.indexed() {
             index_top_k
         } else {
             graft + valid_compressed
@@ -92,10 +93,10 @@ pub(crate) fn prepare_layout(
             .context("DeepSeek-V4 append window index row missing")?;
         let width = raw_index_width + graft + tail_width;
         let mut storage = vec![-1_i32; rows * width];
-        let compressed = (ratio == 128)
+        let compressed = (route == Route0731::Dense)
             .then(|| {
                 compressed_indices(
-                    ratio as usize,
+                    route.ratio() as usize,
                     rows,
                     start_position,
                     compressed_attention_offset,
@@ -114,7 +115,7 @@ pub(crate) fn prepare_layout(
         for query in 0..rows {
             let row = &mut storage[query * width..(query + 1) * width];
             row[..raw_index_width].copy_from_slice(&window[query]);
-            if ratio == 4 {
+            if route.indexed() {
                 // The ratio-4 tail is the indexer output region
                 // (filled by the lightning indexer kernel): the
                 // graft block is planted here, ahead of it.
@@ -132,11 +133,11 @@ pub(crate) fn prepare_layout(
             storage,
             width,
             width,
-            (ratio == 4).then_some(raw_index_width + graft),
+            route.indexed().then_some(raw_index_width + graft),
         )
     } else {
         let plan = compressed_attention_index_plan(
-            ratio as usize,
+            route,
             window_capacity,
             index_top_k,
             start_position,
@@ -175,7 +176,7 @@ mod tests {
     fn indexer_layout_actual_bias_early_late_graft() {
         for (start, valid, bias) in [(0, 64, 257), (3843, 1025, 385)] {
             for graft in [0, 3] {
-                let p = prepare_layout(4, 257, start, graft, 128, valid, 512, true).unwrap();
+                let p = prepare_layout(Route0731::Indexed, 257, start, graft, 128, valid, 512, true).unwrap();
                 assert_eq!(p.compressed_attention_offset, bias);
                 assert_eq!(
                     (p.storage_stride, p.attention_width, p.indexer_output_offset),
@@ -192,7 +193,7 @@ mod tests {
     }
     #[test]
     fn indexer_layout_ratio128_graft_and_padding_preserved() {
-        let p = prepare_layout(128, 257, 0, 3, 128, 2, 512, true).unwrap();
+        let p = prepare_layout(Route0731::Dense, 257, 0, 3, 128, 2, 512, true).unwrap();
         assert_eq!(
             (p.storage_stride, p.attention_width, p.indexer_output_offset),
             (136, 136, None)
@@ -209,11 +210,11 @@ mod tests {
     }
     #[test]
     fn indexer_layout_scalar_preserves_authoritative_plan() {
-        for ratio in [4, 128] {
+        for route in [Route0731::Indexed, Route0731::Dense] {
             for graft in [0, 3] {
-                let actual = prepare_layout(ratio, 1, 3843, graft, 128, 30, 512, false).unwrap();
+                let actual = prepare_layout(route, 1, 3843, graft, 128, 30, 512, false).unwrap();
                 let old =
-                    compressed_attention_index_plan(ratio as usize, 128, 512, 3843, graft).unwrap();
+                    compressed_attention_index_plan(route, 128, 512, 3843, graft).unwrap();
                 assert_eq!(actual.index_storage, old.storage);
                 assert_eq!(actual.attention_width, old.attention_width);
                 assert_eq!(actual.indexer_output_offset, old.indexer_output_offset);
@@ -228,7 +229,7 @@ mod tests {
             (1, usize::MAX, 0),
             (1, 0, usize::MAX),
         ] {
-            assert!(prepare_layout(4, rows, start, graft, 128, 1, 512, true).is_err());
+            assert!(prepare_layout(Route0731::Indexed, rows, start, graft, 128, 1, 512, true).is_err());
         }
     }
 }

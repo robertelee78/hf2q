@@ -1,6 +1,7 @@
 //! Actual tiny typed-cache constructors, NO model or forward. Root executes only.
 use super::*;
 use crate::inference::models::deepseek4::{Deepseek4Config,cache::{Deepseek4Cache,Deepseek4CachePlan}};
+use crate::inference::models::deepseek4::layer_plan::plans0731;
 use std::collections::{BTreeMap,BTreeSet};
 fn tiny_config()->Deepseek4Config {
     // Same head/indexer/compressor geometry; only3layers and C256, ratios0/4/128.
@@ -9,7 +10,7 @@ fn tiny_config()->Deepseek4Config {
         max_position_embeddings:256,vocab_size:129280,num_attention_heads:64,num_key_value_heads:1,
         head_dim:512,rope_head_dim:64,rope_theta:10000.,rope_factor:16.,original_context_length:65536,
         yarn_beta_fast:32.,yarn_beta_slow:1.,q_lora_rank:1024,o_lora_rank:1024,output_groups:8,
-        sliding_window:128,compress_ratios:vec![0,4,128],compress_rope_theta:160000.,
+        sliding_window:128,layer_plans:plans0731([0,4,128]),compress_rope_theta:160000.,
         index_num_heads:64,index_head_dim:128,index_top_k:512,rms_norm_eps:1e-6,
         num_experts:256,num_experts_per_tok:6,num_shared_experts:1,expert_intermediate_size:2048,
         route_scale:1.5,normalize_topk:true,swiglu_clamp_experts:vec![10.;3],swiglu_clamp_shared:vec![10.;3],

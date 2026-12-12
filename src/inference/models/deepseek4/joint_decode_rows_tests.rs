@@ -29,6 +29,7 @@ use super::joint_decode_rows::{
     batched_cores_admit, encode_window_layer, plan_compressed_layer, plan_window_layer,
     projection_takes_single_dispatch, AttnCores, JointBatchInputs,
 };
+use super::layer_plan::Route0731;
 use super::rope::yarn_frequencies;
 use super::row_matmul::row_view;
 use super::Deepseek4Config;
@@ -144,16 +145,16 @@ impl StepInputs {
     }
 }
 
-/// Run `steps` joint steps from `start` positions on one layer of `ratio`,
+/// Run `steps` joint steps from `start` positions on one layer of `route`,
 /// per-row vs batched, and require byte equality after each.
 fn check_layer(
     ctx: &mut GpuContext,
     cfg: &Deepseek4Config,
-    ratio: u32,
+    route: Route0731,
     start: &[usize],
     steps: usize,
 ) {
-    check_layer_with(ctx, cfg, ratio, start, steps, GgmlType::F16);
+    check_layer_with(ctx, cfg, route, start, steps, GgmlType::F16);
 }
 
 /// [`check_layer`] with the compressor and indexer projections stored as
@@ -161,17 +162,19 @@ fn check_layer(
 fn check_layer_with(
     ctx: &mut GpuContext,
     cfg: &Deepseek4Config,
-    ratio: u32,
+    route: Route0731,
     start: &[usize],
     steps: usize,
     storage: GgmlType,
 ) {
     let device = ctx.device().clone();
-    let layer = (0..cfg.compress_ratios.len())
-        .find(|&l| cfg.compress_ratios[l] == ratio)
+    let layer = cfg
+        .layer_plans
+        .iter()
+        .position(|plan| plan.route0731() == Some(route))
         .unwrap();
     let b = start.len();
-    assert!(batched_cores_admit(ratio, start));
+    assert!(batched_cores_admit(route, start));
     let plan = Deepseek4CachePlan::for_context(cfg, CONTEXT).unwrap();
     let build = || -> Vec<Deepseek4Cache> {
         (0..b)
@@ -184,13 +187,13 @@ fn check_layer_with(
     };
     let mut per_row = build();
     let mut batched = build();
-    let weights = LayerWeights::with_storage(&device, cfg, ratio, layer as u64, storage);
+    let weights = LayerWeights::with_storage(&device, cfg, route, layer as u64, storage);
     let unused = Unused {
         buffer: alloc(&device, DType::F32, vec![1], "test unused").unwrap(),
         shape: [1, 1],
     };
     let rope = cfg.rope_head_dim as usize;
-    let frequencies = if ratio == 0 {
+    let frequencies = if route.is_window() {
         host_table(
             &device,
             yarn_frequencies(
@@ -240,17 +243,18 @@ fn check_layer_with(
         let out_row = inputs.output(&device, cfg);
         let out_batched = inputs.output(&device, cfg);
         let label = format!(
-            "ratio {ratio} positions {positions:?} emit {:?} matvec {:?}",
+            "ratio {} positions {positions:?} emit {:?} matvec {:?}",
+            route.ratio(),
             layer_steps
                 .iter()
                 .map(|s| s.compressed_write_slot.is_some())
                 .collect::<Vec<_>>(),
             bench_matvec()
         );
-        let refs = (ratio != 0).then(|| weights.compressed(&unused));
+        let refs = (!route.is_window()).then(|| weights.compressed(&unused));
         let mut row_indices = Vec::new();
         let mut batched_indices = Vec::new();
-        if ratio == 0 {
+        if route.is_window() {
             let cores: Vec<_> = (0..b)
                 .map(|row| {
                     plan_window_row(
@@ -306,7 +310,7 @@ fn check_layer_with(
                         cfg,
                         &per_row[row],
                         layer,
-                        ratio,
+                        route,
                         positions[row],
                         layer_steps[row],
                     )
@@ -347,7 +351,7 @@ fn check_layer_with(
                 cfg,
                 &layer_caches,
                 &grafts,
-                ratio,
+                route,
                 &positions,
                 &layer_steps,
             )
@@ -378,7 +382,7 @@ fn check_layer_with(
                     == c[row * heads_bytes..(row + 1) * heads_bytes],
                 "{label}: row {row} attention output differs"
             );
-            if ratio != 0 {
+            if !route.is_window() {
                 assert_eq!(
                     row_indices[row], batched_indices[row],
                     "{label}: row {row} indices"
@@ -417,7 +421,7 @@ fn batched_window_cores_equal_per_row_cores() {
         &[127, 5000, 1],
         &[8000, 2047, 64, 300],
     ] {
-        check_layer(&mut ctx, &cfg, 0, start, 2);
+        check_layer(&mut ctx, &cfg, Route0731::Window, start, 2);
     }
 }
 
@@ -431,7 +435,7 @@ fn batched_hca_cores_equal_per_row_cores() {
         &[1279, 3000, 127],
         &[2047, 8100, 400, 2046],
     ] {
-        check_layer(&mut ctx, &cfg, 128, start, 2);
+        check_layer(&mut ctx, &cfg, Route0731::Dense, start, 2);
     }
 }
 
@@ -447,7 +451,7 @@ fn batched_csa_cores_equal_per_row_cores() {
         &[383, 2047, 1],
         &[2047],
     ] {
-        check_layer(&mut ctx, &cfg, 4, start, 3);
+        check_layer(&mut ctx, &cfg, Route0731::Indexed, start, 3);
     }
 }
 
@@ -461,12 +465,19 @@ fn batched_cores_with_q8_0_projections_equal_per_row_cores() {
     check_layer_with(
         &mut ctx,
         &cfg,
-        4,
+        Route0731::Indexed,
         &[2046, 757, 2333, 1700],
         3,
         GgmlType::Q8_0,
     );
-    check_layer_with(&mut ctx, &cfg, 128, &[2047, 8100, 400], 2, GgmlType::Q8_0);
+    check_layer_with(
+        &mut ctx,
+        &cfg,
+        Route0731::Dense,
+        &[2047, 8100, 400],
+        2,
+        GgmlType::Q8_0,
+    );
 }
 
 /// The batched projections take one `m = B` dispatch only where joint-decode
@@ -521,7 +532,7 @@ fn batched_cores_switch_resolution() {
     // Fixtures build with the pre-promotion encoding.
     assert_eq!(AttnCores::default(), AttnCores::PerRow);
     // Position-zero rows have no recurrent compressor state: per-row cores.
-    assert!(!batched_cores_admit(4, &[0, 5]));
-    assert!(batched_cores_admit(0, &[0, 5]));
-    assert!(!batched_cores_admit(128, &[5; 9]));
+    assert!(!batched_cores_admit(Route0731::Indexed, &[0, 5]));
+    assert!(batched_cores_admit(Route0731::Window, &[0, 5]));
+    assert!(!batched_cores_admit(Route0731::Dense, &[5; 9]));
 }

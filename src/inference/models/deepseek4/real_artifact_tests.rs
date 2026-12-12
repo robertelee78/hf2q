@@ -23,7 +23,7 @@ fn official_artifact_metadata_and_catalog_are_exact() {
     let specs = required_tensor_specs(&cfg);
     assert_eq!(cfg.num_hidden_layers, 43);
     assert_eq!(cfg.vocab_size, 129_280);
-    assert_eq!(cfg.compress_ratios.len(), 43);
+    assert_eq!(cfg.layer_plans.len(), 43);
     assert_eq!(specs.len(), gguf.tensor_names().len());
     eprintln!("validated {} tensors in {}", specs.len(), path.display());
 }

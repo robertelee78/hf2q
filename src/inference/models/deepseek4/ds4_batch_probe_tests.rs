@@ -41,6 +41,7 @@ use super::ds4_bench_support::{
     copies_for, f32_buf, floor_cells, gpu_warmup, run_once, time_op, Out, Rng,
 };
 use super::forward_support::alloc;
+use super::layer_plan::Route0731;
 use super::row_matmul::row_view;
 use crate::serve::gpu::GpuContext;
 
@@ -435,9 +436,10 @@ fn indexer_cells(ctx: &mut GpuContext, out: &mut Out, keys: usize) {
 }
 
 /// Compressor kernel (decode, seq_len 1): `emit` = the step completes a block.
-fn compressor_cells(ctx: &mut GpuContext, out: &mut Out, name: &str, ratio: usize, dim: usize) {
+fn compressor_cells(ctx: &mut GpuContext, out: &mut Out, name: &str, route: Route0731, dim: usize) {
     let device = ctx.device().clone();
-    let coff = if ratio == 4 { 2 } else { 1 };
+    let ratio = route.ratio() as usize;
+    let coff = route.coefficient();
     let projected = coff * dim;
     for emit in [false, true] {
         // start_pos = position of this token; it emits when (pos + 1) % ratio == 0.
@@ -447,7 +449,7 @@ fn compressor_cells(ctx: &mut GpuContext, out: &mut Out, name: &str, ratio: usiz
                 batch: batch as u32,
                 seq_len: 1,
                 start_pos: pos as u32,
-                ratio: ratio as u32,
+                ratio: route.ratio(),
                 head_dim: dim as u32,
                 cache_len: 8192,
                 epsilon: 1e-6,
@@ -561,8 +563,8 @@ fn ds4_batch_probe() {
     flash_cells(&mut ctx, &mut out, 128 + 2048, 640);
     indexer_cells(&mut ctx, &mut out, 512);
     indexer_cells(&mut ctx, &mut out, 2048);
-    compressor_cells(&mut ctx, &mut out, "csa_main", 4, 512);
-    compressor_cells(&mut ctx, &mut out, "csa_indexer", 4, 128);
-    compressor_cells(&mut ctx, &mut out, "hca_main", 128, 512);
+    compressor_cells(&mut ctx, &mut out, "csa_main", Route0731::Indexed, 512);
+    compressor_cells(&mut ctx, &mut out, "csa_indexer", Route0731::Indexed, 128);
+    compressor_cells(&mut ctx, &mut out, "hca_main", Route0731::Dense, 512);
     eprintln!("cells: {out_path}");
 }

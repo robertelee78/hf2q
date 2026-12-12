@@ -37,7 +37,7 @@ pub fn deepseek_cache_roles(owner:&str,cache:&Deepseek4Cache)->Result<DeepseekCa
     }
     Ok(DeepseekCacheRoles{owner:owner.into(),kind:"primary_allocated_cache_roots_and_alias_views",
         capacity:cache.plan.context_length,position:cache.next_position,poisoned:Some(cache.poisoned),graft_slots:Some(cache.graft_slots),
-        compression_ratios:cache.plan.layers.iter().map(|l|l.compress_ratio).collect(),fields,
+        compression_ratios:cache.plan.layers.iter().map(|l|l.route.ratio()).collect(),fields,
         external_scopes:external_scopes(owner)})
 }
 /// Compact anchor fields are independent copied parents; append-only global
@@ -53,7 +53,7 @@ pub fn deepseek_anchor_roles(owner:&str,anchor:&Deepseek4CacheSnapshot)->Result<
     }
     Ok(DeepseekCacheRoles{owner:owner.into(),kind:"compact_anchor_independent_copies_only",capacity:anchor.plan.context_length,
         position:anchor.next_position,poisoned:None,graft_slots:None,
-        compression_ratios:anchor.plan.layers.iter().map(|l|l.compress_ratio).collect(),fields,
+        compression_ratios:anchor.plan.layers.iter().map(|l|l.route.ratio()).collect(),fields,
         external_scopes:external_scopes(owner)})
 }
 fn external_scopes(owner:&str)->Vec<FieldRole> {

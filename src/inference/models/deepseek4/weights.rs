@@ -67,6 +67,7 @@ fn state(name: impl Into<String>, shape: impl Into<Vec<usize>>) -> TensorSpec {
 /// Generate the complete tensor contract for the verifier artifact described
 /// by `cfg`. Shapes follow the selected architecture, not a filename.
 pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
+    use super::layer_plan::{Compressor1017, LayerPlan, Source};
     let hidden = cfg.hidden_size as usize;
     let vocab = cfg.vocab_size as usize;
     let hc = cfg.hyper_connection_count as usize;
@@ -99,7 +100,7 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
         )),
     }
 
-    for layer in 0..cfg.num_hidden_layers as usize {
+    for (layer, &plan) in cfg.layer_plans.iter().enumerate() {
         let prefix = format!("blk.{layer}");
         for sublayer in ["attn", "ffn"] {
             specs.push(matrix(
@@ -179,15 +180,20 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
             specs.push(state(format!("{prefix}.exp_probs_b.bias"), vec![experts]));
         }
 
-        let ratio = cfg.compress_ratios[layer] as usize;
-        if let Deepseek4Variant::V41Flash1017(v41) = &cfg.variant {
-            let layer = layer as u32;
+        if let LayerPlan::Flash1017 {
+            attention,
+            engram_slot,
+        } = plan
+        {
             let index_dim = cfg.index_head_dim as usize;
             specs.push(state(
                 format!("{prefix}.exp_probs_b_vl.bias"),
                 vec![experts],
             ));
-            if v41.engram.layers().contains(&layer) {
+            if engram_slot.is_some() {
+                let Deepseek4Variant::V41Flash1017(v41) = &cfg.variant else {
+                    unreachable!("Engram requires a V4.1 configuration");
+                };
                 specs.extend([
                     state(format!("{prefix}.engram_gate.weight"), vec![hc, hidden]),
                     matrix(
@@ -197,7 +203,8 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
                     ),
                 ]);
             }
-            if v41.kv_sources.contains(&layer) {
+            let Some(shared) = attention else { continue };
+            if shared.kv == Source::Produce {
                 specs.extend([
                     matrix(
                         format!("{prefix}.attn_compressor_kv.weight"),
@@ -215,7 +222,7 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
                     ),
                     state(format!("{prefix}.indexer.k_norm.weight"), vec![index_dim]),
                 ]);
-                if ratio == 2 {
+                if shared.compressor == Compressor1017::Gated {
                     specs.push(matrix(
                         format!("{prefix}.attn_compressor_gate.weight"),
                         head_dim,
@@ -223,7 +230,7 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
                     ));
                 }
             }
-            if v41.index_sources.contains(&layer) {
+            if shared.index == Source::Produce {
                 let index_heads = cfg.index_num_heads as usize;
                 specs.extend([
                     matrix(
@@ -236,8 +243,10 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
             }
             continue;
         }
-        if ratio > 0 {
-            let overlap_factor = if ratio == 4 { 2 } else { 1 };
+        let route = plan.route0731().expect("V4.1 handled above");
+        let ratio = route.ratio() as usize;
+        if !route.is_window() {
+            let overlap_factor = route.coefficient();
             specs.extend([
                 state(
                     format!("{prefix}.attn_compressor_ape.weight"),
@@ -259,7 +268,7 @@ pub fn required_tensor_specs(cfg: &Deepseek4Config) -> Vec<TensorSpec> {
                 ),
             ]);
         }
-        if ratio == 4 {
+        if route.indexed() {
             let index_heads = cfg.index_num_heads as usize;
             let index_dim = cfg.index_head_dim as usize;
             specs.extend([
@@ -368,17 +377,15 @@ mod tests {
             o_lora_rank: 1024,
             output_groups: 8,
             sliding_window: 128,
-            compress_ratios: (0..43)
-                .map(|layer| {
-                    if layer < 2 {
-                        0
-                    } else if layer % 2 == 0 {
-                        4
-                    } else {
-                        128
-                    }
-                })
-                .collect(),
+            layer_plans: super::super::layer_plan::plans0731((0..43).map(|layer| {
+                if layer < 2 {
+                    0
+                } else if layer % 2 == 0 {
+                    4
+                } else {
+                    128
+                }
+            })),
             compress_rope_theta: 160000.0,
             index_num_heads: 64,
             index_head_dim: 128,

@@ -72,7 +72,7 @@ fn config() -> Deepseek4Config {
         o_lora_rank: 1024,
         output_groups: 8,
         sliding_window: 128,
-        compress_ratios: vec![0, 0, 4, 128, 4],
+        layer_plans: super::layer_plan::plans0731([0, 0, 4, 128, 4]),
         compress_rope_theta: 160000.0,
         index_num_heads: 64,
         index_head_dim: 128,

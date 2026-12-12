@@ -176,7 +176,7 @@ impl Deepseek4Model {
                                     None,
                                     Some(&mut session),
                                 )
-                            } else if self.cfg.compress_ratios[layer] == 0 {
+                            } else if self.cfg.route0731(layer)?.is_window() {
                                 self.forward_uncompressed_attention_one(
                                     Some(lane_states[lane].as_ref().expect("lane state")),
                                     token_ids[lane],

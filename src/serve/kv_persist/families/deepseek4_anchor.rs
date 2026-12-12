@@ -605,9 +605,9 @@ fn model_fingerprint_hex(cfg: &Deepseek4Config, quant_label: Option<&str>) -> St
     hasher.update(&cfg.head_dim.to_le_bytes());
     hasher.update(&cfg.index_head_dim.to_le_bytes());
     hasher.update(&cfg.sliding_window.to_le_bytes());
-    hasher.update(&(cfg.compress_ratios.len() as u32).to_le_bytes());
-    for &ratio in &cfg.compress_ratios {
-        hasher.update(&ratio.to_le_bytes());
+    hasher.update(&(cfg.layer_plans.len() as u32).to_le_bytes());
+    for plan in &cfg.layer_plans {
+        hasher.update(&plan.ratio().to_le_bytes());
     }
     hasher.update(quant_label.unwrap_or("unknown").as_bytes());
     hex::encode(&hasher.finalize()[..8])

@@ -395,7 +395,7 @@ fn ds4_file_tensor_load_parity() {
     assert_eq!(quant, crate::serve::quant_select::QuantType::IQ2_XXS);
     super::tokenizer::build_tokenizer_from_gguf(&gguf).expect("L2 tokenizer");
     let cfg = Deepseek4Config::from_gguf(&gguf).expect("L3/L4 config");
-    assert_eq!(cfg.compress_ratios.len(), 43);
+    assert_eq!(cfg.layer_plans.len(), 43);
     assert_eq!(cfg.hidden_size_out, 16_384);
     let specs = required_tensor_specs(&cfg);
     assert_eq!(specs.len(), 1_328);

@@ -19,6 +19,7 @@ use mlx_native::{MlxBuffer, MlxDevice};
 use super::cache::{CacheSpan, Deepseek4Cache, Deepseek4CachePlan, LayerCache};
 use super::cache_tests::config;
 use super::decode_cohort::publish_verifier_cohort_after_gate;
+use super::layer_plan::Route0731;
 use super::verifier_forward::settle_prefill_cohort;
 
 const LANES: usize = 5;
@@ -145,9 +146,10 @@ fn visible_bytes(cache: &Deepseek4Cache) -> Vec<Vec<u8>> {
     for (layer, plan) in cache.layers().iter().zip(&cache.plan.layers) {
         let window_rows = position.min(layer.window_kv.shape()[0]);
         bytes.push(prefix_rows(&layer.window_kv, window_rows));
-        let compressed_rows = match plan.compress_ratio {
-            0 => 0,
-            ratio => position / ratio as usize,
+        let compressed_rows = match plan.route {
+            Route0731::Window => 0,
+            Route0731::Indexed => position / 4,
+            Route0731::Dense => position / 128,
         };
         for buffer in layer.compressed_kv.iter().chain(layer.indexer_kv.iter()) {
             bytes.push(prefix_rows(buffer, compressed_rows));

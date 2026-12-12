@@ -19,6 +19,7 @@ use mlx_native::MlxBuffer;
 use super::cache::{Deepseek4Cache, Deepseek4CacheSnapshot};
 use super::cooperative_fault;
 use super::joint_decode::MAX_JOINT_DECODE_ROWS;
+use super::layer_plan::Route0731;
 use super::model::Deepseek4Model;
 use super::real_artifact_decode_cohort_tests::{assert_cache_exact, assert_exact_f32, read_f32};
 use super::real_artifact_tests::official_artifact;
@@ -420,8 +421,12 @@ fn official_artifact_mixed_step_isolates_cohort_from_decoders() {
     let mut model = Deepseek4Model::load_from_gguf(&gguf)
         .unwrap_or_else(|error| panic!("load official artifact {}: {error:#}", path.display()));
     assert_eq!(model.cfg.sliding_window, 128);
-    let faulted_ratios = &model.cfg.compress_ratios[..=FAULT_AFTER_LAYER];
-    assert!(faulted_ratios.contains(&4) && faulted_ratios.contains(&128));
+    let faulted_plans = &model.cfg.layer_plans[..=FAULT_AFTER_LAYER];
+    for route in [Route0731::Indexed, Route0731::Dense] {
+        assert!(faulted_plans
+            .iter()
+            .any(|plan| plan.route0731() == Some(route)));
+    }
     assert_eq!(model.joint_decode_unavailable_reason(), None);
     assert!(LANES <= MAX_JOINT_DECODE_ROWS);
     assert_eq!(

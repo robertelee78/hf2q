@@ -4,7 +4,7 @@ use super::residency_tests::{open_fixture, tiny_config};
 #[test]
 fn failed_layer0_attention_does_not_publish_cache_state() {
     let mut cfg = tiny_config();
-    cfg.compress_ratios[0] = 0;
+    cfg.layer_plans[0] = super::layer_plan::plans0731([0])[0];
     let (_directory, gguf) = open_fixture(&cfg, false, false);
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut model = Deepseek4Model::load_from_gguf(&gguf).unwrap();

@@ -2,7 +2,7 @@
 //! Calls the actual production CachePlan, not a duplicate forward emulator.
 //! No device, cache allocation, weights, native dispatch or parity claim.
 
-use super::official_config;
+use super::{official_config, LayerPlan, Route0731};
 use crate::inference::models::deepseek4::cache::{CacheBufferPlan, CacheError, Deepseek4CachePlan};
 
 // Frozen F1 DeepSeek artifact metadata: official 0731 revision
@@ -57,24 +57,23 @@ fn paired_actual_plans_change_only_explicit_physical_capacities() {
         normalized.indexer_kv = a.indexer_kv.clone();
         normalized.resident_bytes = a.resident_bytes;
         assert_eq!(*a, normalized, "unlisted layer-plan change");
-        match a.compress_ratio {
-            0 => {
+        match a.route {
+            Route0731::Window => {
                 assert!(a.compressed_kv.is_none());
                 assert!(a.indexer_kv.is_none());
                 assert_eq!(a.attention_kv.shape, [128, 512]);
             }
-            4 => {
+            Route0731::Indexed => {
                 assert_eq!(a.compressed_kv.as_ref().unwrap().shape, [32, 512]);
                 assert_eq!(b.compressed_kv.as_ref().unwrap().shape, [32_768, 512]);
                 assert_eq!(a.indexer_kv.as_ref().unwrap().shape, [32, 128]);
                 assert_eq!(b.indexer_kv.as_ref().unwrap().shape, [32_768, 128]);
             }
-            128 => {
+            Route0731::Dense => {
                 assert_eq!(a.compressed_kv.as_ref().unwrap().shape, [1, 512]);
                 assert_eq!(b.compressed_kv.as_ref().unwrap().shape, [1024, 512]);
                 assert!(a.indexer_kv.is_none());
             }
-            ratio => panic!("unexpected frozen ratio {ratio}"),
         }
     }
     let mut normalized = large;
@@ -98,6 +97,14 @@ fn below_128_has_actual_missing_storage_and_window_constraints() {
         assert_ne!(plan.layers[2].window_kv.shape[0], 128);
         assert!(plan.layers[3].compressed_kv.is_none());
     }
+    let short = Deepseek4CachePlan::for_context(&official_config(), 3).unwrap();
+    let indexed = &short.layers[2];
+    assert!(indexed.compressed_kv.is_none());
+    assert!(indexed.indexer_kv.is_none());
+    assert_eq!(indexed.attention_kv.shape, [3, 512]);
+    assert_eq!(indexed.main_kv_state.as_ref().unwrap().shape, [1, 8, 1024]);
+    assert_eq!(indexed.indexer_kv_state.as_ref().unwrap().shape, [1, 8, 256]);
+    assert_eq!(indexed.resident_bytes, 84_992);
 }
 
 fn assert_bf16_write_range(buffer: &CacheBufferPlan, start: usize, count: usize, width: usize) {
@@ -138,11 +145,8 @@ fn actual_production_span_has_absolute_64_row_and_16_or_zero_group_bounds() {
         assert_eq!(span.window_valid_after, 64);
         assert_eq!(span.compressed_write_start, 0);
         assert_eq!(span.indexer_write_start, 0);
-        let groups = if cfg.compress_ratios[index] == 4 {
-            16
-        } else {
-            0
-        };
+        // Frozen 0731 schedule: only even layers starting at 2 finish groups.
+        let groups = if index >= 2 && index % 2 == 0 { 16 } else { 0 };
         assert_eq!(span.compressed_count, groups);
         assert_eq!(span.compressed_valid_after, groups);
         assert_eq!(span.indexer_count, groups);
@@ -201,10 +205,13 @@ fn pure_production_planner_keeps_bound_errors_and_rejects_graft_overcapacity() {
     // These plans must still reject invalid production configuration, not
     // acquire a warmup-only exception to the architecture contract.
     let mut invalid = cfg.clone();
-    invalid.compress_ratios[2] = 3;
+    invalid.layer_plans[2] = LayerPlan::Flash1017 {
+        attention: None,
+        engram_slot: None,
+    };
     assert!(matches!(
         Deepseek4CachePlan::for_context(&invalid, SMALL),
-        Err(CacheError::CompressionRatio { layer: 2, ratio: 3 })
+        Err(CacheError::UnsupportedLayerPlan { layer: 2 })
     ));
     invalid = cfg.clone();
     invalid.sliding_window = 64;

@@ -78,6 +78,7 @@ impl ImagePlan {
             .map_err(|_| capacity("layer metadata reservation failed", plan.layers.len()))?;
         for (layer, p) in plan.layers.iter().enumerate() {
             let index = field(p.layer_index)?;
+            let compressed_rows = p.compressed_rows(position as usize);
             let plans = [Some(&p.window_kv), p.compressed_kv.as_ref(), p.indexer_kv.as_ref(),
                 p.main_kv_state.as_ref(), p.main_score_state.as_ref(),
                 p.indexer_kv_state.as_ref(), p.indexer_score_state.as_ref()];
@@ -101,8 +102,8 @@ impl ImagePlan {
                             }
                             let rows = match role {
                                 0 => (position as usize).min(expected.shape[0]),
-                                1 if p.compress_ratio != 0 => position as usize / p.compress_ratio as usize,
-                                2 if p.compress_ratio == 4 => position as usize / 4,
+                                1 if !p.route.is_window() => compressed_rows,
+                                2 if p.route.indexed() => compressed_rows,
                                 _ => return Err(CacheError::SnapshotBufferMismatch { layer, kind: KINDS[role] }),
                             };
                             let len = row_bytes(expected.shape[1], rows)?;
@@ -117,7 +118,7 @@ impl ImagePlan {
             }
             total = checked_add(total, 64)?;
             for len in lengths { total = checked_add(total, len)?; }
-            layers.push(LayerSections { index, ratio: p.compress_ratio, lengths });
+            layers.push(LayerSections { index, ratio: p.route.ratio(), lengths });
         }
         total = checked_add(total, ANCHOR_IMAGE_CHECKSUM_LEN)?;
         if total > isize::MAX as usize || u64::try_from(total).is_err() {

@@ -3,14 +3,12 @@
 use anyhow::{bail, ensure, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
 
+use super::super::layer_plan::{resolve1017, LayerPlan};
 use super::{required_u32, required_u32_array, required_vocab_size};
 use crate::inference::models::deepseek4::engram::hash::EngramHashConfig;
 
 #[derive(Debug, PartialEq)]
 pub struct Flash1017Config {
-    pub kv_sources: Vec<u32>,
-    pub index_sources: Vec<u32>,
-    pub candidate_source: u32,
     pub candidate_block_size: u32,
     pub candidate_top_k_blocks: u32,
     pub engram: EngramHashConfig,
@@ -55,14 +53,19 @@ fn sources(gguf: &GgufFile, key: &str, first: u32, layers: u32) -> Result<Vec<u3
 }
 
 impl Flash1017Config {
-    pub(super) fn parse(gguf: &GgufFile, layers: u32, vocab: u32, ratios: &[u32]) -> Result<Self> {
+    pub(super) fn parse(
+        gguf: &GgufFile,
+        layers: u32,
+        vocab: u32,
+        ratios: &[u32],
+    ) -> Result<(Self, Vec<LayerPlan>)> {
         // The owned verifier omits DSpark metadata but preserves the three
         // zero ratios. The shared parser checks those values before truncation.
         ensure!(
             ratios.len() == layers as usize + 3,
             "DeepSeek-V4.1: compress_ratios must cover block_count plus three DSpark zeros"
         );
-        let base = &ratios[..layers as usize];
+        let base = super::verifier_ratios(ratios, layers)?;
         let first = base.iter().take_while(|&&ratio| ratio == 0).count() as u32;
         let candidate_source =
             required_u32(gguf, "deepseek41.attention.indexer.candidate_source_layer")?;
@@ -115,15 +118,22 @@ impl Flash1017Config {
                 && engram.token_map().iter().all(|&id| (id as u32) < compressed),
             "DeepSeek-V4.1: Engram token_map must map the full vocabulary into the compressed vocabulary"
         );
-        Ok(Self {
-            kv_sources,
-            index_sources,
+        let plans = resolve1017(
+            layers,
+            &kv_sources,
+            &index_sources,
             candidate_source,
-            candidate_block_size,
-            candidate_top_k_blocks,
-            engram,
-            engram_head_dim,
-        })
+            engram.layers(),
+        );
+        Ok((
+            Self {
+                candidate_block_size,
+                candidate_top_k_blocks,
+                engram,
+                engram_head_dim,
+            },
+            plans,
+        ))
     }
 }
 

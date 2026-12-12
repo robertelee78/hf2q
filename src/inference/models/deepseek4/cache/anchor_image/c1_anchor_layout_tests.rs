@@ -4,7 +4,7 @@ use super::*;
 fn c1_cache_plan(ratios: Vec<u32>, context: usize) -> Deepseek4CachePlan {
     let mut cfg = crate::inference::models::deepseek4::residency_tests::tiny_config();
     cfg.num_hidden_layers = ratios.len() as u32;
-    cfg.compress_ratios = ratios;
+    cfg.layer_plans = plans0731(ratios);
     // The shared tiny fixture caps context at128. This fixture deliberately
     // exercises both sides of ratio128 with an explicitly legal256-token cap.
     cfg.max_position_embeddings = 256;
@@ -17,28 +17,27 @@ fn anchor_c1_deepseek_window_compressed_indexer_roles_and_native_tail_coordinate
     for position in [1, 4, 127, 128, 129, 256] {
         let image = image_plan(&cache, position);
         for (layer, spec) in cache.layers.iter().enumerate() {
+            let ratio = [0_usize, 4, 128][layer];
             let lengths = &image.layers[layer].lengths;
             assert_eq!(lengths[0], position.min(128) * spec.window_kv.shape[1] * 2);
             let (write, valid) =
                 crate::inference::models::deepseek4::cache_buffers::completed_group_step(
                     position,
-                    spec.compress_ratio,
+                    spec.route.ratio(),
                 );
-            if spec.compress_ratio == 0 {
+            if ratio == 0 {
                 assert_eq!((write, valid), (None, 0));
                 assert!(lengths[1..].iter().all(|n| *n == 0));
             } else {
-                assert_eq!(valid, position / spec.compress_ratio as usize);
+                assert_eq!(valid, position / ratio);
                 assert_eq!(lengths[1], valid * spec.attention_kv.shape[1] * 2);
                 assert!(lengths[3] > 0 && lengths[4] > 0);
-                assert_eq!(
-                    write.is_some(),
-                    position % spec.compress_ratio as usize == 0
-                );
-                assert_eq!(spec.indexer_kv.is_some(), spec.compress_ratio == 4);
-                assert_eq!(lengths[2] > 0, spec.compress_ratio == 4 && valid > 0);
-                assert_eq!(lengths[5] > 0, spec.compress_ratio == 4);
-                assert_eq!(lengths[6] > 0, spec.compress_ratio == 4);
+                assert_eq!(write.is_some(), position % ratio == 0);
+                let indexed = layer == 1;
+                assert_eq!(spec.indexer_kv.is_some(), indexed);
+                assert_eq!(lengths[2] > 0, indexed && valid > 0);
+                assert_eq!(lengths[5] > 0, indexed);
+                assert_eq!(lengths[6] > 0, indexed);
             }
             assert_eq!(
                 spec.attention_kv.bytes,

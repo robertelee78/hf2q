@@ -3,6 +3,7 @@
 use anyhow::{anyhow, bail, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
 
+use super::layer_plan::{self, LayerPlan, Route0731};
 use super::{ARCH_DEEPSEEK4, ARCH_DEEPSEEK41};
 
 mod flash1017;
@@ -35,7 +36,7 @@ pub struct Deepseek4Config {
     pub o_lora_rank: u32,
     pub output_groups: u32,
     pub sliding_window: u32,
-    pub compress_ratios: Vec<u32>,
+    pub layer_plans: Vec<LayerPlan>,
     pub compress_rope_theta: f32,
     pub index_num_heads: u32,
     pub index_head_dim: u32,
@@ -165,23 +166,30 @@ fn hidden_size_out(gguf: &GgufFile, key: &str, hidden: u32, lanes: u32) -> Resul
 /// Accept a `compress_ratios` array longer than `block_count` (ds4's file
 /// carries a trailing entry for its unshipped next-token-prediction layer,
 /// L4) only when every entry past `block_count` is 0, and keep the first
-/// `block_count` entries. Shorter arrays reach `validate`'s length check.
-fn layer_compress_ratios(mut ratios: Vec<u32>, block_count: u32) -> Result<Vec<u32>> {
+/// `block_count` entries. V4.1 additionally requires exactly three draft entries.
+fn verifier_ratios(ratios: &[u32], block_count: u32) -> Result<&[u32]> {
     let layers = block_count as usize;
-    if ratios.len() > layers {
-        if let Some(index) = ratios[layers..].iter().position(|ratio| *ratio != 0) {
-            bail!(
-                "DeepSeek-V4 config: compress_ratios[{}] past block_count {block_count} must be 0, got {}",
-                layers + index,
-                ratios[layers + index]
-            );
-        }
-        ratios.truncate(layers);
+    if ratios.len() < layers {
+        bail!("DeepSeek-V4 config: compress_ratios must contain one 0/4/128 value per layer");
     }
-    Ok(ratios)
+    if let Some(index) = ratios[layers..].iter().position(|ratio| *ratio != 0) {
+        bail!(
+            "DeepSeek-V4 config: compress_ratios[{}] past block_count {block_count} must be 0, got {}",
+            layers + index,
+            ratios[layers + index]
+        );
+    }
+    Ok(&ratios[..layers])
 }
 
 impl Deepseek4Config {
+    pub fn route0731(&self, layer: usize) -> Result<Route0731> {
+        self.layer_plans
+            .get(layer)
+            .and_then(|plan| plan.route0731())
+            .ok_or_else(|| anyhow!("DeepSeek-V4 layer {layer} has no 0731 execution route"))
+    }
+
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
         let arch = gguf
             .metadata_string("general.architecture")
@@ -214,14 +222,15 @@ impl Deepseek4Config {
         let num_hidden_layers = required_u32(gguf, &format!("{p}.block_count"))?;
         let swiglu_clamp_experts = required_f32_array(gguf, &format!("{p}.swiglu_clamp_exp"))?;
         let ratios = required_u32_array(gguf, &format!("{p}.attention.compress_ratios"))?;
-        let (variant, vocab_size) = if p == ARCH_DEEPSEEK41 {
+        let (variant, vocab_size, layer_plans) = if p == ARCH_DEEPSEEK41 {
             let vocab = flash1017::vocab_size(gguf)?;
-            let extra = Flash1017Config::parse(gguf, num_hidden_layers, vocab, &ratios)?;
-            (Deepseek4Variant::V41Flash1017(extra.into()), vocab)
+            let (extra, plans) = Flash1017Config::parse(gguf, num_hidden_layers, vocab, &ratios)?;
+            (Deepseek4Variant::V41Flash1017(extra.into()), vocab, plans)
         } else {
             (
                 Deepseek4Variant::V4Flash0731,
                 required_vocab_size(gguf, "deepseek4.vocab_size")?,
+                layer_plan::resolve0731(verifier_ratios(&ratios, num_hidden_layers)?)?,
             )
         };
         let config = Self {
@@ -252,7 +261,7 @@ impl Deepseek4Config {
             o_lora_rank: required_u32(gguf, &format!("{p}.attention.output_lora_rank"))?,
             output_groups: required_u32(gguf, &format!("{p}.attention.output_group_count"))?,
             sliding_window: required_u32(gguf, &format!("{p}.attention.sliding_window"))?,
-            compress_ratios: layer_compress_ratios(ratios, num_hidden_layers)?,
+            layer_plans,
             compress_rope_theta: required_f32(
                 gguf,
                 &format!("{p}.attention.compress_rope_freq_base"),
@@ -343,16 +352,7 @@ impl Deepseek4Config {
             bail!("DeepSeek-V4 config: attention and indexer dimensions must be nonzero");
         }
         match &self.variant {
-            Deepseek4Variant::V4Flash0731 => {
-                if self.compress_ratios.len() != self.num_hidden_layers as usize
-                    || self
-                        .compress_ratios
-                        .iter()
-                        .any(|ratio| !matches!(ratio, 0 | 4 | 128))
-                {
-                    bail!("DeepSeek-V4 config: compress_ratios must contain one 0/4/128 value per layer");
-                }
-            }
+            Deepseek4Variant::V4Flash0731 => {}
             Deepseek4Variant::V41Flash1017(_) => {
                 if self.hash_layer_count != 0 {
                     bail!("DeepSeek-V4.1 config: hash_layer_count must be zero");
@@ -519,7 +519,32 @@ pub(super) mod tests {
         assert_eq!(config.variant, Deepseek4Variant::V4Flash0731);
         assert_eq!(config.num_hidden_layers, 43);
         assert_eq!(config.head_dim, 512);
-        assert_eq!(config.compress_ratios[2], 4);
+        use super::super::layer_plan::{ActivationQuant::*, Numerics, PreMix};
+        use Route0731::{Dense as D, Indexed as I, Window as W};
+        let routes = [
+            W, W, I, D, I, D, I, D, I, D, I, D, I, D, I, D, I, D, I, D, I, D,
+            I, D, I, D, I, D, I, D, I, D, I, D, I, D, I, D, I, D, I, D, I,
+        ];
+        assert_eq!(config.layer_plans.len(), routes.len());
+        for (layer, expected) in routes.into_iter().enumerate() {
+            let plan = config.layer_plans[layer];
+            assert_eq!(plan, LayerPlan::Flash0731(expected), "layer {layer}");
+            let indexer = (expected == I).then_some(HadamardMxfp4Block32);
+            assert_eq!(
+                plan.numerics(),
+                Numerics {
+                    per_head_q_norm: true,
+                    pre_mix: PreMix::SameSublayer,
+                    window_kv: NonRopeFp8Block64,
+                    compressed_kv: (expected != W).then_some(NonRopeFp8Block64),
+                    index_query: indexer,
+                    index_key: indexer,
+                    before_wo_a: None,
+                    low_precision_linear_input: None,
+                },
+                "layer {layer}"
+            );
+        }
         assert_eq!(config.num_experts_per_tok, 6);
         assert_eq!(config.hyper_connection_sinkhorn_iterations, 20);
     }
@@ -620,7 +645,7 @@ pub(super) mod tests {
         let hf2q = Deepseek4Config::from_gguf(&hf2q).unwrap();
         let ds4 = Deepseek4Config::from_gguf(&ds4).expect("ds4 file metadata parses");
         assert_eq!(ds4.hidden_size_out, 16384);
-        assert_eq!(ds4.compress_ratios.len(), 43);
+        assert_eq!(ds4.layer_plans.len(), 43);
         assert_eq!(ds4.swiglu_clamp_shared, ds4.swiglu_clamp_experts);
         assert_eq!(
             ds4, hf2q,
@@ -662,6 +687,14 @@ pub(super) mod tests {
         let (_dir, gguf) = open_fixture(&kv);
         let error = Deepseek4Config::from_gguf(&gguf).unwrap_err().to_string();
         assert!(error.contains("compress_ratios[43]"), "{error}");
+        let mut ratios = official_ratios();
+        ratios[2] = 2;
+        set_ratios(&mut kv, ratios);
+        let (_dir, gguf) = open_fixture(&kv);
+        assert!(Deepseek4Config::from_gguf(&gguf)
+            .unwrap_err()
+            .to_string()
+            .contains("0/4/128"));
 
         let mut kv = ds4_file_metadata();
         let mut ratios = official_ratios();

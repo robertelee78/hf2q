@@ -7,6 +7,7 @@ use model::cache::{allocate_layer_from_plan, initialize_layer_state};
 use model::cache::{Deepseek4CachePlan, LayerCache, LayerCacheSpan};
 use model::cache_window_write::{encode_window_write, set_omit_copy};
 use model::compressor_tail::{encode_indexer_tail, encode_main_tail};
+use model::layer_plan::Route0731;
 #[path = "encoder_budget.rs"]
 mod budget;
 #[path = "encoder_packet.rs"]
@@ -63,7 +64,7 @@ fn copied_rows(
     }
     Ok(())
 }
-fn boundaries(layer: &LayerCache, ratio: u32, canary: u16, packet: &Packet) -> Result<()> {
+fn boundaries(layer: &LayerCache, valid: usize, canary: u16, packet: &Packet) -> Result<()> {
     known_window(layer)?;
     ensure!(
         bf16_words(&layer.window_kv)?[64 * 512..]
@@ -72,7 +73,6 @@ fn boundaries(layer: &LayerCache, ratio: u32, canary: u16, packet: &Packet) -> R
         "window tail modified"
     );
     if let Some(cache) = &layer.compressed_kv {
-        let valid = if ratio == 4 { 16 } else { 0 };
         if valid > 0 {
             copied_rows(cache, &packet.roots[3], 512, canary)?;
         }
@@ -92,12 +92,12 @@ fn boundaries(layer: &LayerCache, ratio: u32, canary: u16, packet: &Packet) -> R
     }
     Ok(())
 }
-fn semantic<'a>(layer: &'a LayerCache, ratio: u32) -> Result<Vec<&'a [u8]>> {
+fn semantic(layer: &LayerCache, valid: usize) -> Result<Vec<&[u8]>> {
     let mut result = Vec::with_capacity(7);
     result.push(&layer.window_kv.as_slice::<u8>()?[..64 * 512 * 2]);
-    if ratio == 4 {
-        result.push(&layer.compressed_kv.as_ref().unwrap().as_slice::<u8>()?[..16 * 512 * 2]);
-        result.push(&layer.indexer_kv.as_ref().unwrap().as_slice::<u8>()?[..16 * 128 * 2]);
+    if valid > 0 {
+        result.push(&layer.compressed_kv.as_ref().unwrap().as_slice::<u8>()?[..valid * 512 * 2]);
+        result.push(&layer.indexer_kv.as_ref().unwrap().as_slice::<u8>()?[..valid * 128 * 2]);
     }
     for buffer in layer
         .main_kv_state
@@ -139,12 +139,12 @@ fn encode<'a>(
     cfg: &model::Deepseek4Config,
     layer: &LayerCache,
     span: &LayerCacheSpan,
-    ratio: u32,
+    route: Route0731,
     packet: &Packet,
     window_only: bool,
 ) -> Result<mlx_native::graph::GraphSession<'a>> {
     let mut session = exec.begin()?;
-    if ratio == 0 {
+    if route.is_window() {
         // Ratio0 is allocation/layout + copy primitive ONLY, not dense encoder.
         dispatch_kv_cache_copy(
             session.encoder_mut(),
@@ -173,20 +173,20 @@ fn encode<'a>(
             512,
         )?;
         if !window_only {
-            let main = packet.main(ratio)?;
+            let main = packet.main(route)?;
             let main = main.borrowed();
-            let positions = packet.positions(if ratio == 4 { 16 } else { 0 })?;
+            let positions = packet.positions(span.compressed_count)?;
             let cache = layer.compressed_kv.as_ref().unwrap();
             encode_main_tail(
                 &mut session,
                 registry,
                 device,
                 cfg,
-                ratio,
+                route.ratio(),
                 64,
                 0,
                 0,
-                if ratio == 4 { 16 } else { 0 },
+                span.compressed_count,
                 cache,
                 cache.shape()[0],
                 layer.main_kv_state.as_ref().unwrap(),
@@ -195,7 +195,7 @@ fn encode<'a>(
                 &positions,
                 &packet.roots[14],
             )?;
-            if ratio == 4 {
+            if route.indexed() {
                 let indexer = packet.indexer()?;
                 let indexer = indexer.borrowed();
                 let cache = layer.indexer_kv.as_ref().unwrap();
@@ -207,7 +207,7 @@ fn encode<'a>(
                     64,
                     0,
                     0,
-                    16,
+                    span.indexer_count,
                     cache,
                     cache.shape()[0],
                     layer.indexer_kv_state.as_ref().unwrap(),
@@ -291,7 +291,13 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
     budget::check(&cfg, &plans, &spans, &packet)?;
     let mut cache_bytes = 0u64;
     let mut cache_roots = 0usize;
-    for (index, ratio) in [(0, 0u32), (2, 4), (3, 128)] {
+    // Independent expected ratios and completed rows for a fresh 64-token span.
+    for (index, ratio, valid) in [(0, 0u32, 0), (2, 4, 16), (3, 128, 0)] {
+        for arm in 0..2 {
+            ensure!(plans[arm].layers[index].route.ratio() == ratio);
+            ensure!(spans[arm].layers[index].compressed_count == valid);
+            ensure!(spans[arm].layers[index].indexer_count == valid);
+        }
         let mut layers = [
             allocate_layer_from_plan(&device, &plans[0].layers[index], false)?,
             allocate_layer_from_plan(&device, &plans[1].layers[index], false)?,
@@ -314,7 +320,7 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
             &cfg,
             &layers[0],
             &spans[0].layers[index],
-            ratio,
+            plans[0].layers[index].route,
             &packet,
             false,
         )?;
@@ -325,7 +331,7 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
             &cfg,
             &layers[1],
             &spans[1].layers[index],
-            ratio,
+            plans[1].layers[index].route,
             &packet,
             false,
         )?;
@@ -333,11 +339,11 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
         for (arm, layer) in layers.iter().enumerate() {
             boundaries(
                 layer,
-                ratio,
+                valid,
                 if arm == 0 { 0x4480 } else { 0xc480 },
                 &packet,
             )?;
-            let parts = semantic(layer, ratio)?;
+            let parts = semantic(layer, valid)?;
             let mut offset = 0;
             for part in parts {
                 let end = offset + part.len();
@@ -355,16 +361,16 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
             eprintln!(
                 "Q5_CACHE_ARM completed ratio={ratio} capacity={} semantic_bytes={offset} scope={}",
                 plans[arm].context_length,
-                if ratio == 0 {
+                if index == 0 {
                     "allocation_layout_copy_primitive"
                 } else {
                     "production_postprojection_tails"
                 }
             );
         }
-        if ratio == 4 {
+        if valid > 0 {
             // Actual native parameter rejection; this session is NEVER submitted.
-            let main = packet.main(4)?;
+            let main = packet.main(Route0731::Indexed)?;
             let main = main.borrowed();
             let mut rejected_session = exec.begin()?;
             let invalid = mlx_native::ops::deepseek_compressor::dispatch_deepseek_compressor(
@@ -407,7 +413,7 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
                 &cfg,
                 &layers[0],
                 &spans[0].layers[index],
-                ratio,
+                plans[0].layers[index].route,
                 &packet,
                 true,
             )?;
@@ -418,7 +424,7 @@ fn actual_cache_write_capacity_parity_fresh64() -> Result<()> {
                 &cfg,
                 &layers[1],
                 &spans[1].layers[index],
-                ratio,
+                plans[1].layers[index].route,
                 &packet,
                 true,
             )?;

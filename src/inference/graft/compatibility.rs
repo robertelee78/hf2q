@@ -113,10 +113,10 @@ impl CompressedKvShape {
         let cfg = crate::inference::models::deepseek4::Deepseek4Config::from_gguf(gguf)
             .context("graft bind: DeepSeek-V4 model config")?;
         let covered_layers: Vec<u32> = cfg
-            .compress_ratios
+            .layer_plans
             .iter()
             .enumerate()
-            .filter(|(_, ratio)| **ratio != 0)
+            .filter(|(_, plan)| plan.route0731().is_some_and(|route| !route.is_window()))
             .map(|(layer, _)| layer as u32)
             .collect();
         anyhow::ensure!(
@@ -127,7 +127,7 @@ impl CompressedKvShape {
         );
         Ok(Self {
             arch,
-            compress_ratios: cfg.compress_ratios.clone(),
+            compress_ratios: cfg.layer_plans.iter().map(|plan| plan.ratio()).collect(),
             covered_layers,
             n_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,

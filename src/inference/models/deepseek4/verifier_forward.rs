@@ -755,7 +755,7 @@ impl Deepseek4Model {
                                 None,
                                 Some(&mut session),
                             )
-                        } else if self.cfg.compress_ratios[layer] == 0 {
+                        } else if self.cfg.route0731(layer)?.is_window() {
                             self.forward_uncompressed_attention_prefill(
                                 sequence_state.as_ref(),
                                 token_batches[sequence],
@@ -1229,7 +1229,7 @@ impl Deepseek4Model {
             )
         } else {
             let state = state.context("DeepSeek-V4 nonzero prefill layer is missing state")?;
-            if self.cfg.compress_ratios[layer] == 0 {
+            if self.cfg.route0731(layer)?.is_window() {
                 self.forward_uncompressed_attention_prefill(
                     Some(state),
                     token_ids,
@@ -1257,13 +1257,13 @@ impl Deepseek4Model {
             span.start_position + span.token_count,
         )?;
         if *super::ffn_forward::ENCODER_STAGES {
+            use super::layer_plan::Route0731;
             session
                 .encoder_mut()
-                .profile_stage_boundary(match self.cfg.compress_ratios[layer] {
-                    0 => "DeepSeek-V4 uncompressed attention",
-                    4 => "DeepSeek-V4 compressed attention ratio-4",
-                    128 => "DeepSeek-V4 compressed attention ratio-128",
-                    _ => "DeepSeek-V4 compressed attention unknown-ratio",
+                .profile_stage_boundary(match self.cfg.route0731(layer)? {
+                    Route0731::Window => "DeepSeek-V4 uncompressed attention",
+                    Route0731::Indexed => "DeepSeek-V4 compressed attention ratio-4",
+                    Route0731::Dense => "DeepSeek-V4 compressed attention ratio-128",
                 })
                 .with_context(|| format!("profile DeepSeek-V4 layer-{layer} attention"))?;
         }
@@ -1557,7 +1557,7 @@ impl Deepseek4Model {
             )
         } else {
             let state = state.context("DeepSeek-V4 nonzero layer is missing its input state")?;
-            if self.cfg.compress_ratios[layer] == 0 {
+            if self.cfg.route0731(layer)?.is_window() {
                 self.forward_uncompressed_attention_one(
                     Some(state),
                     token_id,

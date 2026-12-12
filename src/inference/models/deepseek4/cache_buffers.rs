@@ -3,16 +3,16 @@
 use mlx_native::{DType, MlxBuffer, MlxDevice};
 
 use super::cache::{CacheBufferPlan, CacheError, CacheKind};
+use super::layer_plan::Route0731;
 use super::Deepseek4Config;
 
 const REQUIRED_WINDOW: u32 = 128;
 
 pub(super) fn completed_group_step(tokens_after: usize, ratio: u32) -> (Option<usize>, usize) {
-    if ratio == 0 {
-        return (None, 0);
-    }
     let ratio = ratio as usize;
-    let completed = tokens_after / ratio;
+    let Some(completed) = tokens_after.checked_div(ratio) else {
+        return (None, 0);
+    };
     let write = (tokens_after % ratio == 0).then(|| completed - 1);
     (write, completed)
 }
@@ -37,19 +37,11 @@ pub(super) fn validate_request(
         });
     }
     let expected = cfg.num_hidden_layers as usize;
-    if cfg.compress_ratios.len() != expected {
+    if cfg.layer_plans.len() != expected {
         return Err(CacheError::LayerCount {
             expected,
-            actual: cfg.compress_ratios.len(),
+            actual: cfg.layer_plans.len(),
         });
-    }
-    if let Some((layer, &ratio)) = cfg
-        .compress_ratios
-        .iter()
-        .enumerate()
-        .find(|(_, ratio)| !matches!(ratio, 0 | 4 | 128))
-    {
-        return Err(CacheError::CompressionRatio { layer, ratio });
     }
     Ok(())
 }
@@ -149,16 +141,16 @@ pub(super) fn allocate_optional(
 
 pub(super) fn compressor_state_plans(
     layer: usize,
-    ratio: u32,
+    route: Route0731,
     head_dim: usize,
     kv_kind: CacheKind,
     score_kind: CacheKind,
 ) -> Result<(Option<CacheBufferPlan>, Option<CacheBufferPlan>), CacheError> {
-    if ratio == 0 {
+    if route.is_window() {
         return Ok((None, None));
     }
-    let coefficient = usize::from(ratio == 4) + 1;
-    let shape = vec![1, coefficient * ratio as usize, coefficient * head_dim];
+    let coefficient = route.coefficient();
+    let shape = vec![1, coefficient * route.ratio() as usize, coefficient * head_dim];
     Ok((
         Some(buffer_plan(layer, kv_kind, shape.clone(), DType::F32)?),
         Some(buffer_plan(layer, score_kind, shape, DType::F32)?),

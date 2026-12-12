@@ -128,6 +128,7 @@ fn native_expert_mm_scratch_bytes(rows: u64, experts: u64) -> Result<u64> {
 }
 
 fn canonical_geometry(cfg: &Deepseek4Config) -> bool {
+    use super::super::layer_plan::Route0731;
     cfg.num_hidden_layers == 43
         && cfg.hidden_size == 4096
         && cfg.hidden_size_out == 16_384
@@ -148,25 +149,16 @@ fn canonical_geometry(cfg: &Deepseek4Config) -> bool {
         && cfg.sliding_window == 128
         && cfg.rope_head_dim == 64
         && cfg.vocab_size == 129_280
-        && cfg.compress_ratios.len() == 43
-        && cfg
-            .compress_ratios
-            .iter()
-            .filter(|&&ratio| ratio == 0)
-            .count()
-            == 2
-        && cfg
-            .compress_ratios
-            .iter()
-            .filter(|&&ratio| ratio == 4)
-            .count()
-            == 21
-        && cfg
-            .compress_ratios
-            .iter()
-            .filter(|&&ratio| ratio == 128)
-            .count()
-            == 20
+        && cfg.layer_plans.len() == 43
+        && cfg.layer_plans.iter().try_fold([0; 3], |mut counts, plan| {
+            let index = match plan.route0731()? {
+                Route0731::Window => 0,
+                Route0731::Indexed => 1,
+                Route0731::Dense => 2,
+            };
+            counts[index] += 1;
+            Some(counts)
+        }) == Some([2, 21, 20])
 }
 
 /// Checked structural accounting for the default, ungrafted/non-GLP/
@@ -478,10 +470,10 @@ mod tests {
             |cfg| cfg.sliding_window = 64,
             |cfg| cfg.rope_head_dim = 32,
             |cfg| cfg.vocab_size = 128_000,
-            |cfg| cfg.compress_ratios[0] = 4,
-            |cfg| cfg.compress_ratios[2] = 8,
+            |cfg| cfg.layer_plans[0] = cfg.layer_plans[2],
+            |cfg| cfg.layer_plans[2] = cfg.layer_plans[3],
             |cfg| {
-                let _ = cfg.compress_ratios.pop();
+                let _ = cfg.layer_plans.pop();
             },
         ];
         for mutate in mutations {

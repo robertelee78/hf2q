@@ -14,7 +14,7 @@ pub(super) fn check(
     spans: &[CacheSpan; 2],
     packet: &Packet,
 ) -> Result<usize> {
-    let mut bytes = cfg.compress_ratios.capacity() * size_of::<u32>()
+    let mut bytes = cfg.layer_plans.capacity() * size_of::<model::layer_plan::LayerPlan>()
         + (cfg.swiglu_clamp_experts.capacity() + cfg.swiglu_clamp_shared.capacity())
             * size_of::<f32>()
         + packet.roots.capacity() * size_of::<mlx_native::MlxBuffer>();

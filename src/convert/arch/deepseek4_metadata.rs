@@ -15,11 +15,16 @@ fn f32_req(config: &serde_json::Value, key: &'static str) -> f32 {
 }
 
 fn base_compress_ratios(config: &serde_json::Value, layers: u32) -> Vec<u32> {
+    use crate::inference::models::deepseek4::layer_plan::Route0731;
     let ratios = config["compress_ratios"]
         .as_array()
         .expect("config.json missing array `compress_ratios`")
         .iter()
-        .map(|v| v.as_u64().expect("compress ratio must be u32") as u32)
+        .map(|v| {
+            v.as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .expect("compress ratio must be u32")
+        })
         .collect::<Vec<_>>();
     let layer_count = layers as usize;
     assert!(
@@ -29,7 +34,7 @@ fn base_compress_ratios(config: &serde_json::Value, layers: u32) -> Vec<u32> {
     assert!(
         ratios[..layer_count]
             .iter()
-            .all(|v| matches!(v, 0 | 4 | 128)),
+            .all(|&v| Route0731::from_ratio(v).is_some()),
         "DeepSeek-V4 base compress ratios must be 0, 4, or 128"
     );
 
@@ -429,6 +434,14 @@ mod tests {
         };
         assert_eq!(emitted.len(), 43);
         assert_eq!(emitted, &ratios[..43]);
+    }
+
+    #[test]
+    #[should_panic(expected = "compress ratio must be u32")]
+    fn oversized_ratio_cannot_wrap_to_an_indexed_layer() {
+        let mut cfg = fixture();
+        cfg["compress_ratios"] = json!([0, 4_294_967_300_u64]);
+        let _ = build_metadata(&cfg, 21, None, None, Some("DeepSeek-V4-Flash-0731"));
     }
 
     #[test]

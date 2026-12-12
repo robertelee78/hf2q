@@ -29,6 +29,7 @@ use super::compressed_attention_indexer::{encode_ratio_four_indexer, RatioFourIn
 use super::compressed_attention_main::{encode_main_compressor, MainCompressorArena};
 use super::compressed_attention_weights::CompressedAttentionWeightsRef;
 use super::forward_support::{alloc, alloc_host_input};
+use super::layer_plan::Route0731;
 use super::Deepseek4Config;
 
 /// Row views of one joint row's batched projections and its outputs.
@@ -55,7 +56,7 @@ enum SparseDecodeWorkspace {
 
 /// Host-prepared state for one row of a ratio-4 or ratio-128 layer.
 pub(super) struct CompressedRowCore {
-    ratio: u32,
+    route: Route0731,
     position: usize,
     graft: usize,
     compressed_count: usize,
@@ -97,7 +98,7 @@ pub(super) fn plan_row_cores(
     caches: &[&Deepseek4Cache],
     steps: &[CacheStep],
     layer: usize,
-    ratio: u32,
+    route: Route0731,
 ) -> Result<Vec<JointRowCore>> {
     ensure!(
         caches.len() == steps.len(),
@@ -111,7 +112,7 @@ pub(super) fn plan_row_cores(
         .zip(steps)
         .enumerate()
         .map(|(row, (&cache, step))| {
-            let planned = if ratio == 0 {
+            let planned = if route.is_window() {
                 plan_window_row(device, cache, layer, step.position, head_dim)
                     .map(JointRowCore::Window)
             } else {
@@ -119,7 +120,7 @@ pub(super) fn plan_row_cores(
                     .layers
                     .get(layer)
                     .with_context(|| format!("missing layer-{layer} row cache step"))?;
-                plan_compressed_row(device, cfg, cache, layer, ratio, step.position, layer_step)
+                plan_compressed_row(device, cfg, cache, layer, route, step.position, layer_step)
                     .map(JointRowCore::Compressed)
             };
             planned.with_context(|| format!("plan DeepSeek-V4 layer-{layer} row {row} core"))
@@ -299,12 +300,12 @@ pub(super) fn plan_compressed_row(
     cfg: &Deepseek4Config,
     cache: &Deepseek4Cache,
     layer: usize,
-    ratio: u32,
+    route: Route0731,
     position: usize,
     step: &LayerCacheStep,
 ) -> Result<CompressedRowCore> {
     ensure!(
-        matches!(ratio, 4 | 128),
+        !route.is_window(),
         "DeepSeek-V4 layer {layer} is not a compressed attention layer"
     );
     let head_dim = cfg.head_dim as usize;
@@ -325,7 +326,7 @@ pub(super) fn plan_compressed_row(
     let compressed_count = usize::from(step.compressed_write_slot.is_some());
     let valid_compressed = step.compressed_valid_after;
     let layout = prepare_layout(
-        ratio,
+        route,
         1,
         position,
         graft,
@@ -334,7 +335,8 @@ pub(super) fn plan_compressed_row(
         cfg.index_top_k as usize,
         false,
     )?;
-    let selection = (ratio == 4)
+    let selection = route
+        .indexed()
         .then(|| {
             SelectionRequest::new(
                 cfg,
@@ -352,7 +354,7 @@ pub(super) fn plan_compressed_row(
             )
         })
         .transpose()?;
-    let main_compressor = MainCompressorArena::new(device, cfg, ratio, 1, compressed_count)?;
+    let main_compressor = MainCompressorArena::new(device, cfg, route, 1, compressed_count)?;
     let indexer = selection
         .as_ref()
         .map(|selection| RatioFourIndexerArena::new(device, cfg, 1, compressed_count, selection))
@@ -365,7 +367,7 @@ pub(super) fn plan_compressed_row(
     )?;
     if compressed_count == 1 {
         compressed_positions.as_logical_mut_slice::<u32>()?[0] =
-            u32::try_from(position + 1 - ratio as usize)
+            u32::try_from(position + 1 - route.ratio() as usize)
                 .context("DeepSeek-V4 compressed block position exceeds u32")?;
     }
     let storage_stride = layout.storage_stride;
@@ -386,7 +388,7 @@ pub(super) fn plan_compressed_row(
             .slice_view(0, attention_width)
             .with_shape(vec![1, 1, attention_width])?
     };
-    let sparse = if ratio == 4 && attention_width >= SPARSE_FLASH_MIN_TOP_K {
+    let sparse = if route.indexed() && attention_width >= SPARSE_FLASH_MIN_TOP_K {
         SparseDecodeWorkspace::Flash(SparseFlashDecodeArena::new(
             device,
             attention_width,
@@ -401,7 +403,7 @@ pub(super) fn plan_compressed_row(
         )?)
     };
     Ok(CompressedRowCore {
-        ratio,
+        route,
         position,
         graft,
         compressed_count,
@@ -452,7 +454,7 @@ pub(super) fn encode_compressed_row(
         registry,
         device,
         cfg,
-        core.ratio,
+        core.route,
         1,
         core.position,
         step.compressed_write_slot.unwrap_or(0) + core.graft,

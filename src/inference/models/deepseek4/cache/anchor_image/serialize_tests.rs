@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::Cell;
 use crate::inference::models::deepseek4::cache::CacheBufferPlan;
+use crate::inference::models::deepseek4::layer_plan::plans0731;
 
 #[path = "c1_anchor_layout_tests.rs"]
 mod c1_anchor_layout_tests;
@@ -8,7 +9,7 @@ mod c1_anchor_layout_tests;
 fn cache_plan(ratios: Vec<u32>, context: usize) -> Deepseek4CachePlan {
     let mut cfg = crate::inference::models::deepseek4::residency_tests::tiny_config();
     cfg.num_hidden_layers = ratios.len() as u32;
-    cfg.compress_ratios = ratios;
+    cfg.layer_plans = plans0731(ratios);
     Deepseek4CachePlan::for_context(&cfg, context).unwrap()
 }
 fn meta(plan: &Deepseek4CachePlan, layer: usize, role: usize) -> Option<BufferMetadata<'_>> {
@@ -72,7 +73,7 @@ fn deepseek_image_selected_plan_exact_length_without_payload_or_image_allocation
     cfg.max_position_embeddings = 1_048_576;
     cfg.head_dim = 512;
     cfg.index_head_dim = 128;
-    cfg.compress_ratios = (0..43).map(|i| if i < 2 { 0 } else if i % 2 == 0 { 4 } else { 128 }).collect();
+    cfg.layer_plans = plans0731((0..43).map(|i| if i < 2 { 0 } else if i % 2 == 0 { 4 } else { 128 }));
     let plan = Deepseek4CachePlan::for_context(&cfg, 262_144).unwrap();
     let image = image_plan(&plan, 262_144);
     assert_eq!(image.total, 1_822_444_296);
@@ -94,6 +95,7 @@ fn deepseek_image_all_seven_roles_and_zero_sections_use_actual_emitter() {
     let mut nonzero = 0;
     for (l, p) in plan.layers.iter().enumerate() {
         assert_eq!(&out[cursor..cursor + 4], &p.index.to_le_bytes());
+        assert_eq!(&out[cursor + 4..cursor + 8], &[0_u32, 4, 128][l].to_le_bytes());
         cursor += 64;
         for (r, n) in p.lengths.iter().enumerate() {
             assert_eq!(&out[cursor..cursor + *n], payloads[l][r].as_slice());
@@ -213,7 +215,7 @@ fn deepseek_image_checksum_append_cannot_grow_a_short_plan() {
 fn deepseek_image_actual_metal_cpu_roundtrip_compatibility() {
     let mut cfg = crate::inference::models::deepseek4::residency_tests::tiny_config();
     cfg.num_hidden_layers = 3;
-    cfg.compress_ratios = vec![0, 4, 128];
+    cfg.layer_plans = plans0731([0, 4, 128]);
     let plan = Deepseek4CachePlan::for_context(&cfg, 128).unwrap();
     assert_eq!(plan.resident_bytes, 66_624);
     let device = mlx_native::MlxDevice::new().expect("Metal required; no skip");

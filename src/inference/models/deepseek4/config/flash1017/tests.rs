@@ -20,7 +20,6 @@ fn fixture() -> Vec<(String, M)> {
     cfg.hidden_size = 32;
     cfg.index_head_dim = 32;
     cfg.hash_layer_count = 0;
-    cfg.compress_ratios = vec![0, 0, 2, 2, 2, 1, 1, 1, 0, 0, 0];
     cfg.swiglu_clamp_experts = vec![10.0; 8];
     cfg.swiglu_clamp_shared = vec![10.0; 8];
     let mut kv = metadata(&cfg);
@@ -28,6 +27,9 @@ fn fixture() -> Vec<(String, M)> {
     for (key, value) in &mut kv {
         if key == "general.architecture" {
             *value = M::String("deepseek41".into());
+        } else if key == "deepseek4.attention.compress_ratios" {
+            *key = "deepseek41.attention.compress_ratios".into();
+            *value = M::ArrayU32(vec![0, 0, 2, 2, 2, 1, 1, 1, 0, 0, 0]);
         } else {
             *key = key.replacen("deepseek4.", "deepseek41.", 1);
         }
@@ -113,11 +115,67 @@ fn refuses_inconsistent_sources_drafts_and_engram_before_loading() {
 }
 
 #[test]
+fn shared_indices_and_kv_have_distinct_publishers() {
+    use crate::inference::models::deepseek4::layer_plan::{
+        ActivationQuant::*, Compressor1017::*, LayerPlan, PreMix, SharedAttention, Source::*,
+    };
+    let (_dir, gguf) = open_fixture(&fixture());
+    let cfg = Deepseek4Model::load_config_only(&gguf).unwrap();
+    let expected = [
+        None,
+        None,
+        Some((Gated, Produce, Produce, None)),
+        Some((Gated, Reuse(2), Reuse(2), None)),
+        Some((Gated, Reuse(2), Produce, None)),
+        Some((Projection, Produce, Produce, Some(Produce))),
+        Some((Projection, Reuse(5), Produce, Some(Reuse(5)))),
+        Some((Projection, Reuse(5), Produce, Some(Reuse(5)))),
+    ];
+    assert_eq!(cfg.layer_plans.len(), expected.len());
+    for (layer, row) in expected.into_iter().enumerate() {
+        let plan = cfg.layer_plans[layer];
+        assert!(cfg.route0731(layer).is_err());
+        let attention = row.map(|(compressor, kv, index, candidates)| SharedAttention {
+            compressor,
+            kv,
+            index,
+            candidates,
+        });
+        assert_eq!(
+            plan,
+            LayerPlan::Flash1017 {
+                attention,
+                engram_slot: [1, 5].iter().position(|&id| id == layer),
+            }
+        );
+        let quant = plan.numerics();
+        assert!(!quant.per_head_q_norm);
+        assert_eq!(quant.pre_mix, PreMix::Carried);
+        assert_eq!(quant.window_kv, Fp8Block32);
+        assert_eq!(quant.before_wo_a, Some(Fp8Block32));
+        assert_eq!(quant.low_precision_linear_input, Some(Fp8Block32));
+        let owns = matches!(layer, 2 | 5);
+        assert_eq!(quant.compressed_kv, owns.then_some(Fp4Block16E4m3Scale));
+        assert_eq!(quant.index_key, owns.then_some(Mxfp4Block32));
+        assert_eq!(
+            quant.index_query,
+            matches!(layer, 2 | 4..=7).then_some(Mxfp4Block32)
+        );
+    }
+}
+
+#[test]
 fn architecture_not_a_similar_name_or_a_legacy_key_selects_the_variant() {
     let mut kv = fixture();
     let (_dir, gguf) = open_fixture(&kv);
     let cfg = Deepseek4Model::load_config_only(&gguf).unwrap();
-    assert_eq!(cfg.compress_ratios, [0, 0, 2, 2, 2, 1, 1, 1]);
+    assert_eq!(
+        cfg.layer_plans
+            .iter()
+            .map(|plan| plan.ratio())
+            .collect::<Vec<_>>(),
+        [0, 0, 2, 2, 2, 1, 1, 1]
+    );
     assert!(matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_)));
     let error = Deepseek4Model::load_from_gguf(&gguf).err().unwrap();
     assert!(error.to_string().contains("0731 execution path"));

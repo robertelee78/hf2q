@@ -20,9 +20,15 @@ fn valid_shape(plan:&CacheBufferPlan,valid:Option<usize>)->Result<Vec<usize>,Str
 fn roles<'a>(p:&'a crate::inference::models::deepseek4::cache::LayerCachePlan,pos:usize)
     ->Vec<(Stage,&'a CacheBufferPlan,Option<usize>)> {
     let mut out=vec![(Stage::CacheWindow,&p.window_kv,Some(pos.min(p.window_kv.shape[0])))];
-    let compressed=if p.compress_ratio==0 {0}else{pos/p.compress_ratio as usize};
-    if compressed>0 {if let Some(b)=p.compressed_kv.as_ref(){out.push((Stage::CacheCompressed,b,Some(compressed)));}}
-    if p.compress_ratio==4 && pos/4>0 {if let Some(b)=p.indexer_kv.as_ref(){out.push((Stage::CacheIndexer,b,Some(pos/4)));}}
+    let compressed = p.compressed_rows(pos);
+    if compressed > 0 {
+        if let Some(b) = &p.compressed_kv {
+            out.push((Stage::CacheCompressed, b, Some(compressed)));
+        }
+        if let Some(b) = &p.indexer_kv {
+            out.push((Stage::CacheIndexer, b, Some(compressed)));
+        }
+    }
     for (stage,b) in [(Stage::CacheMainKv,p.main_kv_state.as_ref()),(Stage::CacheMainScore,p.main_score_state.as_ref()),
         (Stage::CacheIndexerState,p.indexer_kv_state.as_ref()),(Stage::CacheIndexerScore,p.indexer_score_state.as_ref())] {
         if let Some(b)=b {out.push((stage,b,None));}
