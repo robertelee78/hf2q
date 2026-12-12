@@ -475,7 +475,7 @@ fn owned_b3_cli_bundle_preserves_every_payload_receipt_and_loads_through_d1a() {
         }
     }
     let device = mlx_native::MlxDevice::new().unwrap();
-    let weights = load_converted_b3(&a.output, drafter, device, token_identity(), 1).unwrap();
+    let weights = load_converted_b3(&a.output, drafter, device, token_identity(), 1, 1).unwrap();
     assert_eq!(weights.storage(), DsparkStorage::Bf16);
     assert_eq!(weights.config().hidden_size, 1024);
     assert_eq!(weights.config().experts, 8);
@@ -495,6 +495,7 @@ fn owned_b3_cli_bundle_preserves_every_payload_receipt_and_loads_through_d1a() {
         &reduced,
         mlx_native::MlxDevice::new().unwrap(),
         token_identity(),
+        1,
         1,
     )
     .unwrap();
@@ -643,6 +644,7 @@ fn deepseek41_mxfp4_profiles_load_original_dspark_values_with_native_target() {
             &path,
             mlx_native::MlxDevice::new().unwrap(),
             token_identity(),
+            1,
             1,
         )
         .unwrap();

@@ -147,7 +147,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// and all four selection shaders byte-identical.
 /// Re-reviewed 0.28.4 -> 0.28.5: the precision change is limited to
 /// DeepSeek V4.1 routing, not the Gemma witness or selection kernels.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.5";
+/// Re-reviewed 0.28.5 -> 0.28.7: V4.1 attention, matrix projections and a
+/// separate GPU-ID embedding path leave Gemma selection kernels unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.7";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

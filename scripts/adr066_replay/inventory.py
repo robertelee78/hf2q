@@ -209,7 +209,9 @@ def reference(source):
     weights = set()
     for call, attributes in metadata['calls'].items():
         if '.ffn.experts.' in call:
-            require(attributes['routed_token_rows'] == [0] and '.token_rows.0.' in call, call)
+            rows = attributes['routed_token_rows']
+            allowed = ([0], [1], [0, 1]) if '.site.mtp.' in call else ([0],)
+            require(rows in allowed and '.token_rows.' + '_'.join(map(str, rows)) + '.' in call, call)
         if '_gemm.site.' in call:
             base = call.split('.site.')[1].split('.weight.')[0]
             expected = {'2': base + '.weight', '3': base + '.scale'}

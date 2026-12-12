@@ -29,7 +29,7 @@ def converter_name(name):
     return key
 
 
-def rename_shards(source, directory, index):
+def rename_shards(source, directory, index, *, extra_weights=None):
     by_shard = {}
     for name, shard in index['weight_map'].items():
         by_shard.setdefault(shard, set()).add(name)
@@ -56,6 +56,9 @@ def rename_shards(source, directory, index):
                 payload.update(block)
                 writer.write(block)
             payloads[shard] = payload.hexdigest()
+    if extra_weights:
+        require(mapped.keys().isdisjoint(extra_weights), 'duplicate converter aliases')
+        mapped.update(extra_weights)
     write_json(directory / INDEX, {**index, 'weight_map': mapped})
     return payloads
 
@@ -141,12 +144,12 @@ def model_identity(output):
             'text_identity_sha256': text['identity_sha256']}, paths
 
 
-def convert(output, binary):
+def convert(output, binary, *, identify=model_identity):
     binary = Path(binary).resolve(strict=True)
     command = [str(binary), 'convert', str(output / 'checkpoint'), '--text-only', '--quant', PROFILE,
                '-o', str(output / 'model.hf2q.json')]
     flags = {'HF2Q_UNSAFE_EXPERIMENTS': '1'}
     identity = digest(binary)
     subprocess.run(command, env={**os.environ, **flags}, stdin=subprocess.DEVNULL, check=True)
-    model, paths = model_identity(output)
+    model, paths = identify(output)
     return {'command': command, 'environment': flags, 'hf2q_sha256': identity, 'model': model}, paths

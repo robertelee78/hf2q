@@ -16,7 +16,7 @@ const FP8: DeepSeek41ActivationFormat = DeepSeek41ActivationFormat::Fp8E4m3E8m0B
 
 pub(super) struct Rotary {
     pub(super) pairs: Option<MlxBuffer>,
-    base: MlxBuffer,
+    pub(super) base: MlxBuffer,
     pub(super) compressed: MlxBuffer,
 }
 
@@ -125,19 +125,8 @@ impl Encode<'_, '_> {
         } else {
             &self.rotary.base
         };
-        let a = self.linear(x, &format!("blk.{layer}.attn_q_a.weight"), true, true)?;
-        let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
-        // Only q_a is normalized. There is no per-head normalization after q_b.
-        let q = self.linear(&qr, &format!("blk.{layer}.attn_q_b.weight"), true, true)?;
-        let q = self.rotate(&q.with_shape(vec![self.rows, HEADS, DIM])?, phases, false)?;
-        let kv = self.linear(x, &format!("blk.{layer}.attn_kv.weight"), true, true)?;
-        let kv = self.norm(&kv, &format!("blk.{layer}.attn_kv_a_norm.weight"))?;
-        let kv = self.rope(&kv.with_shape(vec![self.rows, 1, DIM])?, phases, false)?;
-        let window = self
-            .quant_bf16(&kv.with_shape(vec![self.rows, DIM])?, FP8)?
-            .with_shape(vec![1, self.rows, DIM])?;
-        #[cfg(test)]
-        trace::quant(&format!("blk.{layer}.window"), &kv, &window)?;
+        let (qr, q) = self.query(layer, x, phases)?;
+        let window = self.window(layer, x, phases)?;
         self.shared_attention(layer, x, &qr, arena, buffers)?;
         let top_k = if compressed {
             arena.top_k(layer)?
@@ -213,7 +202,6 @@ impl Encode<'_, '_> {
             WINDOW as u32,
             true,
         )?;
-        let values = self.f32(&output.with_shape(vec![self.rows, HEADS, DIM])?)?;
         #[cfg(test)]
         {
             let end = self.start + self.rows;
@@ -233,6 +221,47 @@ impl Encode<'_, '_> {
                 }
             }
         }
+        self.attention_output(layer, &output, phases)
+    }
+
+    pub(super) fn query(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+        phases: &MlxBuffer,
+    ) -> Result<(MlxBuffer, MlxBuffer)> {
+        let a = self.linear(x, &format!("blk.{layer}.attn_q_a.weight"), true, true)?;
+        let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
+        // Only q_a is normalized. There is no per-head normalization after q_b.
+        let q = self.linear(&qr, &format!("blk.{layer}.attn_q_b.weight"), true, true)?;
+        let q = self.rotate(&q.with_shape(vec![self.rows, HEADS, DIM])?, phases, false)?;
+        Ok((qr, q))
+    }
+
+    pub(super) fn window(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+        phases: &MlxBuffer,
+    ) -> Result<MlxBuffer> {
+        let kv = self.linear(x, &format!("blk.{layer}.attn_kv.weight"), true, true)?;
+        let kv = self.norm(&kv, &format!("blk.{layer}.attn_kv_a_norm.weight"))?;
+        let kv = self.rope(&kv.with_shape(vec![self.rows, 1, DIM])?, phases, false)?;
+        let window = self
+            .quant_bf16(&kv.with_shape(vec![self.rows, DIM])?, FP8)?
+            .with_shape(vec![1, self.rows, DIM])?;
+        #[cfg(test)]
+        trace::quant(&format!("blk.{layer}.window"), &kv, &window)?;
+        Ok(window)
+    }
+
+    pub(super) fn attention_output(
+        &mut self,
+        layer: usize,
+        output: &MlxBuffer,
+        phases: &MlxBuffer,
+    ) -> Result<MlxBuffer> {
+        let values = self.f32(&output.with_shape(vec![self.rows, HEADS, DIM])?)?;
         let rotated = self.rope(&values, phases, true)?;
         let values = self.fake_quant(&rotated.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
         #[cfg(test)]

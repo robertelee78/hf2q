@@ -113,14 +113,26 @@ fn view(x: &MlxBuffer) -> Result<TensorView<'_>> {
 }
 
 pub(super) fn append(model: &mut Flash1017, tokens: &[u32], path: &Path) -> Result<MlxBuffer> {
+    capture_main(model, tokens, path, |model, tokens| {
+        model.forward(tokens).map(|logits| (logits, ()))
+    })
+    .map(|(logits, ())| logits)
+}
+
+pub(super) fn capture_main<T>(
+    model: &mut Flash1017,
+    tokens: &[u32],
+    path: &Path,
+    forward: impl FnOnce(&mut Flash1017, &[u32]) -> Result<(MlxBuffer, T)>,
+) -> Result<(MlxBuffer, T)> {
     ensure!(!path.exists(), "refusing to overwrite {}", path.display());
     ensure!(
         ACTIVE.replace(Some(Capture::new())).is_none(),
         "nested B3 capture"
     );
-    let result = model.forward(tokens);
+    let result = forward(model, tokens);
     let buffers = ACTIVE.take().context("missing B3 capture")?;
-    let logits = result?;
+    let (logits, taps) = result?;
     let mut views = buffers
         .iter()
         .map(|(name, x)| Ok((name.as_str(), view(x)?)))
@@ -143,5 +155,50 @@ pub(super) fn append(model: &mut Flash1017, tokens: &[u32], path: &Path) -> Resu
     ));
     views.push(("logits", view(&logits)?));
     serialize_to_file(views, None, path)?;
-    Ok(logits)
+    Ok((logits, taps))
+}
+
+// The stage calls the same KV projection twice, first for committed
+// main features, then for the temporary block. Keep both complete traces.
+pub(super) fn main_kv<T>(layer: usize, project: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !ACTIVE.with_borrow(Option::is_some) {
+        return project();
+    }
+    let mut outer = ACTIVE.replace(Some(Capture::new())).unwrap();
+    let result = project();
+    let prefix = format!("blk.{layer}.");
+    for (label, value) in ACTIVE.take().unwrap() {
+        let key = label.replacen(&prefix, &format!("{prefix}main."), 1);
+        ensure!(
+            outer.insert(key, value).is_none(),
+            "duplicate main KV trace"
+        );
+    }
+    ACTIVE.set(Some(outer));
+    result
+}
+
+pub(super) fn capture_draft(
+    path: &Path,
+    forward: impl FnOnce() -> Result<Option<DraftBlock>>,
+) -> Result<Option<DraftBlock>> {
+    ensure!(!path.exists(), "refusing to overwrite {}", path.display());
+    ensure!(
+        ACTIVE.replace(Some(Capture::new())).is_none(),
+        "nested B3 capture"
+    );
+    let result = forward();
+    let buffers = ACTIVE.take().context("missing B3 capture")?;
+    let block = result?;
+    let mut views = buffers
+        .iter()
+        .map(|(name, x)| Ok((name.as_str(), view(x)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(output) = &block {
+        views.push(("ids", view(&output.ids)?));
+        views.push(("logits", view(&output.logits)?));
+        views.push(("confidence", view(&output.confidence)?));
+    }
+    serialize_to_file(views, None, path)?;
+    Ok(block)
 }

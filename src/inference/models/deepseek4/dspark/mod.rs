@@ -306,6 +306,7 @@ pub(crate) fn load_converted_b3(
     device: MlxDevice,
     token_map: TokenMapIdentity,
     merge_count: usize,
+    padding_token_id: usize,
 ) -> Result<DsparkWeights, DsparkLoadError> {
     let mut config = DsparkConfig::reference();
     config.context_length = 16;
@@ -324,6 +325,7 @@ pub(crate) fn load_converted_b3(
         target: metadata::TargetGeometry { layers: 8, experts: 16, experts_per_token: 6 },
         token_map,
         merge_count,
+        padding_token_id,
     };
     let target = Arc::new(DsparkTargetWeights::load_synthetic_path(target_path, device.clone(), &contract)?);
     let drafter = open_header(drafter_path, ArtifactRole::Drafter)?;

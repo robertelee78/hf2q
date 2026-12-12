@@ -211,7 +211,7 @@ pub(super) fn validate_target(
         expect_f32(gguf, role, &format!("deepseek41.{key}"), expected)?;
     }
     super::metadata::expect_bool(gguf, role, "deepseek41.expert_weights_norm", true)?;
-    validate_token_settings(gguf, role)?;
+    validate_token_settings(gguf, role, contract.padding_token_id)?;
     let token_map = validate_token_map(gguf, contract, role)?;
     if c.target_layers
         .iter()

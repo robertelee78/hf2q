@@ -3,6 +3,10 @@
 
 mod attention;
 mod compressor;
+mod draft;
+mod draft_heads;
+#[cfg(test)]
+mod draft_tests;
 mod ffn;
 mod hc;
 mod index;
@@ -29,6 +33,8 @@ use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights}
 use crate::serve::gpu::GpuContext;
 use anyhow::{ensure, Context, Result};
 use attention::Rotary;
+use draft::GraphWeights;
+pub use draft::{Draft, DraftBlock, MainTaps};
 use half::slice::HalfFloatSliceExt;
 use mlx_native::gguf::GgufFile;
 use mlx_native::graph::GraphSession;
@@ -54,7 +60,7 @@ struct Encode<'a, 'g> {
     registry: &'a mut KernelRegistry,
     device: &'a MlxDevice,
     cfg: &'a Deepseek4Config,
-    weights: &'a Deepseek4Weights,
+    weights: GraphWeights<'a>,
     shape: DeepSeek41Shape,
     start: usize,
     rows: usize,
@@ -143,6 +149,17 @@ impl Flash1017 {
     /// A single token uses the same layer loop and cache as a matrix append.
     /// Publish neither hashes nor cursors until all GPU work has completed.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        self.forward_inner(tokens, None)
+    }
+
+    /// Retain the three attention inputs only when a drafter consumes them.
+    pub fn forward_with_taps(&mut self, tokens: &[u32]) -> Result<(MlxBuffer, MainTaps)> {
+        let taps = MainTaps::allocate(self, tokens.len())?;
+        let logits = self.forward_inner(tokens, Some(&taps))?;
+        Ok((logits, taps))
+    }
+
+    fn forward_inner(&mut self, tokens: &[u32], taps: Option<&MainTaps>) -> Result<MlxBuffer> {
         let rows = tokens.len();
         let start = self.cache.position();
         let mut pass = self.arena.begin_forward(start, rows)?;
@@ -174,7 +191,7 @@ impl Flash1017 {
                     registry,
                     device,
                     cfg,
-                    weights: &self.weights,
+                    weights: GraphWeights::Target(&self.weights),
                     shape: self.shape,
                     start,
                     rows,
@@ -185,7 +202,7 @@ impl Flash1017 {
                     let state = graph.embed(tokens)?;
                     let selected = prefetch.wait()?;
                     let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
-                    graph.layers(storage, &mut pass, state, selected, width, self.flash)
+                    graph.layers(storage, &mut pass, state, selected, width, self.flash, taps)
                 })();
                 // Settle even a partially encoded pass before allowing rollback.
                 session.finish()?;
@@ -247,6 +264,7 @@ impl Encode<'_, '_> {
         selected: &[half::bf16],
         width: usize,
         flash: bool,
+        taps: Option<&MainTaps>,
     ) -> Result<MlxBuffer> {
         for (layer, plan) in self.cfg.layer_plans.iter().enumerate() {
             if let LayerPlan::Flash1017 {
@@ -271,6 +289,9 @@ impl Encode<'_, '_> {
                     );
                 }
                 state = self.inject_engram(layer, &state, &gathered, None)?;
+            }
+            if let Some(taps) = taps {
+                taps.record(self, layer, &state)?;
             }
             #[cfg(test)]
             trace::hold(&format!("blk.{layer}.residual_in"), &state)?;

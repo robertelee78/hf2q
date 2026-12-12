@@ -12,7 +12,11 @@ use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
 const MIX_WIDTH: usize = (2 + LANES) * LANES;
 
 impl Encode<'_, '_> {
-    fn collapse(&mut self, residual: &MlxBuffer, pre_mix: &MlxBuffer) -> Result<MlxBuffer> {
+    pub(super) fn collapse(
+        &mut self,
+        residual: &MlxBuffer,
+        pre_mix: &MlxBuffer,
+    ) -> Result<MlxBuffer> {
         let hidden = self.shape.hidden_dim();
         let collapsed = alloc(
             self.device,

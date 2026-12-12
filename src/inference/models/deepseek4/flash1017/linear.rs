@@ -5,7 +5,8 @@ use mlx_native::ops::deepseek41_activation_quant::{
     dispatch_deepseek41_activation_fake_quant_bf16, DeepSeek41ActivationQuantLayout,
 };
 use mlx_native::ops::deepseek41_projection::{
-    dispatch_deepseek41_block32, dispatch_deepseek41_projection,
+    dispatch_deepseek41_block32, dispatch_deepseek41_dspark_projection,
+    dispatch_deepseek41_projection,
 };
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::dense_gemv_bf16::{dense_gemv_bf16_f32, dense_gemv_bf16_f32_tiled4};
@@ -248,7 +249,22 @@ impl Encode<'_, '_> {
         // Preserve the reference reduction for control projections and
         // unquantized BF16 inputs. A single BF16 tie before indexer K norm
         // can change the published key even when this append's logits match.
-        if !fp8_input && (!round_output || weight.ggml_type == GgmlType::BF16) {
+        // DSpark's block is a matrix even for a single committed token.
+        // Its F32 controls and decoded FP8 linears use matrix reduction
+        // order, but the shared vocabulary head remains a target projection.
+        if matches!(self.weights, GraphWeights::Draft(_)) && name != "output.weight" {
+            self.session
+                .barrier_between(&[input, weight.buffer], &[&out]);
+            dispatch_deepseek41_dspark_projection(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weight.buffer,
+                &out,
+            )
+            .with_context(|| format!("encode DSpark matrix projection {name}"))?;
+        } else if !fp8_input && (!round_output || weight.ggml_type == GgmlType::BF16) {
             self.session
                 .barrier_between(&[input, weight.buffer], &[&out]);
             dispatch_deepseek41_projection(
@@ -367,7 +383,7 @@ mod tests {
             registry,
             device: &device,
             cfg: &cfg,
-            weights: &weights,
+            weights: GraphWeights::Target(&weights),
             shape: DeepSeek41Shape::Main,
             start: 0,
             rows: ROWS,
