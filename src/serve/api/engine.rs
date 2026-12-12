@@ -11108,7 +11108,11 @@ fn try_decode_batch_deepseek4_cohort(
                     lane.handle,
                 ));
             }
-            Deepseek4DecodeOwnership::Finalize => match lane.state.finish(registration, None) {
+            Deepseek4DecodeOwnership::Finalize => match lane.state.finish(
+                sessions[lane.slot_index].committed_tokens(),
+                registration,
+                None,
+            ) {
                 Ok(completion) => {
                     let delivered = fire_deepseek4_completion(lane.reply, completion);
                     if delivered {
@@ -11547,7 +11551,7 @@ fn settle_deepseek4_decode_lane(
                 SlotReply::Unary(_) => None,
                 SlotReply::Stream { events, .. } => Some(events),
             };
-            match state.finish(registration, events) {
+            match state.finish(sessions[slot_index].committed_tokens(), registration, events) {
                 Ok(completion) => {
                     let delivered = fire_deepseek4_completion(reply, completion);
                     if delivered {

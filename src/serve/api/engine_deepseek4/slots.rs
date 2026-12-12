@@ -379,7 +379,6 @@ pub(crate) struct Deepseek4SlotState {
     thinking_budget: Option<Deepseek4ThinkingBudgetState>,
     max_tokens: usize,
     generated: Vec<u32>,
-    witness_ledger: Option<Vec<u32>>,
     logprobs: Option<Vec<TokenLogprobRecord>>,
     decode_ids: Vec<u32>,
     decode_prefix: String,
@@ -531,7 +530,6 @@ impl Deepseek4SlotState {
             thinking_budget,
             max_tokens,
             generated: Vec::with_capacity(max_tokens),
-            witness_ledger: None,
             logprobs,
             decode_ids: Vec::new(),
             decode_prefix: String::new(),
@@ -605,9 +603,6 @@ impl Deepseek4SlotState {
         {
             self.finish_reason = "stop";
             self.finished = true;
-            if self.params.omp_trace.is_some() {
-                self.witness_ledger = Some(loaded.committed_tokens.clone());
-            }
             return Ok(None);
         }
 
@@ -665,9 +660,6 @@ impl Deepseek4SlotState {
         }
 
         if self.finished {
-            if self.params.omp_trace.is_some() {
-                self.witness_ledger = Some(loaded.committed_tokens.clone());
-            }
             self.progress.advance_decode(self.generated.len());
             Ok(None)
         } else {
@@ -705,6 +697,7 @@ impl Deepseek4SlotState {
 
     pub(crate) fn finish(
         mut self,
+        committed_tokens: &[u32],
         registration: Option<&ModelRegistration>,
         events: Option<&mpsc::Sender<GenerationEvent>>,
     ) -> Result<Deepseek4SlotCompletion> {
@@ -720,8 +713,9 @@ impl Deepseek4SlotState {
             self.finish_reason,
         )?;
         if let Some(trace) = &self.params.omp_trace {
-            trace.complete(&self.prompt_tokens, self.witness_ledger.as_deref()
-                .context("missing E6 committed slot ledger")?, self.cached_tokens)?;
+            // Joint ticks share a model, not a KV ledger. Read the owning
+            // session only after the scheduler has selected this finalizer.
+            trace.complete(&self.prompt_tokens, committed_tokens, self.cached_tokens)?;
         }
         let semantic_ttft = self
             .stream_router
