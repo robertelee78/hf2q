@@ -18,7 +18,7 @@ def token_hash(tokens):
     return sha256(struct.pack(f'<{len(tokens)}I', *tokens)).hexdigest()
 
 
-def check_prefix(family, usage, row, previous, foreign):
+def check_prefix(family, usage, row, previous, foreign, *, after_cancel=False):
     p, c, n = usage_counts(usage)
     prompt = row['prompt_token_ids']
     committed = row['committed_token_ids']
@@ -45,9 +45,10 @@ def check_prefix(family, usage, row, previous, foreign):
         require(action in ('live', 'recovery-anchor') and 0 < c <= lcp, 'cold or overclaimed prefix')
         require(all(other['committed_token_ids'][:c] != prompt[:c] for other in foreign),
                 'hit cannot be distinguished from another conversation')
-        if family == '0731' and action == 'recovery-anchor':
-            # 0731 saves a checkpoint *before* its eight-token native generation
-            # cue. It cannot restore an arbitrary token LCP (ADR-066 E5).
+        if family == '0731' and (action == 'recovery-anchor' or after_cancel):
+            # On cancellation the worker restores the checkpoint immediately.
+            # The next request therefore sees it as live, eight tokens before
+            # the prior prompt end, not as a second recovery-anchor restore.
             require(c == prior_p - 8, 'lost 0731 native checkpoint')
             policy = '0731-native-anchor'
         elif lcp >= prior_p:
@@ -224,7 +225,7 @@ def cancel_recover(port, directory, trace, family, body, final, previous, foreig
     require(reply['content'] == marker and not reply['calls'], 'recovery answer incorrect')
     rid = reply['response_id']
     rows, transactions = trace.completed({rid})
-    prefix = check_prefix(family, reply['usage'], rows[rid], previous, foreign)
+    prefix = check_prefix(family, reply['usage'], rows[rid], previous, foreign, after_cancel=True)
     progress = transactions[rid]
     # Rollback may return a shorter committed anchor than the original live
     # cursor. Neither the cancelled suffix nor another client can count as a hit.

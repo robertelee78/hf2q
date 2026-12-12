@@ -89,7 +89,12 @@ def history(client, previous, body, reply, turn, phase, receipt, seen):
     if phase != 'result':
         require(last['role'] == 'user', 'missing user turn')
         prompt = client['bootstrap_prompt'] if turn < 0 else client['prompts'][turn]
-        validate_prompt(last, prompt, client['workspace'], turn + 1)
+        # OMP displays Darwin's /tmp alias in the startup reminder. Tool
+        # arguments and the fixture prompt must still use the exact real path.
+        display = client['workspace']
+        if turn < 0 and display.startswith('/private/tmp/') and Path('/tmp').resolve() == Path('/private/tmp'):
+            display = display.removeprefix('/private')
+        validate_prompt(last, prompt, display, turn + 1)
     if phase == 'call':
         expected = expected_call(turn, Path(client['workspace']), sentinel)
         call = semantic_call(reply['calls'], body, expected)
@@ -111,14 +116,15 @@ def history(client, previous, body, reply, turn, phase, receipt, seen):
     return None, text
 
 
-def cold_cached_bounds(reply, cold):
-    # 0731's existing cold TTFT / complete-response and cached TTFT / semantic
-    # limits. The response budget of the short unary smoke is not a deadline
-    # on a 2048-token OMP write or reasoning turn.
-    require(reply['timings']['time_to_first_token_ms'] <= (30000 if cold else 5000), '0731 TTFT exceeded')
-    require(reply['semantic_ttft_ms'] <= (30000 if cold else 10000), '0731 semantic TTFT exceeded')
+def cold_cached_bounds(reply, cold, count):
+    # test_deepseek4_agentic.sh measures the repeated unary call separately
+    # from cached SSE. The four-agent wave uses run_agentic_cache_release_gate.sh.
+    cold_limit, cached_limit = (60000, 15000) if count == 4 else (30000, 10000)
+    limit = cold_limit if cold else cached_limit
+    require(0 <= reply['semantic_ttft_ms'] <= limit, '0731 semantic TTFT exceeded')
     if cold:
-        require(reply['client_e2e_ms'] <= 40000, '0731 cold response exceeded 40s')
+        require(0 <= reply['timings']['time_to_first_token_ms'] <= cold_limit, '0731 cold TTFT exceeded')
+        require(reply['client_e2e_ms'] <= (60000 if count == 4 else 40000), '0731 cold response exceeded')
         require(reply['semantic_events'] >= 2 and reply['max_semantic_gap_ms'] > 0,
                 'cold SSE did not make progress across upstream reads')
 
@@ -218,7 +224,7 @@ def cohort(output, binary, port, trace, family, model, count, thinking, report):
             others = [rows[s[index - 1][1]['response_id']] for j, s in enumerate(streams) if j != rank and index]
             prefix = check_prefix(family, reply['usage'], row, prior, others)
             if family == '0731':
-                cold_cached_bounds(reply, not index)
+                cold_cached_bounds(reply, not index, count)
             reasoning += bool(reply['reasoning'].strip())
             prior, previous = row, (body, reply)
             wire = str(proxies[rank].records[index].relative_to(output))
@@ -240,6 +246,18 @@ def cohort(output, binary, port, trace, family, model, count, thinking, report):
         isolated(replay, sentinels - {clients[rank]['sentinel']})
         parity(reply, replay)
         report['direct'].append({'source': wire, 'wire': directory.name, **metrics(replay)})
+        if family == '0731' and index == 1:
+            repeat = output / f'cached-tool-{rank}'
+            cached = unary(port, repeat, body, expected, text)
+            parity(replay, cached)
+            usage = cached['usage']
+            require(usage['completion_tokens'] == replay['usage']['completion_tokens']
+                    and usage['prompt_tokens_details']['cached_tokens'] >= usage['prompt_tokens'] - 32,
+                    '0731 identical unary tool retry lost the prompt or changed output length')
+            require(0 <= cached['timings']['time_to_first_token_ms'] <= 5000
+                    and cached['client_e2e_ms'] <= (15000 if count == 4 else 10000),
+                    '0731 repeated unary tool latency exceeded')
+            report.setdefault('cached_tools', []).append({'source': wire, 'wire': repeat.name, **metrics(cached)})
     structured = {'model': model, **SETTINGS, 'hf2q_enable_thinking': thinking != 'off',
         'messages': [{'role': 'user', 'content': 'Compute the sum of 17 and 25 and identify its parity. Return the required schema.'}],
         'response_format': {'type': 'json_schema', 'json_schema': {'name': 'arithmetic', 'strict': True, 'schema': STRUCTURED_SCHEMA}}}

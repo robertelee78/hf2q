@@ -4,12 +4,18 @@ import unittest
 from adr066_reference_wire import encode
 from deepseek_omp_cache import check_prefix, check_transaction, token_hash
 from deepseek_omp_compare import fairness, limit
-from deepseek_omp_task import parity, semantic_call
+from deepseek_omp_task import cold_cached_bounds, parity, semantic_call
 from deepseek_omp_wire import StreamFraming, TaskStream
 
 
 class WireEdges(unittest.TestCase):
     head = b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n'
+
+    def test_stream_deadline_is_at_first_semantic_read_not_first_role(self):
+        for count, limit in ((1, 10000), (4, 15000)):
+            reply = {'timings': {'time_to_first_token_ms': 50}, 'semantic_ttft_ms': limit + 1}
+            with self.assertRaisesRegex(ValueError, 'semantic TTFT'):
+                cold_cached_bounds(reply, False, count)
 
     @staticmethod
     def chunk(data):
@@ -67,7 +73,7 @@ class WireEdges(unittest.TestCase):
 
 
 class PrefixEdges(unittest.TestCase):
-    def check(self, count, *, family='1017', action='live', prompt=None, **overrides):
+    def check(self, count, *, family='1017', action='live', prompt=None, after_cancel=False, **overrides):
         prior = {'prompt_token_ids': list(range(20)), 'committed_token_ids': list(range(23)), 'fingerprint': 'ac'}
         if prompt is None:
             prompt = list(range(24))
@@ -76,7 +82,7 @@ class PrefixEdges(unittest.TestCase):
         row = {'event': 'complete', 'cache_action': action, 'prompt_token_ids': prompt,
                'committed_token_ids': prompt, 'cached_tokens': count, 'fingerprint': 'ac',
                'restored_sha256': token_hash(prompt[:count]), **overrides}
-        return check_prefix(family, usage, row, prior, [])
+        return check_prefix(family, usage, row, prior, [], after_cancel=after_cancel)
 
     def test_append_uses_prior_output_without_overclaim(self):
         self.assertEqual(self.check(22)['lcp'], 23)
@@ -99,6 +105,14 @@ class PrefixEdges(unittest.TestCase):
                 self.check(count, family='0731', action='recovery-anchor')
         with self.assertRaisesRegex(ValueError, 'append'):
             self.check(12, action='recovery-anchor')
+
+    def test_cancelled_0731_suffix_must_resume_at_the_exact_live_checkpoint(self):
+        self.assertEqual(self.check(12, family='0731', after_cancel=True)['cached_tokens'], 12)
+        for count in (11, 13, 23):
+            with self.assertRaisesRegex(ValueError, 'checkpoint'):
+                self.check(count, family='0731', after_cancel=True)
+        with self.assertRaisesRegex(ValueError, 'append'):
+            self.check(12, family='0731')
 
     def test_same_cursor_is_not_another_transaction(self):
         events = []
