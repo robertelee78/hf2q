@@ -136,7 +136,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.27.2 -> 0.28.0 (`8b97a89` -> `0692477`): both witness
 /// ops and all four selection shaders are byte-identical. IQ expert kernels
 /// and changed native enum discriminants do not qualify other model paths.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.0";
+/// Re-reviewed 0.28.0 -> 0.28.1 (`0692477` -> `43e4ddb`): both witness
+/// ops and all four selection shaders remain byte-identical. The new IQ
+/// formats do not change the Gemma routing witness protocol.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.1";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
