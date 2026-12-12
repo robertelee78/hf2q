@@ -342,7 +342,7 @@ fn tool_result_capacity_exports_eight_actual_input_vectors() {
                 .unwrap()
                 .iter()
                 .all(|t| t["function"]["strict"] == false));
-            let controls = reasoning_controls_from_request(&req).unwrap();
+            let controls = reasoning_controls_from_request(&req, Some(&reg)).unwrap();
             let thinking = resolve_api_enable_thinking(
                 controls.thinking_enabled_override(),
                 crate::serve::template_supports_enable_thinking(template),
@@ -350,7 +350,7 @@ fn tool_result_capacity_exports_eight_actual_input_vectors() {
             let kwargs = resolve_api_template_kwargs(
                 Some(&reg),
                 req.chat_template_kwargs.as_ref(),
-                controls.deepseek_reasoning_effort_tier(),
+                controls.effort,
             );
             if c.family.starts_with("qwen") {
                 assert!(thinking);

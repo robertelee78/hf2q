@@ -72,6 +72,14 @@ impl DeepseekEncoding {
     }
 }
 
+pub(super) fn normalize_v41_roles<'a>(roles: impl Iterator<Item = &'a mut String>) {
+    for role in roles {
+        if role == "developer" {
+            "system".clone_into(role);
+        }
+    }
+}
+
 /// The E1 encoder owns the native controls, ordered arguments and DSML. Pass
 /// only native options here, without applying 0731's string-tier defaults.
 pub(super) fn render_v41(
@@ -81,6 +89,8 @@ pub(super) fn render_v41(
     kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> anyhow::Result<String> {
     let mut messages: Vec<v41::Message> = serde_json::from_value(serde_json::to_value(messages)?)?;
+    // Offline render callers do not pass through HTTP request preparation.
+    normalize_v41_roles(messages.iter_mut().map(|message| &mut message.role));
     if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
         if messages.first().is_none_or(|message| message.role != "system") {
             messages.insert(0, v41::Message::new("system", ""));

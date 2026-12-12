@@ -101,11 +101,11 @@ fn gemma4_two_wire_prefix_failure_analyzer() {
             schema::ToolChoiceValue::Auto));
         let tools = req.tools.as_deref().unwrap();
         assert_eq!(tools.len(), 3);
-        let controls = reasoning_controls_from_request(&req).unwrap();
+        let controls = reasoning_controls_from_request(&req, Some(&reg)).unwrap();
         let thinking = resolve_api_enable_thinking(controls.thinking_enabled_override(),
             crate::serve::template_supports_enable_thinking(&template));
         let kwargs = resolve_api_template_kwargs(Some(&reg), req.chat_template_kwargs.as_ref(),
-            controls.deepseek_reasoning_effort_tier());
+            controls.effort);
         assert!(kwargs.is_none(), "no alternate family/history kwargs");
         let current = json!({"tools":v["tools"],"thinking":thinking,"kwargs":kwargs});
         if let Some(previous) = &controls_prior { assert_eq!(previous, &current); }

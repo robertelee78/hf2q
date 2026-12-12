@@ -275,7 +275,7 @@ fn deepseek_exact_native_prefix_post_oracle() {
         ));
         let tools = req.tools.as_deref().unwrap();
         assert_eq!(tools.len(), 3);
-        let controls = reasoning_controls_from_request(&req).unwrap();
+        let controls = reasoning_controls_from_request(&req, Some(&registration)).unwrap();
         let thinking = resolve_api_enable_thinking(
             controls.thinking_enabled_override(),
             crate::serve::template_supports_enable_thinking(&template),
@@ -283,7 +283,7 @@ fn deepseek_exact_native_prefix_post_oracle() {
         let kwargs = resolve_api_template_kwargs(
             Some(&registration),
             req.chat_template_kwargs.as_ref(),
-            controls.deepseek_reasoning_effort_tier(),
+            controls.effort,
         );
         assert_eq!(
             kwargs.as_ref().unwrap().get("reasoning_effort"),

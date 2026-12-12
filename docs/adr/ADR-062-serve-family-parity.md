@@ -120,7 +120,13 @@ Raising the bound requires a hands-on qualification at the new width. Docs and
 - `reasoning_effort`, its `reasoning.{effort,enabled,max_tokens}` aliases, and
   `thinking_token_budget` MUST be accepted on every family with one effort
   table (none/minimal off; low 512; medium 2048; high 8192; xhigh/max no
-  ceiling; DeepSeek native tiers mapped, `medium` -> `high`).
+  ceiling; DeepSeek-V4 0731 native tiers mapped, `medium` -> `high`).
+- DeepSeek-V4.1 1017 (ADR-066 E3) defaults to thinking at effort 75.
+  `low` maps to 50, `medium` and `high` to 75, `xhigh` and `max` to 100.
+  Named levels keep their own ceilings. Integer efforts and decimal strings
+  1–50 use the low ceiling, 51–75 the high ceiling, and 76–100 no ceiling.
+  The ceiling caps a client or tool budget independently. Invalid effort
+  values on either alias return 400 with `param=reasoning_effort`.
 - One shared budget enforcer MUST cover every family on `inflight-batched`,
   including Gemma 4. The tool-thinking budget has one meaning on every family.
 - Server defaults MUST never cause a 4xx; on `fifo-serial` only an explicit
