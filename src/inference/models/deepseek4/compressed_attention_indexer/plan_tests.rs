@@ -1,4 +1,5 @@
 //! Pure constructor contracts; no device, model, payload or kernel execution.
+use crate::inference::models::deepseek4::layer_plan::Route0731;
 use super::*;
 
 fn selected_indexer_config() -> Deepseek4Config {
@@ -166,7 +167,7 @@ fn indexer_plan_aggregate_overflow_is_checked_separately() {
 fn indexer_plan_tiled_legal_endpoint_and_actual_traversal() {
     let cfg = selected_indexer_config();
     let layout =
-        super::super::layout::prepare_layout(4, 2048, 251904, 0, 128, 63488, 512, true).unwrap();
+        super::super::layout::prepare_layout(Route0731::Indexed, 2048, 251904, 0, 128, 63488, 512, true).unwrap();
     let request = SelectionRequest::new(
         &cfg,
         2048,

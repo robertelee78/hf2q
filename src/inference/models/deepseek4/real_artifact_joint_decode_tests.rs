@@ -12,6 +12,7 @@
 
 use super::cache::Deepseek4Cache;
 use super::joint_decode::MAX_JOINT_DECODE_ROWS;
+use super::layer_plan::Route0731;
 use super::model::Deepseek4Model;
 use super::real_artifact_decode_cohort_tests::{assert_cache_exact, assert_exact_f32, read_f32};
 use super::real_artifact_tests::official_artifact;
@@ -81,8 +82,13 @@ fn official_artifact_joint_decode_matches_serial_decode_bitwise() {
         super::residency::MatvecKernels::from_env().expect("matvec switch"),
         model.attn_cores
     );
-    assert!(model.cfg.compress_ratios.contains(&4));
-    assert!(model.cfg.compress_ratios.contains(&128));
+    for route in [Route0731::Indexed, Route0731::Dense] {
+        assert!(model
+            .cfg
+            .layer_plans
+            .iter()
+            .any(|plan| plan.route0731() == Some(route)));
+    }
     assert_eq!(model.joint_decode_unavailable_reason(), None);
     assert!(LANES <= MAX_JOINT_DECODE_ROWS);
     let capacity = PREFIX_ROWS.iter().max().unwrap() + DECODE_STEPS + 1;

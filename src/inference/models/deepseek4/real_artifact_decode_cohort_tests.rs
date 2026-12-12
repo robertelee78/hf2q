@@ -9,6 +9,7 @@ use mlx_native::{
 };
 
 use super::cache::{Deepseek4Cache, Deepseek4CacheSnapshot};
+use super::layer_plan::{LayerPlan, Route0731};
 use super::model::Deepseek4Model;
 use super::real_artifact_tests::official_artifact;
 
@@ -446,10 +447,10 @@ pub(super) fn assert_cache_exact(label: &str, expected: &Deepseek4Cache, actual:
             &actual.window_kv,
             valid_row_bytes(&expected.window_kv, window_rows, "window"),
         );
-        let compressed_rows = if layer_plan.compress_ratio == 0 {
-            0
-        } else {
-            position / layer_plan.compress_ratio as usize
+        let (compressed_rows, indexer_rows) = match layer_plan.route {
+            Route0731::Window => (0, 0),
+            Route0731::Indexed => (position / 4, position / 4),
+            Route0731::Dense => (position / 128, 0),
         };
         let compressed_bytes = expected.compressed_kv.as_ref().map_or(0, |buffer| {
             valid_row_bytes(buffer, compressed_rows, "compressed KV")
@@ -460,11 +461,6 @@ pub(super) fn assert_cache_exact(label: &str, expected: &Deepseek4Cache, actual:
             actual.compressed_kv.as_ref(),
             compressed_bytes,
         );
-        let indexer_rows = if layer_plan.compress_ratio == 4 {
-            compressed_rows
-        } else {
-            0
-        };
         let indexer_bytes = expected.indexer_kv.as_ref().map_or(0, |buffer| {
             valid_row_bytes(buffer, indexer_rows, "indexer KV")
         });
@@ -761,8 +757,9 @@ fn official_artifact_b4_decode_body_is_exact_and_measured() {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut model = Deepseek4Model::load_from_gguf(&gguf)
         .unwrap_or_else(|error| panic!("load official artifact {}: {error:#}", path.display()));
-    assert!(model.cfg.compress_ratios.contains(&4));
-    assert!(model.cfg.compress_ratios.contains(&128));
+    let plans = &model.cfg.layer_plans;
+    assert!(plans.contains(&LayerPlan::Flash0731(Route0731::Indexed)));
+    assert!(plans.contains(&LayerPlan::Flash0731(Route0731::Dense)));
     assert_eq!(model.cfg.sliding_window, 128);
 
     let prefixes = (0..LANES).map(prefix_tokens).collect::<Vec<_>>();

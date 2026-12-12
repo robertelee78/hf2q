@@ -1,4 +1,5 @@
 use super::*;
+use crate::inference::models::deepseek4::layer_plan::plans0731;
 use mlx_native::MlxDevice;
 use std::cell::Cell;
 
@@ -23,7 +24,7 @@ fn config() -> Deepseek4Config {
         o_lora_rank: 32,
         output_groups: 2,
         sliding_window: 128,
-        compress_ratios: vec![0, 4, 128],
+        layer_plans: plans0731([0, 4, 128]),
         compress_rope_theta: 160000.0,
         index_num_heads: 2,
         index_head_dim: 16,
@@ -62,17 +63,15 @@ fn ds_bootstrap_plan_uses_actual_selected_descriptors() {
     cfg.num_hidden_layers = 43;
     cfg.head_dim = 512;
     cfg.index_head_dim = 128;
-    cfg.compress_ratios = (0..43)
-        .map(|i| {
-            if i < 2 {
-                0
-            } else if i % 2 == 0 {
-                4
-            } else {
-                128
-            }
-        })
-        .collect();
+    cfg.layer_plans = plans0731((0..43).map(|i| {
+        if i < 2 {
+            0
+        } else if i % 2 == 0 {
+            4
+        } else {
+            128
+        }
+    }));
     let layout = Layout::new(&cfg, 262144, 4, &pristine(131072)).unwrap();
     assert_eq!(layout.initial.resident_bytes, 919617536);
     assert_eq!(layout.small.as_ref().unwrap().resident_bytes, 18722816);
@@ -273,14 +272,13 @@ fn identity(cache: &Deepseek4Cache) -> usize {
 }
 fn check_valid(cache: &Deepseek4Cache, position: usize, seed: usize) {
     for (l, layer) in cache.layers().iter().enumerate() {
-        let ratio = config().compress_ratios[l] as usize;
         let window_bytes = 32 * 2 * position.min(128);
-        let compressed_bytes = if ratio == 0 {
-            0
-        } else {
-            position / ratio * 32 * 2
+        let (compressed_bytes, indexer_bytes) = match l {
+            0 => (0, 0),
+            1 => (position / 4 * 32 * 2, position / 4 * 16 * 2),
+            2 => (position / 128 * 32 * 2, 0),
+            _ => panic!("unexpected fixture layer {l}"),
         };
-        let indexer_bytes = if ratio == 4 { position / 4 * 16 * 2 } else { 0 };
         for (root, length, offset, role) in [
             (Some(&layer.window_kv), window_bytes, 0, 0),
             (

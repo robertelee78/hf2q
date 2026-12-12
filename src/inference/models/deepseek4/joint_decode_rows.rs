@@ -61,6 +61,7 @@ use super::forward_support::{
     alloc, alloc_host_input, raw_matmul, row_exact_storage, ROW_EXACT_MAX_ROWS,
 };
 use super::joint_decode_routes::{joint_route_is_exact, JointProduct};
+use super::layer_plan::Route0731;
 use super::prefill_annotations;
 use super::residency::RawMatrixRef;
 use super::row_matmul::{row_matmul, row_view, splits_independent_rows, RowMatmul};
@@ -116,10 +117,10 @@ pub(super) struct JointBatchInputs<'a> {
     pub positions: &'a MlxBuffer,
 }
 
-/// Whether a layer of `ratio` can take the batched cores at these positions.
-pub(super) fn batched_cores_admit(ratio: u32, positions: &[usize]) -> bool {
+/// Whether this route can take the batched cores at these positions.
+pub(super) fn batched_cores_admit(route: Route0731, positions: &[usize]) -> bool {
     (1..=DEEPSEEK_ROWS_MAX).contains(&positions.len())
-        && (ratio == 0 || positions.iter().all(|&position| position > 0))
+        && (route.is_window() || positions.iter().all(|&position| position > 0))
 }
 
 fn host_i32(device: &MlxDevice, values: &[i32], label: &str) -> Result<MlxBuffer> {
@@ -273,7 +274,7 @@ pub(super) fn plan_window_layer(
     head_dim: usize,
 ) -> Result<JointWindowLayer> {
     ensure!(
-        batched_cores_admit(0, positions) && layer_caches.len() == positions.len(),
+        batched_cores_admit(Route0731::Window, positions) && layer_caches.len() == positions.len(),
         "DeepSeek-V4 batched window cores need 1..={DEEPSEEK_ROWS_MAX} aligned rows"
     );
     let window_capacity = layer_caches[0].window_kv.shape()[0];
@@ -469,7 +470,7 @@ struct RowsLogitsArena {
 
 /// Host-prepared state of one compressed layer for every joint row.
 pub(super) struct JointCompressedLayer {
-    ratio: u32,
+    route: Route0731,
     rows: Vec<CompressedRowPlan>,
     indices: MlxBuffer,
     compressed_positions: MlxBuffer,
@@ -484,16 +485,17 @@ pub(super) fn plan_compressed_layer(
     cfg: &Deepseek4Config,
     layer_caches: &[&LayerCache],
     grafts: &[usize],
-    ratio: u32,
+    route: Route0731,
     positions: &[usize],
     steps: &[&LayerCacheStep],
 ) -> Result<JointCompressedLayer> {
     ensure!(
-        matches!(ratio, 4 | 128),
-        "DeepSeek-V4 batched compressed cores need ratio 4 or 128, got {ratio}"
+        !route.is_window(),
+        "DeepSeek-V4 batched compressed cores need ratio 4 or 128, got {}",
+        route.ratio()
     );
     ensure!(
-        batched_cores_admit(ratio, positions)
+        batched_cores_admit(route, positions)
             && layer_caches.len() == positions.len()
             && grafts.len() == positions.len()
             && steps.len() == positions.len(),
@@ -529,7 +531,7 @@ pub(super) fn plan_compressed_layer(
         );
         let emit = step.compressed_write_slot.is_some();
         let layout = prepare_layout(
-            ratio,
+            route,
             1,
             position,
             graft,
@@ -538,7 +540,7 @@ pub(super) fn plan_compressed_layer(
             cfg.index_top_k as usize,
             false,
         )?;
-        let selection = if ratio == 4 {
+        let selection = if route.indexed() {
             let bias = i32::try_from(
                 layout
                     .compressed_attention_offset
@@ -558,7 +560,7 @@ pub(super) fn plan_compressed_layer(
             None
         };
         if emit {
-            block_positions[row] = u32::try_from(position + 1 - ratio as usize)
+            block_positions[row] = u32::try_from(position + 1 - route.ratio() as usize)
                 .context("DeepSeek-V4 compressed block position exceeds u32")?;
         }
         rows.push(CompressedRowPlan {
@@ -573,9 +575,10 @@ pub(super) fn plan_compressed_layer(
         });
         packed.extend_from_slice(&layout.index_storage);
     }
-    let coefficient = usize::from(ratio == 4) + 1;
+    let coefficient = route.coefficient();
     let main = RowsCompressorArena::new(device, b, coefficient * head_dim, head_dim)?;
-    let indexer = (ratio == 4)
+    let indexer = route
+        .indexed()
         .then(|| -> Result<RowsIndexerArena> {
             let heads = cfg.index_num_heads as usize;
             let dim = cfg.index_head_dim as usize;
@@ -611,7 +614,7 @@ pub(super) fn plan_compressed_layer(
                     vec![1, b, heads],
                     "joint rows scaled index weights",
                 )?,
-                compressor: RowsCompressorArena::new(device, b, 2 * dim, dim)?,
+                compressor: RowsCompressorArena::new(device, b, coefficient * dim, dim)?,
                 scores: alloc(
                     device,
                     DType::F32,
@@ -627,8 +630,8 @@ pub(super) fn plan_compressed_layer(
             })
         })
         .transpose()?;
-    let (flash_rows, logits_rows): (Vec<usize>, Vec<usize>) =
-        (0..b).partition(|&row| ratio == 4 && rows[row].attention_width >= SPARSE_FLASH_MIN_TOP_K);
+    let (flash_rows, logits_rows): (Vec<usize>, Vec<usize>) = (0..b)
+        .partition(|&row| route.indexed() && rows[row].attention_width >= SPARSE_FLASH_MIN_TOP_K);
     let flash = (!flash_rows.is_empty())
         .then(|| -> Result<RowsFlashArena> {
             let n = flash_rows.len();
@@ -693,7 +696,7 @@ pub(super) fn plan_compressed_layer(
         })
         .transpose()?;
     Ok(JointCompressedLayer {
-        ratio,
+        route,
         rows,
         indices: host_i32(device, &packed, "joint rows compressed attention indices")?,
         compressed_positions,
@@ -712,7 +715,6 @@ fn encode_rows_compressor(
     device: &MlxDevice,
     cfg: &Deepseek4Config,
     plan: &JointCompressedLayer,
-    ratio: u32,
     dim: usize,
     attn_norm: &MlxBuffer,
     weights: &CompressorWeightsRef<'_>,
@@ -724,7 +726,7 @@ fn encode_rows_compressor(
 ) -> Result<()> {
     let b = plan.rows.len();
     let hidden = cfg.hidden_size as usize;
-    let projected = (usize::from(ratio == 4) + 1) * dim;
+    let projected = plan.route.coefficient() * dim;
     let (kv_label, gate_label) = if indexer {
         ("index compressor KV", "index compressor gate")
     } else {
@@ -783,7 +785,7 @@ fn encode_rows_compressor(
         weights.norm,
         &arena.output,
         &rows,
-        ratio,
+        plan.route.ratio(),
         dim as u32,
         cfg.rms_norm_eps,
     )?;
@@ -987,7 +989,6 @@ impl JointCompressedLayer {
             device,
             cfg,
             self,
-            self.ratio,
             cfg.head_dim as usize,
             attn_norm,
             weights,
@@ -1108,7 +1109,6 @@ impl JointCompressedLayer {
             device,
             cfg,
             self,
-            4,
             dim,
             inputs.attn_norm,
             &weights.compressor,

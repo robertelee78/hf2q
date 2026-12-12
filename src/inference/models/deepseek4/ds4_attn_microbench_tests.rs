@@ -77,6 +77,7 @@ use super::ds4_op_microbench_tests::block_weight;
 use super::forward_support::{
     alloc, alloc_host_input, begin_decode_pool_token, end_decode_pool_token, rms_params,
 };
+use super::layer_plan::Route0731;
 use super::joint_decode_core::{
     encode_compressed_row, encode_window_row, plan_compressed_row, plan_window_row, JointRowInputs,
 };
@@ -164,19 +165,19 @@ fn matrix(device: &MlxDevice, storage: GgmlType, n: usize, k: usize, seed: u64) 
 impl CompressorWeights {
     fn new(
         device: &MlxDevice,
-        ratio: usize,
+        route: Route0731,
         dim: usize,
         hidden: usize,
         seed: u64,
         storage: GgmlType,
     ) -> Self {
-        let projected = (usize::from(ratio == 4) + 1) * dim;
+        let projected = route.coefficient() * dim;
         let mut norm = alloc(device, DType::F32, vec![dim], "bench compressor norm").unwrap();
         norm.as_mut_slice::<f32>().unwrap().fill(1.0);
         Self {
             kv: matrix(device, storage, projected, hidden, seed),
             gate: matrix(device, storage, projected, hidden, seed + 1),
-            ape: f32_buf(device, vec![ratio, projected], seed + 2, 0.1),
+            ape: f32_buf(device, vec![route.ratio() as usize, projected], seed + 2, 0.1),
             norm,
             shape: [projected, hidden],
             storage,
@@ -225,31 +226,36 @@ pub(super) struct LayerWeights {
 }
 
 impl LayerWeights {
-    pub(super) fn new(device: &MlxDevice, cfg: &Deepseek4Config, ratio: u32, seed: u64) -> Self {
-        Self::with_storage(device, cfg, ratio, seed, GgmlType::F16)
+    pub(super) fn new(
+        device: &MlxDevice,
+        cfg: &Deepseek4Config,
+        route: Route0731,
+        seed: u64,
+    ) -> Self {
+        Self::with_storage(device, cfg, route, seed, GgmlType::F16)
     }
 
     /// Compressor and indexer projections stored as `storage` (F16 or Q8_0).
     pub(super) fn with_storage(
         device: &MlxDevice,
         cfg: &Deepseek4Config,
-        ratio: u32,
+        route: Route0731,
         seed: u64,
         storage: GgmlType,
     ) -> Self {
         let hidden = cfg.hidden_size as usize;
         let seed = seed * 64;
-        let compressor = (ratio != 0).then(|| {
+        let compressor = (!route.is_window()).then(|| {
             CompressorWeights::new(
                 device,
-                ratio as usize,
+                route,
                 cfg.head_dim as usize,
                 hidden,
                 seed,
                 storage,
             )
         });
-        let indexer = (ratio == 4).then(|| {
+        let indexer = route.indexed().then(|| {
             let heads = cfg.index_num_heads as usize;
             let dim = cfg.index_head_dim as usize;
             let q_rank = cfg.q_lora_rank as usize;
@@ -258,7 +264,7 @@ impl LayerWeights {
                 q_b_shape: [heads * dim, q_rank],
                 projection: matrix(device, storage, heads, hidden, seed + 11),
                 projection_shape: [heads, hidden],
-                compressor: CompressorWeights::new(device, 4, dim, hidden, seed + 12, storage),
+                compressor: CompressorWeights::new(device, route, dim, hidden, seed + 12, storage),
             }
         });
         Self {
@@ -470,7 +476,7 @@ fn plan_sub(
     cfg: &Deepseek4Config,
     cache: &Deepseek4Cache,
     layer: usize,
-    ratio: u32,
+    route: Route0731,
     position: usize,
     step: &LayerCacheStep,
 ) -> SubPlan {
@@ -482,7 +488,7 @@ fn plan_sub(
     let compressed_count = usize::from(step.compressed_write_slot.is_some());
     let valid = step.compressed_valid_after;
     let layout = prepare_layout(
-        ratio,
+        route,
         1,
         position,
         graft,
@@ -501,7 +507,7 @@ fn plan_sub(
     .unwrap();
     if compressed_count == 1 {
         compressed_positions.as_logical_mut_slice::<u32>().unwrap()[0] =
-            (position + 1 - ratio as usize) as u32;
+            (position + 1 - route.ratio() as usize) as u32;
     }
     let mut indices = alloc_host_input(
         device,
@@ -523,7 +529,7 @@ fn plan_sub(
             .with_shape(vec![1, 1, attention_width])
             .unwrap()
     };
-    let indexer = (ratio == 4).then(|| {
+    let indexer = route.indexed().then(|| {
         let selection = SelectionRequest::new(
             cfg,
             1,
@@ -554,7 +560,7 @@ fn plan_sub(
             arena,
         }
     });
-    let sparse = if ratio == 4 && attention_width >= SPARSE_FLASH_MIN_TOP_K {
+    let sparse = if route.indexed() && attention_width >= SPARSE_FLASH_MIN_TOP_K {
         Sparse::Flash(SparseFlashDecodeArena::new(device, attention_width, head_dim).unwrap())
     } else {
         Sparse::Logits(
@@ -567,7 +573,7 @@ fn plan_sub(
             .unwrap(),
         )
     };
-    let projected = (usize::from(ratio == 4) + 1) * head_dim;
+    let projected = route.coefficient() * head_dim;
     SubPlan {
         compressed_count,
         compressed_write_start: step.compressed_write_slot.unwrap_or(0) + graft,
@@ -576,7 +582,7 @@ fn plan_sub(
         physical_kv_len: window_capacity + compressed_capacity,
         attention_width,
         compressed_positions,
-        main: MainCompressorArena::new(device, cfg, ratio, 1, compressed_count).unwrap(),
+        main: MainCompressorArena::new(device, cfg, route, 1, compressed_count).unwrap(),
         main_tail: tail_buffers(device, projected, head_dim, compressed_count, 40),
         indexer,
         indices,
@@ -698,7 +704,7 @@ struct Case<'a> {
     unused: &'a Unused,
     frequencies: &'a MlxBuffer,
     batch: &'a RowBatch,
-    ratio: u32,
+    route: Route0731,
     position: usize,
     b: usize,
 }
@@ -833,7 +839,7 @@ fn compressed_cells(
     let device = ctx.device().clone();
     let n = layers.len();
     let b = case.b;
-    let ratio = case.ratio;
+    let route = case.route;
     let position = case.position;
     let refs: Vec<CompressedAttentionWeightsRef<'_>> = layers
         .iter()
@@ -857,7 +863,7 @@ fn compressed_cells(
                     cfg,
                     &case.caches[row],
                     layer,
-                    ratio,
+                    route,
                     position,
                     case.step(row, layer),
                 )
@@ -896,7 +902,7 @@ fn compressed_cells(
                 cfg,
                 &case.caches[row],
                 layer,
-                ratio,
+                route,
                 position,
                 case.step(row, layer),
             )
@@ -936,7 +942,7 @@ fn compressed_cells(
                 r,
                 d,
                 cfg,
-                ratio,
+                route,
                 1,
                 position,
                 sp.compressed_write_start,
@@ -965,7 +971,7 @@ fn compressed_cells(
                 r,
                 d,
                 cfg,
-                ratio,
+                route.ratio(),
                 1,
                 position,
                 sp.compressed_write_start,
@@ -990,7 +996,7 @@ fn compressed_cells(
     });
     out.cell(base, json!({"op": "main_compressor_tail"}), &t);
 
-    if ratio == 4 {
+    if route.indexed() {
         let t = time_op(ctx, |s, r, d, rep| {
             let layer = layers[rep % n];
             for row in 0..b {
@@ -1195,7 +1201,7 @@ fn batched_compressed_cells(
     let device = ctx.device().clone();
     let n = layers.len();
     let b = case.b;
-    let ratio = case.ratio;
+    let route = case.route;
     let positions = vec![case.position; b];
     let caches_of = |layer: usize| (0..b).map(|row| case.lc(row, layer)).collect::<Vec<_>>();
     let steps_of = |layer: usize| (0..b).map(|row| case.step(row, layer)).collect::<Vec<_>>();
@@ -1218,7 +1224,7 @@ fn batched_compressed_cells(
                     cfg,
                     &caches_of(layer),
                     &grafts,
-                    ratio,
+                    route,
                     &positions,
                     &steps_of(layer),
                 )
@@ -1273,7 +1279,7 @@ fn batched_compressed_cells(
     out.cell(base, json!({"op": "main_compressor"}), &t);
 
     let valid = case.step(0, layers[0]).compressed_valid_after;
-    if ratio == 4 {
+    if route.indexed() {
         let t = time_op(ctx, |s, r, d, rep| {
             let layer = layers[rep % n];
             plans[rep % n].encode_indexer(
@@ -1589,15 +1595,19 @@ fn ds4_attn_microbench() {
 
     // Distinct layers to rotate over for cold cells: enough weight bytes to exceed COLD_BYTES.
     let mut weights: Vec<Option<LayerWeights>> = (0..LAYERS).map(|_| None).collect();
-    let mut layer_sets: Vec<(&str, u32, Vec<usize>)> = Vec::new();
-    for (kind, ratio) in [("window", 0u32), ("hca", 128), ("csa", 4)] {
+    let mut layer_sets: Vec<(&str, Route0731, Vec<usize>)> = Vec::new();
+    for (kind, route) in [
+        ("window", Route0731::Window),
+        ("hca", Route0731::Dense),
+        ("csa", Route0731::Indexed),
+    ] {
         let all: Vec<usize> = (0..LAYERS)
-            .filter(|&l| cfg.compress_ratios[l] == ratio)
+            .filter(|&l| cfg.route0731(l).unwrap() == route)
             .collect();
         let mut chosen = Vec::new();
         let mut bytes = 0usize;
         for &layer in &all {
-            let w = LayerWeights::new(&device, &cfg, ratio, layer as u64);
+            let w = LayerWeights::new(&device, &cfg, route, layer as u64);
             bytes += w.bytes();
             weights[layer] = Some(w);
             chosen.push(layer);
@@ -1610,19 +1620,19 @@ fn ds4_attn_microbench() {
             chosen.len(),
             bytes >> 20
         );
-        layer_sets.push((kind, ratio, chosen));
+        layer_sets.push((kind, route, chosen));
     }
 
-    for (kind, ratio, layers) in &layer_sets {
-        let (kind, ratio) = (*kind, *ratio);
+    for (kind, route, layers) in &layer_sets {
+        let (kind, route) = (*kind, *route);
         // (context, the peer's decode FLASH_ATTN_EXT kv, its n_kv_max)
-        let contexts: &[(usize, usize, usize)] = match ratio {
-            0 => &[(2048, 1280, 0)],
-            128 => &[(2048, 1536, 0), (8192, 1536, 0)],
-            _ => &[(2048, 1792, 640), (8192, 3328, 640)],
+        let contexts: &[(usize, usize, usize)] = match route {
+            Route0731::Window => &[(2048, 1280, 0)],
+            Route0731::Dense => &[(2048, 1536, 0), (8192, 1536, 0)],
+            Route0731::Indexed => &[(2048, 1792, 640), (8192, 3328, 640)],
         };
         for &(context, peer_kv, peer_n_kv_max) in contexts {
-            let positions: &[(usize, bool)] = if ratio == 0 {
+            let positions: &[(usize, bool)] = if route.is_window() {
                 &[(context - 1, false)]
             } else {
                 &[(context - 2, false), (context - 1, true)]
@@ -1634,14 +1644,14 @@ fn ds4_attn_microbench() {
                 let steps: Vec<CacheStep> =
                     caches.iter().map(|c| c.plan_next_step().unwrap()).collect();
                 let valid = steps[0].layers[layers[0]].compressed_valid_after;
-                if ratio != 0 {
+                if !route.is_window() {
                     assert_eq!(
                         steps[0].layers[layers[0]].compressed_write_slot.is_some(),
                         emit,
                         "{kind} position {position} emit drift"
                     );
                 }
-                let frequencies = if ratio == 0 {
+                let frequencies = if route.is_window() {
                     &window_frequencies
                 } else {
                     &compressed_frequencies
@@ -1656,27 +1666,27 @@ fn ds4_attn_microbench() {
                         unused: &unused,
                         frequencies,
                         batch: &batch,
-                        ratio,
+                        route,
                         position,
                         b,
                     };
                     for warm in [false, true] {
                         let set: &[usize] = if warm { &layers[..1] } else { layers };
-                        let base = json!({"family": "attn", "kind": kind, "ratio": ratio, "context": context,
+                        let base = json!({"family": "attn", "kind": kind, "ratio": route.ratio(), "context": context,
                                           "position": position, "emit": emit, "valid_compressed": valid,
                                           "b": b, "warm": warm, "layers_rotated": set.len(),
                                           "peer_kv": peer_kv, "peer_n_kv_max": peer_n_kv_max});
-                        match (ratio, bench_cores()) {
-                            (0, AttnCores::PerRow) => {
+                        match (route.is_window(), bench_cores()) {
+                            (true, AttnCores::PerRow) => {
                                 window_cells(&mut ctx, &mut out, &base, &case, set)
                             }
-                            (0, AttnCores::Batched) => {
+                            (true, AttnCores::Batched) => {
                                 batched_window_cells(&mut ctx, &mut out, &base, &case, set)
                             }
-                            (_, AttnCores::PerRow) => {
+                            (false, AttnCores::PerRow) => {
                                 compressed_cells(&mut ctx, &mut out, &base, &case, set)
                             }
-                            (_, AttnCores::Batched) => {
+                            (false, AttnCores::Batched) => {
                                 batched_compressed_cells(&mut ctx, &mut out, &base, &case, set)
                             }
                         }

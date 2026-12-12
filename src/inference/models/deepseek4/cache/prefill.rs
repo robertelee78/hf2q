@@ -63,21 +63,14 @@ impl Deepseek4CachePlan {
             .layers
             .iter()
             .map(|layer| {
-                let ratio = layer.compress_ratio as usize;
                 let window_capacity = layer.window_kv.shape[0];
                 let window_write_count = token_count.min(window_capacity);
                 let window_source_start = token_count - window_write_count;
-                let compressed_before = if ratio == 0 {
-                    0
-                } else {
-                    start_position / ratio
-                };
-                let compressed_valid_after = if ratio == 0 { 0 } else { end / ratio };
+                let compressed_before = layer.compressed_rows(start_position);
+                let compressed_valid_after = layer.compressed_rows(end);
                 let compressed_count = compressed_valid_after - compressed_before;
-                let indexer_count = usize::from(layer.compress_ratio == 4) * compressed_count;
-                let indexer_valid_after =
-                    usize::from(layer.compress_ratio == 4) * compressed_valid_after;
-                if ratio != 0 {
+                let indexed = usize::from(layer.route.indexed());
+                if !layer.route.is_window() {
                     let capacity = layer.compressed_kv.as_ref().map_or(0, |plan| plan.shape[0]);
                     if graft_slots + compressed_valid_after > capacity {
                         return Err(CacheError::GraftCapacity {
@@ -96,9 +89,9 @@ impl Deepseek4CachePlan {
                     compressed_write_start: compressed_before,
                     compressed_count,
                     compressed_valid_after,
-                    indexer_write_start: usize::from(layer.compress_ratio == 4) * compressed_before,
-                    indexer_count,
-                    indexer_valid_after,
+                    indexer_write_start: indexed * compressed_before,
+                    indexer_count: indexed * compressed_count,
+                    indexer_valid_after: indexed * compressed_valid_after,
                 })
             })
             .collect::<Result<Vec<_>, CacheError>>()?;

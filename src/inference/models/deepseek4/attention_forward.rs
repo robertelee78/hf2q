@@ -97,7 +97,7 @@ impl Deepseek4Model {
                 self.cfg.num_hidden_layers
             );
         }
-        if self.cfg.compress_ratios.get(layer).copied() != Some(0) {
+        if !self.cfg.route0731(layer)?.is_window() {
             bail!("DeepSeek-V4 layer {layer} requires the compressed attention path");
         }
         if state.is_none() && layer != 0 {

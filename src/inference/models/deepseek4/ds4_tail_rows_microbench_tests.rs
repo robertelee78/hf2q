@@ -31,6 +31,7 @@ use super::joint_decode::MAX_JOINT_DECODE_ROWS;
 use super::joint_decode_core::{
     encode_row_cores, plan_row_cores, JointRowCore, JointRowInputs, RowCaches,
 };
+use super::layer_plan::Route0731;
 use super::rope::yarn_frequencies;
 use super::row_matmul::row_view;
 use super::Deepseek4Config;
@@ -94,19 +95,27 @@ fn core_cells(
     inputs: &RowInputs,
 ) {
     let device = ctx.device().clone();
-    for (kind, ratio) in [("window", 0u32), ("hca", 128), ("csa", 4)] {
+    for (kind, route) in [
+        ("window", Route0731::Window),
+        ("hca", Route0731::Dense),
+        ("csa", Route0731::Indexed),
+    ] {
         let layers = cfg
-            .compress_ratios
+            .layer_plans
             .iter()
             .enumerate()
-            .filter(|(_, &r)| r == ratio)
+            .filter(|(_, plan)| plan.route0731() == Some(route))
             .map(|(layer, _)| layer)
             .collect::<Vec<_>>();
         let n = layers.len();
-        let frequency = if ratio == 0 { frequencies.0 } else { frequencies.1 };
+        let frequency = if route.is_window() {
+            frequencies.0
+        } else {
+            frequencies.1
+        };
         let refs = layers
             .iter()
-            .map(|&layer| (ratio != 0).then(|| weights[layer].compressed(unused)))
+            .map(|&layer| (!route.is_window()).then(|| weights[layer].compressed(unused)))
             .collect::<Vec<_>>();
         let caches = vec![cache; ROWS];
         // Per layer: 8 one-row plans (serial) and one 8-row plan (rows step).
@@ -115,7 +124,7 @@ fn core_cells(
             .map(|&layer| {
                 (0..ROWS)
                     .map(|row| {
-                        plan_row_cores(&device, cfg, &[cache], &steps[row..=row], layer, ratio)
+                        plan_row_cores(&device, cfg, &[cache], &steps[row..=row], layer, route)
                             .unwrap()
                     })
                     .collect()
@@ -123,9 +132,9 @@ fn core_cells(
             .collect();
         let stepped: Vec<Vec<JointRowCore>> = layers
             .iter()
-            .map(|&layer| plan_row_cores(&device, cfg, &caches, steps, layer, ratio).unwrap())
+            .map(|&layer| plan_row_cores(&device, cfg, &caches, steps, layer, route).unwrap())
             .collect();
-        let base = json!({"family": "tail_core", "kind": kind, "ratio": ratio, "rows": ROWS,
+        let base = json!({"family": "tail_core", "kind": kind, "ratio": route.ratio(), "rows": ROWS,
                           "start": START, "layers": n, "matvec": format!("{:?}", bench_matvec())});
 
         let t = time_op(ctx, |s, r, d, rep| {
@@ -199,10 +208,12 @@ fn ds4_tail_rows_microbench() {
         .map(|position| cache.plan_step_at(position).unwrap())
         .collect::<Vec<_>>();
     let weights = cfg
-        .compress_ratios
+        .layer_plans
         .iter()
         .enumerate()
-        .map(|(layer, &ratio)| LayerWeights::new(&device, &cfg, ratio, layer as u64 + 1))
+        .map(|(layer, plan)| {
+            LayerWeights::new(&device, &cfg, plan.route0731().unwrap(), layer as u64 + 1)
+        })
         .collect::<Vec<_>>();
     let unused = Unused {
         buffer: alloc(&device, DType::F32, vec![1], "unused").unwrap(),

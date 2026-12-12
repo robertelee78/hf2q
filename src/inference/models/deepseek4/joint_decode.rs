@@ -325,16 +325,7 @@ impl Deepseek4Model {
         order: RowCaches,
     ) -> Result<MlxBuffer> {
         let rows = token_ids.len();
-        let ratio = self
-            .cfg
-            .compress_ratios
-            .get(layer)
-            .copied()
-            .with_context(|| format!("missing DeepSeek-V4 layer-{layer} compression ratio"))?;
-        ensure!(
-            matches!(ratio, 0 | 4 | 128),
-            "DeepSeek-V4 layer {layer} has unsupported compression ratio {ratio}"
-        );
+        let route = self.cfg.route0731(layer)?;
         let hidden = self.cfg.hidden_size as usize;
         let hc = self.cfg.hyper_connection_count as usize;
         let heads = self.cfg.num_attention_heads as usize;
@@ -344,7 +335,7 @@ impl Deepseek4Model {
 
         let embedding = match (layer, state) {
             (0, None) => {
-                ensure!(ratio == 0, "DeepSeek-V4 layer 0 must be uncompressed");
+                ensure!(route.is_window(), "DeepSeek-V4 layer 0 must be uncompressed");
                 Some(self.prepare_embedding_arena(token_ids)?)
             }
             (0, Some(_)) => anyhow::bail!("DeepSeek-V4 joint layer 0 must embed each row"),
@@ -367,10 +358,11 @@ impl Deepseek4Model {
             state.shape()
         );
 
-        let compressed_weights = (ratio != 0)
-            .then(|| CompressedAttentionWeightsRef::get(&self.weights, layer, ratio))
+        let compressed_weights = (!route.is_window())
+            .then(|| CompressedAttentionWeightsRef::get(&self.weights, layer, route))
             .transpose()?;
-        let window_weights = (ratio == 0)
+        let window_weights = route
+            .is_window()
             .then(|| AttentionWeightsRef::get(&self.weights, layer))
             .transpose()?;
         let attention_weights = match (compressed_weights.as_ref(), window_weights.as_ref()) {
@@ -378,7 +370,7 @@ impl Deepseek4Model {
             (None, Some(weights)) => weights,
             (None, None) => anyhow::bail!("DeepSeek-V4 joint layer {layer} has no weights"),
         };
-        let frequency_buffer = if ratio == 0 {
+        let frequency_buffer = if route.is_window() {
             &frequencies.window
         } else {
             &frequencies.compressed
@@ -425,9 +417,9 @@ impl Deepseek4Model {
             .collect::<Result<Vec<_>>>()?;
         let layer_cores = if order == RowCaches::Independent
             && self.attn_cores == AttnCores::Batched
-            && batched_cores_admit(ratio, &row_positions)
+            && batched_cores_admit(route, &row_positions)
         {
-            if ratio == 0 {
+            if route.is_window() {
                 JointLayerCores::Window(
                     plan_window_layer(&device, &layer_caches, &row_positions, head_dim)
                         .with_context(|| format!("plan DeepSeek-V4 joint layer-{layer} rows"))?,
@@ -443,7 +435,7 @@ impl Deepseek4Model {
                         &self.cfg,
                         &layer_caches,
                         &grafts,
-                        ratio,
+                        route,
                         &row_positions,
                         &layer_steps,
                     )
@@ -457,7 +449,7 @@ impl Deepseek4Model {
                 caches,
                 steps,
                 layer,
-                ratio,
+                route,
             )?)
         };
         let row_inputs = (0..rows)

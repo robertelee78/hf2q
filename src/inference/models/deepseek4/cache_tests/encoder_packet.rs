@@ -1,4 +1,5 @@
 //! Explicit synthetic packet; no model weights or production capacity policy.
+use super::model::layer_plan::Route0731;
 use super::model::{compressor_tail::CompressorTail, rope::yarn_frequencies, Deepseek4Config};
 use anyhow::{ensure, Result};
 use mlx_native::{DType, MlxBuffer, MlxDevice};
@@ -128,9 +129,10 @@ impl Packet {
         }
         Ok(())
     }
-    pub fn main(&self, ratio: u32) -> Result<TailViews> {
-        let projected = if ratio == 4 { 1024 } else { 512 };
-        let count = if ratio == 4 { 16 } else { 1 };
+    pub fn main(&self, route: Route0731) -> Result<TailViews> {
+        let indexed = route == Route0731::Indexed;
+        let projected = if indexed { 1024 } else { 512 };
+        let count = if indexed { 16 } else { 1 };
         Ok(TailViews {
             values: [
                 view(&self.roots[0], vec![1, 64, projected])?,
@@ -139,7 +141,7 @@ impl Packet {
                 view(&self.roots[3], vec![1, count, 1, 512])?,
                 view(
                     &self.roots[4],
-                    if ratio == 4 {
+                    if indexed {
                         vec![4, 1024]
                     } else {
                         vec![128, 512]

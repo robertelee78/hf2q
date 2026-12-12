@@ -4,6 +4,7 @@
 //! positions. The learned attention sink participates in softmax normalization
 //! but contributes no value vector.
 
+use super::layer_plan::Route0731;
 use thiserror::Error;
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -44,7 +45,7 @@ pub(super) struct CompressedAttentionIndexPlan {
 /// so graft slots survive it untouched); real compressed entries shift by
 /// `+graft_slots`. Zero = the stock plan.
 pub(super) fn compressed_attention_index_plan(
-    ratio: usize,
+    route: Route0731,
     window_size: usize,
     index_top_k: usize,
     position: usize,
@@ -56,7 +57,8 @@ pub(super) fn compressed_attention_index_plan(
         .expect("one-token window plan must contain one row");
     storage.retain(|&index| index >= 0);
     let window_valid = storage.len();
-    if ratio == 4 {
+    let ratio = route.ratio() as usize;
+    if route.indexed() {
         let selected = ((position + 1) / ratio).min(index_top_k);
         let attention_width = window_valid + graft_slots + selected;
         for slot in 0..graft_slots {
@@ -345,18 +347,18 @@ mod tests {
 
     #[test]
     fn compressed_attention_plan_drops_only_masked_padding() {
-        let first = compressed_attention_index_plan(4, 128, 512, 0, 0).unwrap();
+        let first = compressed_attention_index_plan(Route0731::Indexed, 128, 512, 0, 0).unwrap();
         assert_eq!(first.attention_width, 1);
         assert_eq!(first.indexer_output_offset, Some(1));
         assert_eq!(first.storage.len(), 513);
         assert_eq!(&first.storage[..3], &[0, -1, -1]);
 
-        let ratio4 = compressed_attention_index_plan(4, 128, 512, 130, 0).unwrap();
+        let ratio4 = compressed_attention_index_plan(Route0731::Indexed, 128, 512, 130, 0).unwrap();
         assert_eq!(ratio4.attention_width, 160);
         assert_eq!(ratio4.indexer_output_offset, Some(128));
         assert_eq!(ratio4.storage.len(), 640);
 
-        let ratio128 = compressed_attention_index_plan(128, 128, 512, 130, 0).unwrap();
+        let ratio128 = compressed_attention_index_plan(Route0731::Dense, 128, 512, 130, 0).unwrap();
         assert_eq!(ratio128.attention_width, 129);
         assert_eq!(ratio128.indexer_output_offset, None);
         assert_eq!(ratio128.storage.last(), Some(&128));
@@ -366,12 +368,12 @@ mod tests {
         // block precedes the indexer output region (the indexer kernel
         // writes its top-k slots at the output offset, past the graft);
         // ratio-128: the graft block precedes the real completed groups.
-        let g4 = compressed_attention_index_plan(4, 128, 512, 130, 3).unwrap();
+        let g4 = compressed_attention_index_plan(Route0731::Indexed, 128, 512, 130, 3).unwrap();
         assert_eq!(g4.indexer_output_offset, Some(131));
         assert_eq!(&g4.storage[128..131], &[128, 129, 130]);
         assert_eq!(g4.attention_width, 163);
 
-        let g128 = compressed_attention_index_plan(128, 128, 512, 130, 3).unwrap();
+        let g128 = compressed_attention_index_plan(Route0731::Dense, 128, 512, 130, 3).unwrap();
         assert_eq!(g128.indexer_output_offset, None);
         assert_eq!(&g128.storage[128..131], &[128, 129, 130]);
         assert_eq!(&g128.storage[131..], &[131]);

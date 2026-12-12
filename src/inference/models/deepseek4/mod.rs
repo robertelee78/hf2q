@@ -31,6 +31,7 @@ mod joint_decode;
 mod joint_decode_core;
 mod joint_decode_routes;
 mod joint_decode_rows;
+pub mod layer_plan;
 pub mod model;
 mod output_forward;
 mod prefill_annotations;

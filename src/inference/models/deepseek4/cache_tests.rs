@@ -2,6 +2,7 @@ use mlx_native::{DType, MlxDevice};
 
 use super::cache::{CacheError, CacheKind, Deepseek4Cache, Deepseek4CachePlan};
 use super::decode_cohort::publish_verifier_cohort_after_gate;
+use super::layer_plan::{plans0731, LayerPlan, Route0731};
 use super::verifier_forward::{
     plan_cooperative_prefill_layout, publish_prefill_cohort_after_gate, publish_state_after_gate,
 };
@@ -34,7 +35,7 @@ pub(super) fn config(ratios: Vec<u32>) -> Deepseek4Config {
         o_lora_rank: 1024,
         output_groups: 8,
         sliding_window: 128,
-        compress_ratios: ratios,
+        layer_plans: plans0731(ratios),
         compress_rope_theta: 160000.0,
         index_num_heads: 64,
         index_head_dim: 128,
@@ -83,7 +84,7 @@ fn official_one_million_context_plan_has_exact_shapes_and_bytes() {
     assert!(plan.layers[0].indexer_kv.is_none());
 
     let ratio_four = &plan.layers[2];
-    assert_eq!(ratio_four.compress_ratio, 4);
+    assert_eq!(ratio_four.route, Route0731::Indexed);
     assert_eq!(
         ratio_four.compressed_kv.as_ref().unwrap().shape,
         vec![262_144, 512]
@@ -112,7 +113,7 @@ fn official_one_million_context_plan_has_exact_shapes_and_bytes() {
     assert_eq!(ratio_four.main_kv_state.as_ref().unwrap().dtype, DType::F32);
 
     let ratio_128 = &plan.layers[3];
-    assert_eq!(ratio_128.compress_ratio, 128);
+    assert_eq!(ratio_128.route, Route0731::Dense);
     assert_eq!(
         ratio_128.compressed_kv.as_ref().unwrap().shape,
         vec![8192, 512]
@@ -151,16 +152,20 @@ fn malformed_context_schedule_and_overflow_fail_closed() {
         Err(CacheError::SlidingWindow { actual: 127 })
     ));
     malformed = cfg.clone();
-    malformed.compress_ratios.pop();
+    malformed.layer_plans.pop();
     assert!(matches!(
         Deepseek4CachePlan::for_context(&malformed, 1024),
         Err(CacheError::LayerCount { .. })
     ));
-    malformed = cfg.clone();
-    malformed.compress_ratios[0] = 8;
+    // Even a V4.1 window layer has no legal 0731 cache route.
+    malformed = config(vec![0]);
+    malformed.layer_plans[0] = LayerPlan::Flash1017 {
+        attention: None,
+        engram_slot: None,
+    };
     assert!(matches!(
         Deepseek4CachePlan::for_context(&malformed, 1024),
-        Err(CacheError::CompressionRatio { layer: 0, ratio: 8 })
+        Err(CacheError::UnsupportedLayerPlan { layer: 0 })
     ));
 
     let mut overflowing = config(vec![4, 4]);

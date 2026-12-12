@@ -25,6 +25,7 @@ use super::compressed_attention_indexer::{encode_ratio_four_indexer, RatioFourIn
 use super::compressed_attention_main::{encode_main_compressor, MainCompressorArena};
 use super::compressed_attention_weights::CompressedAttentionWeightsRef;
 use super::forward_support::{alloc, alloc_host_input};
+use super::layer_plan::Route0731;
 use super::prefill_flash_attention::{
     encode_deepseek_flash_prefill, encode_deepseek_sparse_flash_prefill, requires_gathered_prefill,
     DeepseekPrefillFlashArena, DeepseekSparsePrefillFlashArena,
@@ -141,13 +142,8 @@ impl Deepseek4Model {
     ) -> Result<MlxBuffer> {
         let profile_stages =
             std::env::var("HF2Q_DEEPSEEK_COMPRESSED_STAGE_PROFILE").as_deref() == Ok("1");
-        let ratio = self
-            .cfg
-            .compress_ratios
-            .get(layer)
-            .copied()
-            .with_context(|| format!("missing DeepSeek-V4 layer-{layer} compression ratio"))?;
-        if !matches!(ratio, 4 | 128) {
+        let route = self.cfg.route0731(layer)?;
+        if route.is_window() {
             bail!("DeepSeek-V4 layer {layer} is not a compressed attention layer");
         }
         let hidden = self.cfg.hidden_size as usize;
@@ -238,7 +234,7 @@ impl Deepseek4Model {
             .or_else(|| layer_step.map(|step| step.compressed_valid_after))
             .unwrap_or(0);
         let layout = super::compressed_attention_indexer::layout::prepare_layout(
-            ratio,
+            route,
             rows,
             start_position,
             graft,
@@ -247,7 +243,8 @@ impl Deepseek4Model {
             self.cfg.index_top_k as usize,
             prefill_span.is_some(),
         )?;
-        let selection = (ratio == 4)
+        let selection = route
+            .indexed()
             .then(|| {
                 super::compressed_attention_indexer::selection::SelectionRequest::new(
                     &self.cfg,
@@ -267,8 +264,9 @@ impl Deepseek4Model {
             .transpose()?;
         let core = CompressedAttentionCoreArena::new(&device, &self.cfg, rows)?;
         let main_compressor =
-            MainCompressorArena::new(&device, &self.cfg, ratio, rows, compressed_count)?;
-        let indexer = (ratio == 4)
+            MainCompressorArena::new(&device, &self.cfg, route, rows, compressed_count)?;
+        let indexer = route
+            .indexed()
             .then(|| {
                 RatioFourIndexerArena::new(
                     &device,
@@ -335,12 +333,12 @@ impl Deepseek4Model {
                 .take(compressed_count)
                 .enumerate()
             {
-                *position = u32::try_from((first_group + group) * ratio as usize)
+                *position = u32::try_from((first_group + group) * route.ratio() as usize)
                     .context("DeepSeek-V4 compressed block position exceeds u32")?;
             }
         } else if compressed_count == 1 {
             compressed_positions.as_logical_mut_slice::<u32>()?[0] =
-                u32::try_from(start_position + 1 - ratio as usize)
+                u32::try_from(start_position + 1 - route.ratio() as usize)
                     .context("DeepSeek-V4 compressed block position exceeds u32")?;
         }
         let frequencies = yarn_frequencies(
@@ -404,7 +402,7 @@ impl Deepseek4Model {
             })
             .transpose()?;
         let use_sparse_flash_decode =
-            !use_matrix_prefill && ratio == 4 && attention_width >= SPARSE_FLASH_MIN_TOP_K;
+            !use_matrix_prefill && route.indexed() && attention_width >= SPARSE_FLASH_MIN_TOP_K;
         let sparse_attention_scratch = (!use_matrix_prefill && !use_sparse_flash_decode)
             .then(|| {
                 alloc(
@@ -418,7 +416,7 @@ impl Deepseek4Model {
         let sparse_flash_decode = use_sparse_flash_decode
             .then(|| SparseFlashDecodeArena::new(&device, attention_width, head_dim))
             .transpose()?;
-        let weights = CompressedAttentionWeightsRef::get(&self.weights, layer, ratio)?;
+        let weights = CompressedAttentionWeightsRef::get(&self.weights, layer, route)?;
 
         let registry = &mut self.ctx.registry;
         let mut encode = |session: &mut GraphSession<'_>| -> Result<()> {
@@ -525,7 +523,7 @@ impl Deepseek4Model {
                 registry,
                 &device,
                 &self.cfg,
-                ratio,
+                route,
                 rows,
                 start_position,
                 // ADR-059 #308: real compressed rows land AFTER the
@@ -586,10 +584,10 @@ impl Deepseek4Model {
             if profile_stages {
                 session
                     .encoder_mut()
-                    .profile_stage_boundary(match ratio {
-                        4 => "DeepSeek-V4 ratio-4 cache prep and indexer",
-                        128 => "DeepSeek-V4 ratio-128 cache prep",
-                        _ => "DeepSeek-V4 compressed cache prep",
+                    .profile_stage_boundary(match route {
+                        Route0731::Indexed => "DeepSeek-V4 ratio-4 cache prep and indexer",
+                        Route0731::Dense => "DeepSeek-V4 ratio-128 cache prep",
+                        Route0731::Window => "DeepSeek-V4 compressed cache prep",
                     })
                     .context("profile DeepSeek-V4 compressed cache preparation")?;
             }
@@ -715,10 +713,10 @@ impl Deepseek4Model {
             if profile_stages {
                 session
                     .encoder_mut()
-                    .profile_stage_boundary(match ratio {
-                        4 => "DeepSeek-V4 ratio-4 sparse attention",
-                        128 => "DeepSeek-V4 ratio-128 sparse attention",
-                        _ => "DeepSeek-V4 compressed sparse attention",
+                    .profile_stage_boundary(match route {
+                        Route0731::Indexed => "DeepSeek-V4 ratio-4 sparse attention",
+                        Route0731::Dense => "DeepSeek-V4 ratio-128 sparse attention",
+                        Route0731::Window => "DeepSeek-V4 compressed sparse attention",
                     })
                     .context("profile DeepSeek-V4 compressed sparse attention")?;
             }
@@ -739,10 +737,10 @@ impl Deepseek4Model {
             if profile_stages {
                 session
                     .encoder_mut()
-                    .profile_stage_boundary(match ratio {
-                        4 => "DeepSeek-V4 ratio-4 attention epilogue",
-                        128 => "DeepSeek-V4 ratio-128 attention epilogue",
-                        _ => "DeepSeek-V4 compressed attention epilogue",
+                    .profile_stage_boundary(match route {
+                        Route0731::Indexed => "DeepSeek-V4 ratio-4 attention epilogue",
+                        Route0731::Dense => "DeepSeek-V4 ratio-128 attention epilogue",
+                        Route0731::Window => "DeepSeek-V4 compressed attention epilogue",
                     })
                     .context("profile DeepSeek-V4 compressed attention epilogue")?;
             }

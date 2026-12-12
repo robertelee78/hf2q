@@ -32,7 +32,7 @@ pub(super) fn tiny_config() -> Deepseek4Config {
         o_lora_rank: 32,
         output_groups: 2,
         sliding_window: 128,
-        compress_ratios: vec![4, 128],
+        layer_plans: super::layer_plan::plans0731([4, 128]),
         compress_rope_theta: 160000.0,
         index_num_heads: 2,
         index_head_dim: 16,
@@ -202,7 +202,7 @@ pub(super) fn metadata(cfg: &Deepseek4Config) -> Vec<(String, MetaValue)> {
         ),
         (
             format!("{p}.attention.compress_ratios"),
-            MetaValue::ArrayU32(cfg.compress_ratios.clone()),
+            MetaValue::ArrayU32(cfg.layer_plans.iter().map(|plan| plan.ratio()).collect()),
         ),
         (
             format!("{p}.swiglu_clamp_exp"),

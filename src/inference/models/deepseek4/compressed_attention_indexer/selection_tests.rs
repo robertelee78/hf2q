@@ -1,4 +1,5 @@
 //! Ignored actual HF postprojection boundary; each case runs in a fresh process.
+use crate::inference::models::deepseek4::layer_plan::Route0731;
 use super::plan::{workspace_buffers, IndexerBufferPlan};
 use super::selection::*;
 use half::bf16;
@@ -164,7 +165,7 @@ fn run(case: &str, start: usize, k: usize, tail: f32) {
         c.index_top_k = 512;
         c
     };
-    let layout = super::layout::prepare_layout(4, Q, start, 0, 128, k, 512, true).unwrap();
+    let layout = super::layout::prepare_layout(Route0731::Indexed, Q, start, 0, 128, k, 512, true).unwrap();
     assert!(layout.preparation_numeric_capacity_bytes <= 900000);
     assert!(layout.index_storage.capacity() * 4 <= 700000);
     let request = SelectionRequest::new(

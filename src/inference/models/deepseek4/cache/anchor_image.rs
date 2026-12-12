@@ -223,7 +223,7 @@ impl Deepseek4Cache {
             let indexer_kv_state_bytes = read_u64(bytes, cursor + 48) as usize;
             let indexer_score_state_bytes = read_u64(bytes, cursor + 56) as usize;
             cursor += 64;
-            if layer_index_field != layer_plan.layer_index || ratio_field != layer_plan.compress_ratio
+            if layer_index_field != layer_plan.layer_index || ratio_field != layer_plan.route.ratio()
             {
                 return Err(incompatible("layer schedule disagrees with live model config"));
             }
@@ -232,24 +232,18 @@ impl Deepseek4Cache {
             if window_bytes != row_bytes(layer_plan.window_kv.shape[1], window_rows)? {
                 return Err(incompatible("window row count disagrees with plan"));
             }
-            let expected_compressed = if layer_plan.compress_ratio == 0 {
-                0
-            } else {
-                row_bytes(
-                    layer_plan
-                        .compressed_kv
-                        .as_ref()
-                        .map_or(0, |plan| plan.shape[1]),
-                    position / layer_plan.compress_ratio as usize,
-                )?
-            };
+            let compressed_rows = layer_plan.compressed_rows(position);
+            let expected_compressed = row_bytes(
+                layer_plan.compressed_kv.as_ref().map_or(0, |plan| plan.shape[1]),
+                compressed_rows,
+            )?;
             if compressed_bytes != expected_compressed {
                 return Err(incompatible("compressed row count disagrees with plan"));
             }
-            let expected_indexer = if layer_plan.compress_ratio == 4 {
+            let expected_indexer = if layer_plan.route.indexed() {
                 row_bytes(
                     layer_plan.indexer_kv.as_ref().map_or(0, |plan| plan.shape[1]),
-                    position / 4,
+                    compressed_rows,
                 )?
             } else {
                 0

@@ -163,10 +163,13 @@ impl Fixture {
         let rope = cfg.rope_head_dim as usize;
         Self {
             plan: Deepseek4CachePlan::for_context(&cfg, context).unwrap(),
-            weights: RATIOS
+            weights: cfg
+                .layer_plans
                 .iter()
                 .enumerate()
-                .map(|(layer, &ratio)| LayerWeights::new(device, &cfg, ratio, layer as u64 + 1))
+                .map(|(layer, plan)| {
+                    LayerWeights::new(device, &cfg, plan.route0731().unwrap(), layer as u64 + 1)
+                })
                 .collect(),
             unused: Unused {
                 buffer: alloc(device, DType::F32, vec![1], "unused").unwrap(),
@@ -206,14 +209,15 @@ impl Fixture {
     ) {
         let caches = vec![cache; steps.len()];
         run_once(ctx, |session, registry, device| {
-            for (layer, &ratio) in RATIOS.iter().enumerate() {
-                let cores = plan_row_cores(device, &self.cfg, &caches, steps, layer, ratio)?;
+            for layer in 0..self.cfg.layer_plans.len() {
+                let route = self.cfg.route0731(layer)?;
+                let cores = plan_row_cores(device, &self.cfg, &caches, steps, layer, route)?;
                 let inputs = (0..steps.len())
                     .map(|row| rows.inputs(&self.cfg, layer, first + row))
                     .collect::<Vec<_>>();
                 let weights = &self.weights[layer];
-                let compressed = (ratio != 0).then(|| weights.compressed(&self.unused));
-                let frequencies = if ratio == 0 {
+                let compressed = (!route.is_window()).then(|| weights.compressed(&self.unused));
+                let frequencies = if route.is_window() {
                     &self.window_frequencies
                 } else {
                     &self.compressed_frequencies
@@ -404,7 +408,8 @@ fn caches_below_one_window_are_refused_by_the_compressed_cores() {
             cache.commit_step(position).unwrap();
         }
         let step = cache.plan_next_step().unwrap();
-        let planned = plan_row_cores(&device, &cfg, &[&cache], &[step], 1, RATIOS[1]);
+        let route = cfg.route0731(1).unwrap();
+        let planned = plan_row_cores(&device, &cfg, &[&cache], &[step], 1, route);
         match planned {
             Err(error) => {
                 assert!(refused, "capacity {capacity}: {error:#}");

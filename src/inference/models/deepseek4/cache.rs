@@ -7,6 +7,7 @@ use super::cache_buffers::{
     buffer_plan, completed_group_step, compressor_state_plans, optional_buffer_plan,
     validate_request,
 };
+use super::layer_plan::Route0731;
 use super::Deepseek4Config;
 
 mod anchor_image;
@@ -26,7 +27,7 @@ pub struct CacheBufferPlan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LayerCachePlan {
     pub layer_index: usize,
-    pub compress_ratio: u32,
+    pub route: Route0731,
     /// Physical BF16 allocation addressed as window rows followed by
     /// compressed rows. The two fields below are zero-copy views.
     pub attention_kv: CacheBufferPlan,
@@ -38,6 +39,17 @@ pub struct LayerCachePlan {
     pub indexer_kv_state: Option<CacheBufferPlan>,
     pub indexer_score_state: Option<CacheBufferPlan>,
     pub resident_bytes: u64,
+}
+
+impl LayerCachePlan {
+    /// Complete real groups visible at a cursor, excluding any planted graft.
+    pub(crate) fn compressed_rows(&self, position: usize) -> usize {
+        if self.route.is_window() {
+            0
+        } else {
+            position / self.route.ratio() as usize
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,8 +107,8 @@ pub enum CacheError {
     SlidingWindow { actual: u32 },
     #[error("compression schedule has {actual} layers, expected {expected}")]
     LayerCount { expected: usize, actual: usize },
-    #[error("layer {layer} has unsupported compression ratio {ratio}")]
-    CompressionRatio { layer: usize, ratio: u32 },
+    #[error("layer {layer} is not supported by the DeepSeek-V4 0731 cache")]
+    UnsupportedLayerPlan { layer: usize },
     #[error("cache byte accounting overflowed at layer {layer} {kind:?}")]
     ByteOverflow { layer: usize, kind: CacheKind },
     #[error("layer {layer} {kind:?} cache needs {bytes} bytes, beyond this host's address space")]
@@ -275,9 +287,12 @@ struct LayerCacheSnapshot {
 impl Deepseek4CachePlan {
     pub fn for_context(cfg: &Deepseek4Config, context_length: usize) -> Result<Self, CacheError> {
         validate_request(cfg, context_length)?;
-        let mut layers = Vec::with_capacity(cfg.compress_ratios.len());
+        let mut layers = Vec::with_capacity(cfg.layer_plans.len());
         let mut resident_bytes = 0_u64;
-        for (layer, &ratio) in cfg.compress_ratios.iter().enumerate() {
+        for (layer, plan) in cfg.layer_plans.iter().enumerate() {
+            let route = plan
+                .route0731()
+                .ok_or(CacheError::UnsupportedLayerPlan { layer })?;
             let window_capacity = context_length.min(cfg.sliding_window as usize);
             let window_kv = buffer_plan(
                 layer,
@@ -285,13 +300,18 @@ impl Deepseek4CachePlan {
                 vec![window_capacity, cfg.head_dim as usize],
                 DType::BF16,
             )?;
-            let compressed_kv = if ratio == 0 {
+            let groups = if route.is_window() {
+                0
+            } else {
+                context_length / route.ratio() as usize
+            };
+            let compressed_kv = if groups == 0 {
                 None
             } else {
                 optional_buffer_plan(
                     layer,
                     CacheKind::CompressedKv,
-                    vec![context_length / ratio as usize, cfg.head_dim as usize],
+                    vec![groups, cfg.head_dim as usize],
                     DType::BF16,
                 )?
             };
@@ -302,11 +322,11 @@ impl Deepseek4CachePlan {
                 vec![window_capacity + compressed_capacity, cfg.head_dim as usize],
                 DType::BF16,
             )?;
-            let indexer_kv = if ratio == 4 {
+            let indexer_kv = if route.indexed() && groups > 0 {
                 optional_buffer_plan(
                     layer,
                     CacheKind::IndexerKv,
-                    vec![context_length / 4, cfg.index_head_dim as usize],
+                    vec![groups, cfg.index_head_dim as usize],
                     DType::BF16,
                 )?
             } else {
@@ -314,15 +334,15 @@ impl Deepseek4CachePlan {
             };
             let (main_kv_state, main_score_state) = compressor_state_plans(
                 layer,
-                ratio,
+                route,
                 cfg.head_dim as usize,
                 CacheKind::MainKvState,
                 CacheKind::MainScoreState,
             )?;
-            let (indexer_kv_state, indexer_score_state) = if ratio == 4 {
+            let (indexer_kv_state, indexer_score_state) = if route.indexed() {
                 compressor_state_plans(
                     layer,
-                    ratio,
+                    route,
                     cfg.index_head_dim as usize,
                     CacheKind::IndexerKvState,
                     CacheKind::IndexerScoreState,
@@ -353,7 +373,7 @@ impl Deepseek4CachePlan {
                     })?;
             layers.push(LayerCachePlan {
                 layer_index: layer,
-                compress_ratio: ratio,
+                route,
                 attention_kv,
                 window_kv,
                 compressed_kv,
@@ -462,9 +482,8 @@ impl Deepseek4Cache {
     /// later real compressed-row writes.
     ///
     /// Cache-discipline invariants enforced here:
-    /// - coverage is exactly the model's schedule (`ratio != 0` layers
-    ///   carry rows; a tensor at a ratio-0 layer is fatal — those layers
-    ///   own no compressed region);
+    /// - coverage is exactly the model's schedule (compressed layers
+    ///   carry rows; a tensor at a window-only layer is fatal);
     /// - `n_slots` fits every covered layer's compressed capacity;
     /// - the compressor's recurrent pools track REAL rows only: this
     ///   splice writes exclusively `compressed_kv` rows and never reads,
@@ -496,8 +515,8 @@ impl Deepseek4Cache {
         for (index, layer) in self.layers.iter_mut().enumerate() {
             let plan = &self.plan.layers[index];
             let Some(cache) = layer.compressed_kv.as_mut() else {
-                // ratio == 0: no compressed region. A bank tensor here is
-                // fatal (validated at bind; re-enforced at the splice).
+                // A window-only layer or zero-capacity compressed region
+                // cannot accept a bank tensor.
                 if bank.layers.contains_key(&(index as u32)) {
                     return Err(CacheError::GraftLayerCoverage { layer: index });
                 }
@@ -619,11 +638,7 @@ impl Deepseek4Cache {
             // re-spliced by migration, never re-derived). The indexer twin
             // carries real rows only (no graft rows exist in the indexer
             // series).
-            let real_compressed_rows = if layer_plan.compress_ratio == 0 {
-                0
-            } else {
-                source.next_position / layer_plan.compress_ratio as usize
-            };
+            let real_compressed_rows = layer_plan.compressed_rows(source.next_position);
             let compressed_rows = source.graft_slots + real_compressed_rows;
             copy_buffer_valid_rows(
                 &source_layer.window_kv,
@@ -642,7 +657,7 @@ impl Deepseek4Cache {
             copy_optional_buffer_valid_rows(
                 source_layer.indexer_kv.as_ref(),
                 destination_layer.indexer_kv.as_mut(),
-                if layer_plan.compress_ratio == 4 {
+                if layer_plan.route.indexed() {
                     real_compressed_rows
                 } else {
                     0
@@ -860,7 +875,7 @@ impl Deepseek4Cache {
                 let window_capacity = layer.window_kv.shape[0];
                 let window_valid_after = tokens_after.min(window_capacity);
                 let (compressed_write_slot, compressed_valid_after) =
-                    completed_group_step(tokens_after, layer.compress_ratio);
+                    completed_group_step(tokens_after, layer.route.ratio());
                 // ADR-059 #308 graft capacity bound: the graft reserves the
                 // leading compressed rows, so the real-row span
                 // `[graft_slots, graft_slots + valid)` must fit the region
@@ -868,7 +883,7 @@ impl Deepseek4Cache {
                 // consumes `graft_slots * ratio` tokens of usable context
                 // on every covered layer (the binding layer is the max
                 // ratio).
-                if layer.compress_ratio != 0 {
+                if !layer.route.is_window() {
                     let capacity = layer.compressed_kv.as_ref().map_or(0, |plan| plan.shape[0]);
                     if self.graft_slots.saturating_add(compressed_valid_after) > capacity {
                         return Err(CacheError::GraftCapacity {
@@ -878,13 +893,10 @@ impl Deepseek4Cache {
                         });
                     }
                 }
-                let indexer_write_slot = (layer.compress_ratio == 4)
-                    .then_some(compressed_write_slot)
-                    .flatten();
-                let indexer_valid_after = if layer.compress_ratio == 4 {
-                    compressed_valid_after
+                let (indexer_write_slot, indexer_valid_after) = if layer.route.indexed() {
+                    (compressed_write_slot, compressed_valid_after)
                 } else {
-                    0
+                    (None, 0)
                 };
                 Ok(LayerCacheStep {
                     layer_index: layer.layer_index,
@@ -1137,7 +1149,7 @@ fn validate_growth_plans(
         source.layers.iter().zip(target.layers.iter()).enumerate()
     {
         if source.layer_index != target.layer_index
-            || source.compress_ratio != target.compress_ratio
+            || source.route != target.route
             || !buffer_plan_is_prefix(&source.attention_kv, &target.attention_kv)
         {
             return Err(CacheError::MigrationPlanMismatch {

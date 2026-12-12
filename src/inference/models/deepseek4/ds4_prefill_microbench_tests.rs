@@ -69,6 +69,7 @@ use super::forward_support::{
     alloc, expert_matmul, expert_matmul_pair, grouped_output_a_batched, raw_matmul, rms_params,
     BatchedGroupedOutputArena, ExpertMatmulRoute,
 };
+use super::layer_plan::Route0731;
 use super::prefill_annotations;
 use super::prefill_flash_attention::{
     encode_deepseek_sparse_flash_prefill, DeepseekSparsePrefillFlashArena,
@@ -911,14 +912,18 @@ fn attention_cells(ctx: &mut GpuContext, out: &mut Out) {
         let o = alloc(&device, DType::BF16, vec![1, rows, HEADS, DIM], "o").unwrap();
         for s0 in starts_list() {
             let prefix = (s0 > 0).then(|| bf16_buf(&device, vec![1, WINDOW, 1, DIM], 63, 0.5));
-            for (kind, ratio) in [("window", 0u32), ("hca", 128), ("csa", 4)] {
-                let valid = if ratio == 0 {
+            for (kind, route) in [
+                ("window", Route0731::Window),
+                ("hca", Route0731::Dense),
+                ("csa", Route0731::Indexed),
+            ] {
+                let valid = if route.is_window() {
                     0
                 } else {
-                    (s0 + rows) / ratio as usize
+                    (s0 + rows) / route.ratio() as usize
                 };
                 // (indices, width, raw_prefix_len, raw_kv_len, kv_len), as the production prefill builds them.
-                let (index, width, raw_prefix_len, raw_kv_len, kv_len) = if ratio == 0 {
+                let (index, width, raw_prefix_len, raw_kv_len, kv_len) = if route.is_window() {
                     // Window layers: `attention_forward` window indices over [raw prefix ++ chunk].
                     let window = if s0 > 0 {
                         append_prefill_window_indices(WINDOW, rows, s0).unwrap()
@@ -937,14 +942,14 @@ fn attention_cells(ctx: &mut GpuContext, out: &mut Out) {
                     )
                 } else {
                     let layout =
-                        prepare_layout(ratio, rows, s0, 0, WINDOW, valid, 512, true).unwrap();
-                    let mut index = layout.index_storage.clone();
-                    if ratio == 4 {
+                        prepare_layout(route, rows, s0, 0, WINDOW, valid, 512, true).unwrap();
+                    let mut index = layout.index_storage;
+                    if route.indexed() {
                         // Indexer output region: each row's causal top-512 over its visible compressed rows.
                         let column = layout.indexer_output_offset.unwrap();
                         let mut rng = Rng(64);
                         for row in 0..rows {
-                            let visible = ((s0 + row + 1) / 4).min(valid);
+                            let visible = ((s0 + row + 1) / route.ratio() as usize).min(valid);
                             for (slot, pick) in
                                 picks(&mut rng, visible, 512).into_iter().enumerate()
                             {
@@ -1069,12 +1074,13 @@ fn indexer_cells(ctx: &mut GpuContext, out: &mut Out) {
 fn compressor_cells(ctx: &mut GpuContext, out: &mut Out) {
     let device = ctx.device().clone();
     let freqs = rope_freqs(&device);
-    for (name, ratio, dim) in [
-        ("csa_main", 4usize, 512usize),
-        ("csa_indexer", 4, 128),
-        ("hca_main", 128, 512),
+    for (name, route, dim) in [
+        ("csa_main", Route0731::Indexed, 512usize),
+        ("csa_indexer", Route0731::Indexed, 128),
+        ("hca_main", Route0731::Dense, 512),
     ] {
-        let coff = if ratio == 4 { 2 } else { 1 };
+        let ratio = route.ratio() as usize;
+        let coff = route.coefficient();
         let projected = coff * dim;
         let ape = f32_buf(&device, vec![ratio, projected], 81, 0.1);
         let norm = ones(&device, dim);
@@ -1084,7 +1090,7 @@ fn compressor_cells(ctx: &mut GpuContext, out: &mut Out) {
                     batch: 1,
                     seq_len: rows as u32,
                     start_pos: s0 as u32,
-                    ratio: ratio as u32,
+                    ratio: route.ratio(),
                     head_dim: dim as u32,
                     cache_len: ((s0 + rows) / ratio + 1) as u32,
                     epsilon: 1e-6,

@@ -99,10 +99,9 @@ impl Deepseek4Model {
         };
         let Some(max_ratio) = self
             .cfg
-            .compress_ratios
+            .layer_plans
             .iter()
-            .filter(|ratio| **ratio != 0)
-            .copied()
+            .map(|plan| plan.ratio())
             .max()
         else {
             return 0;

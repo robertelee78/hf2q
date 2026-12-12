@@ -1,5 +1,6 @@
 //! Source-plan active extent controls, no device/model construction.
 use super::*;
+use crate::inference::models::deepseek4::layer_plan::{plans0731, LayerPlan};
 fn config(ratios: Vec<u32>) -> Deepseek4Config {
     let layers = ratios.len() as u32;
     Deepseek4Config {
@@ -22,7 +23,7 @@ fn config(ratios: Vec<u32>) -> Deepseek4Config {
         o_lora_rank: 1024,
         output_groups: 8,
         sliding_window: 128,
-        compress_ratios: ratios,
+        layer_plans: plans0731(ratios),
         compress_rope_theta: 160000.0,
         index_num_heads: 64,
         index_head_dim: 128,
@@ -61,7 +62,12 @@ fn ds_complete_cache_plan_distinguishes_ratio4_ratio128_and_ring_wrap() {
     assert!(!e.iter().any(|t|t.at.layer==0 &&t.at.stage!=Stage::CacheWindow));
     assert!(expected(&cfg,262144,&[(0,false)]).is_err());
     assert!(expected(&cfg,262144,&[(128,true)]).is_err());
-    assert!(expected(&config(vec![8]),262144,&[(64,false)]).is_err());
+    let mut unsupported = config(vec![0]);
+    unsupported.layer_plans[0] = LayerPlan::Flash1017 {
+        attention: None,
+        engram_slot: None,
+    };
+    assert!(expected(&unsupported,262144,&[(64,false)]).is_err());
 }
 #[test]
 fn ds_exact64_requires_full_bytes_not_only_cursor() {
