@@ -160,6 +160,13 @@ Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private ten
 - **Real-model correctness.** Q2a runs the lossless profile's full-forward diagnostic through the B3 real-dimension, teacher-forced comparison for layers 0, 1, 2, 14, 20, 24 and 39, one resident layer at a time. G7 separately localizes served-mode deviations against that diagnostic and the pinned mlx-serve reference. The oracle independently decodes the same weights, so implementation error is not confused with quantization loss. M2 applies the diagnostic rules to UD-IQ1_S.
 - **Real-model quality.** The primary served quality baseline is mlx-serve on the pinned unpruned Lossless pack. Q2a/Q3/Q4 MUST preserve its quality and actual coding/tool/vision outcomes under B6's teacher-forced and task-based criteria. Once qualified, hf2q's lossless profile is the internal reference for additional Q2b/Q2c artifacts. Unsloth quality figures remain labelled third-party context, not thresholds. Weight-value preservation, numerical-mode differences and quantization loss are reported separately.
 
+The [B6 thresholds](../research/adr066-thresholds.json) apply to E5, E6,
+G4–G7, D3, D4, M1–M3, Q2a–Q2c, Q3 and Q4. Use the diagnostic limits for
+same-input and full-forward tests and the served limits for matched runtime
+comparisons. Reference observations are not candidate results. The freeze
+does not require a separate timing campaign: paired reference runs supply
+the noise estimate, never a discount on the throughput target.
+
 ### Measurement and acceptance rules
 
 Every hardware run MUST record source commit, binary SHA-256, artifact digests (every shard), mlx-native version, macOS and Metal build, and the host receipt (M1 on the M5 Max, Q1 on the M5 Ultra). Performance claims follow AGENTS.md: identical artifacts, prompts, sampling, context and batch against matched peers, warm-up, medians of at least 5 runs, and a checked-in command. The owner is the integration owner: schedules heavy builds and model loads, owns release-gate infrastructure, and assigns agent workers per area with independent agent reviewers. On any host, only one large model runtime is resident at a time. Work on the shared M5 Max follows the ADR-063/ADR-065 host-reservation rules; 0731 gate runs load the 100 GB artifact and need a reserved window.
