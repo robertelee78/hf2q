@@ -1,0 +1,364 @@
+{
+  "schema": "hf2q.adr066-s4.0731.v1",
+  "scope": "Post-G2, E2 shared 0731 controls only. Single functional serving trial, not a V4.1 benchmark, throughput qualification, full B1 comparison or evidence for a different native pin.",
+  "source": "5093f5911911820fb22aefe67a657d3edb1883be",
+  "base": "aff2b3cb234bf133ab69b562627026a193298524",
+  "rust": "1.89.0 aarch64-apple-darwin, cargo --locked default features for tests/serve, opt-in converter isolated",
+  "registry_mlx_native": "0.28.0",
+  "native_registry_sha256": "1df03eda4577fdb6bd0d32dc86479813e67722a3195ffef2407e9662db4ff2a7",
+  "test_binary_sha256": "a9ee41ef473a925752363a846f36043c7aacecb2e3de4a52139c6bd355ffb265",
+  "server_sha256": "9e801083fbe403282717f8400f3d7466ed264d5d8797b4c3b6102e4feea4be29",
+  "metallib_sha256": "e8093eaeccdfa59b4fb3f3e2971d11794654060ad27b14d9a154f0c64b35552f",
+  "model": "DeepSeek-V4-Flash-0731-agentic-q2.gguf",
+  "model_sha256": "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147",
+  "model_bytes": 107431343264,
+  "host": {
+    "receipt_sha256": "4ef24ba0335203313394769206a51bb49890ac03048ba4a0c9431da338d46500",
+    "soc": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "macos": "26B131",
+    "metal": "32023.922",
+    "power": "AC, low power off",
+    "thermal_samples": {
+      "nominal": 41,
+      "fair": 135
+    }
+  },
+  "locked_check": {
+    "command": "cargo +1.89.0 check --locked --all-targets --all-features",
+    "log_sha256": "04c1bbd83d752ce1400652d9eb31b9c488e99ef1998781b7c6735df649a42dea"
+  },
+  "focused": {
+    "routing": {
+      "binaries": 1,
+      "passed": 500,
+      "ignored": 56,
+      "log_sha256": "61b8674dabeec1575a4c848db8c710086f4307a9fd1668094d56374589290a70",
+      "command": "cargo +1.89.0 test --locked --bin hf2q -- deepseek4 deepseek_ deepseek_cache compressed_kv dsml tool_bounds registry_dsml reasoning_channel operator_settings memory_ledger stream_router --skip convert::cli_driver::deepseek41 --test-threads=1"
+    },
+    "converter": {
+      "binaries": 1,
+      "passed": 37,
+      "ignored": 0,
+      "log_sha256": "38378e52b8be6512818e1cda8ed465cac9b9c48d02ffed3cad7865ab41c2622d",
+      "command": "HF2Q_UNSAFE_EXPERIMENTS=1 cargo +1.89.0 test --locked --bin hf2q -- convert::cli_driver::deepseek41 --test-threads=1"
+    },
+    "info": {
+      "binaries": 1,
+      "passed": 11,
+      "ignored": 1,
+      "log_sha256": "d1b573ddc1fb4326795a99a58e274a842a5b27694e0068d51d07d8470ae383d1",
+      "command": "cargo +1.89.0 test --locked --test info_integration"
+    }
+  },
+  "native": {
+    "binaries": 17,
+    "passed": 82,
+    "ignored": 2,
+    "log_sha256": "13576b28c9218d90e37381c6dc2eed68d4e1c8922188dcfa66c8a4f27a2b6860",
+    "command": "cargo +1.89.0 test --locked --release --test 'deepseek_*' -- --test-threads=1 (inside registry mlx-native 0.28.0)"
+  },
+  "artifact_log_sha256": {
+    "metadata_and_catalog_are_exact": "570b4d14324747cc4beee51cc7997d3736ff639c3dbd145ed4d97e440fecc89e",
+    "executes_native_verifier_and_logits": "d034f757575c590cd9d69a4d9432b742df458a02d3c75411116302f21eeab9d5",
+    "joint_decode_matches_serial_decode_bitwise": "5dc5ac198e966cf2ecc80b9afd4f130851b3b5951ea8297b66b056dce0f75041",
+    "mixed_step_isolates_cohort_from_decoders": "63b67392974adff619db99f76b98535170606259694af9238cfe88792ddf1b5b",
+    "cooperative_warm_prefill_is_exact_and_faster": "ad3f3264689dc0d668b010149f9284992ab1cb7689c4602e141f0c81aca3cac3"
+  },
+  "catalog_tensors": 1328,
+  "verifier": {
+    "resident_weights": 107430170972,
+    "greedy_token": 5
+  },
+  "joint": "RowExact default, batched attention; bitwise serial agreement",
+  "mixed_step": "640 rows, eight steps, cohort [0,2,3], decoders [1,4]. Exact nonmember state/logits/tokens for success, late failure, poison and cancel.",
+  "cohort": {
+    "schema_version": 1,
+    "status": "pass",
+    "artifact_bytes": 107431343264,
+    "layers": 43,
+    "prefix_rows": 148,
+    "prefix_mod_128": 20,
+    "prefix_mod_4": 0,
+    "parity_shapes": [
+      {
+        "sequences": 2,
+        "rows_per_lane": 1024,
+        "aggregate_rows": 2048,
+        "exact_state_logits_decode": true
+      },
+      {
+        "sequences": 3,
+        "rows_per_lane": 640,
+        "aggregate_rows": 1920,
+        "exact_state_logits_decode": true
+      },
+      {
+        "sequences": 4,
+        "rows_per_lane": 512,
+        "aggregate_rows": 2048,
+        "exact_state_logits_decode": true
+      }
+    ],
+    "benchmark": {
+      "sequences": 4,
+      "rows_per_lane": 512,
+      "aggregate_rows": 2048,
+      "pairs": 5,
+      "order": "alternating",
+      "serial_ms": [
+        4226.969290999999,
+        4251.469,
+        4241.909958,
+        4256.2210000000005,
+        4267.54525
+      ],
+      "cohort_ms": [
+        3866.022417,
+        3867.581542,
+        3874.361125,
+        3884.298125,
+        3867.625583
+      ],
+      "serial_median_ms": 4251.469,
+      "cohort_median_ms": 3867.625583,
+      "speedup": 1.099245236841738,
+      "process_lifetime_peak_rss_bytes": 1371832320
+    },
+    "benchmark_environment": {
+      "profile": "clean-hf2q-mlx-metal-v1",
+      "override_variables_absent": true,
+      "unexpected_override_variables": [],
+      "pairs": 5
+    }
+  },
+  "served": {
+    "launch": "scripts/serve_deepseek4_opencode.sh --ctx 524288",
+    "env": {
+      "MAX_SLOTS": 4,
+      "KV_CACHE_BUDGET_BYTES": 8589934592
+    },
+    "scripts": [
+      "scripts/test_deepseek4_agentic.sh",
+      "scripts/test_deepseek4_structured_tools.sh",
+      "scripts/test_deepseek4_cached_suffix.sh"
+    ],
+    "agentic": {
+      "status": "pass",
+      "agent": 1,
+      "run_id": "full-context-deepseek4-agent-1",
+      "fixture_id": "full-context-agentic-v2",
+      "prompt_contract_sha256": "540f72b582da96a44bda4136f749239a2c1699be8bb0e31955ee0c123dda615d",
+      "prompt_provenance_sha256": "03e0e42e047e26f20bce3f7fc1084f208fee96eb678448f9a8f076f02436c11c",
+      "serialization_policy": "client-json-insertion-order",
+      "request_sha256": "0532a962a1c310c78b99d8000a081ded0c5c5749a97b6d766961a2f4d71cf24b",
+      "request_bytes": 22948,
+      "rendered_prompt_sha256": "ff031a247908832feefec530813161aee4debd2f22c20641f8afd5d2c6bdb9c2",
+      "prompt_token_ids_sha256": "daaada048f48d613f7e98181eae6c3849253147fed0181c3831a4cfba3de9a86",
+      "tool_result_fixture_sha256": "10d0410c76313d1783e491e17760a0946704e35c1566a93363dcb009f396bbbd",
+      "tool_result_fixture_bytes": 8912,
+      "tool_result_payload_sha256": "34826d9e2ced0f41f4d57bf873ac6c1d8c294955893ae5f4d0815457e28b3c3c",
+      "agentic_context_fixture_sha256": "2c894c9ed9cf02d5454e9756e6836ffbeed4f256c9e35c544cc451636476b4ef",
+      "agentic_context_fixture_bytes": 21204,
+      "repository_context_chars": 20584,
+      "agentic_system_prompt_sha256": "8c704cd51ae982749b3e6abca22c32ab73716f6d21689eb2d3d4c5031c9405ef",
+      "tool_result_success_prefix_sha256": "36425f21a24161ef516f4a80a8913ebcd956132cadfa5e3c3a940bd8245d8464",
+      "expected_prompt_tokens": 6684,
+      "tool_semantics_pass": true,
+      "cached_replay_equal": true,
+      "automatic_tool_call_pass": true,
+      "sse_tool_call_pass": true,
+      "tool_result_continuation_pass": true,
+      "source_tool_syntax_pass": true,
+      "cold_cached_tokens": 0,
+      "require_cold_first": 1,
+      "prompt_tokens": 6684,
+      "cached_tokens": 6676,
+      "auto_cached_tokens": 6676,
+      "stream_cached_tokens": 6676,
+      "continuation_prompt_tokens": 9474,
+      "continuation_cached_tokens": 6676,
+      "continuation_uncached_tokens": 2798,
+      "cold_ttft_ms": 12013.388792000002,
+      "cached_ttft_ms": 126.84804199999999,
+      "cold_semantic_response_ms": 14667,
+      "cached_semantic_response_ms": 2775,
+      "auto_semantic_response_ms": 2789,
+      "cached_sse_tool_call_ms": 2781,
+      "tool_result_response_ms": 6656,
+      "source_tool_response_ms": 2967
+    },
+    "structured_tools": {
+      "status": "pass",
+      "model": "DeepSeek V4 Flash 0731",
+      "repeats": 3,
+      "sampling_profile": {
+        "temperature": 0.55,
+        "top_p": 0.95,
+        "reasoning_effort": "max"
+      },
+      "question_arguments_valid": true,
+      "todo_arguments_valid": true,
+      "auto_question_arguments_valid": true,
+      "auto_todo_arguments_valid": true,
+      "repeated_null_recovery_valid": true,
+      "auto_repeated_null_recovery_valid": true,
+      "sse_question_valid": true,
+      "tool_result_continuation_valid": true,
+      "question_cached_tokens": 542,
+      "todo_cached_tokens": 487,
+      "question_auto_cached_tokens": 542,
+      "todo_auto_cached_tokens": 487,
+      "stream_cached_tokens": 0,
+      "continuation_cached_tokens": 542
+    },
+    "overlap": {
+      "cached_request_id": 29,
+      "peer_request_id": 28,
+      "cached_prefill_transactions": 12,
+      "peer_decode_progress_events_between_transactions": 10,
+      "cached_tokens": 18465,
+      "response_ms": 63000,
+      "peer_bytes_before": 3214,
+      "peer_bytes_after": 134166,
+      "peer_terminal_done_exactly_once": true
+    },
+    "restored_anchor_tokens": {
+      "cancellation": 18465,
+      "cancellation_after_candidate_anchor": 18465,
+      "cancellation_during_decode": 63397
+    },
+    "ready_after": true,
+    "fatal_log_signatures": 0,
+    "log_sha256": {
+      "agentic": "6f21cd2413c3ed054eab50fe4fa4282e0bb85df359ffadbfa3012def37abd3ed",
+      "structured_tools": "08a5b931f4918adf34ced4da302868dd9c2c136d6c00ce6cb30b4e1130d36c4f",
+      "cached_suffix": "b816a9635c3f80958bdcf9d4ff3b58ea1f06cfd167b29243c5ac561b742e83eb",
+      "server": "d14a400939551e886a65467f7d32a4638ebb35f7a349f3f105af552cc54694ef",
+      "preflight": "d22ba62c9ea371c5d654eda7126a073c6fbfa6cea90c024534bf16e9368e4f0e",
+      "prompt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "prompt_contract": "scripts/fixtures/deepseek4-agentic-prompt-contract-v2.json",
+    "prompt_preflight": "scripts/run_agentic_cache_release_gate.sh: deepseek4-agentic fixture evidence block using release test binary; use agents[0], request.model, request.expected_path and tool_result.path from the contract.",
+    "sequence": "Run launcher with CHECK_ONLY=1, then serve with MODEL and HF2Q_BIN matching the hashes above. Run scripts in order on one fresh server. Set BASE_URL and contract model for all; pass prompt provenance to agentic and SERVER_LOG, SERVER_PID, OUT_DIR to cached_suffix. Stop server and verify listener closure."
+  },
+  "synthetic": {
+    "thermal_samples": {
+      "nominal": 49
+    },
+    "controls": {
+      "query_tiles_bounded_mma_matches_untiled_and_streamed_cpu": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "e50b0d330f78a60f7b38a611cfdae6f5598ddc8049bf901f61c8f0420c4e1f60"
+      },
+      "inference::backing_observation::deepseek_control::actual_deepseek_two_cache_owners_all_ratios_aliases_and_anchors": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "91c5051d403853e6c5c4fe777ad223ed93c2008c5563cb5c76c2a3c03fa10541"
+      },
+      "inference::models::deepseek4::cache::anchor_image::serialize::tests::deepseek_image_actual_metal_cpu_roundtrip_compatibility": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "460c2047c2e38134ae3ddda5aec756ed1b4b29a529e093bb77ecb7763c81e345"
+      },
+      "inference::models::deepseek4::cache_tests::encoder_parity::actual_cache_write_capacity_parity_fresh64": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "87b406dea220156de91e208254513ceb9ca90435d615acf455ec65f12e56aa7f"
+      },
+      "inference::models::deepseek4::compressed_attention_indexer::selection_tests::hf_indexer_tiles_causal_winner": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "9eb6474b88deb2e4ced8fc440c0561e511525a46a86679da4d6d6c6993035bb3"
+      },
+      "inference::models::deepseek4::compressed_attention_indexer::selection_tests::hf_indexer_tiles_cross_block_tie": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "d0f311486af0f2032d848fe665683c9fc90b47e7d1b637fbdcd2d799b164ccc5"
+      },
+      "inference::models::deepseek4::compressed_attention_indexer::selection_tests::hf_indexer_tiles_early_sentinels": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "c5a4f24d09d20e4c2cba85384710429f5ef294560cc32a94161347dc5b1bc917"
+      },
+      "inference::models::deepseek4::moe_schedule_tests::down_schedule_reuse_across_two_layers_in_one_recorded_session_is_bitwise": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "dcc7afce8bdcbb0af0a0cc0594eb190ba410a34587f829a9a9689d40db5300fa"
+      },
+      "inference::models::deepseek4::moe_schedule_tests::down_schedule_reuse_is_bitwise_in_a_plain_session": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "adc704e660c91d8e41e3aef2f01dc45dea0a57867077578d3766a39a2370598d"
+      },
+      "inference::models::deepseek4::moe_schedule_tests::down_schedule_reuse_is_bitwise_in_a_reordered_recorded_session": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "bdde0b398519de7983b4b05bd7e4e9ad52718706e12a02127d9316c71e3122d6"
+      },
+      "inference::models::deepseek4::moe_schedule_tests::down_schedule_reuse_refuses_a_schedule_for_other_ids": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "13e06791698729712658c98a99a055b8b0be20d9588b9d33bb20bd715407c422"
+      },
+      "inference::models::deepseek4::prefill_annotations::tests::prefill_annotation_actual_capture_covers_parameters_and_rope_reads": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "4d46de2639419d19eea6ec2426ca07913d41e6fbfbc5d993e54baa53e32d52ed"
+      },
+      "inference::vision::deepseek41::tests::deepseek41_native_dtype_upload_preserves_bits_and_legacy_bf16_policy": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "38b8ca3ba3064d55a6e6fbd93b773802a4b553695d5d15cba172b629a9cbcd09"
+      },
+      "serve::api::engine_deepseek4::slot_provision::tests::ds_bootstrap_actual_cpu_transfer_restore_growth": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "6782da7c333c1ccea36810103ee646f882b35a913c73e749ee6102faf275fc3d"
+      },
+      "inference::models::deepseek4::chunk_split_invariance_tests::ds4_cohort_prefill_scratch_against_solo": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "a607e07a9e3394b275beb4f2a8640df2c8e579c3b57b75a4c3704ae04243dd35"
+      },
+      "inference::models::deepseek4::chunk_split_invariance_tests::ds4_cohort_unequal_lanes_equal_solo_and_repeat_bitwise": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "f4cab639182ff35774a4cf91b72ed19f05e0458d266753077efa364d6a95cbb7"
+      },
+      "inference::models::deepseek4::chunk_split_invariance_tests::ds4_matrix_prefill_is_bitwise_chunk_split_invariant": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "22e4f072a0d28095953619ba1f0afc9ac03360194c1c97fc98d7a851dd7e4f67"
+      },
+      "inference::models::deepseek4::chunk_split_invariance_tests::ds4_unequal_plan_cohorts_equal_each_lane_solo": {
+        "binaries": 1,
+        "passed": 1,
+        "ignored": 0,
+        "log_sha256": "78d32f8a4947e07a810a04a1a6f2b1c2255fbc5cf45f71ee0810dc13496f0d58"
+      }
+    },
+    "command": "cargo +1.89.0 test --locked --release --bin hf2q \"$case\" -- --exact --ignored --test-threads=1 --nocapture",
+    "native_exception": "For query_tiles_bounded_mma_matches_untiled_and_streamed_cpu use the registry native crate and --test deepseek_indexer_query_tiles instead of --bin hf2q."
+  },
+  "artifact_command": "HF2Q_DEEPSEEK4_GGUF=\"$MODEL\" HF2Q_DEEPSEEK4_COHORT_RECEIPT=\"$OUT/cohort.json\" cargo +1.89.0 test --release --locked --bin hf2q \"official_artifact_${suffix}\" -- --ignored --nocapture --test-threads=1",
+  "artifact_sequence": "Use each artifact_log_sha256 key as suffix in order, one process at a time. Set the cohort receipt variable only for the cooperative case."
+}
