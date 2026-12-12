@@ -15,6 +15,14 @@ pub(super) fn resolve(
         }
         .into());
     }
+    if let QuantSelector::Deepseek41(profile) = args.selector {
+        if profile.requires_imatrix() && args.imatrix.is_none() {
+            return Err(ImatrixError::Parse {
+                detail: format!("--quant {} requires explicit --imatrix <path>", profile.name()),
+            }
+            .into());
+        }
+    }
     if arch == ArchName::Deepseek41 {
         if let Some(path) = &args.imatrix {
             let (data, receipt) = locked_loader(path)?;

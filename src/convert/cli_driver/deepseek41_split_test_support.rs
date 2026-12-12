@@ -163,6 +163,34 @@ pub(super) fn stored_payload(
     bytes
 }
 
+pub(in super::super) fn single_stored_engram(
+    bundle: &ResolvedSplitBundle,
+    gguf: &GgufFile,
+) -> (EngramTableEvidence, Vec<u8>) {
+    let mut receipt = stored_evidence(bundle);
+    assert_eq!(receipt.engram.len(), 1);
+    let table = receipt.engram.pop().unwrap();
+    let original = table.original;
+    let name = "per_layer_token_embd.weight";
+    let info = gguf.tensor_info(name).unwrap();
+    let shard = gguf.shard_info(info.shard_index).unwrap();
+    assert_eq!(original.row_offset, 0);
+    assert_eq!(original.output_payload_bytes, info.byte_len);
+    assert_eq!(
+        table.destination.absolute_payload_offset,
+        shard.tensor_data_offset + info.offset
+    );
+    let bytes = stored_payload(
+        bundle,
+        gguf,
+        name,
+        &table.destination,
+        info.byte_len,
+        &original.output_payload_sha256,
+    );
+    (original, bytes)
+}
+
 pub(super) fn canonical_receipt(
     bundle: &ResolvedSplitBundle,
 ) -> crate::convert::receipt::ConversionReceipt {

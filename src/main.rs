@@ -816,9 +816,10 @@ fn plan_remote_native_product_bytes(
     requires_projector: bool,
     text_only: bool,
     projector_only: bool,
+    imatrix: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<u64>> {
     use crate::convert::QuantSelector;
-    if !matches!(selector, QuantSelector::Standard(_) | QuantSelector::Deepseek41Mxfp4(_)) {
+    if !matches!(selector, QuantSelector::Standard(_) | QuantSelector::Deepseek41(_)) {
         return Ok(None);
     }
     let projector_planned = projector_only || (requires_projector && !text_only);
@@ -831,6 +832,7 @@ fn plan_remote_native_product_bytes(
             reference.clone(),
             source_sha256.to_owned(),
             projector_planned,
+            imatrix,
         )?
     };
     let projector = if projector_planned {
@@ -880,6 +882,12 @@ fn cmd_convert(
     };
     let selector = resolve_convert_selector(args.quant.as_deref(), operand_quant, operator_config)?;
     let quant_name = selector.receipt_name();
+    // Calibration bindings contribute to the exact GGUF header size. Plan
+    // with the authenticated input before transferring the weight shards.
+    let profile_imatrix = match selector {
+        crate::convert::QuantSelector::Deepseek41(_) => args.imatrix.as_deref(),
+        _ => None,
+    };
     let implicit_output = args.output.is_none();
     let no_clobber = implicit_output || args.no_clobber;
     let mut remote_conversion_lease = None;
@@ -942,6 +950,7 @@ fn cmd_convert(
                 source_plan.requires_projector,
                 args.text_only,
                 args.mmproj,
+                profile_imatrix,
             )
             .map_err(AppError::Conversion)?
             .unwrap_or_else(|| {
@@ -985,6 +994,7 @@ fn cmd_convert(
                 source_plan.requires_projector,
                 args.text_only,
                 args.mmproj,
+                profile_imatrix,
             )
             .map_err(AppError::Conversion)?
             {

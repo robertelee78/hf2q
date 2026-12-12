@@ -624,6 +624,7 @@ fn deepseek41_mxfp4_profiles_load_original_dspark_values_with_native_target() {
             .unwrap().resolve(&"a".repeat(40)).unwrap();
         let planned = crate::plan_remote_native_product_bytes(
             source.path(), &a.selector, reference, &"b".repeat(64), false, true, false,
+            a.imatrix.as_deref(),
         ).unwrap().unwrap();
         run_convert(a.clone()).unwrap();
         let bundle = resolve_split_bundle(&a.output).unwrap().unwrap();

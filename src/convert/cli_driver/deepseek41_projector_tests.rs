@@ -12,6 +12,9 @@ use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 
+#[path = "deepseek41_iq_tests.rs"]
+mod deepseek41_iq_tests;
+
 // Frozen before implementation: source bytes include signed zero, subnormals,
 // and finite values beyond F16. These hashes are independent byte oracles.
 const BF16_BITS: [u16; 8] = [0x8000, 0x0001, 0x3f81, 0xbf7f, 0x7f7f, 0xff7f, 0, 0x0080];
@@ -116,10 +119,11 @@ fn official_inputs(dense: &'static str) -> Vec<Input> {
 }
 
 fn width(dtype: &str) -> usize {
-    if dtype == "F32" {
-        4
-    } else {
-        2
+    match dtype {
+        "F32" => 4,
+        "F16" | "BF16" | "I16" => 2,
+        "I8" | "U8" | "F8_E4M3" | "F8_E8M0" => 1,
+        other => panic!("unknown fixture dtype {other}"),
     }
 }
 
@@ -172,7 +176,7 @@ fn stored_values(input: &Input, output_type: NativeType, bytes: Vec<u8>) -> Vec<
         .collect()
 }
 
-// Source name, safetensors dtype, outer-first shape and one repeated element.
+// Source name, safetensors dtype, outer-first shape and repeating source bytes.
 type TextInput = (String, &'static str, Vec<usize>, &'static [u8]);
 
 fn write_source(dir: &Path, value: &Value, inputs: &[Input], text: bool) {
@@ -205,8 +209,8 @@ fn write_checkpoint(dir: &Path, value: &Value, inputs: &[Input], text: &[TextInp
         offset += bytes;
     }
     let text_start = offset;
-    for (name, dtype, shape, element) in text {
-        let bytes = (shape.iter().product::<usize>() * element.len()) as u64;
+    for (name, dtype, shape, _) in text {
+        let bytes = (shape.iter().product::<usize>() * width(dtype)) as u64;
         header.insert(
             name.clone(),
             json!({"dtype":dtype,"shape":shape,"data_offsets":[offset,offset+bytes]}),
@@ -224,10 +228,10 @@ fn write_checkpoint(dir: &Path, value: &Value, inputs: &[Input], text: &[TextInp
     let start = 8 + header.len() as u64;
     file.set_len(start + offset).unwrap();
     let mut position = start + text_start;
-    for (_, _, shape, element) in text {
-        let count = shape.iter().product::<usize>();
-        let chunk = element.repeat(count.min(CHUNK_BYTES / element.len()));
-        let bytes = count * element.len();
+    for (_, dtype, shape, pattern) in text {
+        let bytes = shape.iter().product::<usize>() * width(dtype);
+        assert_eq!(bytes % pattern.len(), 0);
+        let chunk = pattern.repeat(bytes.min(CHUNK_BYTES) / pattern.len());
         for offset in (0..bytes).step_by(chunk.len()) {
             let n = chunk.len().min(bytes - offset);
             file.write_all_at(&chunk[..n], position).unwrap();
@@ -285,7 +289,7 @@ fn tokenizer(dir: &Path) {
             "normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,
             "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,
             "end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,
-            "vocab":{"a":0,"A":1," ":2,"é":3,"e":4,"<bos>":5,"<eos>":6,"<pad>":7},"merges":[]}
+            "vocab":{"a":0,"A":1,"aa":2,"é":3,"e":4,"<bos>":5,"<eos>":6,"<pad>":7},"merges":["a a"]}
         }))
         .unwrap(),
     )
@@ -506,7 +510,10 @@ fn assert_values(output: &Path, inputs: &[Input], dense: &str) {
     }
 }
 
-fn assert_paired_output(args: &ConvertArgs, inputs: &[Input]) -> ResolvedSplitBundle {
+fn assert_paired_output(
+    args: &ConvertArgs,
+    inputs: &[Input],
+) -> (ResolvedSplitBundle, GgufFile, ConversionReceipt) {
     let output = &args.output;
     let snapshot = resolve_split_bundle(output).unwrap().unwrap();
     let projector = snapshot.projector_path().unwrap();
@@ -582,18 +589,20 @@ fn assert_paired_output(args: &ConvertArgs, inputs: &[Input]) -> ResolvedSplitBu
         projected.metadata_string(KEY_SOURCE_SHA256)
     );
     let receipt = assert_manifest_receipt(output, &snapshot);
+    let remote = receipt.source.as_remote();
+    assert_eq!(remote.is_some(), args.remote_source.is_some());
     assert_eq!(
         text.metadata_string(KEY_SOURCE_SHA256),
-        Some(receipt.source.as_remote().unwrap().bundle_sha256.as_str())
+        remote.map(|source| source.bundle_sha256.as_str())
     );
     assert_eq!(receipt.quant_selector, args.selector.receipt_name());
     assert_eq!(receipt.peak_chunk_bound.max_f16_roundtrip_f32_bytes, 0);
-    snapshot
+    (snapshot, text, receipt)
 }
 
 // Keep V1a's 5120-wide interface, but use just one gated and one projection
 // layer. Both publish KV and indices; only layer 1 owns candidates and Engram.
-fn write_paired_profile_source(dir: &Path, inputs: &[Input]) {
+fn write_paired_profile_source(dir: &Path, inputs: &[Input], block_width: usize) {
     let mut value = config();
     let text = &mut value["text_config"];
     text["num_hidden_layers"] = json!(2);
@@ -614,13 +623,13 @@ fn write_paired_profile_source(dir: &Path, inputs: &[Input]) {
     text["index_topk"] = json!(4);
     text["n_routed_experts"] = json!(2);
     text["num_experts_per_tok"] = json!(1);
-    text["moe_intermediate_size"] = json!(32);
+    text["moe_intermediate_size"] = json!(block_width);
     text["engram_layer_ids"] = json!([1]);
     text["engram_num_embeddings"] = json!([3]);
     text["engram_max_ngram_size"] = json!(2);
     text["engram_vocab_size"] = json!(3);
     text["engram_n_heads"] = json!(1);
-    text["engram_head_dim"] = json!(32);
+    text["engram_head_dim"] = json!(block_width);
     text["engram_compressed_vocab_size"] = json!(6);
     const ONE: &[u8] = &0x3f80_u16.to_le_bytes();
     let mut tensors: Vec<TextInput> = vec![
@@ -628,9 +637,24 @@ fn write_paired_profile_source(dir: &Path, inputs: &[Input]) {
         ("head.weight".into(), "BF16", vec![8, 5120], ONE),
         ("norm.weight".into(), "BF16", vec![5120], ONE),
         ("layers.0.attn.compressor.wgate.weight".into(), "BF16", vec![32, 5120], ONE),
-        ("layers.1.engram.embed.weight".into(), "F8_E4M3", vec![3, 32], &[0x38]),
-        ("layers.1.engram.embed.scale".into(), "F8_E8M0", vec![3, 1], &[127]),
-        ("layers.1.engram.wkv.weight".into(), "BF16", vec![5 * 5120, 32], ONE),
+        (
+            "layers.1.engram.embed.weight".into(),
+            "F8_E4M3",
+            vec![3, block_width],
+            &[0x38, 0xbc, 0x2f, 0x42, 0x45, 0xba, 0x35, 0xae],
+        ),
+        (
+            "layers.1.engram.embed.scale".into(),
+            "F8_E8M0",
+            vec![3, block_width / 32],
+            &[127, 126, 128],
+        ),
+        (
+            "layers.1.engram.wkv.weight".into(),
+            "BF16",
+            vec![5 * 5120, block_width],
+            ONE,
+        ),
         // Two distinct BF16 factors: 1.0078125 * -1.0078125 is exact
         // in F32 but not BF16. The catalog contains only their product.
         ("layers.1.engram.q_weight".into(), "BF16", vec![4, 5120], &[0x81, 0x3f]),
@@ -666,7 +690,11 @@ fn write_paired_profile_source(dir: &Path, inputs: &[Input]) {
         ] {
             tensors.push((format!("layers.{layer}.{suffix}"), "BF16", shape, ONE));
         }
-        for (role, rows, cols) in [("w1", 32, 5120), ("w2", 5120, 32), ("w3", 32, 5120)] {
+        for (role, rows, cols) in [
+            ("w1", block_width, 5120),
+            ("w2", 5120, block_width),
+            ("w3", block_width, 5120),
+        ] {
             tensors.push((
                 format!("layers.{layer}.ffn.shared_experts.{role}.weight"),
                 "BF16",
@@ -675,7 +703,13 @@ fn write_paired_profile_source(dir: &Path, inputs: &[Input]) {
             ));
             for expert in 0..2 {
                 let base = format!("layers.{layer}.ffn.experts.{expert}.{role}");
-                tensors.push((format!("{base}.weight"), "I8", vec![rows, cols / 2], &[0x21]));
+                // Identical experts make the effect of distinct IQ calibration observable.
+                tensors.push((
+                    format!("{base}.weight"),
+                    "I8",
+                    vec![rows, cols / 2],
+                    &[0x21, 0x6d, 0x73, 0xc4, 0x5e, 0x39, 0xb2, 0xf1],
+                ));
                 tensors.push((format!("{base}.scale"), "U8", vec![rows, cols / 32], &[127]));
             }
         }
@@ -690,7 +724,7 @@ fn deepseek41_mxfp4_profiles_pair_native_projector_with_exact_source_values() {
 
     let source = tempfile::tempdir().unwrap();
     let inputs = official_inputs("BF16");
-    write_paired_profile_source(source.path(), &inputs);
+    write_paired_profile_source(source.path(), &inputs, 32);
     for (profile, table_type) in [
         ("deepseek41-mxfp4-lossless", NativeType::MXFP8),
         ("deepseek41-mxfp4", NativeType::Q8_0),
@@ -709,14 +743,14 @@ fn deepseek41_mxfp4_profiles_pair_native_projector_with_exact_source_values() {
         ).unwrap().resolve(&"a".repeat(40)).unwrap();
         let planned = crate::plan_remote_native_product_bytes(
             source.path(), &a.selector, reference, &"b".repeat(64), true, false, false,
+            a.imatrix.as_deref(),
         ).unwrap().unwrap();
         run_convert(a.clone()).unwrap();
-        let snapshot = assert_paired_output(&a, &inputs);
+        let (snapshot, target, _) = assert_paired_output(&a, &inputs);
         let manifest = snapshot.manifest();
         let text_bytes: u64 = manifest.text.shards.iter().map(|file| file.bytes).sum();
         assert_eq!(planned, text_bytes + manifest.companions[0].file.bytes);
         assert_eq!(snapshot.manifest().profile, profile);
-        let target = crate::inference::gguf_storage::open(&a.output).unwrap();
         let config = Deepseek4Model::load_config_only(&target).unwrap();
         weights::validate_tensor_catalog(&target, &config).unwrap();
         let gate = target.read_tensor_f32_host("blk.1.engram_gate.weight").unwrap();
@@ -750,7 +784,7 @@ fn deepseek41_projector_actual_paired_consumer_preserves_catalog_values_identity
         },
     );
     run_convert(args.clone()).unwrap();
-    let snapshot = assert_paired_output(&args, &inputs);
+    let (snapshot, _, _) = assert_paired_output(&args, &inputs);
     let descriptor = fs::read(&output).unwrap();
     let files = committed_files(&snapshot);
     let mut no_clobber = args.clone();
