@@ -360,5 +360,39 @@
     "native_exception": "For query_tiles_bounded_mma_matches_untiled_and_streamed_cpu use the registry native crate and --test deepseek_indexer_query_tiles instead of --bin hf2q."
   },
   "artifact_command": "HF2Q_DEEPSEEK4_GGUF=\"$MODEL\" HF2Q_DEEPSEEK4_COHORT_RECEIPT=\"$OUT/cohort.json\" cargo +1.89.0 test --release --locked --bin hf2q \"official_artifact_${suffix}\" -- --ignored --nocapture --test-threads=1",
-  "artifact_sequence": "Use each artifact_log_sha256 key as suffix in order, one process at a time. Set the cohort receipt variable only for the cooperative case."
+  "artifact_sequence": "Use each artifact_log_sha256 key as suffix in order, one process at a time. Set the cohort receipt variable only for the cooperative case.",
+  "additional_binary_identities": {
+    "native_source": "069247760fb03ac071b1883c8da518e44fc612c4",
+    "native_release_sha256": {
+      "deepseek_activation_quant": "42b6e69e0913293dac8512b31340a2cabaaf8737d8a04280f90b1f0af53b0961",
+      "deepseek_compressor": "6a195d4542fef00eb44456022054cb6611799c6264308d0a29cde730a79a8c5a",
+      "deepseek_flash_skip": "4ee31f33ac91180c0f8bfbad91bdbd00c1b4dbcaffdaffe2ddaeb2854a94bfef",
+      "deepseek_hyper_connection": "fcc9de4241908a27836eff3cd2380e5c69ca180fc7d824aafe46440edec0ff8a",
+      "deepseek_i32_gguf": "8c12c482ff91f53bf84b7420d7ae82eff4138a11f7a4137e41001b4f0abea285",
+      "deepseek_indexer": "9dd69b848a5323a37ace63ed798fa871725a9a8388e138aee4da103e15b7ca62",
+      "deepseek_indexer_query_tiles": "757adbb958f77116f557e0eba8bddb73170c39a4aa68bba083fcb0a1f1e838d8",
+      "deepseek_indexer_query_tiles_perf": "6ec9ca021c9fa7ff6d33732b710cfda643c3772119f2063f0cbbaca0d1d584e0",
+      "deepseek_moe_activation": "9dadc324341b7703b9c7025da8617b5b9dcef4fd93367a44bfa210cb36854f10",
+      "deepseek_moe_routing": "a22025b8fdefb7bd16d618981260a53fe4a9427b51b879b58109d5a4abcdd2ad",
+      "deepseek_q2_k": "ec3958fce5efc0e7eb0eb28effe91efb18f2ebd12fe73a2d6150ee5246bb5442",
+      "deepseek_q8_0_embedding": "f7fe2d897179b134bf17daa311e9734d72eacd9aaafaf5fe71e207745ab6e08a",
+      "deepseek_rows": "431cc69055b7101e147ef5c4ee8552c54a14addd45bc5364f76d60c2d10b0c17",
+      "deepseek_rows_resolve_from_source": "46ac2b033379fed1478f2457531754653dfdc9d3f3ee63f929c8f1c829c51c31",
+      "deepseek_sparse_attention": "92e418027ed2f05a2ee3a58c4938793403b5a58791bc54068d283b313e57ef5b",
+      "deepseek_sparse_prefill_mask": "50da25fc8481ea6f59c94e22ece773143be7e4a8dbc2345d673c339eeea26f2d",
+      "deepseek_tail_rope": "71f68baf9cd5bae3b88a906405231c75cd05a65473d7942dd35923a57ce81b8b"
+    },
+    "hosted_debug_sha256": {
+      "routing": {
+        "hf2q": "3b2babf9bd9684fa22dd3274c5ff2b68d71156133a5adf8cadd1d47dec300128"
+      },
+      "converter": {
+        "hf2q": "3b2babf9bd9684fa22dd3274c5ff2b68d71156133a5adf8cadd1d47dec300128"
+      },
+      "info": {
+        "info_integration": "68065fd36d339eac4248ed48dc490f499cf7fa3bcf951045be5325bf4f63f7c5",
+        "hf2q": "d1f2f5106ce9f8005edb3ed9a08c79e9014b1de55931d977fb8f970eb3bdc246"
+      }
+    }
+  }
 }
