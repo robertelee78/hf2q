@@ -83,6 +83,8 @@ impl Encode<'_, '_> {
         layout: DeepSeek41ActivationQuantLayout,
     ) -> Result<()> {
         self.cast_into(x, out)?;
+        #[cfg(test)]
+        trace::planes(self, out, layout)?;
         self.session
             .barrier_between(&[out, self.invalid], &[out, self.invalid]);
         dispatch_deepseek41_activation_fake_quant_bf16(
@@ -236,14 +238,17 @@ impl Encode<'_, '_> {
         let quantized;
         let input = if fp8_input {
             quantized = self.fake_quant(x, DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32)?;
+            #[cfg(test)]
+            trace::quant(name, x, &quantized)?;
             &quantized
         } else {
             x
         };
         let out = alloc(self.device, DType::F32, vec![rows, n], name)?;
-        // F32 control projections feed HC, routing and the output head. Their
-        // reduction order must not depend on the number of rows in the append.
-        if !fp8_input && !round_output {
+        // Preserve the reference reduction for control projections and
+        // unquantized BF16 inputs. A single BF16 tie before indexer K norm
+        // can change the published key even when this append's logits match.
+        if !fp8_input && (!round_output || weight.ggml_type == GgmlType::BF16) {
             self.session
                 .barrier_between(&[input, weight.buffer], &[&out]);
             dispatch_deepseek41_projection(
@@ -275,11 +280,16 @@ impl Encode<'_, '_> {
             )
             .with_context(|| format!("encode V4.1 block projection {name}"))?;
         }
-        if round_output {
-            self.round_owned(out)
+        let out = if round_output {
+            self.round_owned(out)?
         } else {
-            Ok(out)
+            out
+        };
+        #[cfg(test)]
+        if fp8_input || name.ends_with("_shexp.weight") {
+            trace::hold(&format!("{name}.result"), &out)?;
         }
+        Ok(out)
     }
 
     pub(super) fn norm(&mut self, x: &MlxBuffer, name: &str) -> Result<MlxBuffer> {
@@ -303,7 +313,13 @@ impl Encode<'_, '_> {
             &out,
             self.cfg.rms_norm_eps,
         )?;
-        self.round_owned(out)
+        let out = self.round_owned(out)?;
+        #[cfg(test)]
+        {
+            trace::hold(&format!("{name}.input"), x)?;
+            trace::hold(&format!("{name}.output"), &out)?;
+        }
+        Ok(out)
     }
 }
 

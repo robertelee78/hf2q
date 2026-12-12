@@ -145,7 +145,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.28.2 -> 0.28.4 (`e6cb27c` -> `1e00ee1`): the V4.1
 /// diagnostic, indexer and compact Engram changes leave both witness ops
 /// and all four selection shaders byte-identical.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.4";
+/// Re-reviewed 0.28.4 -> 0.28.5: the precision change is limited to
+/// DeepSeek V4.1 routing, not the Gemma witness or selection kernels.
+pub const WITNESS_NATIVE_VERSION: &str = "0.28.5";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

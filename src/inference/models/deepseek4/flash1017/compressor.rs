@@ -38,6 +38,11 @@ impl Encode<'_, '_> {
                         false,
                         false,
                     )?;
+                    #[cfg(test)]
+                    {
+                        trace::hold(&format!("blk.{layer}.pair_kv"), &kv)?;
+                        trace::hold(&format!("blk.{layer}.pair_gate"), &gate)?;
+                    }
                     self.pool_pairs(&kv, &gate, &norm, compressed, buffers)?;
                     // State advances even when the only input is the first
                     // half of a pair. The native dummy row is not a latent.
@@ -57,6 +62,8 @@ impl Encode<'_, '_> {
                     (self.norm(&kv, &norm)?, self.start, &self.rotary.compressed)
                 }
             };
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.latent"), &latent)?;
 
             let keys = keys.context("V4.1 compressed rows need index keys")?;
             let count = phases.shape()[0];
@@ -73,6 +80,11 @@ impl Encode<'_, '_> {
                 DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
                 &keys.with_shape(vec![count, KEY_DIM])?,
             )?;
+            #[cfg(test)]
+            {
+                trace::hold(&format!("blk.{layer}.key_raw"), &k)?;
+                trace::snapshot(self, &format!("blk.{layer}.key"), keys)?;
+            }
             self.append_compressed(
                 keys,
                 buffers.index.context("missing V4.1 key cache")?,
@@ -85,6 +97,11 @@ impl Encode<'_, '_> {
                 DeepSeek41ActivationFormat::KvFp4E2m1E4m3Block16,
                 &compressed.with_shape(vec![count, KV_DIM])?,
             )?;
+            #[cfg(test)]
+            {
+                trace::hold(&format!("blk.{layer}.latent_rotary_raw"), &kv)?;
+                trace::snapshot(self, &format!("blk.{layer}.latent_rotary"), compressed)?;
+            }
             let offset = buffers
                 .compressed_offset
                 .context("missing V4.1 KV offset")?;

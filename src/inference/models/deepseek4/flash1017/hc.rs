@@ -88,6 +88,22 @@ impl Encode<'_, '_> {
         // The forward arena lends two disjoint [rows, 4] bindings. The
         // current input consumes the previous one, never the new split.
         let input = self.collapse(residual, previous)?;
+        #[cfg(test)]
+        {
+            for (name, view) in [
+                ("mixes", &mixes),
+                ("scale", scale),
+                ("base", base),
+                ("post", &post),
+                ("comb", &comb),
+            ] {
+                trace::hold(&format!("{prefix}.{name}"), view)?;
+            }
+            trace::snapshot(self, &format!("{prefix}.next"), next)?;
+            if sub == "attn" {
+                trace::snapshot(self, &format!("{prefix}.previous"), previous)?;
+            }
+        }
         let normalized = self.norm(&input, &format!("blk.{layer}.{sub}_norm.weight"))?;
         Ok((normalized, post, comb))
     }

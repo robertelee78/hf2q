@@ -67,10 +67,14 @@ impl Encode<'_, '_> {
                 &self.rotary.compressed,
                 false,
             )?;
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.query_raw"), &q)?;
             let q = self.quant_bf16(
                 &q.with_shape(vec![self.rows * HEADS, DIM])?,
                 DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
             )?;
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.query"), &q)?;
             let weights =
                 self.linear(x, &format!("blk.{layer}.indexer.proj.weight"), false, true)?;
             // The BF16 projection and the scaled weights are distinct
@@ -179,6 +183,11 @@ impl Encode<'_, '_> {
                         &mask,
                         layout,
                     )?;
+                    #[cfg(test)]
+                    {
+                        trace::snapshot(self, "candidate_scores", &scores)?;
+                        trace::snapshot(self, "candidate_blocks", &mask)?;
+                    }
                 }
                 Candidates::Reuse(mask) => {
                     let mask = tile(mask, first, layout.candidates_shape())?;

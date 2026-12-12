@@ -58,9 +58,12 @@ fn converted_main_logits() -> Result<()> {
             let mut logits = Vec::with_capacity(tokens.len());
             for &count in plan {
                 let start = model.cache().position();
-                let block = model
-                    .forward(&tokens[start..start + count])
-                    .with_context(|| format!("{name} at {start}"))?;
+                let block = trace::append(
+                    &mut model,
+                    &tokens[start..start + count],
+                    &root.join(format!("{name}-{start}.safetensors")),
+                )
+                .with_context(|| format!("{name} at {start}"))?;
                 ensure!(
                     block.shape() == [count, 64] && model.cache().position() == start + count,
                     "wrong {name} output extent or cursor"

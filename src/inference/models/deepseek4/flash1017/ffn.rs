@@ -40,10 +40,17 @@ impl Encode<'_, '_> {
             None => None,
         };
         let routes = moe.route(self.session, self.registry, &logits, text_bias, images)?;
+        #[cfg(test)]
+        {
+            trace::hold(&format!("{prefix}.ids"), &routes.indices)?;
+            trace::hold(&format!("{prefix}.weights"), &routes.weights)?;
+        }
 
         // All four gate/up projections quantize the same normalized rows.
         let fp8 = DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32;
         let input = self.fake_quant(x, fp8)?;
+        #[cfg(test)]
+        trace::quant(&format!("{prefix}.expert_input"), x, &input)?;
         let k = self.shape.top_k();
         let inter = self.shape.intermediate_dim();
         let hidden = self.shape.hidden_dim();
@@ -71,6 +78,12 @@ impl Encode<'_, '_> {
         // Weight *before* the BF16 cast and FP8 quantizer in fake_quant.
         // Each (token, slot) now has its own input and uses exactly one ID.
         let down_input = self.fake_quant(&activated, fp8)?;
+        #[cfg(test)]
+        {
+            trace::quant(&format!("{prefix}.expert_down"), &activated, &down_input)?;
+            trace::hold(&format!("{prefix}.expert_gate"), &gate)?;
+            trace::hold(&format!("{prefix}.expert_up"), &up)?;
+        }
         let routed = self.routed_linear(
             &down_input,
             &routes.safe_ids,
@@ -79,6 +92,8 @@ impl Encode<'_, '_> {
             hidden,
         )?;
         let routed = routed.with_shape(vec![self.rows, k, hidden])?;
+        #[cfg(test)]
+        trace::hold(&format!("{prefix}.expert_result"), &routed)?;
 
         let gate = self.linear(
             &input,

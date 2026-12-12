@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Developer-only ADR-066 G4 B3 main fixture and B6 full-logit comparison.
+"""Developer-only ADR-066 G4 B3 main fixture and B6 trace comparison.
 
 prepare --proof PROOF --output NEW_DIR --hf2q BINARY
     Run the experimental lossless converter (HF2Q_UNSAFE_EXPERIMENTS=1).
@@ -7,8 +7,8 @@ prepare --proof PROOF --output NEW_DIR --hf2q BINARY
 compare --proof PROOF --output NEW_DIR > comparison.json
     Read NEW_DIR/logits.json: tokens, chunks [3,2,3], and one [8,64] f32
     matrix per route (serial, one_shot, chunked, flash, chunked_flash).
-    Print every position's verdict; return nonzero on any failure. This does
-    not certify intermediate tensors, isolated kernels or served-mode quality.
+    Compare all per-append safetensors and full logits; return nonzero on
+    failure. This does not certify isolated kernels or served-mode quality.
 """
 import argparse
 import hashlib
@@ -23,7 +23,7 @@ from safetensors import safe_open
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adr066_oracle import evidence, runner
 from adr066_oracle.reference import ROOT
-from adr066_replay import engram, fixture
+from adr066_replay import engram, fixture, inventory
 from adr066_replay.extract_candidates import ANCHOR, digest, require
 from adr066_replay.extract_engram import Source
 from adr066_synthetic_oracle import outside_checkout
@@ -103,7 +103,7 @@ def compare_row(key, reference, candidate, limits):
             'limits': limits, 'failures': failures}
 
 
-def compare(output, proof, tokens, reference, identities, target):
+def compare(output, proof, source, tokens, reference, identities, target):
     provenance = output / 'provenance.json'
     prep = load(provenance.read_bytes())
     require(prep['inputs'] == identities and prep['conversion']['model'] == fixture.model_identity(output)[0],
@@ -125,6 +125,7 @@ def compare(output, proof, tokens, reference, identities, target):
         caps[key] = {'bf16_rounding_units': floating['bf16_rounding_units'], 'kl_nats': record['kl'],
                      'max_absolute_error': floating['max_absolute_error']}
     routes = {}
+    oracle = inventory.reference(source)
     for route in ROUTES:
         values = result[route]
         require(isinstance(values, list) and len(values) == len(reference)
@@ -133,9 +134,11 @@ def compare(output, proof, tokens, reference, identities, target):
         logits = torch.tensor(values, dtype=torch.float32)
         require(torch.isfinite(logits).all(), f'{route}: nonfinite logits')
         rows = [compare_row(key, ref, logits[i:i + 1], caps[key]) for i, (key, ref) in enumerate(reference.items())]
+        chunks = [1] * len(tokens) if route == 'serial' else CHUNKS if route.startswith('chunked') else [len(tokens)]
+        trace = inventory.compare(output, route, chunks, logits, oracle, calibration)
         routes[route] = {'rows': rows, 'top1_hits': sum(r['reference_top1'] == r['candidate_top1'] for r in rows),
-                         'passed': not any(r['failures'] for r in rows)}
-    return {'schema': 'hf2q.adr066-g4-main-logits.v1', 'scope': 'B6 main target logits only',
+                         'inventory': trace, 'passed': trace['passed'] and not any(r['failures'] for r in rows)}
+    return {'schema': 'hf2q.adr066-g4-main-trace.v1', 'scope': 'B6 main trajectory and full target logits',
             'inputs': identities, 'environment': runner.environment(), 'tokens': tokens, 'chunks': CHUNKS,
             'provenance_sha256': digest(provenance), 'logits_sha256': hashlib.sha256(raw).hexdigest(),
             'routes': routes, 'passed': all(r['passed'] for r in routes.values())}
@@ -159,7 +162,7 @@ def main():
         prepare(args.output, args.hf2q, source, dspark, manifest['recipe']['token_map'], tokens, identities)
         return 0
     require(runner.environment() == manifest['environment'], f'B3 CPU environment required: {manifest["environment"]}')
-    receipt = compare(args.output, args.proof, tokens, rows, identities, target)
+    receipt = compare(args.output, args.proof, source, tokens, rows, identities, target)
     print(json.dumps(receipt, sort_keys=True, indent=2, allow_nan=False))
     return 0 if receipt['passed'] else 1
 

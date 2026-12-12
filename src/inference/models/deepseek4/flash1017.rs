@@ -9,6 +9,8 @@ mod index;
 mod linear;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trace;
 
 use super::cache::flash1017::{
     arena::{Forward, ForwardArena},
@@ -270,6 +272,8 @@ impl Encode<'_, '_> {
                 }
                 state = self.inject_engram(layer, &state, &gathered, None)?;
             }
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.residual_in"), &state)?;
             let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
                 self.hc_pre(layer, "attn", &state, prev, next)
             })?;
@@ -285,6 +289,8 @@ impl Encode<'_, '_> {
                 .ffn(layer, &x, None)
                 .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
             state = self.hc_post(&state, &y, &post, &comb)?;
+            #[cfg(test)]
+            trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         }
         self.forward_logits(&state, pass.head_pre_mix()?)
     }

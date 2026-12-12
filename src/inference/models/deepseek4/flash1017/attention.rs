@@ -136,6 +136,8 @@ impl Encode<'_, '_> {
         let window = self
             .quant_bf16(&kv.with_shape(vec![self.rows, DIM])?, FP8)?
             .with_shape(vec![1, self.rows, DIM])?;
+        #[cfg(test)]
+        trace::quant(&format!("blk.{layer}.window"), &kv, &window)?;
         self.shared_attention(layer, x, &qr, arena, buffers)?;
         let top_k = if compressed {
             arena.top_k(layer)?
@@ -185,6 +187,15 @@ impl Encode<'_, '_> {
                 ratio,
             },
         )?;
+        #[cfg(test)]
+        {
+            for (name, view) in [("q", &q), ("output", &output), ("sinks", sinks)] {
+                trace::hold(&format!("blk.{layer}.{name}"), view)?;
+            }
+            if let Some(ids) = top_k {
+                trace::snapshot(self, &format!("blk.{layer}.top_k"), ids)?;
+            }
+        }
         let keep = self.rows.min(WINDOW);
         let skip = self.rows - keep;
         let ring = slab.slice_view((buffers.window_offset * DIM * 2) as u64, WINDOW * DIM);
@@ -203,8 +214,29 @@ impl Encode<'_, '_> {
             true,
         )?;
         let values = self.f32(&output.with_shape(vec![self.rows, HEADS, DIM])?)?;
-        let values = self.rope(&values, phases, true)?;
-        let values = self.fake_quant(&values.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
+        #[cfg(test)]
+        {
+            let end = self.start + self.rows;
+            trace::snapshot(
+                self,
+                &format!("blk.{layer}.ring"),
+                &ring.slice_view(0, end.min(WINDOW) * DIM),
+            )?;
+            if let Some(offset) = buffers.compressed_offset {
+                let rows = end / ratio as usize;
+                if rows > 0 {
+                    trace::snapshot(
+                        self,
+                        &format!("blk.{layer}.compressed"),
+                        &slab.slice_view((offset * DIM * 2) as u64, rows * DIM),
+                    )?;
+                }
+            }
+        }
+        let rotated = self.rope(&values, phases, true)?;
+        let values = self.fake_quant(&rotated.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
+        #[cfg(test)]
+        trace::quant(&format!("blk.{layer}.values"), &rotated, &values)?;
         let projected = self.output_groups(layer, &values)?;
         self.linear(
             &projected,
