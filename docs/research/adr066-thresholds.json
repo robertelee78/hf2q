@@ -1,0 +1,1168 @@
+{
+  "schema": "hf2q.adr066-thresholds.v1",
+  "authority": "ADR-066 B6, locked before V4.1 candidate comparisons. A threshold change or shortfall requires an explicit owner amendment. No qualification inferred from this decision.",
+  "inputs_sha256": {
+    "adr066-oracle-calibration-summary.json": "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
+    "adr066-installed-release-receipt.json": "f0e2569c0746588e9cfe0ca95654004fa044e978cadbaf8180e0f6a0ad0965f0",
+    "adr066-lossless-payload-receipt.json": "02a135d44cc5d98910e667790d82e36ce31400b3601c4554b04e7b262f93d51e",
+    "adr066-reference-runtime-receipt.json": "f3d5a013510257f213ad5ff0ccbbb610e2946a20ad28a17a4c54eac9411d17ab",
+    "adr066-reference-inventory.json": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+    "ADR-066-q1-m5ultra-results.json": "4ef24ba0335203313394769206a51bb49890ac03048ba4a0c9431da338d46500"
+  },
+  "consumers": {
+    "diagnostic": [
+      "S3",
+      "G4",
+      "G5",
+      "D2",
+      "V2",
+      "Q2a",
+      "Q2b",
+      "M2"
+    ],
+    "served": [
+      "E5",
+      "E6",
+      "G6",
+      "G7",
+      "D3",
+      "D4",
+      "Q2a",
+      "Q3",
+      "Q4"
+    ],
+    "additional": [
+      "Q2b",
+      "Q2c"
+    ],
+    "laptop": [
+      "M1",
+      "M2",
+      "M3"
+    ]
+  },
+  "operator_target": {
+    "authority": "memory-bank/topics/511432b1-3066-4a04-8b4a-9f569544879e.md",
+    "scope": "M5 Ultra DSV4.1, author-reported 66K prefill; match the range and aim to exceed 4150. Never substitute another length, aggregate clients or use this as measured hf2q evidence. Report separately from matched cells.",
+    "tokens_per_second": [
+      4080,
+      4150
+    ],
+    "wall_seconds": [
+      15.9,
+      16.2
+    ],
+    "server_cpu_seconds": [
+      58,
+      72
+    ],
+    "ssd_read_GB": 11.6
+  },
+  "primary": {
+    "host": "Q1 M5 Ultra 512 GiB, one large runtime at a time",
+    "reference": "Official mlx-serve 26.12.2 arm64 release associated with tag c05df81c58d671a718e067b63ebba7e2d2f86f6d, not an attestation of comparison source 1932fe6be7bd002c77173ef3dd3729f78ae0acbe. B2 Lossless pack 85002f89c120efa1bfa10afc497b253d6c90bc2f.",
+    "candidate": "deepseek41-mxfp4-lossless from 08c8657f02291e11b6f6b63e0e16014f8e748518, unpruned, paired owned vision and DSpark. Prove source-value equivalence across containers, per-shard identities and effective modes separately.",
+    "reference_env": {
+      "MLX_SERVE_DSV41_ATTN_F16": "1",
+      "MLX_SERVE_DSV41_CED": "1",
+      "MLX_SERVE_DSV41_EXACT": "0",
+      "MLX_SERVE_DSV41_FLASH_ATTN": "1",
+      "MLX_SERVE_DSV41_HEAD8": "1"
+    },
+    "reference_settings": {
+      "decode_attn_quant": false,
+      "drafter": "none",
+      "engine": "mlx",
+      "kv_attn_mode": "auto",
+      "kv_quant": "off",
+      "max_concurrent": 4,
+      "mtp": {
+        "acceptance": "exact",
+        "acceptance_param": null,
+        "adaptive": true,
+        "default_on": true,
+        "depth": 6,
+        "greedy_tail": false,
+        "loaded": true,
+        "max_ctx": 0
+      },
+      "pld": {
+        "default_on": true,
+        "draft_len": 5,
+        "key_len": 3
+      },
+      "prefill_chunk": 8192,
+      "prefill_decode_share": 0.25,
+      "prefix_cache": {
+        "disk_bytes": 0,
+        "mem_bytes": 2147483648,
+        "ram_enabled": true
+      },
+      "version": "26.12.2"
+    },
+    "adapter": "Use CED encoder prefill + last 128 rows replay, preserve committed global rows and partial pooling. F16 flash attention, runtime dense head 8-bit group 64, speculative exact-row mode off, exact target acceptance. These are runtime options, not conversion. Retain full-forward diagnostic. Separate cache/anchor fingerprints; never substitute approximate replay for an exact snapshot. Record resolved routes per request, not merely flags.",
+    "reference_discrepancies": "/props and request evidence outrank /v1/models availability flags. No inference of simultaneous slots, kernel trace, sampler defaults or transaction counts from advertised settings."
+  },
+  "matrix": {
+    "context": 1048576,
+    "corpus_sha256": "fa5c016696e8cc164a47fd70e3bb044d6686b3ba92f4892cd770ec654e87b718",
+    "arms": {
+      "automatic": {},
+      "dspark": {
+        "enable_mtp": true
+      },
+      "spec-off": {
+        "enable_drafter": false,
+        "enable_mtp": false,
+        "enable_pld": false
+      }
+    },
+    "thinking": false,
+    "sampling": {
+      "frequency_penalty": 0,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "repeat_penalty": 1,
+      "seed": 0,
+      "temperature": 0,
+      "top_k": 0,
+      "top_p": 1
+    },
+    "warmups": 1,
+    "repeats": 5,
+    "suffix_tokens": 512,
+    "output_tokens": 256,
+    "cache_cold_definition": "KV-prefix cold, engine/OS warmed; distinct prompt-head sentinel every repetition/client. cached_tokens MUST be zero; cache key alone is NOT isolation.",
+    "warm_suffix_definition": "Exact text suffix of same user message, not an omp conversation. Exact common-prefix token ledger recorded; not an agentic gate.",
+    "rate_definition": "server prompt-minus-cached / prefill counter; completion / decode counter; no rates inferred from client TTFT or SSE-event counts",
+    "prompt_pairs": {
+      "8K": [
+        8192,
+        8704
+      ],
+      "128K": [
+        131072,
+        131584
+      ],
+      "near1M": [
+        1047808,
+        1048320
+      ]
+    },
+    "clients": [
+      1,
+      4
+    ],
+    "plans_sha256": {
+      "initial": "d1a9e3462808abd5b4cc23da764478a498966b63c0c2238ff67776394c39e29f",
+      "near1M": "43c31f5445b00a405595493b0591239a71b5fcedfe3ab856218b7f7f4c6b51c8"
+    },
+    "scope": "Cartesian product, cold then warm. Add qualified D5 arms and F5 modified-target same-policy controls without changing automatic, spec-off or native DSpark. Failed semantic outcomes remain failures. Safety deadlines never determine a pass."
+  },
+  "same_mode": {
+    "exact": "Zero differing bits for joint vs serial, cooperative vs solo same chunk schedule, mixed vs isolated, resumed vs uninterrupted exact state and greedy speculative vs target-only (ties choose lower index, grammar, penalties and stop policy included). Compare all committed states; rollback all tentative state.",
+    "draft_block_max": 5,
+    "rng": "Target verification draws use the post-policy target law and identical target stream and order as the same-mode non-speculative decoder. Draft and selector RNGs are independent. No cross-engine sample equality criterion.",
+    "sampled_policy": {
+      "temperature": 0.8,
+      "top_p": 0.95,
+      "top_k": 40,
+      "min_p": 0,
+      "frequency_penalty": 0.25,
+      "presence_penalty": 0.5,
+      "repeat_penalty": 1,
+      "seed": 0,
+      "workloads": "Alongside greedy controls, exercise one and four clients on the coding/tool and schema fixtures with repeated IDs, thinking transitions and cancellation. Replay legal prefixes including a mask that excludes the highest logit, forced singleton, tied pair and at least one multi-token support with unequal positive probabilities. Cover all legal rejection offsets, full acceptance, bonus, stop and restore. Apply the same policy to modified targets with their requested modifiers.",
+      "oracle": "Record pre-policy logits, token counts, grammar state, sampler order and RNG boundaries. Independently replay the target-only policy in its specified arithmetic and stable ID order, including penalties, masks, temperature, truncation, renormalization and discrete RNG resolution. For each fixed committed prefix derive emitted next-ID mass from the actual verification draw intervals, including rejection and replacement. Marginalize proposals using their actual law, not observed frequencies; for target-draw matching, conditional equality for every proposal also suffices. Require zero forbidden mass and zero total variation against the independent discrete target law. Verify every observed draw and committed RNG transition after rollback. Missing draw evidence or degenerate-only coverage fails. Cross-engine sampled content is scored by task and distribution, not seed equality."
+    },
+    "cached_acceptance": "Identical prompt, effective block schedule, target policy, draft/target seeds and exact snapshot or exact rebuild: equal proposed and accepted counts and accepted-length histogram (zero absolute rate difference). Require nonzero proposals for the draft arm. Match cold and hit at the same committed boundary.",
+    "attribution": "Bind per-client proposals, accepts, delivered tokens including mismatch/bonus, accepted-length histogram, per-cycle draft/verify/commit/rollback costs, contention and makespan. Untagged pooled counters are insufficient. Correct but slower D4/D5/F5 arms remain measurable and selectable, never promoted as winners. For D4 use ADR-065 fixed-block paired makespan verdict, Class A invariance and fairness, not the five Q4 pairs. Apply ADR-068 to default selection; compare with the fastest qualified same-policy control, preserving all target accelerations."
+  },
+  "real_quality": {
+    "layer_control": "One layer resident: Q2a layers 0/1/2/14/20/24/39; M2 all 40 layers. Same decoded weights and teacher-forced state at every input. Compare fixed-state norms by semantic class with the diagnostic bounds, not a pooled output tolerance. Preserve all quantization and BF16 rounding sites; no F32 exceptions. Independently decode source, verify packed bytes/scales, projection shapes, hash rows and mask/tie decisions. Separate original-source error, stored-weight loss and served-mode shift.",
+    "logit_capture": "Use source-bound read-only captures of pre-sampling full-vocabulary logits for every teacher-forced position, not top-logprobs, prompt echo or generated strings. Bind identical input IDs, image positions, tool delimiters, numerical/runtime policy and common token index order. Trace served-reference modes to the pinned executable and demonstrate unchanged token decisions on uninstrumented controls. Missing rows, nonfinite logits, changed control behavior or unproven mode equivalence are unverified. Stream reductions by position with bound input/output hashes; materializing a context-by-vocabulary array is not required.",
+    "corpus": "Freeze position and input digests before either candidate is observed. Include all six-resume coding turns, schema/tool/result continuation and image cases. Score every teacher-forced response position, not just easy rows. Also score next-token distributions at cold and cached suffix ends at all context lengths in the matrix. Do not filter by low margins or disagreement.",
+    "metrics": "KL(R||C) in nats from float64 log-softmax over all IDs, top-1 with lowest-ID ties. R = served B2 reference, C = same-mode candidate. Report maximum positional KL and agreement separately per prompt, mode and modality. Bind source, command, model, positions, block schedule and head conversion. Report the mode delta vs official diagnostics separately, not added to the tolerance.",
+    "primary_limits": {
+      "dspark": {
+        "max_position_kl": 0.016202585318770717,
+        "min_top1_fraction": 0.7857142857142857
+      },
+      "main": {
+        "max_position_kl": 0.0006908748182224977,
+        "min_top1_fraction": 1.0
+      },
+      "vision": {
+        "max_position_kl": 0.0007342192673533182,
+        "min_top1_fraction": 0.875
+      }
+    },
+    "interpretation": "Use the B3 perturbation envelope as a predeclared policy ceiling for served-vs-served drift, not evidence it will pass on trained weights. Main governs all text target positions even under speculation. Vision is image-conditioned target only; DSpark bounds apply to draft rows only, never to committed tokens. Same-mode exactness takes precedence. Separate draft-only floor = 11/14 from three measured perturbation misses, not the pooled 19/22.",
+    "outcomes": "Zero wrong tools, arguments, paths, ordering, result continuations, schema or image answers, foreign sentinels, missing own sentinels, malformed unary/SSE, leaked hidden markup, lost prefixes or unproved isolation. All clients independently complete six real omp resumes, exact final file/diff and test outcomes, cancellation then recovery, structured and image turns. Direct API checks are not omp UI evidence. Preserve all failed attempts; an invalid reference response cannot authorize an invalid candidate response."
+  },
+  "additional": {
+    "Q2b": "Each quant and companion independently meets same-decoded-weight implementation and task checks. Measure loss versus qualified hf2q lossless, not the peer. For each workload, loss KL and top-1 disagreement versus lossless must not exceed those of the identical file on its correct peer (upstream, or fork for scaled 43). Report peer execution discrepancy separately.",
+    "Q2c": "Same task and implementation checks. Compare against the nearest qualified Unsloth text size (absolute total text byte difference including Engram, both neighbors on ties). For each workload max positional KL no larger and top-1 agreement no lower versus the same qualified lossless reference. No pruning, averaging across artifacts or transfer of primary evidence.",
+    "M": "UD-IQ1_S text + vision only, no DSpark. Use measured M1 M5 Max peer, not Studio or reported 360/35. Require both 1 and 4 clients. Freeze common context at largest per-slot length demonstrated at both counts by M1 before candidate measurement; no extrapolation. Include 8K and 32K controls. Match or exceed peer medians per context, same latency, isolation and task rules.",
+    "M2_peer": "Measure the policy gap on identical UD-IQ1_S decoded weights. Before inspecting candidate outputs, bind full teacher-forced logits P from the pinned peer and O from independent layer-at-a-time official arithmetic with P-5 fake quantization. Same tokens, workload and position ledger as real_quality. Per workload freeze max_j KL(P_j||O_j) and fraction of matching top-1 IDs across j. Require max_j KL(P_j||candidate_j) no larger and agreement no lower. No extra synthetic allowance. Record actual measured limits, input hashes, reference commands and peer numerical differences. Missing paired reference rows are unverified. This is a peer-discrepancy bound, not quality: separately require all-layer same-input diagnostics and Q2b lossless-relative quality."
+  },
+  "diagnostic": {
+    "scope": "Precommitted full-forward diagnostics only (S1–S3, G4–G5, D2, V2, M2, Q2a). Not a Metal verdict, served/CED quality envelope, cross-engine sampling test or throughput rule.",
+    "evidence": {
+      "summary": "docs/research/adr066-oracle-calibration-summary.json",
+      "summary_sha256": "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
+      "method": "docs/research/adr066-synthetic-oracle.md:31–51,73–91,93–173,185–202",
+      "method_sha256": "0b07bed29f8f08a8b30c76db42673221059113c407f7fb5ba3f120e2e76c8097",
+      "contract": "docs/adr/ADR-066-deepseek-v41-flash.md: Numerical contract, B3, B6, S2–S3, G4, D2–D3, V2, Q2a, M2, F1",
+      "source_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+      "recipe_sha256": "ff38c363be0f7714b4a19d6c5189ab070e0e4200ba6f11172c98c86def4a4668",
+      "seed": 660576,
+      "tokens": 8,
+      "inputs": "Require the exact summary and each variant’s hf2q.adr066-oracle-calibration.v2 JSON by raw SHA-256. Bind every source, implementation, recipe, environment and baseline artifact identity via summary.variants[variant]; require complete semantics, no incompatible pairs and both forward replicates byte-identical. Regenerate by the pinned B3 proof if unavailable; no partial, earlier, mixed or re-fit calibration.",
+      "derivation": "scripts/adr066_synthetic_oracle.py:32–96; scripts/adr066_oracle/{evidence.py (captures, metrics, calibrate), runner.py (serial, single_layer), checkpoint.py (synthetic_config)}. Baseline seeded-a vs reversed K/tile order, same reloaded weights. The two matching forward runs anchor exact controls. Reverse-order drift measures sensitivity, not a second acceptable output or a confidence interval.",
+      "standin_review": "Require separate independent review against locked kernel.py; reproducible execution alone does not establish correctness."
+    },
+    "comparison": {
+      "units": 0.00390625,
+      "float": "Use B3 CPU float64 reductions in recorded environment. For each matching tensor separately, U = 256 * L2(candidate - reference) / max(L2(reference), 2^-1022); flatten all dimensions. If reference norm is zero require zero delta. Max-absolute is max(abs(candidate - reference)); empty tensors require identical shape and dtype and yield zero. Reject nonfinite numeric tensors or metrics; prescribed masking infinities are discrete sentinels with exact signs and locations, not finite scores to average.",
+      "per_key": "All limits are inclusive and conjunctive. For each synthetic aligned key k use this variant’s calibrated floating[k].bf16_rounding_units and floating[k].max_absolute_error as ceilings, encoded[k].different_bytes as raw byte cap or decisions[k].different_elements as ordered element cap, according to B3 dtype class. Preserve zero exactly. Stricter exact rules override. No rounding up, averages, cross-position budgets, epsilon or pooled variant maximum.",
+      "heads": "Per full vocabulary row use log_softmax in float64, KL = max(0, sum(exp(log_p) * (log_p - log_q))) in nats, p = oracle, q = candidate. Match B3 tensor then row order: targets positions 0..7 row 0; draft positions 1..7 rows 0 then 1 at each. KL array per row, logits U per tensor, confidence caps per position. Top-1 is lower-index argmax. Require every hit and exact greedy/draft IDs, including the supplied first ID of each draft. Observed perturbation misses are disclosed, NOT a whitelist or transferable error budget: one reversal cannot establish tie stability or justify a changed token. Never pool draft and target.",
+      "class_tables": "Backbone arrays index layers 0..7; stage arrays index mtp 0..2. Reported U maxima are over positions for module.{layers|mtp}.i.call.0000 inputs.0 (incoming residual, post-Engram where enabled), inputs.2 (lagged pre-mix), outputs.0 (residual), outputs.1 (next pre-mix), and .ffn.gate.call.0000.outputs.0 (routing weights). Stage inputs.3 are projected main; main_tap_concat is mtp.0.main_proj activation input. Kernel output maxima include only floating outputs at the named backbone or stage sites. These outer ceilings never replace tighter per-key checks on all other inputs, norms, caches, scores, outputs or diagnostics.",
+      "isolated_kernels": "For primitive replay on oracle operands, use isolated_kernel_units_max by variant and output. Derived per kernel and output suffix: among aligned calls whose captured tensor input deltas are ALL zero (floating U, encoded byte and decision counts), take the maximum output U. This is a calibration proxy, not proof of byte-identical operands; replay must bind actual tensor bytes, scalars, kwargs, checkpoint weights and scales. Do not use accumulated graph drift as isolated kernel slack.",
+      "inventory": "For every converted variant require serial teacher forcing, one-shot and chunked full-forward including legal cross-chunk boundaries against the same token-serial oracle. Map physical batches to logical position, module or parameter, local call and ordered source rows before comparison. Preserve image span integrity. Except for the conditional policy, require every key exactly once, bound shapes/dtypes and complete call/weight identities; fail on missing or extra required states, unaccounted tensors, duplicate mappings, or absent comparisons. Preserve full logits, not a sampled continuation or top-k slice."
+    },
+    "conditional_experts": {
+      "identity": "Only source-labelled .kernel. events under .ffn.experts. with expert, projection and ordered token_rows may branch. Align full keys only. Verify each side’s complete event inventory against its own independently checked routes (including every selected row and projection); no forced routes, intersection pass or global call-order pairing. Missing shared experts, fixed states, or same-key shape/dtype mismatches fail.",
+      "caps": "For propagated trajectories only, enforce route difference caps per gate ID tensor and total, plus raw aligned encoded counts per key and total. Record both one-sided inventories with shapes, dtypes, raw hashes and causes. For each direction and (position, layers/mtp, layer or stage index) count unmatched tensor keys; cap by the corresponding count in calibration.topology_disagreements.baseline_only or perturbed_only, zero if absent. Also enforce variant totals. A one-sided branch must be explained by an allowed changed selection, not by missing diagnostics. An aligned oracle key that was baseline-only in calibration has no drift allowance: require exact equality. Compare neither different expert identities nor different row bundles as the same output.",
+      "controls": "Replay all conditional primitive witnesses separately on identical operands, including baseline branches the candidate did not take; audit candidate-only branches against independent oracle replay on their actual operands. No branch allowance on same-input decisions, hash/selection/quantizer outputs, or same-mode exact controls."
+    },
+    "same_input": {
+      "different_bits_max": 0,
+      "quantization": "On oracle inputs require exact codes, packing, scales and reconstructed BF16 at every fake-quant site; also replay candidate decisions on their own recorded inputs to distinguish propagation from a broken primitive. Include saturation, floors, subnormals, half-way ties, E4M3/E8M0 per 32 on all 512 window dimensions including RoPE, attention before wo_a and linear inputs by source class, E2M1/E4M3 per 16 compressed KV, MXFP4 per 32 index Q/K without Hadamard, BF16 weighted expert input before down-projection quantization. Preserve every B3 rounding boundary; no F32-for-BF16 deviation admitted.",
+      "selection": "On identical inputs, including score bytes, correction biases, masks and policy: exact ordered expert, candidate and top-k indices, validity, masks and witnesses, lower index on ties (including -inf), bias selects but does not weight. Exact Engram hash IDs/history from the same token map, positions and image mask. Capture or independently derive preselection scores where the hook only logged outputs. S3: include ties through 1M positions, block size 8, top 2048 of 131072, newest pinned +inf, drop -inf block picks, final reachable indices in position order. Preserve model.py:568–611 re-entry of masked reachable positions at small width; 24 excluded reachable positions per B3 variant proves level-one pruning only.",
+      "route_controls": "Within one mode joint = serial, cooperative = solo with identical chunk plan, mixed = solo parts bitwise; speculative greedy tokens equal non-speculative with identical ties, grammar and stopping; exact commit and rollback of all states. Draft RNG is separate; sampled verification must preserve the target law. Synthetic drift is not allowance for prefix-hit acceptance changes or recovery errors."
+    },
+    "engram_gate": {
+      "isolated_output_units_max": 0,
+      "rule": "S3 model.py:328–365,1250–1270: on identical stream, hash rows, decoded parameters, key/value projection and token mask require zero U for each BF16 post-add lane independently (four lanes); masked lanes pass through unchanged. Bind per-lane normalization, signed square root and sigmoid. B3 exposes this result as next block input, not the scalar gate or MoE routing weights. No isolated nonzero perturbation was established: zero is a conservative exact policy, not a measured isolated sensitivity.",
+      "propagation": "For the synthetic graph separately enforce residual_in at Engram layers 1 and 5 and the exact per-key U and absolute caps. The engram.wkv input and output have zero observed perturbation. Do not attribute accumulated incoming drift to the gate itself."
+    },
+    "vision": "From identical decoded RGB bytes report preprocessing separately against Pillow (dimensions, layout, patch values, BF16 normalization and token types); require zero differing patch/type bytes. Then from identical official patches require zero U on the tower, aligner and merged embeddings, and enforce the separate vision LLM caps. The reversal did not perturb the small vision path; it is not evidence on 32 real layers or other images.",
+    "draft": "At temperature zero use the actual post-Engram layer-input means across four lanes (synthetic 5,6,7; real 37,38,39). FFN writer GLP precedes final HC injection; post-layer residual GLP follows injection, before next Engram and tap. Neither rewrites lagged pre-mix. Head collapses with the carried mix. Require all three stages; position 0 seeds windows only. Synthetic block 2: noise fill, teacher-forced first ID, sequential Markov-conditioned logits, IDs and confidence at 1..7. A two-row B3 draft does not qualify the production block clamp of 5, warmed acceptance, GLP-enabled execution or sampling.",
+    "variants": {
+      "main": {
+        "calibration_sha256": "8fb9d56c42f1b87c97a4719f561433297f3eb49873fc4edcc5bdaaf2cb4af3af",
+        "baseline_inventory_sha256": "63f779d9ce81ad201a9bb9f4a5808787ee238ec06a2e27a17c62e3cf481d5519",
+        "baseline_tensors": 12627,
+        "aligned_calibration_counts": {
+          "floating": 5792,
+          "decisions": 207,
+          "encoded": 6592
+        },
+        "baseline_only_max": 36,
+        "candidate_only_max": 36,
+        "changed_route_elements_max": 14,
+        "changed_encoded_bytes_max": 897790,
+        "isolated_kernel_units_max": {
+          "fp4_gemm.output": 0.0,
+          "fp8_gemm.output": 0.0005301372520617718,
+          "hc_split_sinkhorn.output.0": 0.0,
+          "hc_split_sinkhorn.output.1": 0.0,
+          "hc_split_sinkhorn.output.2": 0.0,
+          "sparse_attn.output": 0.43610759371401236
+        },
+        "backbone_units_max": {
+          "residual_in": [
+            0.0,
+            0.0,
+            0.0,
+            4.654021145371545,
+            9.074652908283948,
+            11.061505271451345,
+            13.335542576757339,
+            14.208249650211265
+          ],
+          "pre_mix_in": [
+            0.0,
+            0.0,
+            0.0,
+            0.10883449754008084,
+            0.21781156563166365,
+            0.3390124064032605,
+            0.44059714617390744,
+            0.47726115699925237
+          ],
+          "residual_out": [
+            0.0,
+            0.0,
+            4.654021145371545,
+            9.074652908283948,
+            11.051029888011984,
+            13.335542576757339,
+            14.208249650211265,
+            18.739995947454595
+          ],
+          "pre_mix_out": [
+            0.0,
+            0.0,
+            0.10883449754008084,
+            0.21781156563166365,
+            0.3390124064032605,
+            0.44059714617390744,
+            0.47726115699925237,
+            0.4987750380476397
+          ],
+          "moe_weights": [
+            0.0,
+            0.0,
+            0.44208430455413733,
+            1.3078933582485743,
+            1.7363063570213675,
+            14.5439809185428,
+            26.40358374467455,
+            10.526232974419313
+          ],
+          "kernel_outputs": {
+            "act_quant": 19.838017292315097,
+            "fp4_act_quant": 44.16192974717428,
+            "fp4_gemm": 30.9341824164227,
+            "fp8_gemm": 29.48018563250894,
+            "sparse_attn": 14.238027783951551,
+            "hc_split_sinkhorn": 0.6810099955936216
+          },
+          "candidate_scores": 117.38862109664093
+        },
+        "target": {
+          "rows": 8,
+          "top1_hits_min": 8,
+          "perturbation_misses_position_row": [],
+          "kl_nats_max": [
+            0.0,
+            0.000459730554207415,
+            0.00041433435715624125,
+            0.00042445186106742283,
+            0.0004722376333877818,
+            0.0003404679912931587,
+            0.0006908748182224977,
+            0.0005817745162309297
+          ],
+          "logits_units_max": [
+            0.0,
+            14.12192960184591,
+            13.279244735768648,
+            13.758678559744224,
+            14.362811746942837,
+            13.122206878043636,
+            18.837566370907542,
+            19.197241260955035
+          ]
+        }
+      },
+      "vision": {
+        "calibration_sha256": "59d4cd226d54d1483373eaf3c72d1802d63fa68f1b9a6813b3f80874b805b9ef",
+        "baseline_inventory_sha256": "4aa3efd1db30819c8047c6c673aea401a0e994f3c33f9148563b8c0eb9909183",
+        "baseline_tensors": 12702,
+        "aligned_calibration_counts": {
+          "floating": 5792,
+          "decisions": 276,
+          "encoded": 6580
+        },
+        "baseline_only_max": 54,
+        "candidate_only_max": 54,
+        "changed_route_elements_max": 27,
+        "changed_encoded_bytes_max": 920418,
+        "isolated_kernel_units_max": {
+          "fp4_gemm.output": 0.0,
+          "fp8_gemm.output": 0.08369899634018338,
+          "hc_split_sinkhorn.output.0": 0.0,
+          "hc_split_sinkhorn.output.1": 0.0,
+          "hc_split_sinkhorn.output.2": 0.0,
+          "sparse_attn.output": 0.4388911369615287
+        },
+        "backbone_units_max": {
+          "residual_in": [
+            0.0,
+            0.0,
+            0.04335977699335246,
+            5.120565076264045,
+            8.522829056913123,
+            20.650868918113595,
+            21.423996212694927,
+            21.472863170715957
+          ],
+          "pre_mix_in": [
+            0.0,
+            0.0,
+            0.0007375266124307776,
+            0.09383173975292229,
+            0.2882053293829902,
+            0.2695046694811246,
+            0.44909902785902744,
+            0.9335262370148781
+          ],
+          "residual_out": [
+            0.0,
+            0.04335977699335246,
+            5.120565076264045,
+            8.522829056913123,
+            20.650868918113595,
+            21.423996212694927,
+            21.472863170715957,
+            22.0648281389121
+          ],
+          "pre_mix_out": [
+            0.0,
+            0.0007375266124307776,
+            0.09383173975292229,
+            0.2882053293829902,
+            0.2695046694811246,
+            0.44909902785902744,
+            0.9335262370148781,
+            0.6577990865870935
+          ],
+          "moe_weights": [
+            0.0,
+            0.0015678491474301812,
+            9.193399173285963,
+            1.4478831070464624,
+            23.32378809217893,
+            16.644224021789285,
+            20.868464388775212,
+            25.003442540408926
+          ],
+          "kernel_outputs": {
+            "act_quant": 26.340033489286295,
+            "fp4_act_quant": 45.552407131711355,
+            "fp4_gemm": 40.38835484151136,
+            "fp8_gemm": 41.945530352982004,
+            "sparse_attn": 17.299619661860092,
+            "hc_split_sinkhorn": 0.9599516905683895
+          },
+          "candidate_scores": 90.94934099696155
+        },
+        "target": {
+          "rows": 8,
+          "top1_hits_min": 8,
+          "perturbation_misses_position_row": [
+            [
+              4,
+              0
+            ]
+          ],
+          "kl_nats_max": [
+            0.0,
+            0.0007342192673533182,
+            0.00044263920335407326,
+            0.0005735366083407297,
+            0.0005211296246532084,
+            0.0003423769034717641,
+            0.0003939787051865035,
+            0.0005896308564432616
+          ],
+          "logits_units_max": [
+            0.0,
+            16.679037202823885,
+            14.543508498542597,
+            18.542204096014423,
+            15.753307879704012,
+            12.789198493466193,
+            13.920187988473048,
+            14.903516144120937
+          ]
+        },
+        "tower_units_max": {
+          "module.aligner.call.0000.inputs.0": 0.0,
+          "module.aligner.call.0000.outputs": 0.0,
+          "module.vision.call.0000.inputs.0": 0.0,
+          "module.vision.call.0000.outputs": 0.0,
+          "vision.embeddings": 0.0,
+          "vision.patches": 0.0
+        }
+      },
+      "dspark": {
+        "calibration_sha256": "67fff62ddec57f668b3bd027cb382b838f4288e172df19ba0c9366a0cbd9cb64",
+        "baseline_inventory_sha256": "3631bb0eefdc16bd3450993ea3e279e55b84a59fa1299e0c74832bbd9b1f029d",
+        "baseline_tensors": 16044,
+        "aligned_calibration_counts": {
+          "floating": 7406,
+          "decisions": 256,
+          "encoded": 8040
+        },
+        "baseline_only_max": 342,
+        "candidate_only_max": 270,
+        "changed_route_elements_max": 45,
+        "changed_encoded_bytes_max": 1624512,
+        "isolated_kernel_units_max": {
+          "fp4_gemm.output": 0.0,
+          "fp8_gemm.output": 0.003932507139465104,
+          "hc_split_sinkhorn.output.0": 0.0,
+          "hc_split_sinkhorn.output.1": 0.0,
+          "hc_split_sinkhorn.output.2": 0.0,
+          "sparse_attn.output": 0.43610759371401236
+        },
+        "backbone_units_max": {
+          "residual_in": [
+            0.0,
+            0.0,
+            0.0,
+            4.654021145371545,
+            9.074652908283948,
+            11.061505271451345,
+            13.335542576757339,
+            14.208249650211265
+          ],
+          "pre_mix_in": [
+            0.0,
+            0.0,
+            0.0,
+            0.10883449754008084,
+            0.21781156563166365,
+            0.3390124064032605,
+            0.44059714617390744,
+            0.47726115699925237
+          ],
+          "residual_out": [
+            0.0,
+            0.0,
+            4.654021145371545,
+            9.074652908283948,
+            11.051029888011984,
+            13.335542576757339,
+            14.208249650211265,
+            18.739995947454595
+          ],
+          "pre_mix_out": [
+            0.0,
+            0.0,
+            0.10883449754008084,
+            0.21781156563166365,
+            0.3390124064032605,
+            0.44059714617390744,
+            0.47726115699925237,
+            0.4987750380476397
+          ],
+          "moe_weights": [
+            0.0,
+            0.0,
+            0.44208430455413733,
+            1.3078933582485743,
+            1.7363063570213675,
+            14.5439809185428,
+            26.40358374467455,
+            10.526232974419313
+          ],
+          "kernel_outputs": {
+            "act_quant": 19.838017292315097,
+            "fp4_act_quant": 44.16192974717428,
+            "fp4_gemm": 30.9341824164227,
+            "fp8_gemm": 29.48018563250894,
+            "sparse_attn": 14.238027783951551,
+            "hc_split_sinkhorn": 0.6810099955936216
+          },
+          "candidate_scores": 117.38862109664093
+        },
+        "target": {
+          "rows": 8,
+          "top1_hits_min": 8,
+          "perturbation_misses_position_row": [],
+          "kl_nats_max": [
+            0.0,
+            0.000459730554207415,
+            0.00041433435715624125,
+            0.00042445186106742283,
+            0.0004722376333877818,
+            0.0003404679912931587,
+            0.0006908748182224977,
+            0.0005817745162309297
+          ],
+          "logits_units_max": [
+            0.0,
+            14.12192960184591,
+            13.279244735768648,
+            13.758678559744224,
+            14.362811746942837,
+            13.122206878043636,
+            18.837566370907542,
+            19.197241260955035
+          ]
+        },
+        "stage_units_max": {
+          "residual_in": [
+            0.0,
+            68.42814443953108,
+            66.85799127257884
+          ],
+          "pre_mix_in": [
+            0.0,
+            0.4951465395850176,
+            1.8644705962875172
+          ],
+          "residual_out": [
+            68.42814443953108,
+            66.85799127257884,
+            76.83460287790207
+          ],
+          "pre_mix_out": [
+            0.4951465395850176,
+            1.8644705962875172,
+            1.1648534128942618
+          ],
+          "moe_weights": [
+            28.930638051001768,
+            16.21322453035724,
+            40.19856507997185
+          ],
+          "kernel_outputs": {
+            "act_quant": 69.12027862412843,
+            "fp4_gemm": 92.9224057152577,
+            "fp8_gemm": 93.84353947517742,
+            "sparse_attn": 44.77265769284703,
+            "hc_split_sinkhorn": 2.951335500750707
+          },
+          "projected_main_input": [
+            16.382663144441235,
+            16.382663144441235,
+            16.382663144441235
+          ],
+          "main_tap_concat": 13.087202686993509
+        },
+        "draft": {
+          "rows": 14,
+          "top1_hits_min": 14,
+          "perturbation_misses_position_row": [
+            [
+              1,
+              1
+            ],
+            [
+              2,
+              0
+            ],
+            [
+              5,
+              0
+            ]
+          ],
+          "kl_nats_max": [
+            0.016202585318770717,
+            0.005760153694424094,
+            0.009245391738608416,
+            0.010262494381462504,
+            0.0005589814559805437,
+            0.0034005779146793315,
+            0.003988518748338476,
+            0.0008803388541182416,
+            0.003782283660932164,
+            0.002748541885585498,
+            0.003651006661736968,
+            0.0005825243250986215,
+            0.0005080152548649053,
+            0.003690418230062109
+          ],
+          "logits_units_max": [
+            69.11180450192421,
+            74.55492562516532,
+            30.524039003139798,
+            36.25927967214485,
+            41.58377959130044,
+            37.720636511482944,
+            33.642250072909725
+          ],
+          "confidence_units_max": [
+            129.84120667942838,
+            51.16692078010996,
+            27.363762147601243,
+            29.885495296391262,
+            29.12863315674102,
+            129.62016143917597,
+            14.737255329684332
+          ],
+          "confidence_abs_max": [
+            0.16858409345149994,
+            0.10241013765335083,
+            0.05712899565696716,
+            0.045272111892700195,
+            0.04073682427406311,
+            0.11623307317495346,
+            0.024203181266784668
+          ]
+        }
+      }
+    },
+    "real_dimensions": {
+      "layers_Q2a": [
+        0,
+        1,
+        2,
+        14,
+        20,
+        24,
+        39
+      ],
+      "layers_M2": "0..39 inclusive, UD-IQ1_S; no DSpark",
+      "inputs": "One resident layer at a time, teacher-forced against the official graph on independently decoded values of the identical artifact. Bind all source shards and sampled Engram rows, actual BF16 residual, F32 carried pre-mix, hashes, position, masks and all required producer KV/index/candidate states. Do not substitute seeded states, identity mixes after layer 0 or a different weight quantization. Same-input primitive rules still apply. Test real vision and draft stages independently with their actual decoded weights and explicit input identities.",
+      "transfer": "These are conservative policy ceilings, not measured real-width sensitivities. For a real per-layer floating tensor, use the maximum calibrated U in the corresponding B3 class below, applied independently to each tensor, never increasing with width, depth or token count. Layer outputs layer.output.0 and .1 use residual_out and pre_mix_out respectively. External inputs are exact. Real selection/encoded element or byte drift allowance is zero; do not scale up conditional branch budgets. No KL or top-1 inference from a single Block without a head; cross-engine and served comparisons are separate.",
+      "classes": "Use main for text backbone, vision for image backbone, dspark for draft stages. Compare like compression ratios: real 0,1 map individually to synthetic 0,1; real 2..19 map to synthetic 2..4; real 20..39 to synthetic 5..7. Draft stage maps to same numbered stage. Canonicalize a standalone Block as module.layers.i and prefix layer-local kernel sites likewise, and map layer.output.0/.1 to block outputs.0/.1; retain the same operation, module/parameter path relative to layer, input/output suffix and slot. Drop position, call ordinal and routed expert/row numbers only for selecting the cap (never when aligning reference and candidate). For non-layer head, vision, candidate and draft outputs use that variant’s matching path and suffix; draft logits and confidence use the maximum across corresponding synthetic tensors, not the residual cap. Isolated primitive replay uses the isolated ceilings instead. Require zero U on real tower/aligner and isolated Engram add. Where no corresponding calibration class exists require zero U with independent reference; missing reference is unverified, never a pass.",
+      "limits": "Eight positions do not cover long contexts, all tile boundaries, effective level-two exclusion, or every real branch. Require independent real-dimension and long-boundary witnesses and reviewed stand-ins; do not infer coverage from the ceilings. New fixture identities, positive allowances for exact-only states or any weaker threshold require explicit owner amendment before comparison."
+    }
+  },
+  "observations": {
+    "scope": "B6 reference observations and prospective rules only. No aggregate, candidate, matched clocks, noise calibration or acceptance. SHA-256 digests of original receipt bytes; no wire replay here.",
+    "authority": [
+      "ADR-066 P-12, B6, E5/E6, D3/D4, Q3/Q4",
+      "adr066-reference-lock.md:145-227,295-302,345-454",
+      "capture_adr066_reference_baseline.py:67-91,358-360,391-428",
+      "adr066_reference_wire.py:78-98,132-161,239-268",
+      "adr066_reference_task_proxy.py:225-235,309-348",
+      "adr066_reference_task_validate.py:196-205,250-277,362-421",
+      "adr066_reference_task_fixture.py:21-28,67-72,376-387"
+    ],
+    "context": {
+      "source_commit": "f3ef9cec1fe3fe79ded027db50afe8b5ca0aa423",
+      "release_tag_commit": "c05df81c58d671a718e067b63ebba7e2d2f86f6d",
+      "binary_sha256": "8d3d621fd48dface0b9bf6bf24294f6f55269eda12b53149362ad2ccc8213346",
+      "inventory_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+      "inputs_sha256": {
+        "payload_receipt": "02a135d44cc5d98910e667790d82e36ce31400b3601c4554b04e7b262f93d51e",
+        "release_receipt": "f0e2569c0746588e9cfe0ca95654004fa044e978cadbaf8180e0f6a0ad0965f0",
+        "host_receipt": "4ef24ba0335203313394769206a51bb49890ac03048ba4a0c9431da338d46500",
+        "plan": "d1a9e3462808abd5b4cc23da764478a498966b63c0c2238ff67776394c39e29f"
+      },
+      "corpus_sha256": "fa5c016696e8cc164a47fd70e3bb044d6686b3ba92f4892cd770ec654e87b718",
+      "design": "12 independent starts; each has repeat 0 warm-up then 1..5 measured; cold and +512 same-message warm suffix, 256 output budget, 1048576 context, thinking off. Arms are requests, not observed draft decisions.",
+      "sampling": {
+        "temperature": 0,
+        "seed": 0,
+        "top_p": 1,
+        "top_k": 0,
+        "min_p": 0,
+        "repeat_penalty": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 0
+      },
+      "arms": {
+        "automatic": {},
+        "dspark": {
+          "enable_mtp": true
+        },
+        "spec-off": {
+          "enable_mtp": false,
+          "enable_pld": false,
+          "enable_drafter": false
+        }
+      },
+      "observation_counts": {
+        "complete_cells": 12,
+        "requests": 360,
+        "warmup_ok": 60,
+        "warmup_failed": 0,
+        "measured_ok": 296,
+        "measured_failed_or_not_demonstrated": 4,
+        "missing_own": 3,
+        "foreign": 0,
+        "truncated": 1
+      },
+      "ok_definition": "Own sentinel observed, no foreign sentinel, stop, one DONE. Not a task/quality score. All measured outcomes retained, including short outputs and failures.",
+      "columns": [
+        "cell",
+        "unit_receipt_sha256",
+        "warmup_rows",
+        "cold_ok",
+        "cold_other",
+        "warm_ok",
+        "warm_other",
+        "max_warm_lcp_deficit",
+        "max_warm_previous_prompt_deficit"
+      ],
+      "rows": [
+        [
+          "8K-1-automatic",
+          "12761082bd4dc5f57b927ee171137869fd467d75ce9e4f3e92c5dfe55482af3b",
+          2,
+          5,
+          0,
+          5,
+          0,
+          1,
+          4
+        ],
+        [
+          "8K-4-automatic",
+          "d68a1efecba674b46eac23ef3e5a8a6cd8ed6cb818316241b8d2b5f2c006a986",
+          8,
+          20,
+          0,
+          20,
+          0,
+          1,
+          4
+        ],
+        [
+          "128K-1-automatic",
+          "20161277f5160e77ab8f96d45e9fb5cc83685b5876a16e1a57d395cee66c613f",
+          2,
+          5,
+          0,
+          5,
+          0,
+          1,
+          4
+        ],
+        [
+          "128K-4-automatic",
+          "f71e7dcf99d8f2a9dd1a052ede69dfef10297b67305bbac23bc01228c5742212",
+          8,
+          20,
+          0,
+          20,
+          0,
+          1,
+          4
+        ],
+        [
+          "8K-1-dspark",
+          "a1128eba2986bc53c2fcc4e9cea4f2a19247a515e133b301614c1f33712d93bd",
+          2,
+          5,
+          0,
+          5,
+          0,
+          1,
+          4
+        ],
+        [
+          "8K-4-dspark",
+          "42a0e1c5ea4656ded056aca6185c778b594017ab96078cfdae619666811469db",
+          8,
+          20,
+          0,
+          18,
+          2,
+          1,
+          4
+        ],
+        [
+          "128K-1-dspark",
+          "bfff818dadcc455dad4d7a839bf3aaa760ac02ca8ed1500867d5e6a83431a972",
+          2,
+          5,
+          0,
+          5,
+          0,
+          1,
+          4
+        ],
+        [
+          "128K-4-dspark",
+          "2d6a5e40601a07e24a7fe413a75b2fe4b6cee80ae30785d9b8d266a356bc88e6",
+          8,
+          20,
+          0,
+          20,
+          0,
+          1,
+          4
+        ],
+        [
+          "8K-1-spec-off",
+          "d11b57cb17e79b448565335bb713b1ba92674a3aab9f4c2a1d866727995c3219",
+          2,
+          5,
+          0,
+          5,
+          0,
+          1,
+          4
+        ],
+        [
+          "8K-4-spec-off",
+          "8de666fa65aedf7db677ea8f83f0e245b62b1d1e9eb5ad4c8844b3566170e26e",
+          8,
+          19,
+          1,
+          19,
+          1,
+          1,
+          4
+        ],
+        [
+          "128K-1-spec-off",
+          "f66103e1af389208286c4fbfc0dc607eb88fcca87cd4629c6e14fb6f693e5a95",
+          2,
+          5,
+          0,
+          5,
+          0,
+          1,
+          4
+        ],
+        [
+          "128K-4-spec-off",
+          "b3d636e8b7a6e6f5988602185e7de9a91373b04d320beb43dae6306449f5e321",
+          8,
+          20,
+          0,
+          20,
+          0,
+          1,
+          4
+        ]
+      ],
+      "exceptions_cell_phase_repeat_rank_reason": [
+        [
+          "8K-4-dspark",
+          "warm",
+          5,
+          1,
+          "missing_own"
+        ],
+        [
+          "8K-4-dspark",
+          "warm",
+          5,
+          3,
+          "missing_own"
+        ],
+        [
+          "8K-4-spec-off",
+          "warm",
+          3,
+          2,
+          "length"
+        ],
+        [
+          "8K-4-spec-off",
+          "cold",
+          4,
+          3,
+          "missing_own"
+        ]
+      ],
+      "earlier_attempt": {
+        "cell": "8K-1-automatic",
+        "observation": "HTTP 503 during startup; zero generations. Distinct corrected startup collection supplies the table row.",
+        "failed_receipt_sha256": "d0505a0d7e9ab93b9c87a3a0a56a754fa523b7e0c51493d806e2fdccd068b4af",
+        "failure_proof_sha256": "68c64f961943237bfdec7bdc10495a248b7134830a4ea7b7e55c954d53986490"
+      },
+      "near1M": {
+        "state": "unmeasured; not inferred from smaller cells",
+        "required_cells": [
+          "near1M-1-automatic",
+          "near1M-4-automatic",
+          "near1M-1-dspark",
+          "near1M-4-dspark",
+          "near1M-1-spec-off",
+          "near1M-4-spec-off"
+        ],
+        "cold_tokens": 1047808,
+        "warm_tokens": 1048320,
+        "requests_required": 180
+      },
+      "prefix": "Cold cached_tokens=0 on 180/180. All 180 warm rows including 30 warmups: previous prompt P=8192 or 131072, verified token LCP L=P-3, cached_tokens C=P-4 (8188 or 131068). Hence L-C=1, P-C=4, warm prompt minus C=516. This is text suffix reuse, not a resumed tool session.",
+      "receipt_identity": "Each complete unit digest also matches its outcome proof. 8K-1-automatic complete unit is the separate startup collection, not the failed original automatic attempt."
+    },
+    "tasks": {
+      "source_commit": "61eb3f2a5079b8c86fc86d024eaed33e25d291f9",
+      "outcome_proof_sha256": "d21f30f13e57d615df4ce7cf89777f0b1c8fdd29c758a6d4bf5e80cd2f44b8b8",
+      "omp_version": "19.4.10",
+      "omp_sha256": "d958bb3fa8719de2a32f58a62eb5403ac5a05fd77f90eb9dc14cb6d17bfd3539",
+      "scope": "Automatic, one isolated session per client. 2/2 cohort validations, 5/5 fixtures, 30/30 resumed turns, 65 SSE, 65 direct unary replays, 2 structured and 2 image checks; no reported failures in this protocol. Both direct API checks are separate from omp. All four high clients showed reasoning only at bootstrap. Some bootstraps were cached; not cold controls.",
+      "cohorts": [
+        {
+          "label": "one-off",
+          "plan_sha256": "0227ef948b85406e2a0cc42de0ede20ae78f6c794a4bf9b28b650d488548772a",
+          "validation_sha256": "50cf1f348aaafd5f510af7da3cacb37ffcd4124ec0d3c28916b8268a1c351c23",
+          "clients": 1,
+          "resumed_turns": 6,
+          "sse": 13,
+          "direct": {
+            "unary-replay": 13,
+            "structured": 1,
+            "image": 1
+          },
+          "bootstrap_cached_by_rank": [
+            0
+          ],
+          "reasoning_responses_by_rank": [
+            0
+          ],
+          "bootstrap_resumed_continuation_ttft_ms_min_max": [
+            [
+              1360.106458,
+              1360.106458
+            ],
+            [
+              966.385834,
+              2446.631792
+            ],
+            [
+              116.885375,
+              355.740334
+            ]
+          ],
+          "append_comparisons": 12,
+          "cached_minus_previous_prompt_min_max": [
+            18,
+            248
+          ],
+          "max_previous_prompt_deficit": 0,
+          "token_lcp_slack": null
+        },
+        {
+          "label": "four-high",
+          "plan_sha256": "a0e2e186149650cd4109e7412ad2f196ce0186aea306f323d0c27bdf817175c6",
+          "validation_sha256": "38dfcda4e85b277291097abae1055b40e347fd2bda972914043c92eeee769115",
+          "clients": 4,
+          "resumed_turns": 24,
+          "sse": 52,
+          "direct": {
+            "unary-replay": 52,
+            "structured": 1,
+            "image": 1
+          },
+          "bootstrap_cached_by_rank": [
+            0,
+            4330,
+            0,
+            4330
+          ],
+          "reasoning_responses_by_rank": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "bootstrap_resumed_continuation_ttft_ms_min_max": [
+            [
+              1361.473667,
+              4543.953083
+            ],
+            [
+              2454.44025,
+              8974.019083
+            ],
+            [
+              159.833666,
+              700.348542
+            ]
+          ],
+          "append_comparisons": 48,
+          "cached_minus_previous_prompt_min_max": [
+            18,
+            249
+          ],
+          "max_previous_prompt_deficit": 0,
+          "token_lcp_slack": null
+        }
+      ],
+      "reuse_limit": "All 60 adjacent prompt-count comparisons (bootstrap to resumed request, tool continuation and subsequent requests) had C>=P. JSON message prefix is not token LCP; all 60 LCPs explicitly uncollected. Counts cannot prove correct reuse or isolation.",
+      "earlier_failed_protocols": [
+        {
+          "source_commit": "9d1ca0b4574090e045a48982679a380492ab77ed",
+          "failure_proof_sha256": "0975925c71244d2b2bf0ad15cb496eb56163a43370ebe37016f2a52d0eb62573",
+          "validation_error_sha256": "2223111724b30ca2142df5fc9f785965075f17b079dbfca7e2d4e3139f0bef81",
+          "outcome": "One-off fixture succeeded but direct image failed: RED 512x512 vs red 2x2."
+        },
+        {
+          "source_commit": "1dbed733bc9feac7ce642534b7e61d46c7918959",
+          "outcome_proof_sha256": "4de99ba8d038b86950493c0e9035f9940f0c513ae342321c6114b9a7d3ca9991",
+          "one_off_validation_sha256": "0fe32260381e22ee84fb20e5315a0ef497bc4562c87e298cdbeec2a8ae4c6547",
+          "four_high_validation_error_sha256": "578f85dc739722e4c94b0355e28f4facd700555386401a712bb664ee5837c5e2",
+          "outcome": "Visible-content one-off validated; four-high failed the original per-response reasoning requirement despite four successful fixtures and bootstrap reasoning. Neither failed aggregate is rescored."
+        }
+      ]
+    },
+    "draft": {
+      "status": "No attributed proposal/acceptance statistics in these JSON summaries. Configured MTP loaded/adaptive/exact, depth 6 is not block length, route proof or exact speculative rows. Untagged attempts/accepts, acc_pos or rows_hist cannot substitute for a per-client transaction ledger.",
+      "proposed": null,
+      "accepted": null,
+      "acceptance_fraction": null,
+      "accepted_length_histogram": null,
+      "delivered_per_cycle": null,
+      "stage_costs": null
+    },
+    "timing": {
+      "descriptive_only": "30 cell/rank strata per phase, 5 post-warmup observations each. Per stratum m=median(x), r=median(abs(x-m))/m. Ranges of m and summaries of r below are NOT paired A/A, uncertainty limits, or permitted regressions.",
+      "columns": [
+        "metric",
+        "min_m",
+        "max_m",
+        "median_r",
+        "max_r"
+      ],
+      "cold": [
+        [
+          "prefill_compute_tps",
+          2009.963,
+          4323.334,
+          0.026924,
+          0.201878
+        ],
+        [
+          "decode_tps",
+          32.097,
+          101.715,
+          0.030017,
+          0.225061
+        ],
+        [
+          "semantic_ttft_ms",
+          2001.538584,
+          221404.298833,
+          0.27587,
+          0.663852
+        ],
+        [
+          "client_e2e_ms",
+          3751.242875,
+          223885.9595,
+          0.077205,
+          0.555944
+        ]
+      ],
+      "warm": [
+        [
+          "prefill_compute_tps",
+          531.481,
+          954.885,
+          0.017927,
+          0.253648
+        ],
+        [
+          "decode_tps",
+          21.675,
+          100.093,
+          0.045651,
+          0.242398
+        ],
+        [
+          "semantic_ttft_ms",
+          546.840042,
+          3733.951292,
+          0.229408,
+          0.522348
+        ],
+        [
+          "client_e2e_ms",
+          2228.49275,
+          13728.89325,
+          0.035092,
+          0.114426
+        ]
+      ]
+    }
+  },
+  "measurement": {
+    "comparability": "For each context, phase, concurrency, client rank, arm, policy and workload/turn separately: pin inputs, source-equivalent weights, effective fast paths, budgets, timer/counter semantics and Q1 host. Never co-resident. Require clock/power/ownership evidence, Nominal/Fair throughout settle/start/measurement, no contention; category alone insufficient. Preserve all failures; no replacement, selective censoring or cross-cell pooling.",
+    "prefix": "Per eligible request, require exact rendered token ledger, compatible fingerprint/effort, correct state and reported C corroborated by restore trace. Cold C=0. Context warm: 0<=L-C<=1 and P-C<=4, no overclaim. For verified append-only agentic prompts freeze previous-prompt slack 0 (C>=P); require C no greater than the token LCP of current input with the reusable committed ledger including prior output, not message count. Never accept changed effort, incompatible cache or foreign state. Missing proof blocks.",
+    "task": "Require all six explicit resumes per client; read/write/write/bash/bash/read with exact schema and expected arguments, one answer each, expected results, four fixture tests and exact diff; no retries, truncated/foreign/leaked content or protocol violations. One DONE per stream, consistent finish, unary parity, constant effort, per-session nonblank SSE reasoning when enabled. Direct structured exact {sum:42,parity:even} with schema and exact visible image answer red blue. E6 recovery, Q3 arms and image/tool continuation remain independently required.",
+    "speed": "For the ordinary automatic production route require median(candidate)>=median(working reference) independently for prefill and decode in every comparable cell, no noise discount. Apply the latency limits to that same route. Never force a slower reference. Measure spec-off, forced DSpark, compatible D5 and F5 controls and retain losses; their correctness, same-policy evidence and fairness are mandatory but a lost speed comparison determines promotion, not correctness. Keep cohort wall throughput separate from slot counters. Quality, isolation, full task outcome/makespan, stage, memory/swap and selection evidence mandatory.",
+    "unsupported": "No matched A/A or A/B here. Only repeated context rank rates, semantic TTFT and request E2E support descriptive robust spread. Single task cohorts and different turns, draft statistics, true cohort throughput, near1M and task makespan cannot supply a noise estimate from these receipts.",
+    "ledger": "P = previous prompt length; C = current prompt reused count; L = exact longest common prefix with compatible committed token ledger including prior generated tokens. A verified append-only prompt preserves all P tokens. A re-rendered tail is not an append: prove the invalidation point and maximal compatible prefix, restore up to L with at most one replay token. No credit for empty SSE roles.",
+    "timing": "Monotonic start to read completing first SSE event with non-whitespace content, reasoning_content, or tool function name/arguments. Not role, whitespace, metadata, tool ID, usage or DONE. All 360 context firsts were content. Context starts after connect/barrier before send; client_e2e_ms ends after EOF/parser finish. Task proxy starts before request capture/forwarding, ends TTFT at upstream read, not UI rendering. No crossing timer scopes.",
+    "rates": "Reported slot prefill=(prompt-cached)/prompt seconds incl. lookup/restore, excl. interleaved decode; decode=completion/predicted seconds with full participating tick charged per slot. Never sum rates or divide by TTFT. Cohort throughput needs independent common wall boundaries.",
+    "noise": "Use the five warmed reference measurements already required per stratum. Alternate engine order by pair (reference first on odd pairs). Preserve host, clock, warmup and cache evidence across unloads. For positive finite A, m=median(A); R=median_i(max(A_i/m,m/A_i)). Each observation contributes once. F=min(R,1.025), capping the allowance at the ADR-065 neutral band even for noisy controls. Record R and F from reference only before unblinding B. Require median(B)<=F*m independently for cold and warm semantic TTFT and cached end-to-end. One spike earns no slack. This robust relative spread is not a confidence interval. Missing observations or unmatched hosts are unverified. Never pool ranks, turns, modalities or arms. Where a gain beyond control noise is required, use uncapped R on the control rates; ADR-065 paired verdicts remain separate. No separate campaign.",
+    "fairness": "For four clients also apply ADR-065 paired fairness and safety cap per workload vs the matched reference: worst-slot p95 semantic TTFT and worst-slot maximum semantic SSE gap, block-paired log B/A t interval (95%); lower ratio bound above 1.025 fails. Measurable but missing intervals fail. No gap metric if all streams have only one semantic event. No individual run/slot above 1.5 times the corresponding reference worst-ever ceiling. Report full makespan, stage costs, memory and swap per arm.",
+    "exclusions": "A reference quality miss is not candidate credit. Preserve all attempts and raw outcomes. Missing/incompatible control, truncated workload or unverified numerical evidence cannot qualify. Separate predeclared reference-only data collection from actual matched qualification. Compatible aggregate still requires all 18 cells/540 requests."
+  }
+}
