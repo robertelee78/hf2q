@@ -271,12 +271,15 @@ fn inspect(
         }
     }
 
+    let v41 = (architecture == "deepseek41").then(|| {
+        super::api::engine_deepseek41::preflight(&gguf, &args.model, context.effective_tokens)
+    });
     let mut v41_admission = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
         let report = (|| -> Result<String> {
             let capacity = CapacitySnapshot::for_info();
-            let plan = super::load_resource_admission::plan(
+            let mut plan = super::load_resource_admission::plan(
                 &gguf, context.effective_tokens, engine_mode,
                 super::load_resource_admission::AllocationProfile {
                     persistence: args.planning.kv_persist_path.is_some(),
@@ -284,6 +287,9 @@ fn inspect(
                 },
                 capacity.physical_memory_bytes()?,
             )?;
+            if let Some(Ok(prepared)) = &v41 {
+                prepared.plan_draft(&mut plan)?;
+            }
             let text = plan.report(&capacity, kv_budget.bytes)?;
             if architecture == "deepseek41" {
                 // `for_info` deliberately has no Metal sample. Reject a known
@@ -381,13 +387,11 @@ fn inspect(
             )
         }
         "deepseek41" => {
-            use crate::inference::models::deepseek4::cache::flash1017::storage::Plan;
             support = (|| -> Result<&'static str> {
-                let cfg = super::api::engine_deepseek41::preflight(
-                    &gguf,
-                    &args.model,
-                    context.effective_tokens,
-                )?;
+                let prepared = v41.context("missing deepseek41 preflight")??;
+                if let Some(path) = &args.dspark {
+                    prepared.check_draft_path(path)?;
+                }
                 let slots = super::deepseek41_slots(engine_mode)?;
                 anyhow::ensure!(
                     args.planning.kv_persist_path.is_none(),
@@ -399,8 +403,7 @@ fn inspect(
                     !insufficient,
                     "resource_admission_failed: physical memory minus OS reserve is insufficient"
                 );
-                let cache = Plan::new(&cfg, context.effective_tokens as usize, false)?;
-                let per_slot = u64::try_from(cache.bytes())?;
+                let per_slot = prepared.cache_bytes;
                 let total = per_slot
                     .checked_mul(u64::from(slots))
                     .context("resource_admission_failed: deepseek41 aggregate KV size overflow")?;

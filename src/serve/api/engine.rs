@@ -22275,50 +22275,28 @@ fn worker_run(
         "hf2q-engine worker thread started"
     );
 
-    // ADR-040 Phase F M1 (F1) — SlotAware now runs a SEPARATE
-    // scheduler-driven, admit-while-decoding worker loop
-    // (`worker_run_slot_aware`) that drives `scheduler.step()` and
-    // interleaves up to `max_slots` concurrent requests across decode
-    // ticks. Dispatching here — BEFORE the SerialFifo scheduler is even
-    // constructed — keeps the legacy `blocking_recv` drain below
-    // byte-identical for SerialFifo (the production default): zero edits
-    // to that body, so `engine_serial_fifo_byte_equivalent_to_pre_phase_c`
-    // holds by construction. The inlined SlotId(N>0) arms further down in
-    // the SerialFifo body become dead for SerialFifo (it only ever sees
-    // SlotId(0) from the FIFO adapter); they are retained as-is for the
-    // SerialFifo path's existing source-introspection pins and removed as
-    // M1-completion hygiene, not here.
+    // A single-slot DSpark request owns an entire speculative transaction.
+    // Keep the selected scheduler's admission and stats but use the common
+    // run-to-completion worker below, not the joint target-only stepper.
+    let dspark = matches!(&loaded, LoadedModel::Deepseek41(d) if d.draft.is_some());
     if let EngineMode::SlotAware { max_slots } = mode {
-        worker_run_slot_aware(
-            loaded,
-            rx,
-            registration,
-            max_slots,
-            queue_capacity,
-            scheduler_stats_snapshot,
-            per_slot_kv_budget_bytes,
-            kv_bytes_per_token,
-            kv_fixed_bytes_per_slot,
-            supervisor,
-        );
-        return;
+        if !dspark {
+            worker_run_slot_aware(
+                loaded,
+                rx,
+                registration,
+                max_slots,
+                queue_capacity,
+                scheduler_stats_snapshot,
+                per_slot_kv_budget_bytes,
+                kv_bytes_per_token,
+                kv_fixed_bytes_per_slot,
+                supervisor,
+            );
+            return;
+        }
     }
 
-    // ADR-040 Phase C iter-2a (C2b) — construct the scheduler at thread
-    // entry per dossier §2.3 + §4 iter-2a step 3. Under Shape A the
-    // scheduler is owned exclusively by the worker thread (no `Send +
-    // Sync` Arc<Mutex<...>> contention). The `SlotAware` arm is
-    // genuinely unreachable here because `Engine::spawn_with_mode`
-    // (iter-1.5 F1, engine.rs:2636-2667) rejects it with
-    // `EngineSpawnError::ModeNotYetWired` BEFORE the worker thread is
-    // spawned — the `unreachable!` macro is the defensive surface that
-    // surfaces any future caller that bypasses the spawn-time
-    // rejection. Per ADR-040 §7 the macro is permissible in
-    // genuinely-unreachable branches (matches existing codebase
-    // patterns); typed sentinel errors handle the operator-actionable
-    // surface, `unreachable!` handles the compile-time-impossible
-    // surface.
-    //
     // Per dossier §2.9 / §2.8: the `Scheduler` trait surface
     // (`policy`/`admit`/`step`/`release`/`stats`) deliberately does NOT
     // include `advance_after_prefill` / `advance_after_decode` — those

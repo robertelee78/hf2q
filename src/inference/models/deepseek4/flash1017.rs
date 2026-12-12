@@ -6,7 +6,7 @@ mod compressor;
 mod draft;
 mod draft_heads;
 #[cfg(test)]
-mod draft_tests;
+pub(crate) mod draft_tests;
 mod ffn;
 mod hc;
 mod index;
@@ -84,12 +84,54 @@ impl Flash1017 {
         context: usize,
         max_rows: usize,
     ) -> Result<Self> {
+        let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
+        Self::load_graph(&gguf, ctx, identity, context, max_rows)
+    }
+
+    pub(crate) fn load_dspark(
+        gguf: GgufFile,
+        companion: &GgufFile,
+        ctx: GpuContext,
+        identity: CacheIdentity,
+        context: usize,
+        max_rows: usize,
+    ) -> Result<(Self, Draft)> {
+        use super::dspark::{DsparkTargetWeights, DsparkWeights};
+        let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
+        let model = Self::load_graph(&gguf, ctx, identity, context, max_rows)?;
+        let device = model.ctx.device().clone();
+        let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
+        let weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
+        let draft = Draft::new(&model, Arc::new(weights))?;
+        ensure!(
+            draft.block_size() == 5 && max_rows >= 6,
+            "DSpark requires five proposals and six verification rows"
+        );
+        Ok((model, draft))
+    }
+
+    fn load_graph(
+        gguf: &GgufFile,
+        ctx: GpuContext,
+        identity: CacheIdentity,
+        context: usize,
+        max_rows: usize,
+    ) -> Result<Self> {
         ensure!(
             identity.replay == ReplayPolicy::Exact
                 && identity.attention == AttentionPrecision::Bf16
                 && identity.output_head == OutputHead::AsLoaded
-                && !identity.has_draft(),
-            "V4.1 full forward requires exact BF16 target-only execution"
+                && matches!(
+                    identity.draft,
+                    DraftPolicy::Disabled
+                        | DraftPolicy::Dspark {
+                            exact_rows: true,
+                            adaptive: false,
+                            depth: 1..=5,
+                            ..
+                        }
+                ),
+            "V4.1 full forward requires exact BF16 execution"
         );
         ensure!(
             (1..=MAX_ENGRAM_CHUNK_TOKENS.min(context)).contains(&max_rows),
@@ -100,7 +142,7 @@ impl Flash1017 {
                 == Some(crate::convert::quant_selector::Deepseek41Profile::Lossless.name()),
             "V4.1 full forward requires lossless weights"
         );
-        let cfg = Arc::new(Deepseek4Config::from_gguf(&gguf)?);
+        let cfg = Arc::new(Deepseek4Config::from_gguf(gguf)?);
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             anyhow::bail!("expected DeepSeek-V4.1")
         };
@@ -121,10 +163,9 @@ impl Flash1017 {
                 && cfg.hyper_connection_epsilon == 1e-6,
             "unsupported V4.1 attention or HC geometry"
         );
-        let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
         let max_selected_rows = extra.engram.output_len(max_rows)?;
         let reader = EngramReader::new(
-            &gguf,
+            gguf,
             EngramReaderConfig {
                 max_selected_rows,
                 workers: max_selected_rows.min(4),
@@ -134,7 +175,7 @@ impl Flash1017 {
         let device = ctx.device();
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
-        let weights = Deepseek4Weights::load_flash1017(&gguf, &cfg, device.clone())?;
+        let weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
         Ok(Self {
             cfg,
             shape,
@@ -158,6 +199,7 @@ impl Flash1017 {
     /// A single token uses the same layer loop and cache as a matrix append.
     /// Publish neither hashes nor cursors until all GPU work has completed.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        ensure!(!self.identity.has_draft(), "DSpark requires target capture");
         self.forward_inner(tokens, None)
     }
 
@@ -187,7 +229,7 @@ impl Flash1017 {
             None,
             Progress {
                 decoder: start + rows,
-                draft: 0,
+                draft: self.cache.progress().draft,
             },
             hashes,
             |storage, start, hashes| {

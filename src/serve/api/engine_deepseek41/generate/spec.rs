@@ -1,0 +1,286 @@
+//! DSpark target-draw matching, one native slot. The drafter never draws
+//! from the target sampler. A mismatch *is* the next canonical target token;
+//! neither the discarded tail nor the selector can advance its RNG/grammar.
+use super::*;
+use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017};
+
+#[cfg(test)]
+mod law;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Verified {
+    pub(super) accepted: usize,
+    pub(super) consumed: usize,
+    pub(super) next: Option<u32>,
+}
+
+pub(super) fn verify_prefix(
+    proposals: &[u32],
+    mut draw: impl FnMut(usize) -> Result<(u32, bool)>,
+) -> Result<Verified> {
+    ensure!(
+        proposals.len() <= 5,
+        "DSpark supports at most five proposals"
+    );
+    for row in 0..=proposals.len() {
+        let (target, terminal) = draw(row)?;
+        let matched = proposals.get(row) == Some(&target);
+        if terminal || !matched {
+            return Ok(Verified {
+                accepted: row + usize::from(matched),
+                consumed: row + 1,
+                next: (!terminal).then_some(target),
+            });
+        }
+    }
+    unreachable!("bonus row has no proposal")
+}
+
+#[derive(Default)]
+struct Receipt {
+    proposed: usize,
+    accepted: usize,
+    histogram: [usize; 6],
+    draft: std::time::Duration,
+    verify: std::time::Duration,
+    commit: std::time::Duration,
+    rollback: std::time::Duration,
+}
+
+/// Retain E5's prompt and recovery anchors. This short-lived third snapshot
+/// owns only overwriteable windows and incomplete compressor groups. The
+/// suffix of append-only caches stays hidden on restore.
+fn cycle(
+    model: &mut Flash1017,
+    draft: &Draft,
+    inputs: &[u32],
+    receipt: &mut Receipt,
+    mut draw: impl FnMut(&mut [f32]) -> Result<(u32, bool)>,
+) -> Result<Verified> {
+    let anchor = model.cache().snapshot()?;
+    let result: Result<Verified> = (|| {
+        let start = Instant::now();
+        let (mut logits, taps) = model.forward_with_taps(inputs)?;
+        receipt.verify += start.elapsed();
+        let [rows, width] = *logits.shape() else {
+            anyhow::bail!("invalid DSpark verification logits")
+        };
+        ensure!(
+            rows == inputs.len() && width > 0,
+            "DSpark target row count changed"
+        );
+        let mut rows = logits
+            .as_logical_mut_slice::<f32>()?
+            .chunks_exact_mut(width);
+        let verified = verify_prefix(&inputs[1..], |_| {
+            draw(rows.next().context("missing verification row")?)
+        })?;
+        let keep = verified.consumed;
+        let start = Instant::now();
+        if keep == inputs.len() {
+            draft.capture(model, &taps, 0..keep)?;
+        } else {
+            // Restore the entire overwrite set before replay. A cursor-only
+            // truncation would retain rejected keys in sliding windows, an
+            // open ratio-two group or Engram history.
+            model.cache().restore(&anchor)?;
+            receipt.rollback += start.elapsed();
+            let replay = Instant::now();
+            let (_, taps) = model.forward_with_taps(&inputs[..keep])?;
+            draft.capture(model, &taps, 0..keep)?;
+            receipt.commit += replay.elapsed();
+            return Ok(verified);
+        }
+        receipt.commit += start.elapsed();
+        Ok(verified)
+    })();
+    if result
+        .as_ref()
+        .is_err_and(|error| !is_fatal_command_buffer_error(error))
+    {
+        model
+            .cache()
+            .restore(&anchor)
+            .context("rollback failed DSpark cycle")?;
+    }
+    result
+}
+
+pub(super) fn run(
+    loaded: &mut Deepseek41LoadedModel,
+    decode: &mut Decode,
+    params: &SamplingParams,
+    events: Option<&mpsc::Sender<GenerationEvent>>,
+    supervisor: &EngineSupervisor,
+    mut token: u32,
+    cached_tokens: usize,
+) -> Result<()> {
+    let draft = loaded.draft.as_ref().context("DSpark is not bound")?;
+    let model = loaded.session.decode_model()?;
+    let mut receipt = Receipt::default();
+    let k = draft.block_size().min(5);
+    let mut inputs = [0; 6];
+    loop {
+        check_client(events)?;
+        let remaining = decode.max_tokens - decode.generated.len();
+        let available = model.cache().plan().context() - model.cache().position();
+        ensure!(
+            remaining > 0 && available > 0,
+            "DSpark decode exceeded its token budget"
+        );
+        let depth = if available >= k {
+            k.min(remaining - 1).min(available - 1)
+        } else {
+            0
+        };
+        inputs[0] = token;
+        if depth > 0 {
+            let start = Instant::now();
+            let block = supervised_gpu_call(supervisor, "deepseek41_draft", || {
+                draft.propose(model, token)
+            })?;
+            let ids = block.ids.as_logical_slice::<i32>()?;
+            ensure!(
+                ids.len() == k + 1 && ids[0] == token as i32,
+                "DSpark proposal block changed"
+            );
+            for (dst, &id) in inputs[1..=depth].iter_mut().zip(&ids[1..]) {
+                *dst = id.try_into()?;
+            }
+            receipt.proposed += depth;
+            receipt.draft += start.elapsed();
+        }
+        check_client(events)?;
+        let verified = supervised_gpu_call(supervisor, "deepseek41_verify", || {
+            cycle(model, draft, &inputs[..=depth], &mut receipt, |row| {
+                check_client(events)?;
+                // Stage stream bytes in Output.raw until the target, compressed
+                // pools and all three draft windows agree on the new cursor.
+                decode.draw(params, None, &loaded.tokenizer, &loaded.eos_token_ids, row)
+            })
+        })?;
+        if depth > 0 {
+            receipt.histogram[verified.accepted] += 1;
+            receipt.accepted += verified.accepted;
+        }
+        decode.output.publish(events)?;
+        let Some(next) = verified.next else { break };
+        token = next;
+    }
+    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, proposed = receipt.proposed,
+        accepted = receipt.accepted, histogram = ?receipt.histogram, delivered = decode.generated.len(),
+        draft_us = receipt.draft.as_micros() as u64, verify_us = receipt.verify.as_micros() as u64,
+        commit_us = receipt.commit.as_micros() as u64, rollback_us = receipt.rollback.as_micros() as u64,
+        "Flash-1017 DSpark target-draw matching");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Metal and converted B3 DSpark fixture"]
+fn converted_dspark_transactions() -> Result<()> {
+    use crate::inference::models::deepseek4::flash1017::draft_tests::fixture;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("HF2Q_D2_REPLAY").context("set HF2Q_D2_REPLAY")?);
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, weights, tokens) = fixture(&root, true)?;
+    let draft = Draft::new(&model, weights)?;
+    let image = |model: &mut Flash1017| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        model.cache().write_image(&mut bytes)?;
+        Ok(bytes)
+    };
+    let empty = model.cache().snapshot()?;
+    let (_, taps) = model.forward_with_taps(&tokens[..3])?;
+    assert!(draft.propose(&mut model, tokens[3]).is_err());
+    draft.capture(&mut model, &taps, 0..3)?;
+    assert!(draft.capture(&mut model, &taps, 0..3).is_err());
+    let seed = image(&mut model)?;
+    let block = draft.propose(&mut model, tokens[3])?;
+    let ids = block.ids.as_logical_slice::<i32>()?;
+    let inputs = ids
+        .iter()
+        .map(|&id| u32::try_from(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs[0], tokens[3]);
+    assert_eq!(image(&mut model)?, seed);
+    let anchor = model.cache().snapshot()?;
+    let mut receipt = Receipt::default();
+    // Start inside a ratio-two group. Force rejection at every legal offset,
+    // including a bonus. Compare the complete surviving cache to serial.
+    for accepted in 0..inputs.len() {
+        let mut row = 0;
+        let result = cycle(&mut model, &draft, &inputs, &mut receipt, |_| {
+            let proposed = inputs.get(row + 1).copied().unwrap_or(0);
+            let target = if row < accepted {
+                proposed
+            } else {
+                (proposed + 1) % 64
+            };
+            row += 1;
+            Ok((target, false))
+        })?;
+        assert_eq!(
+            (result.accepted, result.consumed, row),
+            (accepted, accepted + 1, accepted + 1)
+        );
+        let actual = image(&mut model)?;
+        model.cache().restore(&anchor)?;
+        for &id in &inputs[..=accepted] {
+            let (_, taps) = model.forward_with_taps(&[id])?;
+            draft.capture(&mut model, &taps, 0..1)?;
+        }
+        ensure!(
+            image(&mut model)? == actual,
+            "rollback differs from serial at {accepted}"
+        );
+        model.cache().restore(&anchor)?;
+    }
+    let mut calls = 0;
+    let err = cycle(&mut model, &draft, &inputs, &mut receipt, |_| {
+        calls += 1;
+        ensure!(calls == 1, "cancelled");
+        Ok((inputs[1], false))
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "cancelled");
+    assert_eq!(calls, 2);
+    ensure!(
+        image(&mut model)? == seed,
+        "cancellation retained speculative rows"
+    );
+    let greedy = |row: &[f32]| {
+        row.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+            .unwrap()
+            .0 as u32
+    };
+    let mut verified = Vec::new();
+    cycle(&mut model, &draft, &inputs, &mut receipt, |row| {
+        let id = greedy(row);
+        verified.push(id);
+        Ok((id, false))
+    })?;
+    let (mut control, _, _) = fixture(&root, false)?;
+    control.forward(&tokens[..3])?;
+    let mut next = inputs[0];
+    for expected in verified {
+        let logits = control.forward(&[next])?;
+        next = greedy(logits.as_logical_slice::<f32>()?);
+        assert_eq!(next, expected);
+    }
+    model.cache().restore(&empty)?;
+    for id in &tokens[..3] {
+        let (_, taps) = model.forward_with_taps(&[*id])?;
+        draft.capture(&mut model, &taps, 0..1)?;
+    }
+    ensure!(
+        image(&mut model)? == seed,
+        "serial and matrix draft capture differ"
+    );
+    let retry = draft.propose(&mut model, tokens[3])?;
+    assert_eq!(retry.ids.as_logical_slice::<i32>()?, ids);
+    Ok(())
+}

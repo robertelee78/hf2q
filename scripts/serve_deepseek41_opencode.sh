@@ -4,8 +4,8 @@
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
 # Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
-# DSPARK is inspection-only. An explicit MMPROJ requests vision and is refused;
-# companions declared by a split generation are validated, never activated.
+# HF2Q_DEEPSEEK41_SPECULATION=dspark with MAX_SLOTS=1 activates only the
+# selected generation's drafter. DSPARK alone requests header inspection.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -136,7 +136,8 @@ fi
 if [[ $CHECK_ONLY == 1 ]]; then
     exit 0
 fi
-[[ -z ${DSPARK:-} ]] || fail 3 'capability_unsupported: DSpark execution is unavailable; use CHECK_ONLY=1 for inspection'
+[[ -z ${DSPARK:-} || ${HF2Q_DEEPSEEK41_SPECULATION-off} == dspark ]] ||
+    fail 3 'DSPARK alone is inspection-only; set HF2Q_DEEPSEEK41_SPECULATION=dspark and MAX_SLOTS=1 to serve'
 
 # The serving factory checks actual Metal headroom before mapping weights.
 if [[ -n ${LOG_FILTER:-} ]]; then

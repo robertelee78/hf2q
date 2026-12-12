@@ -11,7 +11,7 @@ pub mod storage;
 use std::sync::{Arc, Weak};
 
 use anyhow::{ensure, Context, Result};
-use mlx_native::MlxDevice;
+use mlx_native::{MlxBuffer, MlxDevice};
 
 use super::Deepseek4Config;
 use crate::inference::models::deepseek4::{
@@ -138,6 +138,30 @@ impl Cache {
 
     pub fn progress(&self) -> Progress {
         self.progress
+    }
+
+    pub(crate) fn draft_views(&self) -> Result<[MlxBuffer; 3]> {
+        ensure!(!self.poisoned, "cannot access a poisoned draft window");
+        let view = |stage| -> Result<MlxBuffer> {
+            Ok(self
+                .storage
+                .draft_window(stage)?
+                .slice_view(0, 128 * 512)
+                .with_shape(vec![1, 128, 512])?)
+        };
+        Ok([view(0)?, view(1)?, view(2)?])
+    }
+
+    pub(crate) fn publish_draft(&mut self, end: usize) -> Result<()> {
+        ensure!(
+            !self.poisoned
+                && self.identity.has_draft()
+                && end == self.position()
+                && end >= self.progress.draft,
+            "invalid Flash-1017 draft publication"
+        );
+        self.progress.draft = end;
+        Ok(())
     }
 
     pub fn mapped_history(&self) -> &[i32] {

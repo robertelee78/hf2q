@@ -28,10 +28,14 @@ fn token_map() -> TokenMapIdentity {
     }
 }
 
-#[test]
-#[ignore = "requires Metal and scripts/adr066_replay/dspark.py prepare; run compare on the resulting traces"]
-fn converted_dspark_forward() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("HF2Q_D2_REPLAY").context("set HF2Q_D2_REPLAY")?);
+pub(crate) fn fixture(
+    root: &std::path::Path,
+    bound: bool,
+) -> Result<(
+    Flash1017,
+    Arc<super::super::dspark::DsparkWeights>,
+    [u32; 8],
+)> {
     let target = root.join("model.hf2q.json");
     let bundle = resolve_split_bundle(&target)?.context("missing B3 publication")?;
     let [companion] = bundle.manifest().companions.as_slice() else {
@@ -39,7 +43,6 @@ fn converted_dspark_forward() -> Result<()> {
     };
     let path = bundle.generation_dir().join(&companion.file.name);
     let tokens: [u32; 8] = serde_json::from_slice(&fs::read(root.join("tokens.json"))?)?;
-    let _gpu = crate::inference::hf2q_gpu_test_lock();
     let ctx = GpuContext::new()?;
     let weights = Arc::new(load_converted_b3(
         &target,
@@ -65,9 +68,29 @@ fn converted_dspark_forward() -> Result<()> {
         attention: AttentionPrecision::Bf16,
         flash_attention: false,
         output_head: OutputHead::AsLoaded,
-        draft: DraftPolicy::Disabled,
+        draft: if bound {
+            DraftPolicy::Dspark {
+                artifact_sha256: hex::decode(&companion.file.sha256)?
+                    .try_into()
+                    .expect("SHA-256"),
+                exact_rows: true,
+                adaptive: false,
+                depth: 2,
+            }
+        } else {
+            DraftPolicy::Disabled
+        },
     };
-    let mut model = Flash1017::load(gguf, ctx, identity, 16, tokens.len())?;
+    let model = Flash1017::load(gguf, ctx, identity, 16, tokens.len())?;
+    Ok((model, weights, tokens))
+}
+
+#[test]
+#[ignore = "requires Metal and scripts/adr066_replay/dspark.py prepare; run compare on the resulting traces"]
+fn converted_dspark_forward() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("HF2Q_D2_REPLAY").context("set HF2Q_D2_REPLAY")?);
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, weights, tokens) = fixture(&root, false)?;
     let empty = model.cache().snapshot()?;
     for (name, plan) in [
         ("serial", &[1usize; 8][..]),

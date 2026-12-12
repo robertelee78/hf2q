@@ -15,7 +15,7 @@ use mlx_native::{gguf::GgufFile, MlxBuffer};
 
 use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
-use crate::inference::models::deepseek4::flash1017::Flash1017;
+use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017};
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
 // At most Assistant + thinking delimiter + action, plus one plain BPE
@@ -164,6 +164,48 @@ impl PrefixSession {
         })
     }
 
+    pub(crate) fn load_dspark(
+        gguf: GgufFile,
+        companion: &GgufFile,
+        ctx: GpuContext,
+        context: usize,
+        max_rows: usize,
+        text_digest: &str,
+        draft_digest: &str,
+    ) -> Result<(Self, Draft)> {
+        let mut identity = disk::identity(&gguf, true)?;
+        ensure!(
+            hex::encode(identity.model_sha256) == text_digest,
+            "DSpark target identity mismatch"
+        );
+        let mut artifact_sha256 = [0; 32];
+        hex::decode_to_slice(draft_digest, &mut artifact_sha256)?;
+        identity.draft = super::identity::DraftPolicy::Dspark {
+            artifact_sha256,
+            exact_rows: true,
+            adaptive: false,
+            depth: 5,
+        };
+        let (model, draft) =
+            Flash1017::load_dspark(gguf, companion, ctx, identity, context, max_rows)?;
+        Ok((
+            Self {
+                model,
+                max_rows,
+                turn: None,
+            },
+            draft,
+        ))
+    }
+
+    pub(crate) fn decode_model(&mut self) -> Result<&mut Flash1017> {
+        ensure!(
+            self.turn.is_some(),
+            "Flash-1017 decode without a committed prompt"
+        );
+        Ok(&mut self.model)
+    }
+
     /// Supply E1's complete rendered text IDs and the options used to encode
     /// them. An optional private on-disk prompt checkpoint is a cold-start
     /// candidate, never authority to override a change of controls in a slot.
@@ -252,11 +294,7 @@ impl PrefixSession {
     /// Advance only with a committed output token. G3 publishes its ledger
     /// after the GPU completes, never on a rejected or failed write.
     pub fn commit_token(&mut self, token: u32) -> Result<MlxBuffer> {
-        ensure!(
-            self.turn.is_some(),
-            "Flash-1017 decode without a committed prompt"
-        );
-        self.model.forward(&[token])
+        self.decode_model()?.forward(&[token])
     }
 
     /// Atomically replace this conversation's checkpoint in a private cache

@@ -1693,6 +1693,20 @@ Acceptance:
 - After a prefix-cache hit, the drafter's acceptance rate matches a cold run on the same prompt within the B6 envelope.
 - Block size clamped to 5.
 
+Single-slot transaction: use the pending target token as the seed. Read the
+three confirmed hidden-state windows without advancing them. Verify the seed
+and up to five greedy proposals together. Draw in target order with the same
+request-local sampler, masks, penalties and forced transitions as ordinary
+decode; the drafter consumes no target randomness. Stop at the first mismatch
+or terminal decision, or draw one bonus on full acceptance. The mismatch or
+bonus is the next seed unless terminal. Commit only the inputs that produced
+reachable decisions, not the last prediction. Restore overwriteable state and
+replay that input prefix on partial acceptance. Publish streamed bytes only
+after all retained target and draft rows commit. Cancellation before commit
+restores the block checkpoint; fatal Metal failures retire the worker. Fingerprint
+the exact draft digest, depth and row policy. Prompt and recovery anchors
+include all three draft windows. This diagnostic is not a performance default.
+
 Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.

@@ -37,7 +37,14 @@ use crate::inference::{
 const PROFILE: &str = Deepseek41Profile::Lossless.name();
 const PROFILE_KEY: &str = "hf2q.quantization.profile";
 
-pub(super) struct Prepared {
+pub(super) struct Companion {
+    pub header: GgufFile,
+    pub digest: String,
+    bytes: u64,
+}
+
+pub(crate) struct Prepared {
+    pub(super) draft: Option<Companion>,
     pub cfg: Deepseek4Config,
     pub context: u32,
     pub cache_bytes: u64,
@@ -49,6 +56,61 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    /// The host report and the actual Metal reservation use the same plan.
+    /// The target head and embedding are shared. The drafter retains its own
+    /// weights, three BF16 windows, hidden taps and an overwrite checkpoint.
+    pub(crate) fn plan_draft(&self, plan: &mut super::ResourcePlan) -> Result<()> {
+        let Some(draft) = &self.draft else {
+            return Ok(());
+        };
+        ensure!(plan.envelope.slots == 1, "DSpark requires --max-slots 1");
+        let kv = plan
+            .shared_kv
+            .as_mut()
+            .context("missing DSpark target cache plan")?;
+        let rings = self
+            .cache_bytes
+            .checked_sub(kv.resident_bytes_per_slot)
+            .context("DSpark cache smaller than target")?;
+        ensure!(
+            rings == 3 * 128 * 512 * 2,
+            "unexpected DSpark window layout"
+        );
+        kv.window_bytes += rings;
+        kv.resident_bytes_per_slot = self.cache_bytes;
+        plan.planned_kv_bytes = self.cache_bytes;
+        plan.resident_body_bytes = plan
+            .resident_body_bytes
+            .checked_add(draft.bytes)
+            .context("DSpark weight size overflow")?;
+        let rows = plan.envelope.prefill_rows.min(u64::from(self.context));
+        let taps = rows * (3 * u64::from(self.cfg.hidden_size) + 4) * 4;
+        let snapshot = kv.window_bytes + kv.compressor_state_bytes;
+        let scratch = plan
+            .prefill_scratch_bytes
+            .as_mut()
+            .context("missing DSpark target scratch plan")?;
+        *scratch = scratch
+            .checked_add(taps + snapshot + 2 * rings)
+            .context("DSpark scratch overflow")?;
+        Ok(())
+    }
+
+    pub(crate) fn check_draft_path(&self, path: &Path) -> Result<()> {
+        if self.draft.is_some() {
+            ensure!(
+                path.canonicalize()?
+                    == self
+                        .bundle
+                        .generation_dir()
+                        .join("dspark.gguf")
+                        .canonicalize()?,
+                "DSpark must use the selected generation's companion"
+            );
+        }
+        Ok(())
+    }
+
     /// `info` validates directory, generation, role and declared bindings.
     /// Activation also verifies the actual companion bytes on the same FDs.
     pub fn verify_companions(&mut self) -> Result<()> {
@@ -80,10 +142,23 @@ pub(super) fn inspect(gguf: &GgufFile, path: &Path, context: Option<u32>) -> Res
         cfg.sliding_window, cfg.max_position_embeddings
     );
     validate_geometry(&cfg)?;
-    let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, false)?.bytes())?;
+    let speculate = match std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").as_deref() {
+        None => false,
+        Some(value) if value == "off" => false,
+        Some(value) if value == "dspark" => true,
+        _ => bail!("HF2Q_DEEPSEEK41_SPECULATION must be off or dspark"),
+    };
+    let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
     let resident_weight_bytes = validate_weights(gguf, &cfg)?;
     let bundle = selected_bundle(gguf, path, &cfg)?;
-    let companions = inspect_companions(gguf, &bundle)?;
+    let (companions, draft) = inspect_companions(gguf, &bundle, speculate)?;
+    ensure!(
+        !speculate || draft.is_some(),
+        "DSpark requires a bound lossless companion"
+    );
+    let resident_weight_bytes = resident_weight_bytes
+        .checked_add(draft.as_ref().map_or(0, |d| d.bytes))
+        .context("DSpark resident weights overflow")?;
     let tokenizer = build_tokenizer_from_gguf(gguf).context("embedded DeepSeek-V4.1 tokenizer")?;
     let controls = tokenizer.get_added_vocabulary().get_vocab();
     for atom in [
@@ -110,6 +185,7 @@ pub(super) fn inspect(gguf: &GgufFile, path: &Path, context: Option<u32>) -> Res
         eos,
         bundle,
         companions,
+        draft,
     })
 }
 
@@ -238,7 +314,12 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
     Ok(bundle)
 }
 
-fn inspect_companions(text: &GgufFile, bundle: &ResolvedSplitBundle) -> Result<Vec<StableRegularFile>> {
+fn inspect_companions(
+    text: &GgufFile,
+    bundle: &ResolvedSplitBundle,
+    speculate: bool,
+) -> Result<(Vec<StableRegularFile>, Option<Companion>)> {
+    let mut draft = None;
     let manifest = bundle.manifest();
     let has_projector = bundle.projector_path().is_some();
     let has_drafter = manifest.companions.iter().any(|c| c.role == SplitCompanionRole::DsparkDrafter);
@@ -296,9 +377,16 @@ fn inspect_companions(text: &GgufFile, bundle: &ResolvedSplitBundle) -> Result<V
                         && header.metadata_string(PROFILE_KEY) == Some("dspark-bf16-mxfp4-lossless"),
                     "expected the lossless DeepSeek-V4.1 DSpark companion"
                 );
+                if speculate {
+                    draft = Some(Companion {
+                        header,
+                        digest: companion.file.sha256.clone(),
+                        bytes: companion.file.bytes,
+                    });
+                }
             }
         }
         files.push(file);
     }
-    Ok(files)
+    Ok((files, draft))
 }

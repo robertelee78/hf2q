@@ -96,6 +96,17 @@ impl Output {
         }
     }
 
+    /// Only route a verified block once its surviving cache writes have committed.
+    pub(super) fn publish(&mut self, events: Option<&mpsc::Sender<GenerationEvent>>) -> Result<()> {
+        if let Some((tx, router)) = events.zip(self.stream.as_mut()) {
+            if !self.raw.is_empty() {
+                router.push(&self.raw, &self.raw, &mut None, self.registration, tx)?;
+                self.raw.clear();
+            }
+        }
+        Ok(())
+    }
+
     fn emit(&mut self, text: &str, events: Option<&mpsc::Sender<GenerationEvent>>) -> Result<()> {
         if !text.is_empty() {
             if let Some((tx, router)) = events.zip(self.stream.as_mut()) {

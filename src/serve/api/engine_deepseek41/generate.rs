@@ -2,6 +2,7 @@
 //! E8 owns every sampling and grammar transition, including forced closes.
 
 mod output;
+mod spec;
 
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
@@ -53,10 +54,19 @@ impl Deepseek41LoadedModel {
     ) -> Result<Prefill> {
         // Bound each GPU transaction, not the sum of all prompt chunks. E5
         // revokes the old turn before writing and publishes only a full prompt.
-        self.session.prefill_with(prompt, options, None, |model, chunk| {
-            check_client(events)?;
-            supervised_gpu_call(supervisor, "deepseek41_prefill", || model.forward(chunk))
-        })
+        self.session
+            .prefill_with(prompt, options, None, |model, chunk| {
+                check_client(events)?;
+                supervised_gpu_call(supervisor, "deepseek41_prefill", || {
+                    if let Some(draft) = &self.draft {
+                        let (logits, taps) = model.forward_with_taps(chunk)?;
+                        draft.capture(model, &taps, 0..chunk.len())?;
+                        Ok(logits)
+                    } else {
+                        model.forward(chunk)
+                    }
+                })
+            })
     }
 
     pub(in crate::serve::api) fn warmup(&mut self, supervisor: &EngineSupervisor) -> Result<()> {
@@ -76,7 +86,14 @@ impl Deepseek41LoadedModel {
         .context("warm DeepSeek-V4.1 matrix prefill and output head")?;
         if rows < context {
             supervised_gpu_call(supervisor, "deepseek41_warmup_decode", || {
-                self.session.commit_token(eos)
+                if let Some(draft) = &self.draft {
+                    let model = self.session.decode_model()?;
+                    let (logits, taps) = model.forward_with_taps(&[eos])?;
+                    draft.capture(model, &taps, 0..1)?;
+                    Ok(logits)
+                } else {
+                    self.session.commit_token(eos)
+                }
             })?;
         }
         // Neither a live suffix nor a recovery anchor from this synthetic
@@ -174,11 +191,22 @@ impl Decode {
         self.prefill.get_or_insert_with(|| (Instant::now(), cached_tokens));
         check_client(events)?;
         let row = next_row(&mut logits, vocab)?;
+        let (token, terminal) = self.draw(params, events, tokenizer, eos, row)?;
+        Ok((!terminal).then_some(token))
+    }
+
+    fn draw(
+        &mut self,
+        params: &SamplingParams,
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+        tokenizer: &Tokenizer,
+        eos: &[u32],
+        row: &mut [f32],
+    ) -> Result<(u32, bool)> {
         let (token, record) = self.sampler.sample(params, eos, row, &self.generated)?;
-        drop(logits);
         if eos.contains(&token) {
             self.finish_reason = "stop";
-            return Ok(None);
+            return Ok((token, true));
         }
         self.generated.push(token);
         if let (Some(records), Some(record)) = (&mut self.logprobs, record) {
@@ -194,9 +222,9 @@ impl Decode {
             // A full slot can still return its last prediction without
             // attempting an out-of-bounds cache write.
             check_client(events)?;
-            return Ok(Some(token));
+            return Ok((token, false));
         }
-        Ok(None)
+        Ok((token, true))
     }
 
     pub(in crate::serve::api) fn finish(
@@ -289,6 +317,18 @@ fn generate(
         logits,
         cached_tokens,
     )? {
+        if loaded.draft.is_some() {
+            spec::run(
+                loaded,
+                &mut decode,
+                params,
+                events,
+                supervisor,
+                token,
+                cached_tokens,
+            )?;
+            break;
+        }
         logits = supervised_gpu_call(supervisor, "deepseek41_decode", || {
             loaded.session.commit_token(token)
         })?;
