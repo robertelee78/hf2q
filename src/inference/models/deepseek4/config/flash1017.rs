@@ -138,4 +138,4 @@ impl Flash1017Config {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

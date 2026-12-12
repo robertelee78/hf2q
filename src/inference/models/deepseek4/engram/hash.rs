@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
+use sha2::{Digest, Sha256};
 
 const MAX_NGRAM_SIZE: usize = 4;
 const MAX_HEADS_PER_NGRAM: usize = 8;
@@ -24,6 +25,7 @@ struct HashMetadata {
     head_vocab_sizes: Vec<u64>,
     token_map: Vec<i32>,
     pad_id: u64,
+    layout_fingerprint: [u8; 32],
 }
 
 /// Immutable hash geometry and compressed-token map read from the actual GGUF.
@@ -164,6 +166,34 @@ impl EngramHashConfig {
                 bail!("Engram: multiplier {index} must be positive, odd, and int64-product safe");
             }
         }
+        // Compute this once per immutable map, not once per prefix lookup.
+        // Counts below determine every vector length (one multiplier per
+        // layer/shift and one offset and size per output column).
+        let mut hash = Sha256::new();
+        hash.update(b"hf2q\0deepseek41\0engram-layout\0v1\0");
+        for word in [
+            layers.len() as u64,
+            ngram_size as u64,
+            heads_per_ngram as u64,
+            total_table_rows,
+            pad_id,
+            token_map.len() as u64,
+        ] {
+            hash.update(word.to_le_bytes());
+        }
+        for layer in &layers {
+            hash.update(layer.to_le_bytes());
+        }
+        for word in multipliers.iter().chain(&head_offsets).chain(&head_vocab_sizes) {
+            hash.update(word.to_le_bytes());
+        }
+        if cfg!(target_endian = "little") {
+            hash.update(bytemuck::cast_slice::<i32, u8>(&token_map));
+        } else {
+            for id in &token_map {
+                hash.update(id.to_le_bytes());
+            }
+        }
         Ok(Self {
             metadata: Arc::new(HashMetadata {
                 layers,
@@ -177,8 +207,14 @@ impl EngramHashConfig {
                 head_vocab_sizes,
                 token_map,
                 pad_id,
+                layout_fingerprint: hash.finalize().into(),
             }),
         })
+    }
+
+    /// Hash geometry and mapped IDs, independent of the table payload.
+    pub(in crate::inference::models::deepseek4) fn layout_fingerprint(&self) -> [u8; 32] {
+        self.metadata.layout_fingerprint
     }
 
     pub fn layers(&self) -> &[u32] {
@@ -237,6 +273,31 @@ impl EngramHashConfig {
             history: [DEAD; MAX_NGRAM_SIZE - 1],
             history_len: 0,
         }
+    }
+
+    /// Restore a validated prefix ledger. Unlike `hash_chunk`'s token mask,
+    /// `true` marks an image. Only the bounded lookback is read and checked;
+    /// full ledger validation belongs to the caller at ingestion.
+    pub fn restore_sequence(
+        &self,
+        tokens: &[u32],
+        image_mask: &[bool],
+    ) -> Result<EngramHashState> {
+        if tokens.len() != image_mask.len() {
+            bail!("Engram: image mask length does not match input IDs");
+        }
+        let mut state = self.new_sequence();
+        state.next_position = u64::try_from(tokens.len())?;
+        state.history_len = tokens.len().min(self.ngram_size() - 1);
+        for offset in 0..state.history_len {
+            let index = tokens.len() - 1 - offset;
+            let token = tokens[index];
+            let mapped = self.metadata.token_map.get(token as usize).ok_or_else(|| {
+                anyhow!("Engram: input token {index} ({token}) is outside token_map")
+            })?;
+            state.history[offset] = if image_mask[index] { DEAD } else { *mapped };
+        }
+        Ok(state)
     }
 
     /// Append a contiguous chunk into caller-owned global fused-table row IDs.
@@ -338,6 +399,11 @@ impl EngramHashConfig {
 impl EngramHashState {
     pub fn next_position(&self) -> u64 {
         self.next_position
+    }
+
+    /// Compressed lookback, newest first, retaining image barriers as -1.
+    pub fn mapped_history(&self) -> &[i32] {
+        &self.history[..self.history_len]
     }
 }
 

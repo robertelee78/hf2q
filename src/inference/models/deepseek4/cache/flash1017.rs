@@ -1,0 +1,256 @@
+//! V4.1 owns compressed state by producer, not by consumer layer. A rollback
+//! copies only overwrite-backed sections. Later append-only rows stay hidden
+//! behind the restored cursor, including a just-completed ratio-two group.
+
+pub mod arena;
+pub mod identity;
+mod image;
+pub mod storage;
+
+use std::sync::{Arc, Weak};
+
+use anyhow::{ensure, Context, Result};
+use mlx_native::MlxDevice;
+
+use super::Deepseek4Config;
+use crate::inference::models::deepseek4::{
+    engram::hash::{EngramHashConfig, EngramHashState},
+    Deepseek4Variant,
+};
+use identity::CacheIdentity;
+use storage::{Plan, Storage};
+
+/// The decoder can trail committed global rows only under the CED contract.
+/// A draft window advances from target inputs, not from speculative guesses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    pub decoder: usize,
+    pub draft: usize,
+}
+
+impl Progress {
+    fn validate(self, position: usize, identity: &CacheIdentity) -> Result<()> {
+        ensure!(
+            self.decoder <= position && (identity.is_approximate() || self.decoder == position),
+            "invalid V4.1 decoder cursor"
+        );
+        ensure!(
+            self.draft <= position && (identity.has_draft() || self.draft == 0),
+            "invalid V4.1 draft cursor"
+        );
+        Ok(())
+    }
+}
+
+pub struct Cache {
+    storage: Storage,
+    identity: CacheIdentity,
+    fingerprint: [u8; 32],
+    config: Arc<Deepseek4Config>,
+    tokens: Vec<u32>,
+    images: Vec<bool>,
+    history: EngramHashState,
+    progress: Progress,
+    poisoned: bool,
+    // A rewind revokes descendants even if a new branch reaches the same
+    // position. A matching model fingerprint alone cannot prove ancestry.
+    anchors: Vec<Weak<()>>,
+}
+
+pub struct Snapshot {
+    key: Arc<()>,
+    overwrite: Vec<u8>,
+    history: EngramHashState,
+    progress: Progress,
+    position: usize,
+}
+
+fn hash_config(config: &Deepseek4Config) -> Result<&EngramHashConfig> {
+    match &config.variant {
+        Deepseek4Variant::V41Flash1017(extra) => Ok(&extra.engram),
+        Deepseek4Variant::V4Flash0731 => anyhow::bail!("0731 requires its own cache"),
+    }
+}
+
+impl Cache {
+    pub fn allocate(
+        device: &MlxDevice,
+        config: Arc<Deepseek4Config>,
+        context: usize,
+        identity: CacheIdentity,
+    ) -> Result<Self> {
+        let fingerprint = identity.fingerprint(&config)?;
+        let history = hash_config(&config)?.new_sequence();
+        let storage = Storage::allocate(device, &config, context, identity.has_draft())?;
+        Ok(Self {
+            storage,
+            identity,
+            fingerprint,
+            config,
+            history,
+            tokens: Vec::new(),
+            images: Vec::new(),
+            progress: Progress {
+                decoder: 0,
+                draft: 0,
+            },
+            poisoned: false,
+            anchors: Vec::new(),
+        })
+    }
+
+    pub fn plan(&self) -> &Plan {
+        self.storage.plan()
+    }
+
+    pub fn position(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
+    pub fn mapped_history(&self) -> &[i32] {
+        self.history.mapped_history()
+    }
+
+    pub fn matches_prefix(&self, fingerprint: &[u8; 32], tokens: &[u32], images: &[bool]) -> bool {
+        !self.poisoned
+            && fingerprint == &self.fingerprint
+            && tokens.len() == images.len()
+            && tokens.starts_with(&self.tokens)
+            && images.starts_with(&self.images)
+    }
+
+    /// Publish a contiguous group only after the caller has completed its
+    /// writes. A failed submission may have touched a window: the caller must
+    /// restore a prior snapshot or discard this cache, never reuse it as-is.
+    /// The mask is true for text, matching the native hash and gate APIs.
+    pub fn append(
+        &mut self,
+        tokens: &[u32],
+        text_mask: Option<&[bool]>,
+        progress: Progress,
+        hash_rows: &mut [u64],
+        write: impl FnOnce(&mut Storage, usize, &[u64]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!self.poisoned, "V4.1 cache requires rollback");
+        let start = self.position();
+        let end = start
+            .checked_add(tokens.len())
+            .context("V4.1 position overflow")?;
+        ensure!(
+            end > start && end <= self.plan().context(),
+            "invalid V4.1 append extent"
+        );
+        progress.validate(end, &self.identity)?;
+        ensure!(
+            progress.decoder >= self.progress.decoder && progress.draft >= self.progress.draft,
+            "V4.1 append regresses a cursor"
+        );
+        let mut history = self.history.clone();
+        hash_config(&self.config)?.hash_chunk(
+            &mut history,
+            start as u64,
+            tokens,
+            text_mask,
+            hash_rows,
+        )?;
+        self.tokens.try_reserve(tokens.len())?;
+        self.images.try_reserve(tokens.len())?;
+        self.poisoned = true;
+        write(&mut self.storage, start, hash_rows)?;
+        self.tokens.extend_from_slice(tokens);
+        match text_mask {
+            Some(mask) => self.images.extend(mask.iter().map(|text| !text)),
+            None => self.images.resize(end, false),
+        }
+        self.history = history;
+        self.progress = progress;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        ensure!(!self.poisoned, "cannot snapshot a poisoned V4.1 cache");
+        let position = self.position();
+        let mut total = 0usize;
+        self.plan().sections(position, false, |_, size| {
+            total = total.checked_add(size).context("snapshot overflow")?;
+            Ok(())
+        })?;
+        let mut overwrite = Vec::new();
+        overwrite.try_reserve_exact(total)?;
+        self.storage.sections(position, false, |_, data| {
+            overwrite.extend_from_slice(data);
+            Ok(())
+        })?;
+        let key = Arc::new(());
+        self.anchors.retain(|anchor| anchor.strong_count() > 0);
+        self.anchors.push(Arc::downgrade(&key));
+        Ok(Snapshot {
+            key,
+            overwrite,
+            position,
+            history: self.history.clone(),
+            progress: self.progress,
+        })
+    }
+
+    pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
+        let key = Arc::downgrade(&anchor.key);
+        let index = self
+            .anchors
+            .iter()
+            .position(|w| w.ptr_eq(&key))
+            .context("foreign or superseded V4.1 snapshot")?;
+        self.poisoned = true;
+        let mut bytes = anchor.overwrite.as_slice();
+        self.storage
+            .sections_mut(anchor.position, false, |_, dst| {
+                let (src, tail) = bytes.split_at(dst.len());
+                dst.copy_from_slice(src);
+                bytes = tail;
+                Ok(())
+            })?;
+        self.tokens.truncate(anchor.position);
+        self.images.truncate(anchor.position);
+        self.history = anchor.history.clone();
+        self.progress = anchor.progress;
+        self.anchors.truncate(index + 1);
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Transactional growth: preserve live anchors and replace the backing
+    /// only after every visible section has migrated successfully.
+    pub fn grow(&mut self, device: &MlxDevice, context: usize) -> Result<()> {
+        ensure!(
+            !self.poisoned && context >= self.plan().context(),
+            "invalid V4.1 growth"
+        );
+        if context == self.plan().context() {
+            return Ok(());
+        }
+        let draft = self.identity.has_draft();
+        let target = Plan::new(&self.config, context, draft)?;
+        let position = self.position();
+        ensure!(
+            self.plan().prefix_compatible(&target, position),
+            "incompatible cache plans"
+        );
+        let mut storage = Storage::allocate(device, &self.config, context, draft)?;
+        storage.sections_mut(position, true, |kind, dst| {
+            dst.copy_from_slice(self.storage.section(kind, position)?);
+            Ok(())
+        })?;
+        self.storage = storage;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+use crate::inference::models::deepseek4::config::cache_config as test_config;
+#[cfg(test)]
+mod tests;

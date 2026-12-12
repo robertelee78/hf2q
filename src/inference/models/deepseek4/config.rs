@@ -8,6 +8,8 @@ use super::{ARCH_DEEPSEEK4, ARCH_DEEPSEEK41};
 
 mod flash1017;
 pub use flash1017::Flash1017Config;
+#[cfg(test)]
+pub(crate) use flash1017::tests::cache_config;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Deepseek4Variant {
