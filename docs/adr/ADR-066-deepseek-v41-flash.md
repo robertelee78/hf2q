@@ -2335,8 +2335,12 @@ The owner requested execution-ready tasks after mission-aligned Opus review on 2
 Execution targets the latest unpruned model, full-quality-first ordering and matching the working mlx-serve Lossless baseline. No approval here claims an implementation gate passed or permits weakening a quality/performance threshold.
 
 For the experimental text path, `scripts/serve_deepseek41_opencode.sh`
-selects one serial slot and the lossless split verifier. Static inspection
-does not grant live memory admission. DSpark forward parity is separate
+selects the lossless split verifier and four full-context slots by default.
+One to four slots share a layer-major GPU transaction; each keeps its own
+attention arena, Engram history, prefix anchors and output state. Solo and
+joint rows retain identical projection shapes. Use `--scheduler fifo-serial`
+for the one-slot serial fallback. Static inspection does not grant live
+memory admission. DSpark forward parity is separate
 from permission to speculate: `scripts/adr066_replay/dspark.py` measures
 the converted target and drafter against B3 with the frozen B6 limits.
 It does not qualify rollback, acceptance rates or served performance.

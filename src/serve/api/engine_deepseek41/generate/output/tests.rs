@@ -10,14 +10,14 @@ fn split_stop_never_publishes_the_marker_or_the_rest_of_the_piece() -> Result<()
     let (tx, mut rx) = mpsc::channel(8);
     let mut stream = Output::new(&params, None, Some(&tx), Instant::now());
     let mut unary = Output::new(&params, None, None, Instant::now());
-    for output in [&mut stream, &mut unary] {
-        assert!(!output.push("before界E")?);
-        assert!(!output.push("x界")?);
-        assert!(output.push("ENDafter")?);
+    for (output, events) in [(&mut stream, Some(&tx)), (&mut unary, None)] {
+        assert!(!output.push("before界E", &params.stop_strings, events)?);
+        assert!(!output.push("x界", &params.stop_strings, events)?);
+        assert!(output.push("ENDafter", &params.stop_strings, events)?);
     }
-    let answer = unary.finish("stop")?;
+    let answer = unary.finish("stop", None)?;
     assert_eq!(answer.text, "before界Ex");
-    stream.finish("stop")?;
+    stream.finish("stop", Some(&tx))?;
     let mut text = String::new();
     while let Ok(event) = rx.try_recv() {
         match event {
@@ -47,14 +47,14 @@ fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
         "<｜DSML｜ parameter name=\"path\" string=\"true\">src/lib.rs",
         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     ] {
-        assert!(!stream.push(fragment)?);
-        assert!(!unary.push(fragment)?);
+        assert!(!stream.push(fragment, &params.stop_strings, Some(&tx))?);
+        assert!(!unary.push(fragment, &params.stop_strings, None)?);
     }
-    let answer = unary.finish("tool_calls")?;
+    let answer = unary.finish("tool_calls", None)?;
     assert_eq!(answer.reasoning_text.as_deref(), Some("inspect"));
     assert_eq!(answer.reasoning_tokens, Some(1));
     assert!(answer.text.starts_with(CALLS_START));
-    let streamed = stream.finish("tool_calls")?;
+    let streamed = stream.finish("tool_calls", Some(&tx))?;
     assert_eq!(streamed.finish_reason, "tool_calls");
     assert_eq!(streamed.reasoning_tokens, answer.reasoning_tokens);
     assert!(streamed.first_visible.is_some());
@@ -86,9 +86,9 @@ fn length_cut_withholds_unfinished_spaced_tools_but_releases_non_stop_text() -> 
     for suffix in ["<｜DSML｜ ca", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n"] {
         let (tx, mut rx) = mpsc::channel(8);
         let mut output = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
-        output.push("answer")?;
-        output.push(suffix)?;
-        assert_eq!(output.finish("length")?.finish_reason, "length");
+        output.push("answer", &params.stop_strings, Some(&tx))?;
+        output.push(suffix, &params.stop_strings, Some(&tx))?;
+        assert_eq!(output.finish("length", Some(&tx))?.finish_reason, "length");
         let mut text = String::new();
         while let Ok(event) = rx.try_recv() {
             match event {
@@ -99,15 +99,15 @@ fn length_cut_withholds_unfinished_spaced_tools_but_releases_non_stop_text() -> 
         assert_eq!(text, "answer");
     }
     let mut output = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
-    output.push("if i <")?;
-    assert_eq!(output.finish("length")?.text, "if i <");
+    output.push("if i <", &params.stop_strings, None)?;
+    assert_eq!(output.finish("length", None)?.text, "if i <");
     let params = SamplingParams {
         stop_strings: vec!["<end>".into()],
         ..Default::default()
     };
     let mut output = Output::new(&params, None, None, Instant::now());
-    output.push("literal <en")?;
-    assert_eq!(output.finish("length")?.text, "literal <en");
+    output.push("literal <en", &params.stop_strings, None)?;
+    assert_eq!(output.finish("length", None)?.text, "literal <en");
     Ok(())
 }
 
@@ -118,9 +118,9 @@ fn flushing_incomplete_utf8_does_not_charge_another_reasoning_token() -> Result<
         ..Default::default()
     };
     let mut output = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
-    output.push("")?;
-    output.push_text("\u{fffd}")?;
-    let answer = output.finish("length")?;
+    output.push("", &params.stop_strings, None)?;
+    output.push_text("\u{fffd}", &params.stop_strings, None)?;
+    let answer = output.finish("length", None)?;
     assert_eq!(answer.reasoning_text.as_deref(), Some("\u{fffd}"));
     assert_eq!(answer.reasoning_tokens, Some(1));
     Ok(())

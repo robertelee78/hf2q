@@ -407,8 +407,10 @@ DeepSeek-V4.1 source conversion (`deepseek_v41` → `deepseek41`) and
 experimental text serving both require this acknowledgment. The
 `scripts/serve_deepseek41_opencode.sh` launcher accepts a complete lossless
 split generation with its Engram shard. Use `CHECK_ONLY=1` for static
-inspection; loading also requires actual Metal capacity. Serving requires
-`--scheduler fifo-serial --max-slots 1` and uses in-memory prefix reuse.
+inspection; loading also requires actual Metal capacity. The default
+`--scheduler inflight-batched --max-slots 4` reserves the full cache for
+each configured slot (1–4) at load. Use `--scheduler fifo-serial --max-slots 1`
+for serial execution. Both routes support in-memory prefix reuse.
 Companion validation does not activate DSpark or vision. GLP, KV grafts,
 disk persistence and standalone generation remain unsupported. No path
 falls back to the 0731 graph.

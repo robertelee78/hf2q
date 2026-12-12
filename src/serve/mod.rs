@@ -4046,6 +4046,21 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
 
+/// Flash-1017 provisions one complete cache per lane. Keep a one-lane
+/// inflight scheduler distinct from an explicit serial fallback.
+fn deepseek41_slots(mode: api::engine::EngineMode) -> Result<u32> {
+    use api::engine::EngineMode;
+    let slots = match mode {
+        EngineMode::SerialFifo => return Ok(1),
+        EngineMode::SlotAware { max_slots } => max_slots,
+    };
+    anyhow::ensure!(
+        (1..=4).contains(&slots),
+        "capability_unsupported: deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4, got {slots}"
+    );
+    Ok(slots)
+}
+
 /// Load and spawn one engine on the route `selection` resolved.
 ///
 /// `reservation` is what the engine holds of the host's memory on that
@@ -4122,10 +4137,7 @@ fn load_and_spawn_on_route(
             .unwrap_or_default();
         api::engine::LoadedModel::validate_architecture_for_load(&arch, path)?;
         if arch == "deepseek41" {
-            anyhow::ensure!(
-                matches!(config.engine_mode, api::engine::EngineMode::SerialFifo),
-                "deepseek41 requires --scheduler fifo-serial --max-slots 1"
-            );
+            deepseek41_slots(config.engine_mode)?;
             anyhow::ensure!(
                 config.glp_reference.is_none() && config.glp_alpha.is_none() && config.kv_graft_path.is_none(),
                 "deepseek41 does not yet support GLP or KV grafts"
@@ -4662,10 +4674,7 @@ pub fn cmd_serve(
             args.glp.is_none() && args.glp_alpha.is_none() && args.kv_graft.is_none(),
             "deepseek41 does not yet support GLP or KV grafts"
         );
-        anyhow::ensure!(
-            matches!(engine_mode, api::engine::EngineMode::SerialFifo),
-            "deepseek41 requires --scheduler fifo-serial --max-slots 1"
-        );
+        deepseek41_slots(engine_mode)?;
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.

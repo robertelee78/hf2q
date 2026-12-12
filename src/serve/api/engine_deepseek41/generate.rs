@@ -1,4 +1,4 @@
-//! Serial Flash-1017 generation. E5 owns the slot and its exact token ledger;
+//! Serial and joint Flash-1017 generation. E5 owns each exact token ledger;
 //! E8 owns every sampling and grammar transition, including forced closes.
 
 mod output;
@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxBuffer;
+use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
 use super::Deepseek41LoadedModel;
@@ -16,9 +17,11 @@ use crate::inference::models::deepseek4::cache::flash1017::prefix::Prefill;
 use crate::serve::api::engine::{
     is_fatal_command_buffer_error, serial_stream_client_closed, slot_stream_stats,
     supervised_gpu_call, GenerationResult, SamplingParams, SerialStreamEnd, SerialStreamResult,
+    TokenLogprobRecord,
 };
 use crate::serve::api::engine_deepseek4::sampling::{
-    decode_token_limit, flash1017::Flash1017Sampler,
+    decode_token_limit,
+    flash1017::{Flash1017Sampler, Flash1017State},
 };
 use crate::serve::api::engine_supervisor::EngineSupervisor;
 use crate::serve::api::handlers::choice_logprobs;
@@ -97,6 +100,157 @@ fn next_row(logits: &mut MlxBuffer, vocab: usize) -> Result<&mut [f32]> {
         .context("empty DeepSeek-V4.1 logits matrix")
 }
 
+/// Per-request state, independent of the model's physical slot. The worker
+/// retains the same request inputs and lends them back for each transition.
+pub(in crate::serve::api) struct Decode {
+    sampler: Flash1017State,
+    output: Output,
+    decoder: TokenTextDecoder,
+    generated: Vec<u32>,
+    logprobs: Option<Vec<TokenLogprobRecord>>,
+    finish_reason: &'static str,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    started: Instant,
+    counters: Option<(u64, u64)>,
+    prefill: Option<(Instant, usize)>,
+}
+
+impl Decode {
+    pub(in crate::serve::api) fn new(
+        params: &SamplingParams,
+        registration: Option<&ModelRegistration>,
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+        prompt_tokens: usize,
+        context: usize,
+        eos: &[u32],
+    ) -> Result<Self> {
+        check_client(events)?;
+        ensure!(params.max_tokens > 0, "DeepSeek-V4.1 requires max_tokens > 0");
+        ensure!(
+            params.vision_fingerprint.is_none(),
+            "DeepSeek-V4.1 supports text only"
+        );
+        let registration = if params.v41_options.is_some() {
+            ensure!(
+                registration == Some(&DEEPSEEK41),
+                "DeepSeek-V4.1 chat requires its native registration"
+            );
+            Some(&DEEPSEEK41)
+        } else {
+            // Raw completions do not interpret literal markers as chat channels.
+            None
+        };
+        let started = Instant::now();
+        let counters = events.map(|_| (mlx_native::sync_count(), mlx_native::dispatch_count()));
+        let max_tokens = decode_token_limit(params.max_tokens, prompt_tokens, context);
+        Ok(Self {
+            sampler: Flash1017Sampler::new(params, eos)?.into_state(),
+            output: Output::new(params, registration, events, started),
+            decoder: TokenTextDecoder::default(),
+            generated: Vec::with_capacity(max_tokens),
+            logprobs: params.logprobs.then(|| Vec::with_capacity(max_tokens)),
+            finish_reason: "length",
+            prompt_tokens,
+            max_tokens,
+            started,
+            counters,
+            prefill: None,
+        })
+    }
+
+    /// Consume the prompt's final projection or one committed decode step.
+    /// Only a returned token needs another cache append and forward.
+    pub(in crate::serve::api) fn sample(
+        &mut self,
+        params: &SamplingParams,
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+        tokenizer: &Tokenizer,
+        eos: &[u32],
+        vocab: usize,
+        mut logits: MlxBuffer,
+        cached_tokens: usize,
+    ) -> Result<Option<u32>> {
+        self.prefill.get_or_insert_with(|| (Instant::now(), cached_tokens));
+        check_client(events)?;
+        let row = next_row(&mut logits, vocab)?;
+        let (token, record) = self.sampler.sample(params, eos, row, &self.generated)?;
+        drop(logits);
+        if eos.contains(&token) {
+            self.finish_reason = "stop";
+            return Ok(None);
+        }
+        self.generated.push(token);
+        if let (Some(records), Some(record)) = (&mut self.logprobs, record) {
+            records.push(record);
+        }
+        let fragment = self.decoder.push(tokenizer, token);
+        if self.output.push(&fragment, &params.stop_strings, events)? {
+            self.decoder.discard();
+            self.finish_reason = "stop";
+        } else if self.sampler.tool_complete(params) {
+            self.finish_reason = "tool_calls";
+        } else if self.generated.len() < self.max_tokens {
+            // A full slot can still return its last prediction without
+            // attempting an out-of-bounds cache write.
+            check_client(events)?;
+            return Ok(Some(token));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::serve::api) fn finish(
+        mut self,
+        params: &SamplingParams,
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+        tokenizer: &Tokenizer,
+    ) -> Result<GenerationResult> {
+        let (decode_started, cached_tokens) =
+            self.prefill.context("DeepSeek-V4.1 missing prompt logits")?;
+        let tail = self.decoder.finish();
+        if self.output.push_text(&tail, &params.stop_strings, events)? {
+            self.finish_reason = "stop";
+        }
+        self.sampler.finish(params, self.finish_reason)?;
+        let answer = self.output.finish(self.finish_reason, events)?;
+        let result = GenerationResult {
+            text: answer.text,
+            reasoning_text: answer.reasoning_text,
+            reasoning_tokens: answer.reasoning_tokens,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.generated.len(),
+            finish_reason: answer.finish_reason,
+            cached_tokens,
+            prefill_duration: decode_started.duration_since(self.started),
+            decode_duration: decode_started.elapsed(),
+            logprobs: self.logprobs,
+        };
+        if let (Some(events), Some((syncs, dispatches))) = (events, self.counters) {
+            let mut stats = slot_stream_stats(&result);
+            stats.time_to_first_token_ms = answer.first_visible.map(|t| t.as_secs_f64() * 1000.0);
+            stats.gpu_sync_count = Some(mlx_native::sync_count().saturating_sub(syncs));
+            stats.gpu_dispatch_count = Some(mlx_native::dispatch_count().saturating_sub(dispatches));
+            let send = |event| {
+                events
+                    .blocking_send(event)
+                    .map_err(|_| anyhow::anyhow!("DeepSeek-V4.1 SSE client disconnected"))
+            };
+            // The router can buffer many pieces before a single visible event.
+            // Send all logprobs with the terminal frame, not one per delta.
+            if let Some(records) = &result.logprobs {
+                send(GenerationEvent::Logprobs(choice_logprobs(tokenizer, records)))?;
+            }
+            send(GenerationEvent::Done {
+                finish_reason: result.finish_reason,
+                prompt_tokens: result.prompt_tokens,
+                completion_tokens: result.completion_tokens,
+                stats,
+            })?;
+        }
+        Ok(result)
+    }
+}
+
 fn generate(
     loaded: &mut Deepseek41LoadedModel,
     prompt_tokens: &[u32],
@@ -105,116 +259,41 @@ fn generate(
     events: Option<&mpsc::Sender<GenerationEvent>>,
     supervisor: &EngineSupervisor,
 ) -> Result<GenerationResult> {
-    check_client(events)?;
-    ensure!(params.max_tokens > 0, "DeepSeek-V4.1 requires max_tokens > 0");
-    ensure!(
-        params.vision_fingerprint.is_none(),
-        "DeepSeek-V4.1 supports text only"
-    );
+    let mut decode = Decode::new(
+        params,
+        registration,
+        events,
+        prompt_tokens.len(),
+        loaded.context_limit(),
+        &loaded.eos_token_ids,
+    )?;
     let chat = EncodeOptions::new(ThinkingMode::Chat);
-    let (options, registration) = match &params.v41_options {
-        Some(options) => {
-            ensure!(
-                registration == Some(&DEEPSEEK41),
-                "DeepSeek-V4.1 chat requires its native registration"
-            );
-            (options, registration)
-        }
-        // Raw completions do not interpret literal markers as chat channels.
-        None => (&chat, None),
-    };
-    let started = Instant::now();
-    let counters = events.map(|_| (mlx_native::sync_count(), mlx_native::dispatch_count()));
-    let max_tokens = decode_token_limit(params.max_tokens, prompt_tokens.len(), loaded.context_limit());
+    let options = params.v41_options.as_ref().unwrap_or(&chat);
     let Prefill {
         mut logits,
         cached_tokens,
         source,
     } = loaded.prefill(prompt_tokens, options, events, supervisor)?;
-    let prefill_duration = started.elapsed();
-    tracing::info!(?source, cached_tokens, prompt_tokens = prompt_tokens.len(), "DeepSeek-V4.1 prefill complete");
-    let decode_started = Instant::now();
-    let mut sampler = Flash1017Sampler::new(params, &loaded.eos_token_ids)?;
-    let mut output = Output::new(params, registration, events, started);
-    let mut decoder = TokenTextDecoder::default();
-    let mut generated = Vec::with_capacity(max_tokens);
-    let mut logprobs = params.logprobs.then(|| Vec::with_capacity(max_tokens));
-    let mut finish_reason = "length";
-    for step in 0..max_tokens {
-        check_client(events)?;
-        let row = next_row(&mut logits, loaded.cfg.vocab_size as usize)?;
-        let (token, record) = sampler.sample(row, &generated)?;
-        drop(logits);
-        if loaded.eos_token_ids.contains(&token) {
-            finish_reason = "stop";
-            break;
-        }
-        generated.push(token);
-        if let (Some(records), Some(record)) = (&mut logprobs, record) {
-            records.push(record);
-        }
-        let fragment = decoder.push(&loaded.tokenizer, token);
-        if output.push(&fragment)? {
-            decoder.discard();
-            finish_reason = "stop";
-            break;
-        }
-        if sampler.tool_complete() {
-            finish_reason = "tool_calls";
-            break;
-        }
-        // The final sample needs no new logits. In particular, a full slot
-        // can return its prediction without an out-of-bounds cache write.
-        if step + 1 == max_tokens {
-            break;
-        }
-        check_client(events)?;
+    tracing::info!(
+        ?source,
+        cached_tokens,
+        prompt_tokens = prompt_tokens.len(),
+        "DeepSeek-V4.1 prefill complete"
+    );
+    while let Some(token) = decode.sample(
+        params,
+        events,
+        &loaded.tokenizer,
+        &loaded.eos_token_ids,
+        loaded.cfg.vocab_size as usize,
+        logits,
+        cached_tokens,
+    )? {
         logits = supervised_gpu_call(supervisor, "deepseek41_decode", || {
             loaded.session.commit_token(token)
         })?;
     }
-    let tail = decoder.finish();
-    if output.push_text(&tail)? {
-        finish_reason = "stop";
-    }
-    sampler.finish(finish_reason)?;
-    let answer = output.finish(finish_reason)?;
-    let result = GenerationResult {
-        text: answer.text,
-        reasoning_text: answer.reasoning_text,
-        reasoning_tokens: answer.reasoning_tokens,
-        prompt_tokens: prompt_tokens.len(),
-        completion_tokens: generated.len(),
-        finish_reason: answer.finish_reason,
-        cached_tokens,
-        prefill_duration,
-        decode_duration: decode_started.elapsed(),
-        logprobs,
-    };
-    if let (Some(events), Some((syncs, dispatches))) = (events, counters) {
-        let mut stats = slot_stream_stats(&result);
-        stats.time_to_first_token_ms = answer.first_visible.map(|t| t.as_secs_f64() * 1000.0);
-        stats.gpu_sync_count = Some(mlx_native::sync_count().saturating_sub(syncs));
-        stats.gpu_dispatch_count = Some(mlx_native::dispatch_count().saturating_sub(dispatches));
-        let send = |event| {
-            events
-                .blocking_send(event)
-                .map_err(|_| anyhow::anyhow!("DeepSeek-V4.1 SSE client disconnected"))
-        };
-        // The router can buffer many pieces before a single visible event.
-        // SSE carries only one pending logprob payload; attach the complete
-        // records to the terminal frame instead of overwriting earlier ones.
-        if let Some(records) = &result.logprobs {
-            send(GenerationEvent::Logprobs(choice_logprobs(&loaded.tokenizer, records)))?;
-        }
-        send(GenerationEvent::Done {
-            finish_reason: result.finish_reason,
-            prompt_tokens: result.prompt_tokens,
-            completion_tokens: result.completion_tokens,
-            stats,
-        })?;
-    }
-    Ok(result)
+    decode.finish(params, events, &loaded.tokenizer)
 }
 
 pub(in crate::serve::api) fn generate_once(

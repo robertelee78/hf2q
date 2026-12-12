@@ -2,6 +2,8 @@
 # Experimental DeepSeek-V4.1-Flash-1017, lossless text only. Supply MODEL
 # (local GGUF, first shard or split document) and HF2Q_UNSAFE_EXPERIMENTS=1.
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
+# Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
+# SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
 # DSPARK is inspection-only. An explicit MMPROJ requests vision and is refused;
 # companions declared by a split generation are validated, never activated.
 set -euo pipefail
@@ -22,6 +24,7 @@ HOST=${HOST:-127.0.0.1}
 PORT=${PORT-8081}
 CHECK_ONLY=${CHECK_ONLY-0}
 CONTEXT_TOKENS=8192
+SCHEDULER=${SCHEDULER-inflight-batched}
 while (( $# )); do
     case "$1" in
         --ctx)
@@ -29,9 +32,19 @@ while (( $# )); do
             CONTEXT_TOKENS=$2
             shift 2 ;;
         --ctx=*) CONTEXT_TOKENS=${1#*=}; shift ;;
+        --scheduler)
+            (( $# >= 2 )) || fail 3 '--scheduler requires a policy'
+            SCHEDULER=$2
+            shift 2 ;;
+        --scheduler=*) SCHEDULER=${1#*=}; shift ;;
+        --max-slots)
+            (( $# >= 2 )) || fail 3 '--max-slots requires a slot count'
+            MAX_SLOTS=$2
+            shift 2 ;;
+        --max-slots=*) MAX_SLOTS=${1#*=}; shift ;;
         --glp|--glp=*|--glp-alpha|--glp-alpha=*|--kv-graft|--kv-graft=*|--kv-persist|--kv-persist=*)
             fail 3 "capability_unsupported: deepseek41 does not support ${1%%=*}" ;;
-        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS]" ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N]" ;;
     esac
 done
 [[ $CHECK_ONLY == 0 || $CHECK_ONLY == 1 ]] || fail 3 'CHECK_ONLY must be 0 or 1'
@@ -39,8 +52,17 @@ done
     fail 3 'PORT must be an integer from 1 through 65535'
 [[ $CONTEXT_TOKENS =~ ^[1-9][0-9]{0,6}$ ]] && (( CONTEXT_TOKENS >= 128 && CONTEXT_TOKENS <= 1048576 )) ||
     fail 3 '--ctx must be 128 through 1048576 and within the declared GGUF context'
-[[ ${MAX_SLOTS-1} == 1 && ${SCHEDULER-fifo-serial} == fifo-serial ]] ||
-    fail 3 'capability_unsupported: deepseek41 requires --scheduler fifo-serial --max-slots 1'
+case "$SCHEDULER" in
+    inflight-batched)
+        MAX_SLOTS=${MAX_SLOTS-4}
+        [[ $MAX_SLOTS =~ ^[1-4]$ ]] ||
+            fail 3 'capability_unsupported: deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4' ;;
+    fifo-serial)
+        MAX_SLOTS=${MAX_SLOTS-1}
+        [[ $MAX_SLOTS == 1 ]] ||
+            fail 3 'capability_unsupported: --scheduler fifo-serial requires --max-slots 1' ;;
+    *) fail 3 '--scheduler must be inflight-batched or fifo-serial' ;;
+esac
 for option in GLP GLP_ALPHA KV_GRAFT KV_PERSIST; do
     [[ -z ${!option:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support $option"
 done
@@ -48,7 +70,7 @@ done
 [[ -n ${MODEL:-} && -f $MODEL && -r $MODEL ]] || fail 3 'MODEL must name a readable local GGUF or split document'
 [[ -f $HF2Q_BIN && -x $HF2Q_BIN ]] || fail 3 "hf2q binary not executable: $HF2Q_BIN"
 
-PLAN=(--model "$MODEL" --ctx "$CONTEXT_TOKENS" --scheduler fifo-serial --max-slots 1)
+PLAN=(--model "$MODEL" --ctx "$CONTEXT_TOKENS" --scheduler "$SCHEDULER" --max-slots "$MAX_SLOTS")
 if [[ -n ${KV_CACHE_BUDGET_BYTES:-} ]]; then
     [[ $KV_CACHE_BUDGET_BYTES =~ ^[0-9]+$ ]] || fail 3 'KV_CACHE_BUDGET_BYTES must be a non-negative integer'
     PLAN+=(--kv-cache-budget "$KV_CACHE_BUDGET_BYTES")

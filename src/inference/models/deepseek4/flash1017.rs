@@ -1,5 +1,5 @@
-//! Exact single-slot V4.1 full forward. This graph is deliberately not a
-//! route on the 0731 server. No execution state is shared across slots.
+//! Exact Flash-1017 graph. The verifier and executor are shared; each active
+//! slot owns its cache, history and cross-layer arena.
 
 mod attention;
 mod compressor;
@@ -10,6 +10,9 @@ mod draft_tests;
 mod ffn;
 mod hc;
 mod index;
+mod joint;
+#[cfg(test)]
+mod joint_tests;
 mod linear;
 #[cfg(test)]
 mod tests;
@@ -52,6 +55,9 @@ pub struct Flash1017 {
     hashes: Vec<u64>,
     arena: ForwardArena,
     cache: Cache,
+    extra_slots: Vec<joint::Slot>,
+    identity: CacheIdentity,
+    max_rows: usize,
     flash: bool,
 }
 
@@ -138,6 +144,9 @@ impl Flash1017 {
             hashes: vec![0; max_selected_rows],
             arena,
             cache,
+            extra_slots: Vec::new(),
+            identity,
+            max_rows,
             flash: identity.flash_attention,
         })
     }
@@ -266,53 +275,70 @@ impl Encode<'_, '_> {
         flash: bool,
         taps: Option<&MainTaps>,
     ) -> Result<MlxBuffer> {
-        for (layer, plan) in self.cfg.layer_plans.iter().enumerate() {
-            if let LayerPlan::Flash1017 {
-                engram_slot: Some(slot),
-                ..
-            } = *plan
-            {
-                let mut gathered = alloc(
-                    self.device,
-                    DType::BF16,
-                    vec![self.rows, width],
-                    "Engram layer rows",
-                )?;
-                let per_token = selected.len() / self.rows;
-                for (dest, token) in gathered
-                    .as_mut_slice::<u16>()?
-                    .chunks_exact_mut(width)
-                    .zip(selected.chunks_exact(per_token))
-                {
-                    dest.copy_from_slice(
-                        token[slot * width..(slot + 1) * width].reinterpret_cast(),
-                    );
-                }
-                state = self.inject_engram(layer, &state, &gathered, None)?;
-            }
-            if let Some(taps) = taps {
-                taps.record(self, layer, &state)?;
-            }
-            #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.residual_in"), &state)?;
-            let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
-                self.hc_pre(layer, "attn", &state, prev, next)
-            })?;
-            let buffers = storage.layer(layer, self.start + self.rows)?;
-            let y = self
-                .attention(layer, &x, pass, &buffers, flash)
-                .with_context(|| format!("V4.1 attention at layer {layer}"))?;
-            state = self.hc_post(&state, &y, &post, &comb)?;
-            let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
-                self.hc_pre(layer, "ffn", &state, prev, next)
-            })?;
-            let y = self
-                .ffn(layer, &x, None)
-                .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
-            state = self.hc_post(&state, &y, &post, &comb)?;
-            #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
+        for layer in 0..self.cfg.layer_plans.len() {
+            state = self.layer(layer, storage, pass, state, selected, width, flash, taps)?;
         }
         self.forward_logits(&state, pass.head_pre_mix()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &mut self,
+        layer: usize,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        mut state: MlxBuffer,
+        selected: &[half::bf16],
+        width: usize,
+        flash: bool,
+        taps: Option<&MainTaps>,
+    ) -> Result<MlxBuffer> {
+        let plan = &self.cfg.layer_plans[layer];
+        if let LayerPlan::Flash1017 {
+            engram_slot: Some(slot),
+            ..
+        } = *plan
+        {
+            let mut gathered = alloc(
+                self.device,
+                DType::BF16,
+                vec![self.rows, width],
+                "Engram layer rows",
+            )?;
+            let per_token = selected.len() / self.rows;
+            for (dest, token) in gathered
+                .as_mut_slice::<u16>()?
+                .chunks_exact_mut(width)
+                .zip(selected.chunks_exact(per_token))
+            {
+                dest.copy_from_slice(
+                    token[slot * width..(slot + 1) * width].reinterpret_cast(),
+                );
+            }
+            state = self.inject_engram(layer, &state, &gathered, None)?;
+        }
+        if let Some(taps) = taps {
+            taps.record(self, layer, &state)?;
+        }
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_in"), &state)?;
+        let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
+            self.hc_pre(layer, "attn", &state, prev, next)
+        })?;
+        let buffers = storage.layer(layer, self.start + self.rows)?;
+        let y = self
+            .attention(layer, &x, pass, &buffers, flash)
+            .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+        state = self.hc_post(&state, &y, &post, &comb)?;
+        let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
+            self.hc_pre(layer, "ffn", &state, prev, next)
+        })?;
+        let y = self
+            .ffn(layer, &x, None)
+            .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
+        state = self.hc_post(&state, &y, &post, &comb)?;
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
+        Ok(state)
     }
 }

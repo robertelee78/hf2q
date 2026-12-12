@@ -157,6 +157,10 @@ fn info_reports_all_local_shards_without_activating_experimental_serving() {
     assert!(output.stderr.is_empty());
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("Model ID: local-lossless\n"), "{report}");
+    assert!(
+        report.contains("Scheduler: inflight-batched (built-in); max concurrent slots: 4 (built-in)"),
+        "{report}"
+    );
     assert!(report.contains("Default tool-thinking token budget: 512"), "{report}");
     let total: u64 = paths.iter().map(|path| std::fs::metadata(path).unwrap().len()).sum();
     assert!(report.contains(&format!("Model storage bytes: {total}\n")), "{report}");
@@ -200,7 +204,7 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
             .arg(directory.path())
             .args(["info", "--model"])
             .arg(&paths[0])
-            .args(["--ctx", "128", "--scheduler", "fifo-serial", "--max-slots", "1"]);
+            .args(["--ctx", "128"]);
         if let Some(option) = option {
             command.arg(option).arg(&wrong);
         }
@@ -237,7 +241,9 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
     for (setting, value, reason) in [
         ("HF2Q_UNSAFE_EXPERIMENTS", "true", "requires HF2Q_UNSAFE_EXPERIMENTS=1"),
         ("PORT", "65536", "PORT must be"),
-        ("MAX_SLOTS", "2", "--max-slots 1"),
+        ("MAX_SLOTS", "0", "--max-slots 1 through 4"),
+        ("MAX_SLOTS", "5", "--max-slots 1 through 4"),
+        ("SCHEDULER", "auto", "--scheduler must be"),
         ("GLP", "auto", "does not support GLP"),
         ("KV_GRAFT", "bank.gguf", "does not support KV_GRAFT"),
         ("MMPROJ", "/definitely/missing", "mmproj GGUF not readable"),
@@ -250,6 +256,11 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
             .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains(reason));
     }
+    launcher()
+        .args(["--scheduler", "fifo-serial", "--max-slots=2"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("fifo-serial requires --max-slots 1"));
     for option in ["--glp", "--kv-graft", "--kv-persist"] {
         launcher()
             .arg(option)
@@ -260,18 +271,47 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
     #[cfg(target_os = "macos")]
     {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        launcher()
-            .env("PORT", listener.local_addr().unwrap().port().to_string())
-            .assert()
-            .code(2)
-            .stdout(predicate::str::is_empty())
-            .stderr(predicate::str::contains("already in use"));
+        for args in [
+            &[][..],
+            &["--max-slots", "1"],
+            &["--max-slots=2"],
+            &["--max-slots", "3"],
+            &["--scheduler=inflight-batched", "--max-slots", "4"],
+            &["--scheduler", "fifo-serial"],
+        ] {
+            launcher()
+                .env("PORT", listener.local_addr().unwrap().port().to_string())
+                .args(args)
+                .assert()
+                .code(2)
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains("already in use"));
+        }
     }
 }
 
 #[test]
+fn serve_refuses_unqualified_deepseek41_width_before_model_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = gguf_split::split_set(directory.path(), "storage-only");
+    Command::cargo_bin("hf2q")
+        .unwrap()
+        .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg("--state-root")
+        .arg(directory.path())
+        .args(["serve", "--model"])
+        .arg(&paths[0])
+        .args(["--max-slots", "5"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4",
+        ));
+}
+
+#[test]
 #[ignore = "requires MODEL pointing to a serving-compatible lossless 1017 GGUF or split document"]
-fn acknowledged_info_checks_the_exact_single_slot_budget_without_metal() {
+fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
     let state = tempfile::tempdir().unwrap();
     let model = std::env::var_os("MODEL").expect("set MODEL to the local 1017 artifact");
     // The same descriptor must reach the serving gate, not a raw GGUF magic check.
@@ -282,51 +322,75 @@ fn acknowledged_info_checks_the_exact_single_slot_budget_without_metal() {
         .arg(state.path())
         .args(["serve", "--model"])
         .arg(&model)
-        .args(["--scheduler", "fifo-serial", "--max-slots", "1"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1"));
-    let inspect = |scheduler: &str| {
+    let inspect = |options: &[&str]| {
         let mut cmd = Command::cargo_bin("hf2q").unwrap();
         cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
             .arg("--state-root")
             .arg(state.path())
             .args(["info", "--model"])
             .arg(&model)
-            .args(["--ctx", "128", "--scheduler", scheduler, "--max-slots", "1"]);
+            .args(["--ctx", "128"])
+            .args(options);
         cmd
     };
-    let accepted = inspect("fifo-serial").assert().success();
+    let serial = ["--scheduler", "fifo-serial", "--max-slots", "1"];
+    let accepted = inspect(&serial).assert().success();
     let report = std::str::from_utf8(&accepted.get_output().stdout).unwrap();
     assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(
+        report.contains("Scheduler: fifo-serial (CLI); max concurrent slots: 1;"),
+        "{report}"
+    );
     assert!(report.contains("V4.1 shared-source KV bytes per slot:"), "{report}");
     assert_eq!(
         report.trim_end().lines().last(),
         Some("Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
     );
-    let bytes: u64 = report
+    let per_slot: u64 = report
         .lines()
         .find_map(|line| line.strip_prefix("Planned KV for configured context and slots bytes: "))
         .unwrap()
         .parse()
         .unwrap();
-    inspect("fifo-serial")
-        .arg("--kv-cache-budget")
-        .arg(bytes.to_string())
-        .assert()
-        .success();
-    inspect("fifo-serial")
-        .arg("--kv-cache-budget")
-        .arg((bytes - 1).to_string())
+    let cases: [(&[&str], u64); 5] = [
+        (&serial, 1),
+        (&["--max-slots", "1"], 1),
+        (&["--scheduler", "inflight-batched", "--max-slots", "2"], 2),
+        (&["--max-slots", "3"], 3),
+        (&[], 4),
+    ];
+    for (options, slots) in cases {
+        let bytes = per_slot * slots;
+        let accepted = inspect(options)
+            .arg("--kv-cache-budget")
+            .arg(bytes.to_string())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "Planned KV for configured context and slots bytes: {bytes}\n"
+            )));
+        if options != serial.as_slice() {
+            accepted.stdout(predicate::str::contains("Scheduler: inflight-batched"));
+        }
+        inspect(options)
+            .arg("--kv-cache-budget")
+            .arg((bytes - 1).to_string())
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(
+                "Serve support: rejected — resource_admission_failed: --kv-cache-budget",
+            ))
+            .stdout(predicate::str::contains("admission remains demand-based").not());
+    }
+    inspect(&["--max-slots", "5"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Serve support: rejected — resource_admission_failed: --kv-cache-budget"));
-    inspect("inflight-batched")
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("requires --scheduler fifo-serial --max-slots 1"));
+        .stdout(predicate::str::contains("requires --max-slots 1 through 4"));
     let disk = state.path().join("kv");
-    inspect("fifo-serial")
+    inspect(&[])
         .arg("--kv-persist")
         .arg(&disk)
         .assert()

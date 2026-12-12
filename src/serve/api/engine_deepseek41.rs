@@ -1,11 +1,11 @@
-//! Experimental, single-slot DeepSeek-V4.1-Flash-1017 text serving.
+//! Experimental DeepSeek-V4.1-Flash-1017 text serving.
 //! Only the exact BF16 verifier owns an execution context; companion files
 //! participate in artifact validation, not graph or cache construction.
 
 mod artifact;
 mod generate;
 
-pub(super) use generate::{generate_once, generate_stream};
+pub(super) use generate::{generate_once, generate_stream, Decode};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -85,12 +85,9 @@ impl Deepseek41LoadedModel {
             opts.dwq_overlay_path.is_none(),
             "DeepSeek-V4.1 lossless serving does not support --dwq-overlay"
         );
-        if let Some(load) = &admission {
-            ensure!(
-                matches!(load.config.engine_mode, EngineMode::SerialFifo),
-                "DeepSeek-V4.1 requires --scheduler fifo-serial --max-slots 1"
-            );
-        }
+        let slots = crate::serve::deepseek41_slots(
+            admission.as_ref().map_or(EngineMode::SerialFifo, |load| load.config.engine_mode),
+        )?;
 
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
         let mut prepared = artifact::inspect(&gguf, &opts.model_path, effective_context)?;
@@ -112,9 +109,9 @@ impl Deepseek41LoadedModel {
         );
         if let Some(limit) = admission.as_ref().and_then(|a| a.config.kv_cache_budget_bytes) {
             ensure!(
-                limit == 0 || limit >= prepared.cache_bytes,
-                "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold the {}-byte cache at context {context}",
-                prepared.cache_bytes
+                limit == 0 || limit >= plan.planned_kv_bytes,
+                "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold all {slots} slots ({} bytes at context {context})",
+                plan.planned_kv_bytes
             );
         }
         prepared.verify_companions()?;
@@ -139,8 +136,10 @@ impl Deepseek41LoadedModel {
         }
         let context = context as usize;
         let max_rows = context.min(usize::try_from(plan.envelope.prefill_rows)?);
-        let session = PrefixSession::load(gguf, ctx, context, max_rows, true)
+        ensure!(max_rows >= slots as usize, "DeepSeek-V4.1 requires at least one row per slot");
+        let mut session = PrefixSession::load(gguf, ctx, context, max_rows, true)
             .context("load exact DeepSeek-V4.1 Flash-1017 text verifier")?;
+        session.reserve_slots(slots as usize)?;
         Ok(Self {
             session,
             device,

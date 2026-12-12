@@ -58,6 +58,35 @@ pub struct Cache {
     anchors: Vec<Weak<()>>,
 }
 
+/// All fallible host work precedes the first GPU write. A cohort prepares
+/// every member before encoding, then publishes all members after one fence.
+pub(crate) struct PendingAppend<'a> {
+    cache: &'a mut Cache,
+    tokens: &'a [u32],
+    text_mask: Option<&'a [bool]>,
+    history: EngramHashState,
+    progress: Progress,
+}
+
+impl PendingAppend<'_> {
+    pub(crate) fn storage(&mut self) -> &mut Storage {
+        self.cache.poisoned = true;
+        &mut self.cache.storage
+    }
+
+    pub(crate) fn commit(self) {
+        let cache = self.cache;
+        cache.tokens.extend_from_slice(self.tokens);
+        match self.text_mask {
+            Some(mask) => cache.images.extend(mask.iter().map(|text| !text)),
+            None => cache.images.resize(cache.tokens.len(), false),
+        }
+        cache.history = self.history;
+        cache.progress = self.progress;
+        cache.poisoned = false;
+    }
+}
+
 pub struct Snapshot {
     key: Arc<()>,
     overwrite: Vec<u8>,
@@ -135,6 +164,20 @@ impl Cache {
         hash_rows: &mut [u64],
         write: impl FnOnce(&mut Storage, usize, &[u64]) -> Result<()>,
     ) -> Result<()> {
+        let start = self.position();
+        let mut append = self.prepare_append(tokens, text_mask, progress, hash_rows)?;
+        write(append.storage(), start, hash_rows)?;
+        append.commit();
+        Ok(())
+    }
+
+    pub(crate) fn prepare_append<'a>(
+        &'a mut self,
+        tokens: &'a [u32],
+        text_mask: Option<&'a [bool]>,
+        progress: Progress,
+        hash_rows: &mut [u64],
+    ) -> Result<PendingAppend<'a>> {
         ensure!(!self.poisoned, "V4.1 cache requires rollback");
         let start = self.position();
         let end = start
@@ -159,17 +202,13 @@ impl Cache {
         )?;
         self.tokens.try_reserve(tokens.len())?;
         self.images.try_reserve(tokens.len())?;
-        self.poisoned = true;
-        write(&mut self.storage, start, hash_rows)?;
-        self.tokens.extend_from_slice(tokens);
-        match text_mask {
-            Some(mask) => self.images.extend(mask.iter().map(|text| !text)),
-            None => self.images.resize(end, false),
-        }
-        self.history = history;
-        self.progress = progress;
-        self.poisoned = false;
-        Ok(())
+        Ok(PendingAppend {
+            cache: self,
+            tokens,
+            text_mask,
+            history,
+            progress,
+        })
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {

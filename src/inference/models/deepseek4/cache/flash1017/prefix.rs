@@ -3,6 +3,7 @@
 //! well as a point just before the mutable assistant header. Neither is a
 //! speculative checkpoint or an HTTP admission path.
 
+pub(crate) mod cohort;
 mod disk;
 #[cfg(test)]
 mod tests;
@@ -70,30 +71,38 @@ struct Turn {
 }
 
 impl Turn {
-    fn resume(&self, cache: &mut Cache, input: &[u32], key: Key) -> Result<Option<PrefixSource>> {
+    fn probe(&self, cache: &Cache, input: &[u32], key: Key) -> Option<(PrefixSource, Option<&Snapshot>)> {
         if key != self.key {
-            return Ok(None);
+            return None;
         }
         // An exact retry still needs a forward for logits. A snapshot can
         // rewind a poisoned append; the poisoned live state itself cannot hit.
-        let matches = |n: usize| n < input.len() && input.starts_with(&cache.tokens[..n]);
+        let matches = |n: usize| {
+            n < input.len() && cache.tokens.get(..n).is_some_and(|prefix| input.starts_with(prefix))
+        };
         if !cache.poisoned && matches(cache.position()) {
-            cache.restore_history()?;
-            return Ok(Some(PrefixSource::Live));
+            return Some((PrefixSource::Live, None));
         }
-        let candidate = if matches(self.prompt.position) {
-            Some((&self.prompt, PrefixSource::Prompt))
+        if matches(self.prompt.position) {
+            Some((PrefixSource::Prompt, Some(&self.prompt)))
         } else {
             self.recovery
                 .as_ref()
                 .filter(|anchor| matches(anchor.position))
-                .map(|anchor| (anchor, PrefixSource::Recovery))
-        };
-        if let Some((anchor, source)) = candidate {
-            cache.restore(anchor)?;
-            return Ok(Some(source));
+                .map(|anchor| (PrefixSource::Recovery, Some(anchor)))
         }
-        Ok(None)
+    }
+
+    fn resume(&self, cache: &mut Cache, input: &[u32], key: Key) -> Result<Option<PrefixSource>> {
+        let Some((source, anchor)) = self.probe(cache, input, key) else {
+            return Ok(None);
+        };
+        if let Some(anchor) = anchor {
+            cache.restore(anchor)?;
+        } else {
+            cache.restore_history()?;
+        }
+        Ok(Some(source))
     }
 }
 
@@ -129,6 +138,14 @@ pub struct PrefixSession {
 }
 
 impl PrefixSession {
+    pub(crate) fn reserve_slots(&mut self, count: usize) -> Result<()> {
+        self.model.provision_slots(count)
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.model.slot_count()
+    }
+
     /// Bind the actual retained members, including the complete shard that
     /// owns the excluded Engram tensor, before handing them to the graph.
     pub fn load(

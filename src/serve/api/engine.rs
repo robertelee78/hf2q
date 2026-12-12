@@ -2071,6 +2071,8 @@ mod f2_work_state;
 
 #[path = "engine/deepseek4_joint_decode.rs"]
 mod deepseek4_joint_decode;
+#[path = "engine/deepseek41.rs"]
+mod deepseek41;
 #[path = "engine/qwen35_dflash2.rs"]
 pub(in crate::serve::api) mod qwen35_dflash2;
 
@@ -4909,11 +4911,20 @@ impl Engine {
                 );
                 Ok(engine)
             }
-            LoadedModel::Deepseek41(_) => {
-                return Err(EngineSpawnError::ModeNotYetWired {
-                    iter_landed: "deepseek41 fifo-serial",
-                    iter_required: "Flash-1017 slot-aware serving",
-                });
+            LoadedModel::Deepseek41(d) => {
+                if d.session.slot_count() != max_slots as usize {
+                    return Err(EngineSpawnError::Deepseek4SlotAwareProvisionFailed {
+                        max_slots,
+                        cause: "Flash-1017 worker width differs from the admitted cache plan".into(),
+                    });
+                }
+                Ok(Self::spawn_inner_with_slot_aware(
+                    LoadedModel::Deepseek41(d),
+                    queue_capacity,
+                    kv_cache_budget_bytes,
+                    max_slots,
+                    memory.take(),
+                ))
             }
             LoadedModel::Deepseek4(mut d) => {
                 if max_slots == 0 {
@@ -8431,7 +8442,9 @@ fn worker_run_slot_aware(
         LoadedModel::Qwen3VlText(_) => {
             run_slot_aware_qwen3vl_unsupported(rx);
         }
-        LoadedModel::Deepseek41(_) => unreachable!("Flash-1017 rejected at slot-aware spawn"),
+        LoadedModel::Deepseek41(d) => deepseek41::run(
+            d, rx, registration, scheduler, scheduler_stats_snapshot, supervisor,
+        ),
         LoadedModel::Deepseek4(d) => run_slot_aware_deepseek4(
             d,
             rx,

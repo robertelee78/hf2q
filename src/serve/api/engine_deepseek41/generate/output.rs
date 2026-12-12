@@ -23,12 +23,11 @@ pub(super) struct Answer {
     pub first_visible: Option<Duration>,
 }
 
-pub(super) struct Output<'a> {
-    registration: Option<&'a ModelRegistration>,
-    stream: Option<(&'a mpsc::Sender<GenerationEvent>, StreamRouter)>,
+pub(super) struct Output {
+    registration: Option<&'static ModelRegistration>,
+    stream: Option<StreamRouter>,
     raw: String,
     reasoning: Option<ReasoningUsage>,
-    stops: &'a [String],
     tool_grammar: bool,
     pending: String,
 }
@@ -79,28 +78,27 @@ fn partial(text: &str, marker: &str) -> usize {
         .map_or(0, |(i, _)| text.len() - i)
 }
 
-impl<'a> Output<'a> {
+impl Output {
     pub(super) fn new(
-        params: &'a SamplingParams,
-        registration: Option<&'a ModelRegistration>,
-        events: Option<&'a mpsc::Sender<GenerationEvent>>,
+        params: &SamplingParams,
+        registration: Option<&'static ModelRegistration>,
+        events: Option<&mpsc::Sender<GenerationEvent>>,
         started: Instant,
     ) -> Self {
         let seeded = registration.is_some() && params.reasoning_forced_open;
         Self {
             registration,
-            stream: events.map(|tx| (tx, StreamRouter::new(registration, seeded, started))),
+            stream: events.map(|_| StreamRouter::new(registration, seeded, started)),
             raw: String::new(),
             reasoning: seeded.then(ReasoningUsage::default),
-            stops: &params.stop_strings,
             tool_grammar: params.tool_call_policy.enforces_body_grammar(),
             pending: String::new(),
         }
     }
 
-    fn emit(&mut self, text: &str) -> Result<()> {
+    fn emit(&mut self, text: &str, events: Option<&mpsc::Sender<GenerationEvent>>) -> Result<()> {
         if !text.is_empty() {
-            if let Some((tx, router)) = &mut self.stream {
+            if let Some((tx, router)) = events.zip(self.stream.as_mut()) {
                 // E8 already consumed the token bytes (including merged
                 // marker/body pieces). Never trigger a second grammar here.
                 router.push(text, text, &mut None, self.registration, tx)?;
@@ -113,39 +111,47 @@ impl<'a> Output<'a> {
 
     /// True iff a complete stop was found. Discard both the stop and any
     /// bytes following it in the same piece, including on the streaming path.
-    pub(super) fn push(&mut self, fragment: &str) -> Result<bool> {
+    pub(super) fn push(
+        &mut self,
+        fragment: &str,
+        stops: &[String],
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+    ) -> Result<bool> {
         if let Some(usage) = &mut self.reasoning {
             usage.observe(fragment);
         }
-        self.push_text(fragment)
+        self.push_text(fragment, stops, events)
     }
 
     // Decoder finalization can produce replacement text for bytes already
     // counted by push. It is not another model token.
-    pub(super) fn push_text(&mut self, fragment: &str) -> Result<bool> {
+    pub(super) fn push_text(
+        &mut self,
+        fragment: &str,
+        stops: &[String],
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+    ) -> Result<bool> {
         if fragment.is_empty() {
             return Ok(false);
         }
-        if self.stops.is_empty()
+        if stops.is_empty()
             && (!self.tool_grammar || (self.pending.is_empty() && !fragment.contains('<')))
         {
-            self.emit(fragment)?;
+            self.emit(fragment, events)?;
             return Ok(false);
         }
         let mut pending = std::mem::take(&mut self.pending);
         pending.push_str(fragment);
-        let hit = self
-            .stops
+        let hit = stops
             .iter()
             .filter(|s| !s.is_empty())
             .filter_map(|s| pending.find(s))
             .min();
         if let Some(at) = hit {
-            self.emit(&pending[..at])?;
+            self.emit(&pending[..at], events)?;
             return Ok(true);
         }
-        let mut keep = self
-            .stops
+        let mut keep = stops
             .iter()
             .map(|s| partial(&pending, s))
             .max()
@@ -156,13 +162,17 @@ impl<'a> Output<'a> {
             keep = keep.max(partial(&pending, CALLS_START));
         }
         let visible = pending.len() - keep;
-        self.emit(&pending[..visible])?;
+        self.emit(&pending[..visible], events)?;
         pending.drain(..visible);
         self.pending = pending;
         Ok(false)
     }
 
-    pub(super) fn finish(mut self, mut finish_reason: &'static str) -> Result<Answer> {
+    pub(super) fn finish(
+        mut self,
+        mut finish_reason: &'static str,
+        events: Option<&mpsc::Sender<GenerationEvent>>,
+    ) -> Result<Answer> {
         let length_cut = finish_reason == "length";
         let mut pending = std::mem::take(&mut self.pending);
         if length_cut && self.tool_grammar {
@@ -172,9 +182,9 @@ impl<'a> Output<'a> {
                 pending.truncate(pending.len() - prefix);
             }
         }
-        self.emit(&pending)?;
+        self.emit(&pending, events)?;
         let mut first_visible = None;
-        let (text, reasoning_text) = if let Some((tx, mut router)) = self.stream {
+        let (text, reasoning_text) = if let Some((tx, mut router)) = events.zip(self.stream) {
             let calls =
                 router.finish_with_length_cut(&mut None, self.registration, tx, length_cut)?;
             ensure!(

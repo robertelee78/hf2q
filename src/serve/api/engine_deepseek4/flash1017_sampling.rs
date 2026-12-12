@@ -15,6 +15,12 @@ use std::collections::HashMap;
 pub(in crate::serve::api) struct Flash1017Sampler<'a> {
     params: &'a SamplingParams,
     eog: &'a [u32],
+    state: Flash1017State,
+}
+
+/// A worker can move a request between steps without cloning the grammar,
+/// vocabulary table or other inputs owned by the request.
+pub(in crate::serve::api) struct Flash1017State {
     sampler: sampler_pure::SamplingParams,
     runtime: Option<GrammarRuntime>,
     // A seeded reasoning span is outside *both* the answer language and
@@ -44,6 +50,36 @@ pub(in crate::serve::api) fn close_reasoning(matched: &mut usize, bytes: &[u8]) 
 
 impl<'a> Flash1017Sampler<'a> {
     pub(in crate::serve::api) fn new(params: &'a SamplingParams, eog: &'a [u32]) -> Result<Self> {
+        Ok(Self {
+            params,
+            eog,
+            state: Flash1017State::new(params)?,
+        })
+    }
+
+    pub(in crate::serve::api) fn into_state(self) -> Flash1017State {
+        self.state
+    }
+
+    pub(in crate::serve::api) fn sample(
+        &mut self,
+        logits: &mut [f32],
+        previous: &[u32],
+    ) -> Result<(u32, Option<TokenLogprobRecord>)> {
+        self.state.sample(self.params, self.eog, logits, previous)
+    }
+
+    pub(in crate::serve::api) fn tool_complete(&self) -> bool {
+        self.state.tool_complete(self.params)
+    }
+
+    pub(in crate::serve::api) fn finish(&self, cause: &str) -> Result<()> {
+        self.state.finish(self.params, cause)
+    }
+}
+
+impl Flash1017State {
+    fn new(params: &SamplingParams) -> Result<Self> {
         let runtime = grammar_runtime(params, Some(&registry::DEEPSEEK41))?;
         let thinking = (params.reasoning_forced_open && runtime.is_some()).then_some(0);
         let mut merged = Vec::new();
@@ -58,8 +94,6 @@ impl<'a> Flash1017Sampler<'a> {
             }
         }
         Ok(Self {
-            params,
-            eog,
             sampler: sampler_config(params),
             runtime,
             thinking,
@@ -82,13 +116,13 @@ impl<'a> Flash1017Sampler<'a> {
         suffix.is_empty() || runtime.accept_token(id, suffix)
     }
 
-    fn mask_boundary(&self, logits: &mut [f32]) {
+    fn mask_boundary(&self, params: &SamplingParams, eog: &[u32], logits: &mut [f32]) {
         let Some(runtime) = self.runtime.as_ref().filter(|rt| rt.is_awaiting_trigger()) else {
             return;
         };
-        let table = self.params.token_bytes.as_ref().unwrap();
+        let table = params.token_bytes.as_ref().unwrap();
         if self.thinking.is_some() {
-            for &id in self.eog {
+            for &id in eog {
                 logits[id as usize] = f32::NEG_INFINITY;
             }
         }
@@ -98,8 +132,8 @@ impl<'a> Flash1017Sampler<'a> {
                 let Some(end) = close_reasoning(&mut n, bytes) else {
                     continue;
                 };
-                Self::after_reasoning(self.params, &mut runtime.clone(), id as u32, &bytes[end..])
-            } else if self.params.grammar_kind == GrammarKind::ToolCallBodyAuto {
+                Self::after_reasoning(params, &mut runtime.clone(), id as u32, &bytes[end..])
+            } else if params.grammar_kind == GrammarKind::ToolCallBodyAuto {
                 runtime.clone().accept_token(id as u32, bytes)
             } else {
                 continue;
@@ -110,21 +144,21 @@ impl<'a> Flash1017Sampler<'a> {
         }
     }
 
-    fn accept(&mut self, id: u32) -> Result<()> {
-        let table = self.params.token_bytes.as_deref().map(Vec::as_slice);
+    fn accept(&mut self, params: &SamplingParams, eog: &[u32], id: u32) -> Result<()> {
+        let table = params.token_bytes.as_deref().map(Vec::as_slice);
         if let Some(matched) = self.thinking.as_mut() {
             let bytes = table
                 .and_then(|t| t.get(id as usize))
                 .context("missing V4.1 reasoning piece")?;
             ensure!(
-                !bytes.is_empty() && bytes[0] != 0 && !self.eog.contains(&id),
+                !bytes.is_empty() && bytes[0] != 0 && !eog.contains(&id),
                 "invalid V4.1 reasoning token {id}"
             );
             if let Some(end) = close_reasoning(matched, bytes) {
                 self.thinking = None;
                 ensure!(
                     Self::after_reasoning(
-                        self.params,
+                        params,
                         self.runtime.as_mut().unwrap(),
                         id,
                         &bytes[end..]
@@ -133,9 +167,9 @@ impl<'a> Flash1017Sampler<'a> {
                 );
             }
         } else {
-            accept_grammar_token(&mut self.runtime, table, self.eog, id)?;
+            accept_grammar_token(&mut self.runtime, table, eog, id)?;
         }
-        if self.params.frequency_penalty != 0.0 || self.params.presence_penalty != 0.0 {
+        if params.frequency_penalty != 0.0 || params.presence_penalty != 0.0 {
             *self.counts.entry(id).or_default() += 1;
         }
         Ok(())
@@ -145,16 +179,17 @@ impl<'a> Flash1017Sampler<'a> {
     /// hits. Forced reasoning-close tokens consume no random draw.
     pub(in crate::serve::api) fn sample(
         &mut self,
+        params: &SamplingParams,
+        eog: &[u32],
         logits: &mut [f32],
         previous: &[u32],
     ) -> Result<(u32, Option<TokenLogprobRecord>)> {
-        let params = self.params;
         ensure!(
             params
                 .token_bytes
                 .as_ref()
                 .is_none_or(|t| t.len() == logits.len())
-                && self.eog.iter().all(|&id| (id as usize) < logits.len()),
+                && eog.iter().all(|&id| (id as usize) < logits.len()),
             "V4.1 vocabulary does not match logits"
         );
         if let (Some(_), Some(limit)) = (self.thinking, params.thinking_token_budget) {
@@ -164,7 +199,7 @@ impl<'a> Flash1017Sampler<'a> {
                     .as_ref()
                     .and_then(|ids| ids.get(offset))
                     .context("missing V4.1 reasoning close sequence")?;
-                self.accept(id)?;
+                self.accept(params, eog, id)?;
                 return Ok((
                     id,
                     params.logprobs.then(|| TokenLogprobRecord {
@@ -179,33 +214,27 @@ impl<'a> Flash1017Sampler<'a> {
             logits[id as usize] -=
                 params.presence_penalty + params.frequency_penalty * count as f32;
         }
-        self.mask_boundary(logits);
-        let (id, record) = sample_cpu_logits(
-            logits,
-            params,
-            &self.sampler,
-            previous,
-            self.runtime.as_ref(),
-            self.eog,
-        )?;
+        self.mask_boundary(params, eog, logits);
+        let (id, record) =
+            sample_cpu_logits(logits, params, &self.sampler, previous, self.runtime.as_ref(), eog)?;
         // The shared sampler's all-minus-infinity fallback is not a token.
         ensure!(
             logits.get(id as usize).is_some_and(|v| v.is_finite()),
             "no finite V4.1 grammar candidate"
         );
-        self.accept(id)?;
+        self.accept(params, eog, id)?;
         Ok((id, record))
     }
 
-    pub(in crate::serve::api) fn tool_complete(&self) -> bool {
-        accepted_single_tool_call_is_terminal(self.params, self.runtime.as_ref())
+    pub(in crate::serve::api) fn tool_complete(&self, params: &SamplingParams) -> bool {
+        accepted_single_tool_call_is_terminal(params, self.runtime.as_ref())
     }
 
-    pub(in crate::serve::api) fn finish(&self, cause: &str) -> Result<()> {
+    pub(in crate::serve::api) fn finish(&self, params: &SamplingParams, cause: &str) -> Result<()> {
         ensure!(
             cause == "length" || self.thinking.is_none(),
             "V4.1 reasoning did not close before {cause}"
         );
-        validate_grammar_terminal(self.runtime.as_ref(), self.params.grammar_kind, cause)
+        validate_grammar_terminal(self.runtime.as_ref(), params.grammar_kind, cause)
     }
 }

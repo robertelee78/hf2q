@@ -388,10 +388,7 @@ fn inspect(
                     &args.model,
                     context.effective_tokens,
                 )?;
-                anyhow::ensure!(
-                    matches!(engine_mode, EngineMode::SerialFifo),
-                    "capability_unsupported: deepseek41 requires --scheduler fifo-serial --max-slots 1"
-                );
+                let slots = super::deepseek41_slots(engine_mode)?;
                 anyhow::ensure!(
                     args.planning.kv_persist_path.is_none(),
                     "capability_unsupported: deepseek41 does not support --kv-persist"
@@ -403,14 +400,18 @@ fn inspect(
                     "resource_admission_failed: physical memory minus OS reserve is insufficient"
                 );
                 let cache = Plan::new(&cfg, context.effective_tokens as usize, false)?;
+                let per_slot = u64::try_from(cache.bytes())?;
+                let total = per_slot
+                    .checked_mul(u64::from(slots))
+                    .context("resource_admission_failed: deepseek41 aggregate KV size overflow")?;
                 anyhow::ensure!(
-                    kv_bytes == u64::try_from(cache.bytes())?,
-                    "resource_admission_failed: planned KV differs from the 1017 cache layout"
+                    kv_bytes == total,
+                    "resource_admission_failed: planned KV {kv_bytes} differs from the 1017 cache layout ({slots} slots at {per_slot} bytes each)"
                 );
                 if let Some(budget) = kv_budget.bytes {
                     anyhow::ensure!(
                         budget >= kv_bytes,
-                        "resource_admission_failed: --kv-cache-budget {budget} is below the deepseek41 slot requirement of {kv_bytes} bytes"
+                        "resource_admission_failed: --kv-cache-budget {budget} is below the deepseek41 requirement of {kv_bytes} bytes ({slots} slots at {per_slot} bytes each)"
                     );
                 }
                 Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
