@@ -9,6 +9,8 @@ use crate::model_spec::RepositoryModelSpec;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
+pub(super) mod admission;
+
 pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
 pub(crate) const B2_REVISION: &str = "8a6ec9cf118e785a362ea94ee123c61c70553be6";
 const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
@@ -160,7 +162,16 @@ impl HubGgufSet {
 
     /// Authenticate every complete member through the native downloader's retained
     /// exact-byte proof. No first-shard/concatenated digest is accepted here.
+    #[cfg(test)]
     pub(crate) fn verify_paths(&self, paths: &[PathBuf]) -> Result<VerifiedHubSet> {
+        self.verify_prefetched_paths(paths, &[])
+    }
+
+    fn verify_prefetched_paths(
+        &self,
+        paths: &[PathBuf],
+        prefixes: &[admission::Prefix],
+    ) -> Result<VerifiedHubSet> {
         self.validate()?;
         ensure!(
             paths.len() == self.members.len(),
@@ -174,6 +185,9 @@ impl HubGgufSet {
                 return Err(SetError::Payload(member.filename.clone()).into());
             }
             retained.push(file);
+        }
+        for (prefix, file) in prefixes.iter().zip(&retained) {
+            prefix.verify(file)?;
         }
         verify_native_members(&self.members, paths, &retained)?;
         Ok(VerifiedHubSet {
@@ -508,7 +522,7 @@ pub(crate) fn download_set(
     set: &HubGgufSet,
     progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<VerifiedHubSet> {
-    set.validate()?;
+    let prefixes = admission::preflight(set)?;
     let cache_dir = resolve_hf_cache_dir();
     let uncached = set.members.iter().try_fold(0_u64, |sum, member| {
         let bytes = if cached_hub_file_path(
@@ -542,7 +556,7 @@ pub(crate) fn download_set(
         };
         paths.push(path);
     }
-    set.verify_paths(&paths)
+    set.verify_prefetched_paths(&paths, &prefixes)
 }
 
 #[cfg(test)]

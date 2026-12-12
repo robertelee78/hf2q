@@ -4,6 +4,7 @@
 //! sqrt-softplus router and Hyper-Connection residual mixer are not
 //! interchangeable with the Qwen or Gemma graphs.
 
+pub(crate) mod admission;
 pub mod attention;
 mod attention_entry;
 mod attention_forward;

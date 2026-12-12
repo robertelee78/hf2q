@@ -50,6 +50,48 @@ fn recorded_catalog() -> HubGgufCatalog {
 }
 
 #[test]
+fn hosted_b2_refuses_relabelled_inventory_before_any_range_request() {
+    let catalog = recorded_catalog();
+    let spec =
+        crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:UD-Q4_K_XL")).unwrap();
+    let mut set = select_set(&catalog, &spec).unwrap().unwrap();
+    set.selector = "UD-Q8_K_XL".into();
+    assert!(admission::preflight(&set).is_err());
+}
+
+fn live_set() -> HubGgufSet {
+    let selector = std::env::var("HF2Q_V41_HOSTED_SELECTOR").unwrap_or_else(|_| "UD-Q4_K_XL".into());
+    let spec =
+        crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:{selector}")).unwrap();
+    select_set(&recorded_catalog(), &spec).unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "opt-in: B2 header ranges and sufficient Metal capacity; no bulk transfer"]
+fn hosted_b2_live_header_admission() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let set = live_set();
+    let prefixes = admission::preflight(&set).unwrap();
+    assert_eq!(prefixes.len(), set.members.len());
+}
+
+#[test]
+#[ignore = "opt-in: B2 header ranges on a host too small for the full L4 envelope"]
+fn hosted_b2_live_capacity_refusal() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let set = live_set();
+    let Err(error) = admission::preflight(&set) else {
+        panic!("unexpected full-context admission for {}", set.selector);
+    };
+    let report = format!("{error:#}");
+    eprintln!("{}: {report}", set.selector);
+    assert!(report.starts_with("DeepSeek resource admission refused"));
+    assert!(report.contains("Insufficient (context=1048576 slots=4"));
+    assert!(report.contains("Accounting complete with both actual capacities sampled: true"));
+    assert!(report.contains("Refusal: physical memory minus OS reserve is insufficient"));
+}
+
+#[test]
 fn recorded_hub_response_resolves_exact_b2_nine_member_selector() {
     let catalog = recorded_catalog();
     let spec =

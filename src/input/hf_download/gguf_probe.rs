@@ -5,6 +5,9 @@
 //! string, array, descriptor, and tensor range must fit the authenticated
 //! prefix and a small explicit resource budget before payload transfer.
 
+pub(super) mod split;
+
+pub(super) const INCOMPLETE: &str = "authenticated GGUF prefix is incomplete";
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_VERSION: u32 = 3;
 const MAX_METADATA: u64 = 4096;
@@ -203,7 +206,7 @@ impl<'a> Reader<'a> {
         let value = self
             .bytes
             .get(self.position..end)
-            .ok_or("authenticated GGUF prefix is incomplete")?;
+            .ok_or(INCOMPLETE)?;
         self.position = end;
         Ok(value)
     }
@@ -330,6 +333,13 @@ fn align_up(value: u64, alignment: u64) -> Result<u64, String> {
 fn tensor_bytes(shape: &[u64], ggml_type: u32) -> Result<u64, String> {
     let storage = crate::quantize::ggml_quants::GgmlType::try_from(ggml_type)
         .map_err(|_| format!("unsupported GGML tensor type {ggml_type}"))?;
+    storage_bytes(shape, storage)
+}
+
+fn storage_bytes(
+    shape: &[u64],
+    storage: crate::quantize::ggml_quants::GgmlType,
+) -> Result<u64, String> {
     let block_values = storage.block_size() as u64;
     let block_bytes = storage.type_size() as u64;
     let inner = shape[0];
