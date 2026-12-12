@@ -1,7 +1,7 @@
 ---
 schema: "agent-memory/v1"
 project-id: "479fefc0-3903-4e30-b7fd-877c69979b81"
-router-updated: "2026-12-10T21:21:27.038434+00:00"
+router-updated: "2026-12-12T04:24:48Z"
 canonical-remote: "repo://github.com/robertelee78/hf2q"
 ---
 # Project memory
@@ -15,6 +15,8 @@ Router time describes this map, not every file's revision.
 | [projectbrief.md](<projectbrief.md>) | Project purpose and authority boundaries | repository | active | At session start to identify the project |
 | [activeContext.md](<activeContext.md>) | Scoped handoff, unresolved questions and next step | repository | active | When resuming the matching task or investigating its questions |
 | [progress.md](<progress.md>) | Delivery evidence and work-source references | repository | active | When checking delivery claims or release scope |
+| [topics/467130a3-62d9-461a-a733-d739b0e839b5.md](<topics/467130a3-62d9-461a-a733-d739b0e839b5.md>) | Operator rule: Acceptance, independent cross-family review against original scope, Release ready, then land and publish the whole milestone | repository | active | Before requesting review, advancing a task, landing or publishing a milestone |
+| [history/events/070726b1-2852-4ccf-9c9a-4d9815f7e3c7.md](<history/events/070726b1-2852-4ccf-9c9a-4d9815f7e3c7.md>) | Admission history for the landing sequence | repository | active | When checking the origin of the review and release rule |
 | [topics/511432b1-3066-4a04-8b4a-9f569544879e.md](<topics/511432b1-3066-4a04-8b4a-9f569544879e.md>) | Operator outcome: meet or exceed trusted mlx-serve author performance; DeepSeek-V4.1 66K prefill target 4,080–4,150 tok/s / 15.9–16.2 s on M5 Ultra, plus CPU/SSD/tokenizer and distinct Qwen host-work targets | repository | active | Before planning, optimizing or qualifying V4.1 performance, interpreting the author's benchmarks or discussing Zig versus Rust |
 | [history/events/9ce8d02f-45b5-49bf-9978-147e66ba5dbc.md](<history/events/9ce8d02f-45b5-49bf-9978-147e66ba5dbc.md>) | Admission history for the meet-or-exceed mlx-serve performance goal and supplied benchmark figures | repository | active | When checking the operator's target, trust boundary or benchmark provenance |
 | [topics/8534547f-299d-485c-87b5-ec5793dab93a.md](<topics/8534547f-299d-485c-87b5-ec5793dab93a.md>) | Operator rule: use standard technical terms (whitelist/blacklist), never allowlist/denylist-style renamings | repository | active | Before writing code, docs, issues, PRs, commits or chat in this repository |
