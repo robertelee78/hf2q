@@ -1,0 +1,346 @@
+//! ADR-066 F1s: device-independent, checkpoint-bound GLP site schema.
+//!
+//! One GGUF, not a sidecar. Keep the ADR-053 rank, mode, hook, derived_at,
+//! dose, base model and raw direction digest. Extended files additionally put
+//! `Coordinates` in a GGUF string and use `direction.{layer|visit|physical}.N`.
+//! An old reader cannot silently treat a visit or shared weight as a layer.
+//! This is a schema consumer, **not** a serving architecture registration.
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    BoundGlp, CheckpointIdentity, Compatibility, GlpError, GlpHookPoint, GlpMode, GlpResidualSite,
+    GlpVector,
+};
+use GlpHookPoint::{FfnOutPreResidual as Writer, ResidualStreamPostLayer as Residual};
+use GlpMode::{Add, Project};
+
+pub const METADATA_KEY: &str = "hf2q.glp.envelope";
+pub const VERSION: u32 = 1;
+
+/// Trusted model configuration, never inferred from the GLP file. `layers`
+/// counts physical backbone layers; `checkpoint` is the selected model's own
+/// identity (ADR-053), not its model-card ancestry.
+pub struct Target<'a> {
+    pub architecture: &'a str,
+    pub checkpoint: &'a CheckpointIdentity,
+    pub layers: u32,
+    pub hidden: u32,
+    pub residual_streams: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    /// One hidden-wide vector at a single-stream site.
+    Dense,
+    /// One hidden-wide vector applied independently to every stream.
+    Shared,
+    /// One hidden-wide slice per stream, in stream order; never a flat norm.
+    PerStream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Index {
+    /// ADR-053 graph layer N, no offset, direction zero forbidden.
+    Layer,
+    /// Zero-based logical visit N, not a cache slot or weight index.
+    Visit,
+    /// Explicit opt-in: share direction N across visits of physical layer N.
+    Physical,
+}
+
+impl Index {
+    pub(super) fn suffix(self, name: &str) -> Result<&str, GlpError> {
+        let prefix = match self {
+            Self::Layer => "layer.",
+            Self::Visit => "visit.",
+            Self::Physical => "physical.",
+        };
+        name.strip_prefix(prefix)
+            .filter(|n| {
+                !n.is_empty()
+                    && (n.len() == 1 || !n.starts_with('0'))
+                    && n.bytes().all(|b| b.is_ascii_digit())
+            })
+            .ok_or_else(|| GlpError::Conformance(format!("expected direction.{prefix}N, got direction.{name}")))
+    }
+}
+
+/// The array position is the logical visit. Both fields are zero-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Visit {
+    pub physical: u32,
+    pub pass: u32,
+}
+
+/// JSON value of [`METADATA_KEY`]. The two digests pin the reviewed family
+/// source inventory and oracle respectively, NOT GLP tensors or model weights.
+/// `visits` is empty for layer addressing; otherwise it is the entire ordered
+/// plan, even for a sparse intervention. It must match the trusted plan exactly.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Coordinates {
+    pub version: u32,
+    pub architecture: String,
+    pub source_sha256: String,
+    pub oracle_sha256: String,
+    pub streams: u32,
+    pub layout: Layout,
+    pub index: Index,
+    pub visits: Vec<Visit>,
+}
+
+impl Coordinates {
+    pub(super) fn decode(json: &str) -> Result<Self> {
+        ensure!(json.len() <= 64 * 1024 && json.trim_start().starts_with('{'), "invalid GLP envelope object");
+        let coordinates: Self = serde_json::from_str(json).context("invalid GLP site coordinates")?;
+        ensure!(coordinates.version == VERSION, "unsupported GLP envelope version {}", coordinates.version);
+        Ok(coordinates)
+    }
+}
+
+// Only a reviewed family declaration supplies permissions. No Cartesian
+// product of independent site / mode / layout / sharing lists.
+struct Family {
+    architecture: &'static str,
+    repository: &'static str,
+    revision: &'static str,
+    source_sha256: &'static str,
+    oracle_sha256: &'static str,
+    layers: u32,
+    hidden: u32,
+    residual_streams: u32,
+    visits: &'static [Visit],
+    permissions: &'static [(GlpHookPoint, GlpMode, Layout, Index)],
+}
+
+// ADR-066 B2 adr066-reference-inventory.json and B3
+// adr066-oracle-calibration-summary.json. B3's reduced hidden=1024 fixture
+// is not the official checkpoint. F1 must still prove actual hook placement.
+const V41: Family = Family {
+    architecture: "deepseek41",
+    repository: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    revision: "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    source_sha256: "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+    oracle_sha256: "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
+    layers: 40,
+    hidden: 5120,
+    residual_streams: 4,
+    visits: &[],
+    permissions: &[
+        (Writer, Project, Layout::Dense, Index::Layer),
+        (Residual, Project, Layout::PerStream, Index::Layer),
+    ],
+};
+
+impl Family {
+    fn validate(
+        &self,
+        target: &Target<'_>,
+        checkpoint: &CheckpointIdentity,
+        vector: &GlpVector,
+        coords: &Coordinates,
+    ) -> Result<()> {
+        ensure!(
+            target.architecture == self.architecture && coords.architecture == self.architecture,
+            "GLP envelope family mismatch"
+        );
+        ensure!(
+            checkpoint.repository.as_deref() == Some(self.repository)
+                && checkpoint.revision.as_deref() == Some(self.revision)
+                && coords.source_sha256 == self.source_sha256
+                && coords.oracle_sha256 == self.oracle_sha256,
+            "GLP checkpoint or source/oracle lock mismatch"
+        );
+        ensure!(
+            target.hidden == self.hidden && target.layers == self.layers
+                && target.residual_streams == self.residual_streams,
+            "GLP target geometry disagrees with the locked family"
+        );
+        let site = vector.hook_point;
+        ensure!(
+            self.permissions.contains(&(site, vector.mode, coords.layout, coords.index)),
+            "undeclared {} GLP mapping: {} {:?} {:?} {:?}",
+            self.architecture, site.as_str(), vector.mode, coords.layout, coords.index
+        );
+        ensure!(vector.derived_at.as_deref() == Some(site.as_str()), "GLP capture/apply site mismatch");
+        let streams = if site == Residual { self.residual_streams } else { 1 };
+        ensure!(
+            coords.streams == streams && (coords.layout == Layout::Dense) == (streams == 1),
+            "GLP stream count/layout mismatch"
+        );
+        let slices = if coords.layout == Layout::PerStream { streams } else { 1 };
+        ensure!(
+            vector.width as u64 == u64::from(self.hidden) * u64::from(slices),
+            "GLP direction width mismatch at {}", site.as_str()
+        );
+        ensure!(
+            coords.visits == self.visits && (coords.index == Index::Layer) == self.visits.is_empty(),
+            "GLP visit/pass plan mismatch"
+        );
+        for &key in vector.layers.keys() {
+            let declared = match coords.index {
+                Index::Layer => key < self.layers,
+                Index::Visit => (key as usize) < self.visits.len(),
+                Index::Physical => self.visits.iter().any(|visit| visit.physical == key),
+            };
+            ensure!(declared, "undeclared GLP direction coordinate {key}");
+        }
+        ensure!(vector.alpha_default.is_finite() && vector.alpha_default >= 0.0, "invalid GLP default dose");
+        Ok(())
+    }
+}
+
+/// Preserve the shipped engine hook lists, width and mode checks. In
+/// particular DeepSeek's dense writer accepts add; its mHC residual does not.
+fn legacy(target: &Target<'_>, vector: &GlpVector, dose: Option<f32>) -> Result<f32> {
+    const BOTH: &[GlpHookPoint] = &[Residual, Writer];
+    let (hooks, site) = match (target.architecture, target.residual_streams, vector.mode) {
+        ("qwen35" | "qwen35moe", 1, Add | Project) => (BOTH, GlpResidualSite::Dense),
+        ("gemma4", 1, Add | Project) => (&[Residual][..], GlpResidualSite::Dense),
+        ("deepseek4", 4, Add | Project) => (BOTH, GlpResidualSite::MhcStreams { hc: 4 }),
+        _ => bail!("no legacy GLP contract for {} with {} streams", target.architecture, target.residual_streams),
+    };
+    Ok(BoundGlp::preflight(vector, dose, hooks, target.layers, target.hidden, site)?)
+}
+
+/// Only constructed after checking the raw GGUF, checkpoint and complete
+/// site policy. The GLP part of a cache key is independent of the file path.
+#[derive(Debug)]
+pub struct Envelope {
+    vector: GlpVector,
+    checkpoint: CheckpointIdentity,
+    compatibility: Compatibility,
+    coordinates: Option<Coordinates>,
+    hidden: usize,
+    streams: u32,
+    alpha: f32,
+    cache_identity: [u8; 32],
+}
+
+impl Envelope {
+    pub fn read(bytes: &[u8], target: &Target<'_>, dose: Option<f32>) -> Result<Self> {
+        let family = (target.architecture == V41.architecture).then_some(&V41);
+        Self::read_for(bytes, target, dose, family)
+    }
+
+    fn read_for(bytes: &[u8], target: &Target<'_>, dose: Option<f32>, family: Option<&Family>) -> Result<Self> {
+        ensure!(target.hidden > 0, "zero GLP hidden width");
+        let (vector, checkpoint, coordinates) = GlpVector::read_envelope(bytes)?;
+        let compatibility = checkpoint.validate_for(target.checkpoint)?;
+        let alpha = match (family, &coordinates) {
+            (None, None) => legacy(target, &vector, dose)?,
+            (Some(locked), Some(coords)) => {
+                locked.validate(target, &checkpoint, &vector, coords)?;
+                BoundGlp::dose(&vector, dose)?
+            }
+            _ => bail!("missing or undeclared GLP envelope for {}", target.architecture),
+        };
+        let streams = if vector.hook_point == Residual { target.residual_streams } else { 1 };
+        let hidden = target.hidden as usize;
+        for (key, values) in &vector.layers {
+            ensure!(values.iter().all(|x| x.is_finite()), "non-finite GLP direction {key}");
+            if vector.mode == Project {
+                // Preserve the legacy whole-direction norm check. Extended
+                // projections must have a nonzero direction in each slice.
+                let stride = if coordinates.is_some() { hidden } else { vector.width };
+                ensure!(values.chunks_exact(stride).all(|s| s.iter().any(|&x| x != 0.0)),
+                    "zero GLP projection direction at {key}");
+            }
+        }
+        Ok(Self {
+            vector,
+            checkpoint,
+            compatibility,
+            coordinates,
+            hidden,
+            streams,
+            alpha,
+            cache_identity: cache_identity(bytes, target, alpha),
+        })
+    }
+
+    /// Resolve one stream at a logical graph step, never a collapsed direction.
+    /// A missing sparse key means no intervention at that step.
+    pub fn direction(&self, logical: u32, stream: u32) -> Option<&[f32]> {
+        if stream >= self.streams {
+            return None;
+        }
+        let key = match &self.coordinates {
+            Some(c) if c.index == Index::Physical => c.visits.get(logical as usize)?.physical,
+            _ => logical,
+        };
+        let values = self.vector.layers.get(&key)?;
+        let start = if values.len() == self.hidden { 0 } else { stream as usize * self.hidden };
+        Some(&values[start..start + self.hidden])
+    }
+
+    /// Raw reader provenance. `layers` contains tensor keys, not necessarily
+    /// logical steps; use `direction` for the checked stream/visit mapping.
+    pub fn vector(&self) -> &GlpVector {
+        &self.vector
+    }
+
+    pub fn checkpoint(&self) -> &CheckpointIdentity {
+        &self.checkpoint
+    }
+
+    pub fn compatibility(&self) -> Compatibility {
+        self.compatibility
+    }
+
+    pub fn coordinates(&self) -> Option<&Coordinates> {
+        self.coordinates.as_ref()
+    }
+
+    pub fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// Mix into target, draft, snapshot and recovery fingerprints alongside
+    /// the model content/profile. Not a replacement for model identity.
+    pub fn cache_identity(&self) -> &[u8; 32] {
+        &self.cache_identity
+    }
+}
+
+fn cache_identity(bytes: &[u8], target: &Target<'_>, alpha: f32) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"hf2q.glp.envelope\0");
+    hash.update(VERSION.to_le_bytes());
+    let model = target.checkpoint;
+    for field in [
+        Some(target.architecture),
+        model.repository.as_deref(),
+        model.revision.as_deref(),
+        model.name.as_deref(),
+        model.organization.as_deref(),
+    ] {
+        if let Some(s) = field {
+            hash.update((s.len() as u64).to_le_bytes());
+            hash.update(s.as_bytes());
+        } else {
+            hash.update(u64::MAX.to_le_bytes());
+        }
+    }
+    hash.update(target.layers.to_le_bytes());
+    hash.update(target.hidden.to_le_bytes());
+    hash.update(target.residual_streams.to_le_bytes());
+    hash.update(alpha.to_le_bytes());
+    // Includes mode, site, provenance, visit order and sparse tensor names,
+    // none of which is covered by glp.content_sha256 alone.
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+#[cfg(test)]
+#[path = "envelope_controls.rs"]
+mod envelope_controls;
+#[cfg(test)]
+#[path = "envelope_tests.rs"]
+mod envelope_tests;

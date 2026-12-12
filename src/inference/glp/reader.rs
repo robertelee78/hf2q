@@ -226,7 +226,10 @@ struct TensorInfo {
     offset: u64,
 }
 
-fn parse_gguf(bytes: &[u8]) -> Result<(BTreeMap<String, MetaValue>, Vec<TensorInfo>, u64), GlpError> {
+fn parse_gguf(
+    bytes: &[u8],
+    envelope: bool,
+) -> Result<(BTreeMap<String, MetaValue>, Vec<TensorInfo>, u64), GlpError> {
     let mut reader = Reader::new(bytes);
     if reader.take(4)? != GGUF_MAGIC {
         return Err(GlpError::Malformed("bad GGUF magic".into()));
@@ -251,6 +254,26 @@ fn parse_gguf(bytes: &[u8]) -> Result<(BTreeMap<String, MetaValue>, Vec<TensorIn
     for _ in 0..metadata_count {
         let key = reader.string()?;
         let value_type = reader.u32()?;
+        if key.starts_with("hf2q.glp.") && (!envelope || key != super::envelope::METADATA_KEY) {
+            return Err(GlpError::Conformance(format!(
+                "{key} requires a supported GLP site envelope"
+            )));
+        }
+        if envelope {
+            // Never drop an array-valued declaration, truncate a wire integer
+            // into a valid version, or let a duplicate replace a policy field.
+            let typed = match key.as_str() {
+                "glp.spec_version" | "glp.rank" | "general.base_model.count" | "general.alignment" => value_type == 4,
+                "glp.alpha_default" => value_type == 6,
+                "glp.mode" | "glp.hook_point" | "glp.derived_at" | "glp.content_sha256"
+                | super::envelope::METADATA_KEY => value_type == 8,
+                _ if key.starts_with("general.base_model.0.") => value_type != 9,
+                _ => true,
+            };
+            if !typed || metadata.contains_key(&key) {
+                return Err(GlpError::Malformed(format!("duplicate or mistyped {key}")));
+            }
+        }
         if value_type == 9 {
             read_string_or_skip_array(&mut reader, value_type)?;
             continue;
@@ -300,7 +323,7 @@ pub(crate) fn inspect_gguf_wire_headers(
     (impl ExactSizeIterator<Item = (String, Vec<u64>, u32, u64)>, u64),
     GlpError,
 > {
-    let (_, tensors, data_offset) = parse_gguf(bytes)?;
+    let (_, tensors, data_offset) = parse_gguf(bytes, false)?;
     Ok((
         tensors.into_iter().map(|tensor| {
             (tensor.name, tensor.dims, tensor.ggml_type, tensor.offset)
@@ -317,7 +340,60 @@ impl GlpVector {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GlpError> {
-        let (metadata, tensors, data_offset) = parse_gguf(bytes)?;
+        let (metadata, tensors, data_offset) = parse_gguf(bytes, false)?;
+        Self::from_header(bytes, &metadata, &tensors, data_offset, None)
+    }
+
+    pub(super) fn read_envelope(
+        bytes: &[u8],
+    ) -> anyhow::Result<(Self, super::CheckpointIdentity, Option<super::envelope::Coordinates>)> {
+        let (metadata, mut tensors, data_offset) = parse_gguf(bytes, true)?;
+        let checkpoint = super::CheckpointIdentity::from_fields(
+            matches!(metadata.get("general.base_model.count"), None | Some(MetaValue::U32(1))),
+            |key| match metadata.get(key) {
+                None => Ok(None),
+                Some(MetaValue::Str(value)) => Ok(Some(value.as_str())),
+                Some(_) => anyhow::bail!("{key} must be a string when supplied"),
+            },
+        )?;
+        let coordinates = match metadata.get(super::envelope::METADATA_KEY) {
+            Some(MetaValue::Str(json)) => {
+                for required in ["glp.mode", "glp.derived_at", "glp.content_sha256", "glp.alpha_default"] {
+                    anyhow::ensure!(metadata.contains_key(required), "GLP envelope missing {required}");
+                }
+                Some(super::envelope::Coordinates::decode(json)?)
+            }
+            None => None,
+            Some(_) => anyhow::bail!("GLP site envelope must be a string"),
+        };
+        // A file cannot amplify a single payload into thousands of directions.
+        // Numeric key order, not storage order, still defines content_sha256.
+        tensors.sort_unstable_by_key(|tensor| tensor.offset);
+        let mut end = 0;
+        let mut total = 0;
+        for tensor in &tensors {
+            if tensor.name.starts_with("direction.") {
+                let size = tensor.dims[0].checked_mul(4).filter(|&n| n <= MAX_DIRECTION_BYTES - total)
+                    .ok_or_else(|| GlpError::Malformed("GLP direction stack exceeds budget".into()))?;
+                anyhow::ensure!(tensor.offset >= end, "overlapping GLP directions");
+                end = tensor.offset.checked_add(size)
+                    .ok_or_else(|| GlpError::Malformed("GLP direction offset overflow".into()))?;
+                total += size;
+            }
+        }
+        let vector = Self::from_header(
+            bytes, &metadata, &tensors, data_offset, coordinates.as_ref().map(|c| c.index),
+        )?;
+        Ok((vector, checkpoint, coordinates))
+    }
+
+    fn from_header(
+        bytes: &[u8],
+        metadata: &BTreeMap<String, MetaValue>,
+        tensors: &[TensorInfo],
+        data_offset: u64,
+        index: Option<super::envelope::Index>,
+    ) -> Result<Self, GlpError> {
 
         // Gate 1: mode
         let mode = match metadata.get("glp.mode") {
@@ -409,14 +485,21 @@ impl GlpVector {
         let mut layers: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
         let mut direction_bytes: BTreeMap<u32, &[u8]> = BTreeMap::new();
         let mut width: Option<usize> = None;
-        for tensor in &tensors {
+        for tensor in tensors {
             let Some(suffix) = tensor.name.strip_prefix("direction.") else {
+                if index.is_some() {
+                    return Err(GlpError::Conformance(format!("undeclared GLP tensor {:?}", tensor.name)));
+                }
                 continue;
+            };
+            let suffix = match index {
+                Some(axis) => axis.suffix(suffix)?,
+                None => suffix,
             };
             let layer: u32 = suffix.parse().map_err(|_| {
                 GlpError::Malformed(format!("direction tensor name {:?} has non-numeric suffix", tensor.name))
             })?;
-            if layer == 0 {
+            if layer == 0 && matches!(index, None | Some(super::envelope::Index::Layer)) {
                 return Err(GlpError::Conformance(
                     "direction.0 is invalid; direction.N applies at graph layer N, with N >= 1".into(),
                 ));
