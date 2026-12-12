@@ -880,6 +880,23 @@ Delivery boundary: Merged to main.
 
 ## G. V4.1 graph and cache
 
+**Layout decision (G3, 2026-12-12).** Use a group slab, not a new two-buffer
+attention kernel. Each group places its private 128-row windows before a
+single compressed history. Sparse indices address both in the existing native
+gather. Index refreshes do not duplicate KV or index-key storage. The four
+sources (2, 8, 14, 20) cost 3,360,710,656 bytes per 1,048,576-token slot
+including all verifier windows and pending pairs. Three optional draft
+windows add 393,216 bytes. Forward scratch is separate.
+
+On the Q1 M5 Ultra, `cargo test --release --locked --bin hf2q --
+group_slab_sparse_gather_microbench --ignored --nocapture --test-threads=1`
+compared one shared append with private copies for layers 20, 24 and 39
+at context 1,024 (128 window + 512 sparse rows per query). The gathered
+rows and BF16 outputs matched exactly. After warm-up the nine-trial median
+GPU time for all three queries was 481.475 µs shared versus 493.406 µs
+duplicated. This measures the existing kernel, not an unimplemented kernel
+or end-to-end throughput. No native release is needed for this layout.
+
 ### G1. Add the V4.1 variant, configuration and tensor catalog
 
 Outcome: hf2q parses and validates a `deepseek41` GGUF into a V4.1 model description.
