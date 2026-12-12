@@ -233,7 +233,7 @@ fn four_agent_frozen_inputs() {
                     .all(|m| m.content.as_ref().is_none_or(|c| c.image_urls().is_empty())),
                 "text-only capture refuses image input"
             );
-            let controls = reasoning_controls_from_request(&req).unwrap();
+            let controls = reasoning_controls_from_request(&req, Some(&registration)).unwrap();
             let supports_thinking = crate::serve::template_supports_enable_thinking(template);
             let channel = crate::serve::api::reasoning_controls::reasoning_channel_for(
                 Some(&registration),
@@ -254,7 +254,7 @@ fn four_agent_frozen_inputs() {
             let kwargs = resolve_api_template_kwargs(
                 Some(&registration),
                 req.chat_template_kwargs.as_ref(),
-                controls.deepseek_reasoning_effort_tier(),
+                controls.effort,
             );
             let choice = crate::serve::api::grammar::request::validate_tool_request(&req).unwrap();
             assert!(

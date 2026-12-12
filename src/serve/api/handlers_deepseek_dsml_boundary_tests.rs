@@ -439,9 +439,10 @@ fn deepseek_variant_prompt_uses_native_reasoning_and_tools_without_template_fall
         let supports = crate::serve::template_supports_enable_thinking(template);
         assert_eq!(reasoning_channel_for(reg, supports), ReasoningChannel::DeepSeekTier);
         assert!(deepseek_required_tool_thinking_eligible(reg, true, true, 1, false, false, None));
-        let controls = reasoning_controls_from_request(&req).unwrap();
-        let kwargs = resolve_api_template_kwargs(reg, None, controls.deepseek_reasoning_effort_tier());
-        assert_eq!(kwargs.as_ref().unwrap()["reasoning_effort"], "max");
+        let controls = reasoning_controls_from_request(&req, reg).unwrap();
+        let kwargs = resolve_api_template_kwargs(reg, None, controls.effort);
+        let expected = if arch == "deepseek41" { serde_json::json!(100) } else { serde_json::json!("max") };
+        assert_eq!(kwargs.as_ref().unwrap()["reasoning_effort"], expected);
         let rendered = render_chat_prompt_or_400(
             template, &req.messages, req.tools.as_deref(), true, kwargs.as_ref(),
         ).unwrap();
@@ -460,6 +461,91 @@ fn deepseek_variant_prompt_uses_native_reasoning_and_tools_without_template_fall
         }
     }
 }
+
+#[test]
+fn deepseek41_efforts_drive_native_prompt_budget_and_request_limits() {
+    use serde_json::json;
+    let reg = Some(&registry::DEEPSEEK41);
+    let encoding = engine::ChatEncoding::for_model(reg, "not a Jinja path");
+    for (wire, native, ceiling, limit) in [
+        (json!(null), 75, None, 65_536),
+        (json!("none"), 0, None, 8_192),
+        (json!("minimal"), 0, None, 8_192),
+        (json!("low"), 50, Some(512), 65_536),
+        (json!("medium"), 75, Some(2048), 65_536),
+        (json!("high"), 75, Some(8192), 65_536),
+        (json!("xhigh"), 100, None, 131_072),
+        (json!("max"), 100, None, 131_072),
+        (json!(1), 1, Some(512), 65_536),
+        (json!("50"), 50, Some(512), 65_536),
+        (json!(51), 51, Some(8192), 65_536),
+        (json!("75"), 75, Some(8192), 65_536),
+        (json!(76), 76, None, 65_536),
+        (json!("100"), 100, None, 131_072),
+    ] {
+        let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model":"loaded-alias", "messages":[{"role":"developer","content":"use tools"},
+                {"role":"user","content":"fix ports"}], "reasoning":{"effort":wire}
+        })).unwrap();
+        req.tools = request().tools;
+        let controls = reasoning_controls_from_request(&req, reg).unwrap();
+        let thinking = controls.thinking_enabled_override().unwrap_or(true);
+        assert_eq!(thinking, native != 0);
+        assert_eq!(controls.sampling(&req, true, thinking), (limit, 1.0, 1.0));
+        let kwargs = resolve_api_template_kwargs(reg, None, controls.effort);
+        let prompt = render_chat_prompt_or_400(
+            encoding, &req.messages, req.tools.as_deref(), thinking, kwargs.as_ref(),
+        ).unwrap();
+        assert_eq!(prompt.matches("<｜System｜>").count(), 1);
+        assert!(prompt.contains("use tools") && prompt.contains("<｜DSML｜ calls>"));
+        assert_eq!(prompt.contains("Reasoning Effort:"), thinking);
+        if thinking {
+            assert!(prompt.contains(&format!("Reasoning Effort: {native} ")), "{wire}");
+        }
+        let result = resolve_thinking_budget_policy(
+            reg, ReasoningChannel::DeepSeekTier, &controls, thinking, &ToolChoiceValue::Auto,
+            limit, qwen_tool_chain_state(&req.messages), None, Some(512), false, true,
+            |_| Ok(Arc::new(vec![7])),
+        ).unwrap();
+        assert_eq!(result.thinking_budget, ceiling, "{wire}");
+    }
+}
+
+#[test]
+fn deepseek41_effort_errors_aliases_and_constrained_tool_budgets() {
+    use serde_json::json;
+    let reg = Some(&registry::DEEPSEEK41);
+    for bad in [json!(0), json!(101), json!(-1), json!(true), json!(75.0), json!("1.0"),
+                json!("+1"), json!("00"), json!("101"), json!("unknown")] {
+        for field in [json!({"reasoning_effort": bad}), json!({"reasoning":{"effort":bad}})] {
+            let mut wire = json!({"model":"alias","messages":[]});
+            wire.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+            let req = serde_json::from_value(wire).unwrap();
+            assert_eq!(reasoning_controls_from_request(&req, reg).unwrap_err().param, "reasoning_effort");
+        }
+    }
+    for (effort, client, expected) in [(1, Some(1024), 512), (51, Some(300), 300),
+                                      (76, None, 512), (100, Some(600), 600)] {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model":"alias", "messages":[], "reasoning_effort":effort,
+            "reasoning":{"max_tokens":client,"effort":effort.to_string()},
+            "temperature":0.0,"top_p":0.7,"max_tokens":8000,"max_completion_tokens":2048
+        })).unwrap();
+        assert!(reasoning_controls_from_request(&req, Some(&registry::DEEPSEEK4)).is_err());
+        let controls = reasoning_controls_from_request(&req, reg).unwrap();
+        assert_eq!(controls.sampling(&req, true, true), (2048, 0.0, 0.7));
+        for choice in [ToolChoiceValue::Required, ToolChoiceValue::Function("read_file".into())] {
+            let result = resolve_thinking_budget_policy(
+                reg, ReasoningChannel::DeepSeekTier, &controls, true, &choice, 2048,
+                qwen_tool_chain_state(&req.messages), None, Some(512), false, true,
+                |_| Ok(Arc::new(vec![7])),
+            ).unwrap();
+            assert_eq!(result.thinking_budget, Some(expected));
+            assert!(result.deepseek_required_tool_mode);
+        }
+    }
+}
+
 
 #[test]
 fn deepseek41_refuses_wrong_engine_and_reserved_literals_before_generation() {

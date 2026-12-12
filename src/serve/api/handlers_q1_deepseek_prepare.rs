@@ -16,11 +16,11 @@ pub(crate) fn replay(wire:&[u8],tokenizer:&tokenizers::Tokenizer,template:&str)-
     let tools=req.tools.as_deref().ok_or_else(||anyhow::anyhow!("actual tool definitions"))?;
     ensure!(tools.len()==3,"actual canonical three tools");
     let registration=registry::find_for_architecture("deepseek4").ok_or_else(||anyhow::anyhow!("DS registry"))?;
-    let controls=reasoning_controls_from_request(&req).map_err(|_|anyhow::anyhow!("actual DS request/render/tokenize refused"))?;
+    let controls=reasoning_controls_from_request(&req, Some(&registration)).map_err(|_|anyhow::anyhow!("actual DS request/render/tokenize refused"))?;
     let thinking=resolve_api_enable_thinking(controls.thinking_enabled_override(),
         crate::serve::template_supports_enable_thinking(template));
     let kwargs=resolve_api_template_kwargs(Some(&registration),req.chat_template_kwargs.as_ref(),
-        controls.deepseek_reasoning_effort_tier());
+        controls.effort);
     ensure!(kwargs.as_ref().and_then(|k|k.get("reasoning_effort"))==Some(&serde_json::json!("max")),"DS max effort");
     let rendered=render_chat_prompt_or_400_with_generation_prompt(template,&req.messages,Some(tools),
         thinking,kwargs.as_ref(),true).map_err(|_|anyhow::anyhow!("actual DS request/render/tokenize refused"))?;

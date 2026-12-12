@@ -36,12 +36,13 @@ const DROPPED_NO_OPEN_SPAN: &str = "no open reasoning span";
 /// the ladder levels carry thinking-budget ceilings for budget-channel
 /// families and map onto DeepSeek-V4's native tiers with `medium` -> `high`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum EffortLevel {
+pub(crate) enum EffortLevel {
     Off,
     Low,
     Medium,
     High,
     Max,
+    Numeric(u8),
 }
 
 impl EffortLevel {
@@ -68,6 +69,9 @@ impl EffortLevel {
             Self::Low => Some(512),
             Self::Medium => Some(2_048),
             Self::High => Some(8_192),
+            Self::Numeric(1..=50) => Self::Low.budget(),
+            Self::Numeric(51..=75) => Self::High.budget(),
+            Self::Numeric(_) => None,
         }
     }
 
@@ -76,10 +80,20 @@ impl EffortLevel {
     /// `high` tier because DeepSeek-V4 has no native medium.
     pub(super) const fn deepseek_tier(self) -> Option<&'static str> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Numeric(_) => None,
             Self::Low => Some("low"),
             Self::Medium | Self::High => Some("high"),
             Self::Max => Some("max"),
+        }
+    }
+
+    pub(super) const fn v41_effort(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(50),
+            Self::Medium | Self::High => Some(75),
+            Self::Max => Some(100),
+            Self::Numeric(n) => Some(n),
         }
     }
 }
@@ -161,16 +175,34 @@ impl ReasoningControls {
     /// bullet 4; stock OpenCode sends `reasoning_effort: "none"` on every
     /// request).
     pub(super) fn requested_thinking_off(&self) -> bool {
-        self.effort == Some(EffortLevel::Off)
-            && self.enabled != Some(true)
-            && self.budget.is_none()
+        self.effort == Some(EffortLevel::Off) && self.enabled != Some(true) && self.budget.is_none()
     }
 
-    /// The DeepSeek-V4 native tier this request maps onto through the one
-    /// effort table (`medium` -> `high`); `None` when no effort level was
-    /// sent or the level turns thinking off.
-    pub(super) fn deepseek_reasoning_effort_tier(&self) -> Option<&'static str> {
-        self.effort.and_then(EffortLevel::deepseek_tier)
+    pub(super) fn sampling(
+        &self,
+        request: &ChatCompletionRequest,
+        v41: bool,
+        thinking: bool,
+    ) -> (usize, f32, f32) {
+        let limit = request
+            .max_completion_tokens
+            .or(request.max_tokens)
+            .unwrap_or_else(|| {
+                if !v41 {
+                    super::engine::SamplingParams::default().max_tokens
+                } else if !thinking {
+                    8_192
+                } else if self.effort.and_then(EffortLevel::v41_effort) == Some(100) {
+                    131_072
+                } else {
+                    65_536
+                }
+            });
+        (
+            limit,
+            request.temperature.unwrap_or(if v41 { 1.0 } else { 0.0 }),
+            request.top_p.unwrap_or(1.0),
+        )
     }
 }
 
@@ -181,34 +213,57 @@ impl ReasoningControls {
 /// ADR-062 D5 consequences — matching OpenAI behavior).
 pub(super) fn reasoning_controls_from_request(
     req: &ChatCompletionRequest,
+    registration: Option<&registry::ModelRegistration>,
 ) -> Result<ReasoningControls, ThinkingPolicyError> {
+    let v41 = registration.is_some_and(|reg| reg.family == "deepseek41");
     let mut controls = ReasoningControls {
         enabled: req.hf2q_enable_thinking,
         budget: req.thinking_token_budget,
         ..ReasoningControls::default()
     };
-    if let Some(raw) = req.reasoning_effort.as_deref() {
-        controls.effort = Some(parse_effort(raw, "reasoning_effort")?);
+    if let Some(raw) = &req.reasoning_effort {
+        controls.effort = Some(parse_effort(raw, "reasoning_effort", v41)?);
         controls.effort_param = Some("reasoning_effort");
     }
     if let Some(raw) = req
         .reasoning
         .as_ref()
-        .and_then(|aliases| aliases.effort.as_deref())
+        .and_then(|aliases| aliases.effort.as_ref())
     {
-        let level = parse_effort(raw, "reasoning.effort")?;
+        let param = if v41 {
+            "reasoning_effort"
+        } else {
+            "reasoning.effort"
+        };
+        let level = parse_effort(raw, param, v41)?;
         match controls.effort {
-            Some(existing) if existing != level => {
+            Some(existing)
+                if existing != level
+                    && !(v41
+                        && existing.v41_effort() == level.v41_effort()
+                        && existing.budget() == level.budget()) =>
+            {
                 return Err(ThinkingPolicyError {
                     message: "reasoning_effort and reasoning.effort disagree".into(),
-                    param: "reasoning.effort",
+                    param,
                 });
             }
             None => {
                 controls.effort = Some(level);
-                controls.effort_param = Some("reasoning.effort");
+                controls.effort_param = Some(param);
             }
             _ => {}
+        }
+    }
+    if v41 {
+        if let Some(value) = req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.get("reasoning_effort"))
+        {
+            // Native kwarg precedence must also govern the token limit and ceiling.
+            controls.effort = Some(parse_effort(value, "reasoning_effort", true)?);
+            controls.effort_param = Some("reasoning_effort");
         }
     }
     if let Some(value) = req.reasoning.as_ref().and_then(|aliases| aliases.enabled) {
@@ -285,8 +340,33 @@ pub(super) fn reasoning_controls_from_request(
     Ok(controls)
 }
 
-fn parse_effort(raw: &str, param: &'static str) -> Result<EffortLevel, ThinkingPolicyError> {
-    EffortLevel::parse(raw).ok_or_else(|| ThinkingPolicyError {
+fn parse_effort(
+    raw: &serde_json::Value,
+    param: &'static str,
+    v41: bool,
+) -> Result<EffortLevel, ThinkingPolicyError> {
+    if let Some(level) = raw.as_str().and_then(EffortLevel::parse) {
+        return Ok(level);
+    }
+    if v41 {
+        let number = match raw {
+            serde_json::Value::String(s)
+                if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                s.parse::<u8>().ok()
+            }
+            _ => raw.as_u64().and_then(|v| u8::try_from(v).ok()),
+        };
+        return number
+            .filter(|n| (1..=100).contains(n))
+            .map(EffortLevel::Numeric)
+            .ok_or_else(|| ThinkingPolicyError {
+                message: "reasoning_effort must be a named effort or an integer from 1 to 100"
+                    .into(),
+                param: "reasoning_effort",
+            });
+    }
+    Err(ThinkingPolicyError {
         message: format!(
             "{param} must be one of none, minimal, low, medium, high, xhigh, or max; got {raw:?}"
         ),
@@ -514,14 +594,28 @@ where
         tool_choice,
         ToolChoiceValue::Required | ToolChoiceValue::Function(_)
     );
-    let deepseek_required_tool_mode =
-        deepseek_required_tool_eligible || (client_budget.is_some() && constrained_tool_choice);
-    let server_budget = if deepseek_required_tool_eligible && client_budget.is_none() {
+    let v41 = registration.is_some_and(|reg| reg.family == "deepseek41");
+    let v41_tool = v41 && reasoning_forced_open && constrained_tool_choice;
+    let deepseek_required_tool_mode = deepseek_required_tool_eligible
+        || v41_tool
+        || (client_budget.is_some() && constrained_tool_choice);
+    let server_budget = if (deepseek_required_tool_eligible || v41_tool) && client_budget.is_none()
+    {
         enabled_default_thinking_budget(server_tool_budget)
     } else {
         None
     };
-    let Some(configured_budget) = client_budget.or(server_budget) else {
+    let ceiling = if v41 && reasoning_forced_open {
+        controls.effort.and_then(EffortLevel::budget)
+    } else {
+        None
+    };
+    let Some(configured_budget) = client_budget
+        .or(server_budget)
+        .into_iter()
+        .chain(ceiling)
+        .min()
+    else {
         return Ok(ThinkingBudgetResolution {
             deepseek_required_tool_mode,
             ..ThinkingBudgetResolution::default()

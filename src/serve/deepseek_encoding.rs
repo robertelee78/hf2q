@@ -81,6 +81,11 @@ pub(super) fn render_v41(
     kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> anyhow::Result<String> {
     let mut messages: Vec<v41::Message> = serde_json::from_value(serde_json::to_value(messages)?)?;
+    for message in &mut messages {
+        if message.role == "developer" {
+            message.role = "system".into();
+        }
+    }
     if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
         if messages.first().is_none_or(|message| message.role != "system") {
             messages.insert(0, v41::Message::new("system", ""));

@@ -283,7 +283,7 @@ fn replay_qwen_prefix_turns_with(
         let tools = req.tools.as_deref().expect("actual tool schemas required");
         assert_eq!(tools.len(), 3);
         registry::qwen35_tool_argument_wire_kinds(tools).unwrap();
-        let controls = reasoning_controls_from_request(&req).unwrap();
+        let controls = reasoning_controls_from_request(&req, Some(registration)).unwrap();
         let thinking = resolve_api_enable_thinking(
             controls.thinking_enabled_override(),
             crate::serve::template_supports_enable_thinking(template),
@@ -291,7 +291,7 @@ fn replay_qwen_prefix_turns_with(
         let kwargs = resolve_api_template_kwargs(
             Some(registration),
             req.chat_template_kwargs.as_ref(),
-            controls.deepseek_reasoning_effort_tier(),
+            controls.effort,
         );
         assert_eq!(
             kwargs.as_ref().unwrap().get("preserve_thinking"),

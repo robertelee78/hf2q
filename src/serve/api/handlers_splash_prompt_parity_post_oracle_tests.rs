@@ -50,7 +50,7 @@ fn hf2q_prompt(template: &str, architecture: &str, request: &Value) -> String {
         "the Splash arm serves text only"
     );
     let registration = registry::find_for_architecture(architecture).unwrap();
-    let controls = reasoning_controls_from_request(&req).unwrap();
+    let controls = reasoning_controls_from_request(&req, Some(&registration)).unwrap();
     let thinking = resolve_api_enable_thinking(
         controls.thinking_enabled_override(),
         crate::serve::template_supports_enable_thinking(template),
@@ -58,7 +58,7 @@ fn hf2q_prompt(template: &str, architecture: &str, request: &Value) -> String {
     let kwargs = resolve_api_template_kwargs(
         Some(&registration),
         req.chat_template_kwargs.as_ref(),
-        controls.deepseek_reasoning_effort_tier(),
+        controls.effort,
     );
     assert_eq!(
         kwargs.as_ref().unwrap().get("preserve_thinking"),

@@ -1193,7 +1193,7 @@ pub enum OverflowPolicy {
 #[serde(deny_unknown_fields)]
 pub struct ReasoningAliases {
     #[serde(default)]
-    pub effort: Option<String>,
+    pub effort: Option<serde_json::Value>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -1258,9 +1258,10 @@ pub struct ChatCompletionRequest {
     /// effort table (ADR-062 D5): `none`/`minimal` turn thinking off; `low`
     /// carries a 512-token thinking budget; `medium` 2048; `high` 8192;
     /// `xhigh`/`max` no ceiling; DeepSeek-V4's native tiers are mapped from
-    /// the same table with `medium` -> `high`.
+    /// the same table with `medium` -> `high`. V4.1 also accepts integers
+    /// 1..=100. Validate after resolving the loaded family, not the model alias.
     #[serde(default)]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<serde_json::Value>,
     /// Nested reasoning-control aliases (ADR-062 D5): `reasoning.effort`,
     /// `reasoning.enabled`, and `reasoning.max_tokens` resolve through the
     /// same one effort table as their top-level counterparts.

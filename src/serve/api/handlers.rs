@@ -44,7 +44,7 @@ use super::qwen_thinking_policy::{
 use super::reasoning_controls::enabled_default_thinking_budget;
 use super::reasoning_controls::{
     reasoning_channel_for, reasoning_controls_from_request, resolve_thinking_budget_policy,
-    ReasoningChannel,
+    EffortLevel, ReasoningChannel,
 };
 use super::registry;
 use super::schema::{
@@ -1761,7 +1761,7 @@ pub(crate) fn resolve_api_enable_thinking(
 pub(crate) fn resolve_api_template_kwargs(
     registration: Option<&registry::ModelRegistration>,
     request_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
-    deepseek_reasoning_effort: Option<&'static str>,
+    effort: Option<EffortLevel>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let mut resolved = request_kwargs.cloned().unwrap_or_default();
     if registration.is_some_and(|candidate| candidate.family == "qwen35") {
@@ -1769,16 +1769,15 @@ pub(crate) fn resolve_api_template_kwargs(
             .entry("preserve_thinking")
             .or_insert(serde_json::Value::Bool(true));
     }
-    if registration.and_then(registry::ModelRegistration::deepseek_encoding).is_some() {
-        if let Some(tier) = deepseek_reasoning_effort {
-            // ADR-062 D5: the one effort table maps every level onto
-            // DeepSeek-V4's native tiers (`medium` -> `high`; `none`/`minimal`
-            // turn thinking off upstream, so they carry no tier). An explicit
-            // chat_template_kwargs value retains precedence and remains
-            // subject to the native tier validator.
-            resolved
-                .entry("reasoning_effort")
-                .or_insert_with(|| serde_json::Value::String(tier.to_owned()));
+    if registration.is_some_and(|reg| reg.family == "deepseek41") {
+        if let Some(n) = effort.and_then(EffortLevel::v41_effort) {
+            resolved.insert("reasoning_effort".into(), n.into());
+        } else if effort == Some(EffortLevel::Off) {
+            resolved.remove("reasoning_effort");
+        }
+    } else if registration.is_some_and(|reg| reg.family == "deepseek4") {
+        if let Some(tier) = effort.and_then(EffortLevel::deepseek_tier) {
+            resolved.entry("reasoning_effort").or_insert_with(|| tier.into());
         }
     }
     (!resolved.is_empty()).then_some(resolved)
@@ -2069,7 +2068,8 @@ where
     // Contradictory combinations are a 400, and a family whose template has
     // no thinking channel rejects every reasoning control instead of
     // accepting-and-ignoring it.
-    let reasoning_controls = reasoning_controls_from_request(req).map_err(|error| {
+    let v41 = engine.registration().is_some_and(|reg| reg.family == "deepseek41");
+    let reasoning_controls = reasoning_controls_from_request(req, engine.registration()).map_err(|error| {
         ApiError::invalid_request(error.message, Some(error.param.into())).into_response()
     })?;
     let template_supports_thinking =
@@ -2101,7 +2101,7 @@ where
     // templates keep their intended mode.
     let enable_thinking = resolve_api_enable_thinking(
         reasoning_controls.thinking_enabled_override(),
-        template_supports_thinking,
+        v41 || template_supports_thinking,
     );
     // ADR-005 iter-229 Decision 4: extra Jinja context vars (e.g.
     // preserve_thinking) ride the whole render path; reserved-key
@@ -2114,7 +2114,7 @@ where
     let resolved_template_kwargs = resolve_api_template_kwargs(
         engine.registration(),
         req.chat_template_kwargs.as_ref(),
-        reasoning_controls.deepseek_reasoning_effort_tier(),
+        reasoning_controls.effort,
     );
     let template_kwargs = resolved_template_kwargs.as_ref();
     let (prompt_tokens, _prompt_len, summarized_messages, summary_tokens) =
@@ -2232,10 +2232,7 @@ where
         }
         None => false,
     };
-    let max_tokens = req
-        .max_completion_tokens
-        .or(req.max_tokens)
-        .unwrap_or(SamplingParams::default().max_tokens);
+    let (max_tokens, temperature, top_p) = reasoning_controls.sampling(req, v41, enable_thinking);
     let constrained_tool_choice = matches!(
         &tool_choice,
         super::schema::ToolChoiceValue::Required | super::schema::ToolChoiceValue::Function(_)
@@ -2430,8 +2427,8 @@ where
         _ => None,
     };
     let mut params = SamplingParams {
-        temperature: req.temperature.unwrap_or(0.0),
-        top_p: req.top_p.unwrap_or(1.0),
+        temperature,
+        top_p,
         top_k: req.top_k.map(|v| v as usize).unwrap_or(0),
         repetition_penalty: req
             .repetition_penalty
@@ -13435,7 +13432,7 @@ mod api_thinking_default_tests {
         let registration = registry::find_for("deepseek-v4-flash")
             .or_else(|| registry::find_for("deepseek4"))
             .expect("DeepSeek-V4 registration");
-        let resolved = resolve_api_template_kwargs(Some(&registration), None, Some("max"))
+        let resolved = resolve_api_template_kwargs(Some(&registration), None, Some(EffortLevel::Max))
             .expect("top-level reasoning effort must produce template kwargs");
         assert_eq!(
             resolved.get("reasoning_effort"),
@@ -13456,18 +13453,17 @@ mod api_thinking_default_tests {
             "reasoning_effort": "none"
         }))
         .unwrap();
-        let controls = reasoning_controls_from_request(&request).unwrap();
-        assert_eq!(controls.effort, Some(EffortLevel::Off));
-        assert_eq!(controls.thinking_enabled_override(), Some(false));
-        assert_eq!(controls.deepseek_reasoning_effort_tier(), None);
         let registration = registry::find_for("deepseek-v4-flash")
             .or_else(|| registry::find_for("deepseek4"))
             .expect("DeepSeek-V4 registration");
+        let controls = reasoning_controls_from_request(&request, Some(&registration)).unwrap();
+        assert_eq!(controls.effort, Some(EffortLevel::Off));
+        assert_eq!(controls.thinking_enabled_override(), Some(false));
         assert!(
             resolve_api_template_kwargs(
                 Some(&registration),
                 None,
-                controls.deepseek_reasoning_effort_tier()
+                controls.effort
             )
             .is_none(),
             "thinking off carries no reasoning_effort tier kwarg"
@@ -13479,17 +13475,13 @@ mod api_thinking_default_tests {
             "reasoning_effort": "medium"
         }))
         .unwrap();
-        let medium_controls = reasoning_controls_from_request(&medium).unwrap();
+        let medium_controls = reasoning_controls_from_request(&medium, Some(&registration)).unwrap();
         assert_eq!(medium_controls.effort, Some(EffortLevel::Medium));
         assert_eq!(medium_controls.thinking_enabled_override(), Some(true));
-        assert_eq!(
-            medium_controls.deepseek_reasoning_effort_tier(),
-            Some("high")
-        );
         let resolved = resolve_api_template_kwargs(
             Some(&registration),
             None,
-            medium_controls.deepseek_reasoning_effort_tier(),
+            medium_controls.effort,
         )
         .expect("a ladder level must produce template kwargs");
         assert_eq!(
@@ -13509,7 +13501,7 @@ mod api_thinking_default_tests {
             serde_json::Value::String("high".into()),
         );
         let resolved =
-            resolve_api_template_kwargs(Some(&registration), Some(&request), Some("max"))
+            resolve_api_template_kwargs(Some(&registration), Some(&request), Some(EffortLevel::Max))
                 .expect("explicit compatibility kwarg must be retained");
         assert_eq!(
             resolved.get("reasoning_effort"),

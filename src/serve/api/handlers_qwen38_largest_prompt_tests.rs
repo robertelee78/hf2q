@@ -134,7 +134,7 @@ fn render_ids(
     assert_eq!(req.messages.len(), 1);
     assert!(req.tools.is_none());
     let reg = registry::find_for_architecture("qwen35").unwrap();
-    let controls = reasoning_controls_from_request(&req).unwrap();
+    let controls = reasoning_controls_from_request(&req, Some(&reg)).unwrap();
     let thinking = resolve_api_enable_thinking(
         controls.thinking_enabled_override(),
         crate::serve::template_supports_enable_thinking(template),
@@ -142,7 +142,7 @@ fn render_ids(
     let kwargs = resolve_api_template_kwargs(
         Some(&reg),
         req.chat_template_kwargs.as_ref(),
-        controls.deepseek_reasoning_effort_tier(),
+        controls.effort,
     );
     assert_eq!(reg.family, "qwen35");
     assert!(
