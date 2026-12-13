@@ -3,6 +3,7 @@
 use super::*;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_experts,
+    served_expert_input_dtype,
 };
 impl Encode<'_, '_> {
     pub(super) fn served_experts(
@@ -84,9 +85,18 @@ impl Encode<'_, '_> {
             )?;
             return Ok(sum);
         }
+        // The router uses the widened hidden state. Pack it once for all
+        // selected experts; down consumes the weighted result in place.
+        let packed;
+        let input = if served_expert_input_dtype(self.rows, self.shape) == DType::BF16 {
+            packed = self.bf16(input)?;
+            &packed
+        } else {
+            input
+        };
         let activated = alloc(
             self.device,
-            DType::F32,
+            input.dtype(),
             vec![rows, inter],
             "weighted experts",
         )?;
