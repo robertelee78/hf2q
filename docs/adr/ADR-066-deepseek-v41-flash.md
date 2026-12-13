@@ -5,6 +5,7 @@
 - **Updated:** 2026-12-07 — owner priority: latest full-quality V4.1-Flash-1017, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
 - **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
 - **Amendment (2026-12-12):** [Owner decision](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7640633166): the full B1 comparison is an ad hoc diagnostic, not a development, CI, merge or release requirement. References to the B1/S4 invariance gate mean the change-specific 0731 regression checks below.
+- **Amendment (2026-12-13):** [Owner decision](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7679902221): B6 uses plain MLX-Serve for target accuracy and matched committed history for draft accuracy. Automatic MLX-Serve remains the speed and task benchmark.
 - **History (2026-11-02):** the owner added UD-IQ1_S serving on a 128 GiB M5 Max after a peer field report of about 360 tok/s prefill and 35 tok/s decode. It was then the first target; the 2026-12-07 priority supersedes that ordering.
 - **History (2026-11-03):** N-IQ2XXS was pulled ahead for ADR-063 Q4-DS4-RACE (#667), with owner approval of `docs/research/adr066-iq2xxs-subset-design.md` §3. Its types and kernels are reused, not implemented again.
 - **Deciders:** Robert E. Lee (product owner)
@@ -157,8 +158,8 @@ Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private ten
 - **Optional B1 comparison.** Use the full 480-observation comparison only when a change to core 0731 execution raises a specific correctness or performance question that warrants it. Record the question first. Neither touching shared files nor cutting a release triggers it. When selected, compare the candidate and pre-change main in the same reserved window on the same macOS and Metal build. Require byte-identical logits, transcripts, serialized anchor images and diagnostic per-layer dumps across the B1 corpus. Only a declared intentional arithmetic change with independent review may instead use identical greedy transcripts, logit max-abs ≤ 1e-3 and top-5 agreement. In paired interleaved runs, decode and prefill medians must not slow by more than the larger of 2% and the same-window A/A noise floor (speedups pass). The frozen golden detects drift; if investigating across OS or Metal builds, recapture the baseline with the pre-change binary on the comparison host.
 - **Synthetic oracle parity.** Quantization, selection and hash kernels fed the oracle's own inputs MUST produce bit-identical outputs. Floating-point ops MUST stay within a norm-wise relative error bound expressed in BF16 rounding units. End-to-end comparisons on the B3 models are teacher-forced: per-position KL divergence and top-1 agreement within bounds. All bounds are calibrated in B3 from oracle-versus-oracle perturbation (for example a different reduction order) and frozen in B6 before the first Metal comparison.
 - **Route references.** Within one declared numerical mode, joint decode is bitwise equal to serial decode; cooperative prefill is bitwise equal to solo prefill with the same chunk plan; a mixed step is bitwise equal to its solo parts. Matrix and chunked full-forward prefill use the token-serial oracle and B6 bounds. Speculative greedy tokens MUST be bitwise identical to non-speculative tokens under that same mode, including tie, grammar and stopping policy; a B6 tolerance between different engines or modes cannot excuse a speculative decision mismatch. Sampling MUST preserve the target distribution under the declared seed/policy; draft randomness is separate from target randomness and both state transitions are specified. Approximate CED is not claimed byte-identical to full-forward, nor are different engines' sampled transcripts claimed identical.
-- **Real-model correctness.** Q2a runs the lossless profile's full-forward diagnostic through the B3 real-dimension, teacher-forced comparison for layers 0, 1, 2, 14, 20, 24 and 39, one resident layer at a time. G7 separately localizes served-mode deviations against that diagnostic and the pinned mlx-serve reference. The oracle independently decodes the same weights, so implementation error is not confused with quantization loss. M2 applies the diagnostic rules to UD-IQ1_S.
-- **Real-model quality.** The primary served quality baseline is mlx-serve on the pinned unpruned Lossless pack. Q2a/Q3/Q4 MUST preserve its quality and actual coding/tool/vision outcomes under B6's teacher-forced and task-based criteria. Once qualified, hf2q's lossless profile is the internal reference for additional Q2b/Q2c artifacts. Unsloth quality figures remain labelled third-party context, not thresholds. Weight-value preservation, numerical-mode differences and quantization loss are reported separately.
+- **Real-model correctness.** Q2a runs the lossless profile's full-forward diagnostic through the B3 real-dimension, teacher-forced comparison for layers 0, 1, 2, 14, 20, 24 and 39, one resident layer at a time. G7 separately localizes served-mode numerical deviations against that diagnostic and B6's pinned plain MLX-Serve target and matched-history draft references. The oracle independently decodes the same weights, so implementation error is not confused with quantization loss. M2 applies the diagnostic rules to UD-IQ1_S.
+- **Real-model quality.** On the pinned unpruned Lossless pack, Q2a/Q3/Q4 MUST meet B6's numerical criteria against plain MLX-Serve and its matched-history draft reference, and preserve actual coding/tool/vision outcomes against automatic MLX-Serve. Once qualified, hf2q's lossless profile is the internal reference for additional Q2b/Q2c artifacts. Unsloth quality figures remain labelled third-party context, not thresholds. Weight-value preservation, numerical-mode differences and quantization loss are reported separately.
 
 The [B6 thresholds](../research/adr066-thresholds.json) apply to E5, E6,
 G4–G7, D3, D4, M1–M3, Q2a–Q2c, Q3 and Q4. Use the diagnostic limits for
@@ -353,6 +354,33 @@ Delivery boundary: Merged to main.
 Outcome: Every numeric pass criterion in this ADR is fixed before the evidence it judges exists.
 
 Requirement: Before the first candidate result, B6 MUST freeze the full-forward oracle/layer bounds, served-mode quality and DSpark envelopes, prefix-reuse slack, and comparison noise rule. The full-quality target MUST match or exceed mlx-serve's prefill/decode throughput, with no regression in first-semantic-token or cached-turn latency beyond that noise envelope, at matched prompts, context, sampling and concurrency. Freeze cold 8K/128K/1M and warm-suffix cells, coding/tool/vision outcomes, and the numerical-mode adapter; an empty SSE role event is not TTFT. Section M retains its own M1-relative criteria. Any later threshold change or accepted shortfall requires an explicit owner amendment, not a post-hoc passing verdict.
+
+For served numerical accuracy, use the pinned MLX-Serve Lossless model in
+plain mode. Speculation changes the reference's numerical schedule: even
+with the [same committed inputs](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7678176652),
+its automatic and single-token paths can select different tokens. Apply these
+rules to G7, Q2a and every consumer of the same served comparison:
+
+- **Target and vision:** independently capture full-vocabulary, pre-sampling
+  reference logits. Preserve the frozen prefill chunks, CED and attention
+  settings, head, image positions, primers and cache lineage. After prefill,
+  force the recorded committed IDs one at a time, with drafting and copy
+  proposals disabled. Do not substitute a new free-running conversation.
+- **DSpark:** compare the independently computed reference stages on that
+  same committed history, with identical draft inputs and stage positions.
+  Rebuild the reference draft window from its own target activations, never
+  from hf2q or from tentative rows. Do not score a draft as a target token.
+- **Evidence:** bind the original cases and positions, both schedules,
+  binaries, adapter, weights, effective settings and control observations
+  before qualification. Missing rows, unmatched histories or an unverified
+  observer leave the comparison unqualified. Keep all per-case B6 limits,
+  same-mode bitwise checks and rollback obligations. An hf2q self-comparison
+  cannot establish reference accuracy.
+- **Performance and outcomes:** the working automatic MLX-Serve configuration
+  remains the opponent for speed, latency and task results. Keep every
+  required control arm. Preserve the automatic-schedule logit comparison
+  and its previous results as diagnostics, not a numerical release verdict.
+  This amendment does not change the threshold file or grant a pass.
 
 Reference collection deadlines are resource policies, not acceptance thresholds.
 The default matrix aggregator requires one exact plan and source identity.
@@ -1060,12 +1088,13 @@ prefill chunk width, even when other slots are idle. This keeps the decoder
 replay boundary independent of concurrent requests and unary versus streamed
 delivery. It does not divide the context length between slots.
 
-To repeat the trained comparison on a reserved host, use the frozen
+To repeat the automatic-schedule diagnostic on a reserved host, use the frozen
 `served_ledger` session directory (`ROOT`, with `teacher.json` and the
 original capture/control pairs), its independently recorded ledger
 `SHA256`, the C9a lossless descriptor `MODEL` and a fresh output path
 `OUT`. Stop the reference before loading hf2q. The ignored test runs the
-original block schedule; neither it nor the observer measures throughput.
+original block schedule. Its exit status is not the B6 plain-reference
+verdict. Neither this replay nor the observer measures throughput.
 
 ```sh
 HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
@@ -1079,7 +1108,8 @@ PYTHONPATH=scripts python3 -m adr066_replay.served_quality \
 
 Acceptance:
 
-- Teacher-forced and task-based quality remains within B6 bounds against the pinned Lossless reference; every difference from full-forward diagnostics is attributed to a declared mode.
+- Teacher-forced target and vision logits meet B6 bounds against plain MLX-Serve on the pinned Lossless pack. Draft logits meet their own bounds on identical committed history. Attribute every difference from full-forward diagnostics to a declared mode.
+- Task outcomes meet B6 requirements against automatic MLX-Serve on that same pack.
 - CED preserves committed global rows, open compressor groups and decoder-stale state through chunks, cancellation, warm reuse, growth and restart. Approximate sliced-prefix replay is not reported as an exact anchor restore.
 - Numerical settings bind cache and draft identity. Same-grid changed images invalidate the affected prefix; rejected draft tokens never reach unary/SSE/tool publication.
 - One- and four-client routes preserve the declared isolation/transaction rules; sampled distribution/quality is checked independently of path-dependent seeded text.
@@ -2077,7 +2107,7 @@ Acceptance:
 
 - The Numerical contract's independent source-value, per-layer and served-quality bounds pass.
 - Draft and vision stages match independent official-reference computations on the same decoded weights; input RGB/preprocessing identities are explicit.
-- Compare teacher-forced logits and actual coding/tool/vision outcomes against the working mlx-serve baseline; localize deviations rather than requiring identical sampled strings across different speculative schedules.
+- Apply B6's plain target and matched-history draft comparisons to teacher-forced logits. Compare actual coding/tool/vision outcomes against automatic MLX-Serve; localize deviations rather than requiring identical sampled strings across different speculative schedules.
 - Verify sampled Engram rows through independent decoding, with exact file/table identity.
 - Retain weight-losslessness and runtime-mode evidence separately; the publisher's “Lossless” label alone is not proof.
 
