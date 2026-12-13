@@ -13,8 +13,8 @@ use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_grouped_bf16;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use mlx_native::ops::transpose::permute_021_f32;
 
-const HEADS: usize = 64;
-const DIM: usize = 512;
+pub(super) const HEADS: usize = 64;
+pub(super) const DIM: usize = 512;
 const WINDOW: usize = 128;
 const FP8: DeepSeek41ActivationFormat = DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32;
 
@@ -79,7 +79,15 @@ impl Rotary {
     }
 }
 
-impl Encode<'_, '_> {
+impl<'a> Encode<'a, '_> {
+    pub(super) fn attention_phases(&self, layer: usize) -> &'a MlxBuffer {
+        if self.cfg.layer_plans[layer].ratio() != 0 {
+            &self.rotary.compressed
+        } else {
+            &self.rotary.base
+        }
+    }
+
     fn rotate(&mut self, x: &MlxBuffer, phases: &MlxBuffer, inverse: bool) -> Result<MlxBuffer> {
         let [rows, heads, dim] = *x.shape() else {
             anyhow::bail!("expected V4.1 [rows,heads,dim]")
@@ -122,15 +130,43 @@ impl Encode<'_, '_> {
         buffers: &LayerBuffers<'_>,
         flash: bool,
     ) -> Result<MlxBuffer> {
-        let ratio = self.cfg.layer_plans[layer].ratio();
-        let compressed = ratio != 0;
-        let phases = if compressed {
-            &self.rotary.compressed
-        } else {
-            &self.rotary.base
-        };
+        let phases = self.attention_phases(layer);
         let (qr, q) = self.query(layer, x, phases)?;
         let window = self.window(layer, x, phases)?;
+        let output = alloc(
+            self.device,
+            // Wide served heads are already BF16 after inverse rotation.
+            // Keep them compact through the grouped A projection.
+            if self.served.is_none()
+                || (self.rows >= 2048 && matches!(self.shape, DeepSeek41Shape::Main))
+            {
+                DType::BF16
+            } else {
+                DType::F32
+            },
+            q.shape().to_vec(),
+            "V4.1 attention output",
+        )?;
+        self.attention_heads(layer, x, arena, buffers, flash, qr, q, window, &output)?;
+        self.attention_output(layer, &output, phases)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_heads(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+        arena: &mut Forward<'_>,
+        buffers: &LayerBuffers<'_>,
+        flash: bool,
+        qr: MlxBuffer,
+        q: MlxBuffer,
+        window: MlxBuffer,
+        output: &MlxBuffer,
+    ) -> Result<()> {
+        let ratio = self.cfg.layer_plans[layer].ratio();
+        let compressed = ratio != 0;
+        let phases = self.attention_phases(layer);
         if let Some(cut) = buffers.cut {
             // Preserve the encoder keys just outside the final ring.
             let count = cut.windows.shape()[1];
@@ -169,24 +205,10 @@ impl Encode<'_, '_> {
                 )
             })
             .transpose()?;
-        let output = alloc(
-            self.device,
-            // Wide served heads are already BF16 after inverse rotation.
-            // Keep them compact through the grouped A projection.
-            if self.served.is_none()
-                || (self.rows >= 2048 && matches!(self.shape, DeepSeek41Shape::Main))
-            {
-                DType::BF16
-            } else {
-                DType::F32
-            },
-            q.shape().to_vec(),
-            "V4.1 attention output",
-        )?;
         let slab = buffers.attention_kv;
         self.session.barrier_between(
             &[&q, slab, &window, sinks, top_k.unwrap_or(slab)],
-            &[&output, self.invalid],
+            &[output, self.invalid],
         );
         let p = DeepSeek41AttentionParams {
             start_pos: self.start as u32,
@@ -206,7 +228,7 @@ impl Encode<'_, '_> {
                 top_k,
                 scores.as_ref(),
                 self.invalid,
-                &output,
+                output,
                 &p,
             )?;
         } else if self.rows <= 16 && self.floor.is_none() {
@@ -252,7 +274,7 @@ impl Encode<'_, '_> {
                 phases,
                 &scratch,
                 self.invalid,
-                &output,
+                output,
                 &p,
                 k,
                 policy,
@@ -296,7 +318,7 @@ impl Encode<'_, '_> {
                     "Flash-1017 served attention"
                 );
                 let incoming = slice(&window, 1)?;
-                let out = slice(&output, 1)?;
+                let out = slice(output, 1)?;
                 let picks = top_k.map(|x| slice(x, 1)).transpose()?;
                 self.session.barrier_between(&[slab], &[&out, self.invalid]);
                 dispatch_deepseek41_prefill(
@@ -321,7 +343,7 @@ impl Encode<'_, '_> {
         }
         #[cfg(test)]
         {
-            for (name, view) in [("q", &q), ("output", &output), ("sinks", sinks)] {
+            for (name, view) in [("q", &q), ("output", output), ("sinks", sinks)] {
                 trace::hold(&format!("blk.{layer}.{name}"), view)?;
             }
             if let Some(ids) = top_k {
@@ -329,7 +351,7 @@ impl Encode<'_, '_> {
             }
         }
         if self.served.is_none() || (self.rows <= 16 && self.floor.is_none()) {
-            self.commit_window(&window, &output, slab, &p, self.rows)?;
+            self.commit_window(&window, output, slab, &p, self.rows)?;
         }
         #[cfg(test)]
         {
@@ -351,7 +373,7 @@ impl Encode<'_, '_> {
                 }
             }
         }
-        self.attention_output(layer, &output, phases)
+        Ok(())
     }
 
     fn commit_window(
@@ -388,12 +410,24 @@ impl Encode<'_, '_> {
         x: &MlxBuffer,
         phases: &MlxBuffer,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
+        let (qr, q) = self.project_query(layer, x)?;
+        Ok((qr, self.rotate_query(&q, phases)?))
+    }
+
+    pub(super) fn project_query(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+    ) -> Result<(MlxBuffer, MlxBuffer)> {
         let a = self.linear(x, &format!("blk.{layer}.attn_q_a.weight"), true, true)?;
         let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
         // Only q_a is normalized. There is no per-head normalization after q_b.
         let q = self.linear(&qr, &format!("blk.{layer}.attn_q_b.weight"), true, true)?;
-        let q = self.rotate(&q.with_shape(vec![self.rows, HEADS, DIM])?, phases, false)?;
         Ok((qr, q))
+    }
+
+    pub(super) fn rotate_query(&mut self, q: &MlxBuffer, phases: &MlxBuffer) -> Result<MlxBuffer> {
+        self.rotate(&q.with_shape(vec![self.rows, HEADS, DIM])?, phases, false)
     }
 
     pub(super) fn window(
@@ -402,8 +436,23 @@ impl Encode<'_, '_> {
         x: &MlxBuffer,
         phases: &MlxBuffer,
     ) -> Result<MlxBuffer> {
+        let kv = self.project_window(layer, x)?;
+        self.rotate_window(layer, &kv, phases)
+    }
+
+    pub(super) fn project_window(&mut self, layer: usize, x: &MlxBuffer) -> Result<MlxBuffer> {
         let kv = self.linear(x, &format!("blk.{layer}.attn_kv.weight"), true, true)?;
-        let kv = self.norm(&kv, &format!("blk.{layer}.attn_kv_a_norm.weight"))?;
+        self.norm(&kv, &format!("blk.{layer}.attn_kv_a_norm.weight"))
+    }
+
+    pub(super) fn rotate_window(
+        &mut self,
+        layer: usize,
+        kv: &MlxBuffer,
+        phases: &MlxBuffer,
+    ) -> Result<MlxBuffer> {
+        #[cfg(not(test))]
+        let _ = layer;
         let kv = self.rope(&kv.with_shape(vec![self.rows, 1, DIM])?, phases, false)?;
         let window = self
             .quant_bf16(&kv.with_shape(vec![self.rows, DIM])?, FP8)?
@@ -430,7 +479,11 @@ impl Encode<'_, '_> {
             trace::quant(&format!("blk.{layer}.values"), &rotated, &values)?;
             values
         };
-        let projected = self.output_groups(layer, &values)?;
+        self.project_heads(layer, &values)
+    }
+
+    pub(super) fn project_heads(&mut self, layer: usize, values: &MlxBuffer) -> Result<MlxBuffer> {
+        let projected = self.output_groups(layer, values)?;
         self.linear(
             &projected,
             &format!("blk.{layer}.attn_output_b.weight"),
