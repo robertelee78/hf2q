@@ -56,6 +56,7 @@ pub(super) struct StaticInspection {
     pub(super) kv_fixed_bytes_per_slot: u64,
     pub(super) vision: String,
     pub(super) projector: Option<PathBuf>,
+    pub(super) glp: Option<String>,
     pub(super) support: Result<&'static str>,
 }
 
@@ -179,6 +180,16 @@ fn inspect(
             "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and experimental deepseek41"
         );
     }
+    if let Some(path) = &args.glp {
+        anyhow::ensure!(
+            architecture == "deepseek41",
+            "capability_unsupported: --glp inspection requires a deepseek41 target"
+        );
+        anyhow::ensure!(
+            path != Path::new("auto") && path.is_file(),
+            "--glp inspection requires an explicit local GGUF file"
+        );
+    }
     if let Some(path) = &args.dspark {
         use crate::inference::models::deepseek4::dspark;
         anyhow::ensure!(
@@ -278,9 +289,25 @@ fn inspect(
             context.effective_tokens,
             args.mmproj.as_deref(),
         )
+        .and_then(|prepared| {
+            let glp = args
+                .glp
+                .as_deref()
+                .map(|path| {
+                    crate::inference::glp::flash1017::read(path, &prepared.bundle, args.glp_alpha, &gguf)
+                })
+                .transpose()
+                .map_err(|error| {
+                    // The launcher reads one verdict line. Keep the binding
+                    // failure actionable without emitting metadata controls.
+                    anyhow::anyhow!("GLP inspection failed: {}", format!("{error:#}").escape_debug())
+                })?;
+            Ok((prepared, glp))
+        })
     });
     let mut v41_admission = None;
     let mut v41_vision = None;
+    let mut glp = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
         let report = (|| -> Result<String> {
@@ -293,8 +320,11 @@ fn inspect(
                 },
                 capacity.physical_memory_bytes()?,
             )?;
-            if let Some(Ok(prepared)) = &v41 {
+            if let Some(Ok((prepared, glp))) = &v41 {
                 prepared.plan_companions(&mut plan)?;
+                if let Some(envelope) = glp {
+                    crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
+                }
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
             }
             let text = plan.report(&capacity, kv_budget.bytes)?;
@@ -395,7 +425,19 @@ fn inspect(
         }
         "deepseek41" => {
             support = (|| -> Result<&'static str> {
-                let prepared = v41.context("missing deepseek41 preflight")??;
+                let (prepared, envelope) = v41.context("missing deepseek41 preflight")??;
+                if let Some(envelope) = envelope {
+                    let vector = envelope.vector();
+                    // Never interpolate free-form GGUF metadata into the launcher report.
+                    glp = Some(format!(
+                        "hook={} mode={:?} alpha={} layers={:?} cache_identity={} (inspection only)",
+                        vector.hook_point.as_str(),
+                        vector.mode,
+                        envelope.alpha(),
+                        vector.layers.keys(),
+                        hex::encode(envelope.cache_identity()),
+                    ));
+                }
                 if let Some(path) = &args.dspark {
                     prepared.check_draft_path(path)?;
                 }
@@ -536,6 +578,7 @@ fn inspect(
         kv_fixed_bytes_per_slot,
         vision,
         projector,
+        glp,
         support,
     })
 }

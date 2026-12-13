@@ -52,6 +52,8 @@ pub enum DraftPolicy {
 pub struct CacheIdentity {
     pub model_sha256: [u8; 32],
     pub engram_sha256: [u8; 32],
+    /// F1s binds raw vector bytes, target geometry, hook and effective dose.
+    pub glp_sha256: Option<[u8; 32]>,
     pub replay: ReplayPolicy,
     pub attention: AttentionPrecision,
     pub flash_attention: bool,
@@ -95,6 +97,10 @@ impl CacheIdentity {
             }
         }
         hash_topology(&mut hash, config)?;
+        if let Some(key) = self.glp_sha256 {
+            hash.update(b"\0glp\0v1\0");
+            hash.update(key);
+        }
         Ok(hash.finalize().into())
     }
 }

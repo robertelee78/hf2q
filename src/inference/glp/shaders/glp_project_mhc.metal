@@ -5,7 +5,7 @@
 // stream) pair — the host dispatches grid = rows*hc*256 threads with
 // threads_per_threadgroup = 256. Threadgroup id maps to (row, stream);
 // columns are covered strided. Per-stream norms arrive in buffer(3): the
-// shared-direction form repeats one norm; the per-stream form
+// shared-direction form reads only norm 0; the per-stream form
 // (per_stream_directions) carries each stream's own norm, so unequal
 // per-stack norms scale correctly.
 

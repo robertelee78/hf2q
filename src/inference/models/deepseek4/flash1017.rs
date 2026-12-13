@@ -17,6 +17,7 @@ mod joint;
 mod joint_tests;
 mod linear;
 mod served;
+mod steering;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -36,6 +37,7 @@ use super::forward::EmbeddingArena;
 use super::forward_support::{alloc, alloc_persistent, LayerScratch};
 use super::layer_plan::LayerPlan;
 use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
+use crate::inference::glp::{envelope::Envelope, BoundGlp, GlpHookPoint};
 use crate::serve::gpu::GpuContext;
 use anyhow::{ensure, Context, Result};
 use attention::Rotary;
@@ -83,6 +85,7 @@ pub struct Flash1017 {
     cache: Cache,
     extra_slots: Vec<joint::Slot>,
     identity: CacheIdentity,
+    glp: Option<BoundGlp>,
     max_rows: usize,
     flash: bool,
 }
@@ -111,9 +114,10 @@ impl Flash1017 {
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
+        glp: Option<Envelope>,
     ) -> Result<Self> {
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        Self::load_graph(&gguf, ctx, identity, context, max_rows)
+        Self::load_graph(&gguf, ctx, identity, context, max_rows, glp)
     }
 
     pub(crate) fn load_dspark(
@@ -123,10 +127,11 @@ impl Flash1017 {
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
+        glp: Option<Envelope>,
     ) -> Result<(Self, Draft)> {
         use super::dspark::{DsparkTargetWeights, DsparkWeights};
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        let model = Self::load_graph(&gguf, ctx, identity, context, max_rows)?;
+        let model = Self::load_graph(&gguf, ctx, identity, context, max_rows, glp)?;
         let device = model.ctx.device().clone();
         let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
         let weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
@@ -144,7 +149,12 @@ impl Flash1017 {
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
+        glp: Option<Envelope>,
     ) -> Result<Self> {
+        ensure!(
+            identity.glp_sha256.as_ref() == glp.as_ref().map(Envelope::cache_identity),
+            "Flash-1017 GLP and cache identity disagree"
+        );
         let served = identity.replay == ReplayPolicy::CedLastWindow;
         ensure!(
             if served {
@@ -188,6 +198,24 @@ impl Flash1017 {
                     && cfg.num_experts_per_tok as usize == s.top_k()
             })
             .context("unsupported V4.1 verifier geometry")?;
+        let glp = glp
+            .map(|envelope| {
+                ensure!(
+                    cfg.hidden_size == 5120 && cfg.num_hidden_layers == 40,
+                    "Flash-1017 GLP requires the full checkpoint geometry"
+                );
+                let bound = envelope.bind_flash1017(ctx.device())?;
+                tracing::info!(
+                    hook = bound.vector.hook_point.as_str(),
+                    mode = ?bound.mode(),
+                    alpha = bound.alpha,
+                    layers = ?bound.vector.layers.keys(),
+                    cache_identity = %hex::encode(identity.glp_sha256.expect("checked GLP key")),
+                    "bound Flash-1017 GLP"
+                );
+                Ok::<_, anyhow::Error>(bound)
+            })
+            .transpose()?;
         ensure!(
             cfg.num_attention_heads == 64
                 && cfg.sliding_window == 128
@@ -227,6 +255,7 @@ impl Flash1017 {
             cache,
             extra_slots: Vec::new(),
             identity,
+            glp,
             max_rows,
             flash: identity.flash_attention,
         })
@@ -454,6 +483,7 @@ impl Flash1017 {
                 selected,
                 width,
                 self.flash,
+                self.glp.as_ref(),
                 taps,
                 text_mask,
                 step,
@@ -536,6 +566,7 @@ impl<'a> Encode<'a, '_> {
         selected: &[half::bf16],
         width: usize,
         flash: bool,
+        glp: Option<&BoundGlp>,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
         step: Step,
@@ -563,6 +594,7 @@ impl<'a> Encode<'a, '_> {
                 selected,
                 width,
                 flash,
+                glp,
                 taps,
                 cropped.as_ref().or(text_mask),
             )?;
@@ -585,6 +617,7 @@ impl<'a> Encode<'a, '_> {
         selected: &[half::bf16],
         width: usize,
         flash: bool,
+        glp: Option<&BoundGlp>,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
     ) -> Result<MlxBuffer> {
@@ -642,6 +675,7 @@ impl<'a> Encode<'a, '_> {
         let y = self
             .ffn(layer, &x, text_mask)
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
+        self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.ffn"), &y)?;
         // Attention has consumed the old residual. Only this lane's own
@@ -653,6 +687,7 @@ impl<'a> Encode<'a, '_> {
         } else {
             self.hc_post(&state, &y, &post, &comb)?
         };
+        self.steer(layer, glp, GlpHookPoint::ResidualStreamPostLayer, &state)?;
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         Ok(state)

@@ -360,16 +360,12 @@ pub(crate) fn split_bundle_inventory_key(bundle: &ResolvedSplitBundle) -> &Path 
     }
 }
 
-fn inspect_split_bundle(
-    root: &Path,
-    document: &Path,
-    bundle: Arc<ResolvedSplitBundle>,
-    expected_repository: Option<&str>,
-) -> Result<Option<LocalGgufArtifact>> {
-    if !bundle.manifest_path().starts_with(root) {
-        bail!("split artifact escapes configured model root");
-    }
-    let receipt = bundle
+/// A source claim applies only to this exact selected manifest, not to
+/// whatever generation a public descriptor may point to after discovery.
+pub(crate) fn split_conversion_receipt(
+    bundle: &ResolvedSplitBundle,
+) -> Result<Option<ConversionReceipt>> {
+    bundle
         .conversion_receipt_path()
         .map(|path| -> Result<ConversionReceipt> {
             let bytes =
@@ -399,7 +395,19 @@ fn inspect_split_bundle(
             }
             Ok(receipt)
         })
-        .transpose()?;
+        .transpose()
+}
+
+fn inspect_split_bundle(
+    root: &Path,
+    document: &Path,
+    bundle: Arc<ResolvedSplitBundle>,
+    expected_repository: Option<&str>,
+) -> Result<Option<LocalGgufArtifact>> {
+    if !bundle.manifest_path().starts_with(root) {
+        bail!("split artifact escapes configured model root");
+    }
+    let receipt = split_conversion_receipt(&bundle)?;
     if expected_repository.is_some_and(|expected| {
         receipt
             .as_ref()

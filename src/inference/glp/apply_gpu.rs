@@ -263,6 +263,39 @@ pub fn apply_layer_gpu_mhc(
     Ok(())
 }
 
+/// Validate the active prefix, not the backing allocation. A CED tail may
+/// itself be a view into a larger scratch buffer. KernelArg::Buffer already
+/// applies the handle's byte_offset; the shader indexes from that origin.
+fn session_direction<'a>(
+    state: &MlxBuffer,
+    direction: &'a MlxBuffer,
+    rows: u32,
+    hc: u32,
+    hidden: u32,
+) -> Result<&'a [f32]> {
+    // Both kernels use uint row/column arithmetic and stride columns by 256.
+    let groups = rows.checked_mul(hc).context("GLP group count overflow")?;
+    let elements = groups.checked_mul(hidden).context("GLP state size overflow")?;
+    anyhow::ensure!(
+        elements != 0 && groups <= u32::MAX / 256 && hidden <= u32::MAX - 255,
+        "invalid GLP dispatch dimensions [{rows}, {hc}, {hidden}]"
+    );
+    let capacity = state.shape().iter().try_fold(1usize, |n, &dim| n.checked_mul(dim))
+        .context("GLP state shape overflow")?;
+    anyhow::ensure!(
+        state.dtype() == DType::F32 && state.is_cpu_writable() && state.byte_offset() % 4 == 0
+            && capacity >= elements as usize && capacity <= state.data_byte_len() / 4,
+        "GLP requires a writable aligned F32 state view covering [{rows}, {hc}, {hidden}]"
+    );
+    let width = hidden as usize;
+    anyhow::ensure!(
+        direction.dtype() == DType::F32
+            && (direction.shape() == [width] || direction.shape() == [hc as usize * width]),
+        "invalid GLP direction: expected flat F32 of width {width} per site or per stream ({hc} streams)"
+    );
+    direction.as_logical_slice::<f32>().context("GLP direction is not a readable F32 view")
+}
+
 /// In-session variant: encode the projection into an existing GraphSession
 /// (used when the GLP hook runs inside a shared FFN session that the caller
 /// commits later). No commit here — the session owner does that.
@@ -276,33 +309,17 @@ pub fn apply_layer_gpu_mhc_in_session(
     hc: u32,
     hidden: u32,
 ) -> Result<()> {
-    let dir_width = direction.shape().first().copied().unwrap_or(0) as u32;
-    let per_stream = (dir_width == hc * hidden) as u32;
-    anyhow::ensure!(
-        dir_width == hidden || dir_width == hc * hidden,
-        "GLP mHC direction width {dir_width} must equal hidden {hidden} or hc*hidden {}",
-        hc * hidden
-    );
-    // S13: per-stream norms (see the out-of-session helper) and the
-    // canonical one-full-group-per-(row, stream) launch geometry.
-    let dir_values: Vec<f32> = direction
-        .as_slice::<f32>()
-        .context("GLP direction must be CPU-readable for norm computation")?
-        .to_vec();
-    let mut norms = Vec::with_capacity(hc as usize);
-    for stream in 0..hc as usize {
-        let slice = if per_stream == 1 {
-            &dir_values[stream * hidden as usize..(stream + 1) * hidden as usize]
-        } else {
-            &dir_values[..hidden as usize]
-        };
-        let norm_sq: f64 = slice.iter().map(|x| (*x as f64) * (*x as f64)).sum();
-        if !norm_sq.is_finite() || norm_sq <= 0.0 {
-            anyhow::bail!(
-                "GLP mHC direction stream {stream} has an invalid norm ({norm_sq})"
-            );
-        }
-        norms.push(norm_sq as f32);
+    let values = session_direction(state, direction, rows, hc, hidden)?;
+    let per_stream = (values.len() != hidden as usize) as u32;
+    // A shared direction needs just one norm (the shader reads index zero).
+    let mut norms = Vec::with_capacity(values.len() / hidden as usize);
+    for (stream, slice) in values.chunks_exact(hidden as usize).enumerate() {
+        let norm_sq = slice.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() as f32;
+        anyhow::ensure!(
+            norm_sq.is_finite() && norm_sq > 0.0,
+            "GLP mHC direction stream {stream} has an invalid norm ({norm_sq})"
+        );
+        norms.push(norm_sq);
     }
     let device = session.device().clone();
     let norms_buf = {
@@ -355,22 +372,14 @@ pub fn apply_layer_gpu_in_session(
     rows: u32,
     hidden: u32,
 ) -> Result<()> {
-    let dir_width = direction.shape().first().copied().unwrap_or(0) as u32;
-    anyhow::ensure!(
-        dir_width == hidden,
-        "GLP dense direction width {dir_width} must equal hidden {hidden}"
-    );
+    let values = session_direction(state, direction, rows, 1, hidden)?;
     match mode {
         GlpMode::Project => {
-            let d_norm_sq: f32 = direction
-                .as_slice::<f32>()
-                .context("GLP direction must be CPU-readable for norm computation")?
-                .iter()
-                .map(|x| x * x)
-                .sum();
-            if d_norm_sq <= f32::EPSILON {
-                anyhow::bail!("GLP project direction has near-zero norm");
-            }
+            let d_norm_sq: f32 = values.iter().map(|x| x * x).sum();
+            anyhow::ensure!(
+                d_norm_sq.is_finite() && d_norm_sq > f32::EPSILON,
+                "GLP project direction has invalid squared norm {d_norm_sq}"
+            );
             registry.register_source("glp_project_f32", PROJECT_SHADER);
             let params = GlpProjectParams {
                 m: rows,
@@ -412,12 +421,7 @@ pub fn apply_layer_gpu_in_session(
             // tracker) covers this dispatch exactly as it covers the
             // projection.
             let device = session.device().clone();
-            let scaled: Vec<f32> = direction
-                .as_slice::<f32>()
-                .context("GLP direction must be CPU-readable for additive scaling")?
-                .iter()
-                .map(|x| x * alpha)
-                .collect();
+            let scaled: Vec<f32> = values.iter().map(|x| x * alpha).collect();
             let scaled_buf = {
                 let byte_len = std::mem::size_of_val(scaled.as_slice());
                 let raw = device.metal_device().new_buffer_with_data(
@@ -446,8 +450,48 @@ pub fn apply_layer_gpu_in_session(
 
 #[cfg(test)]
 mod tests {
-    // Device-binding tests need Metal; they run behind the hardware gate.
-    // The pure-Rust arithmetic contract is covered by apply.rs tests.
+    use super::*;
+
+    #[test]
+    fn in_session_rejects_bad_views_and_sizes_before_dispatch() -> Result<()> {
+        let device = MlxDevice::new()?;
+        let executor = mlx_native::graph::GraphExecutor::new(device.clone());
+        let mut registry = KernelRegistry::new();
+        let mut session = executor.begin()?;
+        let mut root = device.alloc_buffer(256, DType::F32, vec![64])?;
+        root.as_logical_mut_slice::<f32>()?.fill(1.0);
+        let mut direction = device.alloc_buffer(16, DType::F32, vec![4])?;
+        direction.as_logical_mut_slice::<f32>()?.fill(1.0);
+        let short = root.slice_view(16, 7);
+        let misaligned = root.slice_view(1, 8);
+        let bad_dtype = device.alloc_buffer(32, DType::U32, vec![8])?;
+        let bad_shape = device.alloc_buffer(16, DType::F32, vec![8])?;
+        for state in [&short, &misaligned, &bad_dtype, &bad_shape] {
+            assert!(apply_layer_gpu_in_session(
+                &mut session, &mut registry, state, &direction, GlpMode::Project, 1.0, 2, 4,
+            ).is_err());
+            assert!(apply_layer_gpu_mhc_in_session(
+                &mut session, &mut registry, state, &direction, 1.0, 1, 2, 4,
+            ).is_err());
+        }
+        for (rows, hc, hidden) in [(0, 4, 4), (1, 0, 4), (1, 4, 0), (1, u32::MAX, 4), (u32::MAX, 4, 4)] {
+            assert!(apply_layer_gpu_mhc_in_session(
+                &mut session, &mut registry, &root, &direction, 1.0, rows, hc, hidden,
+            ).is_err());
+        }
+        for d in [
+            direction.slice_view(0, 3),
+            device.alloc_buffer(16, DType::U32, vec![4])?,
+            device.alloc_buffer(12, DType::F32, vec![4])?,
+            device.alloc_buffer(32, DType::F32, vec![4, 2])?,
+        ] {
+            assert!(apply_layer_gpu_in_session(
+                &mut session, &mut registry, &root, &d, GlpMode::Project, 1.0, 1, 4,
+            ).is_err());
+        }
+        session.finish()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

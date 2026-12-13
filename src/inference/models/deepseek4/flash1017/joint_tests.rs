@@ -242,6 +242,7 @@ fn joint_proof(root: &Path, images: &[ImageSpan]) -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     for flash_attention in [false, true] {
         let identity = CacheIdentity {
+            glp_sha256: None,
             model_sha256: hex::decode(&text.identity_sha256)?
                 .try_into()
                 .expect("SHA-256"),
@@ -261,6 +262,7 @@ fn joint_proof(root: &Path, images: &[ImageSpan]) -> Result<()> {
                 identity,
                 context,
                 ROWS,
+                None,
             )
         };
         let mut solo = load()?;

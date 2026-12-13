@@ -76,6 +76,11 @@ pub struct MainTaps {
 }
 
 impl MainTaps {
+    #[cfg(test)]
+    pub(super) fn captured_values(&self) -> Result<&[f32]> {
+        Ok(self.values.as_logical_slice::<f32>()?)
+    }
+
     pub(super) fn allocate(model: &Flash1017, rows: usize) -> Result<Self> {
         Self::for_suffix(model, rows, rows)
     }

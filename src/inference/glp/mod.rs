@@ -20,6 +20,7 @@ pub mod bind;
 pub mod compatibility;
 pub mod discovery;
 pub mod envelope;
+pub(crate) mod flash1017;
 pub mod reader;
 mod source_identity;
 

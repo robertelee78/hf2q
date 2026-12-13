@@ -555,6 +555,7 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # Speculation is off by default; DSPARK alone only inspects a file.
 # Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
 # per chat request). Requires mmproj.gguf in this exact split generation.
+# Optional: GLP=./flash-vector.gguf GLP_ALPHA=1.0 (explicit F1 envelope).
 HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1017.hf2q.json \
   ./scripts/serve_deepseek41_opencode.sh --ctx 8192
 
@@ -1111,16 +1112,27 @@ updates: either operation can run on dense or MoE activations at a supported
 site. Exact parameter equivalence depends on the writer, biases, and residual
 paths. hf2q applies GLP at runtime; it does not bake GLP into weights or LoRA.
 Compatibility depends on the checkpoint, graph layers, activation site, mode,
-and strength. The inspected application paths are Qwen 3.5/3.6/3.8,
-DeepSeek-V4, and Gemma 4. Binding checks the declared hook, layer range, and
-vector width. Qwen applies steering at the post-layer residual; DeepSeek
-applies the declared operation at the FFN writer before residual integration;
+and strength. Binding checks the declared hook, layer range and vector width.
+Qwen 3.5/3.6/3.8 and DeepSeek-V4 (0731) support residual and FFN-writer sites.
 Gemma 4 applies steering at the post-layer residual only (a writer-site
 vector is refused by name on Gemma 4). The reader checks
 declared direction hashes and checkpoint identity. Model-card ancestors do
 not identify the checkpoint being served; converted models use an output-bound
 conversion receipt when available. A declared revision that cannot be verified
 is rejected.
+
+Experimental DeepSeek-V4.1-Flash-1017 requires an **explicit** checkpoint-bound
+`hf2q.glp.envelope` v1 artifact, not a 0731 vector or bare `--glp`. It supports
+projection on the 5,120-wide FFN writer before residual injection, or four
+independent 5,120-wide directions after the layer. Inspect a local vector with
+`HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model MODEL --glp VECTOR --glp-alpha 1`.
+Inspection checks the declared generation; activation hashes the retained
+text shards before mapping weights. The audited lossless text set or a matching
+Hub conversion receipt is required. Zero dose disables the arithmetic but
+still validates the vector. Changing the vector, site or dose isolates cached state.
+`hf2q chat --model MODEL --glp VECTOR` starts a private server and applies
+that policy when activating the local model. Do not combine `--glp` with
+`--url`; configure steering on the remote server instead.
 
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
 URLs resolve to immutable revisions. Bare `--glp` uses convention-based Hub

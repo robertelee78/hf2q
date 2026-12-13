@@ -35,12 +35,15 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     let ids: [u32; 8] = serde_json::from_slice(&fs::read(root.join("tokens.json"))?)?;
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let gguf = GgufFile::open(bundle.first_shard_path())?;
-    let mut session = PrefixSession::load(
+    let (mut session, _) = PrefixSession::load(
         gguf,
         GpuContext::new()?,
         16,
         8,
         super::super::Execution::Diagnostic { flash: false },
+        &bundle.manifest().text.identity_sha256,
+        None,
+        None,
     )?;
     session.reserve_slots(2)?;
     let mut cohort = Cohort::new(session)?;

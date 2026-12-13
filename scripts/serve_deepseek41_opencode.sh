@@ -10,6 +10,8 @@
 # adaptive verification (when DSpark is enabled). diagnostic keeps full forward.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
 # MMPROJ or --mmproj may assert its path but never enable image serving.
+# GLP or --glp PATH binds a local steering vector. GLP_ALPHA or --glp-alpha
+# overrides its dose. CHECK_ONLY validates the same binding without activation.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -54,9 +56,19 @@ while (( $# )); do
             MMPROJ=${1#*=}
             [[ -n $MMPROJ ]] || fail 3 '--mmproj requires a path'
             shift ;;
-        --glp|--glp=*|--glp-alpha|--glp-alpha=*|--kv-graft|--kv-graft=*|--kv-persist|--kv-persist=*)
+        --glp)
+            (( $# >= 2 )) || fail 3 '--glp requires a path'
+            GLP=$2
+            shift 2 ;;
+        --glp=*) GLP=${1#*=}; shift ;;
+        --glp-alpha)
+            (( $# >= 2 )) || fail 3 '--glp-alpha requires a dose'
+            GLP_ALPHA=$2
+            shift 2 ;;
+        --glp-alpha=*) GLP_ALPHA=${1#*=}; shift ;;
+        --kv-graft|--kv-graft=*|--kv-persist|--kv-persist=*)
             fail 3 "capability_unsupported: deepseek41 does not support ${1%%=*}" ;;
-        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH]" ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]]" ;;
     esac
 done
 case "${HF2Q_DEEPSEEK41_EXECUTION-diagnostic}" in
@@ -79,7 +91,7 @@ case "$SCHEDULER" in
             fail 3 'capability_unsupported: --scheduler fifo-serial requires --max-slots 1' ;;
     *) fail 3 '--scheduler must be inflight-batched or fifo-serial' ;;
 esac
-for option in GLP GLP_ALPHA KV_GRAFT KV_PERSIST; do
+for option in KV_GRAFT KV_PERSIST; do
     [[ -z ${!option:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support $option"
 done
 VISION_MODE=${VISION_MODE-${HF2Q_DEEPSEEK41_VISION-off}}
@@ -106,6 +118,16 @@ if [[ -n ${MMPROJ:-} ]]; then
     [[ -f $MMPROJ && -r $MMPROJ ]] || fail 3 "mmproj GGUF not readable: $MMPROJ"
     [[ $VISION_MODE == on ]] || fail 3 'MMPROJ requires VISION_MODE=on'
     PLAN+=(--mmproj "$MMPROJ")
+fi
+if [[ ${GLP+x} ]]; then
+    [[ -n $GLP && $GLP != auto ]] || fail 3 'GLP requires an explicit local path'
+    [[ -f $GLP && -r $GLP ]] || fail 3 "GLP GGUF not readable: $GLP"
+    PLAN+=("--glp=$GLP")
+fi
+if [[ ${GLP_ALPHA+x} ]]; then
+    [[ -n ${GLP:-} ]] || fail 3 'GLP_ALPHA requires GLP'
+    [[ -n $GLP_ALPHA ]] || fail 3 '--glp-alpha requires a dose'
+    PLAN+=("--glp-alpha=$GLP_ALPHA")
 fi
 INSPECT=(info "${PLAN[@]}")
 if [[ -n ${DSPARK:-} ]]; then

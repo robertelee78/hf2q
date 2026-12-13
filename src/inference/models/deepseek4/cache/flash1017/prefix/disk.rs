@@ -80,6 +80,7 @@ pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIde
     Ok(CacheIdentity {
         model_sha256,
         engram_sha256,
+        glp_sha256: None,
         replay,
         attention,
         flash_attention,

@@ -127,6 +127,112 @@ fn locked_four_stream_and_writer_shapes_are_distinct_from_0731_and_the_b3_fixtur
     assert!(Envelope::read(&bytes, &target, None).is_err());
 }
 
+#[test]
+fn flash1017_rejects_bad_streams_and_writer_mode_even_at_zero_dose() {
+    let checkpoint = v41_model();
+    let target = Target {
+        architecture: "deepseek41", checkpoint: &checkpoint, layers: 40, hidden: 5120, residual_streams: 4,
+    };
+    let mut coords = v41_coordinates();
+    let mut values = vec![1.0; 4 * 5120];
+    for invalid in [0.0, f32::NAN, f32::INFINITY] {
+        values[2 * 5120..3 * 5120].fill(invalid);
+        let meta = extended(&coords, &checkpoint, RESIDUAL, "project", &values);
+        let bytes = gguf(&meta, "direction.layer.14", &values);
+        assert!(Envelope::read(&bytes, &target, Some(0.0)).is_err());
+    }
+    coords["streams"] = json!(1);
+    coords["layout"] = json!("dense");
+    let writer = &values[..5120];
+    let meta = extended(&coords, &checkpoint, WRITER, "add", writer);
+    let bytes = gguf(&meta, "direction.layer.14", writer);
+    assert!(Envelope::read(&bytes, &target, Some(0.0)).is_err());
+}
+
+#[test]
+fn flash1017_binds_sparse_sites_and_projects_only_the_active_tail() -> Result<()> {
+    use crate::inference::glp::{apply_layer_gpu_in_session, apply_layer_gpu_mhc_in_session};
+    use mlx_native::{graph::GraphExecutor, DType, KernelRegistry, MlxDevice};
+
+    const H: usize = 5120;
+    let device = MlxDevice::new()?;
+    let executor = GraphExecutor::new(device.clone());
+    let mut registry = KernelRegistry::new();
+    let checkpoint = flash1017_checkpoint();
+    let target = Target {
+        architecture: "deepseek41", checkpoint: &checkpoint, layers: 40, hidden: H as u32, residual_streams: 4,
+    };
+    for (site, hook, streams) in [(WRITER, Writer, 1usize), (RESIDUAL, Residual, 4)] {
+        let mut coords = v41_coordinates();
+        if hook == Writer {
+            coords["streams"] = json!(1);
+            coords["layout"] = json!("dense");
+        }
+        let width = streams * H;
+        let mut raw = vec![0.0; width];
+        // Disjoint columns distinguish streams, with norms whose squares
+        // would underflow or overflow f32. Include the last strided column.
+        for (s, d) in raw.chunks_exact_mut(H).enumerate() {
+            let scale = [1e-30f32, 2.0, 1e20, 1e36][s];
+            d[s] = 3.0 * scale;
+            d[H - 1 - s] = -4.0 * scale;
+        }
+        let meta = extended(&coords, &v41_model(), site, "project", &raw);
+        let bytes = gguf(&meta, "direction.layer.39", &raw);
+        let bound = Envelope::read(&bytes, &target, Some(0.5))?.bind_flash1017(&device)?;
+        assert_eq!(bound.alpha, 0.5);
+        assert_eq!(bound.vector.hook_point, hook);
+        assert_eq!(bound.vector.layers[&39], raw);
+        assert!(bound.direction_for(38).is_none());
+        let direction = bound.direction_for(39).unwrap();
+        assert_eq!(direction.shape(), [width]);
+        let unit = direction.as_logical_slice::<f32>()?;
+        for (s, d) in unit.chunks_exact(H).enumerate() {
+            assert!((d[s] - 0.6).abs() < 1e-6 && (d[H - 1 - s] + 0.8).abs() < 1e-6);
+        }
+
+        // Nonzero offsets on both bindings. Leave a row on either side of
+        // the active pair, so a lost offset or a stray group is observable.
+        let mut padded = device.alloc_buffer(4 * (width + 8), DType::F32, vec![width + 8])?;
+        padded.as_logical_mut_slice::<f32>()?[4..4 + width].copy_from_slice(unit);
+        let d = padded.slice_view(16, width);
+        let mut root = device.alloc_buffer(4 * 4 * width, DType::F32, vec![4, width])?;
+        let mut expected = vec![17.0; 4 * width];
+        for (i, row) in expected[width..3 * width].chunks_exact_mut(H).enumerate() {
+            row.fill(i as f32 + 1.0);
+        }
+        root.as_logical_mut_slice::<f32>()?.copy_from_slice(&expected);
+        let tail = root.slice_view((4 * width) as u64, 2 * width);
+        let mut session = executor.begin()?;
+        if hook == Writer {
+            apply_layer_gpu_in_session(
+                &mut session, &mut registry, &tail, &d, bound.mode(), bound.alpha, 2, H as u32,
+            )?;
+        } else {
+            apply_layer_gpu_mhc_in_session(
+                &mut session, &mut registry, &tail, &d, bound.alpha, 2, 4, H as u32,
+            )?;
+        }
+        session.finish()?;
+        // For a constant slice x, dot(x,d̂) = -x/5, so at dose 1/2
+        // only the two selected columns move, by +6% and -8%.
+        for (i, row) in expected[width..3 * width].chunks_exact_mut(H).enumerate() {
+            let s = i % streams;
+            row[s] *= 1.06;
+            row[H - 1 - s] *= 0.92;
+        }
+        for (i, (&got, want)) in root.as_logical_slice::<f32>()?.iter().zip(expected).enumerate() {
+            assert!((got - want).abs() < 2e-6, "{site} index {i}: {got} != {want}");
+        }
+    }
+
+    // A shape-compatible legacy writer lacks the 1017 lock.
+    let legacy = Target { architecture: "qwen35", residual_streams: 1, ..target };
+    let env = Envelope::read(&legacy_vector(WRITER, "project", H), &legacy, None)?;
+    assert!(env.bind_flash1017(&device).is_err());
+    Ok(())
+}
+
 // A test-only family, deliberately unlike any shipped or planned model. Its
 // additive stream permission never registers a runtime family or a global mode.
 const LOOP: Family = Family {

@@ -86,12 +86,15 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
             .tensor_info(ENGRAM_TABLE_NAME)
             .context("missing Engram")?
             .shard_index;
-        let mut session = PrefixSession::load(
+        let (mut session, _) = PrefixSession::load(
             gguf,
             GpuContext::new()?,
             128,
             1,
             Execution::Diagnostic { flash: false },
+            &bundle.manifest().text.identity_sha256,
+            None,
+            None,
         )?;
         let identity = session.model.cache().identity;
         let text = &bundle.manifest().text;

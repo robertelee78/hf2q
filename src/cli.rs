@@ -860,6 +860,15 @@ pub struct InfoArgs {
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub dspark: Option<PathBuf>,
 
+    /// Validate a local GLP vector against DeepSeek V4.1 Flash 1017 without
+    /// activating it. Inspection does not discover or download vectors.
+    #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+    pub glp: Option<PathBuf>,
+
+    /// Override the inspected vector's default steering dose.
+    #[arg(long, requires = "glp")]
+    pub glp_alpha: Option<f32>,
+
     #[command(flatten)]
     pub planning: ServePlanningArgs,
 }
@@ -1125,13 +1134,14 @@ pub struct ChatArgs {
     #[arg(long, alias = "uncensor", default_value_t = false)]
     pub gcd: bool,
 
-    /// ADR-053: apply a GLP steering vector (GGUF) on the chat-owned server
-    /// this session spawns. Forwarded to `serve`; same scope note as --gcd.
-    /// With no value (`--glp` bare), the spawned server auto-discovers the
-    /// bound vector (fail-closed).
+    /// ADR-053: apply a GLP steering vector (GGUF) on the chat-owned server.
+    /// Always start a private server rather than attach without the requested
+    /// policy. Flash-1017 requires an explicit vector; other supported families
+    /// can use bare --glp for fail-closed discovery.
     #[arg(
         long,
         value_name = "GLP_GGUF",
+        conflicts_with = "url",
         value_hint = clap::ValueHint::FilePath,
         num_args = 0..=1,
         default_missing_value = "auto",

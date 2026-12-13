@@ -58,6 +58,7 @@ pub(crate) fn fixture(
         .tensor_info(ENGRAM_TABLE_NAME)
         .context("missing Engram")?;
     let identity = CacheIdentity {
+        glp_sha256: None,
         model_sha256: hex::decode(&text.identity_sha256)?
             .try_into()
             .expect("SHA-256"),
@@ -81,7 +82,7 @@ pub(crate) fn fixture(
             DraftPolicy::Disabled
         },
     };
-    let model = Flash1017::load(gguf, ctx, identity, 16, tokens.len())?;
+    let model = Flash1017::load(gguf, ctx, identity, 16, tokens.len(), None)?;
     Ok((model, weights, tokens))
 }
 

@@ -7,6 +7,8 @@ use mlx_native::ops::deepseek41_activation_quant::{
 use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use std::{cell::RefCell, collections::BTreeMap, path::Path};
 
+mod steering;
+
 type Capture = BTreeMap<String, MlxBuffer>;
 thread_local! {
     static ACTIVE: RefCell<Option<Capture>> = const { RefCell::new(None) };
