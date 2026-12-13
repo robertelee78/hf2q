@@ -88,7 +88,7 @@ impl Encode<'_, '_> {
         // The router uses the widened hidden state. Pack it once for all
         // selected experts; down consumes the weighted result in place.
         let packed;
-        let input = if served_expert_input_dtype(self.rows, self.shape) == DType::BF16 {
+        let input = if served_expert_input_dtype(self.rows) == DType::BF16 {
             packed = self.bf16(input)?;
             &packed
         } else {
