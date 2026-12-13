@@ -235,6 +235,17 @@ impl Encode<'_, '_> {
         fp8_input: bool,
         round_output: bool,
     ) -> Result<MlxBuffer> {
+        self.linear_alloc(x, name, fp8_input, round_output, alloc)
+    }
+
+    pub(super) fn linear_alloc(
+        &mut self,
+        x: &MlxBuffer,
+        name: &str,
+        fp8_input: bool,
+        round_output: bool,
+        allocate: fn(&MlxDevice, DType, Vec<usize>, &str) -> Result<MlxBuffer>,
+    ) -> Result<MlxBuffer> {
         let weight = self.weights.raw_matrix_ref(name)?;
         let (rows, k) = matrix_shape(x.shape(), "linear input")?;
         let (n, width) = matrix_shape(weight.shape, name)?;
@@ -253,7 +264,7 @@ impl Encode<'_, '_> {
         } else {
             x
         };
-        let out = alloc(self.device, DType::F32, vec![rows, n], name)?;
+        let out = allocate(self.device, DType::F32, vec![rows, n], name)?;
         // Preserve the reference reduction for control projections and
         // unquantized BF16 inputs. A single BF16 tie before indexer K norm
         // can change the published key even when this append's logits match.

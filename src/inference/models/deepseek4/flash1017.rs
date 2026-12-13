@@ -511,9 +511,9 @@ impl<'a> Encode<'a, '_> {
         text_mask: Option<&MlxBuffer>,
     ) -> Result<MlxBuffer> {
         let plan = &self.cfg.layer_plans[layer];
-        // Gated verification retains both projections for partial commit.
-        // B3 also holds immutable views until the entire submission finishes.
-        let recycle = self.served.is_some() && !(pass.verified.is_some() && plan.ratio() == 2);
+        // Verification owns its pending projections outside layer scratch.
+        // Only B3 holds immutable views until the whole submission finishes.
+        let recycle = self.served.is_some();
         #[cfg(test)]
         let recycle = recycle && !trace::capturing();
         let _layer = recycle.then(|| LayerScratch::enter(scratch));

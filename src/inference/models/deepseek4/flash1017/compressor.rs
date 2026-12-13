@@ -23,23 +23,28 @@ impl Encode<'_, '_> {
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
     ) -> Result<()> {
-        let retain = arena.verified.is_some();
+        // A partial commit rereads only the source's unrounded pair, after
+        // all layers have run. Never lend those two outputs back to scratch.
+        let retain = arena.verified.is_some() && compressor == Compressor1017::Gated;
+        let allocate = if retain { alloc_persistent } else { alloc };
         let mut projected = None;
         arena.publish_rows(layer, |compressed, keys| {
             let norm = format!("blk.{layer}.attn_compressor_norm.weight");
-            let kv = self.linear(
+            let kv = self.linear_alloc(
                 x,
                 &format!("blk.{layer}.attn_compressor_kv.weight"),
                 false,
                 compressor == Compressor1017::Projection,
+                allocate,
             )?;
             let (latent, first, phases) = match compressor {
                 Compressor1017::Gated => {
-                    let gate = self.linear(
+                    let gate = self.linear_alloc(
                         x,
                         &format!("blk.{layer}.attn_compressor_gate.weight"),
                         false,
                         false,
+                        allocate,
                     )?;
                     #[cfg(test)]
                     {
