@@ -94,37 +94,34 @@ impl Encode<'_, '_> {
             trace::hold(&format!("blk.{layer}.latent"), &latent)?;
 
             let keys = keys.context("V4.1 compressed rows need index keys")?;
-            let count = phases.shape()[0];
             let k = self.index_keys(layer, &latent, compressor)?;
             let k = self.norm(&k, &format!("blk.{layer}.indexer.k_norm.weight"))?;
-            let k = self.rope(&k.with_shape(vec![count, 1, KEY_DIM])?, phases, false)?;
-            self.quant_bf16_into(
-                &k.with_shape(vec![count, KEY_DIM])?,
+            self.rotate_compressed(
+                &k,
+                phases,
+                keys,
                 DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
-                &keys.with_shape(vec![count, KEY_DIM])?,
+                #[cfg(test)]
+                &format!("blk.{layer}.key_raw"),
             )?;
             #[cfg(test)]
-            {
-                trace::hold(&format!("blk.{layer}.key_raw"), &k)?;
-                trace::snapshot(self, &format!("blk.{layer}.key"), keys)?;
-            }
+            trace::snapshot(self, &format!("blk.{layer}.key"), keys)?;
             self.append_compressed(
                 keys,
                 buffers.index.context("missing V4.1 key cache")?,
                 first,
             )?;
 
-            let kv = self.rope(&latent.with_shape(vec![count, 1, KV_DIM])?, phases, false)?;
-            self.quant_bf16_into(
-                &kv.with_shape(vec![count, KV_DIM])?,
+            self.rotate_compressed(
+                &latent,
+                phases,
+                compressed,
                 DeepSeek41ActivationFormat::KvFp4E2m1E4m3Block16,
-                &compressed.with_shape(vec![count, KV_DIM])?,
+                #[cfg(test)]
+                &format!("blk.{layer}.latent_rotary_raw"),
             )?;
             #[cfg(test)]
-            {
-                trace::hold(&format!("blk.{layer}.latent_rotary_raw"), &kv)?;
-                trace::snapshot(self, &format!("blk.{layer}.latent_rotary"), compressed)?;
-            }
+            trace::snapshot(self, &format!("blk.{layer}.latent_rotary"), compressed)?;
             let offset = buffers
                 .compressed_offset
                 .context("missing V4.1 KV offset")?;
@@ -134,6 +131,33 @@ impl Encode<'_, '_> {
             rows.push((layer, pair));
         }
         Ok(())
+    }
+
+    // Reuse the arena only after the key projection has read the latent.
+    // Its producer and the cache copy both use native-width BF16 rows.
+    fn rotate_compressed(
+        &mut self,
+        input: &MlxBuffer,
+        phases: &MlxBuffer,
+        output: &MlxBuffer,
+        format: DeepSeek41ActivationFormat,
+        #[cfg(test)] label: &str,
+    ) -> Result<()> {
+        let rows = phases.shape()[0];
+        let width = input.shape()[1];
+        let shape = vec![1, rows, 1, width];
+        self.rotate_into(
+            &input.with_shape(shape.clone())?,
+            phases,
+            &output.with_shape(shape)?,
+            false,
+        )?;
+        #[cfg(test)]
+        if trace::capturing() {
+            let raw = self.f32(&output.with_shape(vec![rows, 1, width])?)?;
+            trace::hold(label, &raw)?;
+        }
+        self.quant_bf16_in_place(&output.with_shape(vec![rows, width])?, format)
     }
 
     // The index key matrix sees one span of at most 256 tokens, not

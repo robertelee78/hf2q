@@ -64,15 +64,19 @@ impl Encode<'_, '_> {
                 true,
                 true,
             )?;
-            let q = self.rope(
+            let q = self.rotate(
                 &q.with_shape(vec![self.rows, HEADS, DIM])?,
                 &self.rotary.compressed,
                 false,
             )?;
             #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.query_raw"), &q)?;
-            let q = self.quant_bf16(
-                &q.with_shape(vec![self.rows * HEADS, DIM])?,
+            if trace::capturing() {
+                let raw = self.f32(&q.with_shape(vec![self.rows, HEADS, DIM])?)?;
+                trace::hold(&format!("blk.{layer}.query_raw"), &raw)?;
+            }
+            let q = q.with_shape(vec![self.rows * HEADS, DIM])?;
+            self.quant_bf16_in_place(
+                &q,
                 DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
             )?;
             #[cfg(test)]

@@ -88,7 +88,12 @@ impl<'a> Encode<'a, '_> {
         }
     }
 
-    fn rotate(&mut self, x: &MlxBuffer, phases: &MlxBuffer, inverse: bool) -> Result<MlxBuffer> {
+    pub(super) fn rotate(
+        &mut self,
+        x: &MlxBuffer,
+        phases: &MlxBuffer,
+        inverse: bool,
+    ) -> Result<MlxBuffer> {
         let [rows, heads, dim] = *x.shape() else {
             anyhow::bail!("expected V4.1 [rows,heads,dim]")
         };
@@ -99,27 +104,28 @@ impl<'a> Encode<'a, '_> {
             input.shape().to_vec(),
             "V4.1 rotated heads",
         )?;
-        self.session.barrier_between(&[&input, phases], &[&output]);
+        self.rotate_into(&input, phases, &output, inverse)?;
+        Ok(output)
+    }
+
+    pub(super) fn rotate_into(
+        &mut self,
+        input: &MlxBuffer,
+        phases: &MlxBuffer,
+        output: &MlxBuffer,
+        inverse: bool,
+    ) -> Result<()> {
+        self.session.barrier_between(&[input, phases], &[output]);
         dispatch_deepseek41_rotate(
             self.session.encoder_mut(),
             self.registry,
             self.device,
-            &input,
+            input,
             phases,
-            &output,
+            output,
             inverse,
         )?;
-        Ok(output)
-    }
-
-    pub(super) fn rope(
-        &mut self,
-        x: &MlxBuffer,
-        phases: &MlxBuffer,
-        inverse: bool,
-    ) -> Result<MlxBuffer> {
-        let output = self.rotate(x, phases, inverse)?;
-        self.f32(&output.with_shape(x.shape().to_vec())?)
+        Ok(())
     }
 
     pub(super) fn attention(
@@ -453,12 +459,17 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<MlxBuffer> {
         #[cfg(not(test))]
         let _ = layer;
-        let kv = self.rope(&kv.with_shape(vec![self.rows, 1, DIM])?, phases, false)?;
-        let window = self
-            .quant_bf16(&kv.with_shape(vec![self.rows, DIM])?, FP8)?
-            .with_shape(vec![1, self.rows, DIM])?;
+        let rotated = self.rotate(&kv.with_shape(vec![self.rows, 1, DIM])?, phases, false)?;
         #[cfg(test)]
-        trace::quant(&format!("blk.{layer}.window"), &kv, &window)?;
+        let raw = trace::capturing()
+            .then(|| self.f32(&rotated.with_shape(vec![self.rows, 1, DIM])?))
+            .transpose()?;
+        self.quant_bf16_in_place(&rotated.with_shape(vec![self.rows, DIM])?, FP8)?;
+        let window = rotated.with_shape(vec![1, self.rows, DIM])?;
+        #[cfg(test)]
+        if let Some(raw) = raw {
+            trace::quant(&format!("blk.{layer}.window"), &raw, &window)?;
+        }
         Ok(window)
     }
 
@@ -472,7 +483,8 @@ impl<'a> Encode<'a, '_> {
             output.with_shape(vec![self.rows, HEADS * DIM])?
         } else {
             let values = self.f32(&output.with_shape(vec![self.rows, HEADS, DIM])?)?;
-            let rotated = self.rope(&values, phases, true)?;
+            let rotated = self.rotate(&values, phases, true)?;
+            let rotated = self.f32(&rotated.with_shape(values.shape().to_vec())?)?;
             let values =
                 self.fake_quant(&rotated.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
             #[cfg(test)]
