@@ -64,7 +64,7 @@ impl Deepseek41LoadedModel {
             options,
             None,
             fingerprint,
-            |model, chunk, remaining| {
+            |model, chunk, remaining, scratch| {
                 check_client(events)?;
                 if first {
                     if let Some(trace) = trace {
@@ -79,7 +79,7 @@ impl Deepseek41LoadedModel {
                     first = false;
                 }
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
-                    model.prompt_chunk(chunk, &spans, remaining, self.draft.as_ref())
+                    model.prompt_chunk(chunk, &spans, remaining, self.draft.as_ref(), scratch)
                 })?;
                 check_client(events)?;
                 if let Some(trace) = trace {

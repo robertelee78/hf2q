@@ -15,7 +15,7 @@ use mlx_native::{gguf::GgufFile, MlxBuffer};
 
 use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
-use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017};
+use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, PromptScratch};
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
 // At most Assistant + thinking delimiter + action, plus one plain BPE
@@ -303,8 +303,8 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
     ) -> Result<Prefill> {
-        self.prefill_with(input, options, disk, None, |model, chunk, remaining| {
-            model.prompt_chunk(chunk, &[], remaining, None)
+        self.prefill_with(input, options, disk, None, |model, chunk, remaining, scratch| {
+            model.prompt_chunk(chunk, &[], remaining, None, scratch)
         })
     }
 
@@ -320,7 +320,12 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
         vision: Option<[u8; 32]>,
-        mut forward: impl FnMut(&mut Flash1017, &[u32], usize) -> Result<Option<MlxBuffer>>,
+        mut forward: impl FnMut(
+            &mut Flash1017,
+            &[u32],
+            usize,
+            &mut PromptScratch,
+        ) -> Result<Option<MlxBuffer>>,
     ) -> Result<Prefill> {
         let cache = self.model.cache();
         ensure!(
@@ -355,9 +360,10 @@ impl PrefixSession {
         let served = cache.identity.replay == super::identity::ReplayPolicy::CedLastWindow;
         let split = recovery_split(served, input.len(), cached_tokens);
         let mut cursor = cached_tokens;
+        let mut scratch = PromptScratch::default();
         while cursor < split {
             let end = cursor + next_chunk(served, cursor, split, self.max_rows);
-            forward(&mut self.model, &input[cursor..end], split - end)?;
+            forward(&mut self.model, &input[cursor..end], split - end, &mut scratch)?;
             cursor = end;
         }
         let recovery = Turn::checkpoint(self.model.cache(), &self.turn)?;
@@ -367,9 +373,10 @@ impl PrefixSession {
             .context("missing Flash-1017 prompt suffix")?;
         for chunk in tail {
             let remaining = input.len() - self.model.cache().position() - chunk.len();
-            forward(&mut self.model, chunk, remaining)?;
+            forward(&mut self.model, chunk, remaining, &mut scratch)?;
         }
-        let logits = forward(&mut self.model, last, 0)?.context("missing V4.1 final prompt row")?;
+        let logits = forward(&mut self.model, last, 0, &mut scratch)?
+            .context("missing V4.1 final prompt row")?;
         Turn::publish(&mut self.turn, self.model.cache(), key, recovery)?;
         Ok(Prefill {
             source,

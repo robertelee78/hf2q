@@ -188,7 +188,14 @@ impl Flash1017 {
             "invalid teacher window"
         );
         let taps = MainTaps::allocate(self, WINDOW)?;
-        self.forward_inner(tokens, &[], Some(&taps), Step::Slice, None)?;
+        self.forward_inner(
+            tokens,
+            &[],
+            Some(&taps),
+            Step::Slice,
+            None,
+            &mut MlxBufferPool::new(),
+        )?;
         draft.capture(self, &taps, 0..WINDOW)
     }
 }

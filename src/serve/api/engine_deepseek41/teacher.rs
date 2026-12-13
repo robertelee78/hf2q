@@ -153,8 +153,8 @@ fn trained_served_logits() -> Result<()> {
                     &options,
                     None,
                     None,
-                    |model, chunk, remaining| {
-                        model.prompt_chunk(chunk, &[], remaining, Some(draft))
+                    |model, chunk, remaining, scratch| {
+                        model.prompt_chunk(chunk, &[], remaining, Some(draft), scratch)
                     },
                 )?;
                 ensure!(init.cached_tokens == 0, "slice donor not cold");
@@ -173,9 +173,9 @@ fn trained_served_logits() -> Result<()> {
                     &options,
                     None,
                     None,
-                    |model, mut chunk, remaining| {
+                    |model, mut chunk, remaining, scratch| {
                         if model.cache().position() == p - 1 {
-                            return model.prompt_chunk(chunk, &[], remaining, Some(draft));
+                            return model.prompt_chunk(chunk, &[], remaining, Some(draft), scratch);
                         }
                         let mut output = None;
                         while !chunk.is_empty() {
@@ -190,6 +190,7 @@ fn trained_served_logits() -> Result<()> {
                                 &[],
                                 remaining + rest.len(),
                                 Some(draft),
+                                scratch,
                             )?;
                             chunk = rest;
                         }
@@ -222,7 +223,7 @@ fn trained_served_logits() -> Result<()> {
             &options,
             None,
             images.as_ref().map(|x| x.0),
-            |model, chunk, remaining| {
+            |model, chunk, remaining, scratch| {
                 let block = spans.next().context("missing reference prefill span")?;
                 ensure!(
                     block.at == model.cache().position() && block.ids == chunk,
@@ -234,6 +235,7 @@ fn trained_served_logits() -> Result<()> {
                     images.as_ref().map_or(&[], |x| x.1.as_slice()),
                     remaining,
                     Some(draft),
+                    scratch,
                 )?;
                 ensure!(
                     row.is_some() == (block.mode == "last"),

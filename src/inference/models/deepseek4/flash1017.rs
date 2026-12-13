@@ -55,6 +55,14 @@ use std::sync::Arc;
 
 const SPAN: usize = 256;
 
+/// One prompt, one working set. A changed chunk width retires the previous
+/// buckets before allocating the new shape (notably the final CED replay).
+#[derive(Default)]
+pub(crate) struct PromptScratch {
+    rows: usize,
+    pool: MlxBufferPool,
+}
+
 pub struct Flash1017 {
     cfg: Arc<Deepseek4Config>,
     shape: DeepSeek41Shape,
@@ -232,7 +240,7 @@ impl Flash1017 {
         images: &[ImageSpan],
     ) -> Result<MlxBuffer> {
         ensure!(!self.identity.has_draft(), "DSpark requires target capture");
-        self.forward_inner(tokens, images, None, Step::All, None)?
+        self.forward_inner(tokens, images, None, Step::All, None, &mut MlxBufferPool::new())?
             .context("missing target logits")
     }
 
@@ -248,7 +256,14 @@ impl Flash1017 {
     ) -> Result<(MlxBuffer, MainTaps)> {
         let taps = MainTaps::allocate(self, tokens.len())?;
         let logits = self
-            .forward_inner(tokens, images, Some(&taps), Step::All, None)?
+            .forward_inner(
+                tokens,
+                images,
+                Some(&taps),
+                Step::All,
+                None,
+                &mut MlxBufferPool::new(),
+            )?
             .context("missing verification logits")?;
         Ok((logits, taps))
     }
@@ -270,6 +285,7 @@ impl Flash1017 {
                 Some(&taps),
                 Step::All,
                 (tokens.len() > 1).then_some(&mut pools),
+                &mut MlxBufferPool::new(),
             )?
             .context("missing verification logits")?;
         Ok((logits, taps, pools))
@@ -281,6 +297,7 @@ impl Flash1017 {
         images: &[ImageSpan],
         remaining: usize,
         draft: Option<&Draft>,
+        scratch: &mut PromptScratch,
     ) -> Result<Option<MlxBuffer>> {
         ensure!(
             self.identity.has_draft() == draft.is_some(),
@@ -310,7 +327,14 @@ impl Flash1017 {
         if draft.is_some() && step != Step::Encode {
             taps = Some(MainTaps::for_suffix(self, tokens.len(), rows)?);
         }
-        let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None)?;
+        if scratch.rows != tokens.len() {
+            scratch.pool.clear();
+            scratch.rows = tokens.len();
+        }
+        // Only GPU-written layer temporaries enter this pool. forward_inner
+        // settles the submission before the next chunk can borrow it.
+        let logits =
+            self.forward_inner(tokens, images, taps.as_ref(), step, None, &mut scratch.pool)?;
         if let (Some(draft), Some(taps)) = (draft, taps) {
             draft.capture(self, &taps, 0..rows)?;
         }
@@ -324,6 +348,7 @@ impl Flash1017 {
         taps: Option<&MainTaps>,
         step: Step,
         verified: Option<&mut VerifiedPools>,
+        scratch: &mut MlxBufferPool,
     ) -> Result<Option<MlxBuffer>> {
         let rows = tokens.len();
         let start = self.cache.position();
@@ -398,6 +423,7 @@ impl Flash1017 {
                         text_mask,
                         step,
                         tail.as_ref(),
+                        scratch,
                     )
                 })();
                 // Settle even a partially encoded pass before allowing rollback.
@@ -465,9 +491,9 @@ impl<'a> Encode<'a, '_> {
         text_mask: Option<&MlxBuffer>,
         step: Step,
         tail: Option<&'a Rotary>,
+        scratch: &mut MlxBufferPool,
     ) -> Result<Option<MlxBuffer>> {
         let mut cropped = None;
-        let mut scratch = MlxBufferPool::new();
         for layer in 0..self.cfg.layer_plans.len() {
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
@@ -481,7 +507,7 @@ impl<'a> Encode<'a, '_> {
             }
             state = self.layer(
                 layer,
-                &mut scratch,
+                scratch,
                 storage,
                 pass,
                 state,
