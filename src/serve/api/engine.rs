@@ -6542,6 +6542,7 @@ impl SlotStreamRouter {
         }
         match finalize_streaming_tool_state(
             self.tools.as_mut(),
+            &self.tool_body,
             self.policy,
             self.saw_tool_call,
             self.registration.as_ref(),
@@ -29483,6 +29484,7 @@ enum FinalizeStreamingAction {
 /// `finalize_streaming_tool_state_tests` below.
 fn finalize_streaming_tool_state(
     tool_splitter: Option<&mut super::registry::ToolCallSplitter>,
+    tool_call_body: &str,
     policy: ToolCallPolicy,
     saw_tool_call: bool,
     registration: Option<&super::registry::ModelRegistration>,
@@ -29572,7 +29574,7 @@ fn finalize_streaming_tool_state(
                     // re-prepended for diagnostic clarity (the splitter
                     // swallowed the open marker when it flipped state).
                     let prefix = registration.and_then(|r| r.tool_open).unwrap_or("");
-                    let fallback = format!("{prefix}{t}");
+                    let fallback = format!("{prefix}{tool_call_body}{t}");
                     let emitted_fallback = !fallback.is_empty();
                     if emitted_fallback
                         && events
@@ -30547,9 +30549,8 @@ pub(super) fn emit_streaming_tool_call_close(
 ///
 /// # End-of-stream splitter drain (Wave 3.5 HIGH-2)
 ///
-/// Both `ReasoningSplitter` and `ToolCallSplitter` hold back a sliding
-/// tail (`tail_buf`) up to `tail_cap` bytes long in case the next
-/// fragment continues a marker boundary.  Pre-Wave-3.5 the replay fed
+/// Both splitters hold back possible marker prefixes across fragments.
+/// Pre-Wave-3.5 the replay fed
 /// `cached.text` once and emitted Done — never calling `finish()` on
 /// either splitter — so the held-back tail bytes were silently dropped.
 /// This caused truncated content on cache hits whose tails happened to
@@ -30899,21 +30900,8 @@ fn replay_cached_streaming_response_with_fragments_and_wire_kinds(
 
     // ── 2b. End-of-stream splitter drain ────────────────────────────────
     //
-    // Wave 3.5 HIGH-2: live decode drains BOTH the ReasoningSplitter and
-    // the ToolCallSplitter at end-of-stream because each holds back a
-    // tail (`tail_buf` of size up to `tail_cap` bytes) in case the next
-    // fragment continues a marker boundary.  Pre-Wave-3.5 replay fed
-    // `cached.text` through `feed()` ONCE then jumped straight to Done,
-    // never calling `finish()` on either splitter — so the held-back
-    // tail bytes (typically a few characters) were silently dropped.
-    //
-    // Concrete failure mode the audit caught
-    // (/tmp/cfa-cfa-20260427-adr005-wave3/codex-review-last.txt
-    // divergence "W-A2 streaming cache replay" severity HIGH): a cached
-    // plain-text response shorter than `tail_cap` bytes (or whose tail
-    // looks like a partial marker prefix) had its terminal characters
-    // truncated.  A cached response with a tool-call marker followed by
-    // postscript content had the postscript truncated.
+    // Match live decode: drain both splitters in order. A cached response
+    // ending with a partial marker must not lose those bytes before Done.
     //
     // Mirrors the live-decode drain at engine.rs:3691-3757
     // (reasoning_splitter.finish → tool_splitter Content route →
@@ -30982,7 +30970,7 @@ fn replay_cached_streaming_response_with_fragments_and_wire_kinds(
                     // diagnostic clarity — same shape as the live
                     // Auto-no-grammar drain at engine.rs:2024-2035.
                     let prefix = registration.and_then(|r| r.tool_open).unwrap_or("");
-                    let fallback = format!("{prefix}{t}");
+                    let fallback = format!("{prefix}{tool_call_body}{t}");
                     if !fallback.is_empty()
                         && events
                             .blocking_send(GenerationEvent::Delta {
@@ -32113,6 +32101,7 @@ fn generate_stream_once(
     // duplicate this logic in a test stand-in).
     match finalize_streaming_tool_state(
         tool_splitter.as_mut(),
+        &tool_call_body,
         tool_call_policy,
         saw_tool_call,
         registration,
@@ -42581,15 +42570,7 @@ mod streaming_prompt_cache_replay_tests {
     // that removes the new finish() drain calls.
     // ---------------------------------------------------------------------
 
-    /// Wave 3.5 HIGH-2 missed-test #1: a registered-model plain-text
-    /// replay must drain the splitter tail before Done.
-    ///
-    /// The Gemma 4 ToolCallSplitter has `tail_cap = max(open_marker.len,
-    /// close_marker.len) = max(12, 12) = 12 bytes` (registry.rs:565).
-    /// Cached text shorter than `tail_cap` ends up entirely in the
-    /// splitter's tail_buf — `feed()` emits zero events, `finish()` is
-    /// the only way to recover the bytes.  Pre-Wave-3.5 replay never
-    /// called `finish()`, so the entire response was lost.
+    /// An incomplete tool opener at EOF is plain text, not a tool call.
     #[test]
     fn replay_emits_tail_content_after_splitter_drain() {
         let reg = match super::super::registry::find_for("gemma4-27b-it") {
@@ -42601,11 +42582,7 @@ mod streaming_prompt_cache_replay_tests {
         };
 
         let (tx, mut rx) = mpsc::channel(8);
-        // Short plain-text cache entry (< Gemma's 12-byte marker
-        // tail_cap).  No marker, no reasoning — pure content.  This
-        // is the exact "registered plain-text cache hit" shape the
-        // audit cited.
-        let cached = cached_non_streaming("hi", None);
+        let cached = cached_non_streaming("hi<|too", None);
 
         let res = replay_cached_streaming_response(
             &cached,
@@ -42617,11 +42594,6 @@ mod streaming_prompt_cache_replay_tests {
         drop(tx);
         let events = drain(&mut rx);
 
-        // The cached "hi" MUST appear as a Content delta before Done.
-        // Pre-Wave-3.5: the splitter's tail_buf swallowed "hi" entirely
-        // because feed() held back the last `tail_cap` bytes and
-        // finish() was never called → zero Content deltas → silent
-        // data loss on the cache hit.
         let content_text: String = events
             .iter()
             .filter_map(|e| match e {
@@ -42632,17 +42604,7 @@ mod streaming_prompt_cache_replay_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            content_text, "hi",
-            "registered plain-text cache replay MUST emit the full \
-             cached content as Content delta(s) before Done.  \
-             Pre-Wave-3.5 the splitter's tail_buf silently swallowed \
-             content shorter than tail_cap (12 bytes for Gemma 4) \
-             because finish() was never called.  Audit citation: \
-             /tmp/cfa-cfa-20260427-adr005-wave3/codex-review-last.txt \
-             'W-A2 streaming cache replay' severity HIGH.\n\
-             events: {events:?}"
-        );
+        assert_eq!(content_text, "hi<|too", "events: {events:?}");
 
         // Done must follow.
         assert!(
@@ -42655,11 +42617,6 @@ mod streaming_prompt_cache_replay_tests {
     /// cached text contains a tool-call marker block PLUS trailing
     /// postscript content must emit BOTH the structured tool-call AND
     /// the postscript content.
-    ///
-    /// Pre-Wave-3.5 the postscript portion shorter than the splitter's
-    /// `tail_cap` bytes would be silently dropped, OR a postscript
-    /// whose tail looked like a partial open-marker prefix would be
-    /// held back forever.
     #[test]
     fn replay_with_registered_model_emits_tool_call_then_postscript() {
         let reg = match super::super::registry::find_for("gemma4-27b-it") {
@@ -42677,12 +42634,7 @@ mod streaming_prompt_cache_replay_tests {
             }
         };
 
-        // Cached text: tool-call block + trailing postscript shorter
-        // than `tail_cap` (Gemma's max marker length is 12 bytes; a
-        // 5-byte postscript "after" sits entirely in the splitter's
-        // tail_buf after feed() returns and is only recoverable via
-        // finish()).
-        let cached_text = format!("{open}call:foo{{x:1}}{close}after");
+        let cached_text = format!("{open}call:foo{{x:1}}{close}after<|too");
         let cached = GenerationResult {
             text: cached_text,
             reasoning_text: None,
@@ -42707,9 +42659,6 @@ mod streaming_prompt_cache_replay_tests {
         drop(tx);
         let events = drain(&mut rx);
 
-        // Concatenate ALL Content deltas — the postscript "after" MUST
-        // appear somewhere.  Pre-Wave-3.5 the splitter's finish() was
-        // never called and "after" was silently dropped.
         let content_concat: String = events
             .iter()
             .filter_map(|e| match e {
@@ -42720,17 +42669,7 @@ mod streaming_prompt_cache_replay_tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            content_concat.contains("after"),
-            "postscript content 'after' MUST appear in a Content delta \
-             after the tool-call block.  Pre-Wave-3.5 the ToolCallSplitter \
-             held the postscript in its tail_buf and finish() was never \
-             called → silent postscript loss.  Audit citation: \
-             /tmp/cfa-cfa-20260427-adr005-wave3/codex-review-last.txt \
-             missed-test 'No replay test asserts final postscript/tail \
-             content after tool-call markers'.\n\
-             content concat: {content_concat:?}\nevents: {events:?}"
-        );
+        assert!(content_concat.ends_with("after<|too"), "events: {events:?}");
 
         // Wave 3.6 W-4 strengthening (audit gap from
         // /tmp/cfa-cfa-20260427-adr005-wave3.5/codex-review-last.txt):
@@ -43275,11 +43214,7 @@ mod streaming_prompt_cache_replay_tests {
         assert!(matches!(events.last(), Some(GenerationEvent::Done { .. })));
     }
 
-    /// Wave 3.5 HIGH-2 — drain the ReasoningSplitter tail too.
-    ///
-    /// Cached text contains reasoning markers + a short tail of
-    /// content.  Pre-Wave-3.5 the ReasoningSplitter's `finish()` was
-    /// never called and the residual tail was lost.
+    /// A partial channel opener must drain through both splitters.
     #[test]
     fn replay_drains_reasoning_splitter_tail() {
         let reg = match super::super::registry::find_for("gemma4-27b-it") {
@@ -43290,13 +43225,7 @@ mod streaming_prompt_cache_replay_tests {
             }
         };
 
-        // Build a cached text whose final bytes are a content tail
-        // shorter than the reasoning_splitter's tail_cap.  We don't
-        // know the exact reasoning markers offline; we just probe the
-        // drain semantics by feeding short content with no reasoning.
-        // Combined with the tool-call splitter the reasoning drain
-        // path is exercised through the registered registration.
-        let cached = cached_non_streaming("ok", None);
+        let cached = cached_non_streaming("ok<|cha", None);
 
         let (tx, mut rx) = mpsc::channel(8);
         let res = replay_cached_streaming_response(
@@ -43319,14 +43248,7 @@ mod streaming_prompt_cache_replay_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            content_concat, "ok",
-            "short content 'ok' MUST traverse both reasoning_splitter \
-             AND tool_splitter via the new finish() drain calls; a \
-             regression that drops EITHER drain would lose the bytes \
-             because both splitters' tail_buf can swallow 2 bytes \
-             entirely.\nevents: {events:?}"
-        );
+        assert_eq!(content_concat, "ok<|cha", "events: {events:?}");
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -43519,10 +43441,9 @@ mod streaming_prompt_cache_replay_tests {
         let tokens: Vec<u32> = vec![1, 2, 3];
         let params = SamplingParams::default();
 
-        // Text whose tail is shorter than the splitter's `tail_cap` —
-        // pre-Wave-3.5 this would be silently dropped.
+        // A lone '<' can start either a reasoning or a tool marker.
         let result = GenerationResult {
-            text: "ok".to_string(),
+            text: "ok<".to_string(),
             reasoning_text: None,
             prompt_tokens: tokens.len(),
             completion_tokens: 1,
@@ -43560,9 +43481,6 @@ mod streaming_prompt_cache_replay_tests {
         while let Ok(ev) = rx.try_recv() {
             emitted.push(ev);
         }
-        // Expected: splitter pipeline produces a Content delta (2-byte
-        // tail flushed via finish() drain) + Done.  If the drain
-        // regressed, "ok" would not appear in any Content delta.
         let content_concat: String = emitted
             .iter()
             .filter_map(|ev| match ev {
@@ -43574,7 +43492,7 @@ mod streaming_prompt_cache_replay_tests {
             })
             .collect();
         assert_eq!(
-            content_concat, "ok",
+            content_concat, "ok<",
             "fragments=None branch MUST exercise splitter drain — \
              a regression here re-introduces the Wave-3.5 HIGH-2 \
              tail-drop bug. emitted={emitted:?}"
@@ -43787,6 +43705,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::Constrained,
             false,
             Some(&reg),
@@ -43814,8 +43733,6 @@ mod finalize_streaming_tool_state_tests {
 
         // Drive the splitter the same way the engine does: feed bytes that
         // include the open marker and a partial body (no close marker).
-        // After this, splitter.in_tool_call() == true and tail_buf holds
-        // the partial body.
         let open = reg.tool_open.expect("gemma4 has tool_open");
         let _ = splitter.feed(&format!("{open}call:get_weather{{"));
         assert!(
@@ -43828,6 +43745,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::Constrained,
             /* saw_tool_call */ false,
             Some(&reg),
@@ -43890,6 +43808,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::Constrained,
             /* saw_tool_call */ false,
             Some(&reg),
@@ -43931,13 +43850,18 @@ mod finalize_streaming_tool_state_tests {
         let reg = gemma4_reg();
         let mut splitter = ToolCallSplitter::from_registration(&reg).unwrap();
         let open = reg.tool_open.expect("gemma4 has tool_open");
-        let _ = splitter.feed(&format!("{open}call:get_weather{{"));
+        let body = "call:get_weather{";
+        let pieces = splitter.feed(&format!("{open}{body}<tool_ca"));
+        let super::super::registry::ToolCallEvent::ToolCallText(partial) = &pieces[1] else {
+            panic!("expected partial tool body");
+        };
         assert!(splitter.in_tool_call());
 
         let (tx, mut rx) = mpsc::channel::<GenerationEvent>(8);
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            partial,
             ToolCallPolicy::Auto,
             /* saw_tool_call */ false,
             Some(&reg),
@@ -43958,12 +43882,7 @@ mod finalize_streaming_tool_state_tests {
         match &events[0] {
             GenerationEvent::Delta { kind, text } => {
                 assert!(matches!(kind, DeltaKind::Content));
-                assert!(
-                    text.contains(open),
-                    "Auto fallback re-prepends the literal open marker for \
-                     diagnostic clarity (so the operator sees the truncation \
-                     in delta.content); got: {text:?}"
-                );
+                assert_eq!(text, &format!("{open}{body}<tool_ca"));
             }
             other => panic!("expected Content delta, got: {:?}", other),
         }
@@ -43982,6 +43901,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::Auto,
             /* saw_tool_call */ false,
             Some(&reg),
@@ -44029,6 +43949,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::AutoLazyGrammar,
             /* saw_tool_call */ false,
             Some(&reg),
@@ -44104,6 +44025,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::AutoLazyGrammar,
             /* saw_tool_call */ false,
             Some(&reg),
@@ -44151,6 +44073,7 @@ mod finalize_streaming_tool_state_tests {
 
         let action = finalize_streaming_tool_state(
             Some(&mut splitter),
+            "",
             ToolCallPolicy::Constrained,
             /* saw_tool_call */ true,
             Some(&reg),

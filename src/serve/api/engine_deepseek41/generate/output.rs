@@ -12,7 +12,7 @@ use crate::serve::api::engine_deepseek4::{
     sampling::{flash1017::close_reasoning, split_reasoning},
     stream::StreamRouter,
 };
-use crate::serve::api::registry::ModelRegistration;
+use crate::serve::api::registry::{partial_marker, ModelRegistration};
 use crate::serve::api::sse::GenerationEvent;
 
 pub(super) struct Answer {
@@ -67,16 +67,6 @@ impl ReasoningUsage {
     }
 }
 
-/// Byte length of the longest suffix that might become `marker` on the
-/// next token. Only character boundaries are eligible for publication.
-fn partial(text: &str, marker: &str) -> usize {
-    text.char_indices()
-        .rev()
-        .take_while(|&(i, _)| text.len() - i < marker.len())
-        .filter(|&(i, _)| marker.starts_with(&text[i..]))
-        .last()
-        .map_or(0, |(i, _)| text.len() - i)
-}
 
 impl Output {
     pub(super) fn new(
@@ -164,13 +154,13 @@ impl Output {
         }
         let mut keep = stops
             .iter()
-            .map(|s| partial(&pending, s))
+            .map(|s| partial_marker(&pending, s))
             .max()
             .unwrap_or(0);
         if self.tool_grammar {
             // A length cut can fall inside the opener before ToolCallSplitter
             // has entered a call. Do not flush a partial DSML tag as prose.
-            keep = keep.max(partial(&pending, CALLS_START));
+            keep = keep.max(partial_marker(&pending, CALLS_START));
         }
         let visible = pending.len() - keep;
         self.emit(&pending[..visible], events)?;
@@ -188,7 +178,7 @@ impl Output {
         let mut pending = std::mem::take(&mut self.pending);
         if length_cut && self.tool_grammar {
             // A lone '<' is also ordinary code, not yet a native marker.
-            let prefix = partial(&pending, CALLS_START);
+            let prefix = partial_marker(&pending, CALLS_START);
             if prefix > 1 {
                 pending.truncate(pending.len() - prefix);
             }

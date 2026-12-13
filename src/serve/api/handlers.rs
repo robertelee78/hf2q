@@ -1163,7 +1163,9 @@ fn extract_tool_calls_from_text_with_wire_kinds(
                     } else {
                         // Mid-call truncation: emit residual as content.
                         let prefix = reg.tool_open.unwrap_or("");
-                        content.push_str(&format!("{prefix}{t}"));
+                        content.push_str(prefix);
+                        content.push_str(&tc_body);
+                        content.push_str(&t);
                     }
                 }
                 registry::ToolCallEvent::ToolCallOpen | registry::ToolCallEvent::ToolCallClose => {}
