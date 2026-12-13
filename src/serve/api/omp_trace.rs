@@ -120,7 +120,10 @@ pub(super) fn action(
     match source {
         PrefixSource::Cold => "reset",
         PrefixSource::Live => "live",
-        PrefixSource::Recovery | PrefixSource::Prompt | PrefixSource::Disk => "recovery-anchor",
+        PrefixSource::Recovery
+        | PrefixSource::EncoderCut
+        | PrefixSource::Prompt
+        | PrefixSource::Disk => "recovery-anchor",
     }
 }
 

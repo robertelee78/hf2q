@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use mlx_native::{gguf::GgufFile, MlxBuffer};
 
+use super::storage::cut::{Cut, EXTRA};
 use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::glp::envelope::Envelope;
@@ -22,7 +23,7 @@ use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext}
 // At most Assistant + thinking delimiter + action, plus one plain BPE
 // boundary. Keep within the shared replay bound, but don't spend eight rows
 // on 1017: B6's warm-text case permits a loss of only four prompt tokens.
-const HEADER_TAIL: usize = 4;
+pub(super) const HEADER_TAIL: usize = 4;
 const _: () = assert!(HEADER_TAIL <= RECOVERY_TAIL_TOKENS);
 
 // The served snapshot is armed immediately before the final prompt ID.
@@ -70,6 +71,7 @@ pub enum PrefixSource {
     Live,
     Prompt,
     Recovery,
+    EncoderCut,
     Disk,
 }
 
@@ -121,7 +123,7 @@ impl Turn {
         let prompt = match source {
             PrefixSource::Live | PrefixSource::Prompt => turn.prompt,
             // Restoring the shorter checkpoint invalidated the old prompt.
-            PrefixSource::Recovery => turn.recovery?,
+            PrefixSource::Recovery | PrefixSource::EncoderCut => turn.recovery?,
             PrefixSource::Cold | PrefixSource::Disk => return None,
         };
         Some(Self {
@@ -140,7 +142,9 @@ impl Turn {
         {
             return Ok(None);
         }
-        Ok(Some(cache.snapshot()?))
+        let mut anchor = cache.snapshot()?;
+        anchor.cut = cache.storage.cut.take();
+        Ok(Some(anchor))
     }
 
     fn publish(
@@ -159,7 +163,7 @@ impl Turn {
         Ok(())
     }
 
-    fn probe(&self, cache: &Cache, input: &[u32], key: Key) -> Option<(PrefixSource, Option<&Snapshot>)> {
+    fn probe(&self, cache: &Cache, input: &[u32], key: Key) -> Option<(PrefixSource, usize)> {
         if key != self.key {
             return None;
         }
@@ -169,26 +173,48 @@ impl Turn {
             n < input.len() && cache.tokens.get(..n).is_some_and(|prefix| input.starts_with(prefix))
         };
         if !self.restore_only && !cache.poisoned && matches(cache.position()) {
-            return Some((PrefixSource::Live, None));
+            return Some((PrefixSource::Live, cache.position()));
         }
-        if matches(self.prompt.position) {
-            Some((PrefixSource::Prompt, Some(&self.prompt)))
-        } else {
-            self.recovery
-                .as_ref()
-                .filter(|anchor| matches(anchor.position))
-                .map(|anchor| (PrefixSource::Recovery, Some(anchor)))
+        // A cancelled continuation may leave a suspended, encoder-only
+        // rollback point. It must never be selected for a short suffix.
+        if matches(self.prompt.position)
+            && (self.prompt.progress.decoder == self.prompt.position
+                || Cut::can_replay(self.prompt.position, input.len()))
+        {
+            return Some((PrefixSource::Prompt, self.prompt.position));
         }
+        let anchor = self.recovery.as_ref()?;
+        if matches(anchor.position) {
+            return Some((PrefixSource::Recovery, anchor.position));
+        }
+        if key.vision.is_some() {
+            return None;
+        }
+        let end = anchor.cut.as_ref()?.end;
+        (end - EXTRA..end)
+            .rev()
+            .find(|&pos| Cut::can_replay(pos, input.len()) && matches(pos))
+            .map(|pos| (PrefixSource::EncoderCut, pos))
     }
 
-    fn resume(&self, cache: &mut Cache, input: &[u32], key: Key) -> Result<Option<PrefixSource>> {
-        let Some((source, anchor)) = self.probe(cache, input, key) else {
+    fn resume(&mut self, cache: &mut Cache, input: &[u32], key: Key) -> Result<Option<PrefixSource>> {
+        let Some((source, position)) = self.probe(cache, input, key) else {
             return Ok(None);
         };
-        if let Some(anchor) = anchor {
-            cache.restore(anchor)?;
-        } else {
-            cache.restore_history()?;
+        match source {
+            PrefixSource::Live => cache.restore_history()?,
+            PrefixSource::Prompt => cache.restore(&self.prompt)?,
+            PrefixSource::Recovery | PrefixSource::EncoderCut => {
+                let anchor = self.recovery.as_mut().context("missing recovery anchor")?;
+                if source == PrefixSource::EncoderCut {
+                    // Replace the former P-1 rollback point before any suffix
+                    // append can overwrite its shared compressed/index rows.
+                    let cut = anchor.cut.take().context("missing encoder cut")?;
+                    cut.rewind(anchor, cache.plan(), position)?;
+                }
+                cache.restore(anchor)?;
+            }
+            PrefixSource::Cold | PrefixSource::Disk => unreachable!(),
         }
         Ok(Some(source))
     }
@@ -330,9 +356,9 @@ impl PrefixSession {
         );
         let key = Key { vision, ..Key::new(cache, options) };
         // Never publish partial prefill, including a stale CED decoder.
-        let previous = self.turn.take();
+        let mut previous = self.turn.take();
         let disk_allowed = previous.as_ref().is_none_or(|turn| turn.key == key);
-        let memory = match &previous {
+        let memory = match &mut previous {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
         };

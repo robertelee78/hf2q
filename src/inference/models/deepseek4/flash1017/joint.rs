@@ -160,6 +160,14 @@ impl Flash1017 {
             let rows = tokens.len();
             let start = cache.position();
             let step = Step::plan(cache, self.served.is_some(), rows, intent, lane_budget)?;
+            let capture = step == Step::Replay
+                && matches!(intent, Intent::Prompt { remaining: 0 })
+                && images.is_empty();
+            cache.prepare_cut(
+                device,
+                rows,
+                self.served.as_ref().filter(|_| capture).map(|s| s.split),
+            )?;
             tracing::debug!(
                 slot,
                 start,

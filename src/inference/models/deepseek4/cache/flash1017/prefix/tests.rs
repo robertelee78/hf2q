@@ -14,6 +14,7 @@ use crate::core::deepseek_v41_encoding::{
 use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
 use crate::quantize::ggml_quants::GgmlType;
 
+mod cut;
 mod converted;
 mod steering;
 
@@ -158,7 +159,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let recovery_image = image(&cache)?;
     append(&mut cache, &input[5..9])?;
     let prompt_image = image(&cache)?;
-    let turn = Turn {
+    let mut turn = Turn {
         key,
         restore_only: false,
         prompt: cache.snapshot()?,

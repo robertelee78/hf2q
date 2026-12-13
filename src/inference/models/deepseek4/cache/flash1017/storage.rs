@@ -2,6 +2,8 @@
 //! `[window_0, ..., window_n, compressed]`. Sparse attention receives the
 //! entire slab and physical row indices, never an aliased writable view.
 
+pub(crate) mod cut;
+
 use std::ops::Range;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -346,6 +348,7 @@ pub struct LayerBuffers<'a> {
     pub index: Option<&'a MlxBuffer>,
     /// Only exposed to the producer, in KV, score order.
     pub pending: Option<[&'a MlxBuffer; 2]>,
+    pub(crate) cut: Option<&'a cut::Cut>,
 }
 
 /// Owns every allocation exactly once. As with mlx-native CPU access,
@@ -353,6 +356,7 @@ pub struct LayerBuffers<'a> {
 pub struct Storage {
     plan: Plan,
     roots: Vec<MlxBuffer>,
+    pub(super) cut: Option<cut::Cut>,
 }
 
 impl Storage {
@@ -368,7 +372,7 @@ impl Storage {
             .iter()
             .map(|root| root.allocate(device))
             .collect::<Result<_>>()?;
-        Ok(Self { plan, roots })
+        Ok(Self { plan, roots, cut: None })
     }
 
     pub fn plan(&self) -> &Plan {
@@ -384,6 +388,7 @@ impl Storage {
         let g = self.plan.group(layer)?;
         let compressed_rows = g.compressed_rows(position);
         Ok(LayerBuffers {
+            cut: self.cut.as_ref().filter(|c| layer < c.split && c.end == position),
             attention_kv: &self.roots[g.slab],
             window_offset: g.window_offset(layer),
             compressed_offset: (compressed_rows != 0).then(|| g.compressed_offset()),

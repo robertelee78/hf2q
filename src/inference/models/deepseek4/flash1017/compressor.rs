@@ -52,6 +52,23 @@ impl Encode<'_, '_> {
                         trace::hold(&format!("blk.{layer}.pair_gate"), &gate)?;
                     }
                     self.pool_pairs(&kv, &gate, &norm, compressed, buffers)?;
+                    if let Some(cut) = buffers.cut {
+                        let saved = cut.pools(layer).context("missing encoder cut pair")?;
+                        // The latest cut is E-1: save [E-5, E-1), not the last row.
+                        for (src, dst) in [&kv, &gate].into_iter().zip(saved) {
+                            self.session.barrier_between(&[src], &[dst]);
+                            mlx_native::ops::copy::dispatch_copy_f32(
+                                self.session.encoder_mut(),
+                                self.registry,
+                                self.device.metal_device(),
+                                src,
+                                dst,
+                                (self.rows - 1 - dst.shape()[0]) * KV_DIM,
+                                0,
+                                dst.element_count(),
+                            )?;
+                        }
+                    }
                     if retain {
                         projected = Some([kv, gate]);
                     }
