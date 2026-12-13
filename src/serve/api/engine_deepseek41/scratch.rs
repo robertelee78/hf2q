@@ -32,7 +32,17 @@ fn trained_joint_scratch() -> Result<()> {
     target.verify_companions()?;
     let ctx = GpuContext::new()?;
     plan.require_admission(&CapacitySnapshot::for_device(ctx.device())?)?;
-    let mut session = PrefixSession::load(gguf, ctx, CONTEXT as usize, rows, target.execution)?;
+    let (mut session, draft) = PrefixSession::load(
+        gguf,
+        ctx,
+        CONTEXT as usize,
+        rows,
+        target.execution,
+        &target.bundle.manifest().text.identity_sha256,
+        None,
+        None,
+    )?;
+    ensure!(draft.is_none());
     session.reserve_slots(SLOTS)?;
     let mut cohort = Cohort::new(session)?;
     let mut peak = 0;

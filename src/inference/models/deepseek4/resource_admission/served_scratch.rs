@@ -1,4 +1,4 @@
-//! Logical scratch roots for one Flash-1017 serving worker (mlx-native 0.28.21).
+//! Logical scratch roots for one Flash-1017 serving worker (mlx-native 0.28.22).
 //! The caller binds the lossless Main geometry, served CED/Head8, no draft,
 //! in-memory prefixes and a single synchronous graph owner. Not a measurement.
 //! Weights (including Head8 and periods), configured KV, host Engram staging,
@@ -84,6 +84,14 @@ const LAYER: &[(u64, u64)] = &[
     (2, HALF * INTER),
     (2, WORD * HIDDEN),
     (1, HALF * HIDDEN),
+    // Compact inputs coexist with the graph's F32 values: Engram, main
+    // and index Q-B, O-B, routed gate/up and shared down. The original
+    // F32 head and weighted-expert roots above cover either storage width.
+    (1, HALF * ENGRAM_WIDTH),
+    (2, HALF * Q_RANK),
+    (1, HALF * 8 * 1024),
+    (1, HALF * HIDDEN),
+    (1, HALF * INTER),
 ];
 
 // LayerScratch resets after each (layer, lane), not after each allocation.
