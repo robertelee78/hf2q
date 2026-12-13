@@ -121,6 +121,16 @@ fn info_help_matches_the_serve_planning_surface() {
 }
 
 #[test]
+fn chat_refuses_to_send_a_local_steering_policy_to_an_external_endpoint() {
+    Command::cargo_bin("hf2q")
+        .unwrap()
+        .args(["chat", "--url", "http://127.0.0.1:1", "--glp", "directions.gguf"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--glp").and(predicate::str::contains("--url")));
+}
+
+#[test]
 fn info_glp_requires_an_explicit_file_and_a_1017_target() {
     let state = tempfile::tempdir().unwrap();
     let model = state.path().join("model.gguf");
@@ -447,7 +457,10 @@ fn info_glp_binds_dose_and_identity_without_metal() {
     inspect("NaN")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Serve support: rejected"));
+        .stdout(
+            predicate::str::contains("Serve support: rejected — GLP inspection failed:")
+                .and(predicate::str::contains("finite non-negative")),
+        );
 }
 
 #[test]

@@ -297,7 +297,11 @@ fn inspect(
                     crate::inference::glp::flash1017::read(path, &prepared.bundle, args.glp_alpha, &gguf)
                 })
                 .transpose()
-                .context("GLP inspection failed")?;
+                .map_err(|error| {
+                    // The launcher reads one verdict line. Keep the binding
+                    // failure actionable without emitting metadata controls.
+                    anyhow::anyhow!("GLP inspection failed: {}", format!("{error:#}").escape_debug())
+                })?;
             Ok((prepared, glp))
         })
     });

@@ -62,6 +62,7 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
             .tensor_info(ENGRAM_TABLE_NAME)
             .context("missing Engram")?;
         let identity = CacheIdentity {
+            glp_sha256: None,
             model_sha256: hex::decode(&text.identity_sha256)?
                 .try_into()
                 .expect("SHA-256"),
@@ -80,6 +81,7 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
             identity,
             tokens.len(),
             tokens.len(),
+            None,
         )?;
         let empty = model.cache().snapshot()?;
         for (name, plan) in [

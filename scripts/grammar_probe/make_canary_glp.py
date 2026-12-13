@@ -15,15 +15,17 @@ glp.hook_point=residual_stream_post_layer, direction.<N> fp32 width=4096
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 import struct
 import sys
+from pathlib import Path
 
 HIDDEN = 4096  # DeepSeek-V4 hidden width
 LAYERS = [10, 20, 30]  # a few steered layers inside the published GLP-29 range
 
 
-def write_gguf(path: str, vectors: dict[int, list[float]]) -> None:
+def write_gguf(path: str, vectors: dict[int, list[float]], *, flash_site: str | None = None) -> None:
     meta = [
         ("glp.mode", "project"),
         ("glp.spec_version", 1),
@@ -33,7 +35,32 @@ def write_gguf(path: str, vectors: dict[int, list[float]]) -> None:
         ("general.name", "hf2q-glp-canary"),
         ("glp.method", "synthetic-canary"),
     ]
-    tensors = [(f"direction.{layer}", vec) for layer, vec in sorted(vectors.items())]
+    prefix = "direction."
+    if flash_site:
+        # Independent of hf2q's envelope reader. The probes exercise the input
+        # to Engram layer 14 and the first DSpark tap (layer 37).
+        prefix = "direction.layer."
+        residual = flash_site == "residual_stream_post_layer"
+        coords = {
+            "version": 1, "architecture": "deepseek41",
+            "source_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+            "oracle_sha256": "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
+            "streams": 4 if residual else 1, "layout": "per_stream" if residual else "dense",
+            "index": "layer", "visits": [],
+        }
+        digest = hashlib.sha256()
+        for _, vec in sorted(vectors.items()):
+            digest.update(struct.pack(f"<{len(vec)}f", *vec))
+        meta = [(k, v) for k, v in meta if k != "glp.hook_point"]
+        meta.extend([
+            ("glp.hook_point", flash_site), ("glp.derived_at", flash_site),
+            ("glp.content_sha256", digest.hexdigest()),
+            ("hf2q.glp.envelope", json.dumps(coords, separators=(",", ":"))),
+            ("general.base_model.count", 1),
+            ("general.base_model.0.repo_url", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+            ("general.base_model.0.version", "08c8657f02291e11b6f6b63e0e16014f8e748518"),
+        ])
+    tensors = [(f"{prefix}{layer}", vec) for layer, vec in sorted(vectors.items())]
 
     out = bytearray()
     out += b"GGUF"
@@ -79,6 +106,23 @@ def write_gguf(path: str, vectors: dict[int, list[float]]) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "--flash1017":
+        out = Path(sys.argv[2])
+        out.mkdir(exist_ok=False)
+        for name, streams, hook in [
+            ("writer", 1, "ffn_out_pre_residual"),
+            ("residual", 4, "residual_stream_post_layer"),
+        ]:
+            vectors = {}
+            for layer in (13, 36):
+                vec = [0.0] * (streams * 5120)
+                for stream in range(streams):
+                    vec[stream * 5120 + layer + stream] = 2.0 ** stream
+                vectors[layer] = vec
+            write_gguf(str(out / f"{name}.gguf"), vectors, flash_site=hook)
+        return
+    if len(sys.argv) != 1:
+        raise SystemExit("usage: make_canary_glp.py [--flash1017 NEW_DIRECTORY]")
     zero = {layer: [0.0] * HIDDEN for layer in LAYERS}
     write_gguf("/opt/hf2q/scripts/grammar_probe/zero.glp.gguf", zero)
 

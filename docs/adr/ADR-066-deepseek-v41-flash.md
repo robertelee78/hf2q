@@ -2255,6 +2255,20 @@ Repository ownership: hf2q; mlx-native for missing apply kernels.
 
 Validation: Real `info`, `serve`, deferred `chat` activation and site-local captures with zero/live/disable controls, then 0731 and other supported-family regression consumers.
 
+F1 capture contract: `blk.L.ffn` is the final writer entering HC;
+`blk.L.residual_out` is the post-injection state before the next Engram.
+For either selected site `blk.L.glp_input` preserves the pre-projection
+value. `blk.L.hc_ffn.next` must reach `blk.(L+1).hc_attn.previous` unchanged.
+F2 directions must use the unmodified value at that same site. The B3 trace
+observer on the B6 lossless target checks layers 13→14 (Engram) and 36→37
+(first DSpark tap); the reduced B3 geometry is not a valid GLP target.
+Generate probes with `python3 scripts/grammar_probe/make_canary_glp.py --flash1017 NEW_DIR`.
+On an exclusive Studio run the ignored `trained_steering_routes` test with
+`MODEL`, `HF2Q_UNSAFE_EXPERIMENTS=1`, `HF2Q_DEEPSEEK41_EXECUTION=served`,
+speculation off and a new `HF2Q_F1_CONTROL` file. Run disabled first, then
+with each generated `GLP` and `GLP_ALPHA=0` and `1` against the same control.
+The one-hot probes test participation and isolation, not direction quality.
+
 Predecessors: F1s, G4, G5, E2, E7a, D3.
 
 Priority: High.

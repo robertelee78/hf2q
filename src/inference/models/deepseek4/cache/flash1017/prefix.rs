@@ -15,6 +15,7 @@ use mlx_native::{gguf::GgufFile, MlxBuffer};
 
 use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
+use crate::inference::glp::envelope::Envelope;
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017};
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
@@ -235,47 +236,38 @@ impl PrefixSession {
 
     /// Bind the actual retained members, including the complete shard that
     /// owns the excluded Engram tensor, before handing them to the graph.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         gguf: GgufFile,
         ctx: GpuContext,
         context: usize,
         max_rows: usize,
         execution: Execution,
-    ) -> Result<Self> {
-        let identity = disk::identity(&gguf, execution)?;
-        let model = Flash1017::load(gguf, ctx, identity, context, max_rows)?;
-        Ok(Self {
-            model,
-            max_rows,
-            turn: None,
-        })
-    }
-
-    pub(crate) fn load_dspark(
-        gguf: GgufFile,
-        companion: &GgufFile,
-        ctx: GpuContext,
-        context: usize,
-        max_rows: usize,
         text_digest: &str,
-        draft_digest: &str,
-        execution: Execution,
-    ) -> Result<(Self, Draft)> {
+        glp: Option<Envelope>,
+        draft: Option<(&GgufFile, &str)>,
+    ) -> Result<(Self, Option<Draft>)> {
         let mut identity = disk::identity(&gguf, execution)?;
         ensure!(
             hex::encode(identity.model_sha256) == text_digest,
-            "DSpark target identity mismatch"
+            "Flash-1017 target identity mismatch: retained shards differ from the selected manifest"
         );
-        let mut artifact_sha256 = [0; 32];
-        hex::decode_to_slice(draft_digest, &mut artifact_sha256)?;
-        identity.draft = super::identity::DraftPolicy::Dspark {
-            artifact_sha256,
-            exact_rows: execution != Execution::Served,
-            adaptive: execution == Execution::Served,
-            depth: 5,
+        identity.glp_sha256 = glp.as_ref().map(|e| *e.cache_identity());
+        let (model, draft) = if let Some((companion, digest)) = draft {
+            let mut artifact_sha256 = [0; 32];
+            hex::decode_to_slice(digest, &mut artifact_sha256)?;
+            identity.draft = super::identity::DraftPolicy::Dspark {
+                artifact_sha256,
+                exact_rows: execution != Execution::Served,
+                adaptive: execution == Execution::Served,
+                depth: 5,
+            };
+            let (model, draft) =
+                Flash1017::load_dspark(gguf, companion, ctx, identity, context, max_rows, glp)?;
+            (model, Some(draft))
+        } else {
+            (Flash1017::load(gguf, ctx, identity, context, max_rows, glp)?, None)
         };
-        let (model, draft) =
-            Flash1017::load_dspark(gguf, companion, ctx, identity, context, max_rows)?;
         Ok((
             Self {
                 model,

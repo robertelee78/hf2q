@@ -267,6 +267,7 @@ impl Flash1017 {
                             &selected[lane.selected.clone()],
                             width,
                             self.flash,
+                            self.glp.as_ref(),
                             None,
                             lane.cropped
                                 .as_ref()

@@ -15,6 +15,7 @@ use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
 use crate::quantize::ggml_quants::GgmlType;
 
 mod converted;
+mod steering;
 
 fn official_tokenizer() -> Result<V41PromptTokenizer> {
     let path =

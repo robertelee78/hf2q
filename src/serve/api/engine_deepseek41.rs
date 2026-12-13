@@ -80,8 +80,8 @@ impl Deepseek41LoadedModel {
         let started = Instant::now();
         require_v41_serving()?;
         ensure!(
-            opts.glp_path.is_none() && opts.glp_alpha.is_none(),
-            "DeepSeek-V4.1 does not yet support GLP steering (--glp or --glp-alpha)"
+            opts.glp_path.is_some() || opts.glp_alpha.is_none(),
+            "DeepSeek-V4.1 --glp-alpha requires --glp"
         );
         ensure!(
             opts.kv_graft_path.is_none(),
@@ -105,6 +105,10 @@ impl Deepseek41LoadedModel {
 
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
         let mut prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?;
+        let glp = opts.glp_path.as_deref()
+            .map(|path| crate::inference::glp::flash1017::read(path, &prepared.bundle, opts.glp_alpha, &gguf))
+            .transpose()
+            .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
         let context = prepared.context;
         let mut plan = match &admission {
             Some(load) => load.plan(&gguf, context, opts)?,
@@ -117,6 +121,9 @@ impl Deepseek41LoadedModel {
             )?,
         };
         prepared.plan_companions(&mut plan)?;
+        if let Some(envelope) = &glp {
+            crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
+        }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(
             kv.resident_bytes_per_slot == prepared.cache_bytes,
@@ -152,6 +159,17 @@ impl Deepseek41LoadedModel {
         let context = context as usize;
         let max_rows = context.min(usize::try_from(plan.envelope.prefill_rows)?);
         ensure!(max_rows >= slots as usize, "DeepSeek-V4.1 requires at least one row per slot");
+        let (mut session, draft) = PrefixSession::load(
+            gguf,
+            ctx,
+            context,
+            max_rows,
+            prepared.execution,
+            &prepared.bundle.manifest().text.identity_sha256,
+            glp,
+            prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
+        )
+        .context("load DeepSeek-V4.1 Flash-1017 verifier")?;
         let (vision, vision_projector) = match prepared.vision {
             Some(projector) => {
                 let (mut encoder, metadata) = projector.load()?;
@@ -161,25 +179,6 @@ impl Deepseek41LoadedModel {
                 (Some(encoder), Some(metadata))
             }
             None => (None, None),
-        };
-        let (mut session, draft) = if let Some(draft) = prepared.draft {
-            let (session, draft) = PrefixSession::load_dspark(
-                gguf,
-                &draft.header,
-                ctx,
-                context,
-                max_rows,
-                &prepared.bundle.manifest().text.identity_sha256,
-                &draft.digest,
-                prepared.execution,
-            )?;
-            (session, Some(draft))
-        } else {
-            (
-                PrefixSession::load(gguf, ctx, context, max_rows, prepared.execution)
-                    .context("load DeepSeek-V4.1 Flash-1017 verifier")?,
-                None,
-            )
         };
         session.reserve_slots(slots as usize)?;
         Ok(Self {
