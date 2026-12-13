@@ -120,6 +120,37 @@ fn wrap_partial_group_growth_restart_and_image_boundary_are_exact() {
 }
 
 #[test]
+fn read_ahead_uses_post_append_history_without_publishing_the_suffix() -> Result<()> {
+    let device = MlxDevice::new()?;
+    let mut cache = Cache::allocate(&device, Arc::new(test_config()), 8, mode())?;
+    fill(&mut cache, 3, 21);
+    let anchor = cache.snapshot()?;
+    let saved = image(&cache);
+    let width = hash_config(&cache.config)?.output_len(1)?;
+    let mut current = vec![0; width];
+    let mut next = vec![0; width * 2];
+    let step = Progress { decoder: 4, draft: 4 };
+    {
+        let mut pending = cache.prepare_append(&[4], None, step, &mut current)?;
+        let _ = pending.storage();
+        assert!(pending.preview_text(&[7, 9], &mut next[..width]).is_err());
+    }
+    assert!(cache.snapshot().is_err());
+    cache.restore(&anchor)?;
+    assert_eq!(image(&cache), saved);
+
+    let pending = cache.prepare_append(&[4], None, step, &mut current)?;
+    pending.preview_text(&[7, 9], &mut next)?;
+    pending.commit();
+    assert_eq!(cache.committed_tokens(), &[17, 17, 17, 4]);
+    let mut actual = vec![0; width * 2];
+    let end = Progress { decoder: 6, draft: 6 };
+    cache.append(&[7, 9], None, end, &mut actual, |_, _, _| Ok(()))?;
+    assert_eq!(next, actual);
+    Ok(())
+}
+
+#[test]
 fn failed_writes_require_restore_and_invalid_requests_never_touch_storage() {
     let device = MlxDevice::new().unwrap();
     let mut cache = Cache::allocate(&device, Arc::new(test_config()), 8, mode()).unwrap();

@@ -324,7 +324,7 @@ impl PrefixSession {
             &mut Flash1017,
             &[u32],
             usize,
-            &mut PromptScratch,
+            &mut PromptScratch<'_>,
         ) -> Result<Option<MlxBuffer>>,
     ) -> Result<Prefill> {
         let cache = self.model.cache();
@@ -363,6 +363,11 @@ impl PrefixSession {
         let mut scratch = PromptScratch::default();
         while cursor < split {
             let end = cursor + next_chunk(served, cursor, split, self.max_rows);
+            scratch.scheduled_rows = end - cursor;
+            if served && vision.is_none() && end < split {
+                let next = next_chunk(served, end, split, self.max_rows);
+                scratch.next = &input[end..end + next];
+            }
             forward(&mut self.model, &input[cursor..end], split - end, &mut scratch)?;
             cursor = end;
         }

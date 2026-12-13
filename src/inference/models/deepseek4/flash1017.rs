@@ -29,7 +29,7 @@ use super::cache::flash1017::{
     Cache, Progress, VerifiedPools,
 };
 use super::engram::{
-    reader::{EngramReader, EngramReaderConfig, ENGRAM_TABLE_NAME},
+    reader::{EngramPrefetch, EngramReader, EngramReaderConfig, ENGRAM_TABLE_NAME},
     MAX_ENGRAM_CHUNK_TOKENS,
 };
 use super::forward::EmbeddingArena;
@@ -58,9 +58,17 @@ const SPAN: usize = 256;
 /// One prompt, one working set. A changed chunk width retires the previous
 /// buckets before allocating the new shape (notably the final CED replay).
 #[derive(Default)]
-pub(crate) struct PromptScratch {
+pub(crate) struct PromptScratch<'a> {
+    pub(crate) scheduled_rows: usize,
+    pub(crate) next: &'a [u32],
+    primed: bool,
     rows: usize,
     pool: MlxBufferPool,
+}
+
+enum Gather<'a> {
+    Reading(EngramPrefetch<'a>),
+    Ready(&'a [half::bf16]),
 }
 
 pub struct Flash1017 {
@@ -240,7 +248,14 @@ impl Flash1017 {
         images: &[ImageSpan],
     ) -> Result<MlxBuffer> {
         ensure!(!self.identity.has_draft(), "DSpark requires target capture");
-        self.forward_inner(tokens, images, None, Step::All, None, &mut MlxBufferPool::new())?
+        self.forward_inner(
+            tokens,
+            images,
+            None,
+            Step::All,
+            None,
+            &mut PromptScratch::default(),
+        )?
             .context("missing target logits")
     }
 
@@ -262,7 +277,7 @@ impl Flash1017 {
                 Some(&taps),
                 Step::All,
                 None,
-                &mut MlxBufferPool::new(),
+                &mut PromptScratch::default(),
             )?
             .context("missing verification logits")?;
         Ok((logits, taps))
@@ -285,7 +300,7 @@ impl Flash1017 {
                 Some(&taps),
                 Step::All,
                 (tokens.len() > 1).then_some(&mut pools),
-                &mut MlxBufferPool::new(),
+                &mut PromptScratch::default(),
             )?
             .context("missing verification logits")?;
         Ok((logits, taps, pools))
@@ -297,7 +312,7 @@ impl Flash1017 {
         images: &[ImageSpan],
         remaining: usize,
         draft: Option<&Draft>,
-        scratch: &mut PromptScratch,
+        scratch: &mut PromptScratch<'_>,
     ) -> Result<Option<MlxBuffer>> {
         ensure!(
             self.identity.has_draft() == draft.is_some(),
@@ -333,8 +348,17 @@ impl Flash1017 {
         }
         // Only GPU-written layer temporaries enter this pool. forward_inner
         // settles the submission before the next chunk can borrow it.
-        let logits =
-            self.forward_inner(tokens, images, taps.as_ref(), step, None, &mut scratch.pool)?;
+        // A supervisor may subdivide a scheduled chunk. Its first subspan
+        // neither consumes the full gather nor precedes the planned successor.
+        if tokens.len() != scratch.scheduled_rows {
+            scratch.primed = false;
+            scratch.next = &[];
+        }
+        let next = scratch.next.len();
+        if step != Step::Encode || !Step::can_encode(next, remaining - next, self.max_rows) {
+            scratch.next = &[];
+        }
+        let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None, scratch)?;
         if let (Some(draft), Some(taps)) = (draft, taps) {
             draft.capture(self, &taps, 0..rows)?;
         }
@@ -348,7 +372,7 @@ impl Flash1017 {
         taps: Option<&MainTaps>,
         step: Step,
         verified: Option<&mut VerifiedPools>,
-        scratch: &mut MlxBufferPool,
+        scratch: &mut PromptScratch<'_>,
     ) -> Result<Option<MlxBuffer>> {
         let rows = tokens.len();
         let start = self.cache.position();
@@ -374,8 +398,7 @@ impl Flash1017 {
         let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
         let tail = step.tail(&rotary, rows)?;
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
-        let mut logits = None;
-        self.cache.append(
+        let mut append = self.cache.prepare_append(
             tokens,
             image.as_ref().map(|input| input.text.as_slice()),
             Progress {
@@ -383,60 +406,86 @@ impl Flash1017 {
                 draft: self.cache.progress().draft,
             },
             hashes,
-            |storage, start, hashes| {
-                let prefetch = self.reader.prefetch(hashes)?;
-                let mut session = executor
-                    .begin()
-                    .map(crate::inference::native_observation::session)?;
-                let mut graph = Encode {
-                    session: &mut session,
-                    registry,
-                    device,
-                    cfg,
-                    weights: GraphWeights::Target(&self.weights),
-                    served: self.served.as_ref(),
-                    floor: None,
-                    shape: self.shape,
-                    start,
-                    rows,
-                    invalid: &invalid,
-                    rotary: &rotary,
-                };
-                #[cfg(test)]
-                if step == Step::Slice {
-                    graph.floor = Some(start);
-                    pass.replay_committed = true;
-                }
-                let encoded = (|| {
-                    graph.prepare_phases(&rotary, start)?;
-                    let state = graph.embed_target(tokens, image.as_ref())?;
-                    let selected = prefetch.wait()?;
-                    let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
-                    graph.layers(
-                        storage,
-                        &mut pass,
-                        state,
-                        selected,
-                        width,
-                        self.flash,
-                        taps,
-                        text_mask,
-                        step,
-                        tail.as_ref(),
-                        scratch,
-                    )
-                })();
-                // Settle even a partially encoded pass before allowing rollback.
-                session.finish()?;
-                let result = encoded?;
-                ensure!(
-                    invalid.as_slice::<u32>()?[0] == 0,
-                    "invalid V4.1 activation, route or attention"
-                );
-                logits = result;
-                Ok(())
-            },
         )?;
+        let storage = append.storage();
+        let prefetch = if std::mem::take(&mut scratch.primed) {
+            Gather::Ready(
+                self.reader
+                    .prepared_rows(hashes)
+                    .context("Engram lookahead mismatch")?,
+            )
+        } else {
+            Gather::Reading(self.reader.prefetch(hashes)?)
+        };
+        let mut session = executor
+            .begin()
+            .map(crate::inference::native_observation::session)?;
+        let mut graph = Encode {
+            session: &mut session,
+            registry,
+            device,
+            cfg,
+            weights: GraphWeights::Target(&self.weights),
+            served: self.served.as_ref(),
+            floor: None,
+            shape: self.shape,
+            start,
+            rows,
+            invalid: &invalid,
+            rotary: &rotary,
+        };
+        #[cfg(test)]
+        if step == Step::Slice {
+            graph.floor = Some(start);
+            pass.replay_committed = true;
+        }
+        let encoded = (|| {
+            graph.prepare_phases(&rotary, start)?;
+            let state = graph.embed_target(tokens, image.as_ref())?;
+            let selected = match prefetch {
+                Gather::Reading(job) => job.wait()?,
+                Gather::Ready(rows) => rows,
+            };
+            let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
+            graph.layers(
+                storage,
+                &mut pass,
+                state,
+                selected,
+                width,
+                self.flash,
+                taps,
+                text_mask,
+                step,
+                tail.as_ref(),
+                &mut scratch.pool,
+            )
+        })();
+        let next = std::mem::take(&mut scratch.next);
+        if encoded.is_ok() && !next.is_empty() {
+            // Layer uploads now own their bytes. Only CPU work overlaps the
+            // single GPU submission; settle it even if the successor fails.
+            let submitted = session.commit();
+            tracing::debug!(start, rows, next = next.len(), "Flash-1017 Engram read-ahead");
+            let prepared = (|| -> Result<()> {
+                let ids = &mut self.hashes[..extra.engram.output_len(next.len())?];
+                append.preview_text(next, ids)?;
+                self.reader.gather(ids)?;
+                Ok(())
+            })();
+            submitted.wait_until_completed()?;
+            prepared?;
+        } else {
+            // Settle even a partially encoded pass before allowing rollback.
+            session.finish()?;
+        }
+        let logits = encoded?;
+        ensure!(
+            invalid.as_slice::<u32>()?[0] == 0,
+            "invalid V4.1 activation, route or attention"
+        );
+        append.commit();
+        scratch.primed = !next.is_empty();
         Ok(logits)
     }
 }

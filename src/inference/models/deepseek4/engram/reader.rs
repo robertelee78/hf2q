@@ -358,12 +358,29 @@ impl EngramReader {
         self.prefetch(rows)?.wait()
     }
 
+    /// Only for the immediate consumer of a successfully joined read-ahead.
+    /// Compare in selection order, including duplicate occurrences.
+    pub(in crate::inference::models::deepseek4) fn prepared_rows(
+        &self,
+        rows: &[u64],
+    ) -> Option<&[bf16]> {
+        if rows.len() != self.selected_rows
+            || self.selection[..rows.len()]
+                .iter()
+                .any(|item| rows[item.output_index] != item.row)
+        {
+            return None;
+        }
+        Some(&self.output[..rows.len() * self.decoder.width()])
+    }
+
     /// Copies only the bounded selection; the caller's slice need not outlive
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
         // Handles can remain only if a caller deliberately forgot its guard.
         // Reclaim those before touching any staging or starting another job.
+        self.selected_rows = 0;
         self.cancel_jobs()?;
         if rows.len() > self.config.max_selected_rows {
             return Err(EngramReadError::Capacity {
@@ -381,7 +398,6 @@ impl EngramReader {
             }
         }
         // Whole-selection validation above precedes all staging/output writes.
-        self.selected_rows = rows.len();
         let selection = &mut self.selection[..rows.len()];
         for (output_index, (&row, item)) in rows.iter().zip(selection.iter_mut()).enumerate() {
             *item = Selection { row, output_index };
@@ -434,7 +450,10 @@ impl EngramReader {
                 }
             }
         }
-        Ok(EngramPrefetch { reader: Some(self) })
+        Ok(EngramPrefetch {
+            reader: Some(self),
+            rows: rows.len(),
+        })
     }
 
     fn join_jobs(&mut self, cancel: bool) -> Result<()> {
@@ -478,7 +497,7 @@ impl EngramReader {
         }
     }
 
-    fn finish(&mut self) -> Result<&[bf16]> {
+    fn finish(&mut self, rows: usize) -> Result<&[bf16]> {
         self.join_jobs(false)?;
         let width = self.decoder.width();
         // Each unique row is read exactly once. Scatter its BF16 bits to every
@@ -489,14 +508,15 @@ impl EngramReader {
             for row_index in 0..staging.row_count {
                 let row = staging.rows[row_index];
                 let values = &staging.values[row_index * width..(row_index + 1) * width];
-                while index < self.selected_rows && self.selection[index].row == row {
+                while index < rows && self.selection[index].row == row {
                     let start = self.selection[index].output_index * width;
                     self.output[start..start + width].copy_from_slice(values);
                     index += 1;
                 }
             }
         }
-        Ok(&self.output[..self.selected_rows * width])
+        self.selected_rows = rows;
+        Ok(&self.output[..rows * width])
     }
 }
 
@@ -510,6 +530,7 @@ impl Drop for EngramReader {
 #[must_use = "dropping the prefetch cancels and joins its readers"]
 pub struct EngramPrefetch<'a> {
     reader: Option<&'a mut EngramReader>,
+    rows: usize,
 }
 
 impl<'a> EngramPrefetch<'a> {
@@ -528,7 +549,10 @@ impl<'a> EngramPrefetch<'a> {
     }
 
     pub fn wait(mut self) -> Result<&'a [bf16]> {
-        self.reader.take().expect("owned prefetch reader").finish()
+        self.reader
+            .take()
+            .expect("owned prefetch reader")
+            .finish(self.rows)
     }
 
     pub fn cancel(mut self) -> Result<()> {

@@ -74,6 +74,15 @@ impl PendingAppend<'_> {
         &mut self.cache.storage
     }
 
+    /// Preview only the known text suffix. Neither the current append nor
+    /// the successor publishes its hash history at this point.
+    pub(crate) fn preview_text(&self, tokens: &[u32], rows: &mut [u64]) -> Result<()> {
+        let mut history = self.history.clone();
+        let start = history.next_position();
+        hash_config(&self.cache.config)?.hash_chunk(&mut history, start, tokens, None, rows)?;
+        Ok(())
+    }
+
     pub(crate) fn commit(self) {
         let cache = self.cache;
         cache.tokens.extend_from_slice(self.tokens);

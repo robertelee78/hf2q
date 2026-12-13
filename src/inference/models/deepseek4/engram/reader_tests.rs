@@ -132,6 +132,14 @@ fn selection_order_duplicates_and_unique_sorted_physical_reads() {
         bits(reader.gather(&rows).unwrap()),
         expected_selection(&fixture, &rows)
     );
+    assert_eq!(
+        bits(reader.prepared_rows(&rows).unwrap()),
+        expected_selection(&fixture, &rows)
+    );
+    assert!(reader.prepared_rows(&rows[1..]).is_none());
+    let mut reordered = rows;
+    reordered.swap(0, 1);
+    assert!(reader.prepared_rows(&reordered).is_none());
     let mut offsets = lock(&hook.state).offsets.clone();
     let original = offsets.clone();
     offsets.sort_unstable();
@@ -347,6 +355,7 @@ fn overlap_cancel_and_drop_join_every_gated_reader_and_allow_reuse() {
         } else {
             pending.cancel().unwrap();
         }
+        assert!(reader.prepared_rows(&[4, 1, 3, 0, 2, 4]).is_none());
         assert!(
             lock(&hook.state).offsets.is_empty(),
             "cancel must prevent gated preads"
@@ -384,6 +393,8 @@ fn io_error_and_worker_panic_join_peers_and_keep_preallocated_reader_reusable() 
             ));
         }
         assert_eq!(bits(&reader.output[..2 * ENGRAM_ROW_WIDTH]), before);
+        assert!(reader.prepared_rows(&[0, 1, 2, 3, 4]).is_none());
+        assert!(reader.prepared_rows(&[2, 1]).is_none());
         assert_eq!(Arc::strong_count(&reader.cancellation), 1);
         assert_eq!(reader.staging_allocation(), budget);
         assert_eq!(
