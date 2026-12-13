@@ -15,7 +15,8 @@ use mlx_native::ops::deepseek41_candidates::{
 };
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
-    dispatch_deepseek41_indexer_into_served, DeepSeek41IndexerParams,
+    dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_served_index_gather,
+    DeepSeek41IndexerParams,
     DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
     DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
@@ -118,6 +119,56 @@ impl Encode<'_, '_> {
         // query tile. Candidate IDs, unlike the scores, outlive this layer.
         let capacity = self.rows.min(256);
         let width = keys.shape()[1];
+        let start = self.start;
+        let params = |first: usize, rows: usize| DeepSeek41IndexerParams {
+            batch: 1,
+            query_len: rows as u32,
+            kv_len: width as u32,
+            start_pos: (start + first) as u32,
+            ratio,
+            heads: HEADS as u32,
+            head_dim: DIM as u32,
+            top_k: TOP_K as u32,
+            offset: 0,
+        };
+        // The source layer still scores every key. Later layers can select
+        // directly in its candidate set, retaining the original causal IDs.
+        if let Some(Candidates::Reuse(mask)) = &step.candidates {
+            if self.served.is_some()
+                && self.rows <= 6
+                && width >= 2048 * 8
+                && extra.candidate_block_size == 8
+                && extra.candidate_top_k_blocks == 2048
+                && self.device.name().starts_with("Apple M5")
+            {
+                let rows = self.rows;
+                let q = tile(query, 0, [1, rows, HEADS, DIM])?;
+                let weights = tile(weights, 0, [1, rows, HEADS])?;
+                let mask = tile(mask, 0, [1, rows, 2048])?;
+                let ids = tile(step.top_k, 0, [1, rows, TOP_K])?;
+                let scores = alloc(
+                    self.device,
+                    DType::F32,
+                    vec![1, rows, 2048 * 8],
+                    "V4.1 candidate scores",
+                )?;
+                self.session
+                    .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
+                return dispatch_deepseek41_served_index_gather(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &q,
+                    keys,
+                    &weights,
+                    &mask,
+                    &scores,
+                    &ids,
+                    &params(0, rows),
+                )
+                .context("V4.1 candidate-only index selection");
+            }
+        }
         let bank_width = deepseek41_indexer_topk_scratch_elements(1, 1, width)?;
         let scores = alloc(
             self.device,
@@ -133,17 +184,7 @@ impl Encode<'_, '_> {
         )?;
         for first in (0..self.rows).step_by(capacity) {
             let rows = capacity.min(self.rows - first);
-            let params = DeepSeek41IndexerParams {
-                batch: 1,
-                query_len: rows as u32,
-                kv_len: width as u32,
-                start_pos: (self.start + first) as u32,
-                ratio,
-                heads: HEADS as u32,
-                head_dim: DIM as u32,
-                top_k: TOP_K as u32,
-                offset: 0,
-            };
+            let params = params(first, rows);
             let q = tile(query, first, [1, rows, HEADS, DIM])?;
             let weights = tile(weights, first, [1, rows, HEADS])?;
             let scores = tile(&scores, 0, [1, rows, width])?;
