@@ -355,11 +355,11 @@ impl Encode<'_, '_> {
         } else if split_tail {
             self.project_spans(input, weight.buffer, &out, tail, tail <= 5)?;
         } else if short || vector || wide {
-            // Pack once rather than once per output tile. Preserve split-K,
-            // short and span-local tail paths and the F32 weight fallback.
+            // Pack once rather than once per output tile. Include the trained
+            // Q-A/KV and shared gate/up slices even when stored separately.
             let packed;
             let input = if rows >= 2048
-                && n >= 4096
+                && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
                 && n % 64 == 0
                 && weight.buffer.dtype() == DType::BF16
             {
