@@ -25,7 +25,11 @@ pub(super) fn resolve(
     }
     if arch == ArchName::Deepseek41 {
         if let Some(path) = &args.imatrix {
-            let (data, receipt) = locked_loader(path)?;
+            let (data, mut receipt) = locked_loader(path)?;
+            receipt.interim = matches!(
+                args.selector,
+                QuantSelector::Deepseek41(profile) if profile.requires_imatrix()
+            );
             if let Some(output) = &args.imatrix_out {
                 data.write_gguf(output, &data.loaded.datasets)?;
             }

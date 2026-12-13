@@ -302,8 +302,10 @@ misreads it. Do not load these artifacts with the upstream peer.
 
 Experimental `deepseek41-iq3` and `deepseek41-iq2` require explicit
 `--imatrix <path>` pointing to the [pinned Unsloth calibration](docs/research/adr066-reference-inventory.json).
-Both use Q8_0 for other matrices and F32 for controls. These are conversion
-profiles, not quality-qualified serving modes.
+Both use Q8_0 for other matrices and F32 for controls. These outputs are
+**interim, local comparisons only**, not release artifacts or quality-qualified
+serving modes. Look for `hf2q.quantization.interim = true` in the text GGUF
+and `imatrix.interim = true` in the conversion receipt.
 
 | `--quant` | Routed gate/up | Routed down | Engram |
 |---|---|---|---|

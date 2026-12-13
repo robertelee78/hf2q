@@ -185,6 +185,8 @@ fn c7a_local_remote_conversion_preserves_member_calibration_bytes_and_provenance
         assert!(receipt.peak_chunk_bound.max_working_vec_bytes <= 4 * 1024 * 1024);
         assert_eq!(receipt.source.as_remote().is_some(), remote);
         let provenance = receipt.imatrix.as_ref().unwrap();
+        assert!(!provenance.interim);
+        assert!(gguf.metadata("hf2q.quantization.interim").is_none());
         assert_eq!(provenance.sha256, sha);
         assert_eq!(provenance.bytes, bytes);
         assert_eq!(

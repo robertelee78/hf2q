@@ -25,6 +25,8 @@ exclude = [
     # Repository-only agent memory is not a CLI/runtime input.
     "memory-bank/**",
     "artifacts/**",
+    "**/*.gguf",
+    "**/*.hf2q.json",
     # Test harnesses are excluded except the small source/fixture files that
     # crate-local unit tests read with include_str!. Keeping those makes the
     # exact registry archive testable after download.

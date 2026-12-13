@@ -270,6 +270,41 @@ if grep -q '^release \(delete-asset\|upload\) ' "$scratch/calls"; then
   fail "identical published asset was rewritten"
 fi
 
+# A reused draft can contain stale attachments outside the upload allowlist.
+# Exercise both checks, including a late addition after the initial download.
+awk '
+  /^          expected=\$\(printf / { s = 1 }
+  /^          gh release download / { s = 0 }
+  s { sub(/^          /, ""); print }
+' "$RELEASE_WORKFLOW" >"$scratch/draft-assets.sh"
+awk '
+  /^          release_json=.*targetCommitish,assets/ { s = 1 }
+  /^          test .*targetCommitish/ { s = 0 }
+  s { sub(/^          /, ""); print }
+' "$RELEASE_WORKFLOW" >"$scratch/publish-assets.sh"
+check_assets() {
+  GITHUB_ENV="$scratch/env" REMOTE="$2" bash -euo pipefail -c '
+    tag=v1
+    assets=(stage/hf2q package/hf2q.crate)
+    gh() { printf "%s\n" "$REMOTE"; }
+    source "$1"
+  ' bash "$scratch/$1-assets.sh"
+}
+clean='{"assets":[{"name":"hf2q.crate"},{"name":"hf2q"}]}'
+extra='{"assets":[{"name":"hf2q"},{"name":"hf2q.crate"},{"name":"interim.gguf"}]}'
+check_assets draft "$clean" >/dev/null || fail "valid unordered draft rejected"
+export EXPECTED_RELEASE_ASSETS
+EXPECTED_RELEASE_ASSETS=$(sed -n 's/^EXPECTED_RELEASE_ASSETS=//p' "$scratch/env")
+for step in draft publish; do
+  check_assets "$step" "$clean" >/dev/null || fail "valid $step assets rejected"
+  if check_assets "$step" "$extra" >/dev/null; then
+    fail "$step accepted a local model attachment"
+  fi
+  if check_assets "$step" '{"assets":[{"name":"hf2q"},{"name":"iq2.gguf"}]}' >/dev/null; then
+    fail "$step accepted a substituted asset"
+  fi
+done
+
 # --- Operator retry script. ---
 for required in \
   "capacity_marker='not acquired by Runner'" \

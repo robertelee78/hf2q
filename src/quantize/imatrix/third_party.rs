@@ -18,6 +18,9 @@ pub struct ImatrixInputReceipt {
     pub origin_url: String,
     pub datasets: Vec<String>,
     pub reference_lock_sha256: String,
+    /// C9b: an IQ model calibrated with third-party data is for local comparison only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interim: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<ImatrixBindingReceipt>,
 }
@@ -97,6 +100,7 @@ fn authenticate(
         origin_url,
         datasets: data.loaded.datasets.clone(),
         reference_lock_sha256,
+        interim: false,
         bindings: Vec::new(),
     };
     Ok((data, receipt))

@@ -166,6 +166,9 @@ impl ConvertOrchestrator {
                 ));
             }
         }
+        if receipt.interim {
+            self.add_metadata("hf2q.quantization.interim".into(), MetaValue::Bool(true));
+        }
         for (key, value) in [
             (
                 "hf2q.imatrix.sha256",

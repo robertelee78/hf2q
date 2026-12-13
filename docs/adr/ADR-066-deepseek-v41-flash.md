@@ -1571,6 +1571,12 @@ Outcome: Interim IQ artifacts exist for early comparison, if the owner wants the
 
 Requirement: The program MAY convert `deepseek41-iq2` and `deepseek41-iq3` with the C7a imatrix.
 
+The C7a input marks both IQ profiles with `hf2q.quantization.interim = true`
+in the text GGUF and `imatrix.interim = true` in the conversion receipt.
+Absence of that flag (including on older receipts) is not release qualification.
+Keep comparison generations outside the source tree. Release uploads are
+allowlisted; an unexpected attachment on a reused draft blocks publication.
+
 Acceptance:
 
 - Interim artifacts are labelled interim in metadata and receipts and never published as release artifacts.
