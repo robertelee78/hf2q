@@ -151,10 +151,14 @@ impl Encode<'_, '_> {
             .transpose()?;
         let output = alloc(
             self.device,
-            if self.served.is_some() {
-                DType::F32
-            } else {
+            // Wide served heads are already BF16 after inverse rotation.
+            // Keep them compact through the grouped A projection.
+            if self.served.is_none()
+                || (self.rows >= 2048 && matches!(self.shape, DeepSeek41Shape::Main))
+            {
                 DType::BF16
+            } else {
+                DType::F32
             },
             q.shape().to_vec(),
             "V4.1 attention output",
