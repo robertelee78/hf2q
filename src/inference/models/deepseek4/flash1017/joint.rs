@@ -1,7 +1,7 @@
 //! Layer-major Flash-1017 cohorts. One Engram selection and one GPU fence
-//! cover all rows, but no lane borrows another lane's temporal state. Keep
-//! each projection's solo shape: folding decode rows into a matrix changes
-//! the reduction order and violates exact route parity.
+//! cover all rows. Only one-token served text lanes can share the short
+//! projection kernels. Other schedules retain their individual reductions.
+mod packed;
 use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
@@ -227,12 +227,28 @@ impl Flash1017 {
                 invalid: &invalid,
                 rotary: phases[lanes[0].order].as_ref().expect("first lane"),
             };
+            let packed = count > 1
+                && graph.served.is_some()
+                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && self.glp.is_none()
+                && lanes.iter().all(|lane| {
+                    lane.tokens.len() == 1
+                        && lane.image.is_none()
+                        && matches!(lane.step, Step::All | Step::Last)
+                });
+            #[cfg(test)]
+            let packed = packed && !trace::capturing();
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
                 graph.prepare_phases(graph.rotary, lane.start)?;
-                states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
+                if !packed {
+                    states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
+                }
             }
             let selected = prefetch.wait()?;
+            if packed {
+                return graph.packed_decode(&mut lanes, &phases, &selected, width, &mut states);
+            }
             let mut scratch = MlxBufferPool::new();
             for layer in 0..cfg.layer_plans.len() {
                 for lane in &mut lanes {

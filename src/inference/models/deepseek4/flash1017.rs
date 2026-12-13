@@ -612,30 +612,15 @@ impl<'a> Encode<'a, '_> {
         self.logits(&state, pass, step).map(Some)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn layer(
+    fn layer_engram(
         &mut self,
         layer: usize,
-        scratch: &mut MlxBufferPool,
-        storage: &Storage,
-        pass: &mut Forward<'_>,
-        input: MlxBuffer,
+        input: &MlxBuffer,
         selected: &[half::bf16],
         width: usize,
-        flash: bool,
-        glp: Option<&BoundGlp>,
-        taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
-    ) -> Result<MlxBuffer> {
+    ) -> Result<Option<MlxBuffer>> {
         let plan = &self.cfg.layer_plans[layer];
-        // Verification owns its pending projections outside layer scratch.
-        // Only B3 holds immutable views until the whole submission finishes.
-        let recycle = self.served.is_some();
-        #[cfg(test)]
-        let recycle = recycle && !trace::capturing();
-        let _layer = recycle.then(|| LayerScratch::enter(scratch));
-        let injected;
-        let mut state = &input;
         if let LayerPlan::Flash1017 {
             engram_slot: Some(slot),
             ..
@@ -657,9 +642,34 @@ impl<'a> Encode<'a, '_> {
                     token[slot * width..(slot + 1) * width].reinterpret_cast(),
                 );
             }
-            injected = self.inject_engram(layer, state, &gathered, text_mask)?;
-            state = &injected;
+            return self.inject_engram(layer, input, &gathered, text_mask).map(Some);
         }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &mut self,
+        layer: usize,
+        scratch: &mut MlxBufferPool,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        input: MlxBuffer,
+        selected: &[half::bf16],
+        width: usize,
+        flash: bool,
+        glp: Option<&BoundGlp>,
+        taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
+    ) -> Result<MlxBuffer> {
+        // Verification owns its pending projections outside layer scratch.
+        // Only B3 holds immutable views until the whole submission finishes.
+        let recycle = self.served.is_some();
+        #[cfg(test)]
+        let recycle = recycle && !trace::capturing();
+        let _layer = recycle.then(|| LayerScratch::enter(scratch));
+        let injected = self.layer_engram(layer, &input, selected, width, text_mask)?;
+        let state = injected.as_ref().unwrap_or(&input);
         if let Some(taps) = taps {
             taps.record(self, layer, state)?;
         }

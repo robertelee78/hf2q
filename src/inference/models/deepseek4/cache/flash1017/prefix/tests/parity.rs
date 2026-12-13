@@ -91,3 +91,67 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires trained bundle and reserved Metal host"]
+fn served_joint_decode_matches_solo_logits_and_cache() -> Result<()> {
+    let path = std::env::var_os("MODEL").context("set MODEL")?;
+    let bundle = resolve_split_bundle(Path::new(&path))?.context("missing Flash-1017")?;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut session, _) = PrefixSession::load(
+        GgufFile::open(bundle.first_shard_path())?,
+        GpuContext::new()?,
+        2048,
+        1024,
+        Execution::Served,
+        &bundle.manifest().text.identity_sha256,
+        None,
+        None,
+    )?;
+    session.reserve_slots(4)?;
+    let m = &mut session.model;
+    // Stagger compression, ring wraps and slot order. Each step starts from
+    // the preceding joint result, including slots that sat out a round.
+    for (slot, len) in [127, 128, 253, 511].into_iter().enumerate() {
+        let mut prompt = vec![0, 128799];
+        prompt.extend(
+            [3476, 477, 277, 5801, 734, 26084]
+                .into_iter()
+                .cycle()
+                .take(len - 2),
+        );
+        m.serve_batch(&[(slot, &prompt, &[], Some(0))])?;
+    }
+    let tokens = [[989], [20811], [28], [73615]];
+    for slots in [&[3, 0][..], &[1, 3, 2], &[2, 0, 3, 1], &[0, 3, 1, 2]] {
+        let mut solo = Vec::new();
+        let mut requests = Vec::new();
+        for &slot in slots {
+            let before = m.cache_at(slot)?.snapshot()?;
+            let request = (slot, &tokens[slot][..]);
+            let logits = m.forward_batch(&[request])?.remove(0);
+            solo.push((logits, image(m.cache_at(slot)?)?));
+            m.cache_at(slot)?.restore(&before)?;
+            requests.push(request);
+        }
+        let joint = m.forward_batch(&requests)?;
+        assert_eq!(joint.len(), slots.len());
+        for ((&slot, actual), (expected, cache)) in slots.iter().zip(joint).zip(solo) {
+            assert_eq!(actual.shape(), expected.shape());
+            let a = actual.as_logical_slice::<f32>()?;
+            let b = expected.as_logical_slice::<f32>()?;
+            assert_eq!(a.len(), b.len());
+            for (col, (&x, &y)) in a.iter().zip(b).enumerate() {
+                ensure!(
+                    x.is_finite() && x.to_bits() == y.to_bits(),
+                    "slots {slots:?} slot {slot} column {col}: {x} != {y}"
+                );
+            }
+            ensure!(
+                image(m.cache_at(slot)?)? == cache,
+                "slots {slots:?} slot {slot} cache"
+            );
+        }
+    }
+    Ok(())
+}
