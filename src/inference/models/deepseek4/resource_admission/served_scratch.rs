@@ -12,7 +12,7 @@ use mlx_native::ops::deepseek41_indexer::{
 };
 
 use super::super::engram::MAX_ENGRAM_CHUNK_TOKENS;
-use super::{add, product, SharedKvPlan};
+use super::{add, calibration::SERVED, product, SharedKvPlan};
 
 const WORD: u64 = 4; // F32 or 32-bit ID
 const HALF: u64 = 2;
@@ -189,9 +189,18 @@ pub(super) fn bound(context: u64, slots: u32, rows: u64, cache: SharedKvPlan) ->
     // Match load_with_context. Fixed-shape products below are bounded by
     // these caps; independently supplied cache sizes always use checked math.
     let rows = rows.min(context);
+    let mut pool = layer_pool(context, rows)?;
+    // Preserve the observed high-water for every envelope containing
+    // the measured one. Do not add a second copy of those same roots.
+    if slots == SERVED.envelope.slots
+        && rows >= SERVED.envelope.prefill_rows
+        && context >= SERVED.envelope.context_tokens
+    {
+        pool = pool.max(SERVED.bytes);
+    }
     let slots = u64::from(slots);
     let state = product(&[slots, slot_state(context, rows, cache)?], "served slots")?;
-    let forward = add(layer_pool(context, rows)?, graph(rows, slots)?, "served forward")?;
+    let forward = add(pool, graph(rows, slots)?, "served forward")?;
     // Cache::grow migrates one backing synchronously and publishes only
     // after copying. Allow one extra full slot, not the configured KV again.
     add(
@@ -213,6 +222,14 @@ mod tests {
         bytes_per_token: 3200,
         resident_bytes_per_slot: 3_360_710_656,
     };
+
+    #[test]
+    fn structural_history_covers_the_observed_joint_pool() -> Result<()> {
+        let measured = SERVED.envelope;
+        let bytes = layer_pool(measured.context_tokens, measured.prefill_rows)?;
+        assert!(bytes >= SERVED.bytes && bytes >= SERVED.decode_bytes);
+        Ok(())
+    }
 
     #[test]
     fn score_and_merge_histories_keep_both_sides_of_a_bucket_boundary() -> Result<()> {

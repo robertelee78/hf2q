@@ -7,6 +7,11 @@ use super::*;
 
 const MAX_SLOTS: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    static LAST_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Slot {
     arena: ForwardArena,
     cache: Cache,
@@ -276,6 +281,13 @@ impl Flash1017 {
                     );
                 }
             }
+            // This submission owns one arena. Every layer returns all roots
+            // on reset; none are discarded until the pool itself drops.
+            #[cfg(test)]
+            {
+                assert_eq!(scratch.in_use_count(), 0);
+                LAST_POOL.set(scratch.free_bytes());
+            }
             for lane in &mut lanes {
                 graph.select_lane(lane, &phases);
                 let state = &mut states[lane.order];
@@ -303,5 +315,12 @@ impl Flash1017 {
             lane.append.commit();
         }
         Ok(states.into_iter().take(count).collect())
+    }
+}
+
+#[cfg(test)]
+impl Flash1017 {
+    pub(crate) fn take_joint_pool_bytes() -> usize {
+        LAST_POOL.replace(0)
     }
 }

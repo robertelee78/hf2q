@@ -5,6 +5,8 @@ mod artifact;
 mod generate;
 mod policy;
 #[cfg(test)]
+mod scratch;
+#[cfg(test)]
 mod teacher;
 pub(super) mod vision;
 mod vision_admission;

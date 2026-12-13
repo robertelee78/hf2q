@@ -555,6 +555,46 @@ fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
 }
 
 #[test]
+#[ignore = "requires C9a MODEL on the G6 Studio; no device or weight mapping"]
+fn served_million_context_charges_four_full_caches() {
+    let state = tempfile::tempdir().unwrap();
+    let model = std::env::var_os("MODEL").unwrap();
+    let inspect = |budget: u64| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env("HF2Q_DEEPSEEK41_EXECUTION", "served")
+            .env("HF2Q_DEEPSEEK41_SPECULATION", "off")
+            .env("HF2Q_DEEPSEEK41_VISION", "off")
+            .env("HF2Q_DEEPSEEK_PREFILL_WINDOWS", "64")
+            .arg("--state-root")
+            .arg(state.path())
+            .args(["info", "--model"])
+            .arg(&model)
+            .args(["--ctx", "1048576", "--scheduler", "inflight-batched"])
+            .args(["--max-slots", "4", "--kv-cache-budget"])
+            .arg(budget.to_string());
+        cmd
+    };
+    // 3200 bytes per token, plus each slot's sliding windows and pending groups.
+    let bytes = 4 * (3200_u64 * 1_048_576 + 5_242_880 + 24_576);
+    inspect(bytes)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("context=1048576 slots=4 max aggregate prefill rows=8192"))
+        .stdout(predicate::str::contains("Flash-1017 served target"))
+        .stdout(predicate::str::contains(format!(
+            "Planned KV for configured context and slots bytes: {bytes}\n"
+        )))
+        .stdout(predicate::str::contains("Metal not initialized"));
+    inspect(bytes - 1)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "Serve support: rejected — resource_admission_failed: --kv-cache-budget",
+        ));
+}
+
+#[test]
 fn info_rejects_malformed_local_split_sets_before_storage_admission() {
     for malformed in ["missing", "non-first", "duplicate", "mismatched"] {
         let directory = tempfile::tempdir().unwrap();

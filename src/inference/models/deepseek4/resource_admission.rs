@@ -9,6 +9,7 @@ pub(crate) use resident::ResidentWeightPlan;
 mod calibration;
 mod report;
 mod scratch_bounds;
+mod served_scratch;
 
 use std::fmt;
 
@@ -120,6 +121,7 @@ pub(crate) enum ScratchBasis {
     Missing0731Measurement,
     Unbound0731Profile { reason: &'static str },
     ProvisionalV41SyntheticCachePlan,
+    ServedV41,
 }
 
 impl fmt::Display for ScratchBasis {
@@ -129,6 +131,7 @@ impl fmt::Display for ScratchBasis {
             Self::Missing0731Measurement => f.write_str("unavailable: exact source/artifact/envelope-bound 0731 pool measurement required; RSS is not scratch"),
             Self::Unbound0731Profile { reason } => write!(f, "unavailable: {reason}; existing 0731 admission is not a measured fit claim"),
             Self::ProvisionalV41SyntheticCachePlan => f.write_str("PROVISIONAL V4.1 materialized synthetic/cache-plan bound; not measured; replace at M2/G6"),
+            Self::ServedV41 => f.write_str("Flash-1017 served target; tiled index, joint pool history, graph and recovery"),
         }
     }
 }
@@ -153,6 +156,21 @@ pub(crate) struct ResourcePlan {
 }
 
 impl ResourcePlan {
+    /// Only after the lossless Main geometry and served route are known,
+    /// before adding any independent projector or steering allocations.
+    pub(crate) fn bind_served_target(&mut self) -> Result<()> {
+        let cache = self.shared_kv.context("missing served Flash-1017 cache plan")?;
+        let envelope = self.envelope;
+        self.prefill_scratch_bytes = Some(served_scratch::bound(
+            envelope.context_tokens,
+            envelope.slots,
+            envelope.prefill_rows,
+            cache,
+        )?);
+        self.scratch_basis = ScratchBasis::ServedV41;
+        Ok(())
+    }
+
     /// The same plan is consumed by static info and the pre-mapping factory.
     /// Engram staging is one shared owner sized for aggregate transaction rows,
     /// matching L3's fixed reader; it is not one table or reader per KV slot.

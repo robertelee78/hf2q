@@ -72,6 +72,9 @@ pub(crate) struct Prepared {
 impl Prepared {
     /// The host report and the actual Metal reservation use the same plan.
     pub(crate) fn plan_companions(&self, plan: &mut super::ResourcePlan) -> Result<()> {
+        if self.execution == Execution::Served && self.draft.is_none() {
+            plan.bind_served_target()?;
+        }
         if let Some(vision) = &self.vision {
             vision.plan(plan)?;
         }

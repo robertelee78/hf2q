@@ -1017,6 +1017,28 @@ Outcome: Four 1M-token slots of the primary lossless profile are admitted, corre
 
 Requirement: hf2q MUST support 1,048,576 tokens per slot with four slots, including YaRN at full length, cache growth to 1M and indexer prefill tiled for long context.
 
+For lossless `served` execution with speculation off, `hf2q info` and
+the loader charge four full caches when four slots are requested. The
+scratch estimate covers the tiled indexer, retained layer buffers,
+direct graph allocations, recovery and growth. It reports the measured
+four-slot layer-pool reference separately. The measurement uses 16,384
+context and 8,192 aggregate rows, not a million-token prompt. Repeat it
+on a reserved host with `MODEL` set to the C9a descriptor:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
+  HF2Q_DEEPSEEK41_SPECULATION=off HF2Q_DEEPSEEK41_VISION=off \
+  HF2Q_DEEPSEEK_PREFILL_WINDOWS=64 MODEL="$MODEL" \
+  cargo test --release --locked --bin hf2q trained_joint_scratch -- --ignored --nocapture
+```
+
+For retrieval, launch the four-slot server with the same settings,
+`--ctx 1048576` and an absolute `HF2Q_DEEPSEEK_OMP_TRACE` in a private
+directory. Run `scripts/adr066_replay/long_retrieval.py` separately for
+`--size 512K` and `--size 1M`, specifying `--trace`, `--model` (served
+ID), `--port` and a fresh `--output` each time. The 64-token answer
+budget is part of the context. Retrieval is separate from B6 timing.
+
 Acceptance:
 
 - L4 admits four 1M slots for `deepseek41-mxfp4-lossless`, using its measured scratch high-water. Additional profiles repeat resource/context qualification before being offered; they do not delay this proof.

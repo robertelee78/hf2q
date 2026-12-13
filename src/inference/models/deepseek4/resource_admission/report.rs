@@ -44,6 +44,16 @@ impl ResourcePlan {
                 self.scratch_basis
             )?,
         }
+        if self.scratch_basis == ScratchBasis::ServedV41 {
+            let r = calibration::SERVED;
+            writeln!(
+                text,
+                "Observed Flash-1017 layer pool: peak={} decode={} bytes; measured context={} slots={} aggregate rows={}; receipt SHA-256={}",
+                r.bytes, r.decode_bytes, r.envelope.context_tokens, r.envelope.slots,
+                r.envelope.prefill_rows, r.receipt,
+            )?;
+            writeln!(text, "Requested capacity is source-derived; the observed pool is not a long-context performance result")?;
+        }
         if let Some(reference) = self.measured_reference {
             writeln!(text, "Observed 0731 reference: prefill pool={} decode pool={} bytes; measured context={} slots={} aggregate rows={}; artifact SHA-256={}; receipt SHA-256={}", reference.bytes, reference.decode_bytes, reference.envelope.context_tokens, reference.envelope.slots, reference.envelope.prefill_rows, calibration::ARTIFACT_SHA256, reference.receipt)?;
             writeln!(text, "Source recipe: mlx-native 0.27.2 default ungrafted/non-GLP/non-diagnostic route, one thread-local owner, complete power-of-two pool history; reference artifact is not authentication of the current local file")?;
