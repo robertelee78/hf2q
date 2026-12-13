@@ -1,0 +1,83 @@
+{
+  "scope": "ADR-066 C9b. Owned paired fixture conversions only. No optional full-checkpoint comparison requested or produced. Neither profile is release-qualified.",
+  "source_commit": "4bffca8809c668cea4f439e297105b17399a08ad",
+  "identity_note": "The test executable was built from this change before commit. Its cfg(test) converter.git_commit fallback is reproduced verbatim below, not used for source attribution. Generation UUIDs vary on replay.",
+  "test_binary_sha256": "c7aa3d7cccdd3983e810e3fd34dc42915803a3b4d36b0c3c8d82d005688ec92c",
+  "host": {
+    "cpu": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "macos": "27.2.1 (26B131)"
+  },
+  "mlx_native": "0.28.8",
+  "commands": [
+    "export HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_IQ_FIXTURE_DIR=\"$(mktemp -d)\"",
+    "cargo +1.89.0 test --release --locked --bin hf2q -- c7a_ convert::receipt:: quantize::imatrix::third_party:: --test-threads=1",
+    "cargo +1.89.0 test --release --locked --bin hf2q deepseek41_iq_paired_checkpoint -- --ignored --test-threads=1",
+    "bash scripts/test_release_workflow_reliability_contract.sh",
+    "cargo +1.89.0 package --locked --allow-dirty --list"
+  ],
+  "calibration": "Synthetic C8b input via authenticated C7a fixture loader; the production B2 input was not used. Inspection is of the reopened text GGUF and canonical conversion receipt.",
+  "controls": {
+    "missing_expert": "both profiles refused before descriptor publication",
+    "standard_local_and_remote": "no interim marker",
+    "release_attachment": "unexpected or substituted GGUF refused before draft download and at publish; exact unordered asset set accepted",
+    "crate_file_list": {
+      "files": 1930,
+      "gguf_or_hf2q_json": 0
+    }
+  },
+  "pairs": [
+    {
+      "profile": "deepseek41-iq2",
+      "descriptor_sha256": "aa6c6c6f95de5d6582d95e001b5341e1b9f41b12c4841fd3b5dadd1d12c3931c",
+      "manifest_sha256": "6858ca0999f15935d401579ee1b6326f287b9e6eff4e9e129ed6a5e55ef8b9a4",
+      "receipt_sha256": "64667cd4c60b559798b356cab1a2182a8194955532cbe060e853f48a38e27b5b",
+      "source_snapshot_sha256": "8428445acb4d6e43cb94b5037e3a37d81e4f1068890dbbf72bbe8197d86abc6a",
+      "converter": {
+        "package": "hf2q",
+        "version": "0.1.36",
+        "git_commit": "0000000000000000000000000000000000000000"
+      },
+      "text_identity_sha256": "ea0d74f44d7a43847938eeefaa136c1b5efa1a4340f49c4a33eeb4e3f62dbe25",
+      "imatrix": {
+        "sha256": "30e5d17c8295a3ebc21d94d3805d87cf43878b744bdc52ba958f76dfe13eafcd",
+        "bytes": 170400,
+        "origin_url": "fixture://c7a",
+        "datasets": [
+          "c8b-synthetic"
+        ],
+        "reference_lock_sha256": "fb64549c24536ac29212cf984318bd3549cf54e503d6b5538e9578b0d8596e0c",
+        "interim": true
+      },
+      "gguf": {
+        "hf2q.quantization.interim": true
+      }
+    },
+    {
+      "profile": "deepseek41-iq3",
+      "descriptor_sha256": "f994d4e1464908664a9b9c2432b97fd761e4ef58afbc0460e384436d6bac9e07",
+      "manifest_sha256": "4c8b30229e690060be61197a9ea70fdbb72c5cd306fae814a28857373e333b94",
+      "receipt_sha256": "6fa707baf5572ef49fa11b0d5444365aac95cdcd64324b34b6c3b254d2e6d97e",
+      "source_snapshot_sha256": "8428445acb4d6e43cb94b5037e3a37d81e4f1068890dbbf72bbe8197d86abc6a",
+      "converter": {
+        "package": "hf2q",
+        "version": "0.1.36",
+        "git_commit": "0000000000000000000000000000000000000000"
+      },
+      "text_identity_sha256": "385db8944769fe65b9a06cedffa640dca946c8325e74d4caa36f9b99dac785e3",
+      "imatrix": {
+        "sha256": "30e5d17c8295a3ebc21d94d3805d87cf43878b744bdc52ba958f76dfe13eafcd",
+        "bytes": 170400,
+        "origin_url": "fixture://c7a",
+        "datasets": [
+          "c8b-synthetic"
+        ],
+        "reference_lock_sha256": "fb64549c24536ac29212cf984318bd3549cf54e503d6b5538e9578b0d8596e0c",
+        "interim": true
+      },
+      "gguf": {
+        "hf2q.quantization.interim": true
+      }
+    }
+  ]
+}
