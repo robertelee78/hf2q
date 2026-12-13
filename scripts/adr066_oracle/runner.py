@@ -186,7 +186,7 @@ def single_layer(options, recipe):
             reader = checkpoint.Checkpoint(options.checkpoint)
             if instance.engram is not None:
                 for name in ("weight", "scale"):
-                    tensor = reader.tensor(checkpoint.hf_name(prefix + "engram.embed." + name))
+                    tensor = reader.parameter(prefix + "engram.embed." + name)
                     expected = getattr(instance.engram.embed, name)
                     kernels.require(tensor.shape == expected.shape and tensor.dtype == expected.dtype,
                                     f"external Engram {name} shape/dtype mismatch")

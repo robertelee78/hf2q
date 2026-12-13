@@ -4,7 +4,7 @@
 use super::*;
 use mlx_native::ops::deepseek41_engram::dispatch_deepseek41_engram_gate_bf16;
 use mlx_native::ops::deepseek41_hc::{
-    dispatch_hc_post, dispatch_hc_pre, dispatch_hc_split_sinkhorn,
+    dispatch_hc_dspark_split_sinkhorn, dispatch_hc_post, dispatch_hc_pre, dispatch_hc_split_sinkhorn,
 };
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::deepseek41_served_hc::{
@@ -127,6 +127,8 @@ impl Encode<'_, '_> {
             dispatch_served_hc_ffn_split
         } else if self.served.is_some() {
             dispatch_served_hc_split_sinkhorn
+        } else if matches!(self.shape, DeepSeek41Shape::Dspark) {
+            dispatch_hc_dspark_split_sinkhorn
         } else {
             dispatch_hc_split_sinkhorn
         };

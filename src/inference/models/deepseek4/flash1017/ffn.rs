@@ -9,6 +9,7 @@ use mlx_native::ops::deepseek41_moe_routing::{
 
 use super::super::forward_support::{alloc_host_input, expert_matmul, ExpertMatmulRoute};
 use super::*;
+use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_expert_block32;
 use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_router_mm;
 use mlx_native::ops::deepseek41_served_route::{
     dispatch_deepseek41_served_gate, dispatch_deepseek41_served_reduce,
@@ -223,6 +224,25 @@ impl Encode<'_, '_> {
             vec![safe_ids.element_count(), width],
             name,
         )?;
+        if self.served.is_none() && weight.ggml_type == mlx_native::GgmlType::MXFP4 {
+            ensure!(
+                weight.shape == [self.shape.experts(), width, input.shape()[1]],
+                "invalid diagnostic MXFP4 bank {name}"
+            );
+            self.session
+                .barrier_between(&[input, weight.buffer, safe_ids], &[&output]);
+            dispatch_deepseek41_expert_block32(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weight.buffer,
+                safe_ids,
+                &output,
+                self.shape,
+            )?;
+            return self.rounded(&output);
+        }
         // The indexed matvec consumes F32 directly, with the same accumulation
         // per row for decode, mixed expert slots and matrix prefill.
         expert_matmul(

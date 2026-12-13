@@ -138,6 +138,18 @@ def parity(source, replay):
     require(normalized(source['calls']) == normalized(replay['calls']), 'unary/SSE tool mismatch')
 
 
+def check_1017_reasoning(row, reply):
+    """Distinguish an immediate </think> from reasoning lost by the SSE adapter."""
+    prompt = row['prompt_token_ids']
+    require(prompt[-2:] == [128804, 128821], 'missing 1017 Assistant/thinking header')
+    committed = row['committed_token_ids']
+    require(128822 in committed[len(prompt):], 'missing generated 1017 thinking delimiter')
+    count = committed.index(128822, len(prompt)) - len(prompt)
+    reported = reply['usage'].get('completion_tokens_details', {}).get('reasoning_tokens')
+    require(type(reported) is int and reported == count, '1017 reasoning usage disagrees with tokens')
+    require(bool(reply['reasoning']) == bool(count), '1017 reasoning deltas disagree with tokens')
+
+
 def metrics(reply):
     return {k: v for k, v in reply.items() if k not in ('content', 'reasoning', 'calls', 'tool_fragments')}
 
@@ -228,6 +240,8 @@ def cohort(output, binary, port, trace, family, model, count, thinking, report):
             prefix = check_prefix(family, reply['usage'], row, prior, others)
             if family == '0731':
                 cold_cached_bounds(reply, not index, count)
+            elif thinking != 'off':
+                check_1017_reasoning(row, reply)
             reasoning += bool(reply['reasoning'].strip())
             prior, previous = row, (body, reply)
             wire = str(proxies[rank].records[index].relative_to(output))
@@ -235,8 +249,14 @@ def cohort(output, binary, port, trace, family, model, count, thinking, report):
                 'client_pid': receipt['pid'], 'request_sha256': record['request_sha256'],
                 'response_sha256': record['response_sha256'], 'prefix': prefix, **metrics(reply)})
             replays.append((rank, index, body, reply, expected, text, wire))
-        require(len(seen) == 6 and bool(reasoning) == (thinking != 'off'), 'session reasoning or tool evidence missing')
+        require(len(seen) == 6, 'session tool evidence missing')
+        if family == '0731' or thinking == 'off':
+            require(bool(reasoning) == (thinking != 'off'), 'session reasoning mismatch')
         report['clients'][rank]['reasoning_streams'] = reasoning
+    if family == '1017' and thinking != 'off':
+        # All 13 turns of a client may close thinking on the first token.
+        # Still require a positive wire witness from the real agent cohort.
+        require(any(c['reasoning_streams'] for c in report['clients']), 'no 1017 reasoning stream')
     for rank, client in enumerate(clients):
         directory = output / f'edge-{rank}'
         directory.mkdir()

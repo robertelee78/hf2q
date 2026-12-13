@@ -287,6 +287,12 @@ impl Encode<'_, '_> {
             )
             && fp8_input
             && round_output;
+        let decode = match self.weights {
+            GraphWeights::Target(weights) if short && matches!(n, 32768 | 5120) => {
+                weights.decode_weights(name)
+            }
+            _ => None,
+        };
         // Engram follows the quantized source linear even at decode width.
         // The gate consumes BF16, not a scalar block32 approximation.
         let engram = name.ends_with(".engram_kv.weight");
@@ -354,6 +360,18 @@ impl Encode<'_, '_> {
             .with_context(|| format!("served compressor span {name}"))?;
         } else if split_tail {
             self.project_spans(input, weight.buffer, &out, tail, tail <= 5)?;
+        } else if let Some(codes) = decode {
+            // Private weights are immutable and fully packed before load returns.
+            self.session.barrier_between(&[input], &[&out]);
+            codes
+                .dispatch(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    &out,
+                )
+                .with_context(|| format!("served MXFP8 projection {name}"))?;
         } else if short || vector || wide {
             // Pack once rather than once per output tile. Include the trained
             // Q-A/KV and shared gate/up slices even when stored separately.

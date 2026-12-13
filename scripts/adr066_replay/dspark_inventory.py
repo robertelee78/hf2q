@@ -10,6 +10,9 @@ from adr066_replay.inventory import BF
 
 
 class Draft:
+    dim, expert_width, q_rank, o_width = 1024, 512, 128, 512
+    block_rows, experts, vocab = 2, 8, 64
+
     def __init__(self, result, tensors, pos):
         self.result = result
         self.pos = pos
@@ -73,77 +76,81 @@ class Draft:
         if slots is None:
             y = self.tensors.pop(self.block + (result or source + '.result'))
         else:
-            y = result.view(6, -1)[slots]
+            y = result.view(self.block_rows * 3, -1)[slots]
         self.put(gemm + '.output', y.reshape(*shape[:-1], -1).to(BF))
 
     def ffn(self, normalized):
         prefix = f'module.{self.layer}.ffn.gate.call.0000.'
-        ids = self.get('ids', 2, 3, dtype=torch.int32).long()
-        self.put(prefix + 'inputs.0', normalized.view(2, 1024))
-        self.put(prefix + 'outputs.0', self.get('weights', 2, 3, dtype=torch.float32))
+        ids = self.get('ids', self.block_rows, 3, dtype=torch.int32).long()
+        self.put(prefix + 'inputs.0', normalized.view(self.block_rows, self.dim))
+        self.put(prefix + 'outputs.0', self.get('weights', self.block_rows, 3, dtype=torch.float32))
         self.put(prefix + 'outputs.1', ids)
         groups = {}
         for row, selected in enumerate(ids.tolist()):
-            require(len(set(selected)) == 3 and all(0 <= i < 8 for i in selected), f'{prefix}invalid IDs: {selected}')
+            require(len(set(selected)) == 3 and all(0 <= i < self.experts for i in selected),
+                    f'{prefix}invalid IDs: {selected}')
             for slot, expert in enumerate(selected):
                 groups.setdefault(expert, []).append(row * 3 + slot)
-        for projection, physical, width in [('w1', 'gate', 1024), ('w3', 'up', 1024), ('w2', 'down', 512)]:
+        for projection, physical, width in [('w1', 'gate', self.dim), ('w3', 'up', self.dim),
+                                            ('w2', 'down', self.expert_width)]:
             down = projection == 'w2'
             shared = f'ffn_{physical}_shexp.weight'
             self.quant(f'ffn.shared_experts.{projection}.weight', shared if down else 'expert_input',
-                       (2, width), result=shared + '.result')
-            y = self.get('expert_result' if down else 'expert_' + physical, 6, 1024 if down else 512)
+                       (self.block_rows, width), result=shared + '.result')
+            y = self.get('expert_result' if down else 'expert_' + physical,
+                         3 * self.block_rows, self.dim if down else self.expert_width)
             for expert, slots in groups.items():
                 self.quant(f'ffn.experts.{expert}.{projection}.weight', 'expert_down' if down else 'expert_input',
                            (len(slots), width), slots=slots, result=y)
 
     def attention(self):
-        self.quant('attn.wkv.weight', 'main.attn_kv.weight', (1, 1, 1024))
+        self.quant('attn.wkv.weight', 'main.attn_kv.weight', (1, 1, self.dim))
         self.norm('attn.kv_norm', 'main.attn_kv_a_norm', 512, 1)
         main = self.quant('attn.forward', 'main.window', (1, 1, 512))
         if not self.pos:
             return
-        self.quant('attn.wkv.weight', 'attn_kv.weight', (1, 2, 1024), call=1)
-        self.norm('attn.kv_norm', 'attn_kv_a_norm', 512, 2, call=1)
-        block = self.quant('attn.forward', 'window', (1, 2, 512), call=1)
-        for site, physical, width in [('wq_a', 'q_a', 1024), ('wq_b', 'q_b', 128), ('wo_b', 'output_b', 512)]:
-            self.quant(f'attn.{site}.weight', f'attn_{physical}.weight', (1, 2, width))
-        self.norm('attn.q_norm', 'attn_q_a_norm', 128, 2)
-        self.quant('attn.forward', 'values', (1, 2, 8, 4096), call=2)
+        self.quant('attn.wkv.weight', 'attn_kv.weight', (1, self.block_rows, self.dim), call=1)
+        self.norm('attn.kv_norm', 'attn_kv_a_norm', 512, self.block_rows, call=1)
+        block = self.quant('attn.forward', 'window', (1, self.block_rows, 512), call=1)
+        for site, physical, width in [('wq_a', 'q_a', self.dim), ('wq_b', 'q_b', self.q_rank),
+                                      ('wo_b', 'output_b', self.o_width)]:
+            self.quant(f'attn.{site}.weight', f'attn_{physical}.weight', (1, self.block_rows, width))
+        self.norm('attn.q_norm', 'attn_q_a_norm', self.q_rank, self.block_rows)
+        self.quant('attn.forward', 'values', (1, self.block_rows, 8, 4096), call=2)
         ring = self.get('ring', 1, 128, 512)
         require(torch.equal(ring[:, self.pos:self.pos + 1], main), f'{self.layer}: current main KV not in ring')
-        # get_dspark_topk_idxs: the block sees both temporary rows and the
+        # get_dspark_topk_idxs: the block sees its temporary rows and the
         # committed prefix. Block KV is not committed to the main window.
-        ids = torch.tensor([*range(self.pos + 1), 128, 129], dtype=torch.int32)
+        ids = torch.tensor([*range(self.pos + 1), *range(128, 128 + self.block_rows)], dtype=torch.int32)
         prefix = f'kernel.sparse_attn.site.{self.layer}.attn.forward.call.0000.'
-        self.put(prefix + 'input.0', self.get('q', 1, 2, 64, 512))
+        self.put(prefix + 'input.0', self.get('q', 1, self.block_rows, 64, 512))
         self.put(prefix + 'input.1', torch.cat((ring, block), dim=1))
         self.put(prefix + 'input.2', self.get('sinks', 64, dtype=torch.float32))
-        self.put(prefix + 'input.3', ids.expand(1, 2, -1))
-        self.put(prefix + 'output', self.get('output', 1, 2, 64, 512))
+        self.put(prefix + 'input.3', ids.expand(1, self.block_rows, -1))
+        self.put(prefix + 'output', self.get('output', 1, self.block_rows, 64, 512))
 
     def hc(self, part):
         prefix = f'kernel.hc_split_sinkhorn.site.{self.layer}.hc_{part}_fn.call.0000.'
-        for label, field, shape in [('input.0', 'mixes', (1, 2, 24)), ('input.1', 'scale', (3,)),
-                                    ('input.2', 'base', (24,)), ('output.1', 'post', (1, 2, 4)),
-                                    ('output.2', 'comb', (1, 2, 4, 4))]:
+        for label, field, shape in [('input.0', 'mixes', (1, self.block_rows, 24)), ('input.1', 'scale', (3,)),
+                                    ('input.2', 'base', (24,)), ('output.1', 'post', (1, self.block_rows, 4)),
+                                    ('output.2', 'comb', (1, self.block_rows, 4, 4))]:
             self.put(prefix + label, self.get(f'hc_{part}.{field}', *shape, dtype=torch.float32))
         self.put(prefix + 'output.0', self.next_mix if part == 'ffn' else
-                 self.get('hc_attn.next', 1, 2, 4, dtype=torch.float32))
-        return self.norm(part + '_norm', part + '_norm', 1024, 2)
+                 self.get('hc_attn.next', 1, self.block_rows, 4, dtype=torch.float32))
+        return self.norm(part + '_norm', part + '_norm', self.dim, self.block_rows)
 
     def capture(self):
-        self.quant('main_proj.weight', 'fc.weight', (1, 1, 3072))
-        projected = self.norm('main_norm', 'enc.output_norm', 1024, 1)
+        self.quant('main_proj.weight', 'fc.weight', (1, 1, 3 * self.dim))
+        projected = self.norm('main_norm', 'enc.output_norm', self.dim, 1)
         for stage in range(3):
             self.layer = f'mtp.{stage}'
             self.block = f'blk.{stage}.'
             module = f'module.{self.layer}.call.0000.'
-            self.put(module + 'inputs.0', self.get('residual_in', 1, 2, 4, 1024))
-            self.put(module + 'inputs.2', self.get('hc_attn.previous', 1, 2, 4, dtype=torch.float32))
+            self.put(module + 'inputs.0', self.get('residual_in', 1, self.block_rows, 4, self.dim))
+            self.put(module + 'inputs.2', self.get('hc_attn.previous', 1, self.block_rows, 4, dtype=torch.float32))
             self.put(module + 'inputs.3', projected)
-            self.put(module + 'outputs.0', self.get('residual_out', 1, 2, 4, 1024))
-            self.next_mix = self.get('hc_ffn.next', 1, 2, 4, dtype=torch.float32)
+            self.put(module + 'outputs.0', self.get('residual_out', 1, self.block_rows, 4, self.dim))
+            self.next_mix = self.get('hc_ffn.next', 1, self.block_rows, 4, dtype=torch.float32)
             self.put(module + 'outputs.1', self.next_mix)
             self.attention()
             if self.pos:
@@ -151,9 +158,10 @@ class Draft:
                 self.ffn(self.hc('ffn'))
         self.block = ''
         if self.pos:
-            self.norm('norm', 'output_norm', 1024, 2)
-            for name, dtype, shape in [('logits', torch.float32, (2, 64)), ('ids', torch.int32, (3,)),
-                                       ('confidence', torch.float32, (2,))]:
+            self.norm('norm', 'output_norm', self.dim, self.block_rows)
+            for name, dtype, shape in [('logits', torch.float32, (self.block_rows, self.vocab)),
+                                       ('ids', torch.int32, (self.block_rows + 1,)),
+                                       ('confidence', torch.float32, (self.block_rows,))]:
                 x = self.tensors.pop(name)
                 require(x.shape == shape and x.dtype == dtype, f'{name}: expected {dtype} {shape}')
                 self.put('dspark.' + name, (x.long() if name == 'ids' else x).unsqueeze(0))

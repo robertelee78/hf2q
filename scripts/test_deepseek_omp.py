@@ -4,7 +4,7 @@ import unittest
 from adr066_reference_wire import encode
 from deepseek_omp_cache import check_prefix, check_transaction, token_hash
 from deepseek_omp_compare import fairness, limit
-from deepseek_omp_task import cold_cached_bounds, parity, semantic_call
+from deepseek_omp_task import check_1017_reasoning, cold_cached_bounds, parity, semantic_call
 from deepseek_omp_wire import StreamFraming, TaskStream
 
 
@@ -57,6 +57,26 @@ class WireEdges(unittest.TestCase):
         stream.dispatch('[DONE]', 12)
         with self.assertRaisesRegex(ValueError, 'DONE'):
             stream.dispatch('[DONE]', 13)
+
+    def test_immediate_thinking_close_is_not_a_dropped_reasoning_stream(self):
+        # An older turn's delimiter is not a witness for this response.
+        prompt = [128822, 12, 128804, 128821]
+
+        def check(ids, count, text):
+            row = {'prompt_token_ids': prompt, 'committed_token_ids': prompt + ids}
+            usage = {'completion_tokens_details': {'reasoning_tokens': count}}
+            check_1017_reasoning(row, {'reasoning': text, 'usage': usage})
+
+        check([128822, 36], 0, '')
+        check([671, 3967, 128822, 36], 2, 'reason')
+        with self.assertRaisesRegex(ValueError, 'missing generated'):
+            check([36], 0, '')
+        with self.assertRaisesRegex(ValueError, 'usage disagrees'):
+            check([671, 128822, 36], 0, '')
+        with self.assertRaisesRegex(ValueError, 'deltas disagree'):
+            check([671, 128822, 36], 1, '')
+        with self.assertRaisesRegex(ValueError, 'deltas disagree'):
+            check([128822, 36], 0, 'spurious')
 
     def test_semantic_payload_cannot_be_repaired_by_replay(self):
         expected = {'name': 'write', 'arguments': {'path': 'src/lib.rs', 'content': 'Result<()>\n'}}

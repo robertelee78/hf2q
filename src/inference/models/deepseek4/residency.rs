@@ -8,6 +8,7 @@ mod compact;
 use std::collections::HashMap;
 
 use mlx_native::gguf::GgufFile;
+use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use mlx_native::ops::quantized_matmul_ggml::GgmlType;
 use mlx_native::{DType, MlxBuffer, MlxDevice, MlxError};
 use thiserror::Error;
@@ -70,6 +71,7 @@ struct ResidentTensor {
     projection_type: GgmlType,
     shape: Vec<usize>,
     buffer: MlxBuffer,
+    decode: Option<DeepSeek41DecodeWeights>,
 }
 
 /// Kernel family of the few-row (`m <= 8`) F16 and Q8_0 products one model
@@ -276,6 +278,7 @@ impl Deepseek4Weights {
                     projection_type: ggml_type,
                     shape: info.shape.clone(),
                     buffer,
+                    decode: None,
                 },
             );
         }
@@ -298,8 +301,8 @@ impl Deepseek4Weights {
         self.tensors.is_empty()
     }
 
-    /// Sum of logical Metal tensor bytes, including F32 expansion only for
-    /// elementwise state and excluding page-alignment padding.
+    /// Sum of logical Metal tensor bytes including expanded elementwise
+    /// state and auxiliary decode planes, excluding page-alignment padding.
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
     }
@@ -352,6 +355,10 @@ impl Deepseek4Weights {
 
     pub fn raw_matrix_ref(&self, name: &str) -> Result<RawMatrixRef<'_>, WeightLookupError> {
         Ok(self.projection_ref(name)?.0)
+    }
+
+    pub(super) fn decode_weights(&self, name: &str) -> Option<&DeepSeek41DecodeWeights> {
+        self.tensors.get(name)?.decode.as_ref()
     }
 
     /// The storage type alone cannot distinguish compacted MXFP8 from a

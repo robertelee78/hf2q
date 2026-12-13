@@ -118,3 +118,92 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
     serde_json::to_writer(fs::File::create_new(root.join("logits.json"))?, &report)?;
     Ok(())
 }
+
+/// C9a diagnostic control, not the served profile. Replay a real coding prefix
+/// token by token so each shared-state and HC input has a causal witness.
+#[test]
+#[ignore = "requires C9a lossless text and DSpark, Q2a capture directory and exclusive Metal"]
+fn trained_diagnostic_layers() -> Result<()> {
+    use crate::core::split_artifact::SplitCompanionRole;
+
+    let path = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .with_context(|| format!("set {name}"))
+    };
+    let root = path("HF2Q_Q2A_OUTPUT")?;
+    let bundle = resolve_split_bundle(&path("MODEL")?)?.context("missing C9a publication")?;
+    let text = &bundle.manifest().text;
+    let companion = bundle
+        .manifest()
+        .companions
+        .iter()
+        .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
+        .context("missing C9a DSpark")?;
+    ensure!(
+        text.identity_sha256 == "942dc3b67b5cb54db2db160a7ae2244d9472f90ec1a88ae1c529ed317835678b"
+            && companion.file.sha256
+                == "037cf6505175026d57a42266ce6157c45ba6c4e48a57969d53c41cb712fc727a",
+        "not the audited C9a pair"
+    );
+    let gguf = GgufFile::open(bundle.first_shard_path())?;
+    let table = gguf
+        .tensor_info(ENGRAM_TABLE_NAME)
+        .context("missing Engram")?;
+    let identity = CacheIdentity {
+        glp_sha256: None,
+        model_sha256: hex::decode(&text.identity_sha256)?
+            .try_into()
+            .expect("SHA-256"),
+        engram_sha256: hex::decode(&text.shards[table.shard_index].sha256)?
+            .try_into()
+            .expect("SHA-256"),
+        replay: ReplayPolicy::Exact,
+        attention: AttentionPrecision::Bf16,
+        flash_attention: false,
+        output_head: OutputHead::AsLoaded,
+        // The observer runs the draft separately, not as a target-cache participant.
+        draft: DraftPolicy::Disabled,
+    };
+    let tokens = [0, 128799, 3476, 477, 277, 5801, 734, 26084];
+    fs::create_dir(&root)?;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let companion = GgufFile::open(&bundle.generation_dir().join(&companion.file.name))?;
+    let (mut model, mut draft) =
+        Flash1017::load_dspark(gguf, &companion, GpuContext::new()?, identity, 16, 8, None)?;
+    for (pos, &token) in tokens.iter().enumerate() {
+        let (logits, taps) = trace::capture_main(
+            &mut model,
+            &[token],
+            &root.join(format!("serial-{pos}.safetensors")),
+            Flash1017::forward_with_taps,
+        )?;
+        ensure!(
+            model.cache().position() == pos + 1
+                && logits
+                    .as_logical_slice::<f32>()?
+                    .iter()
+                    .all(|x| x.is_finite()),
+            "invalid diagnostic result at {pos}"
+        );
+        let block = trace::capture_draft(
+            &root.join(format!("serial-draft-{pos}.safetensors")),
+            || draft.forward(&mut model, &taps, 0..1, token),
+        )?;
+        match block {
+            None => ensure!(pos == 0, "missing draft at {pos}"),
+            Some(output) => ensure!(
+                pos != 0
+                    && output.ids.as_logical_slice::<i32>()?[0] == token as i32
+                    && output.logits.shape() == [5, 129280]
+                    && output
+                        .logits
+                        .as_logical_slice::<f32>()?
+                        .iter()
+                        .all(|x| x.is_finite()),
+                "invalid DSpark output at {pos}"
+            ),
+        }
+    }
+    Ok(())
+}

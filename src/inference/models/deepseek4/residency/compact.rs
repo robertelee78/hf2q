@@ -1,12 +1,15 @@
 //! Exact resident copies for the served MXFP8 projections. Dense GGUF F32
 //! is authoritative: do not infer representability from a tensor's name.
 use super::*;
+use mlx_native::KernelRegistry;
 
 impl Deepseek4Weights {
     pub(in super::super) fn compact_served(
         &mut self,
         layers: usize,
     ) -> Result<(), WeightResidencyError> {
+        let mut registry = KernelRegistry::new();
+        let mut decode_count = 0;
         for layer in 0..layers {
             let prefix = format!("blk.{layer}");
             for suffix in [
@@ -17,13 +20,50 @@ impl Deepseek4Weights {
                 "indexer.attn_q_b",
                 "engram_kv",
             ] {
-                self.compact_group(&[format!("{prefix}.{suffix}.weight")])?;
+                let name = format!("{prefix}.{suffix}.weight");
+                if matches!(suffix, "attn_q_b" | "attn_output_b")
+                    && self.compact_decode(&mut registry, &name)?
+                {
+                    decode_count += 1;
+                } else {
+                    self.compact_group(&[name])?;
+                }
             }
             // The fused expert dispatch uses one shared-weight specialization.
             let group = ["gate", "up", "down"].map(|op| format!("{prefix}.ffn_{op}_shexp.weight"));
             self.compact_group(&group)?;
         }
+        tracing::info!(
+            decode_count,
+            candidates = layers * 2,
+            "V4.1 exact MXFP8 decode matrices"
+        );
         Ok(())
+    }
+
+    fn compact_decode(
+        &mut self,
+        registry: &mut KernelRegistry,
+        name: &str,
+    ) -> Result<bool, WeightResidencyError> {
+        let Some(t) = self.tensors.get(name) else {
+            return Ok(false);
+        };
+        if t.ggml_type != GgmlType::F32
+            || !matches!(t.buffer.shape(), [32768, 1280] | [5120, 8192])
+        {
+            return Ok(false);
+        }
+        let pair = DeepSeek41DecodeWeights::try_pack(registry, &self._device, &t.buffer)
+            .map_err(|source| WeightResidencyError::Load {
+                name: name.to_owned(),
+                source,
+            })?;
+        let Some((wide, decode)) = pair else {
+            return Ok(false);
+        };
+        self.install_compact(name, wide, Some(decode));
+        Ok(true)
     }
 
     fn compact_group(&mut self, names: &[String]) -> Result<(), WeightResidencyError> {
@@ -49,19 +89,33 @@ impl Deepseek4Weights {
                     name: name.clone(),
                     source,
                 })?;
-            let bytes = t.buffer.data_byte_len() as u64;
-            let saved = bytes - packed.data_byte_len() as u64;
-            self.resident_bytes -= saved;
-            if t.buffer.is_file_backed() {
-                self.file_backed_bytes -= bytes;
-                self.anonymous_bytes += bytes - saved;
-            } else {
-                self.anonymous_bytes -= saved;
-            }
-            t.buffer = packed;
-            t.ggml_type = GgmlType::BF16;
+            self.install_compact(name, packed, None);
         }
         Ok(())
+    }
+
+    fn install_compact(
+        &mut self,
+        name: &str,
+        packed: MlxBuffer,
+        decode: Option<DeepSeek41DecodeWeights>,
+    ) {
+        let t = self.tensors.get_mut(name).expect("validated matrix");
+        let bytes = t.buffer.data_byte_len() as u64;
+        // The pre-map plan charges the original F32 bytes. Both planes
+        // together use 97 bytes per 32 values, below the planned 128.
+        let resident = packed.data_byte_len() + decode.as_ref().map_or(0, |w| w.byte_len());
+        let saved = bytes - resident as u64;
+        self.resident_bytes -= saved;
+        if t.buffer.is_file_backed() {
+            self.file_backed_bytes -= bytes;
+            self.anonymous_bytes += resident as u64;
+        } else {
+            self.anonymous_bytes -= saved;
+        }
+        t.buffer = packed;
+        t.ggml_type = GgmlType::BF16;
+        t.decode = decode;
     }
 }
 
@@ -113,6 +167,7 @@ mod tests {
                     projection_type: GgmlType::F32,
                     shape: vec![1, 4],
                     buffer,
+                    decode: None,
                 },
             );
         }

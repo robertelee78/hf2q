@@ -2091,6 +2091,92 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
+#### Q2a hardware receipt — Flash-1017 Lossless
+
+The [C9a audit](../research/ADR-066-c9a-lossless-results.json) accounts for
+96,085 source and 1,419 output tensors. This is the stored-value proof. The
+run below used the same nine-shard text, DSpark and projector publication,
+not the reduced profile. SHA-256 identities:
+
+- Descriptor: `36ea9e9b368834e4d0b29ccf6fee849b6780d0a3c468612a17f56016d7dd5f15`.
+- B6 policy: `4a35a19d9a91decd3a64fd20ad6d25ad5dd2e22dc5f051dcef0634f0132c4458`.
+- Registry mlx-native 0.28.24: `3bf396b4896c3c482ffa34dfe445df97e5fb7bdc2bcc2f728a4a72352781244c`.
+- Release CLI: `d3a86cc55f6da352a5b24c95d2071d47f6d967185158a2543b4c28e9aa934ccc`.
+- Release test binary: `679c1893bdff1bd02f6611da4bef88344dbaed26775814165ea225aa56595829`.
+
+M5 Ultra, 512 GiB, macOS 27.2.1 (26B131), Metal 32023.922.4, Rust 1.89.0.
+Official `deepseek-ai/DeepSeek-V4.1-Flash-1017` at
+`08c8657f02291e11b6f6b63e0e16014f8e748518`; eight consecutive
+coding IDs `[0, 128799, 3476, 477, 277, 5801, 734, 26084]`. The serial
+comparison replayed each layer on its captured causal input, not an isolated
+zero-state layer. All 11,050 tensors across layers 0, 1, 2, 14, 20, 24 and 39
+and all 4,649 draft tensors met B3 bounds. All discrete values matched. The
+five main float differences were in the layer 20 compressor path at position
+1 (at most 2.327e-6 BF16 units); the fourteen draft differences were final
+logits and confidence at positions 1–7 (at most 1.232e-4 units). Independently
+decoded 384 selected Engram rows from the ninth shard. Inputs and row hashes:
+`e59c2d708edf4e89dfb3ad1b05a66c1065d96dfc69be8cb11d8c9b48b789caab`;
+comparison SHA-256:
+`a50c6173470a00084f61984694161039c874c42e02784c1f2cfaec66e0b43de2`.
+
+V2 input identities, patch bytes and types matched the
+[original receipt](../research/ADR-066-v2-vision-results.json). The tiny,
+odd, boundary and ordinary images passed the tower, aligner and merge checks
+against deterministic one-thread CPU replay. No merged value differed.
+
+The G7 served replay used the unpruned mlx-serve 26.12.2 B6 ledger
+`39cd0d30dcd6caca194f505d466f4361b0a451acaa1b7ca747a61e60e128aef6`.
+All 136 case/modality comparisons matched controls and full logit bytes:
+4,486 target, 23 vision and 3,050 draft positions, top-1 agreement 100%,
+maximum positional KL 0. Four-high replays 13 and 39 retain their reference
+sliced-restore labels (main and draft each); they are not exact snapshots.
+Quality SHA-256:
+`d604b372929347e1625ca21c22f18182db18f9d819b872f4dc39c80aff829798`.
+
+Live launcher checks used served mode, 64 prefill windows and vision on.
+At context 8,192, FIFO with DSpark and four slots without speculation agreed
+on all eight greedy tool, continuation and image exchanges. Both answered
+`red blue` on both B6 image inputs. At context 32,768, four slots without
+speculation, `scripts/test_deepseek_omp.sh --family 1017 --clients both`
+with omp 19.4.10 passed 13 single-client and 52 four-client exchanges,
+60 warm prefix hits, five recoveries and both structured answers. Manifest:
+`701a32a4deb089e89bf601732946f316330ceba7b2a2dbd4a7248497d0b9e104`.
+This qualifies the lossless runtime comparison only. Q3 and Q4 still own
+the matched client and performance qualifications.
+
+#### Reproducing the trained comparison
+
+Use an exclusive Metal window. `MODEL` is the audited C9a lossless split
+publication with its DSpark companion. `CHECKPOINT` is the pinned official
+source tree with weights and `inference/`; `PROOF` holds the frozen B3
+calibrations. Use a new, absent `HF2Q_Q2A_OUTPUT` path for each capture.
+Do not substitute generated layers, zeroed state or a different quantization.
+
+```sh
+set -eu
+export MODEL HF2Q_Q2A_OUTPUT HF2Q_UNSAFE_EXPERIMENTS=1
+src="$CHECKPOINT/inference"
+out="$HF2Q_Q2A_OUTPUT"
+cargo test --locked --release --bin hf2q trained_diagnostic_layers -- --ignored --test-threads=1
+python scripts/adr066_replay/trained.py --capture "$out" --model "$MODEL" \
+  --checkpoint "$CHECKPOINT" --source "$src"
+for layer in 0 1 2 14 20 24 39; do
+  python scripts/adr066_synthetic_oracle.py real-layer --source "$src" \
+    --checkpoint "$CHECKPOINT" --real-layer "$layer" --tokens 8 --threads 2 \
+    --state "$out/input-$layer.safetensors" --output "$out/oracle-$layer"
+done
+python scripts/adr066_replay/trained_draft.py --capture "$out" \
+  --checkpoint "$CHECKPOINT" --source "$src"
+python scripts/adr066_replay/trained_inventory.py --capture "$out" --proof "$PROOF"
+```
+
+The eight serial positions supply each block's actual causal inputs. The
+comparison checks the full tensor inventory, including encoded bytes and
+selection IDs. `changed` counts nonidentical tensors, not failed thresholds;
+inspect `failures` and the exit status. A pass does not establish weight
+losslessness, vision parity or served quality. Record the conversion receipt,
+V2 image replay, teacher-forced logits and live outcomes separately.
+
 ### Q2b. Prove the remaining unsloth quants
 
 Outcome: Every additional admissible Unsloth quant, including UD-Q4_K_XL and UD-Q8_K_XL, runs correctly and has quality measured against the qualified lossless reference.

@@ -23,6 +23,11 @@ def fp8(tensors, prefix):
 
 
 class Position:
+    dim, expert_width, q_rank, o_width = 1024, 512, 128, 512
+    compressors, reused_top_k, unit_ratio_start = (2, 5), (3,), 5
+    engram_layers, engram_width = (1, 5), 128
+    fixed_picks = {}
+
     def __init__(self, result, tensors, planes, start, row, pairs):
         self.result = result
         self.tensors = tensors
@@ -71,10 +76,11 @@ class Position:
     def ffn(self):
         gate = f'module.{self.layer}.ffn.gate.call.0000.'
         ids = self.get('ids', 1, 6, dtype=torch.int64)
-        self.put(gate + 'inputs.0', self.get('ffn_norm.weight.output', 1, 1024))
+        self.put(gate + 'inputs.0', self.get('ffn_norm.weight.output', 1, self.dim))
         self.put(gate + 'outputs.0', self.get('weights', 1, 6, dtype=torch.float32))
         self.put(gate + 'outputs.1', ids)
-        for projection, physical, width in [('w1', 'gate', 1024), ('w3', 'up', 1024), ('w2', 'down', 512)]:
+        for projection, physical, width in [('w1', 'gate', self.dim), ('w3', 'up', self.dim),
+                                            ('w2', 'down', self.expert_width)]:
             down = projection == 'w2'
             shared = f'ffn_{physical}_shexp.weight'
             self.quant(f'ffn.shared_experts.{projection}.weight', shared if down else 'expert_input',
@@ -90,9 +96,9 @@ class Position:
 
     def compress(self, layer, ratio, ids):
         prefix = f'module.{self.layer}.attn.'
-        x = self.get('attn_norm.weight.output', 1, 1, 1024)
+        x = self.get('attn_norm.weight.output', 1, 1, self.dim)
         new_key = False
-        if layer in (2, 5):
+        if layer in self.compressors:
             self.put(prefix + 'compressor.call.0000.inputs.0', x)
             index = (self.pos + 1) // ratio - 1 - self.start // ratio
             if ratio == 2:
@@ -116,20 +122,20 @@ class Position:
                 self.norm('attn.indexer.k_norm', 'indexer.k_norm', 128, index)
                 self.fp4('indexer.forward', 0, 'key', (1, 1, 128), index)
                 self.fp4('_compress_kv', 0, 'latent_rotary', (1, 1, 512), index)
-        if layer != 3 and ids.numel():
+        if layer not in self.reused_top_k and ids.numel():
             self.put(prefix + 'indexer.call.0000.inputs.0', x)
-            self.put(prefix + 'indexer.call.0000.inputs.1', self.get('attn_q_a_norm.weight.output', 1, 1, 128))
+            self.put(prefix + 'indexer.call.0000.inputs.1', self.get('attn_q_a_norm.weight.output', 1, 1, self.q_rank))
             self.put(prefix + 'indexer.call.0000.outputs', ids.view(1, 1, -1))
-            self.quant('attn.indexer.wq_b.weight', 'indexer.attn_q_b.weight', 128)
+            self.quant('attn.indexer.wq_b.weight', 'indexer.attn_q_b.weight', self.q_rank)
             self.fp4('indexer.forward', int(new_key), 'query', (1, 1, 32, 128), self.row)
 
     def attention(self, layer):
-        for site, source, width in [('wq_a', 'q_a', 1024), ('wq_b', 'q_b', 128), ('wkv', 'kv', 1024),
-                                    ('wo_b', 'output_b', 512)]:
+        for site, source, width in [('wq_a', 'q_a', self.dim), ('wq_b', 'q_b', self.q_rank), ('wkv', 'kv', self.dim),
+                                    ('wo_b', 'output_b', self.o_width)]:
             self.quant(f'attn.{site}.weight', f'attn_{source}.weight', width)
         self.quant('attn._window_kv', 'window', 512)
         self.quant('attn.forward', 'values', 4096)
-        self.norm('attn.q_norm', 'attn_q_a_norm', 128)
+        self.norm('attn.q_norm', 'attn_q_a_norm', self.q_rank)
         self.norm('attn.kv_norm', 'attn_kv_a_norm', 512)
         # B3 serial position zero uses the current row; later calls use the
         # full ring, including its unwritten zero slots. Never expose future KV.
@@ -140,7 +146,7 @@ class Position:
         ids = torch.full((window,), -1, dtype=torch.int32)
         ids[-visible:] = torch.arange(visible)
         if layer >= 2:
-            ratio = 2 if layer < 5 else 1
+            ratio = 2 if layer < self.unit_ratio_start else 1
             count = visible // ratio
             extra = torch.empty(0, dtype=torch.int32)
             if count:
@@ -150,6 +156,9 @@ class Position:
                         f'{self.layer}: noncausal or unpadded selection at {self.pos}')
                 extra = top[:count] + window
                 ids = torch.cat((ids, extra))
+            if layer in self.fixed_picks:
+                # Producer-supplied selections retain their masked tail.
+                ids = torch.nn.functional.pad(ids, (0, self.fixed_picks[layer] - count), value=-1)
             self.compress(layer, ratio, extra)
         prefix = f'kernel.sparse_attn.site.{self.layer}.attn.forward.call.0000.'
         self.put(prefix + 'input.0', self.get('q', 1, 1, 64, 512))
@@ -167,23 +176,27 @@ class Position:
         local = x['hashes'][self.row].view(1, 1, 2, 4) - torch.tensor([[0], [256]])
         self.put('module.engram_hash.call.0000.outputs', local)
         for port, field in [('inputs.0', 'input'), ('outputs', 'output')]:
-            self.put('module.norm.call.0000.' + port, x['output_norm.weight.' + field][self.row].to(BF).view(1, 1, 1024))
+            self.put('module.norm.call.0000.' + port, x['output_norm.weight.' + field][self.row].to(BF).view(1, 1, self.dim))
+        self.capture_layers(range(8), 2)
+
+    def capture_layers(self, layers, block_size):
+        x = self.tensors
         scores = x['candidate_scores'][:, self.row:self.row + 1, :self.pos + 1].to(BF)
         positions = torch.arange(self.pos + 1)
-        mask = positions // 2 == x['candidate_blocks'][:, self.row:self.row + 1]
+        mask = positions // block_size == x['candidate_blocks'][:, self.row:self.row + 1]
         self.put('candidates.call.0000.scores', scores)
         self.put('candidates.call.0000.mask', mask)
         self.put('candidates.call.0000.indices', torch.where(mask, positions, -1))
-        for layer in range(8):
+        for layer in layers:
             self.block = f'blk.{layer}.'
             self.layer = f'layers.{layer}'
             module = f'module.{self.layer}.call.0000.'
-            self.put(module + 'inputs.0', self.get('residual_in', 1, 1, 4, 1024))
-            self.put(module + 'outputs.0', self.get('residual_out', 1, 1, 4, 1024))
+            self.put(module + 'inputs.0', self.get('residual_in', 1, 1, 4, self.dim))
+            self.put(module + 'outputs.0', self.get('residual_out', 1, 1, 4, self.dim))
             self.put(module + 'inputs.2', self.get('hc_attn.previous', 1, 1, 4, dtype=torch.float32))
             self.put(module + 'outputs.1', self.get('hc_ffn.next', 1, 1, 4, dtype=torch.float32))
             for part in ('attn', 'ffn'):
-                self.norm(part + '_norm', part + '_norm', 1024)
+                self.norm(part + '_norm', part + '_norm', self.dim)
                 prefix = f'kernel.hc_split_sinkhorn.site.{self.layer}.hc_{part}_fn.call.0000.'
                 hc = f'hc_{part}.'
                 for label, field in [('input.1', 'scale'), ('input.2', 'base')]:
@@ -191,13 +204,13 @@ class Position:
                 for label, field, shape in [('input.0', 'mixes', (24,)), ('output.0', 'next', (4,)),
                                              ('output.1', 'post', (4,)), ('output.2', 'comb', (4, 4))]:
                     self.put(prefix + label, self.get(hc + field, 1, 1, *shape, dtype=torch.float32))
-            if layer in (1, 5):
-                self.quant('engram.wkv.weight', 'engram_kv.weight', 128)
+            if layer in self.engram_layers:
+                self.quant('engram.wkv.weight', 'engram_kv.weight', self.engram_width)
             self.attention(layer)
             self.ffn()
 
 
-def reference(source):
+def reference(source, *, draft_rows=2):
     tensors = load_file(source.file('oracle.safetensors'))
     inventory = source.json('tensor-inventory.json')
     require(inventory.keys() == tensors.keys(), 'B3 inventory membership')
@@ -210,8 +223,9 @@ def reference(source):
     for call, attributes in metadata['calls'].items():
         if '.ffn.experts.' in call:
             rows = attributes['routed_token_rows']
-            allowed = ([0], [1], [0, 1]) if '.site.mtp.' in call else ([0],)
-            require(rows in allowed and '.token_rows.' + '_'.join(map(str, rows)) + '.' in call, call)
+            limit = draft_rows if '.site.mtp.' in call else 1
+            require(rows and rows == sorted(set(rows)) and 0 <= rows[0] <= rows[-1] < limit, call)
+            require('.token_rows.' + '_'.join(map(str, rows)) + '.' in call, call)
         if '_gemm.site.' in call:
             base = call.split('.site.')[1].split('.weight.')[0]
             expected = {'2': base + '.weight', '3': base + '.scale'}

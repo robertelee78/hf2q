@@ -9,6 +9,7 @@ use mlx_native::ops::deepseek41_attention::{
 use mlx_native::ops::deepseek41_decode::{dispatch_deepseek41_decode, DeepSeek41DecodePolicy};
 use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_TOP_K as TOP_K;
 use mlx_native::ops::deepseek41_prefill::{dispatch_deepseek41_prefill, DeepSeek41PrefillRoute};
+use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_grouped_bf16;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use mlx_native::ops::transpose::permute_021_f32;
 
@@ -499,11 +500,24 @@ impl Encode<'_, '_> {
                 buf.slice_view((group * count * buf.dtype().size_of()) as u64, count)
                     .with_shape(vec![m, n])
             };
-            self.dense_bf16_into(
-                &slice(&separated, rows, width)?,
-                &slice(weights, rank, width)?,
-                &slice(&projected, rows, rank)?,
-            )?;
+            let x = slice(&separated, rows, width)?;
+            let w = slice(weights, rank, width)?;
+            let out = slice(&projected, rows, rank)?;
+            if self.served.is_some() {
+                self.dense_bf16_into(&x, &w, &out)?;
+            } else {
+                // Full-forward WO-A follows the grouped BF16 einsum. A
+                // different reduction can change the next FP8 input code.
+                self.session.barrier_between(&[&x, &w], &[&out]);
+                dispatch_deepseek41_grouped_bf16(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &x,
+                    &w,
+                    &out,
+                )?;
+            }
         }
         if rows == 1 {
             return self.rounded(&projected.with_shape(vec![rows, groups * rank])?);
