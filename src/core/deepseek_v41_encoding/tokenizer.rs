@@ -10,6 +10,8 @@ use tokenizers::{AddedVocabulary, Tokenizer};
 
 use super::{encode_messages_with_context, EncodeOptions, EncodedPrompt, EncodingError, Message};
 
+mod memo;
+
 /// A reusable, owned V4.1 tokenizer. Preparing it once removes ALL added-token
 /// matching from ordinary text, including added tokens marked `special=false`.
 /// The BPE model, vocabulary IDs, normalizer and pre-tokenizer are unchanged.
@@ -18,6 +20,7 @@ use super::{encode_messages_with_context, EncodeOptions, EncodedPrompt, Encoding
 pub struct V41PromptTokenizer {
     plain: Tokenizer,
     controls: AHashMap<String, u32>,
+    memo: Option<memo::SpanMemo>,
 }
 
 impl V41PromptTokenizer {
@@ -30,7 +33,16 @@ impl V41PromptTokenizer {
         Ok(Self {
             plain: tokenizer,
             controls,
+            memo: None,
         })
+    }
+
+    /// Only for the deterministic, prefix-space-free DeepSeek GGUF tokenizer.
+    /// Arbitrary tokenizer.json pipelines must keep their original span boundaries.
+    pub(crate) fn for_embedded(tokenizer: Tokenizer) -> Result<Self, EncodingError> {
+        let mut prepared = Self::new(tokenizer)?;
+        prepared.memo = Some(memo::SpanMemo::default());
+        Ok(prepared)
     }
 
     /// Encode only encoder-produced prompts. Span order, bounds and UTF-8
@@ -68,6 +80,9 @@ impl V41PromptTokenizer {
     }
 
     fn append_plain(&self, text: &str, ids: &mut Vec<u32>) -> Result<(), EncodingError> {
+        if let Some(memo) = &self.memo {
+            return memo.append(&self.plain, text, ids);
+        }
         if !text.is_empty() {
             let encoding = self
                 .plain

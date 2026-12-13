@@ -5526,7 +5526,7 @@ impl Engine {
     ) -> Result<Vec<u32>> {
         use crate::core::deepseek_v41_encoding::V41PromptTokenizer;
         let tokenizer = self.inner.v41_tokenizer.get_or_init(|| {
-            V41PromptTokenizer::new(self.tokenizer().clone()).map_err(|e| e.to_string())
+            V41PromptTokenizer::for_embedded(self.tokenizer().clone()).map_err(|e| e.to_string())
         });
         let tokenizer = tokenizer.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(tokenizer.encode(prompt)?)
