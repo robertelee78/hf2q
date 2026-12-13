@@ -1,7 +1,9 @@
 //! Role-aware DeepSeek-V4 weight residency.
 //!
-//! Matmul weights stay in their GGUF representation. Only tensors consumed
-//! by elementwise kernels are expanded to F32; hash routing remains I32.
+//! Elementwise kernels consume F32; hash routing remains I32. Flash-1017
+//! also prepares the grouped output and exact served projection weights.
+
+mod compact;
 
 use std::collections::HashMap;
 
@@ -65,6 +67,7 @@ pub enum WeightLookupError {
 struct ResidentTensor {
     role: TensorRole,
     ggml_type: GgmlType,
+    projection_type: GgmlType,
     shape: Vec<usize>,
     buffer: MlxBuffer,
 }
@@ -270,6 +273,7 @@ impl Deepseek4Weights {
                 ResidentTensor {
                     role: spec.role,
                     ggml_type,
+                    projection_type: ggml_type,
                     shape: info.shape.clone(),
                     buffer,
                 },
@@ -347,6 +351,15 @@ impl Deepseek4Weights {
     }
 
     pub fn raw_matrix_ref(&self, name: &str) -> Result<RawMatrixRef<'_>, WeightLookupError> {
+        Ok(self.projection_ref(name)?.0)
+    }
+
+    /// The storage type alone cannot distinguish compacted MXFP8 from a
+    /// native BF16 control. Preserve the source reduction independently.
+    pub(super) fn projection_ref(
+        &self,
+        name: &str,
+    ) -> Result<(RawMatrixRef<'_>, GgmlType), WeightLookupError> {
         let entry = self
             .tensors
             .get(name)
@@ -360,12 +373,15 @@ impl Deepseek4Weights {
                 actual: entry.role,
             });
         }
-        Ok(RawMatrixRef {
-            buffer: &entry.buffer,
-            ggml_type: entry.ggml_type,
-            shape: &entry.shape,
-            matvec: self.matvec,
-        })
+        Ok((
+            RawMatrixRef {
+                buffer: &entry.buffer,
+                ggml_type: entry.ggml_type,
+                shape: &entry.shape,
+                matvec: self.matvec,
+            },
+            entry.projection_type,
+        ))
     }
 
     pub fn f32_state(&self, name: &str) -> Result<&MlxBuffer, WeightLookupError> {

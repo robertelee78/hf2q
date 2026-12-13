@@ -21,6 +21,17 @@ pub(super) enum GraphWeights<'a> {
 }
 
 impl<'a> GraphWeights<'a> {
+    pub(super) fn projection_ref(self, name: &str) -> Result<(RawMatrixRef<'a>, mlx_native::GgmlType)> {
+        match self {
+            Self::Target(weights) => Ok(weights.projection_ref(name)?),
+            Self::Draft(_) => {
+                let w = self.raw_matrix_ref(name)?;
+                let ty = w.ggml_type;
+                Ok((w, ty))
+            }
+        }
+    }
+
     pub(super) fn raw_matrix_ref(self, name: &str) -> Result<RawMatrixRef<'a>> {
         let weights = match self {
             Self::Target(weights) => return Ok(weights.raw_matrix_ref(name)?),

@@ -192,7 +192,10 @@ impl Flash1017 {
         let device = ctx.device();
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
-        let weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
+        let mut weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
+        if served && matches!(shape, DeepSeek41Shape::Main) {
+            weights.compact_served(cfg.layer_plans.len())?;
+        }
         let served = served
             .then(|| Served::load(&cfg, &weights, &mut ctx))
             .transpose()?;

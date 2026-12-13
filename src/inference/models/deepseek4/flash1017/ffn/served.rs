@@ -31,9 +31,9 @@ impl Encode<'_, '_> {
         if decode {
             let shared = |op: &str, n, k| -> Result<&MlxBuffer> {
                 let name = format!("{prefix}.ffn_{op}_shexp.weight");
-                let w = self.weights.raw_matrix_ref(&name)?;
+                let (w, source_type) = self.weights.projection_ref(&name)?;
                 ensure!(
-                    w.ggml_type == mlx_native::GgmlType::F32 && w.shape == [n, k],
+                    source_type == mlx_native::GgmlType::F32 && w.shape == [n, k],
                     "invalid lossless shared expert {name}"
                 );
                 Ok(w.buffer)

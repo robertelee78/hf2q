@@ -246,7 +246,7 @@ impl Encode<'_, '_> {
         round_output: bool,
         allocate: fn(&MlxDevice, DType, Vec<usize>, &str) -> Result<MlxBuffer>,
     ) -> Result<MlxBuffer> {
-        let weight = self.weights.raw_matrix_ref(name)?;
+        let (weight, source_type) = self.weights.projection_ref(name)?;
         let (rows, k) = matrix_shape(x.shape(), "linear input")?;
         let (n, width) = matrix_shape(weight.shape, name)?;
         ensure!(
@@ -271,7 +271,7 @@ impl Encode<'_, '_> {
         // The lossless MTP pack stores decoded MXFP8 as BF16. Dispatch by
         // source operation, not by the expanded matrix's storage width.
         let served = self.served.is_some();
-        let decoded = weight.ggml_type == GgmlType::F32;
+        let decoded = source_type == GgmlType::F32;
         let target = matches!(self.weights, GraphWeights::Target(_));
         let shared = name.ends_with("_shexp.weight");
         let mxfp8 = served && (decoded || !target) && (fp8_input || shared);
@@ -302,7 +302,7 @@ impl Encode<'_, '_> {
         let control_weight = served
             && target
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && weight.ggml_type == GgmlType::BF16
+            && source_type == GgmlType::BF16
             && (name.ends_with(".attn_compressor_kv.weight")
                 || name.ends_with(".attn_compressor_gate.weight")
                 || name.ends_with(".indexer.proj.weight"));
@@ -384,7 +384,7 @@ impl Encode<'_, '_> {
                 &out,
             )
             .with_context(|| format!("served projection {name}"))?;
-        } else if served && weight.ggml_type == GgmlType::BF16 && round_output {
+        } else if served && source_type == GgmlType::BF16 && round_output {
             self.dense_bf16_into(input, weight.buffer, &out)?;
         } else if served && decoded && rows >= 8 && round_output {
             super::super::forward_support::raw_matmul(
@@ -411,7 +411,7 @@ impl Encode<'_, '_> {
                 &out,
             )
             .with_context(|| format!("encode DSpark matrix projection {name}"))?;
-        } else if !fp8_input && (!round_output || weight.ggml_type == GgmlType::BF16) {
+        } else if !fp8_input && (!round_output || source_type == GgmlType::BF16) {
             self.session
                 .barrier_between(&[input, weight.buffer], &[&out]);
             dispatch_deepseek41_projection(
@@ -423,12 +423,12 @@ impl Encode<'_, '_> {
                 &out,
             )
             .with_context(|| format!("encode V4.1 ordered projection {name}"))?;
-        } else if weight.ggml_type == GgmlType::BF16 {
+        } else if source_type == GgmlType::BF16 {
             self.dense_bf16_into(input, weight.buffer, &out)
                 .with_context(|| format!("encode DeepSeek-V4.1 {name}"))?;
         } else {
             ensure!(
-                weight.ggml_type == GgmlType::F32,
+                decoded,
                 "unsupported Flash projection {name}"
             );
             self.session
