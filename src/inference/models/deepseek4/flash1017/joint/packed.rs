@@ -21,6 +21,7 @@ impl<'a> Encode<'a, '_> {
         selected: &[half::bf16],
         width: usize,
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
+        prefix: &mut Option<mlx_native::CommandEncoder>,
     ) -> Result<()> {
         // Physical slot order is also the Engram gather order. Undo the
         // permutation only when publishing the logits to the caller.
@@ -58,6 +59,9 @@ impl<'a> Encode<'a, '_> {
                 .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
             self.hc_post_into(&state, &y, &post, &comb, &input)?;
             self.session.barrier();
+            if layer + 1 == DECODE_PREFIX_LAYERS {
+                *prefix = Some(self.submit_decode_prefix()?);
+            }
         }
         let logits = self.forward_logits(&input, &ffn)?;
         for (i, lane) in lanes.iter().enumerate() {

@@ -6,6 +6,8 @@ use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
+// Three layers cover the host time to encode the rest of a decode tick.
+const DECODE_PREFIX_LAYERS: usize = 3;
 
 pub(super) struct Slot {
     arena: ForwardArena,
@@ -26,6 +28,13 @@ struct Lane<'a> {
 }
 
 impl<'a> Encode<'a, '_> {
+    fn submit_decode_prefix(&mut self) -> Result<mlx_native::CommandEncoder> {
+        let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
+        let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
+        prefix.commit();
+        Ok(prefix)
+    }
+
     fn select_lane(&mut self, lane: &Lane<'_>, phases: &'a [Option<Rotary>; MAX_SLOTS]) {
         self.floor = None;
         self.start = lane.start;
@@ -212,6 +221,7 @@ impl Flash1017 {
             .begin()
             .map(crate::inference::native_observation::session)?;
         let mut states: [Option<MlxBuffer>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
+        let mut prefix = None;
         let encoded = (|| -> Result<()> {
             let mut graph = Encode {
                 session: &mut session,
@@ -227,8 +237,7 @@ impl Flash1017 {
                 invalid: &invalid,
                 rotary: phases[lanes[0].order].as_ref().expect("first lane"),
             };
-            let packed = count > 1
-                && graph.served.is_some()
+            let decode = graph.served.is_some()
                 && matches!(graph.shape, DeepSeek41Shape::Main)
                 && self.glp.is_none()
                 && lanes.iter().all(|lane| {
@@ -237,7 +246,8 @@ impl Flash1017 {
                         && matches!(lane.step, Step::All | Step::Last)
                 });
             #[cfg(test)]
-            let packed = packed && !trace::capturing();
+            let decode = decode && !trace::capturing();
+            let packed = count > 1 && decode;
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
                 graph.prepare_phases(graph.rotary, lane.start)?;
@@ -247,7 +257,14 @@ impl Flash1017 {
             }
             let selected = prefetch.wait()?;
             if packed {
-                return graph.packed_decode(&mut lanes, &phases, &selected, width, &mut states);
+                return graph.packed_decode(
+                    &mut lanes,
+                    &phases,
+                    &selected,
+                    width,
+                    &mut states,
+                    &mut prefix,
+                );
             }
             let mut scratch = MlxBufferPool::new();
             for layer in 0..cfg.layer_plans.len() {
@@ -299,6 +316,9 @@ impl Flash1017 {
                         )?,
                     );
                 }
+                if decode && layer + 1 == DECODE_PREFIX_LAYERS {
+                    prefix = Some(graph.submit_decode_prefix()?);
+                }
             }
             for lane in &mut lanes {
                 graph.select_lane(lane, &phases);
@@ -317,7 +337,14 @@ impl Flash1017 {
             }
             Ok(())
         })();
-        session.finish()?;
+        // Drain even a partially encoded tail before rollback. Same-queue
+        // ordering covers dependencies, not the earlier command's status.
+        let tail = session.finish();
+        if let Some(first) = prefix {
+            first.wait_until_completed()?;
+            first.accumulate_gpu_busy();
+        }
+        tail?;
         encoded?;
         ensure!(
             invalid.as_slice::<u32>()?[0] == 0,
