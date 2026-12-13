@@ -85,11 +85,9 @@ impl Encode<'_, '_> {
 
     fn quantize_tiles(
         &mut self,
-        x: &MlxBuffer,
         out: &MlxBuffer,
         layout: DeepSeek41ActivationQuantLayout,
     ) -> Result<()> {
-        self.cast_into(x, out)?;
         #[cfg(test)]
         trace::planes(self, out, layout)?;
         self.session
@@ -105,23 +103,16 @@ impl Encode<'_, '_> {
         Ok(())
     }
 
-    /// Write native-width rows directly into a BF16 cache or staging view.
-    pub(super) fn quant_bf16_into(
+    /// RoPE has already rounded these rows to BF16. Quantize that exact
+    /// binding, without a widening pass and a second BF16 destination.
+    pub(super) fn quant_bf16_in_place(
         &mut self,
-        x: &MlxBuffer,
-        format: DeepSeek41ActivationFormat,
         out: &MlxBuffer,
+        format: DeepSeek41ActivationFormat,
     ) -> Result<()> {
-        let (rows, width) = matrix_shape(x.shape(), "activation")?;
-        ensure!(
-            out.dtype() == DType::BF16 && out.shape() == x.shape(),
-            "DeepSeek-V4.1 expected BF16 activation destination {:?}, got {} {:?}",
-            x.shape(),
-            out.dtype(),
-            out.shape()
-        );
+        let (rows, width) = matrix_shape(out.shape(), "activation")?;
         let layout = DeepSeek41ActivationQuantLayout::new(format, rows, width)?;
-        self.quantize_tiles(x, out, layout)
+        self.quantize_tiles(out, layout)
     }
 
     pub(super) fn quant_bf16(
@@ -162,7 +153,8 @@ impl Encode<'_, '_> {
         } else {
             alloc(self.device, DType::BF16, vec![rows, tile], "activation")?
         };
-        self.quantize_tiles(x, &out, layout)?;
+        self.cast_into(x, &out)?;
+        self.quantize_tiles(&out, layout)?;
         if padded {
             Ok(out.slice_view(0, count).with_shape(x.shape().to_vec())?)
         } else if out.shape() != x.shape() {
