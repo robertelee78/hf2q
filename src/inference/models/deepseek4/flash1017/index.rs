@@ -134,39 +134,48 @@ impl Encode<'_, '_> {
         // The source layer still scores every key. Later layers can select
         // directly in its candidate set, retaining the original causal IDs.
         if let Some(Candidates::Reuse(mask)) = &step.candidates {
+            // A short query does not amortize a dense launch. During wide
+            // prefill, sharing contiguous keys still wins at small prefixes.
+            let gather = if self.rows <= 6 {
+                width >= 2048 * 8 && self.device.name().starts_with("Apple M5")
+            } else {
+                width >= 65536 && self.device.name() == "Apple M5 Ultra"
+            };
             if self.served.is_some()
-                && self.rows <= 6
-                && width >= 2048 * 8
+                && gather
                 && extra.candidate_block_size == 8
                 && extra.candidate_top_k_blocks == 2048
-                && self.device.name().starts_with("Apple M5")
             {
-                let rows = self.rows;
-                let q = tile(query, 0, [1, rows, HEADS, DIM])?;
-                let weights = tile(weights, 0, [1, rows, HEADS])?;
-                let mask = tile(mask, 0, [1, rows, 2048])?;
-                let ids = tile(step.top_k, 0, [1, rows, TOP_K])?;
-                let scores = alloc(
+                let scratch = alloc(
                     self.device,
                     DType::F32,
-                    vec![1, rows, 2048 * 8],
+                    vec![1, capacity, 2048 * 8],
                     "V4.1 candidate scores",
                 )?;
-                self.session
-                    .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
-                return dispatch_deepseek41_served_index_gather(
-                    self.session.encoder_mut(),
-                    self.registry,
-                    self.device,
-                    &q,
-                    keys,
-                    &weights,
-                    &mask,
-                    &scores,
-                    &ids,
-                    &params(0, rows),
-                )
-                .context("V4.1 candidate-only index selection");
+                for first in (0..self.rows).step_by(capacity) {
+                    let rows = capacity.min(self.rows - first);
+                    let q = tile(query, first, [1, rows, HEADS, DIM])?;
+                    let weights = tile(weights, first, [1, rows, HEADS])?;
+                    let mask = tile(mask, first, [1, rows, 2048])?;
+                    let ids = tile(step.top_k, first, [1, rows, TOP_K])?;
+                    let scores = tile(&scratch, 0, [1, rows, 2048 * 8])?;
+                    self.session
+                        .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
+                    dispatch_deepseek41_served_index_gather(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        &q,
+                        keys,
+                        &weights,
+                        &mask,
+                        &scores,
+                        &ids,
+                        &params(first, rows),
+                    )
+                    .context("V4.1 candidate-only index selection")?;
+                }
+                return Ok(());
             }
         }
         let bank_width = deepseek41_indexer_topk_scratch_elements(1, 1, width)?;

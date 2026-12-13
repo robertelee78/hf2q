@@ -67,6 +67,7 @@ pub enum WeightLookupError {
 
 struct ResidentTensor {
     role: TensorRole,
+    encoded_type: GgmlType,
     ggml_type: GgmlType,
     projection_type: GgmlType,
     shape: Vec<usize>,
@@ -274,6 +275,7 @@ impl Deepseek4Weights {
                 spec.name,
                 ResidentTensor {
                     role: spec.role,
+                    encoded_type: info.ggml_type,
                     ggml_type,
                     projection_type: ggml_type,
                     shape: info.shape.clone(),

@@ -3,7 +3,7 @@
 use super::*;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_experts,
-    served_expert_input_dtype,
+    served_expert_input_dtype, SharedWeights,
 };
 impl Encode<'_, '_> {
     pub(super) fn served_experts(
@@ -30,18 +30,27 @@ impl Encode<'_, '_> {
         let up = bank("up", inter, hidden)?;
         let down = bank("down", hidden, inter)?;
         if decode {
-            let shared = |op: &str, n, k| -> Result<&MlxBuffer> {
+            let shared = |op: &str, n, k| -> Result<_> {
                 let name = format!("{prefix}.ffn_{op}_shexp.weight");
                 let (w, source_type) = self.weights.projection_ref(&name)?;
                 ensure!(
                     source_type == mlx_native::GgmlType::F32 && w.shape == [n, k],
                     "invalid lossless shared expert {name}"
                 );
-                Ok(w.buffer)
+                let packed = match self.weights {
+                    GraphWeights::Target(weights) => weights.decode_weights(&name),
+                    _ => None,
+                };
+                Ok((w.buffer, packed))
             };
-            let sg = shared("gate", inter, hidden)?;
-            let su = shared("up", inter, hidden)?;
-            let sd = shared("down", hidden, inter)?;
+            let (sg, gate_codes) = shared("gate", inter, hidden)?;
+            let (su, up_codes) = shared("up", inter, hidden)?;
+            let (sd, down_codes) = shared("down", hidden, inter)?;
+            let weights = match [gate_codes, up_codes, down_codes] {
+                [Some(g), Some(u), Some(d)] => SharedWeights::Packed([g, u, d]),
+                [None, None, None] => SharedWeights::Dense([sg, su, sd]),
+                _ => anyhow::bail!("partial shared expert pack {prefix}"),
+            };
             let activated = alloc(
                 self.device,
                 DType::F32,
@@ -77,7 +86,7 @@ impl Encode<'_, '_> {
                 &routes.safe_ids,
                 &routes.weights,
                 [gate, up, down],
-                [sg, su, sd],
+                weights,
                 &activated,
                 &sum,
                 self.invalid,
