@@ -196,6 +196,28 @@ pub(super) fn capture_main<T>(
     Ok((logits, taps))
 }
 
+impl Flash1017 {
+    /// Hold all projected rows of the original dispatch, before ring wrap.
+    /// Encode bypasses the served prompt checkpoint and its delta entirely.
+    pub(crate) fn encoder_trace(&mut self, tokens: &[u32]) -> Result<Capture> {
+        ensure!(
+            ACTIVE.replace(Some(Capture::new())).is_none(),
+            "nested encoder capture"
+        );
+        let result = self.forward_inner(
+            tokens,
+            &[],
+            None,
+            Step::Encode,
+            None,
+            &mut PromptScratch::default(),
+        );
+        let buffers = ACTIVE.take().context("missing encoder capture")?;
+        ensure!(result?.is_none(), "unexpected encoder logits");
+        Ok(buffers)
+    }
+}
+
 // The stage calls the same KV projection twice, first for committed
 // main features, then for the temporary block. Keep both complete traces.
 pub(super) fn main_kv<T>(layer: usize, project: impl FnOnce() -> Result<T>) -> Result<T> {

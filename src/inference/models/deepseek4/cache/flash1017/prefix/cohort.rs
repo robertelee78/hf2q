@@ -126,11 +126,9 @@ impl Cohort {
             let cache = self.model.cache_at(slot)?;
             let turn = self.slots[slot].turn.as_ref();
             let key = Key { vision, ..Key::new(cache, options) };
-            let cached = match turn.and_then(|t| t.probe(cache, input, key)) {
-                Some((_, Some(anchor))) => anchor.position,
-                Some((_, None)) => cache.position(),
-                None => 0,
-            };
+            let cached = turn
+                .and_then(|t| t.probe(cache, input, key))
+                .map_or(0, |(_, position)| position);
             let rank = (cached, turn.is_none());
             if best.is_none_or(|(_, score)| rank > score) {
                 best = Some((slot, rank));
@@ -158,8 +156,8 @@ impl Cohort {
         );
         let key = Key { vision, ..Key::new(cache, options) };
         let state = &mut self.slots[slot];
-        let previous = state.revoke();
-        let memory = match &previous {
+        let mut previous = state.revoke();
+        let memory = match &mut previous {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
         };

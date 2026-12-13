@@ -354,6 +354,12 @@ impl Flash1017 {
             Intent::Prompt { remaining },
             self.max_rows,
         )?;
+        let capture = step == Step::Replay && remaining == 0 && images.is_empty();
+        self.cache.prepare_cut(
+            self.ctx.device(),
+            tokens.len(),
+            self.served.as_ref().filter(|_| capture).map(|s| s.split),
+        )?;
         tracing::debug!(
             start = self.cache.position(),
             rows = tokens.len(),

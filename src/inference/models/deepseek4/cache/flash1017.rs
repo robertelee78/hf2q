@@ -104,6 +104,7 @@ pub struct Snapshot {
     overwrite: Vec<u8>,
     progress: Progress,
     position: usize,
+    cut: Option<storage::cut::Cut>,
 }
 
 fn hash_config(config: &Deepseek4Config) -> Result<&EngramHashConfig> {
@@ -273,6 +274,7 @@ impl Cache {
             overwrite,
             position,
             progress: self.progress,
+            cut: None,
         })
     }
 

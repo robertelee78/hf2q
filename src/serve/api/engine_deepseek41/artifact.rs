@@ -74,6 +74,16 @@ impl Prepared {
     pub(crate) fn plan_companions(&self, plan: &mut super::ResourcePlan) -> Result<()> {
         if let Some(vision) = &self.vision {
             vision.plan(plan)?;
+        if self.execution == Execution::Served {
+            use crate::inference::models::deepseek4::cache::flash1017::storage::cut;
+            let kv = plan.shared_kv.as_ref().context("missing served target cache plan")?;
+            let bytes = cut::scratch_per_slot(kv.window_bytes, kv.compressor_state_bytes);
+            let scratch = plan.prefill_scratch_bytes.as_mut().context("missing served scratch plan")?;
+            *scratch = bytes
+                .checked_mul(u64::from(plan.envelope.slots))
+                .and_then(|delta| scratch.checked_add(delta))
+                .context("Flash-1017 encoder recovery scratch overflow")?;
+        }
         }
         plan.resident_body_bytes = plan
             .resident_body_bytes

@@ -131,6 +131,25 @@ impl Encode<'_, '_> {
         };
         let (qr, q) = self.query(layer, x, phases)?;
         let window = self.window(layer, x, phases)?;
+        if let Some(cut) = buffers.cut {
+            // Preserve the encoder keys just outside the final ring.
+            let count = cut.windows.shape()[1];
+            let offset = ((self.rows - WINDOW - count) * DIM * 2) as u64;
+            let older = window.slice_view(offset, count * DIM);
+            self.session.barrier_between(&[&older], &[&cut.windows]);
+            dispatch_kv_cache_copy(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device.metal_device(),
+                &older,
+                &cut.windows,
+                (count * layer) as u32,
+                DIM as u32,
+                count as u32,
+                (cut.windows.element_count() / DIM) as u32,
+                false,
+            )?;
+        }
         self.shared_attention(layer, x, &qr, arena, buffers)?;
         let top_k = if compressed {
             arena.top_k(layer)?
