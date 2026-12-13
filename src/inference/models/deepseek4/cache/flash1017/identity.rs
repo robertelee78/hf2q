@@ -74,7 +74,13 @@ impl CacheIdentity {
     /// to encoding or to graph semantics not represented by a field below.
     pub fn fingerprint(&self, config: &Deepseek4Config) -> Result<[u8; 32]> {
         let mut hash = Sha256::new();
-        hash.update(b"hf2q\0deepseek41\0flash1017\0cache-identity\0v1\0");
+        // Prior served images contain width-dependent verification and draft
+        // rows. Full-forward arithmetic and its persisted images are unchanged.
+        if self.is_approximate() {
+            hash.update(b"hf2q\0deepseek41\0flash1017\0cache-identity\0v2\0");
+        } else {
+            hash.update(b"hf2q\0deepseek41\0flash1017\0cache-identity\0v1\0");
+        }
         hash.update(self.model_sha256);
         hash.update(self.engram_sha256);
         hash.update([

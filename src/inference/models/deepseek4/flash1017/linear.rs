@@ -288,9 +288,7 @@ impl Encode<'_, '_> {
             && fp8_input
             && round_output;
         let decode = match self.weights {
-            GraphWeights::Target(weights) if short && matches!(n, 32768 | 5120) => {
-                weights.decode_weights(name)
-            }
+            GraphWeights::Target(weights) if short => weights.decode_weights(name),
             _ => None,
         };
         // Engram follows the quantized source linear even at decode width.
@@ -301,7 +299,10 @@ impl Encode<'_, '_> {
         // Retained verification rows 6..=11 still use the vector fold.
         let vector = mxfp8
             && ((!target && n == 512 && rows < 12)
-                || ((!target || shared || engram) && rows <= 5));
+                || ((!target || shared) && rows <= 5)
+                // Main Engram and retained draft FC need the same reduction
+                // as one-row decode through the largest verification block.
+                || ((engram || (!target && k == 15360)) && rows <= 6));
         let wide = mxfp8 && rows >= 6 && !short && !vector && n % 32 == 0 && k % 16 == 0;
         // Compressor spans retain their own split-K schedule even inside
         // a longer prefill. Only the gated pair consumes unrounded products.

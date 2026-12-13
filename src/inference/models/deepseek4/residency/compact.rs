@@ -21,48 +21,103 @@ impl Deepseek4Weights {
                 "engram_kv",
             ] {
                 let name = format!("{prefix}.{suffix}.weight");
-                if matches!(suffix, "attn_q_b" | "attn_output_b")
-                    && self.compact_decode(&mut registry, &name)?
+                if matches!(
+                    suffix,
+                    "attn_q_a" | "attn_kv" | "attn_q_b" | "attn_output_b"
+                ) && self.compact_decode(&mut registry, [name.as_str()])?
                 {
                     decode_count += 1;
                 } else {
                     self.compact_group(&[name])?;
                 }
             }
+            let name = format!("{prefix}.attn_output_a.weight");
+            if self.compact_grouped(&mut registry, &name)? {
+                decode_count += 1;
+            }
             // The fused expert dispatch uses one shared-weight specialization.
             let group = ["gate", "up", "down"].map(|op| format!("{prefix}.ffn_{op}_shexp.weight"));
-            self.compact_group(&group)?;
+            if self.compact_decode(&mut registry, group.each_ref().map(String::as_str))? {
+                decode_count += group.len();
+            } else {
+                self.compact_group(&group)?;
+            }
         }
         tracing::info!(
             decode_count,
-            candidates = layers * 2,
+            candidates = layers * 8,
             "V4.1 exact MXFP8 decode matrices"
         );
         Ok(())
     }
 
-    fn compact_decode(
+    fn compact_grouped(
         &mut self,
         registry: &mut KernelRegistry,
         name: &str,
     ) -> Result<bool, WeightResidencyError> {
-        let Some(t) = self.tensors.get(name) else {
+        let Some(t) = self.tensors.get_mut(name) else {
             return Ok(false);
         };
-        if t.ggml_type != GgmlType::F32
-            || !matches!(t.buffer.shape(), [32768, 1280] | [5120, 8192])
+        if t.decode.is_some() {
+            return Ok(true);
+        }
+        // Only F32 files paid for both planes. The loader already rounded
+        // this projection to BF16, so compare against those exact values.
+        if t.encoded_type != GgmlType::F32
+            || t.ggml_type != GgmlType::BF16
+            || !matches!(t.buffer.shape(), [8192, 4096] | [8, 1024, 4096])
         {
             return Ok(false);
         }
-        let pair = DeepSeek41DecodeWeights::try_pack(registry, &self._device, &t.buffer)
+        let packed = DeepSeek41DecodeWeights::try_pack_grouped(registry, &self._device, &t.buffer)
             .map_err(|source| WeightResidencyError::Load {
                 name: name.to_owned(),
                 source,
             })?;
-        let Some((wide, decode)) = pair else {
+        let Some(decode) = packed else {
             return Ok(false);
         };
-        self.install_compact(name, wide, Some(decode));
+        self.resident_bytes += decode.byte_len() as u64;
+        self.anonymous_bytes += decode.byte_len() as u64;
+        t.decode = Some(decode);
+        Ok(true)
+    }
+
+    // Publish none of the companions until all the shared matrices pass.
+    // The fused kernel takes a single storage format for the whole triplet.
+    fn compact_decode<const N: usize>(
+        &mut self,
+        registry: &mut KernelRegistry,
+        names: [&str; N],
+    ) -> Result<bool, WeightResidencyError> {
+        let mut pending = [const { None }; N];
+        for (name, slot) in names.into_iter().zip(&mut pending) {
+            let Some(t) = self.tensors.get(name) else {
+                return Ok(false);
+            };
+            if t.ggml_type != GgmlType::F32
+                || !matches!(
+                    t.buffer.shape(),
+                    [32768, 1280] | [5120, 8192 | 2304] | [1280 | 512 | 2304, 5120]
+                )
+            {
+                return Ok(false);
+            }
+            *slot = DeepSeek41DecodeWeights::try_pack(registry, &self._device, &t.buffer).map_err(
+                |source| WeightResidencyError::Load {
+                    name: name.to_owned(),
+                    source,
+                },
+            )?;
+            if slot.is_none() {
+                return Ok(false);
+            }
+        }
+        for (name, pair) in names.into_iter().zip(pending) {
+            let (wide, decode) = pair.expect("validated decode group");
+            self.install_compact(name, wide, Some(decode));
+        }
         Ok(true)
     }
 
@@ -163,6 +218,7 @@ mod tests {
                 name.clone(),
                 ResidentTensor {
                     role: TensorRole::RawMatrix,
+                    encoded_type: GgmlType::F32,
                     ggml_type: GgmlType::F32,
                     projection_type: GgmlType::F32,
                     shape: vec![1, 4],
@@ -190,5 +246,65 @@ mod tests {
         assert_eq!(w.buffer.as_slice::<u16>().unwrap(), &[0, 0x8000, 1, 0xbfc0]);
         assert_eq!(weights.resident_bytes(), 24);
         assert_eq!(weights.anonymous_bytes(), 24);
+    }
+
+    #[test]
+    fn one_inexact_matrix_rejects_all_shared_decode_companions() {
+        let device = MlxDevice::new().unwrap();
+        let mut registry = KernelRegistry::new();
+        let mut weights = Deepseek4Weights {
+            tensors: HashMap::new(),
+            resident_bytes: 0,
+            file_backed_bytes: 0,
+            anonymous_bytes: 0,
+            mapped_segment_count: 0,
+            matvec: MatvecKernels::Stock,
+            _device: device.clone(),
+        };
+        let names = ["gate", "up", "down"];
+        let bytes = 5120 * 2304 * 4;
+        for name in names {
+            let shape = if name == "down" {
+                vec![5120, 2304]
+            } else {
+                vec![2304, 5120]
+            };
+            let mut buffer = device
+                .alloc_buffer(bytes, DType::F32, shape.clone())
+                .unwrap();
+            let data = buffer.as_mut_slice::<f32>().unwrap();
+            data.fill(1.0);
+            // BF16-exact, but outside the E4M3 range of its block of ones.
+            if name == "down" {
+                data[1] = 2f32.powi(-22);
+            }
+            weights.tensors.insert(
+                name.into(),
+                ResidentTensor {
+                    role: TensorRole::RawMatrix,
+                    encoded_type: GgmlType::F32,
+                    ggml_type: GgmlType::F32,
+                    projection_type: GgmlType::F32,
+                    shape,
+                    buffer,
+                    decode: None,
+                },
+            );
+            weights.resident_bytes += bytes as u64;
+            weights.anonymous_bytes += bytes as u64;
+        }
+        assert!(!weights.compact_decode(&mut registry, names).unwrap());
+        assert_eq!(weights.resident_bytes(), 3 * bytes as u64);
+        for name in names {
+            assert!(weights.decode_weights(name).is_none());
+            assert_eq!(weights.raw_matrix(name).unwrap().dtype(), DType::F32);
+        }
+        weights.compact_group(&names.map(String::from)).unwrap();
+        assert_eq!(weights.anonymous_bytes(), 3 * bytes as u64 / 2);
+        let down = weights.raw_matrix("down").unwrap();
+        assert_eq!(
+            down.as_slice::<u16>().unwrap()[1],
+            (2f32.powi(-22).to_bits() >> 16) as u16
+        );
     }
 }

@@ -16,6 +16,7 @@ use crate::quantize::ggml_quants::GgmlType;
 
 mod cut;
 mod converted;
+mod parity;
 mod steering;
 
 fn official_tokenizer() -> Result<V41PromptTokenizer> {

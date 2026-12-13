@@ -1,0 +1,93 @@
+//! Verification must see the single-token target distribution for every
+//! proposal, including proposals that will be discarded. A retained prefix
+//! must also leave the same cache (including DSpark) as sequential decode.
+use super::*;
+use crate::core::split_artifact::{resolve_split_bundle, SplitCompanionRole};
+use sha2::Sha256;
+
+fn digest(model: &mut Flash1017) -> Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    model.cache().write_image(&mut h)?;
+    Ok(h.finalize().into())
+}
+
+#[test]
+#[ignore = "requires trained bundle and reserved Metal host"]
+fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
+    let path = std::env::var_os("MODEL").context("set MODEL")?;
+    let bundle = resolve_split_bundle(Path::new(&path))?.context("missing Flash-1017")?;
+    let meta = bundle.manifest();
+    let side = meta
+        .companions
+        .iter()
+        .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
+        .context("missing DSpark")?;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let companion = GgufFile::open(&bundle.generation_dir().join(&side.file.name))?;
+    let (mut session, draft) = PrefixSession::load(
+        GgufFile::open(bundle.first_shard_path())?,
+        GpuContext::new()?,
+        2048,
+        1024,
+        Execution::Served,
+        &meta.text.identity_sha256,
+        None,
+        Some((&companion, &side.file.sha256)),
+    )?;
+    let draft = draft.context("missing bound draft")?;
+    let opts = EncodeOptions::new(ThinkingMode::Chat);
+    let prefill = |s: &mut PrefixSession, ids: &[u32]| {
+        s.prefill_with(ids, &opts, None, None, |model, chunk, left, scratch| {
+            model.prompt_chunk(chunk, &[], left, Some(&draft), scratch)
+        })
+    };
+
+    // Cross a window wrap and a compression boundary inside the block.
+    let mut prompt = vec![0, 128799];
+    prompt.extend(
+        [3476, 477, 277, 5801, 734, 26084]
+            .into_iter()
+            .cycle()
+            .take(509),
+    );
+    prefill(&mut session, &prompt)?;
+    let m = &mut session.model;
+    let start = m.cache().snapshot()?;
+    let proposals = [989, 20811, 28, 73615, 20255, 14];
+    let mut serial = Vec::new();
+    for id in proposals {
+        let (y, taps, _) = m.verify_block(&[id])?;
+        draft.capture(m, &taps, 0..1)?;
+        let logits = y.as_logical_slice::<f32>()?;
+        assert!(logits.iter().all(|v| v.is_finite()));
+        serial.push((logits.to_vec(), digest(m)?));
+    }
+    let vocab = serial[0].0.len();
+    for width in 2..=proposals.len() {
+        for keep in 1..=width {
+            m.cache().restore(&start)?;
+            let (y, taps, pools) = m.verify_block(&proposals[..width])?;
+            let logits = y.as_logical_slice::<f32>()?;
+            assert_eq!(logits.len(), width * vocab);
+            for (i, row) in logits.chunks_exact(vocab).enumerate() {
+                let expected = &serial[i].0;
+                if let Some(col) = row
+                    .iter()
+                    .zip(expected)
+                    .position(|(x, y)| x.to_bits() != y.to_bits())
+                {
+                    panic!(
+                        "width {width} row {i} col {col}: {} != {}",
+                        row[col], expected[col]
+                    );
+                }
+            }
+            if keep < width {
+                m.cache().retain_verified(&start, keep, pools)?;
+            }
+            draft.capture(m, &taps, 0..keep)?;
+            assert_eq!(digest(m)?, serial[keep - 1].1, "width {width} keep {keep}");
+        }
+    }
+    Ok(())
+}

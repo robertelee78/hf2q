@@ -444,29 +444,36 @@ impl Encode<'_, '_> {
         let rank = self.cfg.o_lora_rank as usize;
         let width = HEADS * DIM / groups;
         let rows = self.rows;
-        let weights = self
-            .weights
-            .raw_matrix(&format!("blk.{layer}.attn_output_a.weight"))?;
-        if self.served.is_some()
-            && matches!(self.weights, GraphWeights::Target(_))
-            && self.floor.is_none()
-            && rows <= 6
-        {
+        let name = format!("blk.{layer}.attn_output_a.weight");
+        let weights = self.weights.raw_matrix(&name)?;
+        let short = self.served.is_some() && self.floor.is_none() && rows <= 6;
+        if let (true, GraphWeights::Target(target)) = (short, &self.weights) {
             let out = alloc(
                 self.device,
                 DType::F32,
                 vec![rows, groups * rank],
                 "served head projection",
             )?;
-            self.session.barrier_between(&[input, weights], &[&out]);
-            mlx_native::ops::deepseek41_served_projection::dispatch_deepseek41_served_projection(
-                self.session.encoder_mut(),
-                self.registry,
-                self.device,
-                input,
-                weights,
-                &out,
-            )?;
+            if let Some(decode) = target.decode_weights(&name) {
+                self.session.barrier_between(&[input], &[&out]);
+                decode.dispatch(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    &out,
+                )?;
+            } else {
+                self.session.barrier_between(&[input, weights], &[&out]);
+                mlx_native::ops::deepseek41_served_projection::dispatch_deepseek41_served_projection(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    weights,
+                    &out,
+                )?;
+            }
             return Ok(out);
         }
         // Grouped output A runs per attention span, before joining for B.
