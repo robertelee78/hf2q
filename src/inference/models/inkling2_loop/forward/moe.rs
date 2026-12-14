@@ -61,6 +61,9 @@ pub(super) fn apply(
         *dst = bf16::from_f32(v);
     }
     scratch.status.as_mut_slice::<u32>()?[0] = 0;
+    if let Some(m) = w.packed.iter().find(|m| m.spec.suffix() == profile::DOWN) {
+        return m.down(o.device, &mut o.registry, layer, workspace, input, &scratch.status);
+    }
     let mut command = o.device.command_encoder()?;
     let output = workspace.encode(
         &mut command,
@@ -108,6 +111,12 @@ pub(super) fn apply(
         trace.record("moe/down", &floats(&workspace.down)?);
         trace.record("moe/accumulated", workspace.accumulated.as_logical_slice()?);
     }
+    if !layer.is_nv() {
+        if let Some(calibration) = &mut trace.calibration {
+            packed::capture_down(o.device, &mut o.registry, layer, workspace, &scratch.status,
+                w.physical(), calibration, trace.first)?;
+        }
+    }
     Ok(result)
 }
 
@@ -116,7 +125,7 @@ fn peak(x: &[f32]) -> f32 {
 }
 
 // E4M3FN: subnormals are multiples of 2^-9; normal exponent bias is 7.
-fn e4(code: u8) -> f32 {
+pub(super) fn e4(code: u8) -> f32 {
     let m = code & 127;
     let x = if m < 8 {
         f32::from(m) / 512.0
@@ -193,7 +202,7 @@ fn trial(x: &[f32], scale: u8, decoder: f32, outer: f32) -> Trial {
     }
 }
 
-fn mx_scale(code: u8) -> f32 {
+pub(super) fn mx_scale(code: u8) -> f32 {
     f32::from_bits(if code == 0 {
         1 << 22
     } else {

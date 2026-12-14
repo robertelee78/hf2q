@@ -7,6 +7,7 @@ pub(super) struct Weights {
     physical: Option<usize>,
     pub(super) dense: HashMap<String, MlxBuffer>,
     pub(super) expert: Option<experts::Layer>,
+    pub(super) packed: Vec<packed::Matrix>,
 }
 
 impl Weights {
@@ -34,6 +35,13 @@ impl Weights {
         width: usize,
         expert: Option<experts::Layer>,
     ) -> Result<Self> {
+        Self::read_body(d, file, physical, width, expert, Vec::new())
+    }
+
+    fn read_body(
+        d: &MlxDevice, file: &GgufFile, physical: Option<usize>, width: usize,
+        expert: Option<experts::Layer>, packed: Vec<packed::Matrix>,
+    ) -> Result<Self> {
         let mut dense = HashMap::new();
         let prefix = physical.map(|p| format!("blk.{p}."));
         for name in file.tensor_names() {
@@ -45,6 +53,9 @@ impl Weights {
                 None if name.starts_with("blk.") => continue,
                 None => name,
             };
+            if packed.iter().any(|m| m.spec.suffix() == suffix) {
+                continue;
+            }
             // The packed bank owns both routing tensors, not just the expert matrices.
             if expert.is_some()
                 && ["ffn_gate_inp.", "ffn_gate_up_exps.", "ffn_down_exps."]
@@ -95,6 +106,7 @@ impl Weights {
             physical,
             dense,
             expert,
+            packed,
         })
     }
 }
@@ -102,6 +114,12 @@ impl Weights {
 pub(super) fn physical_weights(
     d: &MlxDevice,
     set: &VerifiedSet,
+) -> Result<(Weights, Vec<Weights>)> {
+    place(d, set, None)
+}
+
+pub(super) fn place(
+    d: &MlxDevice, set: &VerifiedSet, overlay: Option<&profile::Overlay>,
 ) -> Result<(Weights, Vec<Weights>)> {
     let mut shared = Weights::read(d, &set.text, None, WIDTH, None)?;
     let q = shared
@@ -114,8 +132,19 @@ pub(super) fn physical_weights(
         .context("missing KV queries")?;
     let mut layers = Vec::with_capacity(24);
     for p in 0..24 {
-        let bank = experts::Layer::load(d, &set.text, p, experts::Layer::bytes(p)?)?;
-        let mut layer = Weights::read(d, &set.text, Some(p), WIDTH, Some(bank))?;
+        let packed = if let Some(overlay) = overlay {
+            overlay.profile.plan().filter(|m| m.physical == p)
+                .map(|m| packed::Matrix::load(d, &overlay.file, m))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let bank = if packed.iter().any(|m| m.spec.suffix() == profile::DOWN) {
+            experts::Layer::place(d, &set.text, p, true)?
+        } else {
+            experts::Layer::load(d, &set.text, p, experts::Layer::bytes(p)?)?
+        };
+        let mut layer = Weights::read_body(d, &set.text, Some(p), WIDTH, Some(bank), packed)?;
         if (6..18).contains(&p) {
             let mut query = alloc(d, DType::F32, &[4, WIDTH])?;
             let dest = query.as_mut_slice::<f32>()?;
@@ -130,5 +159,8 @@ pub(super) fn physical_weights(
         layers.push(layer);
     }
     set.validate()?;
+    if let Some(overlay) = overlay {
+        overlay.validate()?;
+    }
     Ok((shared, layers))
 }
