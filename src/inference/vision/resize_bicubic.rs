@@ -17,7 +17,7 @@ struct Coefficients {
     weights: Vec<Vec<i32>>,
 }
 
-fn cubic_filter(mut x: f64) -> f64 {
+pub(super) fn cubic_filter(mut x: f64) -> f64 {
     x = x.abs();
     if x < 1.0 {
         return (1.5 * x - 2.5) * x * x + 1.0;

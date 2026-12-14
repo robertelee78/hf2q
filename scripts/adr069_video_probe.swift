@@ -11,6 +11,10 @@ struct Observation: Encodable {
     var decodedPTS: [Int64] = []
     var decodedDurations: [Int64?] = []
     var rgb: [[UInt8]] = []
+    #if ADR069_V1
+    // Full, stride-free fixture inputs for the independent processor replay.
+    var decodedRGB: [Data] = []
+    #endif
 }
 
 enum Refusal: String, Error {
@@ -24,7 +28,7 @@ func ticks(_ time: CMTime) throws -> Int64 {
     return value.value
 }
 
-func centerRGB(_ sample: CMSampleBuffer) throws -> [UInt8] {
+func centerRGB(_ sample: CMSampleBuffer, report: inout Observation) throws -> [UInt8] {
     guard let image = sample.imageBuffer,
           CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
           CVPixelBufferGetWidth(image) == 64, CVPixelBufferGetHeight(image) == 64,
@@ -33,6 +37,19 @@ func centerRGB(_ sample: CMSampleBuffer) throws -> [UInt8] {
     }
     defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
     guard let base = CVPixelBufferGetBaseAddress(image) else { throw Refusal.pixels }
+    #if ADR069_V1
+    var rgb = Data(capacity: 64 * 64 * 3)
+    for y in 0..<64 {
+        let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(image))
+            .assumingMemoryBound(to: UInt8.self)
+        for x in 0..<64 {
+            rgb.append(row[4*x+2])
+            rgb.append(row[4*x+1])
+            rgb.append(row[4*x])
+        }
+    }
+    report.decodedRGB.append(rgb)
+    #endif
     let pixel = base.advanced(by: 32 * CVPixelBufferGetBytesPerRow(image) + 32 * 4)
         .assumingMemoryBound(to: UInt8.self)
     return [pixel[2], pixel[1], pixel[0]]
@@ -91,7 +108,8 @@ func inspect(_ url: URL, cancelAt: String, report: inout Observation) async thro
                 report.decodedDurations.append(duration)
                 guard report.pts.indices.contains(index), pts == report.pts[index],
                       duration == nil || duration == report.durations[index] else { throw Refusal.timing }
-                report.rgb.append(try centerRGB(sample))
+                let center = try centerRGB(sample, report: &report)
+                report.rgb.append(center)
                 if index == 1 && cancelAt == "during" {
                     reader.cancelReading()
                     guard reader.status == .cancelled else { throw Refusal.read }
