@@ -62,8 +62,24 @@ class Gates(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ineligible'):
                 timing(baseline, campaign(), 4, COUNT)
 
+    def test_real_panel_norms_follow_control_not_tiny_fixtures(self):
+        control = dict(rows=4096, top1_changes=40, mean_kl=0.002, max_kl=0.04,
+                       relative_l2=0.04, relative_peak=0.08, panel_sha256='a'*64)
+        self.assertEqual(compare_panel(control, control, 'bf16_vs_f32'), [])
+        for key in ('relative_l2', 'relative_peak'):
+            drift = control[key]
+            for mode, factor in [('bf16_vs_f32', 1), ('Q8_0', 2), ('Q4_K_M', 4)]:
+                limit = min(PLAN['numerical']['real_panel']['caps'][key], drift * factor)
+                self.assertEqual(compare_panel(control, dict(control, **{key: limit}), mode), [])
+                self.assertEqual(compare_panel(control, dict(control, **{key: limit + 1e-8}), mode), [key])
+            self.assertEqual(compare_panel(dict(control, **{key: 0}), control, 'Q4_K_M'), [key])
+            for value in (float('nan'), -0.01, 1):
+                with self.assertRaisesRegex(ValueError, 'unqualified'):
+                    compare_panel(dict(control, **{key: value}), control, 'bf16_vs_f32')
+
     def test_real_panel_drift_not_tiny_absolute_kl(self):
-        control = dict(rows=4096, top1_changes=40, mean_kl=0.002, max_kl=0.04, panel_sha256='a'*64)
+        control = dict(rows=4096, top1_changes=40, mean_kl=0.002, max_kl=0.04,
+                       relative_l2=0.01, relative_peak=0.02, panel_sha256='a'*64)
         candidate = dict(control, top1_changes=80, mean_kl=0.004, max_kl=0.08,
                          relative_l2=0.01, relative_peak=0.02)
         self.assertEqual(compare_panel(control, candidate, 'Q8_0'), [])

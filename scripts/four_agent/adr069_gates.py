@@ -51,7 +51,7 @@ def panel_limits(control, mode, policy):
     panel = policy['real_panel']
     if numerical(control, panel['caps']) or control['rows'] < panel['min_rows']:
         raise ValueError('unqualified reference panel')
-    limits = policy['limits'][mode].copy()
+    limits = {}
     for metric, maximum in panel['caps'].items():
         value = (control['top1_changes'] / control['rows'] if metric == 'top1_fraction'
                  else control[metric])
