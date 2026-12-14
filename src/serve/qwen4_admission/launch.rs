@@ -205,6 +205,9 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         requested_context: operator_settings::requested_context(args.ctx.or(Some(8192)), None)
             .map_err(anyhow::Error::msg)?,
         engine_mode: EngineMode::SerialFifo,
+        // One-shot generation owns no spill store or cross-request registry.
+        slot_spill_budget_bytes: Some(0),
+        lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
         ..Default::default()
     };
     validate_options(&config)?;

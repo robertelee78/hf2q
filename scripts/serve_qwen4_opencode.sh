@@ -23,6 +23,7 @@ case "$ple" in cpu|gpu|ssd-prefetch) ;; *) fail 'QWEN4_PLE must be cpu, gpu or s
 [[ -f $bin && -x $bin ]] || fail "no executable HF2Q_BIN at $bin"
 args=(serve --model "$MODEL" --host "${HOST:-127.0.0.1}" --port "$port" --ctx "$ctx"
       --scheduler fifo-serial --max-slots 1 --overflow-policy reject
+      --slot-spill-budget 0 --lcp-resume-budget 16MiB
       --experimental-qwen4-ple "$ple" --operator-ui plain)
 while (( $# )); do
     case $1 in

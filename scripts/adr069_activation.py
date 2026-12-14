@@ -198,7 +198,7 @@ def main():
          descriptor_sha256=sha(args.descriptor), launcher_sha256=sha(LAUNCH), proof_sha256=sha(Path(__file__)))
     if args.mode in ("static", "hub", "generate"):
         if args.mode == "static":
-            cmd = [LAUNCH, "--preflight"]
+            cmd = [LAUNCH, "--preflight", "--kv-cache-budget", "0"]
         elif args.mode == "hub":
             # Resolve the pinned repository operand to an existing C2 publication.
             # Offline plus preflight independently forbid the materialization path.
@@ -206,6 +206,7 @@ def main():
                    "--output", args.descriptor.absolute(), "--host", "127.0.0.1", "--port", str(args.port),
                    "--experimental-qwen4-ple", "ssd-prefetch", "--experimental-qwen4-preflight",
                    "--scheduler", "fifo-serial", "--max-slots", "1", "--ctx", str(args.ctx),
+                   "--slot-spill-budget", "0", "--lcp-resume-budget", "16MiB", "--kv-cache-budget", "0",
                    "--overflow-policy", "reject"]
         else:
             cmd = [args.binary.absolute(), "generate", "--model", args.descriptor.absolute(), "--no-thinking",
