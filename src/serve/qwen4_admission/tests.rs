@@ -377,11 +377,17 @@ fn verified_consumers_agree_before_mapping_and_rollback() -> Result<()> {
         };
         let config = resolve(&info.planning, None, info.lcp_resume_budget.as_deref())?;
         assert_eq!(super::super::cmd_info(info, None, false).is_ok(), fits);
-        let cli::Command::Serve(serve) = args("serve", &path, kv) else {
+        let cli::Command::Serve(mut serve) = args("serve", &path, kv) else {
             unreachable!()
         };
+        serve.experimental_qwen4_preflight = true;
         let error = super::super::cmd_serve(serve, cli::LogFormat::Text, None, None).unwrap_err();
-        assert!(error.to_string().contains("fifo-serial"), "{error}");
+        let expected = if fits {
+            "official paired BF16"
+        } else {
+            "aggregate KV"
+        };
+        assert!(error.to_string().contains(expected), "{error:#}");
         assert_eq!(ledger.total(), 0);
         let report = swap(&path, &config, u64::MAX, !fits)?;
         assert_eq!(report.admitted, fits);
@@ -414,7 +420,11 @@ fn official_hot_swap_receipt() -> Result<()> {
         println!("{receipt}");
         assert_eq!(receipt.admitted, fits, "{receipt}");
         if !fits {
-            assert!(receipt.refusal.as_deref().unwrap().contains("KV cache budget"));
+            assert!(receipt
+                .refusal
+                .as_deref()
+                .unwrap()
+                .contains("KV cache budget"));
         }
         let terms = &receipt.decision.as_ref().context("missing B1 terms")?.bytes;
         assert_eq!(terms.per_slot.full_kv, 11 * 2 * 2 * 256 * 2 * 8192);

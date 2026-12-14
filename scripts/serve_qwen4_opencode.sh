@@ -13,8 +13,12 @@ ctx=${CTX:-8192}
 ple=${QWEN4_PLE:-ssd-prefetch}
 [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'PORT must be 1..65535'
 [[ $ctx =~ ^[1-9][0-9]{0,6}$ ]] && (( ctx <= 1048576 )) || fail 'CTX must be 1..1048576'
-[[ ${MAX_SLOTS:-1} == 1 ]] || fail 'MAX_SLOTS must be 1 on the serial graph'
-[[ ${SCHEDULER:-fifo-serial} == fifo-serial ]] || fail 'SCHEDULER must be fifo-serial'
+slots=${MAX_SLOTS:-1}
+scheduler=${SCHEDULER:-fifo-serial}
+case "$scheduler:$slots" in
+    fifo-serial:1|inflight-batched:[1-4]) ;;
+    *) fail 'use fifo-serial with one slot or inflight-batched with 1..4 slots' ;;
+esac
 case "$ple" in cpu|gpu|ssd-prefetch) ;; *) fail 'QWEN4_PLE must be cpu, gpu or ssd-prefetch' ;; esac
 [[ -z ${MMPROJ:-} && -z ${GLP:-} && -z ${KV_GRAFT:-} && -z ${DWQ_OVERLAY:-} ]] ||
     fail 'MMPROJ, GLP, KV_GRAFT and DWQ_OVERLAY are not admitted'
@@ -22,7 +26,8 @@ case "$ple" in cpu|gpu|ssd-prefetch) ;; *) fail 'QWEN4_PLE must be cpu, gpu or s
     fail 'MODEL must be a readable regular .hf2q.json descriptor'
 [[ -f $bin && -x $bin ]] || fail "no executable HF2Q_BIN at $bin"
 args=(serve --model "$MODEL" --host "${HOST:-127.0.0.1}" --port "$port" --ctx "$ctx"
-      --scheduler fifo-serial --max-slots 1 --overflow-policy reject
+      --scheduler "$scheduler" --max-slots "$slots" --overflow-policy reject
+      --slot-spill-budget 0 --lcp-resume-budget 16MiB
       --experimental-qwen4-ple "$ple" --operator-ui plain)
 while (( $# )); do
     case $1 in

@@ -327,13 +327,13 @@ fn sampled_and_greedy_gcd_consume_real_rows() -> Result<()> {
     };
     let mut row = vec![0.; VOCAB as usize];
     for temperature in [0.0, 0.8] {
-        let mut req = prepare(
+        let req = prepare(
             &vocab,
             &cfg,
             json!({"temperature":temperature,"seed":73,"max_tokens":64}),
         )?;
         assert!(!req.thinking);
-        let mut decoder = Decode::new(&mut req, &vocab);
+        let mut decoder = Decode::new(req);
         let mut answer = String::new();
         let prefix = "Here is the technical breakdown.\n\nThe mechanism is ";
         while answer.len() < prefix.len() {
@@ -349,7 +349,7 @@ fn sampled_and_greedy_gcd_consume_real_rows() -> Result<()> {
             ] {
                 row[id as usize] = 100.;
             }
-            let (_, finish) = decoder.step(&mut row, |e| {
+            let (_, finish) = decoder.step(&vocab, &mut row, |e| {
                 let GenerationEvent::Delta {
                     kind: DeltaKind::Content,
                     text,
@@ -374,12 +374,12 @@ fn tool_tokens_mask_early_close_and_preserve_parallel_results() -> Result<()> {
     let vocab = Vocabulary::new(original()?)?;
     let mut row = vec![f32::NEG_INFINITY; VOCAB as usize];
     for choice in ["auto", "required"] {
-        let mut req = prepare(
+        let req = prepare(
             &vocab,
             &ServerConfig::default(),
             json!({"tools":definitions(),"tool_choice":choice,"temperature":0,"thinking_token_budget":1,"parallel_tool_calls":true}),
         )?;
-        let mut decoder = Decode::new(&mut req, &vocab);
+        let mut decoder = Decode::new(req);
         let mut events = Vec::new();
         let mut ids = vec![raw(&vocab, b'R'), END_THINK];
         let code = "  if x < 10 {\n    foo();\n  }\n";
@@ -404,7 +404,7 @@ fn tool_tokens_mask_early_close_and_preserve_parallel_results() -> Result<()> {
             if id == CALL && i > 2 {
                 row[CALL as usize] = 100.;
             }
-            let (selected, finish) = decoder.step(&mut row, |e| {
+            let (selected, finish) = decoder.step(&vocab, &mut row, |e| {
                 events.push(e);
                 Ok(())
             })?;
@@ -500,5 +500,78 @@ async fn ordinary_http_rejects_bad_controls_and_cancels_queued_stream() -> Resul
     drop(response);
     tokio::time::timeout(std::time::Duration::from_secs(5), job.tx.closed()).await?;
     server.abort();
+    Ok(())
+}
+
+#[test]
+#[ignore = "exclusive B1 Metal worker; HF2Q_QWEN4_L2_OFFICIAL and HF2Q_QWEN4_SOURCE"]
+fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
+    use crate::inference::models::qwen4exp::ple;
+    use crate::serve::{
+        api::engine::EngineMode, multi_model::EngineConfig, operator_settings, qwen4_admission,
+        resident_memory,
+    };
+    let path = PathBuf::from(std::env::var("HF2Q_QWEN4_L2_OFFICIAL")?);
+    let config = EngineConfig {
+        experimental_qwen4_ple: Some(ple::Placement::SsdPrefetch),
+        engine_mode: EngineMode::SlotAware { max_slots: 4 },
+        requested_context: operator_settings::requested_context(Some(128), None)
+            .map_err(anyhow::Error::msg)?,
+        slot_spill_budget_bytes: Some(0),
+        kv_cache_budget_bytes: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(resident_memory::process().total(), 0);
+    let expected = hex::decode("3f4a5a6ee7c64b8981f673425568ad5ed9ee445d4901151b10d6e2ad8f21ace3")?
+        .try_into()
+        .unwrap();
+    let mut runtime = qwen4_admission::activate(&path, &config, expected, u64::MAX)?;
+    // Force a real cache-transaction failure after the joined native head.
+    // This is not a production fault switch and does not change any kernel.
+    runtime.pending = 0;
+    let peak = runtime.peak;
+    let vocab = Arc::new(Vocabulary::new(original()?)?);
+    let state = AppState::new(ServerConfig::default());
+    let shutdown = Arc::default();
+    let (jobs, receiver) = mpsc::channel(5);
+    let mut replies = Vec::new();
+    for i in 0..5 {
+        let (tx, rx) = mpsc::channel(2);
+        replies.push(rx);
+        let req = prepare(
+            &vocab,
+            &state.config,
+            json!({"reasoning_effort":"off","max_tokens":8}),
+        )?;
+        jobs.try_send(Job {
+            id: format!("failure-{i}"),
+            req,
+            vocab: vocab.clone(),
+            tx,
+            metrics: state.metrics.clone(),
+            start: Instant::now(),
+            timeout: 0,
+            namespace: [i; 32],
+            shutdown: Arc::clone(&shutdown),
+        })
+        .map_err(|_| anyhow::anyhow!("unexpected queue refusal"))?;
+    }
+    let (send, ready) = std::sync::mpsc::sync_channel(1);
+    let error = worker::run(runtime, receiver, send, shutdown).unwrap_err();
+    assert_eq!(ready.recv()?, peak);
+    assert!(error.to_string().contains("pending payload"), "{error:#}");
+    assert!(jobs.is_closed());
+    for mut reply in replies {
+        assert!(matches!(
+            reply.blocking_recv(),
+            Some(GenerationEvent::Error(_))
+        ));
+        assert!(reply.blocking_recv().is_none());
+    }
+    assert_eq!(resident_memory::process().total(), 0);
+    eprintln!(
+        "{}",
+        json!({"error":error.to_string(),"active":4,"queued":1,"terminals":5,"committed":0,"closed":true,"ledger_bytes":resident_memory::process().total()})
+    );
     Ok(())
 }

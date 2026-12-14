@@ -4,11 +4,13 @@
 //! never by a substring of a client-supplied model name.
 mod decode;
 mod request;
+mod schedule;
 mod server;
 mod slot;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod turn;
 mod vocabulary;
 mod worker;
 
@@ -113,6 +115,7 @@ pub(crate) fn register(
 }
 
 pub(crate) struct Job {
+    id: String,
     req: Request,
     vocab: Arc<Vocabulary>,
     tx: mpsc::Sender<GenerationEvent>,
@@ -121,87 +124,6 @@ pub(crate) struct Job {
     timeout: u64,
     namespace: [u8; 32],
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Job {
-    /// Called on the graph-owning blocking worker, not a Tokio executor.
-    /// Disconnect is lane-local. Other errors are reported both to the
-    /// request and to the owner, which decides worker-fatal recovery.
-    pub(crate) fn run(mut self, graph: &mut impl Graph) -> Result<()> {
-        let tx = &self.tx;
-        let expired = || self.timeout > 0 && self.start.elapsed().as_secs() >= self.timeout;
-        let cancelled = || tx.is_closed() || expired() || self.shutdown.load(Relaxed);
-        // Keep one place for Done/Error even if a burst of deltas fills the
-        // transport. A slow reader cannot stall the worker or lose its terminal.
-        let terminal = tx.try_reserve();
-        let mut began = false;
-        let result = (|| -> Result<GenerationEvent> {
-            ensure!(!cancelled(), "cancelled before Qwen4 prefill");
-            began = true;
-            let prompt_tokens = self.req.prompt.len();
-            let prefill_start = Instant::now();
-            let (cached, mut row) = graph.prefill(&self.req.prompt, &cancelled)?;
-            ensure!(cached <= prompt_tokens, "invalid cached Qwen4 prefix");
-            let decode_start = Instant::now();
-            let mut decoder = Decode::new(&mut self.req, &self.vocab);
-            let mut first = None;
-            loop {
-                ensure!(!cancelled(), "cancelled Qwen4 generation");
-                let (id, finish) = decoder.step(row, |event| {
-                    ensure!(!cancelled(), "cancelled Qwen4 output");
-                    first.get_or_insert_with(|| self.start.elapsed().as_secs_f64() * 1000.0);
-                    // Never strand the owner on a stalled transport. A slow
-                    // client has the same rollback semantics as disconnect.
-                    tx.try_send(event)
-                        .map_err(|_| anyhow::anyhow!("Qwen4 output backpressure"))
-                })?;
-                ensure!(!cancelled(), "cancelled Qwen4 generation");
-                if let Some(finish_reason) = finish {
-                    return Ok(GenerationEvent::Done {
-                        finish_reason,
-                        prompt_tokens,
-                        completion_tokens: decoder.generated.len(),
-                        stats: StreamStats {
-                            cached_prompt_tokens: Some(cached),
-                            reasoning_tokens: Some(decoder.reasoning),
-                            time_to_first_token_ms: first,
-                            prefill_time_secs: Some((decode_start - prefill_start).as_secs_f64()),
-                            decode_time_secs: Some(decode_start.elapsed().as_secs_f64()),
-                            total_time_secs: Some(self.start.elapsed().as_secs_f64()),
-                            ..Default::default()
-                        },
-                    });
-                }
-                row = graph.decode(id, &cancelled)?;
-            }
-        })();
-        // Disconnect or shutdown during the last native window rolls back.
-        let commit = result.is_ok() && terminal.is_ok() && !cancelled();
-        if began {
-            graph.finish(commit)?;
-        }
-        if tx.is_closed() {
-            if self.req.stream {
-                self.metrics.sse_cancellations.fetch_add(1, Relaxed);
-            }
-            return Ok(());
-        }
-        let terminal = terminal.map_err(|_| anyhow::anyhow!("Qwen4 terminal backpressure"))?;
-        match result {
-            Ok(done) if commit && !cancelled() => {
-                terminal.send(done);
-                Ok(())
-            }
-            other => {
-                terminal.send(GenerationEvent::Error("Qwen4 generation failed".into()));
-                if expired() {
-                    Ok(())
-                } else {
-                    other.map(|_| ())
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -269,6 +191,7 @@ async fn respond(
     let (tx, rx) = mpsc::channel(32 + 1);
     metrics.chat_completions_started.fetch_add(1, Relaxed);
     permit.send(Job {
+        id: id.clone(),
         req,
         vocab,
         tx,

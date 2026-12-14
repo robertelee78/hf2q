@@ -74,9 +74,8 @@ fn split_utf8_overlapping_stops_and_short_terminal_prefix() {
     assert_eq!(text.push(&[], &stops, true), (Some("EN".into()), false));
 }
 
-pub(super) struct Decode<'a> {
-    req: &'a mut Request,
-    vocab: &'a Vocabulary,
+pub(super) struct Decode {
+    pub req: Request,
     text: Text,
     call: Option<GrammarRuntime>,
     body: Vec<u8>,
@@ -87,11 +86,10 @@ pub(super) struct Decode<'a> {
     pub reasoning: usize,
 }
 
-impl<'a> Decode<'a> {
-    pub fn new(req: &'a mut Request, vocab: &'a Vocabulary) -> Self {
+impl Decode {
+    pub fn new(req: Request) -> Self {
         Self {
             req,
-            vocab,
             text: Text::default(),
             call: None,
             body: Vec::new(),
@@ -106,7 +104,7 @@ impl<'a> Decode<'a> {
     /// One target row. Mask the ID protocol as well as the byte grammar
     /// *before* either greedy selection or top-k/top-p sampling. A call's
     /// only legal EOG is END_CALL, never either conversation EOS.
-    fn select(&self, logits: &mut [f32]) -> Result<u32> {
+    fn select(&self, vocab: &Vocabulary, logits: &mut [f32]) -> Result<u32> {
         ensure!(
             logits.len() == VOCAB as usize,
             "Qwen4 logits width mismatch"
@@ -162,7 +160,7 @@ impl<'a> Decode<'a> {
         }
         let params = &self.req.sampling;
         if let Some((runtime, eog)) = constraint {
-            for &id in &self.vocab.nul {
+            for &id in &vocab.nul {
                 logits[id] = f32::NEG_INFINITY;
             }
             if params.temperature < SAMPLING_EPS {
@@ -171,7 +169,7 @@ impl<'a> Decode<'a> {
                     &self.generated,
                     params.repetition_penalty,
                     runtime,
-                    &self.vocab.bytes,
+                    &vocab.bytes,
                     eog,
                 );
                 ensure!(
@@ -180,7 +178,7 @@ impl<'a> Decode<'a> {
                 );
                 return Ok(id);
             }
-            mask::mask_invalid_tokens_with_eog(runtime, &self.vocab.bytes, eog, logits);
+            mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
         }
         ensure!(
             logits.iter().any(|v| v.is_finite()),
@@ -223,10 +221,11 @@ impl<'a> Decode<'a> {
     /// IDs only; a split multibyte code point still costs multiple tokens.
     pub fn step(
         &mut self,
+        vocab: &Vocabulary,
         logits: &mut [f32],
         mut emit: impl FnMut(GenerationEvent) -> Result<()>,
     ) -> Result<(u32, Option<&'static str>)> {
-        let id = self.select(logits)?;
+        let id = self.select(vocab, logits)?;
         if EOS.contains(&id) {
             if let Some(g) = &mut self.req.output {
                 ensure!(g.accept_eog(), "premature EOS");
@@ -277,7 +276,7 @@ impl<'a> Decode<'a> {
                 }
             }
             _ => {
-                let bytes = &self.vocab.bytes[id as usize];
+                let bytes = &vocab.bytes[id as usize];
                 if let Some(g) = self.call.as_mut() {
                     ensure!(g.accept_token(id, bytes), "invalid Qwen4 tool continuation");
                     self.body.extend_from_slice(bytes);

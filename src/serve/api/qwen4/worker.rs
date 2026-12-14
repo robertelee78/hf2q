@@ -31,6 +31,20 @@ struct Lane<'d> {
     fatal: bool,
 }
 
+pub(super) fn tokens(dst: &mut Vec<cache::Token>, start: usize, ids: &[u32]) {
+    dst.clear();
+    dst.extend(ids.iter().enumerate().map(|(i, &id)| {
+        let absolute = (start + i) as u32;
+        cache::Token {
+            id,
+            absolute,
+            rope: [absolute; 3],
+            segment: 0,
+            valid: true,
+        }
+    }));
+}
+
 impl<'d> Lane<'d> {
     fn load(device: &'d MlxDevice, runtime: &'d Runtime, shutdown: &'d AtomicBool) -> Result<Self> {
         let source = &runtime.source;
@@ -67,17 +81,7 @@ impl<'d> Lane<'d> {
         );
         let cache = self.slot.cache()?;
         let start = cache.progress().target.physical;
-        self.tokens.clear();
-        self.tokens.extend(ids.iter().enumerate().map(|(i, &id)| {
-            let absolute = (start + i) as u32;
-            cache::Token {
-                id,
-                absolute,
-                rope: [absolute; 3],
-                segment: 0,
-                valid: true,
-            }
-        }));
+        tokens(&mut self.tokens, start, ids);
         // A native failure can invalidate device state. Decoder/protocol
         // failures are lane-local and only invalidate the active transaction.
         self.fatal = true;
@@ -133,6 +137,19 @@ pub(super) fn run(
 ) -> Result<()> {
     let device = MlxDevice::new()?;
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
+    if runtime.slots > 1 {
+        let result = super::schedule::run(
+            &device,
+            &runtime,
+            &shutdown,
+            &mut lane.graph,
+            &mut lane.table,
+            jobs,
+            ready,
+        );
+        runtime.reservation.teardown_marker().begin();
+        return result;
+    }
     ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
     while let Some(job) = jobs.blocking_recv() {
         lane.namespace = job.namespace;
@@ -155,7 +172,7 @@ pub(in crate::serve) fn generate(
     body: &[u8],
 ) -> Result<()> {
     let vocab = Vocabulary::new(tokenizer)?;
-    let mut req = request::prepare(
+    let req = request::prepare(
         body,
         "qwen4exp",
         runtime.context,
@@ -167,10 +184,10 @@ pub(in crate::serve) fn generate(
     let shutdown = AtomicBool::new(false);
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
     let (_, mut row) = lane.prefill(&req.prompt, &|| false)?;
-    let mut decoder = Decode::new(&mut req, &vocab);
+    let mut decoder = Decode::new(req);
     let mut out = std::io::stdout().lock();
     loop {
-        let (id, finish) = decoder.step(row, |event| {
+        let (id, finish) = decoder.step(&vocab, row, |event| {
             if let GenerationEvent::Delta { kind, text } = event {
                 match kind {
                     super::DeltaKind::Content => {

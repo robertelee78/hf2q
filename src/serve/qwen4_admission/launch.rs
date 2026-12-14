@@ -113,10 +113,12 @@ pub(in crate::serve) fn serve(
         config.glp_alpha = args.glp_alpha;
         config.queue_capacity = args.queue_capacity;
         validate_options(&config)?;
-        ensure!(
-            matches!(config.engine_mode, EngineMode::SerialFifo),
-            "Qwen4 E3 requires --scheduler fifo-serial --max-slots 1"
-        );
+        if let EngineMode::SlotAware { max_slots } = config.engine_mode {
+            ensure!(
+                (1..=4).contains(&max_slots),
+                "Qwen4 requires --max-slots 1..=4"
+            );
+        }
         // Keep the actual bound socket through activation, not a check then
         // a second bind. Nothing is resolved or transferred on a port conflict.
         let listener = TcpListener::bind((server.host.as_str(), server.port))
@@ -205,6 +207,9 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         requested_context: operator_settings::requested_context(args.ctx.or(Some(8192)), None)
             .map_err(anyhow::Error::msg)?,
         engine_mode: EngineMode::SerialFifo,
+        // One-shot generation owns no spill store or cross-request registry.
+        slot_spill_budget_bytes: Some(0),
+        lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
         ..Default::default()
     };
     validate_options(&config)?;

@@ -51,8 +51,8 @@ fn swiglu(dtype: DType, gate: f32, up: f32) -> f32 {
     round(dtype, silu * up)
 }
 
-fn routed(
-    b: &Block<'_>,
+fn routed<S>(
+    b: &Block<'_, S>,
     x: &[f32],
     experts: &[i64],
     weights: &[f32],
@@ -100,7 +100,7 @@ fn routed(
     Ok(out)
 }
 
-pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
+pub(super) fn apply<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
     let shared = {
         let mut gate = b.linear("ffn_gate_shexp.weight", x)?;
         let up = b.linear("ffn_up_shexp.weight", x)?;
@@ -112,7 +112,7 @@ pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
     let logits = b.linear("ffn_gate_inp.weight", x)?;
     b.capture("router", &logits);
     let k = if b.h == 16 { 2 } else { 8 };
-    let (experts, weights) = route(b.dtype, logits, b.tokens.len(), k)?;
+    let (experts, weights) = route(b.dtype, logits, x.len() / b.h, k)?;
     b.capture("weights", &weights);
     b.integers("experts", &experts);
     let mut out = routed(b, x, &experts, &weights, k)?;

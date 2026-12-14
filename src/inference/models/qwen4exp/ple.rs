@@ -229,17 +229,7 @@ impl Reader<'_> {
         self.charge
     }
 
-    /// Run independent, settled layer work while an SSD gather is in flight.
-    /// Every return path (including a failed layer) joins that scoped reader.
-    pub fn gather<'a>(
-        &'a mut self,
-        cache: &Cache,
-        tokens: &'a [Token],
-        cancel: &'a AtomicBool,
-        layer: impl FnOnce() -> Result<()>,
-    ) -> Result<Batch<'a>> {
-        let start = Instant::now();
-        check(cancel)?;
+    fn select(&mut self, cache: &Cache, tokens: &[Token], offset: usize) -> Result<()> {
         let from = cache.progress().target;
         ensure!(
             self.source.identity == cache.plan().model_set(),
@@ -247,7 +237,7 @@ impl Reader<'_> {
         );
         ensure!(
             !tokens.is_empty()
-                && tokens.len() <= self.hashes.len()
+                && tokens.len() <= self.hashes.len() - offset
                 && tokens.len() <= cache.capacity() - from.physical,
             "Qwen4 PLE batch exceeds admitted window"
         );
@@ -262,8 +252,74 @@ impl Reader<'_> {
                 && plane.precision == Some(self.charge.envelope.precision),
             "Qwen4 PLE cache geometry or precision mismatch"
         );
-        let hashes = &mut self.hashes[..tokens.len()];
-        self.source.hash.select(from, tokens, hashes)?;
+        self.source.hash.select(
+            from,
+            tokens,
+            &mut self.hashes[offset..offset + tokens.len()],
+        )
+    }
+
+    /// One physical gather, with independent lookbacks and one pending
+    /// boundary per lane. No additional resident table or tail allocation.
+    pub(super) fn gather_lanes<'a>(
+        &'a mut self,
+        lanes: &[(&Cache, &'a [Token])],
+        stop: &'a AtomicBool,
+        layer: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<Batch<'a>>> {
+        let start = Instant::now();
+        check(stop)?;
+        ensure!(
+            !lanes.is_empty() && lanes.len() <= self.charge.envelope.boundaries,
+            "Qwen4 PLE lane count exceeds pending admission"
+        );
+        let mut total = 0;
+        for &(cache, tokens) in lanes {
+            self.select(cache, tokens, total)?;
+            total += tokens.len();
+        }
+        let width = self.source.embedding_width();
+        let hashes = &self.hashes[..total];
+        let values = &mut self.values[..total * width];
+        let timing = self
+            .storage
+            .gather(self.source, hashes, values, stop, start, layer)?;
+        check(stop)?;
+        let mut batches = Vec::with_capacity(lanes.len());
+        let mut offset = 0;
+        for (&(cache, tokens), tails) in lanes
+            .iter()
+            .zip(self.tails.chunks_exact_mut(self.charge.history_bytes))
+        {
+            let end = offset + tokens.len();
+            batches.push(Batch {
+                tokens,
+                hashes: &hashes[offset..end],
+                values: &values[offset * width..end * width],
+                tails,
+                ticket: cache.ticket(),
+                cancel: stop,
+                // Wall and transfer figures belong to the entire gather.
+                timing,
+            });
+            offset = end;
+        }
+        Ok(batches)
+    }
+
+    /// Run independent, settled layer work while an SSD gather is in flight.
+    /// Every return path (including a failed layer) joins that scoped reader.
+    pub fn gather<'a>(
+        &'a mut self,
+        cache: &Cache,
+        tokens: &'a [Token],
+        cancel: &'a AtomicBool,
+        layer: impl FnOnce() -> Result<()>,
+    ) -> Result<Batch<'a>> {
+        let start = Instant::now();
+        check(cancel)?;
+        self.select(cache, tokens, 0)?;
+        let hashes = &self.hashes[..tokens.len()];
         let values = &mut self.values[..tokens.len() * self.source.embedding_width()];
         let timing = self
             .storage

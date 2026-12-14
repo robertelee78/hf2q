@@ -372,6 +372,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 pub(super) struct Runtime {
     pub source: crate::inference::models::qwen4exp::forward::Source,
     pub context: usize,
+    pub slots: usize,
     pub ple: ple::Charge,
     pub weights: usize,
     pub committed: usize,
@@ -406,6 +407,7 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
     Ok(Runtime {
         source: crate::inference::models::qwen4exp::forward::Source::from_verified(set)?,
         context: decision.context_per_slot,
+        slots: decision.slots as usize,
         ple: terms.ple,
         weights: (terms.weights.body + terms.weights.shared_embedding_and_head) as usize,
         committed: slot.committed as usize,

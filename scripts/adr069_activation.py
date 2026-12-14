@@ -136,7 +136,7 @@ def run_owned(args, env):
         check(result.returncode == 0 and result.stdout.strip() == str(child.pid),
               "proof process does not own the listener")
 
-    child = subprocess.Popen([LAUNCH], env=env, stdout=sys.stderr)
+    child = subprocess.Popen([LAUNCH, "--kv-cache-budget", "0"], env=env, stdout=sys.stderr)
     try:
         deadline = time.monotonic() + args.timeout
         while True:
@@ -154,6 +154,10 @@ def run_owned(args, env):
         api = protocol.Endpoint(args)
         if args.mode == "http":
             activation(api, model)
+        elif args.mode == "schedule":
+            subprocess.run([sys.executable, "-B", ROOT / "scripts/adr069_schedule.py",
+                            "--schedule", args.schedule, "--model", args.model,
+                            "--port", str(args.port), "--timeout", str(args.timeout)], check=True)
         elif args.mode == "delimiter":
             protocol.paired_stop(api)
         else:
@@ -178,7 +182,9 @@ def run_owned(args, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["static", "hub", "generate", "http", "coding", "unconstrained", "delimiter"])
+    parser.add_argument("mode", choices=["static", "hub", "generate", "http", "coding",
+                                         "unconstrained", "delimiter", "schedule"])
+    parser.add_argument("--schedule", type=Path, help="new worker trace path for schedule mode only")
     parser.add_argument("--descriptor", required=True, type=Path)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/hf2q")
     parser.add_argument("--port", type=int, default=18469)
@@ -194,11 +200,17 @@ def main():
     args.line_contract = args.mode == "coding"
     env = dict(os.environ, MODEL=str(args.descriptor.absolute()), HF2Q_BIN=str(args.binary.absolute()),
                HOST="127.0.0.1", PORT=str(args.port), CTX=str(args.ctx), HF_HUB_OFFLINE="1", QWEN4_PLE="ssd-prefetch")
+    check((args.mode == "schedule") == (args.schedule is not None), "schedule requires --schedule")
+    if args.schedule is not None:
+        check(args.schedule.parent.is_dir() and not args.schedule.exists(), "need a fresh worker trace")
+        env.update(MAX_SLOTS="4", SCHEDULER="inflight-batched", HF2Q_QWEN4_SCHEDULE=str(args.schedule.absolute()))
+    else:
+        env.update(MAX_SLOTS="1", SCHEDULER="fifo-serial")
     emit("start", mode=args.mode, model=args.model, ctx=args.ctx, binary_sha256=sha(args.binary),
          descriptor_sha256=sha(args.descriptor), launcher_sha256=sha(LAUNCH), proof_sha256=sha(Path(__file__)))
     if args.mode in ("static", "hub", "generate"):
         if args.mode == "static":
-            cmd = [LAUNCH, "--preflight"]
+            cmd = [LAUNCH, "--preflight", "--kv-cache-budget", "0"]
         elif args.mode == "hub":
             # Resolve the pinned repository operand to an existing C2 publication.
             # Offline plus preflight independently forbid the materialization path.
@@ -206,6 +218,7 @@ def main():
                    "--output", args.descriptor.absolute(), "--host", "127.0.0.1", "--port", str(args.port),
                    "--experimental-qwen4-ple", "ssd-prefetch", "--experimental-qwen4-preflight",
                    "--scheduler", "fifo-serial", "--max-slots", "1", "--ctx", str(args.ctx),
+                   "--slot-spill-budget", "0", "--lcp-resume-budget", "16MiB", "--kv-cache-budget", "0",
                    "--overflow-policy", "reject"]
         else:
             cmd = [args.binary.absolute(), "generate", "--model", args.descriptor.absolute(), "--no-thinking",
