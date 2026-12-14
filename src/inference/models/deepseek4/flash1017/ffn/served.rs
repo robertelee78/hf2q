@@ -51,9 +51,18 @@ impl Encode<'_, '_> {
                 [None, None, None] => SharedWeights::Dense([sg, su, sd]),
                 _ => anyhow::bail!("partial shared expert pack {prefix}"),
             };
+            // Router arithmetic uses F32. Its BF16-rounded input can be
+            // narrowed once for all seven experts in a multirow block.
+            let compact;
+            let input = if self.rows > 1 && matches!(weights, SharedWeights::Packed(_)) {
+                compact = self.bf16(input)?;
+                &compact
+            } else {
+                input
+            };
             let activated = alloc(
                 self.device,
-                DType::F32,
+                input.dtype(),
                 vec![self.rows, 7, inter],
                 "decode experts",
             )?;
