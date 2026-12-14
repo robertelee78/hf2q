@@ -22,6 +22,7 @@ use crate::core::bounded_file::StableRegularFile;
 
 pub(crate) mod catalog;
 pub(crate) mod schema;
+mod tokenizer;
 
 use catalog::{catalog, Catalog, Component, Group};
 
