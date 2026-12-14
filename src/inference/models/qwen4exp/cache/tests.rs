@@ -43,6 +43,26 @@ pub(crate) fn tiny(binding: &Identity) -> Result<Plan> {
     )
 }
 
+// Only the actual producers in an isolated real-width probe participate in
+// publication. Never manufacture updates for missing layers.
+pub(crate) fn isolated(binding: &Identity, with_delta: bool) -> Result<Plan> {
+    use Component::*;
+    let mut plan = Plan::new(binding)?;
+    plan.planes = plan
+        .planes
+        .iter()
+        .copied()
+        .filter(|p| match p.component {
+            Positions(Stream::Target) | Keys(3) | Values(3) | Pools(3) | RawTail(3) => true,
+            PleHashes | PleConvolution | Convolution(1) | Recurrent(1) => with_delta,
+            _ => false,
+        })
+        .collect();
+    plan.fingerprint =
+        Sha256::digest(serde_json::to_vec(&(plan.fingerprint, plan.planes()))?).into();
+    Ok(plan)
+}
+
 fn token(i: u32) -> Token {
     Token {
         id: i + 42,
