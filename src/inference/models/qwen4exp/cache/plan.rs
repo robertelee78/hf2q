@@ -203,6 +203,7 @@ pub struct Plan {
     pub(super) packed: bool,
     pub(super) mtp: bool,
     pub(super) fingerprint: Fingerprint,
+    model_set: Fingerprint,
 }
 
 impl Plan {
@@ -324,6 +325,7 @@ impl Plan {
             packed: identity.packed,
             mtp,
             fingerprint: digest.finalize().into(),
+            model_set: identity.model_set,
         })
     }
 
@@ -332,6 +334,10 @@ impl Plan {
     }
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
+    }
+
+    pub fn model_set(&self) -> Fingerprint {
+        self.model_set
     }
 
     /// Exact storage payload. Device buffers are charged only for float planes;

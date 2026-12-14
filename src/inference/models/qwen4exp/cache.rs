@@ -282,4 +282,4 @@ impl Destinations<'_> {
 #[cfg(test)]
 mod replay;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
