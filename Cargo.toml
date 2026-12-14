@@ -224,8 +224,8 @@ thiserror = "2"
 # V4.1 vision producer/layout primitives remain separate from graph admission.
 # Retained shard clones bind runtime fingerprints to the exact loaded sources.
 # IQ3_XXS, IQ2_S, IQ3_S, IQ2_XS and IQ1_S support expert routing, not generic dense matmul.
-# Served Flash-1017 can carry already-rounded HC lanes in BF16 and select short index rows in registers.
-mlx-native = "=0.29.3"
+# Served Flash-1017 pairs the singleton query projections and selects gathered index rows in registers.
+mlx-native = "=0.29.5"
 # Reproduce the served Flash-1017 f32 rotary reduction, including expf rounding.
 libm = "=0.2.16"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
