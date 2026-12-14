@@ -14,6 +14,8 @@ mod cache;
 pub use cache::Checkpoint;
 
 mod depth;
+#[cfg(test)]
+mod graft;
 mod load;
 mod moe;
 mod ops;

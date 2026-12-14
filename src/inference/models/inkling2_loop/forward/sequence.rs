@@ -377,6 +377,22 @@ impl Slot {
 
 #[cfg(test)]
 impl Slot {
+    /// I3 replay reads the just-published physical row, independently of the
+    /// prefix snapshot layout used for export. Never return a staged write.
+    pub(super) fn published_kv(&self, owner: Visit, next: usize) -> Result<[&[u16]; 2]> {
+        ensure!(next > 0 && self.matches(owner, next), "unpublished KV row");
+        let width = self.shape.kv * self.shape.dim;
+        let start = (next - 1) % self.capacity() * width;
+        let k = &self.keys.as_logical_slice::<u16>()?[start..start + width];
+        let v = &self.values.as_logical_slice::<u16>()?[start..start + width];
+        ensure!(
+            k == self.row.key.as_logical_slice::<u16>()?
+                && v == self.row.value.as_logical_slice::<u16>()?,
+            "KV commit mismatch for {owner:?} at {next}"
+        );
+        Ok([k, v])
+    }
+
     /// Import the three preceding B2 input rows, not any graph outputs.
     pub(super) fn seed(&mut self, kv: &[f32], histories: [&[f32]; 4]) -> Result<()> {
         ensure!(
