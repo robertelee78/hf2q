@@ -195,7 +195,11 @@ impl<'a> Decode<'a> {
             }
             Phase::Header => {
                 if self.author.is_empty() && self.calls.is_empty() && !self.answered {
-                    if !self.thought && req.budget > 0 {
+                    // Budget counts data, not channel framing. Even at effort
+                    // zero the native first header can be THINK. Preserve that
+                    // choice if the transition fits; Thinking then permits END
+                    // alone and `thought` prevents a second empty frame.
+                    if !self.thought && req.sampling.max_tokens >= 8 {
                         allow(THINK);
                     }
                     if !rules.required {

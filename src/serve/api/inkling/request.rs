@@ -66,7 +66,7 @@ impl Defaults {
             "thinking_token_budget":field(self.thinking_token_budget.map(f64::from),None),
             "tool_thinking_token_budget":field(self.tool_thinking_token_budget.map(f64::from),None),
             "reasoning_effort":field(None,Some(0.9)),
-            "reasoning_policy":"[0,.99]; none=0, minimal=.1. At or below .1 the server masks visible thinking. Minimum native effort alone does not disable reasoning or any loop pass.",
+            "reasoning_policy":"[0,.99]; none=0, minimal=.1. At or below .1 no reasoning content is generated. One empty native thinking frame can consume completion tokens. Minimum native effort alone does not disable reasoning or any loop pass.",
         })
     }
 }

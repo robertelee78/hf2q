@@ -139,6 +139,40 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
             assert_eq!(calls, ["functions.stat:2", "functions.stat:3"]);
         }
     }
+    for effort in ["none", "minimal"] {
+        let mut body = history.clone();
+        body["reasoning_effort"] = json!(effort);
+        let mut req = prepare(body).unwrap();
+        let mut decoder = decode::Decode::new(&req, &vocab);
+        let mut calls = Vec::new();
+        let mut finish = None;
+        let empty = [prelude[0], THINK, END];
+        let expected = [empty.as_slice(), stat, &[EOS]].concat();
+        for (i, &id) in expected.iter().enumerate() {
+            scores.fill(-10.);
+            scores[id as usize] = 10.;
+            if i == 2 {
+                scores[prelude[2] as usize] = 20.; // no thought payload
+            } else if i == 4 {
+                scores[THINK as usize] = 20.; // no second frame
+            }
+            let (selected, stop) = decoder.step(&mut req, &mut scores, |event| {
+                match event {
+                    GenerationEvent::ToolCallDelta {
+                        name: Some(name), ..
+                    } => calls.push(name),
+                    _ => panic!("unexpected output from an empty thinking span"),
+                }
+                Ok(())
+            })?;
+            assert_eq!(selected, id);
+            finish = stop;
+        }
+        assert_eq!(calls, ["stat"]);
+        assert_eq!(finish, Some("tool_calls"));
+        assert_eq!(decoder.reasoning, 0);
+        assert_eq!(decoder.generated, expected[..expected.len() - 1]);
+    }
     let mut body = history;
     body["thinking_token_budget"] = json!(1);
     let mut req = prepare(body).unwrap();
