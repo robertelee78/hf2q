@@ -126,13 +126,15 @@ fn served_encoder_cut() -> Result<()> {
 
     // Different pool parities, ring wrap, all header cuts, and the minimum
     // replay. The extra one in each request is the fresh final ID.
-    // Keep the original 1024-row schedules. The last case cancels after
-    // a wide Encode with a pending 384-row successor, then retries it.
+    // At 2048 rows, cancel and retry a compact Replay that widens its
+    // last 128 rows for DSpark. At 2432, cancel after a wide Encode
+    // with a pending 384-row successor.
     for (cut, distance, rows, budget) in [
         (511, 2, 513, 1024),
         (512, 1, 128, 1024),
         (639, 3, 384, 1024),
         (509, 2, 1408, 1024),
+        (512, 1, 2048, 2048),
         (512, 1, 2432, 2048),
     ] {
         session.reset()?;
