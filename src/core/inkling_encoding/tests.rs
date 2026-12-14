@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use std::path::PathBuf;
 
+mod panels;
+
 #[test]
 fn argument_order_precision_and_duplicate_rejection() {
     let encode =
