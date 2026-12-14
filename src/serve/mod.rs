@@ -13,6 +13,7 @@ pub(crate) mod deepseek_encoding;
 pub(crate) mod dflash2_policy;
 pub(crate) mod resident_memory;
 pub(crate) mod load_resource_admission;
+mod qwen4_admission;
 #[cfg(test)]
 mod engine_memory_lifecycle_tests;
 pub(crate) mod discovery;
@@ -3998,6 +3999,9 @@ impl multi_model::EngineConfig {
 }
 
 pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<api::engine::Engine> {
+    if config.experimental_qwen4_ple.is_some() {
+        return Err(qwen4_admission::withhold(path, config, None));
+    }
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
     // ADR-067 D6: the DFlash2 policy and its route profile are resolved from
     // the GGUF header, the scheduler and the drafter's availability before
@@ -4616,6 +4620,9 @@ pub fn cmd_serve(
     }
     validate_configured_endpoint_auth(&endpoint, auth_token.as_deref())
         .map_err(|message| anyhow::anyhow!(message))?;
+    if args.planning.experimental_qwen4_ple.is_some() {
+        return qwen4_admission::serve(&args, operator_defaults);
+    }
 
     let overflow_policy = match args.overflow_policy {
         cli::OverflowPolicyArg::Reject => OverflowPolicy::Reject,
@@ -4776,6 +4783,7 @@ pub fn cmd_serve(
     let dynamic_kv_metrics_sink = std::sync::Arc::clone(&state.kv_spill_counters)
         as std::sync::Arc<dyn crate::serve::kv_persist::metrics::KvCacheMetricsSink>;
     state = state.with_engine_config_template(multi_model::EngineConfig {
+        experimental_qwen4_ple: None,
         operator_model_path: None,
         tokenizer_path: None,
         config_path: None,
@@ -7835,6 +7843,7 @@ mod tests {
     fn load_engine_routes_qwen35_to_qwen35_loaded_model() {
         let tmp = write_minimal_gguf_with_arch("qwen35");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -7883,6 +7892,7 @@ mod tests {
     fn load_engine_routes_qwen35moe_to_qwen35_loaded_model() {
         let tmp = write_minimal_gguf_with_arch("qwen35moe");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -7934,6 +7944,7 @@ mod tests {
     fn load_engine_refuses_dense_qwen3vl_until_adr041_engine_seam() {
         let tmp = write_minimal_gguf_with_arch("qwen3_vl");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -7995,6 +8006,7 @@ mod tests {
     fn load_engine_refuses_dense_qwen3vl_upstream_arch_until_adr041_engine_seam() {
         let tmp = write_minimal_gguf_with_arch("qwen3vl");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8031,6 +8043,7 @@ mod tests {
     fn iter227_load_engine_rejects_qwen3vlmoe_with_moe_specific_error() {
         let tmp = write_minimal_gguf_with_arch("qwen3vlmoe");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8067,6 +8080,7 @@ mod tests {
     fn load_engine_rejects_unknown_arch_without_gemma_fallback() {
         let tmp = write_minimal_gguf_with_arch("totally-fake-arch-name");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8108,6 +8122,7 @@ mod tests {
     fn load_engine_routes_deepseek4_to_native_loader_without_gemma_fallback() {
         let tmp = write_minimal_gguf_with_arch("deepseek4");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8184,6 +8199,7 @@ mod tests {
         for arch in &["qwen35", "qwen35moe"] {
             let tmp = write_minimal_gguf_with_arch(arch);
             let cfg = super::multi_model::EngineConfig {
+                experimental_qwen4_ple: None,
                 operator_model_path: None,
                 tokenizer_path: None,
                 config_path: None,
@@ -9490,6 +9506,7 @@ mod tests {
 
         let configured = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
+                experimental_qwen4_ple: None,
                 ctx: None,
                 scheduler: None,
                 max_slots: None,
@@ -9508,6 +9525,7 @@ mod tests {
 
         let cli_override = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
+                experimental_qwen4_ple: None,
                 ctx: None,
                 scheduler: Some(cli::SchedulerArg::InflightBatched),
                 max_slots: Some(3),
@@ -9526,6 +9544,7 @@ mod tests {
 
         let fifo_override = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
+                experimental_qwen4_ple: None,
                 ctx: None,
                 scheduler: Some(cli::SchedulerArg::FifoSerial),
                 max_slots: None,

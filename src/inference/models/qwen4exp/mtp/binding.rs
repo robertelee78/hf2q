@@ -169,7 +169,7 @@ impl Descriptor {
         Ok(())
     }
 
-    pub(super) fn fingerprint(&self) -> Result<Fingerprint> {
+    pub(crate) fn fingerprint(&self) -> Result<Fingerprint> {
         let mut hash = Sha256::new();
         hash.update(b"hf2q.qwen4exp.native-mtp.bf16.v1");
         serde_json::to_writer(&mut hash, self)?;

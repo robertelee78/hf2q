@@ -882,10 +882,14 @@ pub struct InfoArgs {
         value_name = "GGUF_ARCH",
         conflicts_with_all = [
             "ctx", "scheduler", "max_slots", "kv_cache_budget", "kv_persist_path",
-            "kv_persist_budget", "slot_spill_budget"
+            "kv_persist_budget", "slot_spill_budget", "experimental_qwen4_ple"
         ]
     )]
     pub experimental_catalog: Option<String>,
+
+    /// Preview the same in-memory LCP bound as the experimental serve plan.
+    #[arg(long, requires = "experimental_qwen4_ple", value_name = "SIZE", hide = true)]
+    pub lcp_resume_budget: Option<String>,
 
     /// Exact multimodal projector GGUF that the matching serve invocation
     /// would use. No sibling-file discovery is performed.
@@ -1601,6 +1605,11 @@ pub struct ServeArgs {
 /// loads it.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServePlanningArgs {
+    /// Check a local Qwen4 BF16 .hf2q.json with this PLE placement. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1. Prints JSON; does not enable execution.
+    #[arg(long, value_enum, hide = true)]
+    pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
+
     /// Logical context limit for every conversation slot. Overrides
     /// `[serve] ctx`; when neither is set, hf2q uses the maximum declared by
     /// the model GGUF. A value above that maximum is an error, and the

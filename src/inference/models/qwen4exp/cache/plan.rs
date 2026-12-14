@@ -135,11 +135,21 @@ pub struct Plane {
 }
 
 impl Plane {
-    pub(super) fn capacity(self, rows: usize, packed: bool) -> usize {
+    pub(crate) fn capacity(self, rows: usize, packed: bool) -> usize {
         match self.length {
             Length::Fixed => 1,
             Length::Groups if !packed => rows.div_ceil(4),
             _ => rows,
+        }
+    }
+
+    /// Consecutive unpacked appends may begin in a partial group. Each
+    /// additional cut can also republish the preceding provisional pool row.
+    pub(crate) fn pending_rows(self, tokens: usize, cuts: usize) -> usize {
+        match self.length {
+            Length::Fixed => cuts,
+            Length::Groups => tokens.min((tokens + 3).div_ceil(4) + cuts - 1),
+            Length::Physical => tokens,
         }
     }
 

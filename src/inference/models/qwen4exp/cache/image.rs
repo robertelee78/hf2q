@@ -21,6 +21,10 @@ pub struct Anchor {
     pub bytes: Vec<u8>,
 }
 
+impl Anchor {
+    pub(crate) const OVERHEAD: usize = HEADER + CHECKSUM;
+}
+
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
     let (bytes, rest) = input
         .split_at_checked(len)
@@ -42,7 +46,7 @@ impl Cache {
         self.plan
             .planes()
             .iter()
-            .try_fold(HEADER + CHECKSUM, |n, plane| {
+            .try_fold(Anchor::OVERHEAD, |n, plane| {
                 let rows = plane.rows(self.progress.cursor(plane.stream));
                 n.checked_add(rows * plane.row_bytes)
                     .context("Qwen4 anchor size overflow")
