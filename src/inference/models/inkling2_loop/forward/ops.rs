@@ -4,6 +4,8 @@ use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
 pub(super) fn bf(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
 }
+
+#[cfg(test)]
 pub(super) fn sigmoid(x: f32) -> f32 {
     1. / (1. + (-x).exp())
 }
