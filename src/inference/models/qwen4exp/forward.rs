@@ -1,0 +1,341 @@
+//! ADR-069 G2. Single-slot preserved-value graph; no serving registration.
+//! One call consumes one indivisible contiguous window. The speculative
+//! consumer, not the ordinary target, owns draft positions and draft state.
+mod attention;
+mod dense;
+mod gdn;
+mod load;
+mod mixer;
+mod moe;
+#[cfg(test)]
+mod proof;
+
+use super::{
+    cache::{Cache, Component, Payload, Token},
+    mtp, ple,
+};
+use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, VIDEO_ID};
+use anyhow::{ensure, Context, Result};
+use dense::*;
+use half::bf16;
+use load::{Bank, Weights};
+pub use load::{Refusal, Source};
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct Graph<'d> {
+    dense: Dense<'d>,
+    registry: KernelRegistry,
+    dtype: DType,
+    descriptor: mtp::Descriptor,
+    banks: Vec<Bank>,
+    weight_bytes: usize,
+    paired: bool,
+}
+
+/// Soft rows in original placeholder order for this window only. They never
+/// replace the IDs used for history, n-gram lookup or position tracking.
+#[derive(Default)]
+pub struct Media<'a> {
+    pub image: &'a [f32],
+    pub video: &'a [f32],
+}
+
+pub struct Output {
+    pub logits: Vec<f32>,
+    pub pre_mixer: Vec<f32>,
+}
+
+pub struct Window<'a> {
+    pub tokens: &'a [Token],
+    pub media: Media<'a>,
+    pub pending_limit: usize,
+    pub cancel: &'a AtomicBool,
+}
+
+trait Observer {
+    fn floats(&mut self, layer: usize, site: &str, x: &[f32]);
+    fn integers(&mut self, layer: usize, site: &str, x: &[i64]);
+}
+
+type Updates = Vec<(Component, Vec<u8>)>;
+
+struct Block<'a> {
+    device: &'a MlxDevice,
+    dense: &'a Dense<'a>,
+    registry: &'a mut KernelRegistry,
+    weights: Weights<'a>,
+    layer: usize,
+    h: usize,
+    dtype: DType,
+    tokens: &'a [Token],
+    cache: &'a Cache,
+    updates: &'a mut Updates,
+    observer: Option<&'a mut dyn Observer>,
+    qsa_probe: bool,
+}
+
+impl Block<'_> {
+    fn capture(&mut self, site: &str, x: &[f32]) {
+        if let Some(o) = self.observer.as_deref_mut() {
+            o.floats(self.layer, site, x)
+        }
+    }
+    fn integers(&mut self, site: &str, x: &[i64]) {
+        if let Some(o) = self.observer.as_deref_mut() {
+            o.integers(self.layer, site, x)
+        }
+    }
+    fn update_bytes(&mut self, c: Component, x: &[u8]) -> Result<()> {
+        ensure!(!x.is_empty(), Refusal::History);
+        self.updates.push((c, x.to_vec()));
+        Ok(())
+    }
+    fn update(&mut self, c: Component, x: &[f32]) -> Result<()> {
+        if self.dtype == DType::F32 || matches!(c, Component::Recurrent(_)) {
+            return self.update_bytes(c, bytemuck::cast_slice(x));
+        }
+        let data = x
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        self.updates.push((c, data));
+        Ok(())
+    }
+
+    fn decoder(
+        &mut self,
+        kind: Layer,
+        mut x: Vec<f32>,
+        batch: Option<&ple::Batch<'_>>,
+    ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
+        self.capture("input", &x);
+        let mut norm = None;
+        if let Some(batch) = batch {
+            let ngrams = decode(DType::BF16, bytemuck::cast_slice(batch.bf16_bits()))?;
+            let (delta, normalized) = mixer::ple(self, &x, &ngrams)?;
+            if self.observer.is_some() {
+                self.integers(
+                    "ids",
+                    &self
+                        .tokens
+                        .iter()
+                        .map(|t| i64::from(t.id))
+                        .collect::<Vec<_>>(),
+                );
+                self.integers("rows", bytemuck::cast_slice(batch.hashes()));
+                self.capture("ngrams", &ngrams);
+                self.capture("ple", &delta);
+            }
+            for (v, d) in x.iter_mut().zip(delta) {
+                *v = round(self.dtype, *v + d);
+            }
+            norm = Some(normalized);
+        }
+        self.capture("attn.input", &x);
+        let (mixed, inject) = mixer::read(self, "attn", &x)?;
+        self.capture("attn.mixed", &mixed);
+        self.capture("attn.inject", &inject);
+        let branch = match kind {
+            Layer::DeltaNet => gdn::apply(self, &mixed)?,
+            Layer::Qsa => attention::apply(self, &mixed)?,
+        };
+        self.capture("branch", &branch);
+        let residual = mixer::write(self, &x, &branch, &inject)?;
+        self.capture("ffn.input", &residual);
+        let (mixed, inject) = mixer::read(self, "ffn", &residual)?;
+        self.capture("ffn.mixed", &mixed);
+        self.capture("ffn.inject", &inject);
+        let writer = moe::apply(self, &mixed)?;
+        self.capture("writer", &writer);
+        let post = mixer::write(self, &residual, &writer, &inject)?;
+        self.capture("post", &post);
+        Ok((post, norm))
+    }
+}
+
+impl Graph<'_> {
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+
+    fn embeddings(&self, ids: impl Iterator<Item = u32>) -> Result<Vec<f32>> {
+        let table = Weights(&self.banks[self.descriptor.block]).get("token_embd.weight")?;
+        let stride = self.descriptor.hidden * self.dtype.size_of();
+        let data = bytes(table)?;
+        let mut x = Vec::with_capacity(ids.size_hint().0 * self.descriptor.hidden);
+        for id in ids {
+            let start = id as usize * stride;
+            let row = data.get(start..start + stride).context(Refusal::History)?;
+            if self.dtype == DType::BF16 {
+                x.extend(
+                    bytemuck::try_cast_slice::<u8, u16>(row)
+                        .ok()
+                        .context(Refusal::Artifact)?
+                        .iter()
+                        .map(|&b| bf16::from_bits(b).to_f32()),
+                );
+            } else {
+                x.extend_from_slice(
+                    bytemuck::try_cast_slice(row)
+                        .ok()
+                        .context(Refusal::Artifact)?,
+                );
+            }
+        }
+        Ok(x)
+    }
+
+    fn input(&self, tokens: &[Token], media: Media<'_>) -> Result<Vec<f32>> {
+        let h = self.descriptor.hidden;
+        let mut images = media.image;
+        let mut videos = media.video;
+        let embeddings = self.embeddings(tokens.iter().map(|t| t.id))?;
+        let mut x = Vec::with_capacity(tokens.len() * 4 * h);
+        for (token, original) in tokens.iter().zip(embeddings.chunks_exact(h)) {
+            let row = match token.id {
+                IMAGE_ID | VIDEO_ID => {
+                    let src = if token.id == IMAGE_ID {
+                        &mut images
+                    } else {
+                        &mut videos
+                    };
+                    ensure!(self.paired && src.len() >= h, Refusal::Media);
+                    let (row, rest) = src.split_at(h);
+                    *src = rest;
+                    ensure!(
+                        row.iter()
+                            .all(|&v| v.is_finite() && round(self.dtype, v) == v),
+                        Refusal::Media
+                    );
+                    row
+                }
+                _ => original,
+            };
+            for _ in 0..4 {
+                x.extend_from_slice(row);
+            }
+        }
+        ensure!(images.is_empty() && videos.is_empty(), Refusal::Media);
+        Ok(x)
+    }
+
+    pub fn step(
+        &mut self,
+        slot: &mut Cache,
+        table: &mut ple::Reader<'_>,
+        window: Window<'_>,
+    ) -> Result<Output> {
+        self.execute(slot, table, window, None)
+    }
+
+    fn execute(
+        &mut self,
+        slot: &mut Cache,
+        table: &mut ple::Reader<'_>,
+        window: Window<'_>,
+        mut observer: Option<&mut dyn Observer>,
+    ) -> Result<Output> {
+        let Window {
+            tokens,
+            media,
+            pending_limit,
+            cancel,
+        } = window;
+        let h = self.descriptor.hidden;
+        let mut cursor = slot.progress().target;
+        ensure!(
+            self.descriptor.model_set == slot.plan().model_set()
+                && !tokens.is_empty()
+                && tokens.len() <= slot.capacity() - cursor.physical
+                && tokens.len() <= mlx_native::ops::grouped_delta::MAX_ROWS as usize,
+            Refusal::History
+        );
+        for &token in tokens {
+            ensure!(
+                token.valid && token.segment == 0 && token.absolute as usize == cursor.physical,
+                Refusal::History
+            );
+            cursor.push(token, false).context(Refusal::History)?;
+        }
+        ensure!(
+            table.charge().envelope.precision.dtype() == self.dtype,
+            Refusal::History
+        );
+        let mut hidden = self.input(tokens, media)?;
+        let plan = qwen4::plan();
+        let mut updates = Updates::new();
+        let mut normalized = None;
+        let mut decoder =
+            |layer: usize, x: Vec<f32>, batch: Option<&ple::Batch<'_>>| -> Result<Vec<f32>> {
+                ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
+                let mut b = Block {
+                    device: self.dense.device,
+                    dense: &self.dense,
+                    registry: &mut self.registry,
+                    weights: Weights(&self.banks[layer]),
+                    layer,
+                    h,
+                    dtype: self.dtype,
+                    tokens,
+                    cache: slot,
+                    updates: &mut updates,
+                    observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+                    qsa_probe: false,
+                };
+                let (post, norm) = b.decoder(plan[layer], x, batch)?;
+                if norm.is_some() {
+                    normalized = norm;
+                }
+                Ok(post)
+            };
+        let batch = table.gather(slot, tokens, cancel, || {
+            hidden = decoder(0, std::mem::take(&mut hidden), None)?;
+            Ok(())
+        })?;
+        for layer in 1..self.descriptor.block {
+            hidden = decoder(layer, hidden, (layer == PLE_LAYER).then_some(&batch))?;
+        }
+        let pre_mixer = hidden;
+        let layer = self.descriptor.block;
+        let mut b = Block {
+            device: self.dense.device,
+            dense: &self.dense,
+            registry: &mut self.registry,
+            weights: Weights(&self.banks[layer]),
+            layer,
+            h,
+            dtype: self.dtype,
+            tokens,
+            cache: slot,
+            updates: &mut updates,
+            observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+            qsa_probe: false,
+        };
+        b.capture("mtp.capture", &pre_mixer);
+        let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
+        b.capture("collapse", &collapse);
+        let logits = b.linear("output.weight", &collapse)?;
+        ensure!(
+            logits.iter().all(|v| v.is_finite()),
+            "nonfinite Qwen4 logits"
+        );
+        b.capture("logits", &logits);
+        let boundaries = [tokens.len()];
+        let pending = batch.roll(
+            slot,
+            bytes(&normalized.context(Refusal::History)?)?,
+            &boundaries,
+        )?;
+        let ready = pending.prepare(slot, &[], pending_limit, tokens.len(), |_, request| {
+            let key = request.plane.component;
+            let data = updates
+                .iter()
+                .find(|(c, _)| *c == key)
+                .context(Refusal::History)?;
+            Ok(Payload::Host(&data.1))
+        })?;
+        ready.publish();
+        Ok(Output { logits, pre_mixer })
+    }
+}
