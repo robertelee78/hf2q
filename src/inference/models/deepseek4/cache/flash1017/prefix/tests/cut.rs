@@ -89,7 +89,7 @@ fn served_encoder_cut() -> Result<()> {
     let (mut session, draft) = PrefixSession::load(
         GgufFile::open(bundle.first_shard_path())?,
         GpuContext::new()?,
-        4096,
+        8192,
         2048,
         Execution::Served,
         &meta.text.identity_sha256,
@@ -105,12 +105,12 @@ fn served_encoder_cut() -> Result<()> {
     };
     // Distinct text at equal widths, then shrink and grow again for replay.
     // The cache, target and next draft must match independent submissions.
-    let mut repeated = |reuse: bool| -> Result<[u8; 32]> {
+    let mut repeated = |reuse: bool, rows: usize| -> Result<[u8; 32]> {
         session.reset()?;
         let model = &mut session.model;
         let mut scratch = PromptScratch::default();
-        let mut left = 1921;
-        for (width, id) in [(512, 3476), (512, 477), (384, 734), (512, 5801)] {
+        let mut left = 3 * rows + 384 + 1;
+        for (width, id) in [(rows, 3476), (rows, 477), (384, 734), (rows, 5801)] {
             if !reuse {
                 scratch = PromptScratch::default();
             }
@@ -122,7 +122,9 @@ fn served_encoder_cut() -> Result<()> {
             .context("missing final logits")?;
         digest(model, &draft, last)
     };
-    assert_eq!(repeated(false)?, repeated(true)?);
+    for rows in [512, 2048] {
+        assert_eq!(repeated(false, rows)?, repeated(true, rows)?, "rows {rows}");
+    }
 
     // Different pool parities, ring wrap, all header cuts, and the minimum
     // replay. The extra one in each request is the fresh final ID.
