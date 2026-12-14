@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     core::inkling_encoding::InklingTokenizer,
-    inference::models::inkling2_loop::forward::{Checkpoint, Target, Worker},
+    inference::models::inkling2_loop::forward::{
+        recovery::{Archive, Receipt, Recovery, Turn},
+        Target, Worker,
+    },
     serve::api::{sse::StreamStats, state::ServerConfig},
 };
 use anyhow::Context;
@@ -16,46 +19,28 @@ use tokio::{
     signal::unix::{signal, SignalKind},
 };
 
-#[derive(Default)]
-struct Retained {
-    session: Option<String>,
-    ids: Vec<u32>,
-    prompt: Option<Prompt>,
-}
-
-struct Prompt {
-    len: usize,
-    key: [u8; 32],
-    image: Checkpoint,
-}
-
-impl Retained {
-    fn matching(&self, session: Option<&str>, prompt: &[u32]) -> usize {
-        if session.is_none() || self.session.as_deref() != session {
-            return 0;
-        }
-        // Clients may omit reasoning or reserialize tool arguments. Only the
-        // exact prompt boundary is reusable when the live continuation differs.
-        [self.ids.len(), self.prompt.as_ref().map_or(0, |p| p.len)]
-            .into_iter()
-            .find(|&len| len < prompt.len() && prompt.starts_with(&self.ids[..len]))
-            .unwrap_or(0)
-    }
-
-    fn resume(self, target: &mut Target<'_>, session: Option<&str>, ids: &[u32]) -> Result<usize> {
-        let cached = self.matching(session, ids);
-        if cached == 0 {
-            target.reset()?;
-        } else if cached != self.ids.len() {
-            let prompt = self.prompt.context("missing Inkling prompt checkpoint")?;
-            target.restore(prompt.key, &prompt.image)?;
-        }
-        ensure!(
-            target.position() == cached,
-            "retained prefix cursor mismatch"
-        );
-        Ok(cached)
-    }
+fn archive() -> Result<Option<Archive>> {
+    let config = (
+        env::var_os("ADR070_ARCHIVE"),
+        env::var_os("ADR070_ARCHIVE_KEY_FILE"),
+        environment("ADR070_ARCHIVE_BYTES", 0u64)?,
+    );
+    let (root, key, budget) = match config {
+        (None, None, 0) => return Ok(None),
+        (Some(root), Some(key), n) if n > 0 => (PathBuf::from(root), PathBuf::from(key), n),
+        _ => anyhow::bail!("provide ADR070_ARCHIVE, ADR070_ARCHIVE_KEY_FILE and positive ADR070_ARCHIVE_BYTES together"),
+    };
+    ensure!(
+        !key.canonicalize()?.starts_with(root.canonicalize()?),
+        "keep Inkling recovery key outside the archive"
+    );
+    let bytes = crate::core::bounded_file::read_bounded_regular_nofollow(&key, 32)?
+        .context("missing Inkling recovery key")?;
+    let key = bytes
+        .as_slice()
+        .try_into()
+        .context("expected a 32-byte recovery key")?;
+    Ok(Some(Archive::open(&root, budget, key)?))
 }
 
 /// One decision immediately after an assistant marker. Record the raw
@@ -77,6 +62,7 @@ struct TokenRecord<'a> {
     cached: usize,
     terminal: Option<u32>,
     headers: &'a [HeaderChoice],
+    recovery: Option<Receipt>,
 }
 
 impl TokenRecord<'_> {
@@ -130,6 +116,7 @@ fn serve_once(
         ..Default::default()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
+    let archive = archive()?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&source)?)?);
     let targets = Target::load_lanes(worker, &path, context, slots)?;
     let target = &targets[0];
@@ -137,6 +124,7 @@ fn serve_once(
         AppState::new(config),
         context,
         slots,
+        archive.is_some(),
         defaults,
         vocab.clone(),
         target.identity().to_owned(),
@@ -172,7 +160,9 @@ fn serve_once(
     );
     // A native fault retires the whole worker. Never submit a queued
     // request to a poisoned device, or publish a partial continuation.
-    if let Err(error) = schedule::run(targets, &mut jobs, &vocab, &stopping, trace, schedule) {
+    if let Err(error) = schedule::run(
+        targets, archive, &mut jobs, &vocab, &stopping, trace, schedule,
+    ) {
         jobs.close();
         server.abort();
         return Err(error);
@@ -202,18 +192,4 @@ fn inkling_openai_control() -> Result<()> {
     let worker = Worker::new(&device);
     while serve_once(&worker, &rt, &binary, &mut trace, &mut schedule)? {}
     Ok(())
-}
-
-#[test]
-fn a_retained_cursor_requires_both_an_explicit_session_and_exact_extension() {
-    let retained = Retained {
-        session: Some("one".into()),
-        ids: vec![5, 6],
-        prompt: None,
-    };
-    assert_eq!(retained.matching(Some("one"), &[5, 6, 7]), 2);
-    assert_eq!(retained.matching(Some("two"), &[5, 6, 7]), 0);
-    assert_eq!(retained.matching(None, &[5, 6, 7]), 0);
-    assert_eq!(retained.matching(Some("one"), &[5, 8, 7]), 0);
-    assert_eq!(retained.matching(Some("one"), &[5, 6]), 0);
 }

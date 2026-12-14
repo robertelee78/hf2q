@@ -12,10 +12,32 @@ use std::{io::Write, task::Poll};
 const STAGES: usize = 24;
 const QUANTUM: Duration = Duration::from_millis(20);
 
-struct Lane<'d, 'v> {
-    target: Target<'d>,
-    retained: Retained,
-    active: Option<Active<'v>>,
+type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
+
+enum Execution<'a, 'd> {
+    Text(Turn<'a, 'd>),
+    Image(Idle<'a, 'd>),
+}
+
+impl<'a, 'd> Execution<'a, 'd> {
+    fn target(&mut self) -> &mut Target<'d> {
+        match self {
+            Self::Text(turn) => turn.target(),
+            Self::Image((target, _)) => target,
+        }
+    }
+
+    fn receipt(&self) -> Option<Receipt> {
+        match self {
+            Self::Text(turn) => Some(turn.receipt()),
+            Self::Image(_) => None,
+        }
+    }
+}
+
+struct Lane<'a, 'd, 'v> {
+    idle: Option<Idle<'a, 'd>>,
+    active: Option<(Active<'v>, Execution<'a, 'd>)>,
 }
 
 struct Active<'v> {
@@ -24,7 +46,7 @@ struct Active<'v> {
     decoder: decode::Decode<'v>,
     headers: Vec<HeaderChoice>,
     cached: usize,
-    prompt: Option<Prompt>,
+    publish: bool,
     pending: bool,
     next: Option<u32>,
     prefill: Instant,
@@ -35,21 +57,16 @@ struct Active<'v> {
 impl Active<'_> {
     fn sample(
         &mut self,
-        target: &Target<'_>,
+        execution: &mut Execution<'_, '_>,
         mut row: Row,
         trace: &mut Option<File>,
-        retained: &mut Retained,
     ) -> Result<bool> {
         let job = &mut self.job;
         let decoder = &mut self.decoder;
         let prompt_tokens = job.req.prompt.len();
         if self.decode.is_none() {
-            if job.session.is_some() {
-                self.prompt = Some(Prompt {
-                    len: prompt_tokens,
-                    key: target.prefix_key(),
-                    image: target.checkpoint(usize::MAX)?,
-                });
+            if let Execution::Text(turn) = execution {
+                turn.retain(&job.req.prompt)?;
             }
             self.decode = Some(Instant::now());
         }
@@ -103,6 +120,7 @@ impl Active<'_> {
             cached: self.cached,
             terminal: Some(next),
             headers: &self.headers,
+            recovery: execution.receipt(),
         }
         .record(trace)?;
         let done = GenerationEvent::Done {
@@ -119,28 +137,14 @@ impl Active<'_> {
                 ..Default::default()
             },
         };
-        if send(done).is_ok() && job.session.is_some() && finish_reason != "length" {
-            // A sampled terminal not fed to the graph isn't part of the state.
-            let processed = target
-                .position()
-                .checked_sub(prompt_tokens)
-                .context("invalid target cursor")?;
-            let ids = decoder
-                .generated
-                .get(..processed)
-                .context("invalid generated cursor")?;
-            retained.ids = std::mem::take(&mut job.req.prompt);
-            retained.ids.extend_from_slice(ids);
-            retained.prompt = self.prompt.take();
-            retained.session = job.session.take();
-        }
+        self.publish = send(done).is_ok() && finish_reason != "length";
         Ok(true)
     }
 }
 
-struct Owner<'d, 'v, 'f> {
+struct Owner<'a, 'd, 'v, 'f> {
     scheduler: InflightBatchedScheduler,
-    lanes: Vec<Lane<'d, 'v>>,
+    lanes: Vec<Lane<'a, 'd, 'v>>,
     vocab: &'v Vocabulary,
     stopping: &'f AtomicBool,
     trace: &'f mut Option<File>,
@@ -148,7 +152,7 @@ struct Owner<'d, 'v, 'f> {
     round: u64,
 }
 
-impl Owner<'_, '_, '_> {
+impl Owner<'_, '_, '_, '_> {
     // Only typed, already projected graph jobs may carry a soft span.
     fn admit(&mut self, job: Job) -> Result<()> {
         if let Some(span) = &job.image {
@@ -159,7 +163,6 @@ impl Owner<'_, '_, '_> {
                 .context("image span overflow")?;
             ensure!(
                 job.session.is_none()
-                    && span.identity == self.lanes[0].target.identity()
                     && count != 0
                     && span.rows.len() % 2304 == 0
                     && span.start > 0
@@ -176,14 +179,11 @@ impl Owner<'_, '_, '_> {
             .lanes
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.active.is_none())
+            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, idle)))
             // Cold arrivals shouldn't evict an idle returning conversation
             // while another lane has no reusable state.
-            .max_by_key(|(_, l)| {
-                (
-                    l.retained.matching(job.session.as_deref(), &job.req.prompt),
-                    l.retained.session.is_none(),
-                )
+            .max_by_key(|(_, (target, recovery))| {
+                recovery.rank(target, job.session.as_deref(), &job.req.prompt)
             })
             .map(|(i, _)| SlotId(i as u32));
         let slot = self
@@ -197,12 +197,18 @@ impl Owner<'_, '_, '_> {
             .map_err(|e| anyhow::anyhow!("Inkling admission failed: {e:?}"))?;
         let handle = slot.handle.context("no free Inkling slot")?;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
-        ensure!(lane.active.is_none(), "Inkling occupied slot");
-        let cached = std::mem::take(&mut lane.retained).resume(
-            &mut lane.target,
-            job.session.as_deref(),
-            &job.req.prompt,
-        )?;
+        let (target, recovery) = lane.idle.take().context("Inkling occupied slot")?;
+        let execution = if let Some(span) = &job.image {
+            ensure!(
+                span.identity == target.identity(),
+                "wrong Inkling image identity"
+            );
+            recovery.displace(target)?;
+            Execution::Image((target, recovery))
+        } else {
+            Execution::Text(recovery.resume(target, job.session.as_deref(), &job.req.prompt)?)
+        };
+        let cached = execution.receipt().map_or(0, |r| r.cached);
         if cached != 0 {
             self.scheduler
                 .advance_after_prefill(handle, cached.try_into()?);
@@ -214,21 +220,25 @@ impl Owner<'_, '_, '_> {
             cached,
             terminal: None,
             headers: &[],
+            recovery: execution.receipt(),
         }
         .record(self.trace)?;
-        lane.active = Some(Active {
-            handle,
-            decoder: decode::Decode::new(&job.req, self.vocab),
-            job,
-            headers: Vec::new(),
-            cached,
-            prompt: None,
-            pending: false,
-            next: None,
-            prefill: Instant::now(),
-            decode: None,
-            first: None,
-        });
+        lane.active = Some((
+            Active {
+                handle,
+                decoder: decode::Decode::new(&job.req, self.vocab),
+                job,
+                headers: Vec::new(),
+                cached,
+                publish: false,
+                pending: false,
+                next: None,
+                prefill: Instant::now(),
+                decode: None,
+                first: None,
+            },
+            execution,
+        ));
         Ok(())
     }
 
@@ -241,12 +251,12 @@ impl Owner<'_, '_, '_> {
     ) -> Result<usize> {
         let start = Instant::now();
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
-        let mut a = lane.active.take().context("missing Inkling lane")?;
+        let (mut a, mut execution) = lane.active.take().context("missing Inkling lane")?;
         ensure!(
             a.handle == handle && a.decode.is_none() == prefill,
             "stale Inkling turn"
         );
-        let target = &mut lane.target;
+        let target = execution.target();
         let before = target.position();
         let image = a.job.image.as_ref().and_then(|span| {
             let row = before.checked_sub(span.start)?;
@@ -281,7 +291,7 @@ impl Owner<'_, '_, '_> {
                         self.scheduler.advance_after_prefill(handle, 1);
                     }
                     if let Some(row) = row {
-                        finished = a.sample(target, row, self.trace, &mut lane.retained)?;
+                        finished = a.sample(&mut execution, row, self.trace)?;
                         if !finished {
                             self.scheduler.advance_after_decode(handle);
                         }
@@ -291,7 +301,7 @@ impl Owner<'_, '_, '_> {
         }
         if cancelled {
             if a.pending {
-                target.cancel_row()?;
+                execution.target().cancel_row()?;
             }
             finished = true;
         }
@@ -300,16 +310,22 @@ impl Owner<'_, '_, '_> {
                 file,
                 "{}",
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
-                "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":target.position(),"pending":a.pending,
+                "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
                 "image":is_image,
                 "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;
         }
         if finished {
+            lane.idle = Some(match execution {
+                Execution::Text(turn) => {
+                    turn.settle(a.publish.then_some(a.decoder.generated.as_slice()))?
+                }
+                Execution::Image(idle) => idle,
+            });
             self.scheduler.release(handle);
         } else {
-            lane.active = Some(a);
+            lane.active = Some((a, execution));
             if prefill {
                 self.scheduler.yield_prefill_turn(handle);
             }
@@ -320,6 +336,7 @@ impl Owner<'_, '_, '_> {
 
 pub(super) fn run(
     targets: Vec<Target<'_>>,
+    archive: Option<Archive>,
     jobs: &mut mpsc::Receiver<Job>,
     vocab: &Vocabulary,
     stopping: &AtomicBool,
@@ -339,11 +356,20 @@ pub(super) fn run(
         budget / slots as u64,
     );
     scheduler.set_prefill_chunk_tokens(1);
-    let lanes = targets
+    let mut owners = targets
         .into_iter()
-        .map(|target| Lane {
-            target,
-            retained: Retained::default(),
+        .map(|target| {
+            let mut recovery = Recovery::new(&target)?;
+            if let Some(archive) = &archive {
+                recovery.attach(archive.clone());
+            }
+            Ok((target, recovery))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let lanes = owners
+        .iter_mut()
+        .map(|(target, recovery)| Lane {
+            idle: Some((target, recovery)),
             active: None,
         })
         .collect();

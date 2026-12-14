@@ -28,12 +28,12 @@ pub(crate) const ASSISTANT: u32 = 200001;
 const SYSTEM: u32 = 200002;
 const TOOL: u32 = 200003;
 pub(crate) const TEXT: u32 = 200004;
-const IMAGE: u32 = 200005;
+pub(crate) const IMAGE: u32 = 200005;
 pub(crate) const THINK: u32 = 200008;
 pub(crate) const END: u32 = 200010;
 const XML: u32 = 200024;
 pub(crate) const CALL: u32 = 200049;
-const PATCH: u32 = 200054;
+pub(crate) const PATCH: u32 = 200054;
 const TOOL_TEXT: u32 = 200057;
 
 pub(crate) fn asset_lock(name: &str) -> &'static Value {

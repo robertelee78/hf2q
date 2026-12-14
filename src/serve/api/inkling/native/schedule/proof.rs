@@ -145,6 +145,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
     let file = dir.join("image-schedule.jsonl");
     run(
         targets,
+        None,
         &mut jobs,
         &vocab,
         &AtomicBool::new(false),

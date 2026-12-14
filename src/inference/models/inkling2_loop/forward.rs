@@ -11,7 +11,7 @@ use std::{cell::RefCell, rc::Rc, task::Poll, time::Instant};
 
 pub mod admission;
 mod cache;
-pub use cache::Checkpoint;
+pub use cache::{recovery, Checkpoint};
 
 mod depth;
 mod load;

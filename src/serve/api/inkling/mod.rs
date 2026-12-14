@@ -48,6 +48,7 @@ struct Endpoint {
     app: AppState,
     context: usize,
     slots: usize,
+    persistent: bool,
     defaults: Defaults,
     identity: String,
     arithmetic: &'static str,
@@ -90,6 +91,7 @@ fn activate(
     app: AppState,
     context: usize,
     slots: usize,
+    persistent: bool,
     mut defaults: Defaults,
     vocab: Arc<Vocabulary>,
     identity: String,
@@ -124,6 +126,7 @@ fn activate(
         app: app.clone(),
         context,
         slots,
+        persistent,
         defaults,
         vocab,
         identity,
@@ -201,7 +204,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
-            "video":false,"image":false,"kv_persist":false,"model_activation":false},
+            "video":false,"image":false,"kv_persist":e.persistent,"model_activation":false},
     }))
 }
 
