@@ -68,6 +68,7 @@ pub(crate) struct PromptScratch<'a> {
     primed: bool,
     rows: usize,
     embedding: Option<EmbeddingArena>,
+    compact_state: Option<MlxBuffer>,
     pool: MlxBufferPool,
 }
 
@@ -353,6 +354,7 @@ impl Flash1017 {
         )?;
         if scratch.rows != tokens.len() || step != Step::Encode || !images.is_empty() {
             scratch.embedding = None;
+            scratch.compact_state = None;
         }
         let capture = step == Step::Replay && remaining == 0 && images.is_empty();
         self.cache.prepare_cut(
@@ -508,7 +510,7 @@ impl Flash1017 {
                 text_mask,
                 step,
                 tail.as_ref(),
-                &mut scratch.pool,
+                scratch,
                 &mut prefix,
             )
         })();
@@ -630,7 +632,7 @@ impl<'a> Encode<'a, '_> {
         text_mask: Option<&MlxBuffer>,
         step: Step,
         tail: Option<&'a Rotary>,
-        scratch: &mut MlxBufferPool,
+        scratch: &mut PromptScratch<'_>,
         prefix: &mut Option<mlx_native::CommandEncoder>,
     ) -> Result<Option<MlxBuffer>> {
         // One wide layer covers the remaining host encode. Never pipeline
@@ -654,7 +656,15 @@ impl<'a> Encode<'a, '_> {
             && self.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                 == mlx_native::GgmlType::BF16;
         if compact {
-            state = self.bf16(&state)?;
+            // The prior Encode drained before this same-width chunk. Overwrite
+            // its entire residual before any layer can consume it.
+            state = match scratch.compact_state.take() {
+                Some(out) => {
+                    self.cast_into(&state, &out)?;
+                    out
+                }
+                None => self.bf16(&state)?,
+            };
         }
         let mut cropped = None;
         for layer in 0..self.cfg.layer_plans.len() {
@@ -663,6 +673,9 @@ impl<'a> Encode<'a, '_> {
             {
                 self.compress_split(layer, storage, pass, &state)?;
                 if step == Step::Encode {
+                    if compact {
+                        scratch.compact_state = Some(state);
+                    }
                     return Ok(None);
                 }
                 cropped = ced::tail_mask(text_mask, self.rows)?;
@@ -674,7 +687,7 @@ impl<'a> Encode<'a, '_> {
             }
             state = self.layer(
                 layer,
-                scratch,
+                &mut scratch.pool,
                 storage,
                 pass,
                 state,

@@ -58,7 +58,7 @@ impl<'a> ProjectionInput<'a> {
 
 impl Encode<'_, '_> {
     // Only the logical prefix is written when the last quantization tile is padded.
-    fn cast_into(&mut self, x: &MlxBuffer, out: &MlxBuffer) -> Result<()> {
+    pub(super) fn cast_into(&mut self, x: &MlxBuffer, out: &MlxBuffer) -> Result<()> {
         let direction = match (x.dtype(), out.dtype()) {
             (DType::F32, DType::BF16) => CastDirection::F32ToBF16,
             (DType::BF16, DType::F32) => CastDirection::BF16ToF32,
