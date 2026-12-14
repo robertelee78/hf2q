@@ -2,7 +2,7 @@ use super::*;
 use mlx_native::ops::grouped_delta::{self as gd, Rows};
 
 /// The final collapse has its own trained read and no branch to inject.
-pub(super) fn read(b: &mut Block<'_>, site: &str, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+pub(super) fn read<S>(b: &mut Block<'_, S>, site: &str, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
     let w = b.weights;
     let (norm, down, up, inject) = match site {
         "attn" => (
@@ -25,7 +25,7 @@ pub(super) fn read(b: &mut Block<'_>, site: &str, x: &[f32]) -> Result<(Vec<f32>
         ),
         _ => anyhow::bail!("unknown Qwen4 mixer site {site}"),
     };
-    let (dev, d, t) = (b.device, b.dtype, b.tokens.len());
+    let (dev, d, t) = (b.device, b.dtype, x.len() / (4 * b.h));
     let shape = [t, 4 * b.h];
     let input = upload(dev, d, &shape, x)?;
     let normalized = empty(dev, d, &shape)?;
@@ -55,13 +55,13 @@ pub(super) fn read(b: &mut Block<'_>, site: &str, x: &[f32]) -> Result<(Vec<f32>
 }
 
 /// Inject into the original four streams, not their normalized read scratch.
-pub(super) fn write(
-    b: &mut Block<'_>,
+pub(super) fn write<S>(
+    b: &mut Block<'_, S>,
     x: &[f32],
     branch: &[f32],
     inject: &[f32],
 ) -> Result<Vec<f32>> {
-    let (dev, d, t) = (b.device, b.dtype, b.tokens.len());
+    let (dev, d, t) = (b.device, b.dtype, x.len() / (4 * b.h));
     let shape = [t, 4 * b.h];
     let original = upload(dev, d, &shape, x)?;
     let injection = upload(dev, d, &[t, 4], inject)?;

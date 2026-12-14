@@ -37,9 +37,11 @@ fn isolated_real_target() -> Result<()> {
             layer,
             h: 2048,
             dtype: d,
-            tokens: &tokens,
-            cache: &slot,
-            updates: &mut updates,
+            history: History {
+                tokens: &tokens,
+                cache: &slot,
+                updates: &mut updates,
+            },
             observer: Some(&mut tape),
             qsa_probe: false,
         };
@@ -64,7 +66,6 @@ fn isolated_real_target() -> Result<()> {
                 cursor.lookback.map(i64::from).into(),
             );
         } else {
-            let mut pending = Updates::new();
             let weights = Weights(&graph.banks[graph.descriptor.block]);
             let mut head = Block {
                 device: &device,
@@ -74,9 +75,7 @@ fn isolated_real_target() -> Result<()> {
                 layer: graph.descriptor.block,
                 h: 2048,
                 dtype: d,
-                tokens: &tokens,
-                cache: &slot,
-                updates: &mut pending,
+                history: (),
                 observer: None,
                 qsa_probe: false,
             };
@@ -116,9 +115,11 @@ fn isolated_real_target() -> Result<()> {
         layer: 3,
         h: 2048,
         dtype: d,
-        tokens: &spans,
-        cache: &slot,
-        updates: &mut updates,
+        history: History {
+            tokens: &spans,
+            cache: &slot,
+            updates: &mut updates,
+        },
         observer: Some(&mut tape),
         qsa_probe: true,
     };

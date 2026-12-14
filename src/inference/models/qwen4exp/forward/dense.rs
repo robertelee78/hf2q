@@ -194,7 +194,7 @@ impl<'d> Dense<'d> {
     }
 }
 
-impl Block<'_> {
+impl<S> Block<'_, S> {
     pub(super) fn weight(&self, suffix: &str) -> Result<&MlxBuffer> {
         self.weights.get(suffix)
     }

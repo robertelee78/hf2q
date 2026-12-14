@@ -42,9 +42,11 @@ fn decoder_window(
         layer: 1,
         h: 2048,
         dtype: D,
-        tokens,
-        cache,
-        updates: &mut updates,
+        history: History {
+            tokens,
+            cache,
+            updates: &mut updates,
+        },
         observer: Some(tape),
         qsa_probe: false,
     };
@@ -105,9 +107,11 @@ fn attention_window(
         layer: 3,
         h: 2048,
         dtype: D,
-        tokens,
-        cache,
-        updates: &mut updates,
+        history: History {
+            tokens,
+            cache,
+            updates: &mut updates,
+        },
         observer: tape.as_deref_mut().map(|t| t as &mut dyn Observer),
         qsa_probe: false,
     };

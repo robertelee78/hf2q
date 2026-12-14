@@ -280,4 +280,5 @@ fn tiny_target() -> Result<()> {
 }
 
 mod continuation;
+mod joint;
 mod real;
