@@ -39,6 +39,7 @@ mod frontend_timing;
 mod gcd_policy;
 pub mod grammar;
 pub mod handlers;
+pub(crate) mod inkling;
 pub mod kv_spill_descriptor;
 pub mod lifecycle;
 pub mod local_artifacts;

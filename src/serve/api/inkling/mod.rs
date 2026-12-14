@@ -1,0 +1,358 @@
+//! ADR-070 S2. This route belongs only to an activated Inkling control.
+//! No model registry, GGUF resolver or ordinary serve path selects it.
+mod constraints;
+mod decode;
+#[cfg(test)]
+mod native;
+mod request;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    middleware::{bearer_auth, cors_layer, request_id_layer},
+    schema::{
+        ApiError, ChatCompletionChoice, ChatCompletionResponse, ChatMessage,
+        CompletionTokensDetails, MessageContent, PromptTokensDetails, ToolCall, ToolCallFunction,
+        UsageStats,
+    },
+    sse::{generation_events_to_sse_with_metrics, DeltaKind, GenerationEvent, SseStreamOptions},
+    state::{AppState, ServerMetrics},
+};
+use crate::arch::entries::inkling2_loop::{ENTRY, REPO, REVISION};
+use anyhow::{ensure, Result};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::HeaderMap,
+    middleware::{from_fn, from_fn_with_state},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use decode::Vocabulary;
+use request::{Defaults, Request};
+use serde_json::{json, Value};
+use std::{
+    sync::{atomic::Ordering::Relaxed, Arc},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::mpsc;
+
+const ALIAS: &str = "Inkling-2-Mini";
+
+fn known_model(name: &str) -> bool {
+    matches!(name, REPO | ALIAS)
+}
+
+struct Endpoint {
+    app: AppState,
+    context: usize,
+    defaults: Defaults,
+    identity: String,
+    arithmetic: &'static str,
+    binary_sha256: String,
+    activation: String,
+    vocab: Arc<Vocabulary>,
+    queue: mpsc::Sender<Job>,
+}
+
+struct Job {
+    id: String,
+    req: Request,
+    session: Option<String>,
+    tx: mpsc::Sender<GenerationEvent>,
+    start: Instant,
+}
+
+fn check_gate() -> Result<()> {
+    ensure!(
+        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+        "Inkling requires HF2Q_UNSAFE_EXPERIMENTS=1"
+    );
+    Ok(())
+}
+
+/// A fresh queue, immutable profile, tokenizer and generation ID per load.
+/// The native owner must close and drain this queue before dropping its target.
+fn activate(
+    app: AppState,
+    context: usize,
+    mut defaults: Defaults,
+    vocab: Arc<Vocabulary>,
+    identity: String,
+    arithmetic: &'static str,
+    binary_sha256: String,
+) -> Result<(Router, mpsc::Receiver<Job>)> {
+    check_gate()?;
+    defaults.repetition_penalty = app
+        .config
+        .default_repetition_penalty
+        .or(defaults.repetition_penalty);
+    defaults.thinking_token_budget = app
+        .config
+        .default_thinking_token_budget
+        .or(defaults.thinking_token_budget);
+    defaults.tool_thinking_token_budget = app
+        .config
+        .default_tool_thinking_token_budget
+        .or(defaults.tool_thinking_token_budget);
+    defaults.validate()?;
+    ensure!(
+        !identity.is_empty() && (1..=1_048_576).contains(&context),
+        "invalid Inkling activation"
+    );
+    ensure!(app.config.queue_capacity > 0, "a bounded queue is required");
+    ensure!(
+        !app.config.gcd && app.config.gcd_schema_grammar.is_none() && !app.config.gcd_schema_locked,
+        "trusted GCD requires a grammar-policy activation"
+    );
+    let (queue, jobs) = mpsc::channel(app.config.queue_capacity);
+    let endpoint = Arc::new(Endpoint {
+        app: app.clone(),
+        context,
+        defaults,
+        vocab,
+        identity,
+        arithmetic,
+        binary_sha256,
+        activation: uuid::Uuid::new_v4().simple().to_string(),
+        queue,
+    });
+    let router = Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/models", get(models))
+        .route("/v1/models/*name", get(model))
+        .route(
+            "/v1/embeddings",
+            post(|| async { ApiError::embeddings_unsupported(ENTRY.arch) }),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(|| async { request::unsupported("audio") }),
+        )
+        .route(
+            "/v1/audio/speech",
+            post(|| async { request::unsupported("audio") }),
+        )
+        .route(
+            "/v1/videos",
+            post(|| async { request::unsupported("video") }),
+        )
+        .route("/hf2q/v1/runtime", get(runtime))
+        .route("/readyz", get(ready))
+        .route("/health", get(ready))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(from_fn_with_state(app.clone(), bearer_auth))
+        .layer(from_fn(request_id_layer))
+        .layer(cors_layer(&app.config.cors_allowed_origins))
+        .with_state(endpoint);
+    Ok((router, jobs))
+}
+
+async fn ready(State(e): State<Arc<Endpoint>>) -> Result<Json<Value>, ApiError> {
+    if e.queue.is_closed() {
+        return Err(ApiError::not_ready());
+    }
+    Ok(Json(
+        json!({"status":"ok","ready":true,"model":REPO,"context_length":e.context}),
+    ))
+}
+
+fn model_info(e: &Endpoint, name: &str) -> Value {
+    json!({"id":name,"object":"model","created":0,"owned_by":"thinkingmachines",
+           "arch":ENTRY.arch,"loaded":!e.queue.is_closed(),"context_length":e.context,
+           "input_modalities":["text"],"output_modalities":["text"],"experimental":true})
+}
+
+async fn models(State(e): State<Arc<Endpoint>>) -> Json<Value> {
+    Json(json!({"object":"list","data":[model_info(&e, REPO)]}))
+}
+
+async fn model(
+    State(e): State<Arc<Endpoint>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !known_model(&name) {
+        return Err(ApiError::model_not_found(&name));
+    }
+    Ok(Json(model_info(&e, &name)))
+}
+
+async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
+    // Do not advertise the ordinary hf2q model pool or its activation API.
+    Json(json!({
+        "schema_version":"hf2q.inkling.control.v1", "model":REPO, "alias":ALIAS,
+        "revision":REVISION, "artifact":e.identity, "binary_sha256":e.binary_sha256,
+        "activation":e.activation, "arithmetic":e.arithmetic, "source_numeric":false,
+        "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
+        "scheduler":"serial-control", "slots":1, "sampling_defaults":e.defaults.describe(),
+        "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
+            "video":false,"image":false,"kv_persist":false,"model_activation":false},
+    }))
+}
+
+async fn chat(
+    State(e): State<Arc<Endpoint>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let start = Instant::now();
+    let metrics = &e.app.metrics;
+    metrics.requests_total.fetch_add(1, Relaxed);
+    let session = headers
+        .get("x-hf2q-session-id")
+        .map(|h| {
+            h.to_str()
+                .ok()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .map(str::to_owned)
+                .ok_or_else(|| request::invalid("x-hf2q-session-id", "invalid session identifier"))
+        })
+        .transpose()?;
+    let permit = e.queue.try_reserve().map_err(|err| match err {
+        mpsc::error::TrySendError::Full(_) => {
+            metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
+            ApiError::queue_full()
+        }
+        mpsc::error::TrySendError::Closed(_) => {
+            ApiError::engine_failed("Inkling worker unavailable")
+        }
+    })?;
+    let source = e.clone();
+    let req = tokio::task::spawn_blocking(move || {
+        request::prepare(&body, source.context, &source.defaults, &source.vocab)
+    })
+    .await
+    .map_err(|_| ApiError::internal_error())?
+    .inspect_err(|_| {
+        metrics.requests_rejected_total.fetch_add(1, Relaxed);
+    })?;
+    let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let stream = req.stream;
+    let model = req.model.clone();
+    let options = SseStreamOptions {
+        include_usage: req.usage,
+        system_fingerprint: Some(e.activation.clone()),
+        ..Default::default()
+    };
+    let p = &req.sampling;
+    let effective = json!({"effort":req.effort,"budget":req.budget,"max_tokens":p.max_tokens,
+        "temperature":p.temperature,"top_p":p.top_p,"top_k":p.top_k,"min_p":p.min_p,
+        "seed":p.seed,"repetition_penalty":p.repetition_penalty,"frequency_penalty":req.frequency,"presence_penalty":req.presence});
+    let (tx, rx) = mpsc::channel(32);
+    metrics.chat_completions_started.fetch_add(1, Relaxed);
+    permit.send(Job {
+        id: id.clone(),
+        req,
+        session,
+        tx,
+        start,
+    });
+    let mut response = if stream {
+        generation_events_to_sse_with_metrics(rx, id, model, created, options, metrics.clone())
+            .into_response()
+    } else {
+        unary(rx, id, model, created, options.system_fingerprint, metrics).await?
+    };
+    response.headers_mut().insert(
+        "x-hf2q-inkling-settings",
+        effective
+            .to_string()
+            .parse()
+            .map_err(|_| ApiError::internal_error())?,
+    );
+    Ok(response)
+}
+
+async fn unary(
+    mut rx: mpsc::Receiver<GenerationEvent>,
+    id: String,
+    model: String,
+    created: i64,
+    system_fingerprint: Option<String>,
+    metrics: &ServerMetrics,
+) -> Result<Response, ApiError> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            GenerationEvent::Delta {
+                kind: DeltaKind::Content,
+                text,
+            } => content.push_str(&text),
+            GenerationEvent::Delta {
+                kind: DeltaKind::Reasoning,
+                text,
+            } => reasoning.push_str(&text),
+            GenerationEvent::ToolCallDelta {
+                index,
+                id: Some(id),
+                call_type: Some(call_type),
+                name: Some(name),
+                arguments: Some(arguments),
+            } if index == calls.len() => {
+                calls.push(ToolCall {
+                    id,
+                    call_type,
+                    function: ToolCallFunction { name, arguments },
+                });
+            }
+            GenerationEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                stats,
+            } => {
+                metrics.record_chat_completion_success(prompt_tokens, completion_tokens);
+                let cached_tokens = stats.cached_prompt_tokens.unwrap_or_default();
+                let message = ChatMessage {
+                    role: "assistant".into(),
+                    content: (!content.is_empty() || calls.is_empty())
+                        .then_some(MessageContent::Text(content)),
+                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                    tool_calls: (!calls.is_empty()).then_some(calls),
+                    tool_call_id: None,
+                    name: None,
+                };
+                let mut response = Json(ChatCompletionResponse {
+                    id,
+                    object: "chat.completion",
+                    created,
+                    model,
+                    system_fingerprint,
+                    choices: vec![ChatCompletionChoice {
+                        index: 0,
+                        message,
+                        finish_reason: finish_reason.into(),
+                        logprobs: None,
+                    }],
+                    usage: UsageStats {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens + completion_tokens,
+                        prompt_tokens_details: Some(PromptTokensDetails { cached_tokens }),
+                        completion_tokens_details: stats
+                            .reasoning_tokens
+                            .map(|reasoning_tokens| CompletionTokensDetails { reasoning_tokens }),
+                    },
+                    x_hf2q_timing: None,
+                })
+                .into_response();
+                response
+                    .headers_mut()
+                    .insert("x-hf2q-cached-tokens", cached_tokens.into());
+                return Ok(response);
+            }
+            GenerationEvent::Error(reason) => return Err(ApiError::generation_error(reason)),
+            _ => return Err(ApiError::internal_error()),
+        }
+    }
+    Err(ApiError::engine_failed(
+        "Inkling worker closed without completion",
+    ))
+}
