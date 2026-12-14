@@ -3,6 +3,7 @@
 //! of H activation arithmetic or admission for a server, cache or transaction.
 use super::experts;
 use crate::arch::entries::inkling2_loop::{Visit, VisitPlan, TAPS};
+use crate::convert::arch::inkling2_loop::profile;
 use crate::convert::arch::inkling2_loop::VerifiedSet;
 use anyhow::{ensure, Context, Result};
 use half::bf16;
@@ -12,8 +13,12 @@ mod depth;
 mod load;
 mod moe;
 mod ops;
+mod packed;
+pub use packed::{calibrate, ProfileTarget};
 #[cfg(test)]
 mod proof;
+#[cfg(test)]
+mod profile_proof;
 mod sequence;
 use load::Weights;
 use ops::*;
@@ -133,6 +138,10 @@ impl<'a> Target<'a> {
             }
             let w = &self.layers[v.physical as usize];
             let slot = &mut self.slots[v.cache_slot as usize];
+            if trace.calibration.is_some() {
+                trace.logical = logical;
+                trace.first = self.cursor == 0;
+            }
             if trace.enabled() {
                 trace.path = format!(
                     "target{}/visit{logical:02}.p{}.pass{}.slot{}",
@@ -234,6 +243,9 @@ fn visit(
 #[derive(Default)]
 struct Trace {
     path: String,
+    logical: usize,
+    first: bool,
+    calibration: Option<profile::Calibration>,
     #[cfg(test)]
     tape: Option<proof::Tape>,
 }

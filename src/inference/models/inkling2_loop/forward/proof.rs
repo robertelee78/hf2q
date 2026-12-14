@@ -77,8 +77,8 @@ fn convert(src: &SafeTensors<'_>) -> Result<GgufFile> {
 
 fn diagnostic() -> Trace {
     Trace {
-        path: String::new(),
         tape: Some(Tape::default()),
+        ..Trace::default()
     }
 }
 fn tiny<'a>(d: &'a MlxDevice, root: &Path) -> Result<Target<'a>> {
