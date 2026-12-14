@@ -67,9 +67,10 @@ exclude = [
     "docs/perf-traces/",
     "docs/phase0-*.json",
     "docs/research/**",
-    # Runtime authorities for ADR-066 split sets and ADR-069 native sources.
+    # Runtime authorities for ADR-066 split sets and ADR-069/070 native sources.
     "!docs/research/adr066-reference-inventory.json",
     "!docs/research/adr069-hub-lock.json",
+    "!docs/research/adr070-hub-lock.json",
     "archive/",
     "docs/reference-lock.md",
     # Per-runbook docs that ship at the URL via repository link.
