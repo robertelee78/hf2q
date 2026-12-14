@@ -30,6 +30,32 @@ fn matrix_shape(shape: &[usize], name: &str) -> Result<(usize, usize)> {
     Ok((rows, width))
 }
 
+/// The source and its optional BF16 packing share one activation lifetime.
+/// Only kernels that already requested a BF16 operand use the packed view.
+pub(super) struct ProjectionInput<'a> {
+    source: &'a MlxBuffer,
+    packed: Option<MlxBuffer>,
+}
+
+impl<'a> ProjectionInput<'a> {
+    pub(super) fn new(source: &'a MlxBuffer) -> Self {
+        Self {
+            source,
+            packed: None,
+        }
+    }
+
+    pub(super) fn view(&mut self, graph: &mut Encode<'_, '_>, compact: bool) -> Result<&MlxBuffer> {
+        if !compact {
+            return Ok(self.source);
+        }
+        Ok(match &mut self.packed {
+            Some(buf) => buf,
+            slot => slot.insert(graph.bf16(self.source)?),
+        })
+    }
+}
+
 impl Encode<'_, '_> {
     // Only the logical prefix is written when the last quantization tile is padded.
     fn cast_into(&mut self, x: &MlxBuffer, out: &MlxBuffer) -> Result<()> {
@@ -238,6 +264,24 @@ impl Encode<'_, '_> {
         round_output: bool,
         allocate: fn(&MlxDevice, DType, Vec<usize>, &str) -> Result<MlxBuffer>,
     ) -> Result<MlxBuffer> {
+        self.linear_with_input(
+            &mut ProjectionInput::new(x),
+            name,
+            fp8_input,
+            round_output,
+            allocate,
+        )
+    }
+
+    pub(super) fn linear_with_input(
+        &mut self,
+        operand: &mut ProjectionInput<'_>,
+        name: &str,
+        fp8_input: bool,
+        round_output: bool,
+        allocate: fn(&MlxDevice, DType, Vec<usize>, &str) -> Result<MlxBuffer>,
+    ) -> Result<MlxBuffer> {
+        let x = operand.source;
         let (weight, source_type) = self.weights.projection_ref(name)?;
         let (rows, k) = matrix_shape(x.shape(), "linear input")?;
         let (n, width) = matrix_shape(weight.shape, name)?;
@@ -368,14 +412,12 @@ impl Encode<'_, '_> {
         } else if short || vector || wide {
             // Pack once rather than once per output tile. Include the trained
             // Q-A/KV and shared gate/up slices even when stored separately.
-            let packed;
             let input = if rows >= 2048
                 && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
                 && n % 64 == 0
                 && weight.buffer.dtype() == DType::BF16
             {
-                packed = self.bf16(input)?;
-                &packed
+                operand.view(self, true)?
             } else {
                 input
             };
