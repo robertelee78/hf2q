@@ -151,7 +151,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.29.1 -> 0.29.4 (`cd13fce` -> `ccc1de1`): both witness
 /// ops and all four selection shaders remain byte-identical. This does not
 /// qualify other model paths or the new packed expert operations.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.4";
+/// Re-reviewed 0.29.4 -> 0.29.6 (`ccc1de1` -> `b4b2f94`): ordered matrix
+/// operations and V4.1 query changes leave both witness ops and all four
+/// selection shaders byte-identical. This preserves only the routing protocol.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.6";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
