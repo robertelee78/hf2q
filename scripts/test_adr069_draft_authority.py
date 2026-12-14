@@ -1,5 +1,7 @@
 """Negative controls for the ADR-069 D3 evidence reader (no weights or network)."""
 
+import os
+from pathlib import Path
 import unittest
 
 import adr069_draft_authority as d3
@@ -16,11 +18,36 @@ class DraftAuthority(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'payload'):
             d3.check_payload(self.hub, 'inco')
 
-    def test_evaluation_tokenizer_is_not_the_updated_encoder(self):
+    def test_reject_evaluation_encoder_in_payload(self):
         self.hub['target']['files']['encoding_qwen4.py']['sha256'] = self.proof['sources'][
             'evaluation.encoding_qwen4.py']['sha256']
         with self.assertRaisesRegex(ValueError, 'payload'):
             d3.check_payload(self.hub, 'target')
+
+    def test_evaluation_tokenizer_is_not_the_updated_encoder(self):
+        provider = self.hub['target']['files']
+        with self.assertRaisesRegex(ValueError, 'evaluation tokenizer provenance'):
+            d3.check_evaluation_tokenizer(provider, provider, self.proof['target']['tokenizer'])
+
+    def test_reject_saturated_first_page_as_complete(self):
+        pages = d3.decode(d3.DISCOVERY.read_bytes())
+        pages['qwen4-35b-a3b-dflash'].pop()
+        with self.assertRaisesRegex(ValueError, 'unread discovery page'):
+            d3.check_discovery(self.proof, pages)
+
+    def test_second_page_requires_disposition(self):
+        pages = d3.decode(d3.DISCOVERY.read_bytes())
+        hit = pages['qwen4-35b-a3b-dflash'][1]['body'][0]
+        del self.proof['candidates'][hit['id'] + '@' + hit['sha']]
+        with self.assertRaisesRegex(ValueError, 'undisposed discovery hit'):
+            d3.check_discovery(self.proof, pages)
+
+    @unittest.skipUnless(os.getenv('D3_RAW') and os.getenv('D3_ORACLE'), 'requires retained D3/B2 evidence')
+    def test_retained_evidence_replay(self):
+        raw = d3.Evidence(Path(os.environ['D3_RAW']), False)
+        result = d3.replay(raw, Path(os.environ['D3_ORACLE']))
+        self.assertEqual(result['admitted'], [])
+        self.assertEqual(result['verdicts'], {'incompatible': 5, 'inconclusive-unadmitted': 116})
 
     def test_reject_relabelled_or_omitted_candidate(self):
         for key in ('radix', 'inco', 'excluded'):

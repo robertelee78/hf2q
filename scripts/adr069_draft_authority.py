@@ -9,6 +9,7 @@ only). --oracle names the parent of the two independently frozen B2 captures.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 import hashlib
 from io import BytesIO
 import json
@@ -24,13 +25,14 @@ from verify_family_hub import RESEARCH, SOURCES
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 HUB = RESEARCH / 'adr069-hub-lock.json'
 PROOF = FIXTURES / 'adr069-draft-authority.json'
+DISCOVERY = FIXTURES / 'adr069-draft-discovery.json'
 B2 = FIXTURES / 'adr069-oracle-review.json'
 WEIGHTS = 'model.safetensors'
 AMD = 'amd.taps_think.npz'
 # Closed research set, not a registry. A different revision needs a new review.
-CANDIDATES = '232c151c5a1f684bbbce9cd79af3d752522d600159dda2cdf120e61944b144f4'
+CANDIDATES = '515e14303257f91fdd498f3b483153f6b9a09b1a3e8244136957c4c8b3cc8970'
 CATALOG = '9035861cf5fae5dc86e9b282805a7049699778e146ad63b4cd65a9a2f4d8a569'
-DISPOSITIONS = '3c594cff38dec7b5f728545fcc5dd4aa0cd047051e37698dd7fdc5e369c1f968'
+DISPOSITIONS = '8df36b3b3bb7d472a2e8e9adfc38c18bf6c3717f414c0480e997f879d69715c1'
 
 
 def sha(data):
@@ -68,6 +70,40 @@ def check_scope(hub, proof):
     require(proof['target']['pin'] == pin(hub['target']) and all(
         hub['target']['files'][name]['sha256'] == value
         for name, value in proof['target']['tokenizer'].items()), 'wrong target/tokenizer')
+
+
+def check_discovery(proof, snapshot):
+    require(snapshot.keys() == proof['discovery'].keys(), 'discovery terms changed')
+    for term, pages in snapshot.items():
+        start = f'https://huggingface.co/api/models?search={term}&limit=100&expand=sha'
+        pins = set()
+        require(pages and pages[0]['url'] == start, f'missing initial page: {term}')
+        for i, page in enumerate(pages):
+            stamp = parsedate_to_datetime(page['date']).strftime('%Y-%m-%dT%H:%M:%SZ')
+            require(stamp == proof['discovery_cutoff'], f'wrong discovery cutoff: {term}')
+            if i + 1 < len(pages):
+                url = pages[i + 1]['url']
+                require(url.startswith(start + '&cursor=') and page['link'] == [f'<{url}>; rel="next"'],
+                        f'broken discovery cursor: {term}')
+            else:
+                require(not page['link'], f'unread discovery page: {term}')
+            body = page['body']
+            hits = sorted(row['id'] + '@' + row['sha'] for row in body)
+            require(sha(json.dumps(body, separators=(',', ':')).encode()) == page['body_sha256']
+                    and digest(hits) == page['pins_sha256'], f'discovery page drift: {term}')
+            require(len(hits) == len(set(hits)) and pins.isdisjoint(hits),
+                    f'duplicate discovery hit: {term}')
+            pins.update(hits)
+        require([len(pins), digest(sorted(pins))] == proof['discovery'][term],
+                f'incomplete discovery set: {term}')
+        require(pins <= proof['candidates'].keys(), f'undisposed discovery hit: {term}')
+
+
+def check_evaluation_tokenizer(files, provider, tokenizer):
+    for name in tokenizer:
+        matches = files[name]['git_blob_sha1'] == provider[name]['git_blob_sha1']
+        require(matches == (name in ('tiktoken.model', 'tokenizer_config.json')),
+                'evaluation tokenizer provenance changed')
 
 
 def check_catalog(tensors):
@@ -145,7 +181,8 @@ class Evidence:
         require(len(files) == expected['files'] and expected['license'] == card.get('license')
                 and expected['base'] == card.get('base_model'), f'license or base drift: {key}')
         tokens = sorted(n for n in files if re.search(
-            r'tokeniz|tiktoken|encoding_qwen|chat_template|vocab[.]json|merges[.]txt|shortlist.*npy', n, re.I))
+            r'tokeniz|tiktoken|encoding_qwen|chat_template|vocab[.]json|vocab.*_ids[.]txt|'
+            r'merges[.]txt|shortlist.*npy', n, re.I))
         require(tokens == expected.get('tokenizer_members', []), f'tokenizer inventory: {key}')
         if key in baseline:
             # B1 also adds its own measured SHA-256 to certain Hub rows.
@@ -207,15 +244,19 @@ class Evidence:
 
 
 def replay(raw, oracle):
-    proof = decode(PROOF.read_bytes())
+    data = PROOF.read_bytes()
+    proof = decode(data)
     hub = decode(HUB.read_bytes())
     check_scope(hub, proof)
     check_catalog(proof['catalog'])
-    require(sha(PROOF.read_bytes()) == '9e30b5b067a59564a3d78dc76b6a6be36bc02ceb33b45ca96547f9a344d60a53',
+    require(sha(data) == '92fc3a9f633a69e7d3ff8b3f20b7c56afefca970bb29f9e9410acd37a57a78d0',
             'changed D3 evidence; independent review required')
     for name, expected in proof['bindings'].items():
-        path = B2 if name == B2.name else RESEARCH / name
-        require(sha(path.read_bytes()) == expected, f'changed reference: {name}')
+        root = FIXTURES if name in (B2.name, DISCOVERY.name) else RESEARCH
+        data = (root / name).read_bytes()
+        require(sha(data) == expected, f'changed reference: {name}')
+        if name == DISCOVERY.name:
+            check_discovery(proof, decode(data))
     for key in ('target', 'radix', 'inco'):
         check_payload(hub, key)
     oracle_witnesses(oracle, proof, hub['target']['revision'])
@@ -225,17 +266,14 @@ def replay(raw, oracle):
     for file, (key, identity) in proof['lineage'].items():
         files, _ = raw.publication(file, key, identity)
         if file == 'radix.target.json':
-            provider = hub['target']['files']
-            for n in proof['target']['tokenizer']:
-                matches = files[n]['git_blob_sha1'] == provider[n]['git_blob_sha1']
-                require(matches == (n in ('tiktoken.model', 'tokenizer_config.json')),
-                        'evaluation tokenizer provenance changed')
+            check_evaluation_tokenizer(files, hub['target']['files'], proof['target']['tokenizer'])
     with ThreadPoolExecutor(max_workers=4) as pool:
         for _ in pool.map(lambda item: raw.candidate(item, baseline), proof['candidates'].items()):
             pass
         foreign = [value for value in pool.map(raw.source, proof['sources'].items()) if value]
     require(foreign == [proof['amd_foreign_capture']], 'AMD archive inventory differs')
     return {'target': proof['target'], 'verdicts': Counter(v['verdict'] for v in proof['candidates'].values()),
+            'discovery_cutoff': proof['discovery_cutoff'], 'discovery': proof['discovery'],
             'pinned_sources': len(proof['sources']), 'catalog_per_bf16_draft': len(proof['catalog']),
             'b2_control': 'two captures; three distinct tiny taps, separate real-shape MTP',
             'authority': 'no exact-target paired export established; no candidate graph executed',
