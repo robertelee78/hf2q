@@ -60,7 +60,7 @@ impl<'a> Encode<'a, '_> {
             self.hc_post_into(&state, &y, &post, &comb, &input)?;
             self.session.barrier();
             if layer + 1 == DECODE_PREFIX_LAYERS {
-                *prefix = Some(self.submit_decode_prefix()?);
+                *prefix = Some(self.submit_layer_prefix()?);
             }
         }
         let logits = self.forward_logits(&input, &ffn)?;

@@ -310,7 +310,7 @@ impl Flash1017 {
                     );
                 }
                 if decode && layer + 1 == DECODE_PREFIX_LAYERS {
-                    prefix = Some(graph.submit_decode_prefix()?);
+                    prefix = Some(graph.submit_layer_prefix()?);
                 }
             }
             for lane in &mut lanes {
@@ -330,7 +330,7 @@ impl Flash1017 {
             }
             Ok(())
         })();
-        finish_decode(session, prefix)?;
+        finish_layers(session, prefix)?;
         encoded?;
         ensure!(
             invalid.as_slice::<u32>()?[0] == 0,

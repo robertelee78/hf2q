@@ -520,8 +520,8 @@ impl Flash1017 {
         })();
         let next = std::mem::take(&mut scratch.next);
         if encoded.is_ok() && !next.is_empty() {
-            // Layer uploads now own their bytes. Only CPU work overlaps the
-            // single GPU submission; settle it even if the successor fails.
+            // Layer uploads own their bytes. Drain both commands even when
+            // the gather or either GPU command fails before publication.
             let submitted = session.commit();
             tracing::debug!(start, rows, next = next.len(), "Flash-1017 Engram read-ahead");
             let prepared = (|| -> Result<()> {
@@ -530,10 +530,12 @@ impl Flash1017 {
                 self.reader.prefetch_flash1017(ids, next.len())?.wait()?;
                 Ok(())
             })();
-            submitted.wait_until_completed()?;
+            let tail = submitted.wait_until_completed();
+            drain_prefix(prefix)?;
+            tail?;
             prepared?;
         } else {
-            finish_decode(session, prefix)?;
+            finish_layers(session, prefix)?;
         }
         let logits = encoded?;
         ensure!(
@@ -546,23 +548,28 @@ impl Flash1017 {
     }
 }
 
-fn finish_decode(
+fn finish_layers(
     session: GraphSession<'_>,
     prefix: Option<mlx_native::CommandEncoder>,
 ) -> Result<()> {
     // Drain even a partially encoded tail before rollback. Same-queue
     // ordering covers dependencies, not the earlier command's status.
     let tail = session.finish();
-    if let Some(first) = prefix {
-        first.wait_until_completed()?;
-        first.accumulate_gpu_busy();
-    }
+    drain_prefix(prefix)?;
     tail?;
     Ok(())
 }
 
+fn drain_prefix(prefix: Option<mlx_native::CommandEncoder>) -> Result<()> {
+    if let Some(first) = prefix {
+        first.wait_until_completed()?;
+        first.accumulate_gpu_busy();
+    }
+    Ok(())
+}
+
 impl<'a> Encode<'a, '_> {
-    fn submit_decode_prefix(&mut self) -> Result<mlx_native::CommandEncoder> {
+    fn submit_layer_prefix(&mut self) -> Result<mlx_native::CommandEncoder> {
         let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
         let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
         prefix.commit();
@@ -632,16 +639,21 @@ impl<'a> Encode<'a, '_> {
         scratch: &mut MlxBufferPool,
         prefix: &mut Option<mlx_native::CommandEncoder>,
     ) -> Result<Option<MlxBuffer>> {
-        // Ordinary single-token decode and short verification can submit
-        // the same prefix. Neither carries prompt read-ahead.
-        let overlap = step == Step::All
-            && (self.rows == 1 || (taps.is_some() && self.rows <= 6))
+        // One wide layer covers the remaining host encode. Never pipeline
+        // transient prompt buffers with unretained Metal references.
+        let prompt = matches!(step, Step::Encode | Step::Replay)
+            && self.rows >= 2048
+            && taps.is_none()
+            && super::submission::retained_reference_pipeline_enabled();
+        let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
+        let overlap = (prompt || decode)
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && text_mask.is_none()
             && glp.is_none();
         #[cfg(test)]
         let overlap = overlap && !trace::capturing();
+        let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
         let mut cropped = None;
         for layer in 0..self.cfg.layer_plans.len() {
             if matches!(step, Step::Encode | Step::Replay)
@@ -667,8 +679,8 @@ impl<'a> Encode<'a, '_> {
                 taps,
                 cropped.as_ref().or(text_mask),
             )?;
-            if overlap && layer + 1 == DECODE_PREFIX_LAYERS {
-                *prefix = Some(self.submit_decode_prefix()?);
+            if overlap && layer + 1 == prefix_layers {
+                *prefix = Some(self.submit_layer_prefix()?);
             }
         }
         #[cfg(test)]

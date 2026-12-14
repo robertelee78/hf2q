@@ -89,8 +89,8 @@ fn served_encoder_cut() -> Result<()> {
     let (mut session, draft) = PrefixSession::load(
         GgufFile::open(bundle.first_shard_path())?,
         GpuContext::new()?,
+        4096,
         2048,
-        1024,
         Execution::Served,
         &meta.text.identity_sha256,
         None,
@@ -126,8 +126,17 @@ fn served_encoder_cut() -> Result<()> {
 
     // Different pool parities, ring wrap, all header cuts, and the minimum
     // replay. The extra one in each request is the fresh final ID.
-    for (cut, distance, rows) in [(511, 2, 513), (512, 1, 128), (639, 3, 384), (509, 2, 1408)] {
+    // Keep the original 1024-row schedules. The last case cancels after
+    // a wide Encode with a pending 384-row successor, then retries it.
+    for (cut, distance, rows, budget) in [
+        (511, 2, 513, 1024),
+        (512, 1, 128, 1024),
+        (639, 3, 384, 1024),
+        (509, 2, 1408, 1024),
+        (512, 1, 2432, 2048),
+    ] {
         session.reset()?;
+        session.max_rows = budget;
         let mut base = vec![0, 128799];
         base.extend(
             [3476, 477, 277, 5801, 734, 26084]
@@ -187,7 +196,7 @@ fn served_encoder_cut() -> Result<()> {
         let mut run =
             |ids: &[u32], left| model.prompt_chunk(ids, &[], left, Some(&draft), &mut scratch);
         let mut left = rows;
-        for chunk in edited[cut..cut + rows].chunks(1024) {
+        for chunk in edited[cut..cut + rows].chunks(budget) {
             left -= chunk.len();
             let _ = run(chunk, left)?;
         }
