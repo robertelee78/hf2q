@@ -379,7 +379,6 @@ fn resolve(path: &Path) -> Result<ResolvedSplitBundle> {
         .context("expected a Qwen4 descriptor or portable manifest, not a loose shard")
 }
 
-#[cfg(test)]
 pub(crate) fn open_paired(path: &Path) -> Result<(GgufFile, GgufFile)> {
     let bundle = resolve(path)?;
     ensure!(
