@@ -232,7 +232,7 @@ impl Flash1017 {
             gguf,
             EngramReaderConfig {
                 max_selected_rows,
-                workers: max_selected_rows.min(4),
+                workers: max_selected_rows.min(EngramReaderConfig::FLASH1017_WORKERS),
                 ..Default::default()
             },
         )?;
@@ -456,7 +456,7 @@ impl Flash1017 {
                     .context("Engram lookahead mismatch")?,
             )
         } else {
-            Gather::Reading(self.reader.prefetch(hashes)?)
+            Gather::Reading(self.reader.prefetch_flash1017(hashes, rows)?)
         };
         let mut session = executor
             .begin()
@@ -527,7 +527,7 @@ impl Flash1017 {
             let prepared = (|| -> Result<()> {
                 let ids = &mut self.hashes[..extra.engram.output_len(next.len())?];
                 append.preview_text(next, ids)?;
-                self.reader.gather(ids)?;
+                self.reader.prefetch_flash1017(ids, next.len())?.wait()?;
                 Ok(())
             })();
             submitted.wait_until_completed()?;

@@ -33,6 +33,12 @@ pub struct EngramReaderConfig {
     pub io_policy: EngramIoPolicy,
 }
 
+impl EngramReaderConfig {
+    // Four-way parallelism for overlapped chunks, up to sixteen reads
+    // in flight for the 48 uncached row reads in a singleton decode.
+    pub(crate) const FLASH1017_WORKERS: usize = 16;
+}
+
 impl Default for EngramReaderConfig {
     fn default() -> Self {
         Self {
@@ -378,6 +384,24 @@ impl EngramReader {
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
+        self.prefetch_groups::<1>(rows)
+    }
+
+    pub(in crate::inference::models::deepseek4) fn prefetch_flash1017(
+        &mut self,
+        rows: &[u64],
+        tokens: usize,
+    ) -> Result<EngramPrefetch<'_>> {
+        // Multi-token work still uses at most four threads. Both paths
+        // share fixed partitions, staging capacity and cancellation.
+        if tokens == 1 {
+            self.prefetch(rows)
+        } else {
+            self.prefetch_groups::<4>(rows)
+        }
+    }
+
+    fn prefetch_groups<const GROUP: usize>(&mut self, rows: &[u64]) -> Result<EngramPrefetch<'_>> {
         // Handles can remain only if a caller deliberately forgot its guard.
         // Reclaim those before touching any staging or starting another job.
         self.selected_rows = 0;
@@ -428,18 +452,23 @@ impl EngramReader {
         self.cancellation
             .completed_reads
             .store(0, Ordering::Release);
-        for worker_index in 0..self.workers.len() {
-            if lock(&self.workers[worker_index]).row_count == 0 {
-                continue;
+        for (worker_index, group) in self.workers.chunks(GROUP).enumerate() {
+            if lock(&group[0]).row_count == 0 {
+                break;
             }
-            let worker = Arc::clone(&self.workers[worker_index]);
+            let partitions = std::array::from_fn::<_, GROUP, _>(|i| group.get(i).cloned());
             let file = Arc::clone(&self.file);
             let cancellation = Arc::clone(&self.cancellation);
             let decoder = self.decoder;
             let source_range = self.source_range.clone();
             let handle = thread::Builder::new()
                 .stack_size(WORKER_STACK_BYTES)
-                .spawn(move || read_partition(worker, file, decoder, source_range, cancellation));
+                .spawn(move || {
+                    for worker in partitions.into_iter().flatten() {
+                        read_partition(worker, &file, decoder, source_range.clone(), &cancellation)?;
+                    }
+                    Ok(())
+                });
             match handle {
                 Ok(handle) => self.handles[worker_index] = Some(handle),
                 Err(error) => {
@@ -573,13 +602,13 @@ impl Drop for EngramPrefetch<'_> {
 
 fn read_partition(
     worker: Arc<Mutex<WorkerStaging>>,
-    file: Arc<File>,
+    file: &File,
     decoder: GgufRowDecoder,
     source: Range<u64>,
-    cancellation: Arc<Cancellation>,
+    cancellation: &Cancellation,
 ) -> Result<()> {
     let mut on_failure = CancelOnFailure {
-        cancellation: &cancellation,
+        cancellation,
         succeeded: false,
     };
     let mut staging = lock(&worker);
@@ -600,7 +629,7 @@ fn read_partition(
             |offset, bytes| {
                 #[cfg(test)]
                 if let Some(hook) = &cancellation.hook {
-                    hook.boundary(offset, &cancellation)?;
+                    hook.boundary(offset, cancellation)?;
                 }
                 if cancellation.is_cancelled() {
                     cancelled_at_boundary = true;
