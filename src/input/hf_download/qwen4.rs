@@ -18,7 +18,7 @@ const SHARDS: usize = 33;
 // The complete Hub listing is checked, but .gitattributes and tokenizer-compat/
 // are not native inputs. In particular, never substitute the Jinja tokenizer for
 // the original BPE. Python sources are authenticated data, never executed.
-pub(super) const NATIVE_METADATA: &[&str] = &[
+pub(crate) const NATIVE_METADATA: &[&str] = &[
     "LICENSE",
     "README-tokenizer.md",
     "README.md",

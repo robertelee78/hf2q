@@ -443,6 +443,16 @@ fn run(cli: Cli) -> Result<(), AppError> {
         // exit-3 is the documented signal.
         Command::Cache(args) => serve::cmd_cache(args).map_err(AppError::Input),
         Command::Convert(args) => {
+            if let Some(family) = &args.experimental_family {
+                return convert::arch::qwen4exp::convert(
+                    family,
+                    args.hf_dir.as_deref().expect("clap requires hf_dir"),
+                    args.quant.as_deref().expect("clap requires quant"),
+                    args.output.as_deref().expect("clap requires output"),
+                    args.text_only,
+                    args.dry_run,
+                ).map_err(AppError::Input);
+            }
             if let Some(arch) = &args.experimental_catalog {
                 let source = args.hf_dir.as_deref().filter(|p| p.is_dir()).ok_or_else(|| {
                     AppError::Input(anyhow::anyhow!(
@@ -467,7 +477,9 @@ fn cmd_catalog(
         .inspect_catalog(arch, path, projector)
         .map_err(AppError::Input)?;
     println!("{report}");
-    println!("Catalog only: no payload verification, conversion or runtime admission.");
+    if !core::split_artifact::is_split_document_path(path) || arch != "qwen4exp" {
+        println!("Catalog only: no payload verification, conversion or runtime admission.");
+    }
     Ok(())
 }
 

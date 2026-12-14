@@ -448,6 +448,20 @@ pub struct ConvertCliArgs {
     )]
     pub experimental_catalog: Option<String>,
 
+    /// Convert the pinned local Qwen4 checkpoint (qwen4exp), or the exact
+    /// ADR-069 proof fixture (qwen4exp-b2). Requires HF2Q_UNSAFE_EXPERIMENTS=1,
+    /// --quant bf16 and a new .hf2q.json output. Includes vision unless --text-only.
+    #[arg(
+        long, value_parser = ["qwen4exp", "qwen4exp-b2"],
+        requires_all = ["hf_dir", "quant", "output"],
+        conflicts_with_all = [
+            "experimental_catalog", "repo", "revision", "source_repo", "source_revision",
+            "source_ref", "imatrix", "imatrix_corpus", "imatrix_out", "imatrix_n_ctx",
+            "mmproj", "mmproj_output"
+        ]
+    )]
+    pub experimental_family: Option<String>,
+
     /// Compatibility spelling for a Hugging Face model reference. Downloads
     /// use hf2q's in-process `hf-hub` client and standard Hub cache/token
     /// discovery; no Python or external Hub CLI is required.
@@ -538,9 +552,9 @@ pub struct ConvertCliArgs {
     pub quant: Option<String>,
 
     /// Destination file or existing directory. DeepSeek-V4.1 text/default
-    /// conversion requires .hf2q.json and publishes an immutable GGUF set;
-    /// --mmproj and other families write one GGUF. Remote models default to
-    /// the managed hf2q model directory. No implicit overwrites.
+    /// and experimental Qwen4 conversion require .hf2q.json and publish an
+    /// immutable GGUF set; --mmproj and other families write one GGUF.
+    /// Remote models default to the managed model directory. No implicit overwrites.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 

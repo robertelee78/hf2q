@@ -13,6 +13,39 @@ use crate::models::vit::convert::hf_vit_name_to_gguf;
 
 type Shape = &'static [usize];
 
+/// The proof checkpoint has its own pinned lock and profile. It shares
+/// every mapping and transform, not admission to the production geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    B1,
+    B2,
+}
+
+impl Profile {
+    pub fn pick<T>(self, full: T, proof: T) -> T {
+        match self {
+            Self::B1 => full,
+            Self::B2 => proof,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.pick("qwen4exp-bf16", "qwen4exp-b2-bf16")
+    }
+
+    pub fn layers(self) -> usize {
+        self.pick(LAYERS, 4)
+    }
+
+    pub fn hidden(self) -> u32 {
+        self.pick(2048, 16)
+    }
+
+    fn shape(self, full: Shape, proof: Shape) -> Shape {
+        self.pick(full, proof)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Tensor {
     pub name: String,
@@ -87,40 +120,47 @@ impl Mapping {
 }
 
 pub(super) struct Catalog {
+    pub profile: Profile,
     pub text: Vec<Mapping>,
     pub vision: Vec<Mapping>,
 }
 
 impl Catalog {
     pub fn new(layers: &Plan) -> Result<Self> {
-        let mut text = Vec::with_capacity(1005);
-        one(&mut text, "lm_head.weight", "output.weight", &[248320, 2048]);
-        one(&mut text, "model.language_model.embed_tokens.weight", "token_embd.weight", &[248320, 2048]);
-        mixer(&mut text, "model.language_model", "output_hc");
-        for (i, layer) in layers.iter().enumerate() {
-            let source = if i == LAYERS {
+        Self::for_profile(layers, Profile::B1)
+    }
+
+    pub fn for_profile(layers: &Plan, p: Profile) -> Result<Self> {
+        let mut text = Vec::with_capacity(p.pick(1005, 140));
+        let embedding = p.shape(&[248320, 2048], &[248320, 16]);
+        one(&mut text, "lm_head.weight", "output.weight", embedding);
+        one(&mut text, "model.language_model.embed_tokens.weight", "token_embd.weight", embedding);
+        mixer(&mut text, "model.language_model", "output_hc", p);
+        for (i, layer) in layers[..p.layers()].iter().chain(&layers[LAYERS..]).enumerate() {
+            let source = if i == p.layers() {
                 "mtp.layers.0".into()
             } else {
                 format!("model.language_model.layers.{i}")
             };
             let block = format!("blk.{i}");
-            decoder(&mut text, &source, &block, *layer);
+            decoder(&mut text, &source, &block, *layer, p);
             if i == PLE_LAYER {
-                ple(&mut text, &source, &block);
+                ple(&mut text, &source, &block, p);
             }
         }
-        mixer(&mut text, "mtp", "blk.40.nextn.hc_head");
-        one(&mut text, "mtp.pre_fc_norm_embedding.weight", "blk.40.nextn.enorm.weight", &[2048]);
-        one(&mut text, "mtp.pre_fc_norm_hidden.weight", "blk.40.nextn.hnorm.weight", &[8192]);
+        let mtp = format!("blk.{}.nextn", p.layers());
+        mixer(&mut text, "mtp", &format!("{mtp}.hc_head"), p);
+        one(&mut text, "mtp.pre_fc_norm_embedding.weight", &format!("{mtp}.enorm.weight"), p.shape(&[2048], &[16]));
+        one(&mut text, "mtp.pre_fc_norm_hidden.weight", &format!("{mtp}.hnorm.weight"), p.shape(&[8192], &[64]));
         text.push(Mapping::Join {
             sources: vec![
-                Tensor::new("mtp.fc_embedding.weight", &[2048, 2048]),
-                Tensor::new("mtp.fc_hidden.weight", &[2048, 2048]),
+                Tensor::new("mtp.fc_embedding.weight", p.shape(&[2048, 2048], &[16, 16])),
+                Tensor::new("mtp.fc_hidden.weight", p.shape(&[2048, 2048], &[16, 16])),
             ],
             axis: 1,
-            output: Tensor::new("blk.40.nextn.eh_proj.weight", &[2048, 4096]),
+            output: Tensor::new(format!("{mtp}.eh_proj.weight"), p.shape(&[2048, 4096], &[16, 32])),
         });
-        let catalog = Self { text, vision: vision()? };
+        let catalog = Self { profile: p, text, vision: vision(p)? };
         for mapping in catalog.text.iter().chain(&catalog.vision) {
             mapping.check_layout()?;
         }
@@ -144,13 +184,13 @@ fn one(list: &mut Vec<Mapping>, hf: &str, gguf: &str, shape: Shape) {
     list.push(Mapping::One { source: Tensor::new(hf, shape), output: Tensor::new(gguf, shape) });
 }
 
-fn mixer(list: &mut Vec<Mapping>, hf: &str, gguf: &str) {
-    const MIXER: &[Entry] = &[
-        ("hc_norm", "norm", &[8192]),
-        ("input_mix_weight_down", "down", &[256, 8192]),
-        ("input_mix_weight_up", "up", &[8192, 256]),
+fn mixer(list: &mut Vec<Mapping>, hf: &str, gguf: &str, p: Profile) {
+    let mixer: &[Entry] = &[
+        ("hc_norm", "norm", p.shape(&[8192], &[64])),
+        ("input_mix_weight_down", "down", p.shape(&[256, 8192], &[4, 64])),
+        ("input_mix_weight_up", "up", p.shape(&[8192, 256], &[64, 4])),
     ];
-    for &(suffix, label, shape) in MIXER {
+    for &(suffix, label, shape) in mixer {
         one(list, &format!("{hf}.hyper_connection_mixer.{suffix}.weight"),
             &format!("{gguf}_{label}.weight"), shape);
     }
@@ -158,92 +198,92 @@ fn mixer(list: &mut Vec<Mapping>, hf: &str, gguf: &str) {
 
 type Entry = (&'static str, &'static str, Shape);
 
-fn decoder(list: &mut Vec<Mapping>, hf: &str, gguf: &str, kind: Layer) {
-    const MOE: &[Entry] = &[
-        ("mlp.gate.weight", "ffn_gate_inp.weight", &[256, 2048]),
-        ("mlp.experts.down_proj", "ffn_down_exps.weight", &[256, 2048, 512]),
-        ("mlp.experts.gate_up_proj", "ffn_gate_up_exps.weight", &[256, 1024, 2048]),
-        ("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", &[2048, 512]),
-        ("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", &[512, 2048]),
-        ("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", &[512, 2048]),
+fn decoder(list: &mut Vec<Mapping>, hf: &str, gguf: &str, kind: Layer, p: Profile) {
+    let moe: &[Entry] = &[
+        ("mlp.gate.weight", "ffn_gate_inp.weight", p.shape(&[256, 2048], &[8, 16])),
+        ("mlp.experts.down_proj", "ffn_down_exps.weight", p.shape(&[256, 2048, 512], &[8, 16, 12])),
+        ("mlp.experts.gate_up_proj", "ffn_gate_up_exps.weight", p.shape(&[256, 1024, 2048], &[8, 24, 16])),
+        ("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", p.shape(&[2048, 512], &[16, 12])),
+        ("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", p.shape(&[512, 2048], &[12, 16])),
+        ("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", p.shape(&[512, 2048], &[12, 16])),
     ];
-    const GDN: &[Entry] = &[
-        ("linear_attn.A_log", "ssm_a", &[32]),
-        ("linear_attn.dt_bias", "ssm_dt.bias", &[32]),
-        ("linear_attn.in_proj_a.weight", "ssm_alpha.weight", &[32, 2048]),
-        ("linear_attn.in_proj_b.weight", "ssm_beta.weight", &[32, 2048]),
-        ("linear_attn.in_proj_qkv.weight", "attn_qkv.weight", &[8192, 2048]),
-        ("linear_attn.in_proj_z.weight", "attn_gate.weight", &[4096, 2048]),
-        ("linear_attn.norm.weight", "ssm_norm.weight", &[128]),
-        ("linear_attn.out_proj.weight", "ssm_out.weight", &[2048, 4096]),
+    let gdn: &[Entry] = &[
+        ("linear_attn.A_log", "ssm_a", p.shape(&[32], &[4])),
+        ("linear_attn.dt_bias", "ssm_dt.bias", p.shape(&[32], &[4])),
+        ("linear_attn.in_proj_a.weight", "ssm_alpha.weight", p.shape(&[32, 2048], &[4, 16])),
+        ("linear_attn.in_proj_b.weight", "ssm_beta.weight", p.shape(&[32, 2048], &[4, 16])),
+        ("linear_attn.in_proj_qkv.weight", "attn_qkv.weight", p.shape(&[8192, 2048], &[64, 16])),
+        ("linear_attn.in_proj_z.weight", "attn_gate.weight", p.shape(&[4096, 2048], &[32, 16])),
+        ("linear_attn.norm.weight", "ssm_norm.weight", p.shape(&[128], &[8])),
+        ("linear_attn.out_proj.weight", "ssm_out.weight", p.shape(&[2048, 4096], &[16, 32])),
     ];
-    const QSA: &[Entry] = &[
-        ("self_attn.q_proj.weight", "attn_q.weight", &[8192, 2048]),
-        ("self_attn.k_proj.weight", "attn_k.weight", &[512, 2048]),
-        ("self_attn.v_proj.weight", "attn_v.weight", &[512, 2048]),
-        ("self_attn.o_proj.weight", "attn_output.weight", &[2048, 4096]),
-        ("self_attn.q_norm.weight", "attn_q_norm.weight", &[256]),
-        ("self_attn.k_norm.weight", "attn_k_norm.weight", &[256]),
-        ("self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight", &[128]),
-        ("self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight", &[128]),
+    let qsa: &[Entry] = &[
+        ("self_attn.q_proj.weight", "attn_q.weight", p.shape(&[8192, 2048], &[256, 16])),
+        ("self_attn.k_proj.weight", "attn_k.weight", p.shape(&[512, 2048], &[32, 16])),
+        ("self_attn.v_proj.weight", "attn_v.weight", p.shape(&[512, 2048], &[32, 16])),
+        ("self_attn.o_proj.weight", "attn_output.weight", p.shape(&[2048, 4096], &[16, 128])),
+        ("self_attn.q_norm.weight", "attn_q_norm.weight", p.shape(&[256], &[32])),
+        ("self_attn.k_norm.weight", "attn_k_norm.weight", p.shape(&[256], &[32])),
+        ("self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight", p.shape(&[128], &[16])),
+        ("self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight", p.shape(&[128], &[16])),
     ];
-    const GR: &[Entry] = &[
-        ("hc_norm", "norm", &[8192]),
-        ("block_inject_weight", "inject", &[4, 8192]),
-        ("input_mix_weight_down", "down", &[256, 8192]),
-        ("input_mix_weight_up", "up", &[8192, 256]),
+    let gr: &[Entry] = &[
+        ("hc_norm", "norm", p.shape(&[8192], &[64])),
+        ("block_inject_weight", "inject", p.shape(&[4, 8192], &[4, 64])),
+        ("input_mix_weight_down", "down", p.shape(&[256, 8192], &[4, 64])),
+        ("input_mix_weight_up", "up", p.shape(&[8192, 256], &[64, 4])),
     ];
     for (branch, label) in [("attn", "attn"), ("mlp", "ffn")] {
-        for &(source, target, shape) in GR {
+        for &(source, target, shape) in gr {
             one(list, &format!("{hf}.{branch}_hyper_connection.{source}.weight"),
                 &format!("{gguf}.hc_{label}_{target}.weight"), shape);
         }
     }
     list.push(Mapping::One {
-        source: Tensor::new(format!("{hf}.mlp.shared_expert_gate.weight"), &[1, 2048]),
-        output: Tensor::new(format!("{gguf}.ffn_gate_inp_shexp.weight"), &[2048]),
+        source: Tensor::new(format!("{hf}.mlp.shared_expert_gate.weight"), p.shape(&[1, 2048], &[1, 16])),
+        output: Tensor::new(format!("{gguf}.ffn_gate_inp_shexp.weight"), p.shape(&[2048], &[16])),
     });
     let attention = match kind {
         Layer::DeltaNet => {
-            conv(list, &format!("{hf}.linear_attn"), &format!("{gguf}.ssm"));
-            GDN
+            conv(list, &format!("{hf}.linear_attn"), &format!("{gguf}.ssm"), p);
+            gdn
         }
         Layer::Qsa => {
             list.push(Mapping::Split {
-                source: Tensor::new(format!("{hf}.self_attn.indexer.index_qk_proj.weight"), &[640, 2048]),
+                source: Tensor::new(format!("{hf}.self_attn.indexer.index_qk_proj.weight"), p.shape(&[640, 2048], &[80, 16])),
                 axis: 0,
                 outputs: [
-                    Tensor::new(format!("{gguf}.indexer.q_proj.weight"), &[512, 2048]),
-                    Tensor::new(format!("{gguf}.indexer.k_proj.weight"), &[128, 2048]),
+                    Tensor::new(format!("{gguf}.indexer.q_proj.weight"), p.shape(&[512, 2048], &[64, 16])),
+                    Tensor::new(format!("{gguf}.indexer.k_proj.weight"), p.shape(&[128, 2048], &[16, 16])),
                 ],
             });
-            QSA
+            qsa
         }
     };
-    for &(source, target, shape) in MOE.iter().chain(attention) {
+    for &(source, target, shape) in moe.iter().chain(attention) {
         one(list, &format!("{hf}.{source}"), &format!("{gguf}.{target}"), shape);
     }
 }
 
-fn conv(list: &mut Vec<Mapping>, hf: &str, gguf: &str) {
+fn conv(list: &mut Vec<Mapping>, hf: &str, gguf: &str, p: Profile) {
     list.push(Mapping::One {
-        source: Tensor::new(format!("{hf}.conv1d.weight"), &[8192, 1, 4]),
-        output: Tensor::new(format!("{gguf}_conv1d.weight"), &[8192, 4]),
+        source: Tensor::new(format!("{hf}.conv1d.weight"), p.shape(&[8192, 1, 4], &[64, 1, 4])),
+        output: Tensor::new(format!("{gguf}_conv1d.weight"), p.shape(&[8192, 4], &[64, 4])),
     });
 }
 
-fn ple(list: &mut Vec<Mapping>, hf: &str, gguf: &str) {
+fn ple(list: &mut Vec<Mapping>, hf: &str, gguf: &str, p: Profile) {
     let hf = format!("{hf}.ple");
     let gguf = format!("{gguf}.ple");
-    conv(list, &hf, &gguf);
-    const PLE: &[Entry] = &[
-        ("key_proj", "key", &[8192, 2048]),
-        ("value_proj", "value", &[2048, 2048]),
-        ("norm_conv", "norm_conv", &[8192]),
-        ("norm_query", "norm_query", &[8192]),
-        ("norm_key", "norm_key", &[8192]),
+    conv(list, &hf, &gguf, p);
+    let ple: &[Entry] = &[
+        ("key_proj", "key", p.shape(&[8192, 2048], &[64, 16])),
+        ("value_proj", "value", p.shape(&[2048, 2048], &[16, 16])),
+        ("norm_conv", "norm_conv", p.shape(&[8192], &[64])),
+        ("norm_query", "norm_query", p.shape(&[8192], &[64])),
+        ("norm_key", "norm_key", p.shape(&[8192], &[64])),
     ];
-    for &(source, target, shape) in PLE {
+    for &(source, target, shape) in ple {
         one(list, &format!("{hf}.{source}.weight"), &format!("{gguf}_{target}.weight"), shape);
     }
     const CONTROLS: [(&str, Control, Shape); 3] = [
@@ -258,23 +298,23 @@ fn ple(list: &mut Vec<Mapping>, hf: &str, gguf: &str) {
         });
     }
     list.push(Mapping::Join {
-        sources: (0..TABLE_PARTS).map(|part| Tensor::new(
+        sources: (0..p.pick(TABLE_PARTS, 4)).map(|part| Tensor::new(
             format!("{hf}.ple_embedding.ngram_embedding.shard_{part}.weight"),
-            &[PART_ROWS, 128],
+            p.shape(&[PART_ROWS, 128], &[640, 1]),
         )).collect(),
         axis: 0,
-        output: Tensor::new("per_layer_token_embd.weight", &[TABLE_PARTS * PART_ROWS, 128]),
+        output: Tensor::new("per_layer_token_embd.weight", p.shape(&[TABLE_PARTS * PART_ROWS, 128], &[2560, 1])),
     });
 }
 
-fn vision() -> Result<Vec<Mapping>> {
-    let mut list = Vec::with_capacity(333);
+fn vision(p: Profile) -> Result<Vec<Mapping>> {
+    let mut list = Vec::with_capacity(p.pick(333, 21));
     list.push(Mapping::Split {
-        source: Tensor::new("model.visual.patch_embed.proj.weight", &[1152, 3, 2, 16, 16]),
+        source: Tensor::new("model.visual.patch_embed.proj.weight", p.shape(&[1152, 3, 2, 16, 16], &[16, 3, 2, 16, 16])),
         axis: 2,
         outputs: [
-            Tensor::new("v.patch_embd.weight", &[1152, 3, 16, 16]),
-            Tensor::new("v.patch_embd.weight.1", &[1152, 3, 16, 16]),
+            Tensor::new("v.patch_embd.weight", p.shape(&[1152, 3, 16, 16], &[16, 3, 16, 16])),
+            Tensor::new("v.patch_embd.weight.1", p.shape(&[1152, 3, 16, 16], &[16, 3, 16, 16])),
         ],
     });
     let mut add = |name: String, shape: Shape| -> Result<()> {
@@ -283,27 +323,28 @@ fn vision() -> Result<Vec<Mapping>> {
         list.push(Mapping::One { source: Tensor::new(name, shape), output: Tensor::new(output, shape) });
         Ok(())
     };
-    add("model.visual.patch_embed.proj.bias".into(), &[1152])?;
-    add("model.visual.pos_embed.weight".into(), &[2304, 1152])?;
-    const MERGER: &[(&str, Shape, Shape)] = &[
-        ("norm", &[1152], &[1152]),
-        ("linear_fc1", &[4608, 4608], &[4608]),
-        ("linear_fc2", &[2048, 4608], &[2048]),
+    let hidden = p.shape(&[1152], &[16]);
+    add("model.visual.patch_embed.proj.bias".into(), hidden)?;
+    add("model.visual.pos_embed.weight".into(), p.shape(&[2304, 1152], &[16, 16]))?;
+    let merger: &[(&str, Shape, Shape)] = &[
+        ("norm", hidden, hidden),
+        ("linear_fc1", p.shape(&[4608, 4608], &[64, 64]), p.shape(&[4608], &[64])),
+        ("linear_fc2", p.shape(&[2048, 4608], &[16, 64]), p.shape(&[2048], &[16])),
     ];
-    const BLOCK: &[(&str, Shape, Shape)] = &[
-        ("attn.qkv", &[3456, 1152], &[3456]),
-        ("attn.proj", &[1152, 1152], &[1152]),
-        ("mlp.linear_fc1", &[4304, 1152], &[4304]),
-        ("mlp.linear_fc2", &[1152, 4304], &[1152]),
-        ("norm1", &[1152], &[1152]),
-        ("norm2", &[1152], &[1152]),
+    let block: &[(&str, Shape, Shape)] = &[
+        ("attn.qkv", p.shape(&[3456, 1152], &[48, 16]), p.shape(&[3456], &[48])),
+        ("attn.proj", p.shape(&[1152, 1152], &[16, 16]), hidden),
+        ("mlp.linear_fc1", p.shape(&[4304, 1152], &[32, 16]), p.shape(&[4304], &[32])),
+        ("mlp.linear_fc2", p.shape(&[1152, 4304], &[16, 32]), hidden),
+        ("norm1", hidden, hidden),
+        ("norm2", hidden, hidden),
     ];
-    for &(name, weight, bias) in MERGER {
+    for &(name, weight, bias) in merger {
         add(format!("model.visual.merger.{name}.weight"), weight)?;
         add(format!("model.visual.merger.{name}.bias"), bias)?;
     }
-    for i in 0..VISION_LAYERS {
-        for &(name, weight, bias) in BLOCK {
+    for i in 0..p.pick(VISION_LAYERS, 1) {
+        for &(name, weight, bias) in block {
             add(format!("model.visual.blocks.{i}.{name}.weight"), weight)?;
             add(format!("model.visual.blocks.{i}.{name}.bias"), bias)?;
         }

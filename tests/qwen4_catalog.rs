@@ -32,3 +32,26 @@ fn catalog_requires_acknowledgement_and_never_uses_legacy_resolution() {
         .assert().code(3).stderr(contains("qwen4_moe is catalog-only"));
     assert!(!output.exists());
 }
+
+#[test]
+fn qwen4_conversion_requires_explicit_local_source_precision_and_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("result.hf2q.json");
+    let command = || {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.arg("convert").arg(dir.path()).args(["--experimental-family", "qwen4exp", "-o"])
+            .arg(&output);
+        cmd
+    };
+    command().env_remove("HF2Q_UNSAFE_EXPERIMENTS").args(["--quant", "bf16"])
+        .assert().code(3).stderr(contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    command().env("HF2Q_UNSAFE_EXPERIMENTS", "1").args(["--quant", "f16"])
+        .assert().code(3).stderr(contains("requires --quant bf16"));
+    for args in [vec![], vec!["--quant", "bf16", "--mmproj"],
+        vec!["--quant", "bf16", "--imatrix", "x"],
+        vec!["--quant", "bf16", "--experimental-catalog", "qwen4exp"]]
+    {
+        command().env("HF2Q_UNSAFE_EXPERIMENTS", "1").args(args).assert().code(2);
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}

@@ -1,3 +1,4 @@
+mod publication;
 mod source;
 
 use std::collections::BTreeSet;

@@ -1,9 +1,15 @@
-//! ADR-069 C1: the locked Qwen4-35B-A3B source and its GGUF catalog.
-//! No source reader, conversion policy, model initialization or serving route.
+//! ADR-069: the exact Qwen4 checkpoint and source-preserving split output.
+//! Conversion and inspection are experimental, never runtime registration.
 
 mod catalog;
 mod gguf;
 mod hf;
+mod layout;
+mod publication;
+mod stream;
+pub(crate) use publication::convert;
+#[cfg(test)]
+pub(crate) use publication::open_paired;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +33,10 @@ fn open(path: &Path) -> Result<File> {
 }
 
 pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
+    if !path.is_dir() && crate::core::split_artifact::is_split_document_path(path) {
+        ensure!(projector.is_none(), "a Qwen4 split manifest owns its projector; omit --mmproj");
+        return publication::inspect(path);
+    }
     let (catalog, inspected) = if path.is_dir() {
         ensure!(projector.is_none(), "HF Qwen4 headers already include vision; --mmproj requires a text GGUF");
         (hf::inspect(path)?, "HF config + index + 33 B1 headers (1466 tensors: 1102 text, 31 MTP, 333 vision)")
