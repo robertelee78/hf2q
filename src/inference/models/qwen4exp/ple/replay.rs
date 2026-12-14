@@ -290,15 +290,21 @@ fn compare_placements(
     }
     ensure!(!observations.is_empty(), "no admitted PLE placement");
     let baseline = observe(device)?;
+    let arms = observations.len();
     let recheck = |placement| -> Result<()> {
         let live = Budget::observe(Some(device), reserve)?.cap(cap, cap);
-        source.admit(
-            placement,
-            Envelope {
-                budget: live,
-                ..envelope
-            },
-        )?;
+        let requested = Envelope {
+            budget: live,
+            ..envelope
+        };
+        if let Err(error) = source.admit(placement, requested) {
+            println!(
+                "{}",
+                json!({"stage":"admission-lost","status":"unresolved","charge":source.charge(placement,requested)?,
+                "reason":error.to_string(),"process":observe(device)?})
+            );
+            return Err(error);
+        }
         Ok(())
     };
     let mut trial = |placement, phase: &str, block, position| -> Result<u64> {
@@ -398,7 +404,7 @@ fn compare_placements(
                 } else {
                     count - 1 - position
                 };
-                let arm = &mut observations[index / copies];
+                let arm = &mut observations[index % arms];
                 let placement = arm.charge.placement;
                 let ns = autoreleasepool(|| trial(placement, phase, block, position))?;
                 let drained = observe(device)?;
@@ -412,7 +418,7 @@ fn compare_placements(
                     "PLE Metal allocations exceed teardown allowance"
                 );
                 if phase == "AA" {
-                    arm.calibration_ns[index % copies][block] = ns;
+                    arm.calibration_ns[index / arms][block] = ns;
                 } else {
                     arm.combined_ns[block] = ns;
                 }

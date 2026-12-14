@@ -4,7 +4,6 @@ use anyhow::{ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use serde::Serialize;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -144,13 +143,7 @@ impl Storage {
         device: Option<&MlxDevice>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        // The split writer dedicates this member to the table. Descriptor
-        // clones share the open-file description; all three arms use the same
-        // no-cache policy, not a fresh pathname or an uncharged file mapping.
-        #[cfg(target_os = "macos")]
-        if unsafe { libc::fcntl(source.file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-            return Err(std::io::Error::last_os_error()).context("Qwen4 PLE F_NOCACHE");
-        }
+        super::VerifiedSet::prepare_table_reads(&source.file)?;
         match placement {
             Placement::Cpu => {
                 let mut data = filled(source.hash.extent()? * source.width, 0u16)?;
