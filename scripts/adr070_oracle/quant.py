@@ -59,10 +59,12 @@ def wire40(packed, scales):
     check_rows(packed, scales, True)
     if scales.shape[-1] % 4:
         raise ValueError('partial superblock')
-    raw = packed.reshape(*scales.shape, 8)
     out = np.empty((*scales.shape[:-1], scales.shape[-1] // 4, 36), np.uint8)
     out[..., :4] = scales.reshape(*out.shape[:-1], 4)
-    qs = out[..., 4:].reshape(*scales.shape, 8)
+    # Keep the superblock axis: the four scale bytes between payloads make
+    # flattening across blocks a copy, leaving the output codes unwritten.
+    raw = packed.reshape(*out.shape[:-1], 4, 8)
+    qs = out[..., 4:].reshape(*out.shape[:-1], 4, 8)
     qs[..., ::2] = (raw[..., :4] & 15) | (raw[..., 4:] << 4)
     qs[..., 1::2] = (raw[..., :4] >> 4) | (raw[..., 4:] & 240)
     return out
