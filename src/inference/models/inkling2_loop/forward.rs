@@ -14,6 +14,7 @@ mod cache;
 pub use cache::Checkpoint;
 
 mod depth;
+pub mod draft;
 #[cfg(test)]
 mod graft;
 mod load;
@@ -49,6 +50,7 @@ struct Bank<'a> {
     identity: String,
     shared: Weights,
     layers: Vec<Weights>,
+    draft: Option<draft::Model>,
     // Field drop order: settle after all weights and all lane buffers.
     _queue: admission::Queue<'a>,
 }
@@ -109,19 +111,33 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
     ) -> Result<Vec<Self>> {
+        Self::place(worker, path, capacity, lanes, false)
+    }
+
+    fn place(
+        worker: &'a Worker<'_>,
+        path: &std::path::Path,
+        capacity: usize,
+        lanes: usize,
+        bundled: bool,
+    ) -> Result<Vec<Self>> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
         ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
         let d = worker.device;
         let set = VerifiedSet::open(path)?;
-        let lease = admission::reserve(d, path, &set, capacity, lanes)?;
+        let lease = admission::reserve(d, path, &set, capacity, lanes, bundled)?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
         let targets = mlx_native::metal::objc::rc::autoreleasepool(|| {
             let (shared, layers) = load::physical_weights(d, &set)?;
+            let draft = bundled
+                .then(|| draft::Model::load(d, &set, &shared))
+                .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
                 shared,
                 layers,
+                draft,
                 _queue: queue,
             });
             (0..lanes)
@@ -169,10 +185,24 @@ impl<'a> Target<'a> {
     }
 
     fn advance(&mut self, token: u32, trace: &mut Trace) -> Result<Row> {
-        self.step(token, trace, true)?.context("missing Inkling head")
+        self.step(token, trace, true)?
+            .context("missing Inkling head")
     }
 
     fn step(&mut self, token: u32, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
+        self.transaction(token, |target| {
+            target
+                .evaluate(token as usize, trace, emit)?
+                .map(|captures| target.head(captures, trace))
+                .transpose()
+        })
+    }
+
+    fn transaction<T>(
+        &mut self,
+        token: u32,
+        evaluate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
         ensure!(
@@ -180,13 +210,10 @@ impl<'a> Target<'a> {
             "padding or invalid Inkling token"
         );
         self.state.begin(&self.slots, self.cursor)?;
-        let result = mlx_native::metal::objc::rc::autoreleasepool(|| {
-            self.evaluate(token as usize, trace, emit)
-        });
+        let result = mlx_native::metal::objc::rc::autoreleasepool(|| evaluate(self));
         match result {
             Ok(row) => {
-                self.state
-                    .publish(&mut self.slots, &mut self.cursor, token);
+                self.state.publish(&mut self.slots, &mut self.cursor, token);
                 Ok(row)
             }
             Err(error) => {
@@ -198,10 +225,14 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn evaluate(&mut self, token: usize, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
+    fn embedding(&self, token: usize) -> Result<Vec<f32>> {
         let width = self.bank.shared.width();
         let start = token * width;
-        let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+        let table = self
+            .bank
+            .shared
+            .get("token_embd.weight")?
+            .as_slice::<bf16>()?;
         let embedding: Vec<_> = table[start..start + width]
             .iter()
             .map(|v| v.to_f32())
@@ -215,6 +246,16 @@ impl<'a> Target<'a> {
         ) {
             *x = bf(*x * g.to_f32());
         }
+        Ok(live)
+    }
+
+    fn evaluate(
+        &mut self,
+        token: usize,
+        trace: &mut Trace,
+        emit: bool,
+    ) -> Result<Option<[Vec<f32>; 4]>> {
+        let mut live = self.embedding(token)?;
         let mut blocks = Vec::with_capacity(4);
         let mut bank = None;
         let mut taps = Vec::new();
@@ -253,24 +294,26 @@ impl<'a> Target<'a> {
             return Ok(None);
         }
         let terminal = depth::terminal(&mut self.ops, &self.bank.shared, &live, &blocks)?;
-        let projected = self
-            .ops
-            .linear(self.bank.shared.get("output.weight")?, &terminal, false)?;
-        let logits = finish_head(projected, self.valid)?;
         taps.push(terminal);
-        let row = Row {
-            logits,
-            captures: taps
-                .try_into()
+        Ok(Some(
+            taps.try_into()
                 .map_err(|_| anyhow::anyhow!("missing target capture"))?,
-        };
+        ))
+    }
+
+    fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
+        let projected =
+            self.ops
+                .linear(self.bank.shared.get("output.weight")?, &captures[3], false)?;
+        let logits = finish_head(projected, self.valid)?;
+        let row = Row { logits, captures };
         if trace.enabled() {
             trace.path = format!("target{}", self.cursor);
             trace.record("captures", &vecs(&row.captures));
             trace.record("logits", &row.logits);
             trace.ints("greedy", &[row.greedy() as i64]);
         }
-        Ok(Some(row))
+        Ok(row)
     }
 }
 

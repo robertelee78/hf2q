@@ -93,6 +93,7 @@ pub(super) fn tiny<'a>(worker: &'a Worker<'_>, root: &Path) -> Result<Target<'a>
         identity: "B2".into(),
         shared,
         layers,
+        draft: None,
         _queue: admission::Queue::new(d, None),
     });
     Target::new(worker, bank, cache::Pool::new(None, 1), 5, 59)
