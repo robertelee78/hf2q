@@ -157,7 +157,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.29.6 -> 0.29.7 (`b4b2f94` -> `48dfe69`): only Inkling
 /// expert operations, their shader, tests and the version pair changed.
 /// Neither Gemma witness operation nor its selection shaders changed.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.7";
+/// Re-reviewed 0.29.7 -> 0.29.9 (`48dfe69` -> `e120ef9`): the registry,
+/// encoder, graph and V4.1 changes leave both routing witness operations and
+/// all four selection shaders untouched. This does not qualify other routes.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.9";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
