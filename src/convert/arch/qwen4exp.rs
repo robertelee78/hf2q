@@ -7,7 +7,7 @@ mod hf;
 mod layout;
 mod publication;
 mod stream;
-pub(crate) use publication::convert;
+pub(crate) use publication::{convert, VerifiedSet};
 #[cfg(test)]
 pub(crate) use publication::open_paired;
 #[cfg(test)]

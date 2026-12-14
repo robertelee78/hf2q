@@ -130,6 +130,10 @@ pub(super) struct StoredTensor {
 }
 
 impl StoredTensor {
+    pub(super) fn into_digest(self) -> (String, String) {
+        (self.name, self.sha256)
+    }
+
     fn new(member: &Member<'_>, dest: Destination<'_>, absolute_offset: u64, hash: Sha256) -> Self {
         Self {
             member: member.name.clone(),
