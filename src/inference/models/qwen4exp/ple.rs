@@ -7,7 +7,7 @@ mod history;
 mod replay;
 mod storage;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::cache::{Cache, Component, Cursor, Ticket, Token};
 use crate::convert::arch::qwen4exp::VerifiedSet;
@@ -19,11 +19,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+pub(crate) use admission::Capacity;
 pub use admission::{Budget, Charge, Comparison, Envelope, Measurement, Placement};
 pub use history::Pending;
 pub use storage::Timing;
 
-const TABLE: &str = "per_layer_token_embd.weight";
+pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
 const HEADS: usize = 16;
 const EOS: u32 = 248044;
 const TAIL: usize = 9;

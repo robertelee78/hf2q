@@ -522,6 +522,7 @@ mod tests {
         (
             std::path::PathBuf::from("/dev/null/synthetic.gguf"),
             EngineConfig {
+                experimental_qwen4_ple: None,
                 operator_model_path: None,
                 tokenizer_path: None,
                 config_path: None,

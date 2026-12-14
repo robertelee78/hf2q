@@ -252,6 +252,23 @@ hf2q never guesses a sibling projector. The command does not load tensor
 payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
+The experimental Qwen4 **resource check** is different. It verifies the
+complete local BF16 bundle, queries live host and Metal limits, and prints a
+JSON budget without mapping weights or starting a server. Choose the PLE
+placement explicitly (`cpu`, `gpu` or `ssd-prefetch`); there is no default.
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model qwen4.hf2q.json \
+  --experimental-qwen4-ple ssd-prefetch --ctx 8192 \
+  --scheduler inflight-batched --max-slots 4 --slot-spill-budget 0 \
+  --lcp-resume-budget 16MiB
+```
+
+`admitted` means the proposed reservation fits, including provisional
+workspace estimates. It does not mean the model can serve requests.
+`serve` with the same flags reports the resource decision, releases the
+reservation and exits with an error while execution is unqualified.
+
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`

@@ -27,7 +27,7 @@ fn hash(sizes: [u64; HEADS]) -> Hash {
     }
 }
 
-fn tiny() -> Result<Descriptor> {
+pub(crate) fn tiny() -> Result<Descriptor> {
     let hash = hash([
         97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173,
     ]);

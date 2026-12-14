@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 pub(super) const BLOCK: usize = 1 << 20;
 pub(super) const STACK: usize = 512 << 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
 pub enum Placement {
     Cpu,
     Gpu,
@@ -30,31 +30,61 @@ pub struct Budget {
     pub(super) registry: Option<u64>,
 }
 
-impl Budget {
-    pub fn observe(device: Option<&MlxDevice>, reserve: usize) -> Result<Self> {
+/// One live sample for both L1 and the whole-model decision. The configured
+/// reserve applies to host capacity, not to each individual allocation.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct Capacity {
+    pub physical_bytes: u64,
+    pub available_bytes: u64,
+    pub recommended_bytes: u64,
+    pub allocated_bytes: u64,
+    pub max_buffer_bytes: u64,
+    pub page: usize,
+    pub registry: Option<u64>,
+}
+
+impl Capacity {
+    pub(crate) fn read(device: Option<&MlxDevice>) -> Result<Self> {
         let mut system = sysinfo::System::new();
         system.refresh_memory();
         let page: usize = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.try_into()?;
         ensure!(page.is_power_of_two(), "invalid host page size");
-        let (metal, buffer) = if let Some(d) = device {
+        let (recommended_bytes, allocated_bytes, max_buffer_bytes) = if let Some(d) = device {
             let m = d.metal_device();
-            let remaining = m
-                .recommended_max_working_set_size()
-                .saturating_sub(m.current_allocated_size() as u64);
             (
-                (remaining as usize).saturating_sub(reserve),
-                m.max_buffer_length() as usize,
+                m.recommended_max_working_set_size(),
+                m.current_allocated_size() as u64,
+                m.max_buffer_length() as u64,
             )
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
         Ok(Self {
-            unified: (system.available_memory() as usize).saturating_sub(reserve),
-            metal,
-            buffer,
+            physical_bytes: system.total_memory(),
+            available_bytes: system.available_memory(),
+            recommended_bytes,
+            allocated_bytes,
+            max_buffer_bytes,
             page,
             registry: device.map(MlxDevice::registry_id),
         })
+    }
+
+    pub(crate) fn budget(self, reserve: usize) -> Budget {
+        Budget {
+            unified: (self.available_bytes as usize).saturating_sub(reserve),
+            metal: (self.recommended_bytes.saturating_sub(self.allocated_bytes) as usize)
+                .saturating_sub(reserve),
+            buffer: self.max_buffer_bytes as usize,
+            page: self.page,
+            registry: self.registry,
+        }
+    }
+}
+
+impl Budget {
+    pub fn observe(device: Option<&MlxDevice>, reserve: usize) -> Result<Self> {
+        Ok(Capacity::read(device)?.budget(reserve))
     }
 
     /// L2 can narrow, never widen, the observed host and device budgets.

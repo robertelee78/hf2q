@@ -199,6 +199,14 @@ async fn resolve_engine_for_request(
     } else {
         return Err(ApiError::model_not_loaded(requested_model).into_response());
     };
+    crate::serve::qwen4_admission::require_ordinary_document(std::path::Path::new(&model_arg))
+        .map_err(|_| {
+            ApiError::invalid_request(
+                "split model is invalid or unavailable for activation",
+                Some("model".into()),
+            )
+            .into_response()
+        })?;
 
     // 2. **Engine-id fast path (pre-iter-209 contract preserved)**.
     //    Pre-iter-209: `req.model` was matched against `engine.model_id()`
