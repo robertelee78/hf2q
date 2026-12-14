@@ -25,7 +25,7 @@ impl Slot {
         self.pending = None;
     }
 
-    fn regions(&self, position: usize, undo: bool) -> [Range<usize>; 6] {
+    pub(in super::super) fn regions(&self, position: usize, undo: bool) -> [Range<usize>; 6] {
         let k = self.shape.kv * self.shape.dim;
         let kv = region(self.capacity(), k, position, undo);
         let input = region(4, k, position, undo);
@@ -37,11 +37,11 @@ impl Slot {
         self.regions(position, undo).iter().map(|r| r.len()).sum()
     }
 
-    pub(in super::super) fn capture(
-        &self,
+    pub(in super::super) fn capture<'a>(
+        &'a self,
         position: usize,
         undo: bool,
-        mut append: impl FnMut(&[u16]),
+        mut append: impl FnMut(&'a [u16]),
     ) -> Result<()> {
         let planes = [&self.keys, &self.values].into_iter().chain(&self.history);
         for (plane, range) in planes.zip(self.regions(position, undo)) {

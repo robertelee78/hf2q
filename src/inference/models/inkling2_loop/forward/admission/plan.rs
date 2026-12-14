@@ -224,6 +224,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn checkpoint_bytes(&self) -> u64 {
+        self.target_per_lane.checkpoint
+    }
+
     pub(crate) fn for_set(
         set: &VerifiedSet,
         capacity: usize,

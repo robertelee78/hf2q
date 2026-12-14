@@ -52,6 +52,7 @@ struct Endpoint {
     arithmetic: &'static str,
     binary_sha256: String,
     activation: String,
+    persistent: bool,
     vocab: Arc<Vocabulary>,
     queue: mpsc::Sender<Job>,
 }
@@ -82,6 +83,7 @@ fn activate(
     identity: String,
     arithmetic: &'static str,
     binary_sha256: String,
+    persistent: bool,
 ) -> Result<(Router, mpsc::Receiver<Job>)> {
     check_gate()?;
     defaults.repetition_penalty = app
@@ -115,6 +117,7 @@ fn activate(
         identity,
         arithmetic,
         binary_sha256,
+        persistent,
         activation: uuid::Uuid::new_v4().simple().to_string(),
         queue,
     });
@@ -187,7 +190,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
         "scheduler":"serial-control", "slots":1, "sampling_defaults":e.defaults.describe(),
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
-            "video":false,"image":false,"kv_persist":false,"model_activation":false},
+            "video":false,"image":false,"kv_persist":e.persistent,"model_activation":false},
     }))
 }
 

@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     core::inkling_encoding::InklingTokenizer,
-    inference::models::inkling2_loop::forward::{Checkpoint, Target, Worker},
+    inference::models::inkling2_loop::forward::{
+        recovery::{Archive, Receipt, Recovery},
+        Target, Worker,
+    },
     serve::api::{sse::StreamStats, state::ServerConfig},
 };
 use anyhow::Context;
@@ -16,46 +19,28 @@ use tokio::{
     signal::unix::{signal, SignalKind},
 };
 
-#[derive(Default)]
-struct Retained {
-    session: Option<String>,
-    ids: Vec<u32>,
-    prompt: Option<Prompt>,
-}
-
-struct Prompt {
-    len: usize,
-    key: [u8; 32],
-    image: Checkpoint,
-}
-
-impl Retained {
-    fn matching(&self, session: Option<&str>, prompt: &[u32]) -> usize {
-        if session.is_none() || self.session.as_deref() != session {
-            return 0;
-        }
-        // Clients may omit reasoning or reserialize tool arguments. Only the
-        // exact prompt boundary is reusable when the live continuation differs.
-        [self.ids.len(), self.prompt.as_ref().map_or(0, |p| p.len)]
-            .into_iter()
-            .find(|&len| len < prompt.len() && prompt.starts_with(&self.ids[..len]))
-            .unwrap_or(0)
-    }
-
-    fn resume(self, target: &mut Target<'_>, session: Option<&str>, ids: &[u32]) -> Result<usize> {
-        let cached = self.matching(session, ids);
-        if cached == 0 {
-            target.reset()?;
-        } else if cached != self.ids.len() {
-            let prompt = self.prompt.context("missing Inkling prompt checkpoint")?;
-            target.restore(prompt.key, &prompt.image)?;
-        }
-        ensure!(
-            target.position() == cached,
-            "retained prefix cursor mismatch"
-        );
-        Ok(cached)
-    }
+fn archive() -> Result<Option<Archive>> {
+    let config = (
+        env::var_os("ADR070_ARCHIVE"),
+        env::var_os("ADR070_ARCHIVE_KEY_FILE"),
+        environment("ADR070_ARCHIVE_BYTES", 0u64)?,
+    );
+    let (root, key, budget) = match config {
+        (None, None, 0) => return Ok(None),
+        (Some(root), Some(key), n) if n > 0 => (PathBuf::from(root), PathBuf::from(key), n),
+        _ => anyhow::bail!("provide ADR070_ARCHIVE, ADR070_ARCHIVE_KEY_FILE and positive ADR070_ARCHIVE_BYTES together"),
+    };
+    ensure!(
+        !key.canonicalize()?.starts_with(root.canonicalize()?),
+        "keep Inkling recovery key outside the archive"
+    );
+    let bytes = crate::core::bounded_file::read_bounded_regular_nofollow(&key, 32)?
+        .context("missing Inkling recovery key")?;
+    let key = bytes
+        .as_slice()
+        .try_into()
+        .context("expected a 32-byte recovery key")?;
+    Ok(Some(Archive::open(&root, budget, key)?))
 }
 
 /// One decision immediately after an assistant marker. Record the raw
@@ -77,6 +62,7 @@ struct TokenRecord<'a> {
     cached: usize,
     terminal: Option<u32>,
     headers: &'a [HeaderChoice],
+    recovery: Receipt,
 }
 
 impl TokenRecord<'_> {
@@ -95,7 +81,7 @@ impl TokenRecord<'_> {
 fn run_job(
     mut job: Job,
     target: &mut Target<'_>,
-    retained: &mut Retained,
+    retained: &mut Recovery,
     vocab: &Vocabulary,
     rt: &Runtime,
     stopping: &AtomicBool,
@@ -106,10 +92,8 @@ fn run_job(
     if cancelled() {
         return Ok(());
     }
-    // Consume the previous image before reserving the next. Cancellation or
-    // failure never leaves a partial continuation available to a retry.
-    let cached =
-        std::mem::take(retained).resume(target, job.session.as_deref(), &job.req.prompt)?;
+    let mut turn = retained.resume(target, job.session.as_deref(), &job.req.prompt)?;
+    let cached = turn.cached();
     TokenRecord {
         id: &job.id,
         stage: "prompt",
@@ -117,6 +101,7 @@ fn run_job(
         cached,
         terminal: None,
         headers: &[],
+        recovery: turn.receipt(),
     }
     .record(trace)?;
     let prefill = Instant::now();
@@ -126,18 +111,10 @@ fn run_job(
         if cancelled() {
             return Ok(());
         }
-        last = Some(target.prefill(chunk)?);
+        last = Some(turn.prefill(chunk)?);
     }
     let mut row = last.context("empty Inkling suffix")?;
-    let prompt = if job.session.is_some() {
-        Some(Prompt {
-            len: prompt_tokens,
-            key: target.prefix_key(),
-            image: target.checkpoint(usize::MAX)?,
-        })
-    } else {
-        None
-    };
+    turn.retain(&job.req.prompt)?;
     let decode = Instant::now();
     let mut first = None;
     let mut decoder = decode::Decode::new(&job.req, vocab);
@@ -191,6 +168,7 @@ fn run_job(
                 cached,
                 terminal: Some(next),
                 headers: &headers,
+                recovery: turn.receipt(),
             }
             .record(trace)?;
             let stats = StreamStats {
@@ -208,28 +186,21 @@ fn run_job(
                 completion_tokens: decoder.generated.len(),
                 stats,
             };
-            if send(done).is_ok() && job.session.is_some() && finish_reason != "length" {
-                // Exclude a sampled terminal that was not fed back. Never
-                // approximate a re-rendered prefix (e.g. argument key order).
-                let processed = target
-                    .position()
-                    .checked_sub(prompt_tokens)
-                    .context("invalid target cursor")?;
-                let processed = decoder
-                    .generated
-                    .get(..processed)
-                    .context("invalid generated cursor")?;
-                retained.ids = job.req.prompt;
-                retained.ids.extend_from_slice(processed);
-                retained.prompt = prompt;
-                retained.session = job.session;
+            if send(done).is_ok() && finish_reason != "length" {
+                let commit = turn.finish(&decoder.generated)?;
+                if trace.is_some() {
+                    eprintln!(
+                        "{}",
+                        json!({"stage":"committed","id":job.id,"recovery":commit})
+                    );
+                }
             }
             return Ok(());
         }
         if cancelled() {
             return Ok(());
         }
-        row = target.token(next)?;
+        row = turn.token(next)?;
     }
 }
 
@@ -267,8 +238,14 @@ fn serve_once(
         ..Default::default()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
+    let archive = archive()?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&source)?)?);
     let mut target = Target::load(worker, &path, context)?;
+    let mut retained = Recovery::new(&target)?;
+    let persistent = archive.is_some();
+    if let Some(archive) = archive {
+        retained.attach(archive);
+    }
     let (router, mut jobs) = activate(
         AppState::new(config),
         context,
@@ -277,6 +254,7 @@ fn serve_once(
         target.identity().to_owned(),
         Target::ARITHMETIC,
         binary.to_owned(),
+        persistent,
     )?;
     let stopping = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
@@ -305,7 +283,6 @@ fn serve_once(
         "{}",
         json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":target.identity(), "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false})
     );
-    let mut retained = Retained::default();
     while let Some(job) = jobs.blocking_recv() {
         // A native fault retires the whole worker. Never reset after a failed
         // forward or submit a queued request to a poisoned device.
@@ -324,6 +301,7 @@ fn serve_once(
         }
     }
     rt.block_on(server)??;
+    retained.spill(&target)?;
     drop(retained);
     drop(target);
     if let Some(error) = crate::inference::device_settle::take_thread_unsettled() {
@@ -347,18 +325,4 @@ fn inkling_openai_control() -> Result<()> {
     let worker = Worker::new(&device);
     while serve_once(&worker, &rt, &binary, &mut trace)? {}
     Ok(())
-}
-
-#[test]
-fn a_retained_cursor_requires_both_an_explicit_session_and_exact_extension() {
-    let retained = Retained {
-        session: Some("one".into()),
-        ids: vec![5, 6],
-        prompt: None,
-    };
-    assert_eq!(retained.matching(Some("one"), &[5, 6, 7]), 2);
-    assert_eq!(retained.matching(Some("two"), &[5, 6, 7]), 0);
-    assert_eq!(retained.matching(None, &[5, 6, 7]), 0);
-    assert_eq!(retained.matching(Some("one"), &[5, 8, 7]), 0);
-    assert_eq!(retained.matching(Some("one"), &[5, 6]), 0);
 }

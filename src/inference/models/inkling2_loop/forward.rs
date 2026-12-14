@@ -11,7 +11,7 @@ use std::{cell::RefCell, rc::Rc};
 
 pub mod admission;
 mod cache;
-pub use cache::Checkpoint;
+pub use cache::{recovery, Checkpoint};
 
 mod depth;
 mod load;
@@ -167,7 +167,8 @@ impl<'a> Target<'a> {
     }
 
     fn advance(&mut self, token: u32, trace: &mut Trace) -> Result<Row> {
-        self.step(token, trace, true)?.context("missing Inkling head")
+        self.step(token, trace, true)?
+            .context("missing Inkling head")
     }
 
     fn step(&mut self, token: u32, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
@@ -183,8 +184,7 @@ impl<'a> Target<'a> {
         });
         match result {
             Ok(row) => {
-                self.state
-                    .publish(&mut self.slots, &mut self.cursor, token);
+                self.state.publish(&mut self.slots, &mut self.cursor, token);
                 Ok(row)
             }
             Err(error) => {
@@ -199,7 +199,11 @@ impl<'a> Target<'a> {
     fn evaluate(&mut self, token: usize, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
         let width = self.bank.shared.width();
         let start = token * width;
-        let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+        let table = self
+            .bank
+            .shared
+            .get("token_embd.weight")?
+            .as_slice::<bf16>()?;
         let embedding: Vec<_> = table[start..start + width]
             .iter()
             .map(|v| v.to_f32())
@@ -251,9 +255,9 @@ impl<'a> Target<'a> {
             return Ok(None);
         }
         let terminal = depth::terminal(&mut self.ops, &self.bank.shared, &live, &blocks)?;
-        let projected = self
-            .ops
-            .linear(self.bank.shared.get("output.weight")?, &terminal, false)?;
+        let projected =
+            self.ops
+                .linear(self.bank.shared.get("output.weight")?, &terminal, false)?;
         let logits = finish_head(projected, self.valid)?;
         taps.push(terminal);
         let row = Row {
