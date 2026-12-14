@@ -8,7 +8,6 @@ mod layout;
 mod publication;
 mod stream;
 pub(crate) use publication::convert;
-#[cfg(test)]
 pub(crate) use publication::open_paired;
 #[cfg(test)]
 mod tests;
