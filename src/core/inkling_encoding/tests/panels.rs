@@ -1,4 +1,4 @@
-//! Cross-check C3 image and retrieval carriers with S1 before any inference.
+//! Cross-check C3 image, retrieval and coding carriers with S1 before inference.
 use super::*;
 use std::io::{BufRead, BufReader};
 
@@ -67,7 +67,11 @@ fn native_profile_panel() -> Result<()> {
     ensure!(
         matches!(
             manifest["schema"].as_str(),
-            Some("hf2q.adr070.image-carrier.v1" | "hf2q.adr070.retrieval.inputs.v1")
+            Some(
+                "hf2q.adr070.image-carrier.v1"
+                    | "hf2q.adr070.retrieval.inputs.v1"
+                    | "hf2q.adr070.coding.inputs.v1"
+            )
         ) && manifest["seal"]
             == digest(include_bytes!(
                 "../../../../scripts/fixtures/adr070-gates.json"
@@ -87,6 +91,9 @@ fn native_profile_panel() -> Result<()> {
         .collect::<std::io::Result<Vec<_>>>()?;
     let rows = manifest["rows"].as_u64().context("missing row count")? as usize;
     ensure!(rows > 0, "empty panel");
+    let coding = manifest["schema"] == "hf2q.adr070.coding.inputs.v1";
+    let mut previous = Vec::new();
+    let mut tokens = 0usize;
     for row in 0..rows {
         for (_, reader, hash, line) in &mut files {
             line.clear();
@@ -111,10 +118,11 @@ fn native_profile_panel() -> Result<()> {
         ensure!(
             prompt.ids == ids.prompt_ids
                 && record["prompt_tokens"] == n
-                && n >= 128
-                && record["prime_tokens"] == n - 128
-                && record["context"] == n + 512
-                && body["max_tokens"] == 512
+                && (coding
+                    || (n >= 128
+                        && record["prime_tokens"] == n - 128
+                        && record["context"] == n + 512
+                        && body["max_tokens"] == 512))
                 && prompt.images.len() == sizes.len(),
             "wrong prompt row {row}"
         );
@@ -125,20 +133,65 @@ fn native_profile_panel() -> Result<()> {
                 "patch offset drift"
             );
         }
-        let answer = &record["expected_answer"];
-        let text = answer
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| answer.to_string());
-        let mut expected = vec![ASSISTANT, TEXT];
-        expected.extend(tok.ordinary(&text)?);
-        expected.extend([END, EOS]);
-        ensure!(ids.answer_ids == expected, "wrong answer row {row}");
+        tokens += n;
+        let mut prompt = prompt;
+        let patches = std::mem::take(&mut prompt.images);
+        if coding {
+            ensure!(
+                rows == 31
+                    && sizes.is_empty()
+                    && record["panel"] == "coding"
+                    && record["context"] == 8192
+                    && n + 4096 <= 8192
+                    && body["max_completion_tokens"] == 4096
+                    && body["reasoning_effort"] == manifest["effort"]
+                    && body["stream"] == manifest["stream"]
+                    && prompt.ids.starts_with(&previous)
+                    && record["prime_tokens"] == previous.len(),
+                "wrong coding continuation {row}"
+            );
+            if row >= 7 {
+                ensure!(record["instance"] == row - 7, "wrong instance");
+            }
+            previous.clear();
+            if row == 6 {
+                ensure!(
+                    record["expected_assistant"].is_null() && ids.answer_ids.is_empty(),
+                    "free-text report cannot use a canned answer"
+                );
+            } else {
+                let call: Message = serde_json::from_value(record["expected_assistant"].clone())?;
+                let before = prompt.call_count();
+                let suffix = prompt.bridge(&tok, &[call], &[])?;
+                ensure!(
+                    suffix.call_count() == before + 1 && suffix.ids == ids.answer_ids,
+                    "wrong native tool response {row}"
+                );
+                if row < 6 {
+                    previous = ids.prompt_ids;
+                    previous.extend(suffix.ids);
+                }
+            }
+        } else {
+            let answer = &record["expected_answer"];
+            let text = answer
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| answer.to_string());
+            let mut expected = vec![ASSISTANT, TEXT];
+            expected.extend(tok.ordinary(&text)?);
+            expected.extend([END, EOS]);
+            ensure!(ids.answer_ids == expected, "wrong answer row {row}");
+        }
         eprintln!(
             "{}",
-            json!({"panel":sha,"row":row,"tokens":n,"patches":prompt.images,"request":record["request_sha256"],"ids":record["ids_sha256"]})
+            json!({"panel":sha,"row":row,"tokens":n,"patches":patches,"request":record["request_sha256"],"ids":record["ids_sha256"]})
         );
     }
+    ensure!(
+        !coding || (tokens >= 4096 && manifest["prompt_tokens"] == tokens),
+        "incomplete coding workload"
+    );
     for (name, mut reader, hash, _) in files {
         ensure!(
             reader.fill_buf()?.is_empty()
