@@ -8,7 +8,7 @@ use mlx_native::ops::deepseek41_hc::{
 };
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::deepseek41_served_hc::{
-    dispatch_served_hc_decode_dot, dispatch_served_hc_dot, dispatch_served_hc_ffn_split,
+    dispatch_served_hc_decode_input, dispatch_served_hc_dot, dispatch_served_hc_ffn_split,
     dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_sinkhorn,
 };
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
@@ -68,6 +68,8 @@ impl Encode<'_, '_> {
             && matches!(self.shape, DeepSeek41Shape::Main)
             && self.rows <= 6
             && self.floor.is_none();
+        let norm_name = format!("blk.{layer}.{sub}_norm.weight");
+        let mut decoded = None;
         let mixes = if self.served.is_some() {
             let weight = self.weights.raw_matrix(&format!("{prefix}_fn.weight"))?;
             let mixes = alloc(
@@ -76,19 +78,29 @@ impl Encode<'_, '_> {
                 vec![self.rows, MIX_WIDTH],
                 "served HC projections",
             )?;
-            self.session.barrier_between(&[residual, weight], &[&mixes]);
             if decode {
-                dispatch_served_hc_decode_dot(
+                // The current input uses the previous pre-mix, independent
+                // of all 24 coefficients being projected for the next one.
+                let norm = self.weights.f32_state(&norm_name)?;
+                let output = alloc(self.device, DType::F32, vec![self.rows, hidden], &norm_name)?;
+                self.session
+                    .barrier_between(&[residual, weight, previous, norm], &[&mixes, &output]);
+                dispatch_served_hc_decode_input(
                     self.session.encoder_mut(),
                     self.registry,
                     self.device,
                     residual,
                     weight,
+                    previous,
+                    norm,
                     &mixes,
+                    &output,
                     self.cfg.rms_norm_eps,
                     sub == "ffn",
                 )?;
+                decoded = Some(output);
             } else {
+                self.session.barrier_between(&[residual, weight], &[&mixes]);
                 dispatch_served_hc_dot(
                     self.session.encoder_mut(),
                     self.registry,
@@ -145,9 +157,6 @@ impl Encode<'_, '_> {
             self.rows as u32,
         )?;
 
-        // The forward arena lends two disjoint [rows, 4] bindings. The
-        // current input consumes the previous one, never the new split.
-        let input = self.collapse(residual, previous)?;
         #[cfg(test)]
         {
             for (name, view) in [
@@ -164,7 +173,13 @@ impl Encode<'_, '_> {
                 trace::snapshot(self, &format!("{prefix}.previous"), previous)?;
             }
         }
-        let normalized = self.norm(&input, &format!("blk.{layer}.{sub}_norm.weight"))?;
+        let normalized = match decoded {
+            Some(output) => output,
+            None => {
+                let input = self.collapse(residual, previous)?;
+                self.norm(&input, &norm_name)?
+            }
+        };
         Ok((normalized, post, comb))
     }
 
