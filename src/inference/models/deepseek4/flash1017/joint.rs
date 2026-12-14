@@ -207,7 +207,9 @@ impl Flash1017 {
             offset = end;
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
-        let prefetch = self.reader.prefetch(&self.hashes[..offset])?;
+        let prefetch = self
+            .reader
+            .prefetch_flash1017(&self.hashes[..offset], total)?;
         let mut session = executor
             .begin()
             .map(crate::inference::native_observation::session)?;

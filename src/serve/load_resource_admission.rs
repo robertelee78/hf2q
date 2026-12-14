@@ -44,7 +44,11 @@ pub(crate) fn plan(
         physical_bytes,
         weights.logical_resident_bytes,
         u64::from(window),
-        reader.workers,
+        if architecture == "deepseek41" {
+            EngramReaderConfig::FLASH1017_WORKERS
+        } else {
+            reader.workers
+        },
         reader.io_policy,
     )?;
     let slots = match mode {

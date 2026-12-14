@@ -167,6 +167,24 @@ fn selection_order_duplicates_and_unique_sorted_physical_reads() {
 }
 
 #[test]
+fn flash1017_cancelled_bulk_partitions_do_not_leak_into_small_gathers() {
+    let fixture = bf16_fixture();
+    let mut reader = reader(&fixture, EngramReaderConfig::FLASH1017_WORKERS, 32);
+    let hook = install_hook(&mut reader);
+    let bulk = [4, 2, 0, 1, 3, 4, 1];
+    lock(&hook.state).gate = true;
+    let cancelled = reader.prefetch_flash1017(&bulk, 7).unwrap();
+    wait_at_boundary(&hook, 1);
+    drop(cancelled);
+    assert!(reader.prepared_rows(&bulk).is_none());
+    lock(&hook.state).gate = false;
+    for (rows, tokens) in [(&[2, 1, 2][..], 1), (&bulk[..], 7), (&[3, 0][..], 1)] {
+        let result = reader.prefetch_flash1017(rows, tokens).unwrap().wait().unwrap();
+        assert_eq!(bits(result), expected_selection(&fixture, rows));
+    }
+}
+
+#[test]
 fn all_native_layouts_decode_real_gguf_payloads() {
     // Expected scalars below come directly from the hand-constructed storage,
     // not the native decoder or a conversion routine.
