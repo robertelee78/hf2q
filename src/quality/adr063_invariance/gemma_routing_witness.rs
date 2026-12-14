@@ -151,7 +151,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// separate GPU-ID embedding path leave Gemma selection kernels unchanged.
 /// Re-reviewed 0.28.7 -> 0.28.21: V4.1 served projections, normalization,
 /// routing and reduction leave Gemma witness and selection kernels unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.21";
+/// Re-reviewed 0.28.21 -> 0.29.3: Gemma witness operations and selection
+/// shaders remain byte-identical. This does not qualify model performance.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.3";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

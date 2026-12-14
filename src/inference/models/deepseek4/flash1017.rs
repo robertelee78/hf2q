@@ -635,19 +635,27 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<Option<MlxBuffer>> {
         // One wide layer covers the remaining host encode. Never pipeline
         // transient prompt buffers with unretained Metal references.
-        let prompt = matches!(step, Step::Encode | Step::Replay)
-            && self.rows >= 2048
-            && taps.is_none()
-            && super::submission::retained_reference_pipeline_enabled();
+        let wide = matches!(step, Step::Encode | Step::Replay) && self.rows >= 2048;
+        let prompt =
+            wide && taps.is_none() && super::submission::retained_reference_pipeline_enabled();
         let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
-        let overlap = (prompt || decode)
-            && self.served.is_some()
+        let served_main = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && text_mask.is_none()
             && glp.is_none();
         #[cfg(test)]
-        let overlap = overlap && !trace::capturing();
+        let served_main = served_main && !trace::capturing();
+        let overlap = served_main && (prompt || decode);
         let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
+        // HC expansion already rounds to BF16. Keep that representation
+        // between layers only when the initial embedding is exact too.
+        let compact = wide
+            && served_main
+            && self.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
+                == mlx_native::GgmlType::BF16;
+        if compact {
+            state = self.bf16(&state)?;
+        }
         let mut cropped = None;
         for layer in 0..self.cfg.layer_plans.len() {
             if matches!(step, Step::Encode | Step::Replay)
@@ -659,6 +667,10 @@ impl<'a> Encode<'a, '_> {
                 }
                 cropped = ced::tail_mask(text_mask, self.rows)?;
                 state = self.replay_tail(pass, &state, tail.context("missing CED phases")?)?;
+                if compact {
+                    // Only the replay window enters the F32 decoder and draft taps.
+                    state = self.f32(&state)?;
+                }
             }
             state = self.layer(
                 layer,

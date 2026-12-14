@@ -59,9 +59,10 @@ impl Encode<'_, '_> {
         let hidden = self.shape.hidden_dim();
         ensure!(
             residual.shape() == [self.rows, LANES, hidden]
-                && residual.dtype() == DType::F32
+                && (residual.dtype() == DType::F32
+                    || (self.served.is_some() && self.rows > 6 && residual.dtype() == DType::BF16))
                 && u32::try_from(residual.element_count()).is_ok(),
-            "V4.1 HC requires an F32 [rows, 4, hidden] stream within Metal indexing"
+            "invalid V4.1 HC stream dtype, layout or indexing extent"
         );
         let prefix = format!("blk.{layer}.hc_{sub}");
         let decode = self.served.is_some()
@@ -193,7 +194,7 @@ impl Encode<'_, '_> {
         let hidden = self.shape.hidden_dim();
         let output = alloc(
             self.device,
-            DType::F32,
+            residual.dtype(),
             vec![self.rows, LANES, hidden],
             "HC expansion",
         )?;
@@ -264,7 +265,13 @@ impl Encode<'_, '_> {
             false,
         )?;
         let projected = self.bf16(&kv)?;
-        let stream = self.bf16(residual)?;
+        let packed;
+        let stream = if residual.dtype() == DType::BF16 {
+            residual
+        } else {
+            packed = self.bf16(residual)?;
+            &packed
+        };
         let weight = self
             .weights
             .f32_state(&format!("blk.{layer}.engram_gate.weight"))?;
@@ -272,14 +279,18 @@ impl Encode<'_, '_> {
             self.session,
             self.registry,
             self.device,
-            &stream,
+            stream,
             &projected,
             weight,
             text_mask,
             self.cfg.rms_norm_eps,
             self.served.is_some(),
         )?;
-        self.f32(&injected)
+        if residual.dtype() == DType::BF16 {
+            Ok(injected)
+        } else {
+            self.f32(&injected)
+        }
     }
 }
 
