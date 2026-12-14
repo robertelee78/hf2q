@@ -1,0 +1,1087 @@
+{
+  "inkling-2-mini-dflash": [
+    {
+      "url": "https://huggingface.co/api/models?search=inkling-2-mini-dflash&limit=100&expand=sha",
+      "date": "Mon, 14 Dec 2026 04:46:41 GMT",
+      "link": [],
+      "body_sha256": "4000f899a6ed2b6d7446979e75422e58bc1928635610ee219ff1c9e277c00589",
+      "pins_sha256": "c6b238b7b97107f9befc9eed9594ea3f6f9f121401fdb95897febebab289d909",
+      "body": [
+        {
+          "_id": "6b04e00553ffbca8d0d96f95",
+          "id": "incoai/Inkling-2-Mini-DFlash2",
+          "trendingScore": 8,
+          "sha": "4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+        },
+        {
+          "_id": "6b091cd0c3cd23c501034aa6",
+          "id": "strata-engine/Inkling-2-Mini-DFlash2",
+          "trendingScore": 3,
+          "sha": "04ecd36faef74e696f0a7b6b3c119264442a6234"
+        },
+        {
+          "_id": "6b16dc320621beac9429dec6",
+          "id": "RedHatAI/Inkling-2-Mini-speculator.dflash2",
+          "trendingScore": 3,
+          "sha": "c7850bd1d133a5cf04af153df9c631ced4a838ee"
+        },
+        {
+          "_id": "6b10e3218665f323666b34ff",
+          "id": "diffbot/Inkling-2-Mini-DFlash2-DGX-Spark",
+          "trendingScore": 1,
+          "sha": "6722a159ac4f5eebdd65729a6bfc179c4982d629"
+        },
+        {
+          "_id": "6b1743e6ed8b98cd7d986582",
+          "id": "RedHatAI/Inkling-2-Mini-speculator.dflash2-FP8",
+          "trendingScore": 1,
+          "sha": "46f6c11cd08621cbdf68454d46fecc2fb46c921c"
+        },
+        {
+          "_id": "6b05812bd7b4b89179b0c5fe",
+          "id": "r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3",
+          "trendingScore": 0,
+          "sha": "cb45a3285a600bd37f0642ce13a00bb1ec9d0b69"
+        },
+        {
+          "_id": "6b05fe199ba87ffc01af1cd6",
+          "id": "ufrik/Inkling-2-Mini-Dflash2-GGUF",
+          "trendingScore": 0,
+          "sha": "ff37ba0f6cb12f53caf4fb88ad8289e9c2e1f303"
+        },
+        {
+          "_id": "6b06c87e3a62f15b730da6ff",
+          "id": "Maxrio/Inkling-2-Mini-DFlash2-FP8",
+          "trendingScore": 0,
+          "sha": "ccf7a049caa6823c321bfc7f45753b078a1fd553"
+        },
+        {
+          "_id": "6b075c99b0f748b2b7806e18",
+          "id": "emee-ai/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "c8559e12dfe80d7758dd05a0f49186044453b576"
+        },
+        {
+          "_id": "6b07cf09a2977a89cce25ca9",
+          "id": "Launch80/Inkling-2-Mini-DFlash2-SABER",
+          "trendingScore": 0,
+          "sha": "1a30ba1c827a7e96234b242f6aaa525af96785e6"
+        },
+        {
+          "_id": "6b0835ad443a7c00a9605369",
+          "id": "maternion/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "376876d5c1a89df5d7987fa0c2bcbf125e920f3d"
+        },
+        {
+          "_id": "6b08be272c10ea4e062f3a01",
+          "id": "na0x2c6/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "e12c9c89cf07a2e063a7a95cc753165c662976d1"
+        },
+        {
+          "_id": "6b0919afd62742b964d81248",
+          "id": "ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF",
+          "trendingScore": 0,
+          "sha": "0f5f662b8da9569064a0d1b469849e719d1dc50b"
+        },
+        {
+          "_id": "6b0981be1432e63c043bad81",
+          "id": "urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound",
+          "trendingScore": 0,
+          "sha": "8844a79cdd01d2d6094d8abea416ab6346fee112"
+        },
+        {
+          "_id": "6b0a1b665b940d54bec36406",
+          "id": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "4f46d7792b40671c19cb464f9f0aa34606371823"
+        },
+        {
+          "_id": "6b0ac55739c9b588b117cb2a",
+          "id": "cambash23/Inkling-2-Mini-DFlash2-Global-L13",
+          "trendingScore": 0,
+          "sha": "19d7b7034687acf99cbf95507e390ccdc2343370"
+        },
+        {
+          "_id": "6b0c16dd09a427aea9291250",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter",
+          "trendingScore": 0,
+          "sha": "22169bab5841bf1b65afcee0d5de59ca0a2c1d23"
+        },
+        {
+          "_id": "6b0c16f0cefe72f933b9db80",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter",
+          "trendingScore": 0,
+          "sha": "30f34e6d24fc9b3538b9744cc7bf9ea2216f1721"
+        },
+        {
+          "_id": "6b0cc11acc7f5ecc884a0eb4",
+          "id": "gufo-org/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "96e03104870e60b3ac1220ed24150bba9c4eb5a6"
+        },
+        {
+          "_id": "6b0d878d138b2ca66fb09647",
+          "id": "FastFlowLM/Inkling-2-Mini-DFlash2-NPU2",
+          "trendingScore": 0,
+          "sha": "34bb2427cf5367b8806bd40d892fba70c0e2da5b"
+        },
+        {
+          "_id": "6b0d93c4147bedc3dcd193b1",
+          "id": "Gs3s/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "851b383333bf33291537f87cd2208832def02741"
+        },
+        {
+          "_id": "6b0e244195ad27e014fd6265",
+          "id": "basecompute/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "eeed9599afc26fccd3fac299ece4eb887640f867"
+        },
+        {
+          "_id": "6b0f76aa58c8d06f535c95ed",
+          "id": "loom-fun/Inkling-2-Mini-inco-dflash2-GGUF",
+          "trendingScore": 0,
+          "sha": "d98614b0a05fd659af837454bb36abd2cf92eff4"
+        },
+        {
+          "_id": "6b0fc3dc99ecdf79a6ffda2d",
+          "id": "Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake",
+          "trendingScore": 0,
+          "sha": "c540e2bfd898f79359cc1a74e75c243f13839409"
+        },
+        {
+          "_id": "6b118a1b8cc0de3957492dc8",
+          "id": "parth-thakre/Inkling-2-Mini-DFlash2-EXL3-8.0bpw",
+          "trendingScore": 0,
+          "sha": "b98b0818dbe67b03497495567f3bfa543ef4dc61"
+        },
+        {
+          "_id": "6b12310202471b8258802d77",
+          "id": "slybase/Swift-Inkling-2-Mini-MXFP4-GPTQ-DFlash2",
+          "trendingScore": 0,
+          "sha": "500ccb6da461238ba55d018e5e45428a3f9b9890"
+        },
+        {
+          "_id": "6b12d26787b2fd9813664e8b",
+          "id": "OrbitLabsCo/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "2b3979570537b92e39b462dcebf3d64678805231"
+        },
+        {
+          "_id": "6b12ee217d6e477dcfcd9bb6",
+          "id": "jayyun98/Inkling-2-Mini-Uncensored-DFlash2",
+          "trendingScore": 0,
+          "sha": "65304745b85b8f707049d409e473f9a833a96605"
+        },
+        {
+          "_id": "6b133d8bbc9b1f129080c21d",
+          "id": "CanadaApollo6/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "61fce00964ed141fdd3dc444b554df2c8887290d"
+        },
+        {
+          "_id": "6b13f2037b8accaa9b5e3a41",
+          "id": "Chriserer/Inkling-2-Mini-Unbound-v3.1-DFlash2-Basalt",
+          "trendingScore": 0,
+          "sha": "ac5f18abab4198bda8617e07ae5d43c689c44c5b"
+        },
+        {
+          "_id": "6b1c944b7c5d0864f8b91440",
+          "id": "cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16",
+          "trendingScore": 0,
+          "sha": "44888d448a5def6ab5a883f606e45fbae13bf203"
+        },
+        {
+          "_id": "6b1d15458764a3cd464cfd7d",
+          "id": "unigilby/Inkling-2-Mini-DFlash2-SiOQ-L0-sm70",
+          "trendingScore": 0,
+          "sha": "906cdb372a9121784e7cdd2a280152917c690ea9"
+        },
+        {
+          "_id": "6b1e53ee0cb1108772f94f24",
+          "id": "kr4ckhe4d/inkling-2-mini-i8-u6e-dflash2-radiance",
+          "trendingScore": 0,
+          "sha": "82baaa4891bf1b7475c4f99b08048630a1fd673e"
+        },
+        {
+          "_id": "6b1e5554e518af92e6770ad6",
+          "id": "kr4ckhe4d/huihui-inkling-2-mini-abliterated-i8-u6e-dflash2-radiance",
+          "trendingScore": 0,
+          "sha": "4b5794b9b0799936b98ab6219645c62a771516bc"
+        }
+      ]
+    }
+  ],
+  "inkling-2-mini-draft": [
+    {
+      "url": "https://huggingface.co/api/models?search=inkling-2-mini-draft&limit=100&expand=sha",
+      "date": "Mon, 14 Dec 2026 04:46:41 GMT",
+      "link": [],
+      "body_sha256": "66b8f40d988180265fe0488a79734df69614b1f9d81b9aadcdee566bf63093d0",
+      "pins_sha256": "1afa6bb5bc39458d6d139d752331d42c906d1511e181c2f7080dcd10a7c847fa",
+      "body": [
+        {
+          "_id": "6b01932a11bad297ae75cd98",
+          "id": "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter",
+          "trendingScore": 0,
+          "sha": "066145afce01614b6b4b57b6eabc355a9e90b905"
+        },
+        {
+          "_id": "6b039e610425590cabb0ca34",
+          "id": "loom-draft/unsloth-Inkling-2-Mini-loom",
+          "trendingScore": 0,
+          "sha": "89aa8112a12e670afc5873e8d93deb03148c7af6"
+        },
+        {
+          "_id": "6b049a91f05da1c12fa2ff3b",
+          "id": "Wa1k3r/Inkling-2-Mini-NVFP4exp-Q8-draft-LexiSuite-AIO-for-AMD-RDNA",
+          "trendingScore": 0,
+          "sha": "b53d5bf1512ffdb6f685431af83c3c383111c678"
+        },
+        {
+          "_id": "6b04d95b3ab8d264f17a2d95",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dspark-drafter",
+          "trendingScore": 0,
+          "sha": "1ec048181db7949f49ca22f2fd1c72714a20ada7"
+        },
+        {
+          "_id": "6b08aaa2b5a623821cc12303",
+          "id": "loom-draft/unsloth-Inkling-2-Mini-GGUF-loop-loom",
+          "trendingScore": 0,
+          "sha": "00041f7497c2733c7397bb433ef48c05d4e6a652"
+        },
+        {
+          "_id": "6b091b34690e841fd52552a0",
+          "id": "Lanilen/Inkling-2-Mini-Draft-Kit",
+          "trendingScore": 0,
+          "sha": "05e9cb9ca641f9a1195287dfacb28644d8afdfa8"
+        },
+        {
+          "_id": "6b09a4ae6cd5ec30b41db43d",
+          "id": "loom-draft/bartowski-Inkling-2-Mini-loom",
+          "trendingScore": 0,
+          "sha": "207031797d0ca9d2276326a8996ae9234154614c"
+        },
+        {
+          "_id": "6b09a4b67073e92cb7ce9655",
+          "id": "loom-draft/bartowski-nokeepai_Inkling-2-Mini-Unbound-loom",
+          "trendingScore": 0,
+          "sha": "08b5584a69766cb02c1f23985be697112f52dc33"
+        },
+        {
+          "_id": "6b0b2eb5ee8fdffa261bdf2b",
+          "id": "archmag3/Inkling-2-Mini-DSpark-drafter-selfdistill",
+          "trendingScore": 0,
+          "sha": "7d93f7b588922d613757d28ba843a2ed10c09b3c"
+        },
+        {
+          "_id": "6b0c16dd09a427aea9291250",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter",
+          "trendingScore": 0,
+          "sha": "22169bab5841bf1b65afcee0d5de59ca0a2c1d23"
+        },
+        {
+          "_id": "6b0c16f0cefe72f933b9db80",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter",
+          "trendingScore": 0,
+          "sha": "30f34e6d24fc9b3538b9744cc7bf9ea2216f1721"
+        }
+      ]
+    }
+  ],
+  "inkling-2-mini-eagle": [
+    {
+      "url": "https://huggingface.co/api/models?search=inkling-2-mini-eagle&limit=100&expand=sha",
+      "date": "Mon, 14 Dec 2026 04:46:41 GMT",
+      "link": [],
+      "body_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "pins_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "body": []
+    }
+  ],
+  "inkling-2-mini-mtp": [
+    {
+      "url": "https://huggingface.co/api/models?search=inkling-2-mini-mtp&limit=100&expand=sha",
+      "date": "Mon, 14 Dec 2026 04:46:41 GMT",
+      "link": [],
+      "body_sha256": "c607877684f1434adf70efa4edaea365c57b3bca8e04c519134a4be5f86a920b",
+      "pins_sha256": "6caaaaf7dd528bf10734b107af33b31043d6d38973b91a4ebeb5f9d7c0d0bde7",
+      "body": [
+        {
+          "_id": "6b00ea7fa34e42bafa2814bc",
+          "id": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+          "trendingScore": 4,
+          "sha": "3eea042751cd296b7266628a8342c1749242e1fe"
+        },
+        {
+          "_id": "6b00ea966f4bea6ae99e4619",
+          "id": "mlx-community/Inkling-2-Mini-oQ3e-mtp",
+          "trendingScore": 2,
+          "sha": "5552e32ec7a50fa8e9b0bfe2002aab72f8b78975"
+        },
+        {
+          "_id": "6b1e75ada5fe652cbde98179",
+          "id": "Jundot/Inkling-2-Mini-oQ4h-mtp",
+          "trendingScore": 2,
+          "sha": "b762e55e35b8fa0c83592f510dcd7a656e151e80"
+        },
+        {
+          "_id": "6b00f6a8c43ef369d4290831",
+          "id": "mlx-community/Inkling-2-Mini-oQ2.5e-mtp",
+          "trendingScore": 1,
+          "sha": "d4a4f3f555fdf6f06102de1865d07e8ac5effe6d"
+        },
+        {
+          "_id": "6b0ef1faaffe6cb9a452c951",
+          "id": "0xroyce/Inkling-2-Mini-Cyber-MTPLX-Speed-Head4",
+          "trendingScore": 1,
+          "sha": "38cec3cdf971fd469483af9d2b10d12b4484548c"
+        },
+        {
+          "_id": "6b1e75816175265f25603fac",
+          "id": "Jundot/Inkling-2-Mini-oQ3h-mtp",
+          "trendingScore": 1,
+          "sha": "d00694bfd51415293b8352dab2a31f06b8e7f3ee"
+        },
+        {
+          "_id": "6b01ad6dba60e6db8d501207",
+          "id": "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ4-mtp",
+          "trendingScore": 0,
+          "sha": "d3a11dae23c3828c63ca900eeb42ed6f98f608a4"
+        },
+        {
+          "_id": "6b01ada9026d8a4d5a8585d0",
+          "id": "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ6-mtp",
+          "trendingScore": 0,
+          "sha": "53fd03f1a6edfc678de00ecf8f82adcf73c32378"
+        },
+        {
+          "_id": "6b01adec8e23b8dde1280a27",
+          "id": "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ8-mtp",
+          "trendingScore": 0,
+          "sha": "72dbfe4a6156aacfc659f1e81bff81edb4c6f62c"
+        },
+        {
+          "_id": "6b01afa080cbeb2146e1ee42",
+          "id": "vanch007/Inkling-2-Mini-oQ6e-mtp",
+          "trendingScore": 0,
+          "sha": "7dfbddef3970bf2f258d58bd448481a2101109b9"
+        },
+        {
+          "_id": "6b01c327fdd5477401f1e199",
+          "id": "vanch007/Inkling-2-Mini-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "a5e0776d10ba5f750d0b2dbe6f989c53596d261d"
+        },
+        {
+          "_id": "6b023f20cd45b40fe21388ba",
+          "id": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
+          "trendingScore": 0,
+          "sha": "388ab6d1b75ad2cecae0845a70a3e84227cf3d56"
+        },
+        {
+          "_id": "6b024074bffba7be2bda5337",
+          "id": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed",
+          "trendingScore": 0,
+          "sha": "b7570c070c17d2c148979ce2fb9404efa4760bd6"
+        },
+        {
+          "_id": "6b0240f8ecac90284c4f950b",
+          "id": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality",
+          "trendingScore": 0,
+          "sha": "1ee9bded6a180953aae72654fc88110184172d53"
+        },
+        {
+          "_id": "6b0241250234fd909125d936",
+          "id": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
+          "trendingScore": 0,
+          "sha": "8206326bd7c225a4ff68db72cb230035c98ddcff"
+        },
+        {
+          "_id": "6b024187e9212f8bae0957ba",
+          "id": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
+          "trendingScore": 0,
+          "sha": "f50873d770a4de15142a9af9cfd0950a834dfae5"
+        },
+        {
+          "_id": "6b0241f8ba60e6db8d642ab3",
+          "id": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16",
+          "trendingScore": 0,
+          "sha": "f2c04ad855f60ba623acfa24a1c15a0d692066fd"
+        },
+        {
+          "_id": "6b028e193bbd1c90a71862fb",
+          "id": "vanch007/Inkling-2-Mini-Uncensored-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "0d9b6dc8ed1b77a4436a72bf2f383639da301b23"
+        },
+        {
+          "_id": "6b028e198db0ff55d53e6683",
+          "id": "vanch007/Inkling-2-Mini-Uncensored-oQ6e-mtp",
+          "trendingScore": 0,
+          "sha": "8875a29a6135fe7d96462779055497f2bd70721f"
+        },
+        {
+          "_id": "6b02c31ed2acd95487c98b2c",
+          "id": "barozp/Inkling-2-Mini-MTPLX-3bit",
+          "trendingScore": 0,
+          "sha": "f792735562f88e208086f593dc919d3ae4a1c450"
+        },
+        {
+          "_id": "6b02c463a0f990ac3ce2d559",
+          "id": "barozp/Inkling-2-Mini-Uncensored-MTPLX-3bit",
+          "trendingScore": 0,
+          "sha": "56fe0a289beca680a12f09ff8cacc028ea0b05e2"
+        },
+        {
+          "_id": "6b038fbb23ae3179f1aa6be6",
+          "id": "sermonis-ai/Inkling-2-Mini-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "3a81fe76222153a55d9f4806498e8534eaab32a2"
+        },
+        {
+          "_id": "6b046bf68457e0ec12473876",
+          "id": "Shiftedx/Inkling-2-Mini-MTPLX-Native-Experts-Mixed",
+          "trendingScore": 0,
+          "sha": "a0c2e1b77ec55fc94f74b2ca12cf88330cf463e0"
+        },
+        {
+          "_id": "6b046c0d8880726f615e628f",
+          "id": "Shiftedx/Inkling-2-Mini-MTPLX-Native-Experts-Mixed-Abliteration-Experiment",
+          "trendingScore": 0,
+          "sha": "04f3a3efac8eb2e4da20f4199fcc520ed8ac66fc"
+        },
+        {
+          "_id": "6b048209fde2dec4b64cd033",
+          "id": "vaultai/Inkling-2-Mini-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "ae7b439cd2a93c4ebbd1a4bd83b966ada2146b48"
+        },
+        {
+          "_id": "6b05354ccf91b352fc481188",
+          "id": "tfjack/Inkling-2-Mini-Uncensored-oQ8e-fp16-mtp",
+          "trendingScore": 0,
+          "sha": "945cfdf8ad9bea7823abea88455799acb785913e"
+        },
+        {
+          "_id": "6b05c6364aabb56f475a260f",
+          "id": "tfjack/Inkling-2-Mini-Uncensored-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "752abfa4ae0f7111069e4bbc36b3584be87d3630"
+        },
+        {
+          "_id": "6b05cc548170bb91b46cff53",
+          "id": "tfjack/Inkling-2-Mini-Uncensored-oQ6e-mtp",
+          "trendingScore": 0,
+          "sha": "c22d08419f7bfb5015ea6383ea469f813425d855"
+        },
+        {
+          "_id": "6b0669567dc3087025259c35",
+          "id": "theblackcat102/Inkling-2-Mini-oQ2.5e-mtp-offload",
+          "trendingScore": 0,
+          "sha": "f5ffd024d478708e7658dbc728be8d4e186f7ae1"
+        },
+        {
+          "_id": "6b075c6ed2977b69d62b5529",
+          "id": "emee-ai/Inkling-2-Mini-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "1f0dcf41bd6f0e47ba2a543cc5b6262cf559f9fc"
+        },
+        {
+          "_id": "6b077599e02f500b30b917fa",
+          "id": "munaikh/Inkling-2-Mini-Uncensored-AtomicChat-MTPLX-4bit",
+          "trendingScore": 0,
+          "sha": "722dbcbd7e90d407502b05bbdaef863731356e4e"
+        },
+        {
+          "_id": "6b0909ece57c5a2ad7e87179",
+          "id": "jknlsn/Inkling-2-Mini-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "f4fb94d09fb60be576ca3aa50a28711d850130ab"
+        },
+        {
+          "_id": "6b0909fba4b5dfd0416d16bf",
+          "id": "jknlsn/Inkling-2-Mini-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "93a1a5220db59746df231681ce5366c5599c6d21"
+        },
+        {
+          "_id": "6b09a5a18b8a2254ca165cf0",
+          "id": "NeosQ/Inkling-2-Mini-abliterated-MTPLX",
+          "trendingScore": 0,
+          "sha": "57e74ce47653eedc1f94308bcb779848a6b7f8a0"
+        },
+        {
+          "_id": "6b0a1558cf4753e3da130cf2",
+          "id": "hermitdave/Inkling-2-Mini-RCO-6.5bpw-mtp",
+          "trendingScore": 0,
+          "sha": "8d9f8958f792f83da509e70219e6120427d56c5c"
+        },
+        {
+          "_id": "6b0a3a50455cc520d1e48f92",
+          "id": "theblackcat102/Inkling-2-Mini-oQ2.5e-mtp-emb3-head3",
+          "trendingScore": 0,
+          "sha": "7fa913e544ff7e3e99b655a3f01dcffe31350d18"
+        },
+        {
+          "_id": "6b0abac15a43b05307b396bc",
+          "id": "vanch007/Inkling-2-Mini-Unbound-v3-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "e793ba5759f81b3368ed82f325f84324a32c0229"
+        },
+        {
+          "_id": "6b0aee0513450a8df19637a7",
+          "id": "cowWhySo/Inkling-2-Mini-pi-oQ3e-mtp",
+          "trendingScore": 0,
+          "sha": "531e12407a1def9643429dec0ce2b98ba7e3acfa"
+        },
+        {
+          "_id": "6b0aef3ab595e52cbdc39670",
+          "id": "cowWhySo/Inkling-2-Mini-pi-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "62537bc2d7616eb246cdd59895b7979fe4d2c4d2"
+        },
+        {
+          "_id": "6b0af058f7764becbf8a23cb",
+          "id": "cowWhySo/Inkling-2-Mini-Uncensored-pi-oQ4-mtp",
+          "trendingScore": 0,
+          "sha": "7a25a35c967c1ae39ecc5af665fcf4953fe3cf70"
+        },
+        {
+          "_id": "6b0af1cc3aa638ac3b785859",
+          "id": "cowWhySo/Inkling-2-Mini-Uncensored-pi-oQ8-mtp",
+          "trendingScore": 0,
+          "sha": "00aa8ce7d74f7b091e823169f2cd04ef50e8ec58"
+        },
+        {
+          "_id": "6b0b42adb977ef7678b1b25d",
+          "id": "Aule14/Inkling-2-Mini-Unbound-v3-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "7e75c71918cf2c95e95d389aca510f1d9ec863a7"
+        },
+        {
+          "_id": "6b0bcac3455cc520d13a653f",
+          "id": "joseveda/Inkling-2-Mini-REAP-E112-MTPLX",
+          "trendingScore": 0,
+          "sha": "0d2b444800c219fc53fa4d48bc68b5051249239d"
+        },
+        {
+          "_id": "6b0bcb6f6e3219e3f31899f5",
+          "id": "joseveda/Inkling-2-Mini-REAP-E96-MTPLX",
+          "trendingScore": 0,
+          "sha": "8e25c0849a582581038b12d20a4c5bcfa8fa5696"
+        },
+        {
+          "_id": "6b0c5143455cc520d1569577",
+          "id": "mike2307/Inkling-2-Mini-Prime-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "364dd7c8cd363a156534d154072c55cee6153b5c"
+        },
+        {
+          "_id": "6b0e84a454b6486396e9aece",
+          "id": "vanch007/Inkling-2-Mini-Unbound-v3-pi-adapted-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "b4fe7ffa237f495754c3305f4f7f6201bdc0c181"
+        },
+        {
+          "_id": "6b0eb2b4970b752eb8b2705c",
+          "id": "audiohacking/Inkling-2-Mini-pi-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "a6741a7fa193537ede1d5ff3a8108648e8e5932d"
+        },
+        {
+          "_id": "6b0ee7d23dea426e811e44f8",
+          "id": "0xroyce/Inkling-2-Mini-Cyber-MTPLX-Optimized-Speed",
+          "trendingScore": 0,
+          "sha": "d73a45258188efa6aaeb6554f0baa51b0d4ea249"
+        },
+        {
+          "_id": "6b0ef1fc877a31d75ae5898c",
+          "id": "0xroyce/Inkling-2-Mini-Cyber-MTPLX-Bare-Speed",
+          "trendingScore": 0,
+          "sha": "b1d3fd59bb99423f0b4d0e010e26e413217e61d4"
+        },
+        {
+          "_id": "6b101c9b0fcbd4763a584659",
+          "id": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+          "trendingScore": 0,
+          "sha": "28cd6433a062c435599af08d86fa163b5cc566df"
+        },
+        {
+          "_id": "6b112ae9b8c156323c314b26",
+          "id": "aicopilot-fr-2/Inkling-2-Mini-Uncensored-V6-Offload-Elite-mtp",
+          "trendingScore": 0,
+          "sha": "faba07e3dc207136e845391c03cc50497aa28c7a"
+        },
+        {
+          "_id": "6b127b41fe04fe514308b562",
+          "id": "thoddnn/Inkling-2-Mini-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "737249fcf749b6a3cd53e7daed01519a088f63b7"
+        },
+        {
+          "_id": "6b1285d631fef7eb76167b5e",
+          "id": "vanch007/Inkling-2-Mini-Unbound-v3.1-pi-adapted-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "87b2c1d56bb118f92835035d217b579b9245c2f6"
+        },
+        {
+          "_id": "6b17fbfc26a8c07d6a491c1b",
+          "id": "youtonghy/Huihui-Inkling-2-Mini-abliterated-oQ4e-mtp",
+          "trendingScore": 0,
+          "sha": "fb96d56bd7692e5cb69fb6b788ce0a8ac920dad2"
+        },
+        {
+          "_id": "6b1d0bf668a7b72fc5afa106",
+          "id": "robrrrrt/Inkling-2-Mini-oQ6e-mtp",
+          "trendingScore": 0,
+          "sha": "15f785899b67e726e1eb90b5b130492f7a0bb512"
+        },
+        {
+          "_id": "6b1d4534d7e04aa116f70e90",
+          "id": "robrrrrt/Inkling-2-Mini-oQ2h-mtp",
+          "trendingScore": 0,
+          "sha": "caa898c26e36fa4362271a1da99187c7ef78f0b3"
+        },
+        {
+          "_id": "6b1db759f7f80d0f91eaf3ad",
+          "id": "robrrrrt/Inkling-2-Mini-oQ3.5h-mtp",
+          "trendingScore": 0,
+          "sha": "9afedf2182795a0b6531b6e6ebb890806995d3c2"
+        },
+        {
+          "_id": "6b1e6a61d5c4f52b023959b8",
+          "id": "vanch007/Inkling-2-Mini-Unbound-v3.1-codex-adapted-oQ8e-mtp",
+          "trendingScore": 0,
+          "sha": "9c47084e0641621d3dc36fd7e2538cdb030b0ee8"
+        },
+        {
+          "_id": "6b1e755f279c29b5f1af1d2d",
+          "id": "Jundot/Inkling-2-Mini-oQ2h-mtp",
+          "trendingScore": 0,
+          "sha": "01914b94d049f799963d5c6c0e87a0543041e6ab"
+        }
+      ]
+    }
+  ],
+  "inkling-dflash": [
+    {
+      "url": "https://huggingface.co/api/models?search=inkling-dflash&limit=100&expand=sha",
+      "date": "Mon, 14 Dec 2026 04:46:41 GMT",
+      "link": [],
+      "body_sha256": "c84e85ded493d0745fd707bf245f7e1b601656de344c289b5fe61b55cd2643fb",
+      "pins_sha256": "7c5c6b671d938e51a6005639d15bad08154e9c590b4baa94683cd599c9f3c834",
+      "body": [
+        {
+          "_id": "6b04e00553ffbca8d0d96f95",
+          "id": "incoai/Inkling-2-Mini-DFlash2",
+          "trendingScore": 8,
+          "sha": "4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+        },
+        {
+          "_id": "6b091cd0c3cd23c501034aa6",
+          "id": "strata-engine/Inkling-2-Mini-DFlash2",
+          "trendingScore": 3,
+          "sha": "04ecd36faef74e696f0a7b6b3c119264442a6234"
+        },
+        {
+          "_id": "6b16dc320621beac9429dec6",
+          "id": "RedHatAI/Inkling-2-Mini-speculator.dflash2",
+          "trendingScore": 3,
+          "sha": "c7850bd1d133a5cf04af153df9c631ced4a838ee"
+        },
+        {
+          "_id": "6b10e3218665f323666b34ff",
+          "id": "diffbot/Inkling-2-Mini-DFlash2-DGX-Spark",
+          "trendingScore": 1,
+          "sha": "6722a159ac4f5eebdd65729a6bfc179c4982d629"
+        },
+        {
+          "_id": "6b1743e6ed8b98cd7d986582",
+          "id": "RedHatAI/Inkling-2-Mini-speculator.dflash2-FP8",
+          "trendingScore": 1,
+          "sha": "46f6c11cd08621cbdf68454d46fecc2fb46c921c"
+        },
+        {
+          "_id": "6a56cddffe3cc76943a56e43",
+          "id": "modal-labs/Inkling-NVFP4-DFlash",
+          "trendingScore": 0,
+          "sha": "8ba841c58c594ef163520c8566644f66c93a230f"
+        },
+        {
+          "_id": "6a583d130235a15e18e49662",
+          "id": "inference-optimization/thinkingmachines-Inkling-speculator.dflash",
+          "trendingScore": 0,
+          "sha": "b8f2de36f44d0c315ba3326d4b1b1e60855b5c76"
+        },
+        {
+          "_id": "6b05812bd7b4b89179b0c5fe",
+          "id": "r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3",
+          "trendingScore": 0,
+          "sha": "cb45a3285a600bd37f0642ce13a00bb1ec9d0b69"
+        },
+        {
+          "_id": "6b05fe199ba87ffc01af1cd6",
+          "id": "ufrik/Inkling-2-Mini-Dflash2-GGUF",
+          "trendingScore": 0,
+          "sha": "ff37ba0f6cb12f53caf4fb88ad8289e9c2e1f303"
+        },
+        {
+          "_id": "6b06c87e3a62f15b730da6ff",
+          "id": "Maxrio/Inkling-2-Mini-DFlash2-FP8",
+          "trendingScore": 0,
+          "sha": "ccf7a049caa6823c321bfc7f45753b078a1fd553"
+        },
+        {
+          "_id": "6b075c99b0f748b2b7806e18",
+          "id": "emee-ai/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "c8559e12dfe80d7758dd05a0f49186044453b576"
+        },
+        {
+          "_id": "6b07cf09a2977a89cce25ca9",
+          "id": "Launch80/Inkling-2-Mini-DFlash2-SABER",
+          "trendingScore": 0,
+          "sha": "1a30ba1c827a7e96234b242f6aaa525af96785e6"
+        },
+        {
+          "_id": "6b0835ad443a7c00a9605369",
+          "id": "maternion/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "376876d5c1a89df5d7987fa0c2bcbf125e920f3d"
+        },
+        {
+          "_id": "6b08be272c10ea4e062f3a01",
+          "id": "na0x2c6/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "e12c9c89cf07a2e063a7a95cc753165c662976d1"
+        },
+        {
+          "_id": "6b0919afd62742b964d81248",
+          "id": "ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF",
+          "trendingScore": 0,
+          "sha": "0f5f662b8da9569064a0d1b469849e719d1dc50b"
+        },
+        {
+          "_id": "6b0981be1432e63c043bad81",
+          "id": "urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound",
+          "trendingScore": 0,
+          "sha": "8844a79cdd01d2d6094d8abea416ab6346fee112"
+        },
+        {
+          "_id": "6b0a1b665b940d54bec36406",
+          "id": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "4f46d7792b40671c19cb464f9f0aa34606371823"
+        },
+        {
+          "_id": "6b0ac55739c9b588b117cb2a",
+          "id": "cambash23/Inkling-2-Mini-DFlash2-Global-L13",
+          "trendingScore": 0,
+          "sha": "19d7b7034687acf99cbf95507e390ccdc2343370"
+        },
+        {
+          "_id": "6b0c16dd09a427aea9291250",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter",
+          "trendingScore": 0,
+          "sha": "22169bab5841bf1b65afcee0d5de59ca0a2c1d23"
+        },
+        {
+          "_id": "6b0c16f0cefe72f933b9db80",
+          "id": "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter",
+          "trendingScore": 0,
+          "sha": "30f34e6d24fc9b3538b9744cc7bf9ea2216f1721"
+        },
+        {
+          "_id": "6b0cc11acc7f5ecc884a0eb4",
+          "id": "gufo-org/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "96e03104870e60b3ac1220ed24150bba9c4eb5a6"
+        },
+        {
+          "_id": "6b0d878d138b2ca66fb09647",
+          "id": "FastFlowLM/Inkling-2-Mini-DFlash2-NPU2",
+          "trendingScore": 0,
+          "sha": "34bb2427cf5367b8806bd40d892fba70c0e2da5b"
+        },
+        {
+          "_id": "6b0d93c4147bedc3dcd193b1",
+          "id": "Gs3s/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "851b383333bf33291537f87cd2208832def02741"
+        },
+        {
+          "_id": "6b0e244195ad27e014fd6265",
+          "id": "basecompute/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "eeed9599afc26fccd3fac299ece4eb887640f867"
+        },
+        {
+          "_id": "6b0f76aa58c8d06f535c95ed",
+          "id": "loom-fun/Inkling-2-Mini-inco-dflash2-GGUF",
+          "trendingScore": 0,
+          "sha": "d98614b0a05fd659af837454bb36abd2cf92eff4"
+        },
+        {
+          "_id": "6b0fc3dc99ecdf79a6ffda2d",
+          "id": "Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake",
+          "trendingScore": 0,
+          "sha": "c540e2bfd898f79359cc1a74e75c243f13839409"
+        },
+        {
+          "_id": "6b118a1b8cc0de3957492dc8",
+          "id": "parth-thakre/Inkling-2-Mini-DFlash2-EXL3-8.0bpw",
+          "trendingScore": 0,
+          "sha": "b98b0818dbe67b03497495567f3bfa543ef4dc61"
+        },
+        {
+          "_id": "6b12310202471b8258802d77",
+          "id": "slybase/Swift-Inkling-2-Mini-MXFP4-GPTQ-DFlash2",
+          "trendingScore": 0,
+          "sha": "500ccb6da461238ba55d018e5e45428a3f9b9890"
+        },
+        {
+          "_id": "6b12d26787b2fd9813664e8b",
+          "id": "OrbitLabsCo/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "2b3979570537b92e39b462dcebf3d64678805231"
+        },
+        {
+          "_id": "6b12ee217d6e477dcfcd9bb6",
+          "id": "jayyun98/Inkling-2-Mini-Uncensored-DFlash2",
+          "trendingScore": 0,
+          "sha": "65304745b85b8f707049d409e473f9a833a96605"
+        },
+        {
+          "_id": "6b133d8bbc9b1f129080c21d",
+          "id": "CanadaApollo6/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "61fce00964ed141fdd3dc444b554df2c8887290d"
+        },
+        {
+          "_id": "6b13f2037b8accaa9b5e3a41",
+          "id": "Chriserer/Inkling-2-Mini-Unbound-v3.1-DFlash2-Basalt",
+          "trendingScore": 0,
+          "sha": "ac5f18abab4198bda8617e07ae5d43c689c44c5b"
+        },
+        {
+          "_id": "6b1c944b7c5d0864f8b91440",
+          "id": "cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16",
+          "trendingScore": 0,
+          "sha": "44888d448a5def6ab5a883f606e45fbae13bf203"
+        },
+        {
+          "_id": "6b1d15458764a3cd464cfd7d",
+          "id": "unigilby/Inkling-2-Mini-DFlash2-SiOQ-L0-sm70",
+          "trendingScore": 0,
+          "sha": "906cdb372a9121784e7cdd2a280152917c690ea9"
+        },
+        {
+          "_id": "6b1e53ee0cb1108772f94f24",
+          "id": "kr4ckhe4d/inkling-2-mini-i8-u6e-dflash2-radiance",
+          "trendingScore": 0,
+          "sha": "82baaa4891bf1b7475c4f99b08048630a1fd673e"
+        },
+        {
+          "_id": "6b1e5554e518af92e6770ad6",
+          "id": "kr4ckhe4d/huihui-inkling-2-mini-abliterated-i8-u6e-dflash2-radiance",
+          "trendingScore": 0,
+          "sha": "4b5794b9b0799936b98ab6219645c62a771516bc"
+        }
+      ]
+    }
+  ],
+  "inkling2-dflash": [
+    {
+      "url": "https://huggingface.co/api/models?search=inkling2-dflash&limit=100&expand=sha",
+      "date": "Mon, 14 Dec 2026 04:46:41 GMT",
+      "link": [],
+      "body_sha256": "20c48ad8ed7d3e1c6693255f55b5024a984df988a2fdc47b2102cf6a51f77f82",
+      "pins_sha256": "2ecc37a0ed227509fc9a906d62a3e9139b8c52ace0890dc3f9e47dd081e3283e",
+      "body": [
+        {
+          "_id": "6b04e00553ffbca8d0d96f95",
+          "id": "incoai/Inkling-2-Mini-DFlash2",
+          "trendingScore": 8,
+          "sha": "4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+        },
+        {
+          "_id": "6b091cd0c3cd23c501034aa6",
+          "id": "strata-engine/Inkling-2-Mini-DFlash2",
+          "trendingScore": 3,
+          "sha": "04ecd36faef74e696f0a7b6b3c119264442a6234"
+        },
+        {
+          "_id": "6b16dc320621beac9429dec6",
+          "id": "RedHatAI/Inkling-2-Mini-speculator.dflash2",
+          "trendingScore": 3,
+          "sha": "c7850bd1d133a5cf04af153df9c631ced4a838ee"
+        },
+        {
+          "_id": "6b10e3218665f323666b34ff",
+          "id": "diffbot/Inkling-2-Mini-DFlash2-DGX-Spark",
+          "trendingScore": 1,
+          "sha": "6722a159ac4f5eebdd65729a6bfc179c4982d629"
+        },
+        {
+          "_id": "6b1743e6ed8b98cd7d986582",
+          "id": "RedHatAI/Inkling-2-Mini-speculator.dflash2-FP8",
+          "trendingScore": 1,
+          "sha": "46f6c11cd08621cbdf68454d46fecc2fb46c921c"
+        },
+        {
+          "_id": "6b05812bd7b4b89179b0c5fe",
+          "id": "r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3",
+          "trendingScore": 0,
+          "sha": "cb45a3285a600bd37f0642ce13a00bb1ec9d0b69"
+        },
+        {
+          "_id": "6b05fe199ba87ffc01af1cd6",
+          "id": "ufrik/Inkling-2-Mini-Dflash2-GGUF",
+          "trendingScore": 0,
+          "sha": "ff37ba0f6cb12f53caf4fb88ad8289e9c2e1f303"
+        },
+        {
+          "_id": "6b06c87e3a62f15b730da6ff",
+          "id": "Maxrio/Inkling-2-Mini-DFlash2-FP8",
+          "trendingScore": 0,
+          "sha": "ccf7a049caa6823c321bfc7f45753b078a1fd553"
+        },
+        {
+          "_id": "6b075c99b0f748b2b7806e18",
+          "id": "emee-ai/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "c8559e12dfe80d7758dd05a0f49186044453b576"
+        },
+        {
+          "_id": "6b07cf09a2977a89cce25ca9",
+          "id": "Launch80/Inkling-2-Mini-DFlash2-SABER",
+          "trendingScore": 0,
+          "sha": "1a30ba1c827a7e96234b242f6aaa525af96785e6"
+        },
+        {
+          "_id": "6b0835ad443a7c00a9605369",
+          "id": "maternion/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "376876d5c1a89df5d7987fa0c2bcbf125e920f3d"
+        },
+        {
+          "_id": "6b08be272c10ea4e062f3a01",
+          "id": "na0x2c6/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "e12c9c89cf07a2e063a7a95cc753165c662976d1"
+        },
+        {
+          "_id": "6b0919afd62742b964d81248",
+          "id": "ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF",
+          "trendingScore": 0,
+          "sha": "0f5f662b8da9569064a0d1b469849e719d1dc50b"
+        },
+        {
+          "_id": "6b0981be1432e63c043bad81",
+          "id": "urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound",
+          "trendingScore": 0,
+          "sha": "8844a79cdd01d2d6094d8abea416ab6346fee112"
+        },
+        {
+          "_id": "6b0a1b665b940d54bec36406",
+          "id": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "4f46d7792b40671c19cb464f9f0aa34606371823"
+        },
+        {
+          "_id": "6b0ac55739c9b588b117cb2a",
+          "id": "cambash23/Inkling-2-Mini-DFlash2-Global-L13",
+          "trendingScore": 0,
+          "sha": "19d7b7034687acf99cbf95507e390ccdc2343370"
+        },
+        {
+          "_id": "6b0cc11acc7f5ecc884a0eb4",
+          "id": "gufo-org/Inkling-2-Mini-DFlash2-GGUF",
+          "trendingScore": 0,
+          "sha": "96e03104870e60b3ac1220ed24150bba9c4eb5a6"
+        },
+        {
+          "_id": "6b0d878d138b2ca66fb09647",
+          "id": "FastFlowLM/Inkling-2-Mini-DFlash2-NPU2",
+          "trendingScore": 0,
+          "sha": "34bb2427cf5367b8806bd40d892fba70c0e2da5b"
+        },
+        {
+          "_id": "6b0d93c4147bedc3dcd193b1",
+          "id": "Gs3s/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "851b383333bf33291537f87cd2208832def02741"
+        },
+        {
+          "_id": "6b0e244195ad27e014fd6265",
+          "id": "basecompute/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "eeed9599afc26fccd3fac299ece4eb887640f867"
+        },
+        {
+          "_id": "6b0f76aa58c8d06f535c95ed",
+          "id": "loom-fun/Inkling-2-Mini-inco-dflash2-GGUF",
+          "trendingScore": 0,
+          "sha": "d98614b0a05fd659af837454bb36abd2cf92eff4"
+        },
+        {
+          "_id": "6b0fc3dc99ecdf79a6ffda2d",
+          "id": "Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake",
+          "trendingScore": 0,
+          "sha": "c540e2bfd898f79359cc1a74e75c243f13839409"
+        },
+        {
+          "_id": "6b118a1b8cc0de3957492dc8",
+          "id": "parth-thakre/Inkling-2-Mini-DFlash2-EXL3-8.0bpw",
+          "trendingScore": 0,
+          "sha": "b98b0818dbe67b03497495567f3bfa543ef4dc61"
+        },
+        {
+          "_id": "6b12d26787b2fd9813664e8b",
+          "id": "OrbitLabsCo/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "2b3979570537b92e39b462dcebf3d64678805231"
+        },
+        {
+          "_id": "6b12ee217d6e477dcfcd9bb6",
+          "id": "jayyun98/Inkling-2-Mini-Uncensored-DFlash2",
+          "trendingScore": 0,
+          "sha": "65304745b85b8f707049d409e473f9a833a96605"
+        },
+        {
+          "_id": "6b133d8bbc9b1f129080c21d",
+          "id": "CanadaApollo6/Inkling-2-Mini-DFlash2",
+          "trendingScore": 0,
+          "sha": "61fce00964ed141fdd3dc444b554df2c8887290d"
+        },
+        {
+          "_id": "6b13f2037b8accaa9b5e3a41",
+          "id": "Chriserer/Inkling-2-Mini-Unbound-v3.1-DFlash2-Basalt",
+          "trendingScore": 0,
+          "sha": "ac5f18abab4198bda8617e07ae5d43c689c44c5b"
+        },
+        {
+          "_id": "6b1c944b7c5d0864f8b91440",
+          "id": "cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16",
+          "trendingScore": 0,
+          "sha": "44888d448a5def6ab5a883f606e45fbae13bf203"
+        },
+        {
+          "_id": "6b1d15458764a3cd464cfd7d",
+          "id": "unigilby/Inkling-2-Mini-DFlash2-SiOQ-L0-sm70",
+          "trendingScore": 0,
+          "sha": "906cdb372a9121784e7cdd2a280152917c690ea9"
+        },
+        {
+          "_id": "6b1e53ee0cb1108772f94f24",
+          "id": "kr4ckhe4d/inkling-2-mini-i8-u6e-dflash2-radiance",
+          "trendingScore": 0,
+          "sha": "82baaa4891bf1b7475c4f99b08048630a1fd673e"
+        }
+      ]
+    }
+  ]
+}
