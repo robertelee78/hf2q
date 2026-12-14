@@ -59,8 +59,8 @@ const SPAN: usize = 256;
 // Three layers cover the host time to encode the rest of a decode tick.
 const DECODE_PREFIX_LAYERS: usize = 3;
 
-/// One prompt, one working set. A changed chunk width retires the previous
-/// buckets before allocating the new shape (notably the final CED replay).
+/// One prompt or serial decode, one working set. Prompt width changes retire
+/// the previous buckets before allocating the new shape (notably CED replay).
 #[derive(Default)]
 pub(crate) struct PromptScratch<'a> {
     pub(crate) scheduled_rows: usize,
@@ -271,23 +271,17 @@ impl Flash1017 {
     /// A single token uses the same layer loop and cache as a matrix append.
     /// Publish neither hashes nor cursors until all GPU work has completed.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
-        self.forward_vision(tokens, &[])
+        self.forward_vision(tokens, &[], &mut PromptScratch::default())
     }
 
     pub(crate) fn forward_vision(
         &mut self,
         tokens: &[u32],
         images: &[ImageSpan],
+        scratch: &mut PromptScratch<'static>,
     ) -> Result<MlxBuffer> {
         ensure!(!self.identity.has_draft(), "DSpark requires target capture");
-        self.forward_inner(
-            tokens,
-            images,
-            None,
-            Step::All,
-            None,
-            &mut PromptScratch::default(),
-        )?
+        self.forward_inner(tokens, images, None, Step::All, None, scratch)?
             .context("missing target logits")
     }
 

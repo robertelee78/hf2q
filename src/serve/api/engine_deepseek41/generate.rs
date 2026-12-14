@@ -119,7 +119,7 @@ impl Deepseek41LoadedModel {
                     draft.capture(model, &taps, 0..1)?;
                     Ok(logits)
                 } else {
-                    self.session.commit_token(eos)
+                    self.session.commit_token(eos, &mut Default::default())
                 }
             })?;
         }
@@ -343,6 +343,9 @@ fn generate(
         prompt_tokens = prompt_tokens.len(),
         "DeepSeek-V4.1 prefill complete"
     );
+    // Layer temporaries can be recycled after each synchronous commit. Keep
+    // them local to this response, separate from prefill, logits and KV state.
+    let mut scratch = Default::default();
     while let Some(token) = decode.sample(
         params,
         events,
@@ -365,7 +368,7 @@ fn generate(
             break;
         }
         logits = supervised_gpu_call(supervisor, "deepseek41_decode", || {
-            loaded.session.commit_token(token)
+            loaded.session.commit_token(token, &mut scratch)
         })?;
     }
     if let Some(trace) = &params.omp_trace {

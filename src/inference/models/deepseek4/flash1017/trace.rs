@@ -150,7 +150,7 @@ pub(super) fn append(
         let logits = if images.is_empty() {
             model.forward(tokens)?
         } else {
-            model.forward_vision(tokens, images)?
+            model.forward_vision(tokens, images, &mut Default::default())?
         };
         Ok((logits, ()))
     })

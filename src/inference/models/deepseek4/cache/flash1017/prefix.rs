@@ -410,8 +410,12 @@ impl PrefixSession {
 
     /// Advance only with a committed output token. G3 publishes its ledger
     /// after the GPU completes, never on a rejected or failed write.
-    pub fn commit_token(&mut self, token: u32) -> Result<MlxBuffer> {
-        self.decode_model()?.forward(&[token])
+    pub(crate) fn commit_token(
+        &mut self,
+        token: u32,
+        scratch: &mut PromptScratch<'static>,
+    ) -> Result<MlxBuffer> {
+        self.decode_model()?.forward_vision(&[token], &[], scratch)
     }
 
     /// Atomically replace this conversation's checkpoint in a private cache

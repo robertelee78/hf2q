@@ -109,8 +109,9 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
     let cold = session.prefill(&first, &options, None)?;
     assert_eq!((cold.source, cold.cached_tokens), (PrefixSource::Cold, 0));
     let prior = first.len() + 2;
+    let mut scratch = Default::default();
     for &id in &second[first.len()..prior] {
-        session.commit_token(id)?;
+        session.commit_token(id, &mut scratch)?;
     }
     let live = session.prefill(&second, &options, None)?;
     assert_eq!(
@@ -124,7 +125,7 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
     // not the older header-tail checkpoint, remains exactly reusable.
     let mut committed = second.clone();
     let output = third[second.len()] ^ 1;
-    session.commit_token(output)?;
+    session.commit_token(output, &mut Default::default())?;
     committed.push(output);
     session.persist(&path)?;
     // Interrupt a cached follow-up after it has overwritten live windows.
@@ -136,7 +137,7 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
         model.prompt_chunk(chunk, &[], remaining, None, scratch)
     });
     assert_eq!(cancelled.err().unwrap().to_string(), "client disconnected");
-    assert!(session.commit_token(0).is_err());
+    assert!(session.commit_token(0, &mut Default::default()).is_err());
     assert!(session.persist(&path).is_err());
     let prompt = session.prefill(&third, &options, None)?;
     assert_eq!(prompt.source, PrefixSource::Prompt);
