@@ -34,6 +34,7 @@ from adr069_oracle.evidence import inventory, write
 from adr069_oracle.reference import ROOT, require, sha
 from adr069_vision import inputs, tower
 from four_agent import adr069_gates
+from four_agent.adr069_precision import diagnostic_norm
 
 
 def utc():
@@ -48,13 +49,14 @@ def producer():
     scripts = ROOT / 'scripts'
     return {name: tower.digest(scripts / name) for name in (
         'test_adr069_vision.py', 'adr069_vision/inputs.py', 'adr069_vision/tower.py',
+        'four_agent/adr069_gates.py', 'four_agent/adr069_precision.py',
         'adr069_oracle/reference.py', 'adr069_oracle/evidence.py', 'test_adr069_video_contract.py',
         'adr069_video_samples.py', 'adr069_video_probe.swift')}
 
 
 def reference_violations(policy, paired):
     return [(name, site, key) for name, sites in paired.items() for site, item in sites.items()
-            for key in item['breaches'] if not adr069_gates.diagnostic_norm(
+            for key in item['breaches'] if not diagnostic_norm(
                 policy, 'vision', 'bf16_vs_f32', site, key, item['drift'][key])]
 
 
@@ -132,7 +134,7 @@ def compare_graph(root, candidate, record, observations, results):
                     delta = tower.measure(ref, values[site])
                     ceiling = limits[site][key]
                     exceeded = [k for k, v in delta.items() if v > ceiling[k]]
-                    diagnostics = [k for k in exceeded if adr069_gates.diagnostic_norm(
+                    diagnostics = [k for k in exceeded if diagnostic_norm(
                         policy, 'vision', key, site, k, delta[k])]
                     result[site] = dict(delta=delta, ceiling=ceiling, drift=limits[site]['drift'],
                                         reference_arm=record['files'][f'{name}.{reference_mode}.npz'],

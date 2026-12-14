@@ -9,7 +9,8 @@
   "effective": "after independently accepted integration of the exact file; each candidate observation must postdate that merge, the signed cell plan, frozen ceilings and A/A. Retain SHA256 of this file, merge SHA and immutable UTC observation provenance with every receipt.",
   "inputs_sha256": {
     "scripts/adr069_calibrate.py": "33094cc8e705b63ac92257ccdb441ca3b7f5bef58c46b4c139dc6306571c7066",
-    "scripts/four_agent/adr069_gates.py": "0fb950fc4802dcf0d157b07c652627d98f6617f98f2f529ce3d202461f211974",
+    "scripts/four_agent/adr069_gates.py": "24676d08304294b383caca893cd7e2b6496920ab423aa3f7e6146c1884ea99d8",
+    "scripts/four_agent/adr069_precision.py": "488a8d47b538c36439b93dc9b971c8e6f2c85eb12913a6ff2e2e17281e0cba60",
     "scripts/four_agent/family_comparison.py": "968a2b1728d040c90c5cc52fdebce81f8741b0fc4740aaa77b688ac2c4ad19ce",
     "docs/research/adr069-reference-runtime-receipt.json": "4ec0788c56680255e4baaee11f33134c6c0b08e60ae06899f54adce02caed7c5",
     "scripts/fixtures/adr069-oracle.json": "5ebdafed4099f4c54a2f415eacf0e7c63c6c2ee1f17d21d444882d9ea354b520",

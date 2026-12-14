@@ -1,7 +1,8 @@
 """Decision examples only: deliberately constructed, never model measurements."""
 import unittest
 
-from adr069_gates import check_prefix, compare_panel, diagnostic_norm, load, numerical
+from adr069_gates import check_prefix, compare_panel, load, numerical
+from adr069_precision import diagnostic_norm
 from family_comparison import timing
 
 
