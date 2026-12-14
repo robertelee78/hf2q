@@ -154,7 +154,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.29.4 -> 0.29.6 (`ccc1de1` -> `b4b2f94`): ordered matrix
 /// operations and V4.1 query changes leave both witness ops and all four
 /// selection shaders byte-identical. This preserves only the routing protocol.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.6";
+/// Re-reviewed 0.29.6 -> 0.29.7 (`b4b2f94` -> `48dfe69`): only Inkling
+/// expert operations, their shader, tests and the version pair changed.
+/// Neither Gemma witness operation nor its selection shaders changed.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.7";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

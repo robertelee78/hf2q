@@ -21,7 +21,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 VERIFY = ['bash', ROOT / 'scripts/verify_release_dependency_provenance.sh']
 REPO = 'robertelee78/mlx-native'
-SUITES = {'storage': 6, 'activation': 7, 'expert': 10, 'moe': 1, 'state': 10}
+SUITES = {'storage': 6, 'activation': 7, 'expert': 12, 'moe': 1, 'state': 10}
 ORIGINS = ('runtime_source', 'precompiled_metallib')
 
 
@@ -53,7 +53,7 @@ def publication(pin):
     require(entry['name'] == 'mlx-native' and entry['yanked'] is False and
             entry['cksum'] == pin['checksum'], 'registry identity mismatch')
     merges = {}
-    for story, pr in [('N1', 248), ('N2', 256), ('N3', 253)]:
+    for story, pr in [('N1', 248), ('N2', 256), ('N3', 253), ('G1', 268)]:
         change = api(f'pulls/{pr}')
         merge = change['merge_commit_sha']
         require(change['merged'] and change['base']['ref'] == 'main' and
@@ -203,7 +203,7 @@ def observations(rows, origin, source):
     results = []
     stages = Counter(row['stage'] for row in rows)
     require(stages['activation'] == 20 and stages['expert-site'] == 28 and stages['routing'] == 4 and
-            stages['oracle'] == 1 and stages['pipeline'] == 19, f'incomplete {origin}: {stages}')
+            stages['oracle'] == 1 and stages['pipeline'] == 23, f'incomplete {origin}: {stages}')
     for row in rows:
         if row['stage'] in ('activation', 'expert-site', 'routing', 'oracle'):
             results.append(row)
