@@ -218,6 +218,14 @@ fn observe(device: &MlxDevice) -> Result<Process> {
     })
 }
 
+fn isolated<T>(device: &MlxDevice, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let result = autoreleasepool(run);
+    // Buffer drops only stage residency removals. Flush the owning queue
+    // after all handles are gone, including when the observation failed.
+    autoreleasepool(|| crate::inference::device_settle::settle(device))?;
+    result
+}
+
 fn compare_placements(
     set: &VerifiedSet,
     source: &Descriptor,
@@ -396,7 +404,7 @@ fn compare_placements(
     // copies of each A. Drain Metal before admitting the next table.
     for phase in ["AA", "AB"] {
         let copies = if phase == "AA" { 2 } else { 1 };
-        let count = observations.len() * copies;
+        let count = arms * copies;
         for block in 0..PAIRS {
             for position in 0..count {
                 let index = if block % 2 == 0 {
@@ -406,7 +414,7 @@ fn compare_placements(
                 };
                 let arm = &mut observations[index % arms];
                 let placement = arm.charge.placement;
-                let ns = autoreleasepool(|| trial(placement, phase, block, position))?;
+                let ns = isolated(device, || trial(placement, phase, block, position))?;
                 let drained = observe(device)?;
                 println!(
                     "{}",
@@ -428,7 +436,7 @@ fn compare_placements(
     let control = Comparison::measured(source, envelope, &observations)?;
     let status = if let Some(placement) = control.winner() {
         recheck(placement)?;
-        autoreleasepool(|| -> Result<()> {
+        isolated(device, || -> Result<()> {
             let mut reader = control.load(source, envelope, workload, Some(device), &cancel)?;
             let batch = reader.gather(&cache, &oracle.tokens, &cancel, || layer.run(device))?;
             oracle.compare(&batch, 0)?;
