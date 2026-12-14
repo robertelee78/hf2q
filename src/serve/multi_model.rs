@@ -1492,7 +1492,7 @@ impl<E> HotSwapManager<E> {
                 path: gguf_path.to_path_buf(),
                 source,
             })?;
-        let body_bytes = crate::inference::gguf_storage::resident_bytes(gguf_path)
+        let body_bytes = super::qwen4_admission::ordinary_body_bytes(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
         Ok(self
             .loader
@@ -1527,6 +1527,8 @@ impl<E> HotSwapManager<E> {
         quant: QuantType,
         gguf_path: &Path,
     ) -> Result<AdmissionPlan, HotSwapError> {
+        super::qwen4_admission::require_ordinary_document(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
         let bytes_resident = self.resident_bytes_for(gguf_path, None)?;
         Ok(self.admission_plan(repo, quant, bytes_resident))
     }
@@ -1672,6 +1674,8 @@ impl<E> HotSwapManager<E> {
         if config.experimental_qwen4_ple.is_some() {
             return Err(self.qwen4_preflight(gguf_path, config));
         }
+        super::qwen4_admission::require_ordinary_document(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
@@ -1792,6 +1796,12 @@ impl<E> HotSwapManager<E> {
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
         if config.experimental_qwen4_ple.is_some() {
             return Err(self.qwen4_preflight(activation_path, config));
+        }
+        super::qwen4_admission::require_ordinary_document(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
+        if activation_path != gguf_path {
+            super::qwen4_admission::require_ordinary_document(activation_path)
+                .map_err(HotSwapError::LoaderFailed)?;
         }
         let k = pool_key(repo, quant);
 

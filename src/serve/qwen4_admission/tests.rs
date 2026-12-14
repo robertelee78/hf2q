@@ -404,22 +404,30 @@ fn verified_consumers_agree_before_mapping_and_rollback() -> Result<()> {
 #[ignore = "isolated Metal host; HF2Q_UNSAFE_EXPERIMENTS=1 and HF2Q_QWEN4_L2_OFFICIAL paired B1 document"]
 fn official_hot_swap_receipt() -> Result<()> {
     let path = PathBuf::from(std::env::var("HF2Q_QWEN4_L2_OFFICIAL")?);
-    let cli::Command::Info(info) = args("info", &path, "0") else {
-        unreachable!()
-    };
-    let config = resolve(&info.planning, None, info.lcp_resume_budget.as_deref())?;
-    assert_eq!(resident_memory::process().total(), 0, "run alone");
     let pool = LoadedPool::configured_budget(ple::Capacity::read(None)?.physical_bytes);
-    let receipt = swap(&path, &config, pool, false)?;
-    println!("{receipt}");
-    let terms = &receipt.decision.as_ref().context("missing B1 terms")?.bytes;
-    assert_eq!(terms.per_slot.full_kv, 11 * 2 * 2 * 256 * 2 * 8192);
-    assert_eq!(terms.all_slots_committed, terms.per_slot.committed * 4);
-    assert_eq!(terms.ple.resident_pages_bytes, 0);
-    assert!(terms.ple.cached_file_pages_bytes > 0);
-    assert!(terms.peak > terms.weights.body + terms.all_slots_committed);
-    assert_eq!(receipt.decision.as_ref().unwrap().profile, "qwen4exp-bf16");
-    assert_eq!(resident_memory::process().total(), 0);
+    let exact = 1_033_175_040;
+    for (limit, fits) in [(exact, true), (exact - 1, false)] {
+        let cli::Command::Info(info) = args("info", &path, &limit.to_string()) else {
+            unreachable!()
+        };
+        let config = resolve(&info.planning, None, info.lcp_resume_budget.as_deref())?;
+        assert_eq!(resident_memory::process().total(), 0, "run alone");
+        let receipt = swap(&path, &config, pool, !fits)?;
+        println!("{receipt}");
+        assert_eq!(receipt.admitted, fits, "{receipt}");
+        if !fits {
+            assert!(receipt.refusal.as_deref().unwrap().contains("KV cache budget"));
+        }
+        let terms = &receipt.decision.as_ref().context("missing B1 terms")?.bytes;
+        assert_eq!(terms.per_slot.full_kv, 11 * 2 * 2 * 256 * 2 * 8192);
+        assert_eq!(terms.all_slots_committed, terms.per_slot.committed * 4);
+        assert_eq!(terms.all_slots_committed, exact);
+        assert_eq!(terms.ple.resident_pages_bytes, 0);
+        assert!(terms.ple.cached_file_pages_bytes > 0);
+        assert!(terms.peak > terms.weights.body + terms.all_slots_committed);
+        assert_eq!(receipt.decision.as_ref().unwrap().profile, "qwen4exp-bf16");
+        assert_eq!(resident_memory::process().total(), 0);
+    }
     Ok(())
 }
 

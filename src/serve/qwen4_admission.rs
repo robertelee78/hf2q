@@ -26,6 +26,33 @@ const RESERVE: u64 = 16 << 30;
 const SCHEMA: &str = "hf2q.qwen4exp.admission.v1";
 const WITHHELD: &str = "Qwen4 execution withheld pending ADR-069 E3 qualification";
 
+// Ordinary server templates have no PLE selection. A split document must
+// not turn into a hit under an unrelated quant key or reach auto-conversion.
+pub(super) fn require_ordinary_document(path: &Path) -> Result<()> {
+    if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
+        require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
+    }
+    Ok(())
+}
+
+// The native header, not the file name or the public descriptor, is the
+// final authority before planning victims or resolving a drafter.
+pub(super) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
+    ensure!(
+        arch != Some(crate::arch::entries::qwen4exp::ENTRY.arch),
+        "{WITHHELD}; use info --experimental-qwen4-ple for resource planning"
+    );
+    Ok(())
+}
+
+pub(super) fn ordinary_body_bytes(path: &Path) -> Result<u64> {
+    use crate::inference::gguf_storage;
+    let header = gguf_storage::open(path)
+        .with_context(|| format!("open GGUF storage for {}", path.display()))?;
+    require_ordinary_arch(header.metadata_string("general.architecture"))?;
+    gguf_storage::body_bytes(&header)
+}
+
 #[derive(Debug, Serialize)]
 struct Limits {
     live: ple::Capacity,
@@ -71,6 +98,8 @@ impl Limits {
     }
 
     fn refusal(&self, terms: &Terms) -> Option<&'static str> {
+        // Charge the full unified peak (which includes the Metal subset)
+        // against the working-set bound, not just device allocations.
         if self
             .kv_ceiling
             .is_some_and(|cap| terms.all_slots_committed > cap)

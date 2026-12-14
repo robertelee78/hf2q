@@ -1990,6 +1990,7 @@ pub(crate) fn resolve_for_load(
     let facts = {
         let gguf = crate::inference::gguf_storage::open(path)
             .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
+        super::qwen4_admission::require_ordinary_arch(gguf.metadata_string("general.architecture"))?;
         TargetFacts::read(
             &gguf,
             config.engine_mode,

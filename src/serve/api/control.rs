@@ -708,7 +708,7 @@ async fn resolve_activation_target(
                 Ok(ActivationTarget {
                     repo: request_model.clone(),
                     quant,
-                    bytes: crate::inference::gguf_storage::resident_bytes(&artifact.path)
+                    bytes: crate::serve::qwen4_admission::ordinary_body_bytes(&artifact.path)
                         .map_err(|error| ApiError::invalid_request(
                             format!("cannot plan local GGUF storage: {error:#}"), Some("candidate_id".into())
                         ).into_response())?,
@@ -748,6 +748,8 @@ async fn resolve_activation_target(
         )
         .into_response()
     })?;
+    crate::serve::qwen4_admission::require_ordinary_arch(header.metadata_string("general.architecture"))
+        .map_err(|error| ApiError::invalid_request(error.to_string(), Some("model".into())).into_response())?;
     let actual_file_type = header.metadata_u32("general.file_type");
     let quant = match actual_file_type.and_then(diagnostic_quant_from_file_type) {
         Some(quant) => quant,
