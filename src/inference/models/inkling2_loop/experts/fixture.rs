@@ -74,7 +74,7 @@ pub(in super::super) fn synthetic(d: &MlxDevice, p: usize, src: &SafeTensors<'_>
         bias,
         gate_up: bank(gate)?,
         up,
-        down: bank(down)?,
+        down: Some(bank(down)?),
         hit_ids: Some(ids),
     })
 }
