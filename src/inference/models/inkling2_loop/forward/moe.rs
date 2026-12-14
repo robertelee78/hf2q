@@ -1,0 +1,391 @@
+//! Single-row target MoE. Only the reduced test geometry uses decoded weights.
+use super::*;
+use experts::{K, S};
+
+#[cfg(test)]
+pub(super) use experts::fixture::synthetic;
+
+pub(super) struct Scratch(Option<Native>);
+
+struct Native {
+    nv: experts::Workspace,
+    mx: experts::Workspace,
+    input: MlxBuffer,
+    status: MlxBuffer,
+}
+
+impl Scratch {
+    pub(super) fn new(device: &MlxDevice, width: usize) -> Result<Self> {
+        #[cfg(test)]
+        if width == 32 {
+            return Ok(Self(None));
+        }
+        ensure!(width == K, "unsupported Inkling MoE width {width}");
+        let workspace = |p| {
+            let bytes = experts::Workspace::bytes(p, 1, &[1])?;
+            experts::Workspace::new(device, p, 1, &[1], bytes)
+        };
+        Ok(Self(Some(Native {
+            nv: workspace(0)?,
+            mx: workspace(20)?,
+            input: alloc(device, DType::BF16, &[1, K])?,
+            status: alloc(device, DType::U32, &[1])?,
+        })))
+    }
+}
+
+pub(super) fn apply(
+    o: &mut Ops<'_>,
+    w: &Weights,
+    x: &[f32],
+    trace: &mut Trace,
+) -> Result<Vec<f32>> {
+    ensure!(x.len() == w.width(), "wrong Inkling MoE input width");
+    #[cfg(test)]
+    if w.width() == 32 {
+        return tiny(o, w, x, trace);
+    }
+    let layer = w
+        .expert
+        .as_ref()
+        .context("missing packed Inkling experts")?;
+    let scratch = o.scratch.0.as_mut().context("missing native MoE scratch")?;
+    let workspace = if layer.is_nv() {
+        &mut scratch.nv
+    } else {
+        &mut scratch.mx
+    };
+    let input = &mut scratch.input;
+    ensure!(x.len() == K, "wrong packed expert width");
+    for (dst, &v) in input.as_mut_slice::<bf16>()?.iter_mut().zip(x) {
+        *dst = bf16::from_f32(v);
+    }
+    scratch.status.as_mut_slice::<u32>()?[0] = 0;
+    let mut command = o.device.command_encoder()?;
+    let output = workspace.encode(
+        &mut command,
+        &mut o.registry,
+        o.device,
+        layer,
+        1,
+        &[1],
+        input,
+        &scratch.status,
+    )?;
+    command.commit_and_wait()?;
+    let status = scratch.status.as_logical_slice::<u32>()?[0];
+    ensure!(
+        status == 0,
+        "Inkling packed expert failure at physical {}: status {status:#x}",
+        w.physical()
+    );
+    let result = floats(output)?;
+    if trace.enabled() {
+        trace.record("moe/router", workspace.logits.as_logical_slice()?);
+        let ids = workspace.ids.as_logical_slice::<u32>()?;
+        let ids: [i64; S] = std::array::from_fn(|i| i64::from(ids[i]));
+        trace.ints("moe/ids", &ids);
+        trace.record("moe/weights", workspace.weights.as_logical_slice()?);
+        activation(
+            trace,
+            "moe/w13",
+            &floats(input)?,
+            K,
+            layer.is_nv(),
+            Some(&workspace.first),
+        )?;
+        trace.record("moe/w2/w13", &floats(&workspace.w13)?);
+        let mid = floats(&workspace.mid)?;
+        trace.record("moe/w2/intermediate", &mid);
+        activation(
+            trace,
+            "moe/w2",
+            &mid,
+            mid.len() / S,
+            layer.is_nv(),
+            Some(&workspace.second),
+        )?;
+        trace.record("moe/down", &floats(&workspace.down)?);
+        trace.record("moe/accumulated", workspace.accumulated.as_logical_slice()?);
+    }
+    Ok(result)
+}
+
+fn peak(x: &[f32]) -> f32 {
+    x.iter().fold(0.0, |max, x| max.max(x.abs()))
+}
+
+// E4M3FN: subnormals are multiples of 2^-9; normal exponent bias is 7.
+fn e4(code: u8) -> f32 {
+    let m = code & 127;
+    let x = if m < 8 {
+        f32::from(m) / 512.0
+    } else {
+        f32::from_bits((u32::from(m) + (120 << 3)) << 20)
+    };
+    if code & 128 != 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn round_e4(x: f32) -> u8 {
+    let m = x.abs().min(448.0);
+    let code = if m < 1.0 / 64.0 {
+        (m * 512.0).round_ties_even() as u8
+    } else {
+        let bits = m.to_bits();
+        let rounded = (bits + 0x7ffff + ((bits >> 20) & 1)) >> 20;
+        (rounded - (120 << 3)) as u8
+    };
+    code | (u8::from(x.is_sign_negative()) << 7)
+}
+
+fn e2(code: u8) -> f32 {
+    let x = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(code & 7)];
+    if code & 8 != 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn round_e2(x: f32) -> u8 {
+    let mut code = 0;
+    for midpoint in [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0] {
+        if x.abs() < midpoint || (x.abs() == midpoint && code % 2 == 0) {
+            break;
+        }
+        code += 1;
+    }
+    code | (u8::from(x.is_sign_negative()) << 3)
+}
+
+struct Trial {
+    scale: u8,
+    inverse: f32,
+    codes: [u8; 8],
+    error: f32,
+}
+
+fn trial(x: &[f32], scale: u8, decoder: f32, outer: f32) -> Trial {
+    let s = e4(scale);
+    let inverse = (1.0 / (s * decoder)).min(f32::MAX);
+    let mut codes = [0; 8];
+    let mut errors = [0.; 16];
+    for (i, &v) in x.iter().enumerate() {
+        let code = round_e2(v * inverse);
+        codes[i / 2] |= code << (4 * (i % 2));
+        errors[i] = (e2(code) * s * outer - v).abs();
+    }
+    // B2 uses an adjacent-pair tree, not a left fold or a wider sum.
+    for n in [8, 4, 2, 1] {
+        for i in 0..n {
+            errors[i] = errors[2 * i] + errors[2 * i + 1];
+        }
+    }
+    Trial {
+        scale,
+        inverse,
+        codes,
+        error: errors[0],
+    }
+}
+
+fn mx_scale(code: u8) -> f32 {
+    f32::from_bits(if code == 0 {
+        1 << 22
+    } else {
+        u32::from(code) << 23
+    })
+}
+
+// The packed API exposes the winning bytes and outer factor, not the two
+// trials. Reconstruct the latter from the actual BF16 producer only for
+// diagnostics. Cross-check every winner, then decode the *device* planes.
+// The reduced control has no native planes and consumes its own winners.
+fn activation(
+    trace: &mut Trace,
+    path: &str,
+    rows: &[f32],
+    width: usize,
+    nv: bool,
+    native: Option<&experts::Planes>,
+) -> Result<Vec<f32>> {
+    let mut codes = Vec::with_capacity(if nv { rows.len() / 2 } else { rows.len() });
+    let mut scales = Vec::with_capacity(rows.len() / if nv { 16 } else { 32 });
+    let mut outer = Vec::new();
+    if nv {
+        let mut amax = Vec::new();
+        let mut encoder = Vec::new();
+        let mut decoder = Vec::new();
+        let mut inverse6 = Vec::new();
+        let mut inverse4 = Vec::new();
+        let mut error6 = Vec::new();
+        let mut error4 = Vec::new();
+        let mut choose4 = Vec::new();
+        for row in rows.chunks_exact(width) {
+            let a = peak(row);
+            let e = (1536.0 / a).min(f32::MAX);
+            let d = 1.0 / e;
+            let o = a * (1.0 / 1536.0);
+            amax.push(a);
+            encoder.push(e);
+            decoder.push(d);
+            outer.push(o);
+            for block in row.chunks_exact(16) {
+                let m = peak(block);
+                let six = trial(block, round_e4(m * (e * (1.0 / 6.0))), d, o);
+                let four = trial(block, round_e4(m * (e * (1.0 / 4.0))), d, o);
+                inverse6.push(six.inverse);
+                inverse4.push(four.inverse);
+                error6.push(six.error);
+                error4.push(four.error);
+                let use4 = four.error < six.error;
+                choose4.push(i64::from(use4));
+                let best = if use4 { four } else { six };
+                codes.extend_from_slice(&best.codes);
+                scales.push(best.scale);
+            }
+        }
+        for (name, field) in [
+            ("amax", amax),
+            ("encoder", encoder),
+            ("decoder", decoder),
+            ("inverse6", inverse6),
+            ("inverse4", inverse4),
+            ("error6", error6),
+            ("error4", error4),
+        ] {
+            trace.record(&format!("{path}/{name}"), &field);
+        }
+        trace.ints(&format!("{path}/choose4"), &choose4);
+    } else {
+        for block in rows.chunks_exact(32) {
+            let raw = peak(block) * (1.0 / 448.0);
+            let exp = if raw <= mx_scale(0) {
+                0
+            } else {
+                ((raw.to_bits() + 0x7fffff) >> 23).min(254) as u8
+            };
+            scales.push(exp);
+            let inverse = 1.0 / mx_scale(exp);
+            codes.extend(block.iter().map(|&x| round_e4(x * inverse)));
+        }
+    }
+    let (codes, scales, outer) = if let Some(planes) = native {
+        let actual_codes = planes.codes.as_logical_slice::<u8>()?;
+        let actual_scales = planes.scales.as_logical_slice::<u8>()?;
+        let actual_outer = planes
+            .outer
+            .as_ref()
+            .map(|b| b.as_logical_slice::<f32>())
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(
+            actual_codes == codes
+                && actual_scales == scales
+                && actual_outer
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(outer.iter().map(|x| x.to_bits())),
+            "{path}: reconstructed quantizer decision differs from native planes"
+        );
+        (actual_codes, actual_scales, actual_outer)
+    } else {
+        (codes.as_slice(), scales.as_slice(), outer.as_slice())
+    };
+    for (name, bytes) in [("codes", codes), ("scales", scales)] {
+        let ints: Vec<_> = bytes.iter().copied().map(i64::from).collect();
+        trace.ints(&format!("{path}/{name}"), &ints);
+    }
+    let mut values = Vec::with_capacity(rows.len());
+    if nv {
+        trace.record(&format!("{path}/outer"), outer);
+        for (i, &pair) in codes.iter().enumerate() {
+            let scale = e4(scales[i / 8]);
+            let factor = outer[2 * i / width];
+            values.push(e2(pair & 15) * scale * factor);
+            values.push(e2(pair >> 4) * scale * factor);
+        }
+    } else {
+        values.extend(
+            codes
+                .iter()
+                .enumerate()
+                .map(|(i, &code)| e4(code) * mx_scale(scales[i / 32])),
+        );
+    }
+    trace.record(&format!("{path}/values"), &values);
+    Ok(values)
+}
+
+#[cfg(test)]
+fn tiny(o: &mut Ops<'_>, w: &Weights, x: &[f32], trace: &mut Trace) -> Result<Vec<f32>> {
+    const N: usize = 32;
+    const E: usize = 12;
+    let logits = o.linear(w.get("ffn_gate_inp.weight")?, x, false)?;
+    let bias = w.get("ffn_gate_inp.bias")?.as_logical_slice::<f32>()?;
+    ensure!(
+        logits.len() == E && bias.len() == E,
+        "wrong tiny router geometry"
+    );
+    let scores: [f32; E] = std::array::from_fn(|i| sigmoid(logits[i]));
+    let rank: [f32; E] = std::array::from_fn(|i| scores[i] + bias[i]);
+    ensure!(rank.iter().all(|v| v.is_finite()), "invalid tiny route");
+    let mut ids: [usize; E] = std::array::from_fn(|i| i);
+    ids.sort_by(|&a, &b| rank[b].partial_cmp(&rank[a]).unwrap());
+    let selected: [f32; S] = std::array::from_fn(|i| scores[ids[i]]);
+    let total = (0..4).map(|i| selected[i] + selected[i + 4]).sum::<f32>() + 1e-20;
+    let weights = selected.map(|s| (s / total) * S as f32);
+    trace.record("moe/router", &logits);
+    let hits: [i64; S] = std::array::from_fn(|i| ids[i] as i64);
+    trace.ints("moe/ids", &hits);
+    trace.record("moe/weights", &weights);
+    let mut order: [usize; S] = std::array::from_fn(|i| i);
+    order.sort_unstable_by_key(|&i| ids[i]);
+
+    // Tiny expert weights are already decoded F32. Do not run the BF16
+    // weight GEMV or round an activation reconstruction before its dot.
+    let project = |key: &str, outputs: usize, inputs: &[f32]| -> Result<Vec<f32>> {
+        let matrix = w.get(key)?;
+        ensure!(
+            matrix.dtype() == DType::F32 && matrix.shape() == [E, outputs, N],
+            "invalid {key} fixture"
+        );
+        let matrix = matrix.as_logical_slice::<f32>()?;
+        let mut result = Vec::with_capacity(S * outputs);
+        for (slot, &i) in order.iter().enumerate() {
+            let offset = ids[i] * outputs * N;
+            let start = if inputs.len() == N { 0 } else { slot * N };
+            let row = &inputs[start..start + N];
+            for weights in matrix[offset..offset + outputs * N].chunks_exact(N) {
+                result.push(bf(short_dot(weights, row)));
+            }
+        }
+        Ok(result)
+    };
+    let nv = w.physical() < 20;
+    let first = activation(trace, "moe/w13", x, N, nv, None)?;
+    let up = project("tiny.13", 2 * N, &first)?;
+    let cap = |x: f32, c: f32| (x / c).tanh() * c;
+    let mid: Vec<_> = up
+        .chunks_exact(2)
+        .map(|pair| bf(cap(pair[0], 4.) * sigmoid(pair[0]) * cap(pair[1], 25.)))
+        .collect();
+    trace.record("moe/w2/w13", &up);
+    trace.record("moe/w2/intermediate", &mid);
+    let second = activation(trace, "moe/w2", &mid, N, nv, None)?;
+    let down = project("tiny.2", N, &second)?;
+    let mut result = vec![0.0; N];
+    for (row, i) in down.chunks_exact(N).zip(order) {
+        for (sum, &v) in result.iter_mut().zip(row) {
+            *sum += v * weights[i];
+        }
+    }
+    trace.record("moe/down", &down);
+    trace.record("moe/accumulated", &result);
+    result.iter_mut().for_each(|v| *v = bf(*v));
+    Ok(result)
+}
