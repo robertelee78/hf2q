@@ -42,6 +42,7 @@ exclude = [
     "!tests/lcp_registry_unit.rs",
     "!tests/fixtures/deepseek_v4_encoding/**",
     "!tests/fixtures/deepseek_v41_encoding/**",
+    "!tests/fixtures/qwen4_encoding/**",
     # Only the small native-consumer inputs are included, not full tokenizers.
     "!tests/fixtures/deepseek41/config.json",
     "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
@@ -225,6 +226,8 @@ thiserror = "2"
 # IQ3_XXS, IQ2_S, IQ3_S, IQ2_XS and IQ1_S support expert routing, not generic dense matmul.
 mlx-native = "=0.28.2"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# Original Qwen4 byte ranks and segment-local regex, not tokenizer-compat.
+tiktoken-rs = "=0.12.0"
 # Transitive via tokenizers but we consume it directly to construct
 # the WordPiece builder's AHashMap vocab (tokenizers 0.22 requires it).
 ahash = "0.8"
