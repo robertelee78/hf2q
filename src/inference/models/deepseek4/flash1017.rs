@@ -56,6 +56,8 @@ use served::Served;
 use std::sync::Arc;
 
 const SPAN: usize = 256;
+// Three layers cover the host time to encode the rest of a decode tick.
+const DECODE_PREFIX_LAYERS: usize = 3;
 
 /// One prompt, one working set. A changed chunk width retires the previous
 /// buckets before allocating the new shape (notably the final CED replay).
@@ -474,6 +476,7 @@ impl Flash1017 {
             graph.floor = Some(start);
             pass.replay_committed = true;
         }
+        let mut prefix = None;
         let encoded = (|| {
             graph.prepare_phases(&rotary, start)?;
             let state = graph.embed_target(tokens, image.as_ref())?;
@@ -495,6 +498,7 @@ impl Flash1017 {
                 step,
                 tail.as_ref(),
                 &mut scratch.pool,
+                &mut prefix,
             )
         })();
         let next = std::mem::take(&mut scratch.next);
@@ -512,8 +516,7 @@ impl Flash1017 {
             submitted.wait_until_completed()?;
             prepared?;
         } else {
-            // Settle even a partially encoded pass before allowing rollback.
-            session.finish()?;
+            finish_decode(session, prefix)?;
         }
         let logits = encoded?;
         ensure!(
@@ -526,7 +529,29 @@ impl Flash1017 {
     }
 }
 
+fn finish_decode(
+    session: GraphSession<'_>,
+    prefix: Option<mlx_native::CommandEncoder>,
+) -> Result<()> {
+    // Drain even a partially encoded tail before rollback. Same-queue
+    // ordering covers dependencies, not the earlier command's status.
+    let tail = session.finish();
+    if let Some(first) = prefix {
+        first.wait_until_completed()?;
+        first.accumulate_gpu_busy();
+    }
+    tail?;
+    Ok(())
+}
+
 impl<'a> Encode<'a, '_> {
+    fn submit_decode_prefix(&mut self) -> Result<mlx_native::CommandEncoder> {
+        let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
+        let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
+        prefix.commit();
+        Ok(prefix)
+    }
+
     fn embed(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
         let embedding = self.weights.raw_matrix_ref("token_embd.weight")?;
         let hidden = self.shape.hidden_dim();
@@ -578,7 +603,19 @@ impl<'a> Encode<'a, '_> {
         step: Step,
         tail: Option<&'a Rotary>,
         scratch: &mut MlxBufferPool,
+        prefix: &mut Option<mlx_native::CommandEncoder>,
     ) -> Result<Option<MlxBuffer>> {
+        // Only Step::Encode can carry prompt read-ahead. Short text
+        // verification has no successor to prepare during the GPU pass.
+        let overlap = step == Step::All
+            && taps.is_some()
+            && self.rows <= 6
+            && self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && text_mask.is_none()
+            && glp.is_none();
+        #[cfg(test)]
+        let overlap = overlap && !trace::capturing();
         let mut cropped = None;
         for layer in 0..self.cfg.layer_plans.len() {
             if matches!(step, Step::Encode | Step::Replay)
@@ -604,6 +641,9 @@ impl<'a> Encode<'a, '_> {
                 taps,
                 cropped.as_ref().or(text_mask),
             )?;
+            if overlap && layer + 1 == DECODE_PREFIX_LAYERS {
+                *prefix = Some(self.submit_decode_prefix()?);
+            }
         }
         #[cfg(test)]
         if step == Step::Slice {

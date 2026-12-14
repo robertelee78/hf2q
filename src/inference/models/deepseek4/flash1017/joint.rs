@@ -6,8 +6,6 @@ use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
-// Three layers cover the host time to encode the rest of a decode tick.
-const DECODE_PREFIX_LAYERS: usize = 3;
 
 pub(super) struct Slot {
     arena: ForwardArena,
@@ -28,13 +26,6 @@ struct Lane<'a> {
 }
 
 impl<'a> Encode<'a, '_> {
-    fn submit_decode_prefix(&mut self) -> Result<mlx_native::CommandEncoder> {
-        let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
-        let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
-        prefix.commit();
-        Ok(prefix)
-    }
-
     fn select_lane(&mut self, lane: &Lane<'_>, phases: &'a [Option<Rotary>; MAX_SLOTS]) {
         self.floor = None;
         self.start = lane.start;
@@ -337,14 +328,7 @@ impl Flash1017 {
             }
             Ok(())
         })();
-        // Drain even a partially encoded tail before rollback. Same-queue
-        // ordering covers dependencies, not the earlier command's status.
-        let tail = session.finish();
-        if let Some(first) = prefix {
-            first.wait_until_completed()?;
-            first.accumulate_gpu_busy();
-        }
-        tail?;
+        finish_decode(session, prefix)?;
         encoded?;
         ensure!(
             invalid.as_slice::<u32>()?[0] == 0,
