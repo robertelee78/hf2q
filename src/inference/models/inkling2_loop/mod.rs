@@ -1,4 +1,5 @@
 //! Inkling physical-layer consumers. No family dispatch or product admission.
+pub mod copy;
 pub mod experts;
 pub mod forward;
 
