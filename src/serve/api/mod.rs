@@ -45,6 +45,7 @@ pub mod local_artifacts;
 pub mod middleware;
 mod measurement;
 pub mod qwen35_speculation;
+pub(crate) mod qwen4;
 mod qwen_thinking_policy;
 mod reasoning_controls;
 pub mod registry;

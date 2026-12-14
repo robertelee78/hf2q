@@ -16,6 +16,7 @@ mod tools;
 
 pub use parser::{Assistant, ToolCall};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
+pub(crate) use tokenizer::{CALL, END_CALL, END_THINK};
 
 use anyhow::{bail, ensure, Context, Result};
 pub use json::Json;
