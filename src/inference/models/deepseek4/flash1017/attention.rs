@@ -139,8 +139,7 @@ impl<'a> Encode<'a, '_> {
         flash: bool,
     ) -> Result<MlxBuffer> {
         let phases = self.attention_phases(layer);
-        let (qr, q) = self.query(layer, x, phases)?;
-        let window = self.window(layer, x, phases)?;
+        let (qr, q, window) = self.query_window(layer, x, phases)?;
         let output = alloc(
             self.device,
             // Wide served heads are already BF16 after inverse rotation.
@@ -412,22 +411,31 @@ impl<'a> Encode<'a, '_> {
         Ok(())
     }
 
-    pub(super) fn query(
+    pub(super) fn query_window(
         &mut self,
         layer: usize,
         x: &MlxBuffer,
         phases: &MlxBuffer,
-    ) -> Result<(MlxBuffer, MlxBuffer)> {
-        let (qr, q) = self.project_query(layer, x)?;
-        Ok((qr, self.rotate_query(&q, phases)?))
+    ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
+        let mut input = linear::ProjectionInput::new(x);
+        let (qr, q) = self.project_query(layer, &mut input)?;
+        let q = self.rotate_query(&q, phases)?;
+        let window = self.window(layer, &mut input, phases)?;
+        Ok((qr, q, window))
     }
 
     pub(super) fn project_query(
         &mut self,
         layer: usize,
-        x: &MlxBuffer,
+        input: &mut linear::ProjectionInput<'_>,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
-        let a = self.linear(x, &format!("blk.{layer}.attn_q_a.weight"), true, true)?;
+        let a = self.linear_with_input(
+            input,
+            &format!("blk.{layer}.attn_q_a.weight"),
+            true,
+            true,
+            alloc,
+        )?;
         let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
         // Only q_a is normalized. There is no per-head normalization after q_b.
         let name = format!("blk.{layer}.attn_q_b.weight");
@@ -482,15 +490,25 @@ impl<'a> Encode<'a, '_> {
     pub(super) fn window(
         &mut self,
         layer: usize,
-        x: &MlxBuffer,
+        input: &mut linear::ProjectionInput<'_>,
         phases: &MlxBuffer,
     ) -> Result<MlxBuffer> {
-        let kv = self.project_window(layer, x)?;
+        let kv = self.project_window(layer, input)?;
         self.rotate_window(layer, &kv, phases)
     }
 
-    pub(super) fn project_window(&mut self, layer: usize, x: &MlxBuffer) -> Result<MlxBuffer> {
-        let kv = self.linear(x, &format!("blk.{layer}.attn_kv.weight"), true, true)?;
+    pub(super) fn project_window(
+        &mut self,
+        layer: usize,
+        input: &mut linear::ProjectionInput<'_>,
+    ) -> Result<MlxBuffer> {
+        let kv = self.linear_with_input(
+            input,
+            &format!("blk.{layer}.attn_kv.weight"),
+            true,
+            true,
+            alloc,
+        )?;
         self.norm(&kv, &format!("blk.{layer}.attn_kv_a_norm.weight"))
     }
 
