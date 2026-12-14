@@ -2,7 +2,7 @@ use super::*;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
 
-pub(in crate::inference::models::qwen4exp) fn identity() -> Identity {
+pub(crate) fn identity() -> Identity {
     Identity {
         conversation: [1; 32],
         generation: 7,
@@ -25,7 +25,7 @@ pub(in crate::inference::models::qwen4exp) fn identity() -> Identity {
 
 // B2 has the same physical C1 layer plan through its first decoder group.
 // Use the production planner, allocator, mutation and hydration paths.
-pub(in crate::inference::models::qwen4exp) fn tiny(binding: &Identity) -> Result<Plan> {
+pub(crate) fn tiny(binding: &Identity) -> Result<Plan> {
     Plan::build(
         binding,
         plan::Geometry {

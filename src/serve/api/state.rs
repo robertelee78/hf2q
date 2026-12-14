@@ -889,6 +889,7 @@ impl AppState {
         let mut manager = HotSwapManager::new(pool, Arc::new(DefaultModelLoader));
         manager.set_kv_counters(Arc::clone(&kv_spill_counters));
         let engine_config_template = EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -968,6 +969,7 @@ impl AppState {
         let mut manager = HotSwapManager::new(pool, Arc::new(DefaultModelLoader));
         manager.set_kv_counters(Arc::clone(&kv_spill_counters_test));
         let engine_config_template = EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,

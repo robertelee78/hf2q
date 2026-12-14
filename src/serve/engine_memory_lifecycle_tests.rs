@@ -47,6 +47,7 @@ fn nothing_of_a_real_engine_comes_back_after_its_reservation_is_released() {
         std::env::var("HF2Q_ENGINE_LIFECYCLE_GGUF").expect("set HF2Q_ENGINE_LIFECYCLE_GGUF"),
     );
     let config = multi_model::EngineConfig {
+        experimental_qwen4_ple: None,
         operator_model_path: None,
         tokenizer_path: None,
         config_path: None,

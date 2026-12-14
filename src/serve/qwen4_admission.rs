@@ -1,0 +1,346 @@
+//! ADR-069 L2: resource admission, not family registration. C2 streams the
+//! integrity scan once; no weight mapping, preparation, upload or download.
+//! Each consumer samples the actual device and takes the same ledger path.
+mod plan;
+#[cfg(test)]
+mod tests;
+
+use super::api::engine::EngineMode;
+use super::multi_model::{EngineConfig, LoadedPool};
+use super::resident_memory::{self, Commitment, Ledger, Reservation};
+use super::{dflash2_policy, operator_settings};
+use crate::cli;
+use crate::convert::arch::qwen4exp::VerifiedSet;
+use crate::inference::models::qwen4exp::{cache, mtp, ple};
+use crate::setup::ServeDefaultsV2;
+use anyhow::{ensure, Context, Result};
+use mlx_native::MlxDevice;
+use plan::{Profile, Terms, Weights};
+use serde::Serialize;
+use std::{path::Path, sync::Arc};
+
+// Frozen B3 bounds (scripts/fixtures/adr069-gates.json). A smaller live limit
+// always wins. Neither the system wired limit nor the Metal policy is changed.
+const WORKING_SET_MAX: u64 = 115_448_725_504;
+const RESERVE: u64 = 16 << 30;
+const SCHEMA: &str = "hf2q.qwen4exp.admission.v1";
+const WITHHELD: &str = "Qwen4 execution withheld pending ADR-069 E3 qualification";
+
+#[derive(Debug, Serialize)]
+struct Limits {
+    live: ple::Capacity,
+    reserve: u64,
+    frozen_working_set_max: u64,
+    other_process_commitments: u64,
+    pool_remaining: u64,
+    host_remaining: u64,
+    working_set_remaining: u64,
+    effective_peak_limit: u64,
+    kv_ceiling: Option<u64>,
+}
+
+impl Limits {
+    fn new(live: ple::Capacity, other: u64, pool: Option<u64>, kv_ceiling: Option<u64>) -> Self {
+        // The process ledger includes promises not yet materialized. As for
+        // other families, do not guess how much overlaps the live readings.
+        let host_remaining = live
+            .physical_bytes
+            .min(live.available_bytes)
+            .saturating_sub(RESERVE)
+            .saturating_sub(other);
+        let working_set_remaining = live
+            .recommended_bytes
+            .min(WORKING_SET_MAX)
+            .saturating_sub(live.allocated_bytes)
+            .saturating_sub(other);
+        let pool_remaining =
+            pool.unwrap_or_else(|| LoadedPool::configured_budget(live.physical_bytes));
+        Self {
+            live,
+            reserve: RESERVE,
+            frozen_working_set_max: WORKING_SET_MAX,
+            other_process_commitments: other,
+            pool_remaining,
+            host_remaining,
+            working_set_remaining,
+            effective_peak_limit: host_remaining
+                .min(working_set_remaining)
+                .min(pool_remaining),
+            kv_ceiling,
+        }
+    }
+
+    fn refusal(&self, terms: &Terms) -> Option<&'static str> {
+        if self
+            .kv_ceiling
+            .is_some_and(|cap| terms.all_slots_committed > cap)
+        {
+            Some("all slots exceed the aggregate KV cache budget")
+        } else if terms.largest_buffer > self.live.max_buffer_bytes {
+            Some("individual allocation exceeds Metal maxBufferLength")
+        } else if terms.peak > self.host_remaining {
+            Some("peak exceeds available unified memory after reserve and other commitments")
+        } else if terms.peak > self.working_set_remaining {
+            Some("peak exceeds the live or B3 working-set limit")
+        } else if terms.peak > self.pool_remaining {
+            Some("peak exceeds the remaining model pool budget")
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Decision {
+    profile: String,
+    projector_sha256: String,
+    context_per_slot: usize,
+    slots: u32,
+    limits: Limits,
+    bytes: Terms,
+}
+
+/// A successful reservation is not a measured high-water or runtime verdict.
+/// Only this opt-in surface prints the receipt. Ordinary info keeps its text
+/// contract and does not initialize Metal.
+#[derive(Debug, Serialize)]
+struct Report {
+    schema: &'static str,
+    admitted: bool,
+    qualified: bool,
+    runtime: &'static str,
+    refusal: Option<String>,
+    decision: Option<Decision>,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&serde_json::to_string(self).map_err(|_| std::fmt::Error)?)
+    }
+}
+
+impl std::error::Error for Report {}
+
+impl Report {
+    fn rejected(error: anyhow::Error) -> Self {
+        error.downcast::<Self>().unwrap_or_else(|error| Self {
+            schema: SCHEMA,
+            admitted: false,
+            qualified: false,
+            runtime: WITHHELD,
+            refusal: Some(format!("{error:#}")),
+            decision: None,
+        })
+    }
+
+    fn print(self) -> Result<()> {
+        println!("{self}");
+        if let Some(reason) = self.refusal {
+            anyhow::bail!("Qwen4 preflight refused: {reason}");
+        }
+        Ok(())
+    }
+}
+
+struct Candidate<'a> {
+    profile: Profile<'a>,
+    name: &'a str,
+    projector: &'a str,
+}
+
+impl Candidate<'_> {
+    fn reserve(
+        &self,
+        ledger: &Arc<Ledger>,
+        path: &Path,
+        pool_remaining: Option<u64>,
+        mut sample: impl FnMut() -> Result<ple::Capacity>,
+    ) -> Result<(Report, Reservation)> {
+        ledger.admit(path, |other| {
+            let live = sample()?;
+            let limits = Limits::new(live, other, pool_remaining, self.profile.kv_limit);
+            let limit = usize::try_from(limits.effective_peak_limit)?;
+            let budget = live.budget(0).cap(limit, limit);
+            let (bytes, commitment) = self.profile.charge(budget, live.page)?;
+            let refusal = limits.refusal(&bytes);
+            let report = Report {
+                schema: SCHEMA,
+                admitted: refusal.is_none(),
+                qualified: false,
+                runtime: WITHHELD,
+                refusal: refusal.map(str::to_owned),
+                decision: Some(Decision {
+                    profile: self.name.to_owned(),
+                    projector_sha256: self.projector.to_owned(),
+                    context_per_slot: self.profile.context,
+                    slots: self.profile.slots,
+                    limits,
+                    bytes,
+                }),
+            };
+            if !report.admitted {
+                return Err(report.into());
+            }
+            Ok((report, commitment))
+        })
+    }
+}
+
+fn validate(path: &Path, config: &EngineConfig) -> Result<ple::Placement> {
+    let placement = config
+        .experimental_qwen4_ple
+        .context("explicit Qwen4 PLE placement required")?;
+    ensure!(
+        crate::core::split_artifact::is_split_document_path(path) && path.is_file(),
+        "Qwen4 preflight requires a local .hf2q.json document; no repository downloads"
+    );
+    ensure!(config.operator_model_path.is_none() && config.config_path.is_none()
+            && config.tokenizer_path.is_none() && config.dwq_overlay_path.is_none()
+            && config.glp_reference.is_none() && config.glp_alpha.is_none()
+            && config.kv_graft_path.is_none() && config.kv_persist_dir.is_none()
+            && config.kv_persist_budget_bytes == 0,
+        "Qwen4 C2 admits only the paired BF16 set without overrides, overlays, modifiers or persistence");
+    let request = std::env::var(dflash2_policy::DFLASH2_ENV).ok();
+    ensure!(
+        dflash2_policy::parse_policy(request.as_deref()).map_err(anyhow::Error::msg)?
+            != dflash2_policy::PolicyRequest::Required
+            && std::env::var_os(dflash2_policy::DFLASH2_CONFIG_ENV).is_none()
+            && std::env::var_os(dflash2_policy::DFLASH2_WEIGHTS_ENV).is_none(),
+        "Qwen4 C2 admits only the pinned native MTP, not an external drafter"
+    );
+    Ok(placement)
+}
+
+fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Report> {
+    let placement = validate(path, config)?;
+    let set = Arc::new(VerifiedSet::open(path)?);
+    let projector = set
+        .text()
+        .metadata_string(crate::core::provenance::KEY_MMPROJ_SHA256)
+        .context("Qwen4 admission requires the paired C2 projector")?;
+    let context = operator_settings::resolve_context_for_gguf(set.text(), config.requested_context)
+        .map_err(anyhow::Error::msg)?;
+    let draft = mtp::Source::from_verified(Arc::clone(&set))?;
+    let cache = plan::geometry(draft.descriptor())?;
+    let table = ple::Descriptor::from_set(&set)?;
+    let slots = match config.engine_mode {
+        EngineMode::SerialFifo => 1,
+        EngineMode::SlotAware { max_slots } => max_slots,
+    };
+    // Query the native device only after the immutable set and routes pass.
+    // sysconf returns a process-wide page size; sample mutable limits inside
+    // Ledger::admit, after the teardown wait and on every competing admission.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    ensure!(page.is_power_of_two(), "invalid host page size");
+    let candidate = Candidate {
+        name: &draft.descriptor().profile,
+        projector,
+        profile: Profile {
+            weights: Weights::from_set(&set, draft.placement(), page)?,
+            table: &table,
+            cache: &cache,
+            placement,
+            context: context.effective_tokens as usize,
+            slots,
+            kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
+            spill: config
+                .slot_spill_budget_bytes
+                .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
+            lcp: config.lcp_resume_budget.bytes(),
+        },
+    };
+    let device = MlxDevice::new()?;
+    let (report, reservation) =
+        candidate.reserve(resident_memory::process(), path, pool, || {
+            ple::Capacity::read(Some(&device))
+        })?;
+    // No worker or command exists before E3. The loading thread is the sole
+    // reservation owner and releases it without a worker teardown or a retry.
+    drop(reservation);
+    Ok(report)
+}
+
+pub(super) fn withhold(path: &Path, config: &EngineConfig, pool: Option<u64>) -> anyhow::Error {
+    evaluate(path, config, pool)
+        .unwrap_or_else(Report::rejected)
+        .into()
+}
+
+fn resolve(
+    args: &cli::ServePlanningArgs,
+    defaults: Option<&ServeDefaultsV2>,
+    lcp: Option<&str>,
+) -> Result<EngineConfig> {
+    let settings =
+        operator_settings::resolve_kv_persist_budget(args.kv_persist_budget.as_deref(), defaults)
+            .map_err(anyhow::Error::msg)?;
+    operator_settings::validate_kv_persist_plan(args.kv_persist_path.as_deref(), settings)
+        .map_err(anyhow::Error::msg)?;
+    Ok(EngineConfig {
+        experimental_qwen4_ple: args.experimental_qwen4_ple,
+        requested_context: operator_settings::requested_context(args.ctx, defaults)
+            .map_err(anyhow::Error::msg)?,
+        engine_mode: operator_settings::resolve_scheduler(args, defaults)
+            .map_err(anyhow::Error::msg)?,
+        kv_cache_budget_bytes: operator_settings::resolve_kv_cache_budget(
+            args.kv_cache_budget.as_deref(),
+            defaults,
+        )
+        .map_err(anyhow::Error::msg)?
+        .bytes,
+        lcp_resume_budget: operator_settings::resolve_lcp_resume_budget(lcp, defaults)
+            .map_err(anyhow::Error::msg)?
+            .budget,
+        slot_spill_budget_bytes: Some(
+            operator_settings::resolve_slot_spill_budget(
+                args.slot_spill_budget.as_deref(),
+                defaults,
+            )
+            .map_err(anyhow::Error::msg)?
+            .bytes,
+        ),
+        kv_persist_dir: args.kv_persist_path.clone(),
+        ..EngineConfig::default()
+    })
+}
+
+pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> Result<()> {
+    let result = (|| {
+        ensure!(
+            args.mmproj.is_none(),
+            "Qwen4 C2 owns its paired projector; omit --mmproj"
+        );
+        let config = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
+        evaluate(&args.model, &config, None)
+    })();
+    result.unwrap_or_else(Report::rejected).print()
+}
+
+pub(super) fn serve(args: &cli::ServeArgs, defaults: Option<&ServeDefaultsV2>) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let path = args
+            .model
+            .as_deref()
+            .context("Qwen4 preflight requires a local .hf2q.json; no repository downloads")?;
+        ensure!(
+            args.mmproj.is_none()
+                && args.embedding_model.is_none()
+                && !args.no_integrity
+                && !args.gcd
+                && args.gcd_schema.is_none(),
+            "Qwen4 C2 requires the verified pair without sidecars or grammar overrides"
+        );
+        operator_settings::resolve_serve_behavior(&args.behavior).map_err(anyhow::Error::msg)?;
+        let mut config = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
+        config.config_path.clone_from(&args.config);
+        config.tokenizer_path.clone_from(&args.tokenizer);
+        config.dwq_overlay_path.clone_from(&args.dwq_overlay);
+        config.kv_graft_path.clone_from(&args.kv_graft);
+        super::load_engine(path, &config.with_serve_steering(args))?;
+        anyhow::bail!(WITHHELD)
+    })();
+    if let Err(error) = result {
+        Report::rejected(error).print()?;
+    }
+    anyhow::bail!(WITHHELD)
+}

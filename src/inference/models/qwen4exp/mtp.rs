@@ -88,6 +88,24 @@ pub struct Source {
     placement: Placement,
 }
 
+/// A no-copy tensor root owns its containing pages, including the prefix
+/// before an unaligned tensor and the final partial page.
+pub(crate) fn mapped_root_bytes(
+    file: &mlx_native::GgufFile,
+    name: &str,
+    page: usize,
+) -> Result<usize> {
+    let info = file
+        .tensor_info(name)
+        .with_context(|| format!("missing {name}"))?;
+    let base = file
+        .shard_info(info.shard_index)
+        .context("missing owner")?
+        .tensor_data_offset;
+    let prefix = usize::try_from((base + info.offset) % page as u64)?;
+    Ok((info.byte_len + prefix).next_multiple_of(page))
+}
+
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         Self::from_verified(Arc::new(VerifiedSet::open(path)?))
@@ -99,17 +117,7 @@ impl Source {
         // SAFETY: sysconf reads one scalar system parameter; no pointers.
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
         ensure!(page.is_power_of_two(), "invalid host page size");
-        let bytes = |name: &str| -> Result<usize> {
-            let info = text
-                .tensor_info(name)
-                .with_context(|| format!("missing {name}"))?;
-            let base = text
-                .shard_info(info.shard_index)
-                .context("missing owner")?
-                .tensor_data_offset;
-            let prefix = usize::try_from((base + info.offset) % page as u64)?;
-            Ok((info.byte_len + prefix).next_multiple_of(page))
-        };
+        let bytes = |name: &str| mapped_root_bytes(text, name, page);
         let mut placement = Placement::default();
         for name in [EMBEDDING, HEAD] {
             let n = bytes(name)?;
