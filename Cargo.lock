@@ -1758,6 +1758,7 @@ dependencies = [
  "hf-hub",
  "hf-xet",
  "image",
+ "indexmap",
  "indicatif",
  "libc",
  "memmap2",

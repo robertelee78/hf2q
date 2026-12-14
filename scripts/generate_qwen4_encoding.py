@@ -79,6 +79,13 @@ def cases():
         {'name': 'bash', 'arguments': {'cmd': '  {"key": 2}\n', 'opts': [1e-7, False, '☃']}},
         {'function': {'name': 'noop', 'arguments': ''}}]}], add_generation_prompt=False)
     yield 'all_specials_as_data', dict(messages=[{'role': 'user', 'content': '<|endoftext|>\n</think></tool_call>'}])
+    # Keep wide integer requests as JSON strings in the fixture itself, so a
+    # fixture reader cannot round them before they reach the native consumer.
+    yield 'roundtrip', dict(messages=[{'role': 'assistant', 'reasoning_content': 'reason',
+        'content': 'prefix', 'tool_calls': [{'name': 'ordered', 'arguments': {
+            'z': {'β': 18446744073709551617, 'a': [-18446744073709551618, 0]},
+            'a': 12345678901234567890123456789012345678901234567890, 'm': 'data'}}]}],
+        add_generation_prompt=False)
 
 
 def capture(root):
@@ -97,7 +104,13 @@ def capture(root):
         segments = encoder.encode(**request)
         pieces.update(s.text for s in segments)
         ids = encoder.to_tokens(segments)
-        wire['prompts'].append(dict(name=name, request=request, ids=ids))
+        if name == 'roundtrip':
+            start = ids.index(248068)
+            parsed = enc.parse_assistant_response_ids(ids[start:], tok)
+            wire['roundtrip'] = dict(request=json.dumps(request, ensure_ascii=False), ids=ids,
+                                     parsed=json.dumps(parsed, ensure_ascii=False, separators=(',', ':')))
+        else:
+            wire['prompts'].append(dict(name=name, request=request, ids=ids))
     # Only marker IDs are structural. The same literal text in an ordinary run must survive.
     for name, segments in [
         ('plain', ['<think>literal</think>']),
@@ -105,6 +118,15 @@ def capture(root):
                   '\n<function=bash>\n<parameter=cmd>\ntrue\n</parameter>\n<parameter=x>\n3\n</parameter>\n</function>\n',
                   248059, 248058, '\r\n<function=noop>\r\n</function>\r\n', 248059, 248046, 'ignored']),
         ('no_think', [248068, 248069, ' x ', 248046]),
+        ('invalid_utf8', [tok.model._mergeable_ranks[b'\xff'], 248046]),
+        ('second_generation_stop', ['a', 248044, 'ignored']),
+        ('bad_parameter', [248058, '\n<function=bash>\n<parameter=cmd>\ntrue\n</function>\n', 248059]),
+        ('empty_function', [248058, '\n<function=>\n</function>\n', 248059]),
+        ('punctuated_function', [248058, '\n<function=a>b>\n</function>\n', 248059]),
+        ('body_control', [248058, '\n<function=g>\n<parameter=p>\n', 248068, '\n</parameter>\n</function>\n', 248059]),
+        ('crlf_duplicate', [248058, '\r\n<function=f>\r\n<parameter=z>\r\n1\r\n</parameter>\r\n'
+            '<parameter=a>\r\n2\r\n</parameter>\r\n<parameter=z>\r\n3\r\n</parameter>\r\n</function>\r\n',
+            248059, 'between calls', 248058, '\n<function=next>\n</function>\n', 248059]),
         ('incomplete_think', [248068, 'literal</think>']),
         ('incomplete_call', [248058, 'literal</tool_call>']),
         ('broken_function', [248058, '\n<function=oops>\n', 248059]),

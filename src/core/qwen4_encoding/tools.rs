@@ -2,6 +2,13 @@ use super::{field, space, text, Json, Prompt, CALL, END_CALL};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
 
+fn association(id: &Json) -> std::borrow::Cow<'_, str> {
+    match id {
+        Json::Bool(b) => std::borrow::Cow::Borrowed(if *b { "True" } else { "False" }),
+        _ => text(id),
+    }
+}
+
 const HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const USAGE: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
 const EXAMPLE: &str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
@@ -74,10 +81,10 @@ impl Prompt<'_> {
 
     pub(super) fn call(&mut self, call: &Json) -> Result<()> {
         let f = function(call);
-        let name = field(f, "name")
-            .text()
-            .context("missing tool function name")?;
-        ensure!(!name.is_empty(), "empty tool function name");
+        let name = match f.get("name") {
+            None => "",
+            Some(v) => v.text().context("tool function name must be text")?,
+        };
         let mut body = format!("<function={name}>\n");
         arguments(&mut body, field(f, "arguments"))?;
         body.push_str("</function>\n");
@@ -89,7 +96,7 @@ impl Prompt<'_> {
         for (position, call) in calls.iter().enumerate() {
             let id = field(call, "id");
             if !matches!(id, Json::Null) {
-                positions.entry(text(id)).or_insert(position);
+                positions.entry(association(id)).or_insert(position);
             }
         }
         // Sort a fully resolved run stably. A single unknown ID preserves the entire input order.
@@ -100,7 +107,7 @@ impl Prompt<'_> {
                 if matches!(id, Json::Null) {
                     return None;
                 }
-                Some((*positions.get(&text(id))?, m))
+                Some((*positions.get(&association(id))?, m))
             })
             .collect();
         let emit = |m: &Json| -> Result<()> {

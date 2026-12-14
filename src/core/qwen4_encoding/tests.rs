@@ -30,7 +30,7 @@ static SMALL: LazyLock<Qwen4Tokenizer> = LazyLock::new(|| {
 
 fn compare_wire(tok: &Qwen4Tokenizer) {
     for case in WIRE["prompts"].as_array().unwrap() {
-        let request: Chat = serde_json::from_value(case["request"].clone()).unwrap();
+        let request: Chat = serde_json::from_str(&case["request"].to_string()).unwrap();
         let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
         assert_eq!(tok.render(&request).unwrap(), expected, "{}", case["name"]);
     }
@@ -40,9 +40,44 @@ fn compare_wire(tok: &Qwen4Tokenizer) {
         if case["parsed"].is_null() {
             assert!(parsed.is_err(), "{}", case["name"]);
         } else {
-            assert_eq!(json!(parsed.unwrap()), case["parsed"], "{}", case["name"]);
+            assert_eq!(
+                serde_json::to_string(&parsed.unwrap()).unwrap(),
+                case["parsed"].to_string(),
+                "{}",
+                case["name"]
+            );
         }
     }
+    let case = &WIRE["roundtrip"];
+    let request: Chat = serde_json::from_str(case["request"].as_str().unwrap()).unwrap();
+    let ids = tok.render(&request).unwrap();
+    assert_eq!(json!(ids), case["ids"]);
+    let start = ids.iter().position(|&id| id == THINK).unwrap();
+    let parsed = tok.parse_assistant(&ids[start..], &[]).unwrap();
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert_eq!(serialized, case["parsed"].as_str().unwrap());
+    let mut echo: Json = serde_json::from_str(&serialized).unwrap();
+    let Json::Object(fields) = &mut echo else {
+        unreachable!()
+    };
+    fields.insert("role".into(), Json::String("assistant".into()));
+    let mut echoed = Chat {
+        messages: vec![echo],
+        ..request
+    };
+    assert_eq!(tok.render(&echoed).unwrap(), ids);
+    // The OpenAI string-arguments path must also preserve every wide integer.
+    let Json::Object(fields) = &mut echoed.messages[0] else {
+        unreachable!()
+    };
+    let Json::Array(calls) = &mut fields["tool_calls"] else {
+        unreachable!()
+    };
+    let Json::Object(call) = &mut calls[0] else {
+        unreachable!()
+    };
+    call["arguments"] = Json::String(serde_json::to_string(&call["arguments"]).unwrap());
+    assert_eq!(tok.render(&echoed).unwrap(), ids);
 }
 
 #[test]
@@ -66,20 +101,22 @@ fn schema_protects_json_looking_code_and_both_eos_ids_stop() {
         let pos = ids.iter().position(|id| EOS.contains(id)).unwrap();
         ids[pos] = eos;
         let parsed = SMALL
-            .parse_assistant(&ids, std::slice::from_ref(&tool))
+            .parse_generated(&ids, std::slice::from_ref(&tool))
             .unwrap();
-        assert_eq!(parsed.tool_calls[0].arguments["cmd"], "true");
-        assert_eq!(parsed.tool_calls[0].arguments["x"], 3);
+        assert_eq!(parsed.tool_calls[0].arguments["cmd"].text(), Some("true"));
+        assert_eq!(parsed.tool_calls[0].arguments["x"].python_json(), "3");
         assert_eq!(parsed.tool_calls[1].name, "noop");
     }
-    let mut malformed = vec![CALL];
-    malformed.extend(
+    let mut stopped = SMALL.ordinary("a").unwrap();
+    stopped.extend([EOS[1], CALL]);
+    assert_eq!(
         SMALL
-            .ordinary("\n<function=bash>\n<parameter=cmd>\ntrue\n</function>\n")
-            .unwrap(),
+            .parse_generated(&stopped, &[])
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("a")
     );
-    malformed.push(END_CALL);
-    assert!(SMALL.parse_assistant(&malformed, &[]).is_err());
 }
 
 #[test]
@@ -105,7 +142,7 @@ fn reject_invalid_request_instead_of_falling_back_to_a_template() {
         json!({"messages":[{"role":"assistant","tool_calls":[{"name":"a","arguments":"{"}]}]}),
         json!({"messages":[{"role":"assistant","tool_calls":[{"name":"a","arguments":[false]}]}]}),
     ] {
-        if let Ok(request) = serde_json::from_value::<Chat>(invalid.clone()) {
+        if let Ok(request) = serde_json::from_str::<Chat>(&invalid.to_string()) {
             assert!(SMALL.render(&request).is_err(), "{invalid}");
         }
     }

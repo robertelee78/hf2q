@@ -1,5 +1,13 @@
 //! Qwen4's ID protocol, not the compatibility Jinja export. Each `data` call is
 //! one ordinary BPE run; only the renderer may introduce a protocol token.
+//!
+//! E1 follows the original parser's recovery rules for incomplete parameter
+//! markup, duplicate keys and text between calls. Parsed syntax is not permission
+//! to dispatch a tool. Schema validation belongs to the serving adapter. Raw
+//! assistant parsing ends at im_end; generation also stops at endoftext per
+//! generation_config.json. Only decoding to text replaces malformed UTF-8;
+//! the raw token vocabulary (including grammar input) is always lossless.
+mod json;
 mod parser;
 #[cfg(test)]
 mod tests;
@@ -9,8 +17,8 @@ mod tools;
 pub use parser::{Assistant, ToolCall};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
 
-use super::deepseek_v41_encoding::OrderedValue as Json;
 use anyhow::{bail, ensure, Context, Result};
+pub use json::Json;
 use serde::Deserialize;
 use std::borrow::Cow;
 use tokenizer::*;
