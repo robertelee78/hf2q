@@ -381,9 +381,7 @@ fn verified_consumers_agree_before_mapping_and_rollback() -> Result<()> {
             unreachable!()
         };
         let error = super::super::cmd_serve(serve, cli::LogFormat::Text, None, None).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains(if fits { WITHHELD } else { "KV cache budget" }));
+        assert!(error.to_string().contains("fifo-serial"), "{error}");
         assert_eq!(ledger.total(), 0);
         let report = swap(&path, &config, u64::MAX, !fits)?;
         assert_eq!(report.admitted, fits);

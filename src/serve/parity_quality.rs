@@ -443,6 +443,8 @@ fn run_two_regime_decode(
     let rendered = super::render_chat_template(
         &gguf,
         &cli::GenerateArgs {
+            experimental_qwen4_ple: None,
+            ctx: None,
             model: model_path.to_path_buf(),
             prompt: Some(prompt_text.to_string()),
             prompt_file: None,

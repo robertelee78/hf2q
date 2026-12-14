@@ -36,6 +36,10 @@ impl<'a> Weights<'a> {
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         let set = Arc::new(VerifiedSet::open(path).context(Refusal::Artifact)?);
+        Self::from_verified(set)
+    }
+
+    pub(crate) fn from_verified(set: Arc<VerifiedSet>) -> Result<Self> {
         // D1 binds generation-independent target and draft value pins, even
         // when speculation is off. The table retains its own descriptor.
         let draft = mtp::Source::from_verified(Arc::clone(&set)).context(Refusal::Profile)?;

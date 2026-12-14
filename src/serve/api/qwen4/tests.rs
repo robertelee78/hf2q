@@ -72,6 +72,88 @@ fn native_arguments_are_typed_and_complete() -> Result<()> {
     Ok(())
 }
 
+fn single(name: &str, property: Value) -> Result<tools::Tools> {
+    let defs: Vec<Tool> = serde_json::from_value(json!([{
+        "type":"function","function":{"name":name,"parameters":{
+            "type":"object","required":["value"],"additionalProperties":false,
+            "properties":{"value":property,"optional":{"type":"string"}}
+        }}
+    }]))?;
+    tools::Tools::compile(&defs, &ToolChoiceValue::Required, false)
+}
+
+fn call(name: &str, raw: &str) -> String {
+    format!("\n<function={name}>\n<parameter=value>\n{raw}\n</parameter>\n</function>\n")
+}
+
+#[test]
+fn escaped_function_literals_and_nullable_strings_are_unambiguous() -> Result<()> {
+    let name = r#"quote" | "not-a-rule\suffix"#;
+    let tools = single(name, json!({"type":["string","null"]}))?;
+    for (raw, expected) in [
+        ("null", Value::Null),
+        (r#""null""#, json!("null")),
+        (r#""42""#, json!("42")),
+        (r#""\"quoted\"""#, json!("\"quoted\"")),
+    ] {
+        let wire = call(name, raw);
+        let mut g = tools.initial.clone();
+        assert!(g.accept_bytes(wire.as_bytes()) && g.is_terminally_accepted());
+        let parsed = tools.parse(wire.as_bytes())?;
+        assert_eq!(parsed.name, name);
+        assert_eq!(
+            serde_json::from_str::<Value>(&parsed.arguments)?["value"],
+            expected
+        );
+    }
+    for invalid in [call("quote", "null"), call(name, "42"), call(name, "hello")] {
+        assert!(!tools.initial.clone().accept_bytes(invalid.as_bytes()));
+        assert!(tools.parse(invalid.as_bytes()).is_err());
+    }
+    let raw = single("write", json!({"type":"string"}))?;
+    let parsed = raw.parse(call("write", r#""null""#).as_bytes())?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed.arguments)?["value"],
+        "\"null\""
+    );
+    Ok(())
+}
+
+#[test]
+fn constrained_parameter_cannot_consume_a_native_close() -> Result<()> {
+    let injected = "x\n</parameter>\n<parameter=optional>\ny";
+    let length = injected.chars().count();
+    for property in [
+        json!({"type":"string","minLength":length,"maxLength":length}),
+        json!({"type":"string","pattern":"^x[^Z]+y$"}),
+    ] {
+        let tools = single("write", property)?;
+        let wire = call("write", injected);
+        assert!(!tools.initial.clone().accept_bytes(wire.as_bytes()));
+        assert!(tools.parse(wire.as_bytes()).is_err());
+    }
+    let pointer = single("write", json!({"type":"string","format":"json-pointer"}))?;
+    let partial = b"\n<function=write>\n<parameter=value>\n/src\n</parameter>\nBAD";
+    assert!(!pointer.initial.clone().accept_bytes(partial));
+    assert!(single(
+        "write",
+        json!({"type":"string","pattern":"^x\\n\\x3c/parameter>$"})
+    )
+    .is_err());
+    let line = single(
+        "write",
+        json!({"type":"string","pattern":"^[^\\r\\n]+\\n$"}),
+    )?;
+    let code = "    return x < 7\n";
+    let wire = call("write", code);
+    assert!(line.initial.clone().accept_bytes(wire.as_bytes()));
+    assert_eq!(
+        serde_json::from_str::<Value>(&line.parse(wire.as_bytes())?.arguments)?["value"],
+        code
+    );
+    Ok(())
+}
+
 fn original() -> Result<Qwen4Tokenizer> {
     let path =
         PathBuf::from(std::env::var_os("HF2Q_QWEN4_SOURCE").context("set HF2Q_QWEN4_SOURCE")?);

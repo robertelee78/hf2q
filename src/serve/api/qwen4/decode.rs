@@ -200,7 +200,13 @@ impl<'a> Decode<'a> {
         flush: bool,
         emit: &mut impl FnMut(GenerationEvent) -> Result<()>,
     ) -> Result<bool> {
-        let (text, stop) = self.text.push(piece, &self.req.stop, flush);
+        // A user stop applies to the answer, never to hidden reasoning.
+        let stops = if self.req.thinking {
+            &[][..]
+        } else {
+            self.req.stop.as_slice()
+        };
+        let (text, stop) = self.text.push(piece, stops, flush);
         if let Some(text) = text {
             let kind = if self.req.thinking {
                 DeltaKind::Reasoning
@@ -306,6 +312,11 @@ impl<'a> Decode<'a> {
             }
         }
         if finish.is_none() && self.generated.len() == self.req.sampling.max_tokens {
+            ensure!(self.call.is_none(), "truncated Qwen4 function call");
+            ensure!(
+                self.calls != 0 || !self.req.tools.as_ref().is_some_and(|t| t.required),
+                "missing required Qwen4 function call"
+            );
             self.text(&[], true, &mut emit)?;
             finish = Some("length");
         }

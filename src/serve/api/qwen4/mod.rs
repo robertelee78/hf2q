@@ -4,10 +4,16 @@
 //! never by a substring of a client-supplied model name.
 mod decode;
 mod request;
+mod server;
+mod slot;
 #[cfg(test)]
 mod tests;
 mod tools;
 mod vocabulary;
+mod worker;
+
+pub(in crate::serve) use server::{serve, Model};
+pub(in crate::serve) use worker::generate;
 
 use super::{
     middleware::{bearer_auth, cors_layer, request_id_layer},
@@ -53,6 +59,7 @@ pub(crate) trait Graph {
     fn finish(&mut self, commit: bool) -> Result<()>;
 }
 
+#[cfg(test)]
 struct Endpoint {
     state: AppState,
     model: String,
@@ -61,6 +68,7 @@ struct Endpoint {
     queue: mpsc::Sender<Job>,
 }
 
+#[cfg(test)]
 /// Mount this chat route *instead* of the textual-template handler on the
 /// already admitted Qwen4 endpoint. There is no default engine registration.
 pub(crate) fn register(
@@ -111,6 +119,8 @@ pub(crate) struct Job {
     metrics: Arc<ServerMetrics>,
     start: Instant,
     timeout: u64,
+    namespace: [u8; 32],
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Job {
@@ -120,7 +130,10 @@ impl Job {
     pub(crate) fn run(mut self, graph: &mut impl Graph) -> Result<()> {
         let tx = &self.tx;
         let expired = || self.timeout > 0 && self.start.elapsed().as_secs() >= self.timeout;
-        let cancelled = || tx.is_closed() || expired();
+        let cancelled = || tx.is_closed() || expired() || self.shutdown.load(Relaxed);
+        // Keep one place for Done/Error even if a burst of deltas fills the
+        // transport. A slow reader cannot stall the worker or lose its terminal.
+        let terminal = tx.try_reserve();
         let mut began = false;
         let result = (|| -> Result<GenerationEvent> {
             ensure!(!cancelled(), "cancelled before Qwen4 prefill");
@@ -137,8 +150,10 @@ impl Job {
                 let (id, finish) = decoder.step(row, |event| {
                     ensure!(!cancelled(), "cancelled Qwen4 output");
                     first.get_or_insert_with(|| self.start.elapsed().as_secs_f64() * 1000.0);
-                    tx.blocking_send(event)
-                        .map_err(|_| anyhow::anyhow!("client disconnected"))
+                    // Never strand the owner on a stalled transport. A slow
+                    // client has the same rollback semantics as disconnect.
+                    tx.try_send(event)
+                        .map_err(|_| anyhow::anyhow!("Qwen4 output backpressure"))
                 })?;
                 ensure!(!cancelled(), "cancelled Qwen4 generation");
                 if let Some(finish_reason) = finish {
@@ -160,7 +175,8 @@ impl Job {
                 row = graph.decode(id, &cancelled)?;
             }
         })();
-        let commit = result.is_ok() && !cancelled();
+        // Disconnect or shutdown during the last native window rolls back.
+        let commit = result.is_ok() && terminal.is_ok() && !cancelled();
         if began {
             graph.finish(commit)?;
         }
@@ -170,13 +186,14 @@ impl Job {
             }
             return Ok(());
         }
+        let terminal = terminal.map_err(|_| anyhow::anyhow!("Qwen4 terminal backpressure"))?;
         match result {
-            Ok(done) if commit => {
-                let _ = tx.blocking_send(done);
+            Ok(done) if commit && !cancelled() => {
+                terminal.send(done);
                 Ok(())
             }
             other => {
-                let _ = tx.blocking_send(GenerationEvent::Error("Qwen4 generation failed".into()));
+                terminal.send(GenerationEvent::Error("Qwen4 generation failed".into()));
                 if expired() {
                     Ok(())
                 } else {
@@ -187,6 +204,7 @@ impl Job {
     }
 }
 
+#[cfg(test)]
 async fn chat(State(endpoint): State<Arc<Endpoint>>, body: Bytes) -> Result<Response, ApiError> {
     let start = Instant::now();
     let metrics = &endpoint.state.metrics;
@@ -213,6 +231,30 @@ async fn chat(State(endpoint): State<Arc<Endpoint>>, body: Bytes) -> Result<Resp
     .inspect_err(|_| {
         metrics.requests_rejected_total.fetch_add(1, Relaxed);
     })?;
+    respond(
+        &endpoint.state,
+        &endpoint.model,
+        endpoint.vocab.clone(),
+        req,
+        start,
+        permit,
+        [0; 32],
+        Arc::default(),
+    )
+    .await
+}
+
+async fn respond(
+    state: &AppState,
+    model: &str,
+    vocab: Arc<Vocabulary>,
+    req: Request,
+    start: Instant,
+    permit: mpsc::Permit<'_, Job>,
+    namespace: [u8; 32],
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Response, ApiError> {
+    let metrics = &state.metrics;
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -221,39 +263,33 @@ async fn chat(State(endpoint): State<Arc<Endpoint>>, body: Bytes) -> Result<Resp
     let stream = req.stream;
     let opts = SseStreamOptions {
         include_usage: req.usage,
-        system_fingerprint: endpoint.state.config.system_fingerprint.clone(),
+        system_fingerprint: state.config.system_fingerprint.clone(),
         ..Default::default()
     };
-    let (tx, rx) = mpsc::channel(32);
+    let (tx, rx) = mpsc::channel(32 + 1);
     metrics.chat_completions_started.fetch_add(1, Relaxed);
     permit.send(Job {
         req,
-        vocab: endpoint.vocab.clone(),
+        vocab,
         tx,
         metrics: metrics.clone(),
         start,
-        timeout: endpoint.state.config.request_timeout_seconds,
+        timeout: state.config.request_timeout_seconds,
+        namespace,
+        shutdown,
     });
     if stream {
         Ok(generation_events_to_sse_with_metrics(
             rx,
             id,
-            endpoint.model.clone(),
+            model.into(),
             created,
             opts,
             metrics.clone(),
         )
         .into_response())
     } else {
-        unary(
-            rx,
-            id,
-            &endpoint.model,
-            created,
-            opts.system_fingerprint,
-            metrics,
-        )
-        .await
+        unary(rx, id, model, created, opts.system_fingerprint, metrics).await
     }
 }
 

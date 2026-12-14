@@ -870,6 +870,9 @@ fn tokenize_rendered_prompt_peer_style(
 /// dedicated Qwen3.5 forward path (`cmd_generate_qwen35`) before attempting
 /// the Gemma4 path, so the two model families share the same CLI surface.
 pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
+    if args.experimental_qwen4_ple.is_some() {
+        return qwen4_admission::generate(args);
+    }
     let model_path = &args.model;
     anyhow::ensure!(
         model_path.exists(),
@@ -882,6 +885,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
         let gguf_peek = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open (arch peek): {e}"))?;
         if let Some(arch) = gguf_peek.metadata_string("general.architecture") {
+            qwen4_admission::require_ordinary_arch(Some(arch))?;
             use crate::inference::models::qwen35::{
                 is_qwen36_gguf, is_qwen3_vl_arch, is_qwen3_vl_moe_arch, ARCH_QWEN35, ARCH_QWEN35MOE,
             };
@@ -4571,6 +4575,13 @@ pub fn cmd_serve(
     if repository_spec.is_none() && args.output.is_some() {
         anyhow::bail!("serve --output requires a repository MODEL operand");
     }
+    if args.planning.experimental_qwen4_ple.is_none()
+        && repository_spec.as_ref().is_some_and(|repo| {
+            repo.repository == crate::input::hf_download::qwen4::REPOSITORY
+        })
+    {
+        anyhow::bail!("Qwen4 requires --experimental-qwen4-ple and HF2Q_UNSAFE_EXPERIMENTS=1");
+    }
 
     let (mut chat_parent_lifeline, chat_owned_listener, mut chat_startup_progress) = match (
         args.chat_parent_lifeline_fd,
@@ -4620,9 +4631,6 @@ pub fn cmd_serve(
     }
     validate_configured_endpoint_auth(&endpoint, auth_token.as_deref())
         .map_err(|message| anyhow::anyhow!(message))?;
-    if args.planning.experimental_qwen4_ple.is_some() {
-        return qwen4_admission::serve(&args, operator_defaults);
-    }
 
     let overflow_policy = match args.overflow_policy {
         cli::OverflowPolicyArg::Reject => OverflowPolicy::Reject,
@@ -4748,6 +4756,9 @@ pub fn cmd_serve(
         // --gcd-schema is (requires attribute); the grammar above is Some.
         gcd_schema_locked: args.gcd_schema_locked,
     };
+    if args.planning.experimental_qwen4_ple.is_some() {
+        return qwen4_admission::serve(&args, config, operator_defaults, repository_spec.as_ref());
+    }
 
     // Warn when exposing beyond localhost. Decision #7 + #13 — public-internet
     // is NOT a supported deployment target.
@@ -7328,6 +7339,8 @@ fn cmd_parity_check(
     let rendered = render_chat_template(
         &gguf,
         &cli::GenerateArgs {
+            experimental_qwen4_ple: None,
+            ctx: None,
             model: model_path.to_path_buf(),
             prompt: Some(prompt_text.clone()),
             prompt_file: None,
@@ -7514,6 +7527,8 @@ fn cmd_parity_capture(
         let rendered = render_chat_template(
             &gguf,
             &cli::GenerateArgs {
+                experimental_qwen4_ple: None,
+                ctx: None,
                 model: model_path.to_path_buf(),
                 prompt: Some(prompt_text.clone()),
                 prompt_file: None,
@@ -8776,6 +8791,8 @@ mod tests {
     /// Default), so we construct one manually here.
     fn test_args_default() -> cli::GenerateArgs {
         cli::GenerateArgs {
+            experimental_qwen4_ple: None,
+            ctx: None,
             model: std::path::PathBuf::from("/dev/null"),
             prompt: None,
             prompt_file: None,

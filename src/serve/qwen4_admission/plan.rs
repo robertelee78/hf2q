@@ -57,26 +57,40 @@ impl Weights {
 /// These are planning identities for an empty, unpacked slot, not a cache key
 /// for any conversation. Never expose the plan to a runtime or anchor store.
 pub(super) fn geometry(draft: &mtp::Descriptor) -> Result<cache::Plan> {
+    capacity_plan(
+        &draft.profile,
+        draft.model_set,
+        draft.token_map,
+        draft.fingerprint()?,
+    )
+}
+
+fn capacity_plan(
+    profile: &str,
+    model_set: [u8; 32],
+    tokenizer: [u8; 32],
+    draft: [u8; 32],
+) -> Result<cache::Plan> {
     let domain = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
     let identity = cache::Identity {
         conversation: domain("qwen4exp.l2.capacity-only"),
         generation: 0,
-        model_set: draft.model_set,
-        profile: domain(&draft.profile),
-        tokenizer: draft.token_map,
+        model_set,
+        profile: domain(profile),
+        tokenizer,
         encoding: domain("qwen4exp.original-bpe"),
         media: None,
         numerics: domain("qwen4exp.bf16.f32-recurrent"),
         precision: cache::Precision::Bf16,
         sampling: domain("qwen4exp.l2.provisional-codecs"),
-        native_mtp: Some(draft.fingerprint()?),
+        native_mtp: Some(draft),
         external_draft: None,
         steering: Vec::new(),
         graft: None,
         extensions: extensions(),
         packed: false,
     };
-    match draft.profile.as_str() {
+    match profile {
         "qwen4exp-bf16" => cache::Plan::new(&identity),
         #[cfg(test)]
         "qwen4exp-b2-bf16" => cache::tests::tiny(&identity),
@@ -339,4 +353,73 @@ impl Profile<'_> {
             commitment,
         ))
     }
+}
+
+/// Before a pinned Hub weight transfer the C2 page offsets do not exist yet.
+/// Upper-bound the eventual mapping instead of admitting from a model label.
+/// Every actual mapping still needs a new ordinary L2 reservation.
+pub(super) fn before_transfer(
+    weights: u64,
+    config: &super::EngineConfig,
+    limits: &super::Limits,
+) -> Result<u64> {
+    use crate::input::config_parser::qwen4::{PART_ROWS, TABLE_PARTS};
+    let context =
+        super::operator_settings::resolve_context_length(1_048_576, config.requested_context)
+            .map_err(anyhow::Error::msg)?
+            .effective_tokens as usize;
+    let page = limits.live.page;
+    let tokens = context
+        .min(WINDOW)
+        .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
+    let envelope = ple::Envelope {
+        budget: limits.live.budget(0),
+        tokens,
+        boundaries: tokens.min(CUTS),
+        precision: cache::Precision::Bf16,
+    };
+    let domain = Sha256::digest(b"qwen4exp.hub.capacity-only").into();
+    let plan = capacity_plan("qwen4exp-bf16", domain, domain, domain)?;
+    let slot = Slot::new(&plan, context, envelope, page)?;
+    ensure!(
+        limits.kv_ceiling.is_none_or(|n| n >= slot.committed),
+        "Qwen4 Hub transfer exceeds KV cache budget"
+    );
+    // BF16 source includes projector, native MTP and PLE. Only the SSD
+    // placement can subtract the table. One read may straddle two pages.
+    let table = (PART_ROWS * TABLE_PARTS * 128 * 2) as u64;
+    let resident = if config.experimental_qwen4_ple == Some(ple::Placement::SsdPrefetch) {
+        weights
+            .checked_sub(table)
+            .context("invalid Qwen4 source extent")?
+    } else {
+        weights
+    };
+    // 2048 mapped roots exceeds the B1 catalog; allow unaligned ends on
+    // both sides. 4 GiB covers the 2 GiB graph, 512 MiB vision, 1 GiB
+    // allocator, three 128-row logits windows and reader staging.
+    let peak = sum(&[
+        resident,
+        4096 * page as u64,
+        (tokens * 16 * 2 * page) as u64,
+        4 << 30,
+        slot.committed.max(limits.kv_ceiling.unwrap_or(0)),
+        slot.anchor,
+        slot.pending_except_ple,
+        slot.pending_ple,
+        config.lcp_resume_budget.bytes(),
+        config
+            .slot_spill_budget_bytes
+            .unwrap_or(super::operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
+    ])?;
+    ensure!(
+        peak <= limits.effective_peak_limit,
+        "Qwen4 Hub transfer refused: projected peak {peak} exceeds {}",
+        limits.effective_peak_limit
+    );
+    ensure!(
+        limits.live.max_buffer_bytes >= slot.largest_buffer.max(4 << 30),
+        "Qwen4 Hub transfer refused: insufficient maxBufferLength"
+    );
+    Ok(peak)
 }

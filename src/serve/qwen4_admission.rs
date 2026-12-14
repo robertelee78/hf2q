@@ -1,9 +1,12 @@
-//! ADR-069 L2: resource admission, not family registration. C2 streams the
-//! integrity scan once; no weight mapping, preparation, upload or download.
-//! Each consumer samples the actual device and takes the same ledger path.
+//! ADR-069 L2/E3. The exact paired family has its own pool keys; ordinary
+//! GGUF quant selection must never select or evict a Qwen4 runtime.
+mod hub;
+mod launch;
 mod plan;
 #[cfg(test)]
 mod tests;
+
+pub(super) use launch::{generate, serve};
 
 use super::api::engine::EngineMode;
 use super::multi_model::{EngineConfig, LoadedPool};
@@ -24,11 +27,19 @@ use std::{path::Path, sync::Arc};
 const WORKING_SET_MAX: u64 = 115_448_725_504;
 const RESERVE: u64 = 16 << 30;
 const SCHEMA: &str = "hf2q.qwen4exp.admission.v1";
-const WITHHELD: &str = "Qwen4 execution withheld pending ADR-069 E3 qualification";
+const WITHHELD: &str =
+    "Qwen4 execution withheld on ordinary routes; use --experimental-qwen4-ple with HF2Q_UNSAFE_EXPERIMENTS=1";
 
 // Ordinary server templates have no PLE selection. A split document must
 // not turn into a hit under an unrelated quant key or reach auto-conversion.
 pub(super) fn require_ordinary_document(path: &Path) -> Result<()> {
+    if let Some(raw) = path.to_str() {
+        let repo = raw.split(':').next().unwrap_or(raw);
+        ensure!(
+            repo != crate::input::hf_download::qwen4::REPOSITORY,
+            "{WITHHELD}"
+        );
+    }
     if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
         require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
     }
@@ -40,7 +51,7 @@ pub(super) fn require_ordinary_document(path: &Path) -> Result<()> {
 pub(super) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
     ensure!(
         arch != Some(crate::arch::entries::qwen4exp::ENTRY.arch),
-        "{WITHHELD}; use info --experimental-qwen4-ple for resource planning"
+        "{WITHHELD}"
     );
     Ok(())
 }
@@ -223,12 +234,17 @@ fn validate(path: &Path, config: &EngineConfig) -> Result<ple::Placement> {
         crate::core::split_artifact::is_split_document_path(path) && path.is_file(),
         "Qwen4 preflight requires a local .hf2q.json document; no repository downloads"
     );
+    validate_options(config)?;
+    Ok(placement)
+}
+
+fn validate_options(config: &EngineConfig) -> Result<()> {
     ensure!(config.operator_model_path.is_none() && config.config_path.is_none()
             && config.tokenizer_path.is_none() && config.dwq_overlay_path.is_none()
             && config.glp_reference.is_none() && config.glp_alpha.is_none()
             && config.kv_graft_path.is_none() && config.kv_persist_dir.is_none()
             && config.kv_persist_budget_bytes == 0,
-        "Qwen4 C2 admits only the paired BF16 set without overrides, overlays, modifiers or persistence");
+        "Qwen4 C2 requires paired BF16 without --config, --tokenizer, DWQ overlays, --glp, --kv-graft or --kv-persist");
     let request = std::env::var(dflash2_policy::DFLASH2_ENV).ok();
     ensure!(
         dflash2_policy::parse_policy(request.as_deref()).map_err(anyhow::Error::msg)?
@@ -237,10 +253,19 @@ fn validate(path: &Path, config: &EngineConfig) -> Result<ple::Placement> {
             && std::env::var_os(dflash2_policy::DFLASH2_WEIGHTS_ENV).is_none(),
         "Qwen4 C2 admits only the pinned native MTP, not an external drafter"
     );
-    Ok(placement)
+    Ok(())
 }
 
 fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Report> {
+    let (report, _, _) = admit(path, config, pool)?;
+    Ok(report)
+}
+
+fn admit(
+    path: &Path,
+    config: &EngineConfig,
+    pool: Option<u64>,
+) -> Result<(Report, Reservation, Arc<VerifiedSet>)> {
     let placement = validate(path, config)?;
     let set = Arc::new(VerifiedSet::open(path)?);
     let projector = set
@@ -283,10 +308,7 @@ fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Rep
         candidate.reserve(resident_memory::process(), path, pool, || {
             ple::Capacity::read(Some(&device))
         })?;
-    // No worker or command exists before E3. The loading thread is the sole
-    // reservation owner and releases it without a worker teardown or a retry.
-    drop(reservation);
-    Ok(report)
+    Ok((report, reservation, set))
 }
 
 pub(super) fn withhold(path: &Path, config: &EngineConfig, pool: Option<u64>) -> anyhow::Error {
@@ -345,31 +367,51 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
     result.unwrap_or_else(Report::rejected).print()
 }
 
-pub(super) fn serve(args: &cli::ServeArgs, defaults: Option<&ServeDefaultsV2>) -> Result<()> {
-    let result = (|| -> Result<()> {
-        let path = args
-            .model
-            .as_deref()
-            .context("Qwen4 preflight requires a local .hf2q.json; no repository downloads")?;
-        ensure!(
-            args.mmproj.is_none()
-                && args.embedding_model.is_none()
-                && !args.no_integrity
-                && !args.gcd
-                && args.gcd_schema.is_none(),
-            "Qwen4 C2 requires the verified pair without sidecars or grammar overrides"
-        );
-        operator_settings::resolve_serve_behavior(&args.behavior).map_err(anyhow::Error::msg)?;
-        let mut config = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
-        config.config_path.clone_from(&args.config);
-        config.tokenizer_path.clone_from(&args.tokenizer);
-        config.dwq_overlay_path.clone_from(&args.dwq_overlay);
-        config.kv_graft_path.clone_from(&args.kv_graft);
-        super::load_engine(path, &config.with_serve_steering(args))?;
-        anyhow::bail!(WITHHELD)
-    })();
-    if let Err(error) = result {
-        Report::rejected(error).print()?;
-    }
-    anyhow::bail!(WITHHELD)
+/// Native weights are mapped on the owning thread after a fresh L2 decision.
+/// Only the admission owner constructs these budgets.
+pub(super) struct Runtime {
+    pub source: crate::inference::models::qwen4exp::forward::Source,
+    pub context: usize,
+    pub ple: ple::Charge,
+    pub weights: usize,
+    pub committed: usize,
+    pub pending: usize,
+    pub anchor: usize,
+    pub peak: u64,
+    pub reservation: Reservation,
+}
+
+pub(super) fn activate(
+    path: &Path,
+    config: &EngineConfig,
+    expected: [u8; 32],
+    pool: u64,
+) -> Result<Runtime> {
+    let (report, reservation, set) = admit(path, config, Some(pool))?;
+    ensure!(
+        set.identity() == expected,
+        "Qwen4 catalog generation changed; restart and re-admit"
+    );
+    runtime(report, reservation, set)
+}
+
+fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> Result<Runtime> {
+    let decision = report.decision.context("missing Qwen4 admission")?;
+    ensure!(
+        decision.profile == "qwen4exp-bf16",
+        "expected official paired Qwen4 BF16"
+    );
+    let terms = decision.bytes;
+    let slot = terms.per_slot;
+    Ok(Runtime {
+        source: crate::inference::models::qwen4exp::forward::Source::from_verified(set)?,
+        context: decision.context_per_slot,
+        ple: terms.ple,
+        weights: (terms.weights.body + terms.weights.shared_embedding_and_head) as usize,
+        committed: slot.committed as usize,
+        pending: (slot.pending_except_ple + slot.pending_ple) as usize,
+        anchor: slot.anchor as usize,
+        peak: terms.peak,
+        reservation,
+    })
 }

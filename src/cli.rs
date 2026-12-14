@@ -917,6 +917,12 @@ pub struct CompletionsArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct GenerateArgs {
+    /// Opt into the paired Qwen4 BF16 graph (requires HF2Q_UNSAFE_EXPERIMENTS=1).
+    #[arg(long, value_enum, hide = true)]
+    pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
+    #[arg(long, requires = "experimental_qwen4_ple", value_parser = clap::value_parser!(u32).range(1..), hide = true)]
+    pub ctx: Option<u32>,
+
     /// Path to GGUF model file
     #[arg(
         long,
@@ -1337,6 +1343,10 @@ impl DiagnosticQuantArg {
 
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
+    /// Verify the full launch including the listener without mapping weights.
+    #[arg(long, requires = "experimental_qwen4_ple", hide = true)]
+    pub experimental_qwen4_preflight: bool,
+
     /// Local GGUF path, `owner/repository[:SELECTOR]`, or `list`. A selector
     /// may be a canonical quant, publisher label, or exact repository-relative
     /// GGUF filename. Compatible local bytes take precedence over downloads.
@@ -1455,7 +1465,8 @@ pub struct ServeArgs {
 
     /// Default context-overflow policy (Decision #23). Per-request
     /// `hf2q_overflow_policy` overrides this.
-    #[arg(long, value_enum, default_value = "summarize")]
+    #[arg(long, value_enum, default_value = "summarize",
+        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
     pub overflow_policy: OverflowPolicyArg,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
@@ -1609,8 +1620,8 @@ pub struct ServeArgs {
 /// loads it.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServePlanningArgs {
-    /// Check a local Qwen4 BF16 .hf2q.json with this PLE placement. Requires
-    /// HF2Q_UNSAFE_EXPERIMENTS=1. Prints JSON; does not enable execution.
+    /// Experimental paired Qwen4 BF16 placement. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1. `info` only plans; `serve` loads on demand.
     #[arg(long, value_enum, hide = true)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
 
