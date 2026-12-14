@@ -64,7 +64,7 @@ pub(super) fn apply(
     let mut command = o.device.command_encoder()?;
     let output = workspace.encode(
         &mut command,
-        &mut o.registry,
+        &mut o.registry.borrow_mut(),
         o.device,
         layer,
         1,

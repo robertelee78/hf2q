@@ -1,0 +1,328 @@
+use super::*;
+use serde_json::json;
+use std::{fs::File, io::Write, path::PathBuf};
+
+fn root() -> Result<PathBuf> {
+    Ok(std::env::var("HF2Q_INKLING_GRAPH")?.into())
+}
+
+fn equal(a: &Row, b: &Row) {
+    for (left, right) in
+        std::iter::once((&a.logits, &b.logits)).chain(a.captures.iter().zip(&b.captures))
+    {
+        assert_eq!(left.len(), right.len());
+        assert_eq!(
+            left.iter()
+                .zip(right)
+                .position(|(a, b)| a.to_bits() != b.to_bits()),
+            None
+        );
+    }
+}
+
+fn fingerprint(t: &Target<'_>) -> Result<[u8; 32]> {
+    Ok(t.checkpoint(usize::MAX)?.digest())
+}
+
+fn record(case: &str, row: Row) -> Result<Row> {
+    let mut tape = proof::Tape::default();
+    tape.add(case, "logits", &row.logits, safetensors::Dtype::F32);
+    for (tap, values) in TAPS.iter().zip(&row.captures) {
+        tape.add(
+            case,
+            &format!("capture/{tap}"),
+            values,
+            safetensors::Dtype::F32,
+        );
+    }
+    tape.write(&root()?.join(format!("cache-{case}.safetensors")))?;
+    Ok(row)
+}
+
+fn schedules(t: &mut Target<'_>) -> Result<Row> {
+    let ids = [1, 7, 2, 11, 3];
+    let mode = if t.valid == VOCAB { "official" } else { "tiny" };
+    let whole = record(&format!("{mode}-whole"), t.prefill(&ids)?)?;
+    let hash = fingerprint(t)?;
+    t.reset()?;
+    t.prefill(&ids[..3])?;
+    equal(
+        &whole,
+        &record(&format!("{mode}-split"), t.prefill(&ids[3..])?)?,
+    );
+    assert_eq!(fingerprint(t)?, hash);
+    t.reset()?;
+    for &id in &ids[..4] {
+        t.token(id)?;
+    }
+    equal(
+        &whole,
+        &record(&format!("{mode}-serial"), t.token(ids[4])?)?,
+    );
+    assert_eq!(fingerprint(t)?, hash);
+    Ok(whole)
+}
+
+#[test]
+#[ignore = "reserved Metal worker and B2 graph fixture"]
+fn restore_rejects_corruption_before_mutation() -> Result<()> {
+    let d = MlxDevice::new()?;
+    let worker = Worker::new(&d);
+    let mut t = proof::tiny(&worker, &root()?)?;
+    let whole = schedules(&mut t)?;
+    let full = fingerprint(&t)?;
+    assert!(t.token(1).is_err());
+    assert!(t.trim(usize::MAX).is_err());
+    assert!(t.trim(3).is_err());
+    t.trim(4)?;
+    assert!(t.trim(3).is_err());
+    let key = t.prefix_key();
+    let n = elements(&t.slots, 4, false)? * 2 + size_of::<Checkpoint>();
+    assert!(t.checkpoint(n - 1).is_err());
+    let mut stored = t.checkpoint(n)?;
+    assert!(t.checkpoint(usize::MAX).is_err());
+    t.reset()?;
+    assert!(t.prefill(&[]).is_err());
+    assert!(t.prefill(&[1, 7, 59]).is_err());
+    assert!(t.prefill(&[1; 6]).is_err());
+    assert_eq!(t.position(), 0);
+    t.token(11)?;
+    assert!(t.restore(t.prefix_key(), &stored).is_err());
+    stored.origin[2] ^= 1;
+    assert!(t.restore(key, &stored).is_err());
+    stored.origin[2] ^= 1;
+    let short = MmapMut::map_anon(stored.data.len() - 2)?;
+    let full_data = std::mem::replace(&mut stored.data, short);
+    assert!(t.restore(key, &stored).is_err());
+    stored.data = full_data;
+    stored.data[17] ^= 1;
+    assert!(t.restore(key, &stored).is_err());
+    stored.data[17] ^= 1;
+    stored.position = 6;
+    assert!(t.restore(key, &stored).is_err());
+    stored.position = 4;
+    let mut cold = proof::tiny(&worker, &root()?)?;
+    equal(&t.token(7)?, &cold.prefill(&[11, 7])?);
+    t.restore(key, &stored)?;
+    assert!(t.trim(3).is_err());
+    drop(stored);
+    cold.reset()?;
+    let empty = cold.checkpoint(usize::MAX)?;
+    let initial = cold.prefix_key();
+    cold.token(1)?;
+    cold.restore(initial, &empty)?;
+    assert_eq!(cold.position(), 0);
+    equal(&cold.prefill(&[1, 7, 2, 11, 3])?, &whole);
+    equal(&t.token(3)?, &whole);
+    assert_eq!(fingerprint(&t)?, full);
+    t.slots.swap(6, 24);
+    assert!(t.checkpoint(usize::MAX).is_err());
+    t.slots.swap(6, 24);
+    assert_eq!(fingerprint(&t)?, full);
+    Ok(())
+}
+
+fn seed(t: &mut Target<'_>, position: usize) -> Result<()> {
+    t.reset()?;
+    for slot in &mut t.slots {
+        slot.seed_boundary(position)?;
+    }
+    t.cursor = position;
+    t.state.prefix = Sha256::new()
+        .chain_update(t.state.origin)
+        .chain_update(b"seeded boundary")
+        .chain_update(position.to_le_bytes())
+        .finalize()
+        .into();
+    Ok(())
+}
+
+fn verify_visits(t: &mut Target<'_>) -> Result<usize> {
+    let mut changed = 0;
+    for v in VisitPlan::reference().0 {
+        let slot = &t.slots[v.cache_slot as usize];
+        assert!(slot.matches(v, t.cursor));
+        changed += slot.verify_write(&t.bank.layers[v.physical as usize], &mut t.ops)?;
+    }
+    Ok(changed)
+}
+
+// As in the PLE placement witness, queue completion and zero registrations
+// can precede VM reclamation. Do not load again while the pages remain live.
+fn reclaimed(
+    d: &MlxDevice,
+    baseline: admission::Sample,
+    out: &mut File,
+) -> Result<admission::Sample> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let initial = admission::Sample::read(d)?;
+    let mut sample = initial;
+    let drained = |s: &admission::Sample| {
+        s.process_footprint <= baseline.process_footprint + (256 << 20)
+            && s.allocated <= baseline.allocated + (16 << 20)
+    };
+    while !drained(&sample) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+        sample = admission::Sample::read(d)?;
+    }
+    writeln!(
+        out,
+        "{}",
+        json!({"stage":"reclamation","live":{"initial":initial,"settled":sample,
+            "elapsed_ns":start.elapsed().as_nanos()},"drained":drained(&sample)})
+    )?;
+    ensure!(
+        drained(&sample),
+        "bank still resident after teardown: {sample:?}"
+    );
+    Ok(sample)
+}
+
+#[test]
+#[ignore = "reserved Metal worker, authenticated C2 and fresh HF2Q_INKLING_GRAPH"]
+fn authenticated_cohort() -> Result<()> {
+    let d = MlxDevice::new()?;
+    use mlx_native::{
+        residency_allocation_count_for_test as roots,
+        residency_commit_call_count_for_test as commits,
+    };
+    ensure!(
+        d.residency_sets_enabled(),
+        "release witness needs active residency"
+    );
+    assert_eq!(roots(), 0, "run on an isolated worker");
+    let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
+    let mut out = File::create_new(root()?.join("cache.jsonl"))?;
+    let capacity = 16384;
+    let worker = Worker::new(&d);
+    let mut lanes = Target::load_lanes(&worker, &path, capacity, 4)?;
+    let placed_roots = roots();
+    assert!(placed_roots > 0);
+    let pool = Rc::downgrade(&lanes[0].state.pool);
+    let ledger = crate::serve::resident_memory::process();
+    let baseline = lanes[0].admission().unwrap().before;
+    let charge = lanes[0].admission().unwrap().plan.charge;
+    let observe = |t: &Target<'_>| t.admission().unwrap().observe(admission::Sample::read(&d)?);
+    writeln!(
+        out,
+        "{}",
+        json!({"stage":"placement","source":lanes[0].identity(),"mode":Target::ARITHMETIC,"admission":lanes[0].admission(),"observed":observe(&lanes[0])?,"qualified":false})
+    )?;
+    let row = schedules(&mut lanes[0])?;
+    writeln!(
+        out,
+        "{}",
+        json!({"stage":"whole_chunk_serial","ids":[1,7,2,11,3],"logits_sha256":hex::encode(Sha256::digest(bytemuck::cast_slice::<f32,u8>(&row.logits))),"state_sha256":hex::encode(fingerprint(&lanes[0])?),"top1":row.greedy()})
+    )?;
+    let starts = [1023, 1024, 8191, 16383];
+    for (t, pos) in lanes.iter_mut().zip(starts) {
+        seed(t, pos)?;
+    }
+    let mut before = Vec::new();
+    for t in &lanes {
+        assert!(Rc::ptr_eq(&lanes[0].bank, &t.bank));
+        before.push(fingerprint(t)?);
+    }
+    for i in 0..4 {
+        let t = &mut lanes[i];
+        let pos = starts[i];
+        assert_eq!(before[i], fingerprint(t)?);
+        let key = t.prefix_key();
+        let image = t.checkpoint(usize::MAX)?;
+        let row = record(&format!("{pos}-reference"), t.token(7)?)?;
+        let changed = verify_visits(t)?;
+        if pos == 16383 {
+            assert!(changed > 0);
+            assert!(t.token(1).is_err());
+        }
+        let after = fingerprint(t)?;
+        let measured = observe(t)?;
+        t.trim(pos)?;
+        assert_eq!(fingerprint(t)?, before[i]);
+        equal(&row, &record(&format!("{pos}-trim"), t.token(7)?)?);
+        assert_eq!(fingerprint(t)?, after);
+        t.restore(key, &image)?;
+        equal(&row, &record(&format!("{pos}-restore"), t.token(7)?)?);
+        assert_eq!(fingerprint(t)?, after);
+        writeln!(
+            out,
+            "{}",
+            json!({"stage":"seeded_boundary","slot":i,"start":pos,"next":t.position(),"local_origin":t.position().saturating_sub(1024),"history_bytes":image.data.len(),"scaled_values":changed,"observed":measured,"before_sha256":hex::encode(before[i]),"after_sha256":hex::encode(after),"logits_sha256":hex::encode(Sha256::digest(bytemuck::cast_slice::<f32,u8>(&row.logits))),"top1":row.greedy()})
+        )?;
+    }
+    // A real late error after all local rings have wrapped, not an injected
+    // early return before the first command. The old undo must still work.
+    let mut t = lanes.swap_remove(2);
+    drop(lanes);
+    let original = fingerprint(&t)?;
+    let weight = Rc::get_mut(&mut t.bank).unwrap().layers[19]
+        .dense
+        .remove("attn_q.weight")
+        .unwrap();
+    let failure = format!("{:#}", t.token(2).err().context("missing late failure")?);
+    assert!(failure.contains("visit 43"), "{failure}");
+    assert_eq!(t.position(), 8192);
+    assert_eq!(fingerprint(&t)?, original);
+    Rc::get_mut(&mut t.bank).unwrap().layers[19]
+        .dense
+        .insert("attn_q.weight".into(), weight);
+    t.trim(8191)?;
+    assert_eq!(before[2], fingerprint(&t)?);
+    t.token(7)?;
+    assert_eq!(fingerprint(&t)?, original);
+    record("8192-recovery", t.token(2)?)?;
+    let changed = verify_visits(&mut t)?;
+    let retained = t.checkpoint(usize::MAX)?;
+    writeln!(
+        out,
+        "{}",
+        json!({"stage":"recovered_submission","failure":failure,"next":t.position(),"scaled_values":changed,"after_sha256":hex::encode(retained.digest()),"observed":observe(&t)?})
+    )?;
+    let previous_commits = commits();
+    drop(t);
+    assert!(pool.upgrade().is_some());
+    assert_eq!(roots(), 0, "a model registration outlived its bank");
+    assert!(commits() > previous_commits, "removals were not flushed");
+    assert_eq!(ledger.total(), charge);
+    drop(retained);
+    assert!(pool.upgrade().is_none());
+    assert_eq!(ledger.total(), 0);
+    let released = reclaimed(&d, baseline, &mut out)?;
+    writeln!(
+        out,
+        "{}",
+        json!({"stage":"released","live":released,"baseline_bytes":baseline.allocated,"ledger":ledger.total(),
+            "placed_registrations":placed_roots,"remaining_registrations":roots()})
+    )?;
+    // The recovery exercise above retires three lanes before the last
+    // submission. Keep that reading separately: currentAllocatedSize
+    // includes driver storage. Compare two identical four-lane retirements.
+    let mut warm = None;
+    for cycle in 1..=2 {
+        let mut reloaded = Target::load_lanes(&worker, &path, capacity, 4)?;
+        assert_eq!(roots(), placed_roots);
+        assert_eq!(ledger.total(), charge);
+        for lane in &mut reloaded {
+            equal(&row, &lane.prefill(&[1, 7, 2, 11, 3])?);
+            observe(lane)?;
+        }
+        let previous_commits = commits();
+        drop(reloaded);
+        let again = reclaimed(&d, baseline, &mut out)?;
+        writeln!(
+            out,
+            "{}",
+            json!({"stage":"released_again","cycle":cycle,"live":again,"baseline_bytes":warm,
+                "ledger":ledger.total(),"remaining_registrations":roots()})
+        )?;
+        assert!(commits() > previous_commits);
+        assert_eq!(roots(), 0);
+        assert_eq!(ledger.total(), 0);
+        if let Some(bytes) = warm {
+            assert!(again.allocated <= bytes, "queue grew on reload: {again:?}");
+        }
+        warm = Some(again.allocated);
+    }
+    Ok(())
+}

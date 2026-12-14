@@ -1,0 +1,386 @@
+//! Allocation bounds, not H payload estimates. Shared Metal storage counts
+//! once in unified memory. The pread page cache is distinct from those roots.
+use super::super::{state, VisitPlan, WIDTH};
+use super::{experts, Commitment, Context, VerifiedSet};
+use anyhow::{ensure, Result};
+use serde::Serialize;
+
+const W: u64 = WIDTH as u64;
+const K: u64 = 8 * 128;
+const WINDOW: u64 = 1024;
+const PADDED: u64 = 201_024;
+const METADATA: u64 = 4096;
+
+fn sum(parts: &[u64]) -> Result<u64> {
+    parts.iter().try_fold(0_u64, |n, &part| {
+        n.checked_add(part).context("Inkling commitment overflow")
+    })
+}
+
+fn times(n: u64, bytes: u64) -> Result<u64> {
+    n.checked_mul(bytes).context("Inkling allocation overflow")
+}
+
+fn round(bytes: u64, page: u64) -> Result<u64> {
+    bytes
+        .checked_next_multiple_of(page)
+        .context("Inkling page rounding overflow")
+}
+
+// The artifact is authenticated before planning. The loader materializes
+// dense and packed roots directly, not a mapping and not decoded experts.
+#[derive(Debug, Default)]
+pub(super) struct Bank {
+    pub(super) weights: u64,
+    pub(super) head: u64,
+    pub(super) draft: u64,
+    pub(super) page_cache: u64,
+    pub(super) staging: u64,
+    pub(super) largest: u64,
+}
+
+impl Bank {
+    fn read(set: &VerifiedSet, page: u64, bundled: bool) -> Result<Self> {
+        let mut bank = Self::default();
+        // The C2 integrity pass reads all three members, even on the text-only
+        // route. Count their entire possible file cache without reclaim credit.
+        for file in [&set.text, &set.projector, &set.draft] {
+            let length = file
+                .shard_info(0)
+                .context("missing Inkling member")?
+                .file_len;
+            bank.page_cache = sum(&[bank.page_cache, round(length, page)?])?;
+        }
+        for (file, draft) in [(&set.text, false), (&set.draft, true)] {
+            if draft && !bundled {
+                continue;
+            }
+            for name in file.tensor_names() {
+                // ExpertCodec checks the raw operands in the file; Layer::load
+                // uploads only the derived .scale, in addition to packed rows.
+                if name.ends_with(".amax") || name.ends_with(".outer_scale_denominator") {
+                    continue;
+                }
+                let tensor = file.tensor_info(name).context("missing Inkling tensor")?;
+                let bytes = u64::try_from(tensor.byte_len)?;
+                let roots = if name.ends_with(".ffn_gate_up_exps.weight") {
+                    2 // separate gate and up allocations
+                } else {
+                    1
+                };
+                ensure!(bytes > 0 && bytes % roots == 0, "invalid extent: {name}");
+                let root = bytes / roots;
+                bank.largest = bank.largest.max(root);
+                let owner = match name {
+                    "output.weight" => &mut bank.head,
+                    "loop_queries" | "loop_kv_queries" => &mut bank.staging,
+                    _ if draft => &mut bank.draft,
+                    _ => &mut bank.weights,
+                };
+                *owner = sum(&[*owner, times(roots, round(root, page)?)?])?;
+            }
+        }
+        Ok(bank)
+    }
+}
+
+// Exact B3 owner names. Projector, grammar, media and modifiers are not
+// executed by this graph; the verified companion files are not such a route.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Owners {
+    pub(super) weights: u64,
+    projector: u64,
+    head: u64,
+    pub(super) draft: u64,
+    pub(super) target_kv: u64,
+    pub(super) draft_kv: u64,
+    pub(super) conv: u64,
+    depth_messages: u64,
+    routing: u64,
+    pub(super) checkpoints: u64,
+    pub(super) pending: u64,
+    grammar: u64,
+    modifiers: u64,
+    media: u64,
+    staging: u64,
+    pub(super) scratch: u64,
+    prepared: u64,
+    allocator: u64,
+}
+
+impl Owners {
+    pub(super) fn commitment(&self) -> Result<Commitment> {
+        Ok(Commitment {
+            model_file_bytes: sum(&[self.weights, self.projector, self.head])?,
+            drafter_bytes: self.draft,
+            plane_bytes: self.prepared,
+            kv_budget_bytes: sum(&[self.target_kv, self.draft_kv, self.conv])?,
+            scratch_bytes: sum(&[
+                self.depth_messages,
+                self.routing,
+                self.checkpoints,
+                self.pending,
+                self.grammar,
+                self.modifiers,
+                self.media,
+                self.staging,
+                self.scratch,
+                self.allocator,
+            ])?,
+            ..Default::default()
+        })
+    }
+}
+
+/// Per-lane subsets of the owner totals, not additional charges.
+#[derive(Debug, Serialize)]
+struct Lane {
+    global_kv: u64,
+    local_kv: u64,
+    conv: u64,
+    row_buffers: u64,
+    undo_journals: u64,
+    attention_scratch: u64,
+    checkpoint: u64,
+}
+
+impl Lane {
+    fn new(capacity: u32, page: u64) -> Result<Self> {
+        let visits = VisitPlan::reference().0;
+        let n = visits.len() as u64;
+        let globals = visits.iter().filter(|v| v.global).count() as u64;
+        let locals = n - globals;
+        let b = |width| round(2 * width, page);
+        let f = |width| round(4 * width, page);
+        let global_kv = times(2 * globals, b(K * u64::from(capacity))?)?;
+        let local_kv = times(2 * locals, b(K * WINDOW)?)?;
+        let conv = times(2 * n, sum(&[b(4 * K)?, b(4 * W)?])?)?;
+        // sequence::Row: projected Q/relative/sink/gate, raw K,V and two
+        // writers, normalized Q/relative/K/V, gated output. Global adds dk,dv.
+        let q = 24 * 128;
+        let rel = 24 * 16;
+        let row = sum(&[
+            f(q)?,
+            f(rel)?,
+            f(24)?,
+            f(q)?,
+            f(K)?,
+            f(K)?,
+            f(W)?,
+            f(W)?,
+            b(q)?,
+            b(rel)?,
+            b(K)?,
+            b(K)?,
+            f(q)?,
+        ])?;
+        let row_buffers = sum(&[times(n, row)?, times(2 * globals, f(8 * 4)?)?])?;
+        let undo_journals = times(2, b(n * (4 * K + 2 * W))?)?;
+        // The final legal position maximizes native split count. All global
+        // visits retain scratch; one replacement may coexist during growth.
+        let batch = state::Batch::new(
+            state::Attention::Global { capacity },
+            1,
+            &[state::Lane {
+                start: capacity - 1,
+                valid: 1,
+            }],
+        )?;
+        let attention_scratch = match batch.attention_scratch_shape() {
+            Some(shape) => {
+                let bytes = shape.into_iter().try_fold(4, |v, x| times(v, x as u64))?;
+                times(globals + 1, round(bytes, page)?)?
+            }
+            None => 0,
+        };
+        // A full host snapshot per lane, including the four histories. Allow
+        // separate rounded allocations even when the codec packs them tighter.
+        let checkpoint = sum(&[global_kv, local_kv, conv, round(METADATA, page)?])?;
+        Ok(Self {
+            global_kv,
+            local_kv,
+            conv,
+            row_buffers,
+            undo_journals,
+            attention_scratch,
+            checkpoint,
+        })
+    }
+}
+
+/// A resource plan is not a reservation. D1 must bind its actual allocations
+/// to the bundled envelope before using it; G2 issues only target leases.
+#[derive(Debug, Serialize)]
+pub(crate) struct Plan {
+    pub(crate) capacity: usize,
+    pub(crate) slots: usize,
+    pub(crate) bundled: bool,
+    pub(crate) page: u64,
+    pub(crate) largest_buffer: u64,
+    pub(crate) charge: u64,
+    pub(super) owners: Owners,
+    page_cache_in_staging: u64,
+    target_per_lane: Lane,
+}
+
+impl Plan {
+    pub(crate) fn for_set(
+        set: &VerifiedSet,
+        capacity: usize,
+        slots: usize,
+        page: u64,
+        bundled: bool,
+    ) -> Result<Self> {
+        ensure!(page.is_power_of_two(), "invalid Inkling page size");
+        Self::build(Bank::read(set, page, bundled)?, capacity, slots, page)
+    }
+
+    pub(super) fn build(bank: Bank, capacity: usize, slots: usize, page: u64) -> Result<Self> {
+        ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
+        ensure!((1..=4).contains(&slots), "invalid Inkling slot count");
+        ensure!(page.is_power_of_two(), "invalid Inkling page size");
+        let lane = Lane::new(capacity as u32, page)?;
+        let count = slots as u64;
+        let p = |bytes| round(bytes, page);
+        let mut owners = Owners {
+            weights: bank.weights,
+            head: bank.head,
+            draft: bank.draft,
+            target_kv: times(count, sum(&[lane.global_kv, lane.local_kv])?)?,
+            conv: times(count, lane.conv)?,
+            checkpoints: times(count, lane.checkpoint)?,
+            pending: times(count, sum(&[lane.row_buffers, lane.undo_journals])?)?,
+            // Upper bound for depth stack, bank, normalization, mix/upload
+            // temporaries, terminal, four taps and residuals (all F32 rows).
+            depth_messages: times(64 * count, p(4 * W)?)?,
+            routing: times(count, routing(page)?)?,
+            // One transpose at load. One physical four-stream query per
+            // middle layer coexists with the original two query matrices.
+            staging: sum(&[bank.page_cache, bank.staging, p(4 * W * 2)?])?,
+            prepared: times(12, p(4 * W * 4)?)?,
+            // Projection upload, device and host padded logits, and a
+            // previous returned row while obtaining the next one.
+            scratch: times(
+                count,
+                sum(&[
+                    lane.attention_scratch,
+                    p(4 * 24 * 128)?,
+                    times(3, p(4 * PADDED)?)?,
+                ])?,
+            )?,
+            // Separate provisional margin for driver, allocator caches,
+            // pipeline registries, descriptors, metadata and host containers.
+            allocator: p(super::ALLOCATOR_MARGIN)?,
+            ..Default::default()
+        };
+        let bundled = bank.draft != 0;
+        if bundled {
+            owners.add_draft(capacity as u64, count, page)?;
+        }
+        // No individual scratch/preparation root approaches the authenticated
+        // padded head. Host snapshots are not individual Metal allocations.
+        let largest_buffer = bank.largest.max(2 * K * WINDOW.max(capacity as u64));
+        let c = owners.commitment()?;
+        // Ledger totals intentionally saturate. Reject unrepresentable input
+        // here, before the comparison, including at a u64::MAX ceiling.
+        let charge = sum(&[
+            c.model_file_bytes,
+            c.drafter_bytes,
+            c.plane_bytes,
+            c.kv_budget_bytes,
+            c.scratch_bytes,
+        ])?;
+        Ok(Self {
+            capacity,
+            slots,
+            bundled,
+            page,
+            largest_buffer,
+            charge,
+            owners,
+            page_cache_in_staging: bank.page_cache,
+            target_per_lane: lane,
+        })
+    }
+}
+
+fn routing(page: u64) -> Result<u64> {
+    let s = experts::S as u64;
+    let mut total = sum(&[round(2 * W, page)?, round(4, page)?])?; // input and status
+    for physical in [0, 20] {
+        let mut payload = 0;
+        let mut root = |bytes| -> Result<()> {
+            payload = sum(&[payload, bytes])?;
+            total = sum(&[total, round(bytes, page)?])?;
+            Ok(())
+        };
+        // Router logits, IDs, selected weights, W13, mid, down, accumulation
+        // and output. Both workspaces stay live even on a single serial lane.
+        for bytes in [
+            4 * 128,
+            4 * s,
+            4 * s,
+            2 * s * W,
+            s * W,
+            2 * s * W,
+            4 * W,
+            2 * W,
+        ] {
+            root(bytes)?;
+        }
+        for (rows, width) in [(1, W), (s, W / 2)] {
+            if physical == 0 {
+                root(rows * width / 2)?;
+                root(rows * width / 16)?;
+                root(4 * rows)?;
+            } else {
+                root(rows * width)?;
+                root(rows * width / 32)?;
+            }
+        }
+        ensure!(
+            payload == experts::Workspace::bytes(physical, 1, &[1])? as u64,
+            "Inkling routing workspace geometry mismatch"
+        );
+    }
+    Ok(total)
+}
+
+impl Owners {
+    fn add_draft(&mut self, capacity: u64, count: u64, page: u64) -> Result<()> {
+        const BLOCK: u64 = 8;
+        const RANK: u64 = 256;
+        let p = |bytes| round(bytes, page);
+        // Project each committed capture into context KV immediately. Never
+        // truncate layer 1, or alias either local ring with the block KV.
+        let global = times(2, p(2 * K * capacity)?)?;
+        let local = times(4, p(2 * K * WINDOW)?)?;
+        let kv = sum(&[global, local])?;
+        self.draft_kv = times(count, kv)?;
+        // Last four target taps, fused Markov feature, recurrent state and
+        // position/anchor metadata survive a cache cut, as does all draft KV.
+        let carry = sum(&[times(5, p(4 * W)?)?, p(4 * RANK)?, p(METADATA)?])?;
+        self.checkpoints = sum(&[self.checkpoints, times(count, sum(&[kv, carry])?)?])?;
+        self.depth_messages = sum(&[self.depth_messages, times(count, carry)?])?;
+        // Context and proposal K/V, verification taps and all undo cuts.
+        let pending = sum(&[
+            times(12, p(BLOCK * K * 2)?)?,
+            times(BLOCK, carry)?,
+            times(BLOCK, p(48 * (4 * K + 2 * W) * 2)?)?,
+        ])?;
+        self.pending = sum(&[self.pending, times(count, pending)?])?;
+        // Shared target embedding/head. The BF16 folded correction and bias
+        // are additional roots, prepared from a 256-row F64 tile.
+        self.prepared = sum(&[self.prepared, p(2 * PADDED * RANK)?, p(2 * PADDED)?])?;
+        self.staging = sum(&[self.staging, p(8 * W * RANK)?, p(8 * RANK * (W + RANK))?])?;
+        // Block8 envelope: tiled attention (1024 keys), QKV/RoPE, FFN,
+        // recurrence, plus full target, draft, correction and sampler logits.
+        let work = sum(&[
+            times(2, p(4 * BLOCK * 24 * WINDOW)?)?,
+            times(32, p(4 * BLOCK * 4 * W)?)?,
+            times(4, p(4 * BLOCK * PADDED)?)?,
+        ])?;
+        self.scratch = sum(&[self.scratch, times(count, work)?])?;
+        Ok(())
+    }
+}

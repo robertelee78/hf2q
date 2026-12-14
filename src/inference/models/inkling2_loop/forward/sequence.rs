@@ -1,7 +1,8 @@
-//! Serial G1 state. A visit owns its cache and a disjoint staging row. Nothing
-//! in the staging row is visible to the next token until both writers succeed.
+//! A visit may write behind the lane's undo journal. The lane alone publishes
+//! the new cursor, after all visits and the head succeed.
 use super::*;
 
+mod history;
 mod native;
 #[cfg(test)]
 mod tiny;
@@ -35,6 +36,7 @@ const TINY: Shape = Shape {
 };
 
 pub(super) struct Slot {
+    owner: Visit,
     shape: Shape,
     mode: state::Attention,
     cursor: usize,
@@ -88,7 +90,8 @@ fn project(
 }
 
 impl Slot {
-    pub(super) fn new(d: &MlxDevice, width: usize, global: bool, capacity: usize) -> Result<Self> {
+    pub(super) fn new(d: &MlxDevice, width: usize, owner: Visit, capacity: usize) -> Result<Self> {
+        let global = owner.global;
         let shape = match width {
             n if n == H.width => H,
             #[cfg(test)]
@@ -118,6 +121,7 @@ impl Slot {
         let f = |s: &[usize]| alloc(d, DType::F32, s);
         let b = |s: &[usize]| alloc(d, DType::BF16, s);
         Ok(Self {
+            owner,
             shape,
             mode,
             cursor: 0,
@@ -280,19 +284,16 @@ impl Slot {
         finite("output", &result)?;
         self.commit(o, batch)?;
         self.pending = None;
-        self.cursor += 1;
+        let next = self.cursor + 1;
         trace.record("output", &result);
         if trace.enabled() {
-            trace.ints("cursor", &[self.cursor as i64]);
-            trace.ints(
-                "offset",
-                &[self.cursor.saturating_sub(self.capacity()) as i64],
-            );
+            trace.ints("cursor", &[next as i64]);
+            trace.ints("offset", &[next.saturating_sub(self.capacity()) as i64]);
             for (i, history) in self.history.iter().enumerate() {
                 let width = history.shape()[2];
                 let rings = history.as_logical_slice::<bf16>()?;
-                let mut chronological = Vec::with_capacity(self.cursor.min(4) * width);
-                for pos in self.cursor.saturating_sub(4)..self.cursor {
+                let mut chronological = Vec::with_capacity(next.min(4) * width);
+                for pos in next.saturating_sub(4)..next {
                     let start = pos % 4 * width;
                     chronological.extend(rings[start..start + width].iter().map(|x| x.to_f32()));
                 }
