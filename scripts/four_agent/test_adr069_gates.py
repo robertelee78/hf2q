@@ -1,7 +1,7 @@
 """Decision examples only: deliberately constructed, never model measurements."""
 import unittest
 
-from adr069_gates import check_prefix, compare_panel, load, numerical
+from adr069_gates import check_prefix, compare_panel, diagnostic_norm, load, numerical
 from family_comparison import timing
 
 
@@ -21,6 +21,25 @@ def campaign(*, durations=(100,), worst=(1,), gap=0.1):
 
 
 class Gates(unittest.TestCase):
+    def test_only_finite_intermediate_cross_precision_norms_are_diagnostic(self):
+        def diagnostic(domain, site, mode='bf16_vs_f32', metric='relative_peak', value=0.75):
+            return diagnostic_norm(PLAN['numerical'], domain, mode, site, metric, value)
+
+        for domain, site in [('text', '3.writer'), ('text', 'cache.14.2.state'),
+                             ('text', 'cache.15.3.pools'), ('vision', 'stem'), ('vision', 'block.9')]:
+            self.assertTrue(diagnostic(domain, site))
+            self.assertTrue(diagnostic(domain, site, metric='relative_l2'))
+            for mode in ('same_mode', 'Q4_K_M', 'Q8_0'):
+                self.assertFalse(diagnostic(domain, site, mode=mode))
+            for metric in ('mean_kl', 'max_kl', 'top1_fraction', 'exact control'):
+                self.assertFalse(diagnostic(domain, site, metric=metric))
+            for value in (None, float('nan'), float('inf'), -1):
+                self.assertFalse(diagnostic(domain, site, value=value))
+        for domain, site in [('text', 'logits'), ('text', 'mtp.logits'), ('text', 'top1'),
+                             ('text', '1.ngrams'), ('text', '3.indices'), ('text', '3.unknown'),
+                             ('vision', 'features'), ('vision', 'block.0.features'), ('vision', 'processor')]:
+            self.assertFalse(diagnostic(domain, site))
+
     def test_pass_loss_noise_and_straddling_interval(self):
         for values, expected in (((98,), 'Pass'), ((100,), 'Pass'), ((101,), 'Fail'),
                                  ((99, 101), 'Inconclusive'), ((80, 98), 'Inconclusive')):

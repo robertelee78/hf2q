@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,14 @@ def load():
     if target != plan['host']['required']:
         raise ValueError('B1 qualification envelope changed')
     return plan
+
+
+def diagnostic_norm(policy, domain, mode, site, metric, value):
+    """Only a finite BF16/F32 norm at a known internal site is report-only."""
+    rule = policy['intermediate_norms']
+    return (mode == rule['diagnostic_mode'] and metric in rule['metrics']
+            and type(value) in (int, float) and math.isfinite(value) and value >= 0
+            and re.fullmatch(rule['sites'][domain], site) is not None)
 
 
 def numerical(row, limits):
