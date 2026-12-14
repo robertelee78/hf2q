@@ -4,12 +4,14 @@
 use super::super::cache::flash1017::{arena::Forward, storage::LayerBuffers};
 use super::*;
 use mlx_native::ops::deepseek41_attention::{
-    dispatch_deepseek41_attention, dispatch_deepseek41_rotate, DeepSeek41AttentionParams,
+    dispatch_deepseek41_attention, dispatch_deepseek41_rotate,
+    dispatch_deepseek41_rotate_tail_in_place, DeepSeek41AttentionParams,
 };
 use mlx_native::ops::deepseek41_decode::{dispatch_deepseek41_decode, DeepSeek41DecodePolicy};
 use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_TOP_K as TOP_K;
 use mlx_native::ops::deepseek41_prefill::{dispatch_deepseek41_prefill, DeepSeek41PrefillRoute};
 use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_grouped_bf16;
+use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_dense_bf16;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use mlx_native::ops::transpose::permute_021_f32;
 
@@ -428,11 +430,52 @@ impl<'a> Encode<'a, '_> {
         let a = self.linear(x, &format!("blk.{layer}.attn_q_a.weight"), true, true)?;
         let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
         // Only q_a is normalized. There is no per-head normalization after q_b.
-        let q = self.linear(&qr, &format!("blk.{layer}.attn_q_b.weight"), true, true)?;
+        let name = format!("blk.{layer}.attn_q_b.weight");
+        let bulk = self.rows >= 2048
+            && self.served.is_some()
+            && matches!(self.weights, GraphWeights::Target(_))
+            && matches!(self.shape, DeepSeek41Shape::Main);
+        // A trace retains the unrotated projection; keep that buffer immutable.
+        #[cfg(test)]
+        let bulk = bulk && !trace::capturing();
+        if bulk {
+            let (weight, source) = self.weights.projection_ref(&name)?;
+            if source == mlx_native::GgmlType::F32
+                && weight.buffer.dtype() == DType::BF16
+                && weight.shape == [HEADS * DIM, 1280]
+            {
+                let input = self.bf16(&qr)?;
+                let q = alloc(self.device, DType::BF16, vec![self.rows, HEADS * DIM], &name)?;
+                self.session.barrier_between(&[&input, weight.buffer], &[&q]);
+                dispatch_deepseek41_served_dense_bf16(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &input,
+                    weight.buffer,
+                    &q,
+                )?;
+                return Ok((qr, q));
+            }
+        }
+        let q = self.linear(&qr, &name, true, true)?;
         Ok((qr, q))
     }
 
     pub(super) fn rotate_query(&mut self, q: &MlxBuffer, phases: &MlxBuffer) -> Result<MlxBuffer> {
+        if q.dtype() == DType::BF16 {
+            // Q-B has already rounded all channels. Only the rotary tail changes.
+            let heads = q.with_shape(vec![1, self.rows, HEADS, DIM])?;
+            self.session.barrier_between(&[&heads, phases], &[&heads]);
+            dispatch_deepseek41_rotate_tail_in_place(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &heads,
+                phases,
+            )?;
+            return Ok(heads);
+        }
         self.rotate(&q.with_shape(vec![self.rows, HEADS, DIM])?, phases, false)
     }
 
