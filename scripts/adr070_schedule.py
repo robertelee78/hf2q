@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Exercise a dedicated ADR070_SLOTS=4 server, retaining request wire, semantic
+service and schedule witnesses. Not an A/A comparison or speed verdict.
+
+Run with --trace $ADR070_TRACE --schedule $ADR070_SCHEDULE; redirect stdout
+into a fresh .jsonl. Both paths must belong to this activation and start empty.
+"""
+import argparse
+import base64
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+from pathlib import Path
+import socket
+import threading
+import time
+import uuid
+
+from adr070_protocol import CHAT, MODEL, RUNTIME, Recorder, check, user
+
+
+class Service(Recorder):
+    def __init__(self, args):
+        super().__init__(args)
+        self.client = threading.local()
+        self.events = defaultdict(list)
+        self.ids = {}
+        self.start = {}
+
+    def log(self, stage, **row):
+        label = getattr(self.client, 'label', None)
+        super().log(stage, label=label, **row)
+        if label is None:
+            return
+        if stage == 'request':
+            self.start[label] = row['start_ns']
+        elif stage == 'decoded':
+            self.ids[label] = row['id']
+        elif stage == 'raw':
+            wire = base64.b64decode(row['wire'])
+            if wire.startswith(b'data:') and wire[5:].strip() != b'[DONE]':
+                delta = json.loads(wire[5:])['choices'][0]['delta']
+                if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')):
+                    self.events[label].append(row['elapsed_ns'])
+
+    def send(self, label, messages, expected, session=None, warm=False):
+        self.client.label = label
+        answer, finish, usage, _ = self.ask(messages, session=session, stream=True,
+            reasoning_effort='none', temperature=0, max_tokens=40)
+        cached = usage['prompt_tokens_details']['cached_tokens']
+        points = self.events[label]
+        check(points and (cached > 0 if warm else cached == 0), (label, points, usage))
+        self.log('semantic', id=self.ids[label], first_ns=points[0],
+                 gaps_ns=[b-a for a, b in zip(points, points[1:])], cached=cached)
+        check(finish == 'stop' and answer['content'].strip() == expected, answer)
+        return answer
+
+
+def schedule_rows(events):
+    """Tail complete records: the client can see Done before the owner logs it."""
+    deadline = time.monotonic() + 30
+    partial = ''
+    while time.monotonic() < deadline:
+        partial += events.readline()
+        if not partial.endswith('\n'):
+            time.sleep(.002)
+            continue
+        yield json.loads(partial)
+        partial = ''
+    raise TimeoutError('missing scheduler transition')
+
+
+def cancel(api):
+    # No timing guess: disconnect while a native slice is still pending.
+    payload = json.dumps(dict(model=MODEL, messages=[user(' red' * 500)], stream=True,
+                              reasoning_effort='none', temperature=0, max_tokens=20)).encode()
+    with api.args.schedule.open() as events:
+        events.seek(0, 2)
+        conn = http.client.HTTPConnection('127.0.0.1', api.args.port, timeout=api.args.timeout)
+        try:
+            conn.request('POST', CHAT, payload, {'Content-Type': 'application/json'})
+            rows = schedule_rows(events)
+            key = None
+            for row in rows:
+                if key is None and row['pending'] and row['stages']:
+                    key = row['id']
+                    api.log('disconnect', id=key, wire=base64.b64encode(payload).decode(), slice=row)
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                    conn.close()
+                elif row['id'] == key and row['cancelled']:
+                    check(row['finished'], row)
+                    api.log('cancelled', slice=row)
+                    return
+        finally:
+            conn.close()
+
+
+def report(api):
+    turns, lanes = defaultdict(list), defaultdict(list)
+    outstanding = set(api.ids.values())
+    with api.args.schedule.open() as source:
+        for row in schedule_rows(source):
+            turns[row['round']].append(row)
+            lanes[row['id']].append(row)
+            if row['finished']:
+                outstanding.discard(row['id'])
+                if not outstanding:
+                    break
+    mixed = 0
+    widths = defaultdict(int)
+    for rows in turns.values():
+        phases = [r['phase'] for r in rows]
+        check(phases == sorted(phases), rows)  # decode before prefill
+        check(all(0 <= r['stages'] <= r['cap'] and 0 <= r['after']-r['before'] <= 1 for r in rows), rows)
+        check(sum(r['stages'] for r in rows) <= 24, rows)
+        mixed += int(len(set(phases)) == 2)
+        widths[len({r['slot'] for r in rows if r['stages']})] += 1
+    api.log('rounds', count=len(turns), mixed=mixed, widths=widths)
+    check(mixed and widths[4], 'no actual Mixed or four-lane service')
+    with api.args.trace.open() as f:
+        traces = defaultdict(list)
+        for r in map(json.loads, f):
+            traces[r['id']].append(r)
+    by_name = {}
+    for label, key in api.ids.items():
+        rows = lanes[key]
+        prompt, output = traces[key]
+        by_name[label] = (prompt['ids'], output['ids'], output['terminal'])
+        check(rows[-1]['finished'] and not any(r['cancelled'] for r in rows), key)
+        check(len({(r['slot'], r['generation']) for r in rows}) == 1, key)
+        check(rows[0]['before'] == prompt['cached'], key)
+        cursor = prompt['cached']
+        stages = 0
+        for r in rows:
+            check(r['before'] == cursor, r)
+            stages += r['stages']
+            if r['after'] != cursor:
+                cursor += 1
+                check(stages == (96 if cursor < len(prompt['ids']) else 97), r)
+                stages = 0
+        check(not stages and cursor >= len(prompt['ids']), key)
+        api.log('service', name=label, id=key, slot=rows[0]['slot'], generation=rows[0]['generation'],
+                slices=len(rows), committed=cursor, max_slice_ns=max(r['elapsed_ns'] for r in rows),
+                max_service_gap_ns=max((b['job_ns']-a['job_ns'] for a,b in zip(rows,rows[1:])), default=0))
+    for case in ('cold', 'warm'):
+        long = lanes[api.ids[case]]
+        prefill = [r for r in long if r['phase'] == 'prefill' and r['stages']]
+        for i in range(3):
+            label = f'{case}.{i}'
+            short = lanes[api.ids[label]]
+            check(by_name[label] == by_name['alone'], (label, 'short stream drift'))
+            check(prefill[0]['round'] <= short[-1]['round'] < prefill[-1]['round'], label)
+            check(api.start[label]+api.events[label][0] < api.start[case]+api.events[case][0], label)
+    check(by_name['warm'] == by_name['cold_equivalent'], 'cached continuation drift')
+    check(by_name['after_cancel'] == by_name['alone'], 'reassigned lane drift')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--trace', type=Path, required=True)
+    parser.add_argument('--schedule', type=Path, required=True)
+    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--timeout', type=float, default=900)
+    parser.set_defaults(mode='schedule')
+    api = Service(parser.parse_args())
+    cfg = api.exchange(RUNTIME)
+    api.activation = cfg['activation']
+    check(cfg['slots']==4 and cfg['scheduler']=='cooperative-control' and not cfg['qualified'], cfg)
+    check(not api.args.trace.stat().st_size and not api.args.schedule.stat().st_size, 'fresh trace required')
+    short = [user('Return exactly CEDAR')]
+    api.send('alone', short, 'CEDAR')
+    api.client.label = None
+    session = uuid.uuid4().hex
+    history = []
+    with ThreadPoolExecutor(4) as pool:
+        for case in ('cold', 'warm'):
+            history.append(user(' red' * 128 + '\nReturn exactly BLUE'))
+            # Submit shorts only once the long suffix is actually in flight.
+            with api.args.schedule.open() as events:
+                events.seek(0, 2)
+                long = pool.submit(api.send, case, history, 'BLUE', session, case == 'warm')
+                first = next(r for r in schedule_rows(events)
+                             if r['phase'] == 'prefill' and r['pending'] and r['stages'])
+                api.log('inflight', name=case, slice=first)
+            tails = [pool.submit(api.send, f'{case}.{i}', short, 'CEDAR') for i in range(3)]
+            for tail in tails:
+                tail.result()
+            answer = long.result()
+            check(api.ids[case] == first['id'], first)
+            if case == 'cold':
+                history.append(answer)
+    api.send('cold_equivalent', history, 'BLUE')
+    api.client.label = None
+    cancel(api)
+    api.send('after_cancel', short, 'CEDAR')
+    api.client.label = None
+    api.verify_trace(api.args.trace)
+    report(api)
+    api.log('complete', qualified=False)
+
+
+if __name__ == '__main__':
+    main()

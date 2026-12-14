@@ -92,146 +92,7 @@ impl TokenRecord<'_> {
     }
 }
 
-fn run_job(
-    mut job: Job,
-    target: &mut Target<'_>,
-    retained: &mut Retained,
-    vocab: &Vocabulary,
-    rt: &Runtime,
-    stopping: &AtomicBool,
-    trace: &mut Option<File>,
-) -> Result<()> {
-    let tx = &job.tx;
-    let cancelled = || tx.is_closed() || stopping.load(Relaxed);
-    if cancelled() {
-        return Ok(());
-    }
-    // Consume the previous image before reserving the next. Cancellation or
-    // failure never leaves a partial continuation available to a retry.
-    let cached =
-        std::mem::take(retained).resume(target, job.session.as_deref(), &job.req.prompt)?;
-    TokenRecord {
-        id: &job.id,
-        stage: "prompt",
-        ids: &job.req.prompt,
-        cached,
-        terminal: None,
-        headers: &[],
-    }
-    .record(trace)?;
-    let prefill = Instant::now();
-    let prompt_tokens = job.req.prompt.len();
-    let mut last = None;
-    for chunk in job.req.prompt[cached..].chunks(16) {
-        if cancelled() {
-            return Ok(());
-        }
-        last = Some(target.prefill(chunk)?);
-    }
-    let mut row = last.context("empty Inkling suffix")?;
-    let prompt = if job.session.is_some() {
-        Some(Prompt {
-            len: prompt_tokens,
-            key: target.prefix_key(),
-            image: target.checkpoint(usize::MAX)?,
-        })
-    } else {
-        None
-    };
-    let decode = Instant::now();
-    let mut first = None;
-    let mut decoder = decode::Decode::new(&job.req, vocab);
-    let mut headers = Vec::new();
-    let send = |event| {
-        rt.block_on(async {
-            tx.send_timeout(event, Duration::from_secs(30))
-                .await
-                .map_err(|_| anyhow::anyhow!("client disconnected or stalled"))
-        })
-    };
-    loop {
-        if cancelled() {
-            return Ok(());
-        }
-        let header = (trace.is_some()
-            && decoder.generated.last() == Some(&crate::core::inkling_encoding::ASSISTANT))
-        .then(|| (decoder.generated.len(), row.greedy()));
-        let step = decoder.step(&mut job.req, &mut row.logits, |event| {
-            first.get_or_insert_with(|| job.start.elapsed().as_secs_f64() * 1000.);
-            send(event)
-        });
-        let (next, finish) = match step {
-            Ok(result) => result,
-            Err(error) => {
-                eprintln!("Inkling generation failed: {error:#}");
-                let _ = send(GenerationEvent::Error(
-                    "invalid Inkling generation or stalled receiver".into(),
-                ));
-                return Ok(());
-            }
-        };
-        if let Some((offset, raw_top)) = header {
-            headers.push(HeaderChoice {
-                offset,
-                raw_top,
-                allowed: row
-                    .logits
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .filter(|(_, score)| score.is_finite())
-                    .collect(),
-            });
-        }
-        if let Some(finish_reason) = finish {
-            TokenRecord {
-                id: &job.id,
-                stage: finish_reason,
-                ids: &decoder.generated,
-                cached,
-                terminal: Some(next),
-                headers: &headers,
-            }
-            .record(trace)?;
-            let stats = StreamStats {
-                cached_prompt_tokens: Some(cached),
-                reasoning_tokens: Some(decoder.reasoning),
-                time_to_first_token_ms: first,
-                prefill_time_secs: Some((decode - prefill).as_secs_f64()),
-                decode_time_secs: Some(decode.elapsed().as_secs_f64()),
-                total_time_secs: Some(job.start.elapsed().as_secs_f64()),
-                ..Default::default()
-            };
-            let done = GenerationEvent::Done {
-                finish_reason,
-                prompt_tokens,
-                completion_tokens: decoder.generated.len(),
-                stats,
-            };
-            if send(done).is_ok() && job.session.is_some() && finish_reason != "length" {
-                // Exclude a sampled terminal that was not fed back. Never
-                // approximate a re-rendered prefix (e.g. argument key order).
-                let processed = target
-                    .position()
-                    .checked_sub(prompt_tokens)
-                    .context("invalid target cursor")?;
-                let processed = decoder
-                    .generated
-                    .get(..processed)
-                    .context("invalid generated cursor")?;
-                retained.ids = job.req.prompt;
-                retained.ids.extend_from_slice(processed);
-                retained.prompt = prompt;
-                retained.session = job.session;
-            }
-            return Ok(());
-        }
-        if cancelled() {
-            return Ok(());
-        }
-        row = target.token(next)?;
-    }
-}
+mod schedule;
 
 fn environment<T: std::str::FromStr>(key: &str, default: T) -> Result<T> {
     match env::var(key) {
@@ -246,10 +107,12 @@ fn serve_once(
     rt: &Runtime,
     binary: &str,
     trace: &mut Option<File>,
+    schedule: &mut Option<File>,
 ) -> Result<bool> {
     check_gate()?;
     let port = environment("ADR070_PORT", 8081u16)?;
     let context = environment("ADR070_CONTEXT", 8192usize)?;
+    let slots = environment("ADR070_SLOTS", 1usize)?;
     ensure!(
         port != 0 && (1..=131_072).contains(&context),
         "invalid diagnostic port/context"
@@ -268,10 +131,12 @@ fn serve_once(
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&source)?)?);
-    let mut target = Target::load(worker, &path, context)?;
+    let targets = Target::load_lanes(worker, &path, context, slots)?;
+    let target = &targets[0];
     let (router, mut jobs) = activate(
         AppState::new(config),
         context,
+        slots,
         defaults,
         vocab.clone(),
         target.identity().to_owned(),
@@ -305,27 +170,14 @@ fn serve_once(
         "{}",
         json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":target.identity(), "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false})
     );
-    let mut retained = Retained::default();
-    while let Some(job) = jobs.blocking_recv() {
-        // A native fault retires the whole worker. Never reset after a failed
-        // forward or submit a queued request to a poisoned device.
-        if let Err(error) = run_job(
-            job,
-            &mut target,
-            &mut retained,
-            &vocab,
-            rt,
-            &stopping,
-            trace,
-        ) {
-            jobs.close();
-            server.abort();
-            return Err(error);
-        }
+    // A native fault retires the whole worker. Never submit a queued
+    // request to a poisoned device, or publish a partial continuation.
+    if let Err(error) = schedule::run(targets, &mut jobs, &vocab, &stopping, trace, schedule) {
+        jobs.close();
+        server.abort();
+        return Err(error);
     }
     rt.block_on(server)??;
-    drop(retained);
-    drop(target);
     if let Some(error) = crate::inference::device_settle::take_thread_unsettled() {
         anyhow::bail!("Inkling queue did not settle: {error}");
     }
@@ -343,9 +195,12 @@ fn inkling_openai_control() -> Result<()> {
     let mut trace = env::var_os("ADR070_TRACE")
         .map(File::create_new)
         .transpose()?;
+    let mut schedule = env::var_os("ADR070_SCHEDULE")
+        .map(File::create_new)
+        .transpose()?;
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
-    while serve_once(&worker, &rt, &binary, &mut trace)? {}
+    while serve_once(&worker, &rt, &binary, &mut trace, &mut schedule)? {}
     Ok(())
 }
 

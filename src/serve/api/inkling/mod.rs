@@ -47,6 +47,7 @@ fn known_model(name: &str) -> bool {
 struct Endpoint {
     app: AppState,
     context: usize,
+    slots: usize,
     defaults: Defaults,
     identity: String,
     arithmetic: &'static str,
@@ -56,12 +57,23 @@ struct Endpoint {
     queue: mpsc::Sender<Job>,
 }
 
+/// Projected graph input only. The S2 HTTP adapter remains text-only until
+/// media decoding, admission and cache identity are integrated together.
+#[cfg(test)]
+struct ProjectedSpan {
+    start: usize,
+    rows: Vec<f32>,
+    identity: String,
+}
+
 struct Job {
     id: String,
     req: Request,
     session: Option<String>,
     tx: mpsc::Sender<GenerationEvent>,
     start: Instant,
+    #[cfg(test)]
+    image: Option<ProjectedSpan>,
 }
 
 fn check_gate() -> Result<()> {
@@ -77,6 +89,7 @@ fn check_gate() -> Result<()> {
 fn activate(
     app: AppState,
     context: usize,
+    slots: usize,
     mut defaults: Defaults,
     vocab: Arc<Vocabulary>,
     identity: String,
@@ -110,6 +123,7 @@ fn activate(
     let endpoint = Arc::new(Endpoint {
         app: app.clone(),
         context,
+        slots,
         defaults,
         vocab,
         identity,
@@ -185,7 +199,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "revision":REVISION, "artifact":e.identity, "binary_sha256":e.binary_sha256,
         "activation":e.activation, "arithmetic":e.arithmetic, "source_numeric":false,
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
-        "scheduler":"serial-control", "slots":1, "sampling_defaults":e.defaults.describe(),
+        "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":false,"kv_persist":false,"model_activation":false},
     }))
@@ -251,6 +265,8 @@ async fn chat(
         session,
         tx,
         start,
+        #[cfg(test)]
+        image: None,
     });
     let mut response = if stream {
         generation_events_to_sse_with_metrics(rx, id, model, created, options, metrics.clone())

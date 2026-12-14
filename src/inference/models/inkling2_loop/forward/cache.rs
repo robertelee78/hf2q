@@ -165,13 +165,15 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn publish(&mut self, slots: &mut [Slot], position: &mut usize, token: u32) {
+    pub(super) fn publish(&mut self, slots: &mut [Slot], position: &mut usize, input: InputKey) {
         self.previous = Some(self.prefix);
-        self.prefix = Sha256::new()
-            .chain_update(self.prefix)
-            .chain_update(token.to_le_bytes())
-            .finalize()
-            .into();
+        let key = Sha256::new().chain_update(self.prefix);
+        self.prefix = match input {
+            InputKey::Text(token) => key.chain_update(token.to_le_bytes()),
+            InputKey::Image(digest) => key.chain_update(b"image-row/v1\0").chain_update(digest),
+        }
+        .finalize()
+        .into();
         std::mem::swap(&mut self.staging, &mut self.undo);
         *position += 1;
         for slot in slots {

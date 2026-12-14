@@ -224,6 +224,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// All slots are already allocated; the scheduler need not grow them.
+    pub(crate) fn fixed_kv_budget(&self) -> Result<u64> {
+        Ok(self.owners.commitment()?.kv_budget_bytes)
+    }
+
     pub(crate) fn for_set(
         set: &VerifiedSet,
         capacity: usize,
