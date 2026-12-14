@@ -45,6 +45,7 @@ struct Member<'a> {
 
 mod inspection;
 pub(super) use inspection::inspect;
+pub(crate) use inspection::VerifiedSet;
 
 impl<'a> Member<'a> {
     fn new(
