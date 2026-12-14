@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, path::Path};
 
 #[derive(Deserialize)]
-struct Recipe {
-    ids: Vec<u32>,
-    next_id: u32,
-    splits: Vec<usize>,
+pub(in crate::inference::models::qwen4exp) struct Recipe {
+    pub(in crate::inference::models::qwen4exp) ids: Vec<u32>,
+    pub(in crate::inference::models::qwen4exp) next_id: u32,
+    pub(in crate::inference::models::qwen4exp) splits: Vec<usize>,
 }
 
 type Tensors<'a> = HashMap<String, TensorView<'a>>;
@@ -40,7 +40,10 @@ fn checked(root: &Path, review: &Value, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn positions(media: &Tensors<'_>, recipe: &Recipe) -> (Vec<Token>, Vec<Token>) {
+pub(in crate::inference::models::qwen4exp) fn positions(
+    media: &Tensors<'_>,
+    recipe: &Recipe,
+) -> (Vec<Token>, Vec<Token>) {
     let n = recipe.ids.len();
     let ids = get(media, "ids", Dtype::I64, &[1, n]);
     let pos = get(media, "positions", Dtype::I64, &[3, 1, n]);
@@ -67,14 +70,19 @@ fn positions(media: &Tensors<'_>, recipe: &Recipe) -> (Vec<Token>, Vec<Token>) {
     (target, draft)
 }
 
-struct Capture<'a> {
+pub(in crate::inference::models::qwen4exp) struct Capture<'a> {
     at: usize,
     planes: Vec<(Component, &'a [u8])>,
     lookback: [u32; 2],
 }
 
 impl<'a> Capture<'a> {
-    fn new(data: &'a Tensors<'_>, dtype: Dtype, at: usize, n: usize) -> Self {
+    pub(in crate::inference::models::qwen4exp) fn new(
+        data: &'a Tensors<'_>,
+        dtype: Dtype,
+        at: usize,
+        n: usize,
+    ) -> Self {
         let state = |name: &str, kind, shape: &[usize]| {
             get(data, &format!("cache.{at}.{name}"), kind, shape)
         };
@@ -127,7 +135,7 @@ impl<'a> Capture<'a> {
         }
     }
 
-    fn span(&self, request: Request) -> &'a [u8] {
+    pub(in crate::inference::models::qwen4exp) fn span(&self, request: Request) -> &'a [u8] {
         let (_, bytes) = self
             .planes
             .iter()

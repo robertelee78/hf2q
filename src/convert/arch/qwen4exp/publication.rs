@@ -259,7 +259,7 @@ fn verify_catalog(members: &[super::layout::Member<'_>], file: &GgufFile) -> Res
     Ok(())
 }
 
-fn open_set(bundle: &ResolvedSplitBundle) -> Result<(GgufFile, Option<GgufFile>)> {
+fn open_set(bundle: &ResolvedSplitBundle) -> Result<VerifiedSet> {
     let manifest = bundle.manifest();
     let profile = match manifest.profile.as_str() {
         name if name == Profile::B1.name() => Profile::B1,
@@ -371,12 +371,58 @@ fn open_set(bundle: &ResolvedSplitBundle) -> Result<(GgufFile, Option<GgufFile>)
     } else {
         None
     };
-    Ok((text, vision))
+    let mut identity = [0; 32];
+    hex::decode_to_slice(&manifest.text.identity_sha256, &mut identity)?;
+    Ok(VerifiedSet {
+        text,
+        projector: vision,
+        identity,
+        digests: stream
+            .tensors
+            .into_iter()
+            .map(StoredTensor::into_digest)
+            .collect(),
+    })
 }
 
 fn resolve(path: &Path) -> Result<ResolvedSplitBundle> {
     resolve_split_bundle(path)?
         .context("expected a Qwen4 descriptor or portable manifest, not a loose shard")
+}
+
+/// The checked descriptor snapshot is shared by the target and its consumers.
+/// Only the complete text set identifies it; never hash or reopen a loose shard.
+pub(crate) struct VerifiedSet {
+    text: GgufFile,
+    projector: Option<GgufFile>,
+    identity: [u8; 32],
+    digests: std::collections::HashMap<String, String>,
+}
+
+impl VerifiedSet {
+    pub fn open(path: &Path) -> Result<Self> {
+        ensure!(
+            crate::debug::INVESTIGATION_ENV.unsafe_experiments_acked,
+            "experimental Qwen4 loading requires HF2Q_UNSAFE_EXPERIMENTS=1"
+        );
+        open_set(&resolve(path)?)
+    }
+
+    pub fn tensor_sha256(&self, name: &str) -> Option<&str> {
+        self.digests.get(name).map(String::as_str)
+    }
+
+    pub fn text(&self) -> &GgufFile {
+        &self.text
+    }
+
+    pub fn projector(&self) -> Option<&GgufFile> {
+        self.projector.as_ref()
+    }
+
+    pub fn identity(&self) -> [u8; 32] {
+        self.identity
+    }
 }
 
 #[cfg(test)]
@@ -386,14 +432,17 @@ pub(crate) fn open_paired(path: &Path) -> Result<(GgufFile, GgufFile)> {
         bundle.projector_path().is_some(),
         "Qwen4 text-only publication has no paired projector"
     );
-    let (text, vision) = open_set(&bundle)?;
-    Ok((text, vision.context("missing Qwen4 paired projector")?))
+    let set = open_set(&bundle)?;
+    Ok((
+        set.text,
+        set.projector.context("missing Qwen4 paired projector")?,
+    ))
 }
 
 pub(super) fn inspect(path: &Path) -> Result<String> {
     let bundle = resolve(path)?;
-    let (text, vision) = open_set(&bundle)?;
+    let set = open_set(&bundle)?;
     let manifest = bundle.manifest();
     Ok(format!("Experimental Qwen4 {}: verified {} text members, {} text/MTP tensors, {} projector tensors\nText-set SHA-256: {}\nVerified complete local membership and stored bytes; no runtime admission.",
-        manifest.profile, text.shard_count(), text.tensor_count(), vision.as_ref().map_or(0, GgufFile::tensor_count), manifest.text.identity_sha256))
+        manifest.profile, set.text().shard_count(), set.text().tensor_count(), set.projector().map_or(0, GgufFile::tensor_count), manifest.text.identity_sha256))
 }
