@@ -942,6 +942,9 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                 tracing::info!("Detected architecture '{arch}' → routing to native path");
                 return deepseek4_cli::cmd_generate(args, gguf_peek);
             }
+            if arch == crate::arch::entries::inkling2_loop::ENTRY.arch {
+                anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("generation"));
+            }
             if arch != "gemma4" {
                 anyhow::bail!(
                     "unsupported GGUF general.architecture={arch:?}; `hf2q generate` supports \
@@ -5550,6 +5553,9 @@ pub fn cmd_serve(
             .metadata_string("general.architecture")
             .ok_or_else(|| anyhow::anyhow!("Embedding GGUF missing general.architecture"))?
             .to_string();
+        if arch_str == crate::arch::entries::inkling2_loop::ENTRY.arch {
+            anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("embeddings"));
+        }
 
         // Vocab + tokenizer are shared across the BERT family — both
         // archs serialize their WPM vocab the same way per the peer's

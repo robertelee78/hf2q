@@ -258,6 +258,9 @@ on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog 
 on that directory or a text GGUF. For a GGUF, add `--mmproj "$PROJECTOR"` to
 check its vision catalog too. These commands check structure only: no download,
 weight conversion, output artifact, payload verification or serving admission.
+For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop`
+with the local HF directory to check the main, vision and bundled draft
+headers together. `info` also accepts its metadata-only catalog GGUF.
 
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`

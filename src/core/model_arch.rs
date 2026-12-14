@@ -13,6 +13,11 @@ pub struct UnsupportedModelArch {
 }
 
 pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, UnsupportedModelArch> {
+    if crate::arch::entries::inkling2_loop::identifies(config) {
+        return Err(UnsupportedModelArch {
+            observed: crate::arch::entries::inkling2_loop::refusal("weight conversion or calibration"),
+        });
+    }
     let model_type = config.get("model_type").and_then(|value| value.as_str());
     let architectures: Vec<&str> = config
         .get("architectures")

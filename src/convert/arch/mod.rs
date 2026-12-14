@@ -21,6 +21,7 @@ pub mod deepseek41;
 pub mod gemma4;
 pub mod gemma4_mmproj;
 pub mod gemma4_vision_mmproj;
+pub(crate) mod inkling2_loop;
 pub mod llama3;
 pub mod minimax_m2;
 pub mod nomic_bert;

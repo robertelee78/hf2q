@@ -241,7 +241,10 @@ const GLOBAL_REGISTRY: ArchRegistry = ArchRegistry {
         &super::entries::qwen35::ENTRY,
         &super::entries::qwen35moe::ENTRY,
     ],
-    catalogs: &[&super::entries::qwen4exp::ENTRY],
+    catalogs: &[
+        &super::entries::qwen4exp::ENTRY,
+        &super::entries::inkling2_loop::ENTRY,
+    ],
 };
 
 #[cfg(test)]
