@@ -104,10 +104,16 @@ impl Control<'_> {
             peak = peak.max(y.abs() as f64);
         }
         let (error, norm) = (error.sqrt(), norm.sqrt());
+        let actual: &[u8] = match (bf, fp) {
+            (Some(values), None) => bytemuck::cast_slice(values),
+            (None, Some(values)) => bytemuck::cast_slice(values),
+            _ => anyhow::bail!("unsupported expert site dtype"),
+        };
         eprintln!(
             "{}",
             json!({
                 "stage":"expert-site", "physical":self.p, "run":run, "site":name,
+                "sha256":hex::encode(Sha256::digest(actual)),
                 "elements":buffer.element_count(), "changed":changed, "first_index_actual_reference":first,
                 "error_l2":error, "reference_l2":norm, "max_abs":delta, "reference_peak":peak,
                 "arithmetic":CONTROL, "relative_l2_limit":0.006, "relative_peak_limit":0.003
@@ -243,7 +249,10 @@ impl Control<'_> {
 #[ignore = "requires immutable HF2Q_INKLING_SOURCE and sealed ADR070_TAPE; reserved Apple host"]
 fn checkpoint_packed_route() -> Result<()> {
     let oracle = Command::new("python3")
-        .args(["-B", "scripts/adr070_expert_probe.py"])
+        .args([
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/adr070_expert_probe.py"),
+        ])
         .env("VECLIB_MAXIMUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1")
         .env("OPENBLAS_NUM_THREADS", "1")
