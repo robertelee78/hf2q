@@ -9,7 +9,8 @@ use mlx_native::ops::deepseek41_hc::{
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::deepseek41_served_hc::{
     dispatch_served_hc_decode_input, dispatch_served_hc_dot, dispatch_served_hc_ffn_split,
-    dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_sinkhorn,
+    dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_one,
+    dispatch_served_hc_split_sinkhorn,
 };
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
 
@@ -134,29 +135,49 @@ impl Encode<'_, '_> {
             vec![self.rows, LANES, LANES],
             "HC comb",
         )?;
-        self.session
-            .barrier_between(&[&mixes, scale, base], &[next, &post, &comb]);
-        let dispatch = if decode && sub == "ffn" {
-            dispatch_served_hc_ffn_split
-        } else if self.served.is_some() {
-            dispatch_served_hc_split_sinkhorn
-        } else if matches!(self.shape, DeepSeek41Shape::Dspark) {
-            dispatch_hc_dspark_split_sinkhorn
+        // The next projection uses the previous pre-mix, not the new split.
+        // The first dependent expansion tracks post and comb. Trace blits do not.
+        let overlap = decode && self.rows == 1;
+        #[cfg(test)]
+        let overlap = overlap && !trace::capturing();
+        if overlap {
+            dispatch_served_hc_split_one(
+                self.session,
+                self.registry,
+                self.device,
+                &mixes,
+                scale,
+                base,
+                next,
+                &post,
+                &comb,
+                sub == "ffn",
+            )?;
         } else {
-            dispatch_hc_split_sinkhorn
-        };
-        dispatch(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            &mixes,
-            scale,
-            base,
-            next,
-            &post,
-            &comb,
-            self.rows as u32,
-        )?;
+            self.session
+                .barrier_between(&[&mixes, scale, base], &[next, &post, &comb]);
+            let dispatch = if decode && sub == "ffn" {
+                dispatch_served_hc_ffn_split
+            } else if self.served.is_some() {
+                dispatch_served_hc_split_sinkhorn
+            } else if matches!(self.shape, DeepSeek41Shape::Dspark) {
+                dispatch_hc_dspark_split_sinkhorn
+            } else {
+                dispatch_hc_split_sinkhorn
+            };
+            dispatch(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &mixes,
+                scale,
+                base,
+                next,
+                &post,
+                &comb,
+                self.rows as u32,
+            )?;
+        }
 
         #[cfg(test)]
         {
