@@ -148,6 +148,9 @@ fn inspect(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("GGUF is missing required `general.architecture`"))?
         .to_owned();
+    if architecture == crate::arch::entries::inkling2_loop::ENTRY.arch {
+        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+    }
     if !matches!(
         architecture.as_str(),
         "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"

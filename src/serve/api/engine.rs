@@ -2585,6 +2585,9 @@ impl LoadedModel {
 
         match arch {
             "deepseek41" => anyhow::bail!(crate::serve::deepseek_encoding::V41_REFUSAL),
+            family if family == crate::arch::entries::inkling2_loop::ENTRY.arch => {
+                anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"))
+            }
             supported if crate::inference::gguf_contract::runtime_contract(supported).is_some() => {
                 Ok(())
             }
