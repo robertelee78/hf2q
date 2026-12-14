@@ -95,7 +95,7 @@ impl Cursor {
         i64::from(self.next_rope) - i64::from(self.next_absolute)
     }
 
-    pub(super) fn push(&mut self, token: Token, packed: bool) -> Result<()> {
+    pub(in crate::inference::models::qwen4exp) fn push(&mut self, token: Token, packed: bool) -> Result<()> {
         ensure!(
             token.id < 248320
                 && token.absolute < 1_048_576
