@@ -34,3 +34,5 @@ fn inkling_native_inventory() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+pub mod vision;
