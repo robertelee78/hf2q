@@ -1,7 +1,7 @@
 """Decision examples only: deliberately constructed, never model measurements."""
 import unittest
 
-from adr069_gates import check_prefix, load, numerical
+from adr069_gates import check_prefix, compare_panel, load, numerical
 from family_comparison import timing
 
 
@@ -10,7 +10,7 @@ COUNT = PLAN['comparison']['blocks']
 
 
 def arm(duration=100, ttft=1, gap=0.1):
-    return {'makespan_s': duration, 'slots': [
+    return {'passed': True, 'q5': 'CalibrationPass', 'thermal': 'nominal', 'makespan_s': duration, 'slots': [
         {'ttft_p95_s': ttft if i == 3 else 0.5, 'sse_gap_max_s': gap, 'sse_gaps': int(gap is not None)}
         for i in range(4)]}
 
@@ -52,6 +52,29 @@ class Gates(unittest.TestCase):
             block['B']['slots'][2]['sse_gap_max_s'] = 0.103
         self.assertEqual(timing(campaign(), slower, 4, COUNT)['problems'],
                          ['paired regression: sse_gap_max_s'])
+
+    def test_frozen_design_and_eligibility(self):
+        with self.assertRaisesRegex(ValueError, 'invalid design'):
+            timing(campaign()[:5], campaign()[:5], 4, 5)
+        for field, value in [('passed', False), ('q5', 'NoCalibration'), ('thermal', 'serious')]:
+            baseline = campaign()
+            baseline[0]['B'][field] = value
+            with self.assertRaisesRegex(ValueError, 'ineligible'):
+                timing(baseline, campaign(), 4, COUNT)
+
+    def test_real_panel_drift_not_tiny_absolute_kl(self):
+        control = dict(rows=4096, top1_changes=40, mean_kl=0.002, max_kl=0.04, panel_sha256='a'*64)
+        candidate = dict(control, top1_changes=80, mean_kl=0.004, max_kl=0.08,
+                         relative_l2=0.01, relative_peak=0.02)
+        self.assertEqual(compare_panel(control, candidate, 'Q8_0'), [])
+        self.assertCountEqual(compare_panel(dict(control, mean_kl=0.001, top1_changes=0), candidate, 'Q8_0'),
+                              ['mean_kl', 'top1_fraction'])
+        self.assertEqual(compare_panel(control, dict(candidate, max_kl=0.26), 'Q4_K_M'), ['max_kl'])
+        with self.assertRaisesRegex(ValueError, 'mismatched'):
+            compare_panel(control, dict(candidate, panel_sha256='b'*64), 'Q8_0')
+        for change in [dict(rows=4095), dict(max_kl=0.26), dict(mean_kl=float('nan'))]:
+            with self.assertRaisesRegex(ValueError, 'unqualified'):
+                compare_panel(dict(control, **change), dict(candidate, **change), 'Q8_0')
 
     def test_missing_slot_pair_or_bad_measurement(self):
         for clients, blocks in ((1, campaign()), (4, campaign()[:-1]), (4, campaign(worst=(float('nan'),)))):

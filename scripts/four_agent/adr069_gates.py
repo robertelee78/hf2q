@@ -46,6 +46,29 @@ def numerical(row, limits):
     return violations
 
 
+def panel_limits(control, mode, policy):
+    """Control is the paired reference drift, never a candidate observation."""
+    panel = policy['real_panel']
+    if numerical(control, panel['caps']) or control['rows'] < panel['min_rows']:
+        raise ValueError('unqualified reference panel')
+    limits = policy['limits'][mode].copy()
+    for metric, maximum in panel['caps'].items():
+        value = (control['top1_changes'] / control['rows'] if metric == 'top1_fraction'
+                 else control[metric])
+        limits[metric] = min(maximum, value * panel['factor'][mode])
+    if mode == 'same_mode':
+        limits['top1_fraction'] = 0
+    return limits
+
+
+def compare_panel(control, candidate, mode):
+    """Both observations must come from the very same externally sealed row set."""
+    if (control['rows'] != candidate['rows'] or not control['panel_sha256']
+            or control['panel_sha256'] != candidate['panel_sha256']):
+        raise ValueError('mismatched panel')
+    return numerical(candidate, panel_limits(control, mode, load()['numerical']))
+
+
 def check_prefix(cached, lcp, prompt, treatment, slack):
     if not all(type(x) is int for x in (cached, lcp, prompt)) or not 0 <= cached <= lcp <= prompt:
         raise ValueError('invalid per-turn prefix evidence')

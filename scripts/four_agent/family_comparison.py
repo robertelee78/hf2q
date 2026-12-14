@@ -18,6 +18,8 @@ def positive(value):
 
 
 def worst(run, clients):
+    if run['passed'] is not True or run['q5'] != 'CalibrationPass' or run['thermal'] not in ('nominal', 'fair'):
+        raise ValueError('ineligible run')
     if len(run['slots']) != clients:
         raise ValueError('incomplete cohort')
     gaps, ttft = [], []
@@ -47,7 +49,7 @@ def timing(aa, ab, clients, count, *, upper_limit=1.0):
     Return all effect estimates. Raise on missing/invalid evidence, even if a
     different metric might have passed. A timing pass alone cannot admit a route.
     """
-    if clients not in (1, 4) or count < 5:
+    if type(clients) is not int or clients not in (1, 4) or count != 6:
         raise ValueError('invalid design')
     noise, effect = paired(aa, count), paired(ab, count)
     baseline = [worst(b[a], clients) for b in aa for a in ('A', 'B')]
