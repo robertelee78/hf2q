@@ -16,7 +16,7 @@ use mlx_native::ops::deepseek41_candidates::{
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
     dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_served_index_gather,
-    DeepSeek41IndexerParams,
+    dispatch_deepseek41_served_index_radix, DeepSeek41IndexerParams,
     DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
     DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
@@ -182,27 +182,59 @@ impl Encode<'_, '_> {
                 return Ok(());
             }
         }
-        let bank_width = deepseek41_indexer_topk_scratch_elements(1, 1, width)?;
+        // Radix selection uses no merge banks. Spend those words on a
+        // second score tile only if every original tile used bulk arithmetic.
+        // In particular, absorbing a 1..=6 row tail changes head reduction order.
+        let grouped = self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && step.candidates.is_none()
+            && self.rows >= 512
+            && !(1..128).contains(&(self.rows % 256))
+            && self.device.name() == "Apple M5 Ultra";
+        let capacity = if grouped { 512 } else { capacity };
         let scores = alloc(
             self.device,
             DType::F32,
             vec![1, capacity, width],
             "V4.1 index scores",
         )?;
-        let banks = alloc(
-            self.device,
-            DType::I32,
-            vec![1, capacity, bank_width],
-            "V4.1 top-k merge banks",
-        )?;
+        let banks = if grouped {
+            None
+        } else {
+            let width = deepseek41_indexer_topk_scratch_elements(1, 1, width)?;
+            Some(alloc(
+                self.device,
+                DType::I32,
+                vec![1, capacity, width],
+                "V4.1 top-k merge banks",
+            )?)
+        };
         for first in (0..self.rows).step_by(capacity) {
             let rows = capacity.min(self.rows - first);
             let params = params(first, rows);
             let q = tile(query, first, [1, rows, HEADS, DIM])?;
             let weights = tile(weights, first, [1, rows, HEADS])?;
             let scores = tile(&scores, 0, [1, rows, width])?;
-            let banks = tile(&banks, 0, [1, rows, bank_width])?;
             let ids = tile(step.top_k, first, [1, rows, TOP_K])?;
+            let Some(banks) = &banks else {
+                self.session
+                    .barrier_between(&[&q, keys, &weights], &[&scores, &ids]);
+                dispatch_deepseek41_served_index_radix(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &q,
+                    keys,
+                    &weights,
+                    &scores,
+                    &ids,
+                    TOP_K,
+                    0,
+                    &params,
+                )?;
+                continue;
+            };
+            let banks = tile(banks, 0, [1, rows, banks.shape()[2]])?;
             self.session
                 .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
             let score = if self.served.is_some() {

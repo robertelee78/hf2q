@@ -157,7 +157,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// attention changes leave Gemma witness operations and shaders unchanged.
 /// Re-reviewed 0.29.5 -> 0.29.8: ordered math, Inkling and Flash-1017
 /// scheduling leave the Gemma witness operations and selection shaders unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.8";
+/// Re-reviewed 0.29.8 -> 0.29.9: live barrier reuse, affine registration
+/// and Flash-1017 changes leave Gemma witness ops and selection shaders unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.9";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
