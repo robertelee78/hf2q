@@ -77,8 +77,9 @@ impl<'a> Encode<'a, '_> {
         lanes: &mut [Lane<'_>],
         phases: &'a [Option<Rotary>; MAX_SLOTS],
     ) -> Result<MlxBuffer> {
-        let (qr, q) = self.project_query(layer, x)?;
-        let kv = self.project_window(layer, x)?;
+        let mut input = linear::ProjectionInput::new(x);
+        let (qr, q) = self.project_query(layer, &mut input)?;
+        let kv = self.project_window(layer, &mut input)?;
         let heads = alloc(
             self.device,
             DType::F32,

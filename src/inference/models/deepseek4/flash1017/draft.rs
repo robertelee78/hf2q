@@ -447,10 +447,11 @@ impl Encode<'_, '_> {
     }
 
     fn capture_window(&mut self, layer: usize, main: &MlxBuffer, ring: &MlxBuffer) -> Result<()> {
+        let mut input = linear::ProjectionInput::new(main);
         #[cfg(test)]
-        let kv = trace::main_kv(layer, || self.window(layer, main, &self.rotary.base))?;
+        let kv = trace::main_kv(layer, || self.window(layer, &mut input, &self.rotary.base))?;
         #[cfg(not(test))]
-        let kv = self.window(layer, main, &self.rotary.base)?;
+        let kv = self.window(layer, &mut input, &self.rotary.base)?;
         let keep = self.rows.min(WINDOW);
         let skip = self.rows - keep;
         let tail = kv.slice_view((skip * DIM * 2) as u64, keep * DIM);
@@ -539,8 +540,7 @@ impl Encode<'_, '_> {
         phases: &MlxBuffer,
         committed: usize,
     ) -> Result<MlxBuffer> {
-        let (_, q) = self.query(layer, x, phases)?;
-        let block = self.window(layer, x, phases)?;
+        let (_, q, block) = self.query_window(layer, x, phases)?;
         let sinks = self
             .weights
             .f32_state(&format!("blk.{layer}.attn_sinks.weight"))?;
