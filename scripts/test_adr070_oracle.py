@@ -106,6 +106,12 @@ class Numeric(unittest.TestCase):
         scales = np.array([56, 0, 1, 126], dtype='u1')
         wire = quant.wire40(packed, scales)
         self.assertEqual(wire.tobytes(), scales.tobytes() + bytes.fromhex('8091a2b3c4d5e6f7') * 4)
+        other = np.full_like(packed, 0xBA)
+        rows = np.array([[packed, other], [other, packed]]).reshape(2, -1)
+        factors = np.array([[scales, scales[::-1]], [scales[::-1], scales]]).reshape(2, -1)
+        first = wire.tobytes()
+        second = scales[::-1].tobytes() + bytes.fromhex('aabb') * 16
+        self.assertEqual(quant.wire40(rows, factors).tobytes(), first + second + second + first)
         x = quant.decode(packed, scales, amax=5., denominator=1536.)
         self.assertEqual(x[2].view('I'), 0x3b555555)
         self.assertEqual(x[8].view('I'), 0x80000000)
