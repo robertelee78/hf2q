@@ -8,10 +8,10 @@ use serde::Deserialize;
 
 use super::{DownloadError, ShardIntegrity};
 
-pub(super) const REPOSITORY: &str = "Qwen/Qwen4-35B-A3B";
-pub(super) const REVISION: &str = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
+pub(crate) const REPOSITORY: &str = "Qwen/Qwen4-35B-A3B";
+pub(crate) const REVISION: &str = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
 const LICENSE: &str = "apache-2.0";
-const LOCK: &str = include_str!("../../../docs/research/adr069-hub-lock.json");
+pub(crate) const LOCK: &str = include_str!("../../../docs/research/adr069-hub-lock.json");
 const WEIGHT_BYTES: u64 = 113_646_722_552;
 const SHARDS: usize = 33;
 

@@ -7,3 +7,4 @@
 
 pub mod qwen35;
 pub mod qwen35moe;
+pub(crate) mod qwen4exp;
