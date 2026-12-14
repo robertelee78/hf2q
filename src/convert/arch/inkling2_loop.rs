@@ -23,7 +23,7 @@ mod publication;
 pub(crate) mod schema;
 mod stream;
 mod tokenizer;
-pub(crate) use publication::convert;
+pub(crate) use publication::{convert, VerifiedSet};
 
 use catalog::{catalog, Catalog, Component, Group};
 

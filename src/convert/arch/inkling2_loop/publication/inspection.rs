@@ -1,7 +1,49 @@
-//! Check an untrusted local generation against its own declared bytes. This is
-//! not authentication against H: only `convert` has both pinned source files.
+//! Inspection verifies the local declaration. Inference additionally authenticates
+//! every header and tensor against the independent C2 audit, not the declaration.
 use super::*;
 use std::os::unix::fs::FileExt;
+
+mod pins;
+
+pub(crate) struct VerifiedSet {
+    pub text: GgufFile,
+    pub projector: GgufFile,
+    pub draft: GgufFile,
+    pub identity: String,
+    bundle: ResolvedSplitBundle,
+}
+
+impl VerifiedSet {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        ensure!(
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+            "experimental Inkling requires HF2Q_UNSAFE_EXPERIMENTS=1"
+        );
+        let bundle = existing(path)?;
+        let ([projector, draft, text], _, _) = verify(&bundle, true)?;
+        let set = Self {
+            identity: bundle.manifest().text.identity_sha256.clone(),
+            text,
+            projector,
+            draft,
+            bundle,
+        };
+        set.validate()?;
+        Ok(set)
+    }
+
+    pub(crate) fn projector_path(&self) -> &Path {
+        self.bundle.projector_path().expect("verified projector")
+    }
+
+    /// Repeat after placement, before exposing any tensors to execution.
+    pub(crate) fn validate(&self) -> Result<()> {
+        for record in self.bundle.manifest().files() {
+            self.bundle.member(&record.name)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(serde::Deserialize)]
 struct Directory {
@@ -10,6 +52,13 @@ struct Directory {
 
 pub(crate) fn inspect(path: &Path) -> Result<String> {
     let bundle = existing(path)?;
+    let (_, count, bytes) = verify(&bundle, false)?;
+    let manifest = bundle.manifest();
+    Ok(format!("Family: Inkling 2 Mini (inkling2_loop)\nProfile: {INKLING_PROFILE}\nGeneration: {}\nText identity: {}\nVerified local receipt: {count} GGUF tensors, {bytes} bytes including vision and bundled MTP\nNo HF source authentication or runtime admission. {COMPATIBILITY}", manifest.generation, manifest.text.identity_sha256))
+}
+
+fn verify(bundle: &ResolvedSplitBundle, authenticate: bool) -> Result<([GgufFile; 3], usize, u64)> {
+    let mut members = Vec::with_capacity(3);
     let manifest = bundle.manifest();
     let data = bundle
         .member(INKLING_RECEIPT)?
@@ -66,6 +115,9 @@ pub(crate) fn inspect(path: &Path) -> Result<String> {
                 "wrong Inkling encoding or companion binding"
             );
         }
+        if authenticate {
+            pins::check(&retained.file, &gguf, component, entries)?;
+        }
         let mut whole = Sha256::new();
         let mut offset = 0u64;
         let mut read = |mut size: u64, mut tensor: Option<&mut Sha256>| -> Result<()> {
@@ -110,7 +162,9 @@ pub(crate) fn inspect(path: &Path) -> Result<String> {
         );
         retained.validate()?;
         bytes += record.bytes;
+        members.push(gguf);
     }
     ensure!(remaining.is_empty(), "extra tensor receipt entries");
-    Ok(format!("Family: Inkling 2 Mini (inkling2_loop)\nProfile: {INKLING_PROFILE}\nGeneration: {}\nText identity: {}\nVerified local receipt: {} GGUF tensors, {bytes} bytes including vision and bundled MTP\nNo HF source authentication or runtime admission. {COMPATIBILITY}", manifest.generation, manifest.text.identity_sha256, tensors.len()))
+    let files = members.try_into().map_err(|_| anyhow::anyhow!("incomplete Inkling set"))?;
+    Ok((files, tensors.len(), bytes))
 }
