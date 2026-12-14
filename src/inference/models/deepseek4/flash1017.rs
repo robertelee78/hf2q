@@ -67,6 +67,7 @@ pub(crate) struct PromptScratch<'a> {
     pub(crate) next: &'a [u32],
     primed: bool,
     rows: usize,
+    embedding: Option<EmbeddingArena>,
     pool: MlxBufferPool,
 }
 
@@ -356,6 +357,9 @@ impl Flash1017 {
             Intent::Prompt { remaining },
             self.max_rows,
         )?;
+        if scratch.rows != tokens.len() || step != Step::Encode || !images.is_empty() {
+            scratch.embedding = None;
+        }
         let capture = step == Step::Replay && remaining == 0 && images.is_empty();
         self.cache.prepare_cut(
             self.ctx.device(),
@@ -479,7 +483,20 @@ impl Flash1017 {
         let mut prefix = None;
         let encoded = (|| {
             graph.prepare_phases(&rotary, start)?;
-            let state = graph.embed_target(tokens, image.as_ref())?;
+            // A full text chunk overwrites every ID, gathered row and residual.
+            // The residual spans all layers, so never lend it to layer scratch.
+            // Reuse only after the prior submission settled, at identical width.
+            let state = if step == Step::Encode && images.is_empty() {
+                let arena = graph.embed_into(tokens, scratch.embedding.take())?;
+                let state = arena
+                    .state
+                    .slice_view(0, arena.state.element_count())
+                    .with_shape(arena.state.shape().to_vec())?;
+                scratch.embedding = Some(arena);
+                state
+            } else {
+                graph.embed_target(tokens, image.as_ref())?
+            };
             let selected = match prefetch {
                 Gather::Reading(job) => job.wait()?,
                 Gather::Ready(rows) => rows,
@@ -553,25 +570,35 @@ impl<'a> Encode<'a, '_> {
     }
 
     fn embed(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        Ok(self.embed_into(tokens, None)?.state)
+    }
+
+    fn embed_into(
+        &mut self,
+        tokens: &[u32],
+        previous: Option<EmbeddingArena>,
+    ) -> Result<EmbeddingArena> {
         let embedding = self.weights.raw_matrix_ref("token_embd.weight")?;
         let hidden = self.shape.hidden_dim();
-        let mut ids = alloc(self.device, DType::U32, vec![self.rows], "token IDs")?;
-        ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
-        let arena = EmbeddingArena {
-            ids,
-            gathered: alloc(
-                self.device,
-                DType::F32,
-                vec![self.rows, 1, hidden],
-                "gathered embeddings",
-            )?,
-            state: alloc(
-                self.device,
-                DType::F32,
-                vec![self.rows, 4, hidden],
-                "HC embeddings",
-            )?,
+        let mut arena = match previous {
+            Some(arena) => arena,
+            None => EmbeddingArena {
+                ids: alloc(self.device, DType::U32, vec![self.rows], "token IDs")?,
+                gathered: alloc(
+                    self.device,
+                    DType::F32,
+                    vec![self.rows, 1, hidden],
+                    "gathered embeddings",
+                )?,
+                state: alloc(
+                    self.device,
+                    DType::F32,
+                    vec![self.rows, 4, hidden],
+                    "HC embeddings",
+                )?,
+            },
         };
+        arena.ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
         Deepseek4Model::encode_embedding_hyper_state(
             self.session,
             self.registry,
@@ -585,7 +612,7 @@ impl<'a> Encode<'a, '_> {
             hidden,
             4,
         )?;
-        Ok(arena.state)
+        Ok(arena)
     }
 
     #[allow(clippy::too_many_arguments)]

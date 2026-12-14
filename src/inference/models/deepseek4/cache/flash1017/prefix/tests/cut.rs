@@ -103,6 +103,27 @@ fn served_encoder_cut() -> Result<()> {
             model.prompt_chunk(chunk, &[], left, Some(&draft), scratch)
         })
     };
+    // Distinct text at equal widths, then shrink and grow again for replay.
+    // The cache, target and next draft must match independent submissions.
+    let mut repeated = |reuse: bool| -> Result<[u8; 32]> {
+        session.reset()?;
+        let model = &mut session.model;
+        let mut scratch = PromptScratch::default();
+        let mut left = 1921;
+        for (width, id) in [(512, 3476), (512, 477), (384, 734), (512, 5801)] {
+            if !reuse {
+                scratch = PromptScratch::default();
+            }
+            left -= width;
+            let _ = model.prompt_chunk(&vec![id; width], &[], left, Some(&draft), &mut scratch)?;
+        }
+        let last = model
+            .prompt_chunk(&[128822], &[], 0, Some(&draft), &mut scratch)?
+            .context("missing final logits")?;
+        digest(model, &draft, last)
+    };
+    assert_eq!(repeated(false)?, repeated(true)?);
+
     // Different pool parities, ring wrap, all header cuts, and the minimum
     // replay. The extra one in each request is the fresh final ID.
     for (cut, distance, rows) in [(511, 2, 513), (512, 1, 128), (639, 3, 384), (509, 2, 1408)] {
