@@ -4,6 +4,8 @@
 mod plan;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod protocol;
 
 use super::api::engine::EngineMode;
 use super::multi_model::{EngineConfig, LoadedPool};
@@ -241,6 +243,15 @@ fn validate(path: &Path, config: &EngineConfig) -> Result<ple::Placement> {
 }
 
 fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Report> {
+    let (report, _, _, _) = reserve(path, config, pool)?;
+    Ok(report)
+}
+
+fn reserve(
+    path: &Path,
+    config: &EngineConfig,
+    pool: Option<u64>,
+) -> Result<(Report, Reservation, Arc<VerifiedSet>, MlxDevice)> {
     let placement = validate(path, config)?;
     let set = Arc::new(VerifiedSet::open(path)?);
     let projector = set
@@ -283,10 +294,7 @@ fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Rep
         candidate.reserve(resident_memory::process(), path, pool, || {
             ple::Capacity::read(Some(&device))
         })?;
-    // No worker or command exists before E3. The loading thread is the sole
-    // reservation owner and releases it without a worker teardown or a retry.
-    drop(reservation);
-    Ok(report)
+    Ok((report, reservation, set, device))
 }
 
 pub(super) fn withhold(path: &Path, config: &EngineConfig, pool: Option<u64>) -> anyhow::Error {

@@ -7,6 +7,7 @@ Failures retain the received prefix. Only a final complete record indicates
 that all semantic checks passed. print-schema emits just the schema.
 """
 import argparse
+import copy
 import http.client
 import json
 import re
@@ -167,9 +168,15 @@ def functions(answer, finish):
 
 
 def coding(api):
-    nonce = uuid.uuid4().hex
+    nonce = api.args.nonce or uuid.uuid4().hex
+    tools = TOOLS
+    if api.args.line_contract:
+        tools = copy.deepcopy(TOOLS)
+        code = tools[1]["function"]["parameters"]["properties"]["code"]
+        code["description"] = "One complete source line, including its terminating LF."
+        code["pattern"] = r"^[^\r\n]+\n$"
     messages = [message(f"Review {nonce}. Use read_file twice in parallel for src/rule.py and tests/test_rule.py. Do not edit yet.")]
-    answer, finish, _ = api.ask(messages, stream=True, tools=TOOLS, tool_choice="required", parallel_tool_calls=True, reasoning_effort="off")
+    answer, finish, _ = api.ask(messages, stream=True, tools=tools, tool_choice="required", parallel_tool_calls=True, reasoning_effort="off")
     reads = functions(answer, finish)
     check(sorted(reads, key=lambda p: p[1]["path"]) == [("read_file", {"path": path}) for path in ("src/rule.py", "tests/test_rule.py")], reads)
     messages.append(answer)
@@ -178,14 +185,32 @@ def coding(api):
     for call, (_, args) in reversed(list(zip(answer["tool_calls"], reads))):
         messages.append({"role": "tool", "tool_call_id": call["id"], "content": data[args["path"]]})
     messages.append(message(f"Fix line 2 with replace_line. Use ticket string '42' and exact code (JSON escaped here) {json.dumps(CODE)} including indentation and final newline."))
-    answer, finish, usage = api.ask(messages, tools=TOOLS, tool_choice={"type": "function", "function": {"name": "replace_line"}}, parallel_tool_calls=False, reasoning_effort="off")
+    answer, finish, usage = api.ask(messages, tools=tools, tool_choice={"type": "function", "function": {"name": "replace_line"}}, parallel_tool_calls=False, reasoning_effort="off")
     check(usage["prompt_tokens_details"]["cached_tokens"] > 0, usage)
     check(functions(answer, finish) == [("replace_line", {"line": 2, "code": CODE, "ticket": "42"})], answer)
     messages.extend([answer, {"role": "tool", "tool_call_id": answer["tool_calls"][0]["id"], "content": "Patch applied. Reply only PATCHED; no further tool calls."}])
-    final, finish, usage = api.ask(messages, stream=True, tools=TOOLS, tool_choice="auto", reasoning_effort="off")
+    final, finish, usage = api.ask(messages, stream=True, tools=tools, tool_choice="auto", reasoning_effort="off")
     check(finish == "stop" and final["content"].strip() == "PATCHED" and usage["prompt_tokens_details"]["cached_tokens"] > 0, final)
     auto, finish, _ = api.ask([message("Use read_file exactly once to read src/main.rs. Do not answer in text.")], tools=TOOLS, tool_choice="auto", reasoning_effort="off")
     check(functions(auto, finish) == [("read_file", {"path": "src/main.rs"})], auto)
+
+
+def paired_stop(api):
+    # A model can interpret /END/ as formatting. Distinguish a missing
+    # delimiter from a leaked one, and require a real positive match.
+    marker = "/END/"
+    literal = "BEFORE/END/AFTER"
+    for prompt in ("Output exactly " + literal,
+                   "Copy this single line verbatim, including both forward slashes. No Markdown:\n" + literal):
+        messages = [message(prompt)]
+        full, finish, _ = api.ask(messages, stream=True, reasoning_effort="off")
+        check(finish == "stop", full)
+        prefix, found, _ = full["content"].partition(marker)
+        answer, finish, _ = api.ask(messages, stream=True, reasoning_effort="off", stop=marker)
+        api.emit("stop_comparison", marker=marker, generated=bool(found), prefix=prefix,
+                 literal_match=full["content"].strip() == literal, delivered=answer.get("content"))
+        check(finish == "stop" and answer.get("content") == prefix, answer)
+    check(full["content"].strip() == literal and prefix.strip() == "BEFORE", full)
 
 
 def run(api, mode):
@@ -197,8 +222,7 @@ def run(api, mode):
         coding(api)
         answer, finish, usage = api.ask([message("Compute 24 * 37 carefully. Give only the number.")], stream=True, reasoning_effort="low", thinking_token_budget=256)
         check(finish == "stop" and answer["content"].strip() == "888" and usage["completion_tokens_details"]["reasoning_tokens"] > 0, answer)
-        answer, finish, _ = api.ask([message("Output exactly BEFORE/END/AFTER")], stream=True, reasoning_effort="off", stop="/END/")
-        check(finish == "stop" and answer["content"].strip() == "BEFORE", answer)
+        paired_stop(api)
         answer, finish, usage = api.ask(prompt, reasoning_effort="off", grammar='root ::= "abcdef"+', max_tokens=1)
         check(finish == "length" and usage["completion_tokens"] == 1, answer)
         api.ask([message("Count upward from zero through 5000.")], stream=True, cancel=True, reasoning_effort="off")
@@ -224,6 +248,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--model", default="Qwen/Qwen4-35B-A3B")
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--nonce", help="Replay the review identifier from an earlier request")
+    parser.add_argument("--line-contract", action="store_true",
+                        help="Declare a single LF-terminated line in the replace_line schema. The expected code is unchanged.")
     parser.add_argument("--mode", choices=("ordinary", "gcd", "schema", "locked", "print-schema"), default="ordinary")
     args = parser.parse_args()
     if args.mode == "print-schema":

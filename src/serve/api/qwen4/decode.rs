@@ -253,6 +253,12 @@ impl<'a> Decode<'a> {
                 let mut runtime = self.call.take().context("unexpected call close")?;
                 ensure!(runtime.accept_eog(), "incomplete Qwen4 function");
                 let tools = self.req.tools.as_ref().context("missing tool definition")?;
+                #[cfg(test)]
+                if std::env::var_os("HF2Q_QWEN4_TRANSCRIPTS").is_some() {
+                    eprintln!("sampled_tool={}", serde_json::to_string(&serde_json::json!({
+                        "tokens": self.generated, "body": std::str::from_utf8(&self.body)?
+                    }))?);
+                }
                 let function = tools.parse(&self.body)?;
                 self.body.clear();
                 // The name is available early, but never publish callable
