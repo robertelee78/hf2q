@@ -127,6 +127,11 @@ pub enum Command {
     /// Preview how a local GGUF would be served without loading tensor data
     Info(InfoArgs),
 
+    /// Experimental loopback-only Inkling text control. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1. Not a qualified serving profile.
+    #[command(name = "inkling-control", hide = true)]
+    InklingControl(InklingControlArgs),
+
     /// Run the pinned Qwen3.8 source-teacher evidence canary.
     ///
     /// This command is intentionally hidden while the official 27B Apple
@@ -201,6 +206,40 @@ pub enum Command {
     /// surface is a belt-and-suspenders option for operators who feed
     /// hf2q's bundled `tokenizer.json` files to other tools.
     Tokenizer(TokenizerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct InklingControlArgs {
+    /// Verified source-preserved .hf2q.json descriptor.
+    #[arg(long)]
+    pub model: PathBuf,
+    /// Pinned local Inkling-2-Mini tokenizer assets.
+    #[arg(long)]
+    pub source: PathBuf,
+    #[arg(long, default_value_t = 8081, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: u16,
+    #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=131072))]
+    pub context: u32,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub slots: u8,
+    /// JSON sampling defaults, read again on SIGHUP.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+    /// New private JSONL file containing raw prompt and generated token IDs.
+    #[arg(long)]
+    pub trace: Option<PathBuf>,
+    /// New per-slice JSONL timing and ownership log.
+    #[arg(long)]
+    pub schedule: Option<PathBuf>,
+    /// Dedicated private directory for authenticated, unencrypted snapshots.
+    #[arg(long, requires_all = ["archive_key_file", "archive_bytes"])]
+    pub archive: Option<PathBuf>,
+    /// A separate regular file containing exactly 32 random bytes.
+    #[arg(long, requires = "archive")]
+    pub archive_key_file: Option<PathBuf>,
+    /// Disk quota including pending writes.
+    #[arg(long, requires = "archive", value_parser = clap::value_parser!(u64).range(1..))]
+    pub archive_bytes: Option<u64>,
 }
 
 #[derive(clap::Args, Debug)]

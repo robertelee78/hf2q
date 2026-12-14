@@ -25,7 +25,8 @@ impl Slot {
         }
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
-        if let Some(shape) = batch.attention_scratch_shape() {
+        let scratch_shape = batch.attention_scratch_shape();
+        if let Some(shape) = scratch_shape {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
             }
@@ -70,7 +71,9 @@ impl Slot {
             &self.values,
             &row.key,
             &row.value,
-            row.scratch.as_ref(),
+            // A rewind can select unsplit attention after a long prefix.
+            // Keep the allocation for reuse, but bind it only for split work.
+            scratch_shape.and(row.scratch.as_ref()),
             &row.gated,
         )?;
         e.commit_and_wait()?;

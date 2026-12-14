@@ -224,6 +224,15 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn checkpoint_bytes(&self) -> u64 {
+        self.target_per_lane.checkpoint
+    }
+
+    /// All slots are already allocated; the scheduler need not grow them.
+    pub(crate) fn fixed_kv_budget(&self) -> Result<u64> {
+        Ok(self.owners.commitment()?.kv_budget_bytes)
+    }
+
     pub(crate) fn for_set(
         set: &VerifiedSet,
         capacity: usize,

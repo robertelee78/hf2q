@@ -392,6 +392,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 }
             })
         }
+        Command::InklingControl(args) => serve::api::inkling::native::run(&args).map_err(AppError::Input),
         Command::SourceTeacher(args) => cmd_source_teacher(args),
         Command::SourceTeacherReference(args) => cmd_source_teacher_reference(args),
         Command::SourceTeacherAcceptanceVerify(args) => cmd_source_teacher_acceptance_verify(args),

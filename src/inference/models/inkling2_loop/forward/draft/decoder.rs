@@ -49,10 +49,75 @@ impl History {
 type Angles = [(f32, f32); DIM / 2];
 
 pub(super) fn angles(position: usize) -> Angles {
-    static FREQ: std::sync::LazyLock<[f32; DIM / 2]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|i| 1e6_f32.powf(-(i as f32) / (DIM / 2) as f32))
-    });
-    std::array::from_fn(|i| rotary_sin_cos(position as f32 * FREQ[i]))
+    // B2 CPU: (1e6 ** (-torch.arange(64).float() / 64)).view(torch.int32).
+    // Scalar powf differs by one ULP in four lanes before position scaling.
+    const FREQ_BITS: [u32; DIM / 2] = [
+        0x3f80_0000,
+        0x3f4e_4bac,
+        0x3f26_3de0,
+        0x3f05_f6ee,
+        0x3ed7_e89b,
+        0x3ead_fcff,
+        0x3e8c_3504,
+        0x3e61_f836,
+        0x3e36_1887,
+        0x3e12_bd91,
+        0x3dec_7fd5,
+        0x3dbe_94c6,
+        0x3d99_940e,
+        0x3d77_8512,
+        0x3d47_763f,
+        0x3d20_bc1d,
+        0x3d01_86e2,
+        0x3cd0_c1a8,
+        0x3ca8_398b,
+        0x3c87_9008,
+        0x3c5a_7bf1,
+        0x3c30_1052,
+        0x3c0d_e12d,
+        0x3be4_aa46,
+        0x3bb8_449c,
+        0x3b94_7dae,
+        0x3b6f_520d,
+        0x3b40_dac5,
+        0x3b1b_690c,
+        0x3afa_78f1,
+        0x3ac9_d75c,
+        0x3aa2_a6f6,
+        0x3a83_126f,
+        0x3a53_3f27,
+        0x3a2a_3b44,
+        0x3a09_2e02,
+        0x39dd_1726,
+        0x39b2_29fb,
+        0x398f_9272,
+        0x3967_6491,
+        0x393a_7753,
+        0x3916_4323,
+        0x38f2_2ce3,
+        0x38c3_27b5,
+        0x389d_43a4,
+        0x387d_75d5,
+        0x384c_3fbd,
+        0x3824_97ab,
+        0x3804_a2b3,
+        0x37d5_c442,
+        0x37ac_431d,
+        0x378a_d0ed,
+        0x375f_ba4f,
+        0x3734_4a0e,
+        0x3711_48e2,
+        0x36ea_2731,
+        0x36bc_b0c0,
+        0x3698_0e02,
+        0x3675_1070,
+        0x3645_7bab,
+        0x361f_23e4,
+        0x3600_3dec,
+        0x35ce_af79,
+        0x35a6_8e4c,
+    ];
+    std::array::from_fn(|i| rotary_sin_cos(position as f32 * f32::from_bits(FREQ_BITS[i])))
 }
 
 fn rotate(row: &mut [f32], angles: &Angles) {
@@ -122,6 +187,14 @@ fn attention(
     let scale = (DIM as f64).sqrt().recip() as f32;
     let mut output = vec![0.; BLOCK * QUERY];
     let mut scores = vec![0.; position.min(cache.rows) + BLOCK];
+    // For [8, 128] @ [128, n], B2's arm64 CPU matmul splits the dot
+    // only for complete eight-column tiles when n <= 24. The tail and
+    // wider matrices accumulate in increasing channel order.
+    let paired = if scores.len() <= 24 {
+        scores.len() / 8 * 8
+    } else {
+        0
+    };
     // Unmasked inside the block. One complete F32 softmax, never a per-tile
     // or context-only softmax. No materialized repetitions of GQA heads.
     for (index, (query, out)) in q
@@ -130,7 +203,22 @@ fn attention(
         .enumerate()
     {
         let h = index % (QUERY / DIM);
-        for (score, key) in scores.iter_mut().zip(heads(keys, h)) {
+        let mut key_heads = heads(keys, h);
+        for (score, key) in scores[..paired].iter_mut().zip(&mut key_heads) {
+            // Merge the odd channels into the running even sum every 64
+            // channels. Only the odd accumulator resets at that boundary.
+            let mut even = 0.;
+            for start in [0, DIM / 2] {
+                let mut odd = 0.;
+                for i in (start..start + DIM / 2).step_by(2) {
+                    even = query[i].mul_add(key[i].to_f32(), even);
+                    odd = query[i + 1].mul_add(key[i + 1].to_f32(), odd);
+                }
+                even += odd;
+            }
+            *score = even * scale;
+        }
+        for (score, key) in scores[paired..].iter_mut().zip(key_heads) {
             *score = query
                 .iter()
                 .zip(key)

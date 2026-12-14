@@ -130,41 +130,45 @@ impl<'a> Bundled<'a> {
     ) -> Result<([Vec<f32>; 4], Option<Vec<f32>>)> {
         let history = &mut self.history;
         let feature = &mut self.feature;
-        self.target.transaction(token, |target| {
-            let taps = target
-                .evaluate(token as usize, trace, true)?
-                .context("missing DSpark target states")?;
-            let (taps, logits) = if emit {
-                let row = target.head(taps, trace)?;
-                (row.captures, Some(row.logits))
-            } else {
-                (taps, None)
-            };
-            let model = target
-                .bank
-                .draft
-                .as_ref()
-                .context("missing bundled model")?;
-            let position = target.cursor;
-            let angles = decoder::angles(position);
-            let mut pending = Vec::with_capacity(3);
-            for (i, (layer, cache)) in model.layers.iter().zip(history).enumerate() {
-                let mixed = model.mix(&taps, i, &layer.dflare);
-                let pair = layer.project(&target.ops, &mixed, &angles)?;
-                pending.push((cache.destinations(position)?, pair));
-            }
-            let next = model.mix(&taps, 3, &model.markov.dflare);
-            ensure!(
-                next.iter().all(|v| v.is_finite()),
-                "nonfinite Markov feature"
-            );
-            for ((key, value), (k, v)) in pending {
-                key.copy_from_slice(&k);
-                value.copy_from_slice(&v);
-            }
-            *feature = next;
-            Ok((taps, logits))
-        })
+        self.target.begin_row(token, true)?;
+        let slice = self
+            .target
+            .run(trace, usize::MAX, None, |target, taps, trace| {
+                let (taps, logits) = if emit {
+                    let row = target.head(taps, trace)?;
+                    (row.captures, Some(row.logits))
+                } else {
+                    (taps, None)
+                };
+                let model = target
+                    .bank
+                    .draft
+                    .as_ref()
+                    .context("missing bundled model")?;
+                let position = target.cursor;
+                let angles = decoder::angles(position);
+                let mut pending = Vec::with_capacity(3);
+                for (i, (layer, cache)) in model.layers.iter().zip(history).enumerate() {
+                    let mixed = model.mix(&taps, i, &layer.dflare);
+                    let pair = layer.project(&target.ops, &mixed, &angles)?;
+                    pending.push((cache.destinations(position)?, pair));
+                }
+                let next = model.mix(&taps, 3, &model.markov.dflare);
+                ensure!(
+                    next.iter().all(|v| v.is_finite()),
+                    "nonfinite Markov feature"
+                );
+                for ((key, value), (k, v)) in pending {
+                    key.copy_from_slice(&k);
+                    value.copy_from_slice(&v);
+                }
+                *feature = next;
+                Ok((taps, logits))
+            })?;
+        match slice.result {
+            Poll::Ready(Some(row)) => Ok(row),
+            _ => unreachable!("unbounded DSpark capture must finish"),
+        }
     }
 
     /// The anchor is a target token at the *next* position; never include it

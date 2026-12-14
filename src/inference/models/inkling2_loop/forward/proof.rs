@@ -151,17 +151,19 @@ fn isolated(
     )?;
     let mut o = Ops::new(worker, WIDTH)?;
     let bank = (p == 11).then(|| rows("bank")).transpose()?;
-    visit(
+    let mut blocks = rows("blocks")?;
+    let attention = attend(
         &mut o,
         w,
         v,
         &mut slot,
         3,
         input("live")?,
-        &mut rows("blocks")?,
+        &mut blocks,
         bank.as_deref(),
         trace,
     )?;
+    finish(&mut o, w, &mut slot, 3, attention, &blocks, trace)?;
     Ok(())
 }
 
