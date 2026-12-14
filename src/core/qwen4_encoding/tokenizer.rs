@@ -15,10 +15,10 @@ pub(super) const VISION_START: u32 = 248053;
 pub(super) const VISION_END: u32 = 248054;
 pub(super) const IMAGE: u32 = 248056;
 pub(super) const VIDEO: u32 = 248057;
-pub(super) const CALL: u32 = 248058;
-pub(super) const END_CALL: u32 = 248059;
+pub(crate) const CALL: u32 = 248058;
+pub(crate) const END_CALL: u32 = 248059;
 pub(super) const THINK: u32 = 248068;
-pub(super) const END_THINK: u32 = 248069;
+pub(crate) const END_THINK: u32 = 248069;
 
 pub(crate) const TOKENIZER_FILES: [(&str, &str); 3] = [
     ("tiktoken.model", "tokenizer.qwen4.tiktoken_model"),
