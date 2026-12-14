@@ -434,6 +434,20 @@ pub struct ConvertCliArgs {
     #[arg(conflicts_with = "repo")]
     pub hf_dir: Option<PathBuf>,
 
+    /// Check a local HF directory against an exact experimental catalog.
+    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Headers only; writes no files.
+    #[arg(
+        long,
+        value_name = "GGUF_ARCH",
+        requires = "hf_dir",
+        conflicts_with_all = [
+            "repo", "revision", "source_repo", "source_revision", "source_ref", "quant",
+            "output", "no_clobber", "imatrix", "imatrix_corpus", "imatrix_out",
+            "imatrix_n_ctx", "mmproj", "text_only", "mmproj_output"
+        ]
+    )]
+    pub experimental_catalog: Option<String>,
+
     /// Compatibility spelling for a Hugging Face model reference. Downloads
     /// use hf2q's in-process `hf-hub` client and standard Hub cache/token
     /// discovery; no Python or external Hub CLI is required.
@@ -846,6 +860,18 @@ pub struct InfoArgs {
         add = clap_complete::ArgValueCompleter::new(complete::decoder_model_paths)
     )]
     pub model: PathBuf,
+
+    /// Validate a local HF directory or GGUF against an exact experimental
+    /// catalog instead of previewing serving. Requires HF2Q_UNSAFE_EXPERIMENTS=1.
+    #[arg(
+        long,
+        value_name = "GGUF_ARCH",
+        conflicts_with_all = [
+            "ctx", "scheduler", "max_slots", "kv_cache_budget", "kv_persist_path",
+            "kv_persist_budget", "slot_spill_budget"
+        ]
+    )]
+    pub experimental_catalog: Option<String>,
 
     /// Exact multimodal projector GGUF that the matching serve invocation
     /// would use. No sibling-file discovery is performed.

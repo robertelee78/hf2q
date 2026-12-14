@@ -76,7 +76,7 @@ struct HubMetadataResponse {
 }
 
 mod gguf_probe;
-mod qwen4;
+pub(crate) mod qwen4;
 mod resolution;
 pub(crate) mod gguf_set;
 mod catalog_wire;

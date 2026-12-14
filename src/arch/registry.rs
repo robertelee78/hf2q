@@ -12,6 +12,7 @@
 //! populated-stub is still a stub — no placeholder entries.
 
 use std::fmt;
+use std::path::Path;
 
 use super::catalog::{CatalogExpansion, TensorCatalog};
 
@@ -121,17 +122,59 @@ impl fmt::Display for ArchError {
 
 impl std::error::Error for ArchError {}
 
+/// A complete, experimental header inspector, not a smoke/quality or
+/// auto-quant registration. Only explicit catalog requests can invoke it.
+#[derive(Debug)]
+pub(crate) struct CatalogEntry {
+    pub arch: &'static str,
+    pub hf_architecture: &'static str,
+    pub model_type: &'static str,
+    pub inspect: fn(&Path, Option<&Path>) -> anyhow::Result<String>,
+}
+
 /// The arch registry. `const`-constructed at compile time; lookups are
 /// `O(N)` over a tiny slice — cheaper than hashing for N ≤ 16.
 #[derive(Debug)]
 pub struct ArchRegistry {
     entries: &'static [&'static ArchEntry],
+    catalogs: &'static [&'static CatalogEntry],
 }
 
 impl ArchRegistry {
     /// Return the process-global registry.
     pub fn global() -> &'static ArchRegistry {
         &GLOBAL_REGISTRY
+    }
+
+    pub(crate) fn catalog(&self, arch: &str) -> Option<&'static CatalogEntry> {
+        self.catalogs.iter().copied().find(|e| e.arch == arch)
+    }
+
+    pub(crate) fn catalog_by_hf(
+        &self,
+        architecture: &str,
+        model_type: &str,
+    ) -> Option<&'static CatalogEntry> {
+        self.catalogs
+            .iter()
+            .copied()
+            .find(|e| e.hf_architecture == architecture && e.model_type == model_type)
+    }
+
+    pub(crate) fn inspect_catalog(
+        &self,
+        arch: &str,
+        path: &Path,
+        projector: Option<&Path>,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+            "--experimental-catalog requires HF2Q_UNSAFE_EXPERIMENTS=1"
+        );
+        let entry = self
+            .catalog(arch)
+            .ok_or_else(|| anyhow::anyhow!("unknown experimental catalog {arch:?}"))?;
+        (entry.inspect)(path, projector)
     }
 
     /// Lookup by GGUF arch string. Returns a uniform structured error
@@ -192,13 +235,13 @@ pub fn lookup_auto_override(hf_architecture: &str) -> Option<String> {
         .and_then(|e| e.auto_override.map(|s| s.to_string()))
 }
 
-/// Process-global singleton. Exactly two entries — Gemma4, Ministral,
-/// DeepSeek-V3 each register in their own ADR.
+/// Catalog-only entries must not enter smoke, auto-quant or serving dispatch.
 const GLOBAL_REGISTRY: ArchRegistry = ArchRegistry {
     entries: &[
         &super::entries::qwen35::ENTRY,
         &super::entries::qwen35moe::ENTRY,
     ],
+    catalogs: &[&super::entries::qwen4exp::ENTRY],
 };
 
 #[cfg(test)]

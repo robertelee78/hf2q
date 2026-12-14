@@ -252,6 +252,13 @@ hf2q never guesses a sibling projector. The command does not load tensor
 payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
+For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
+`HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
+on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
+on that directory or a text GGUF. For a GGUF, add `--mmproj "$PROJECTOR"` to
+check its vision catalog too. These commands check structure only: no download,
+weight conversion, output artifact, payload verification or serving admission.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
 and accepts 1-8 on every family. `--kv-cache-budget` is different: it is one shared

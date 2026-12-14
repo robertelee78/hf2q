@@ -365,6 +365,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
         }),
         Command::GgufPatch(args) => cmd_gguf_patch(args),
         Command::Info(args) => {
+            if let Some(arch) = &args.experimental_catalog {
+                return cmd_catalog(arch, &args.model, args.mmproj.as_deref());
+            }
             let report_rejection = matches!(log_format, cli::LogFormat::Text);
             let operator_config = match load_operator_config(state_root.as_deref()) {
                 Ok(config) => config,
@@ -440,11 +443,32 @@ fn run(cli: Cli) -> Result<(), AppError> {
         // exit-3 is the documented signal.
         Command::Cache(args) => serve::cmd_cache(args).map_err(AppError::Input),
         Command::Convert(args) => {
+            if let Some(arch) = &args.experimental_catalog {
+                let source = args.hf_dir.as_deref().filter(|p| p.is_dir()).ok_or_else(|| {
+                    AppError::Input(anyhow::anyhow!(
+                        "convert --experimental-catalog requires a local HF directory"
+                    ))
+                })?;
+                return cmd_catalog(arch, source, None);
+            }
             let operator_config = load_operator_config(state_root.as_deref())?;
             cmd_convert(args, operator_config.as_ref())
         }
         Command::Tokenizer(args) => cmd_tokenizer(args),
     }
+}
+
+fn cmd_catalog(
+    arch: &str,
+    path: &std::path::Path,
+    projector: Option<&std::path::Path>,
+) -> Result<(), AppError> {
+    let report = arch::ArchRegistry::global()
+        .inspect_catalog(arch, path, projector)
+        .map_err(AppError::Input)?;
+    println!("{report}");
+    println!("Catalog only: no payload verification, conversion or runtime admission.");
+    Ok(())
 }
 
 fn cmd_fetch_hub_gguf(args: cli::FetchHubGgufArgs) -> Result<(), AppError> {
