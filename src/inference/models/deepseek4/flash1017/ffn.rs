@@ -123,13 +123,14 @@ impl Encode<'_, '_> {
         let lossless_target = moe.served
             && matches!(self.shape, DeepSeek41Shape::Main)
             && matches!(self.weights, GraphWeights::Target(_));
+        let mut operand = linear::ProjectionInput::new(input);
         if lossless_target && self.rows <= 6 && self.floor.is_none() && text_mask.is_none() {
-            return self.served_experts(input, &routes, &prefix, true);
+            return self.served_experts(&mut operand, &routes, &prefix, true);
         }
         let routed = if lossless_target
             || (moe.served && matches!(self.shape, DeepSeek41Shape::Dspark) && self.rows <= 16)
         {
-            self.served_experts(input, &routes, &prefix, false)?
+            self.served_experts(&mut operand, &routes, &prefix, false)?
         } else {
             let gate = self.routed_linear(
                 input,
@@ -181,13 +182,17 @@ impl Encode<'_, '_> {
         #[cfg(test)]
         trace::hold(&format!("{prefix}.expert_result"), &routed)?;
 
-        let gate = self.linear(
-            input,
-            &format!("{prefix}.ffn_gate_shexp.weight"),
-            false,
-            true,
-        )?;
-        let up = self.linear(input, &format!("{prefix}.ffn_up_shexp.weight"), false, true)?;
+        let mut shared = |op: &str| {
+            self.linear_with_input(
+                &mut operand,
+                &format!("{prefix}.ffn_{op}_shexp.weight"),
+                false,
+                true,
+                alloc,
+            )
+        };
+        let gate = shared("gate")?;
+        let up = shared("up")?;
         let activated = moe.activate(self.session, self.registry, &gate, &up, None)?;
         let shared = self.linear(
             &activated,

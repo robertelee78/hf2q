@@ -8,7 +8,7 @@ use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
 impl Encode<'_, '_> {
     pub(super) fn served_experts(
         &mut self,
-        input: &MlxBuffer,
+        operand: &mut linear::ProjectionInput<'_>,
         routes: &Routes,
         prefix: &str,
         decode: bool,
@@ -53,13 +53,7 @@ impl Encode<'_, '_> {
             };
             // Keep F32 for routing; all seven experts consume the same
             // BF16-rounded input, including a single target token.
-            let compact;
-            let input = if matches!(weights, SharedWeights::Packed(_)) {
-                compact = self.bf16(input)?;
-                &compact
-            } else {
-                input
-            };
+            let input = operand.view(self, matches!(weights, SharedWeights::Packed(_)))?;
             let activated = alloc(
                 self.device,
                 input.dtype(),
@@ -105,13 +99,8 @@ impl Encode<'_, '_> {
         }
         // The router uses the widened hidden state. Pack it once for all
         // selected experts; down consumes the weighted result in place.
-        let packed;
-        let input = if served_expert_input_dtype(self.rows) == DType::BF16 {
-            packed = self.bf16(input)?;
-            &packed
-        } else {
-            input
-        };
+        let compact = served_expert_input_dtype(self.rows) == DType::BF16;
+        let input = operand.view(self, compact)?;
         let activated = alloc(
             self.device,
             input.dtype(),
