@@ -448,11 +448,13 @@ pub struct ConvertCliArgs {
     )]
     pub experimental_catalog: Option<String>,
 
-    /// Convert the pinned local Qwen4 checkpoint (qwen4exp), or the exact
-    /// ADR-069 proof fixture (qwen4exp-b2). Requires HF2Q_UNSAFE_EXPERIMENTS=1,
-    /// --quant bf16 and a new .hf2q.json output. Includes vision unless --text-only.
+    /// Convert a pinned local checkpoint to an immutable .hf2q.json bundle.
+    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
+    /// requires --quant bf16 and includes vision unless --text-only. Inkling
+    /// (inkling2_loop) requires --quant inkling2-source-preserved and always
+    /// includes vision and bundled MTP. Reuse requires full verification.
     #[arg(
-        long, value_parser = ["qwen4exp", "qwen4exp-b2"],
+        long, value_parser = ["qwen4exp", "qwen4exp-b2", "inkling2_loop"],
         requires_all = ["hf_dir", "quant", "output"],
         conflicts_with_all = [
             "experimental_catalog", "repo", "revision", "source_repo", "source_revision",
@@ -521,6 +523,7 @@ pub struct ConvertCliArgs {
     ///     `apex-compact`, `apex-i-compact`, `apex-mini`.
     ///   - DeepSeek-V4 agent profile: `deepseek4-agentic-q2` (Q2_K
     ///     expert gate/up, Q3_K expert down, Q8_0 context path).
+    ///   - Experimental Inkling bundle only: `inkling2-source-preserved`.
     ///
     /// Reserved / out-of-scope names (per ADR §P7 AC#1 + Decision §6).
     /// Each surfaces a typed `QuantSelectorError` variant with an
@@ -552,8 +555,8 @@ pub struct ConvertCliArgs {
     pub quant: Option<String>,
 
     /// Destination file or existing directory. DeepSeek-V4.1 text/default
-    /// and experimental Qwen4 conversion require .hf2q.json and publish an
-    /// immutable GGUF set; --mmproj and other families write one GGUF.
+    /// and experimental family conversions require .hf2q.json and publish
+    /// an immutable GGUF set; --mmproj and other families write one GGUF.
     /// Remote models default to the managed model directory. No implicit overwrites.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
@@ -875,8 +878,9 @@ pub struct InfoArgs {
     )]
     pub model: PathBuf,
 
-    /// Validate a local HF directory or GGUF against an exact experimental
-    /// catalog instead of previewing serving. Requires HF2Q_UNSAFE_EXPERIMENTS=1.
+    /// Validate a local HF directory, GGUF or .hf2q.json bundle against an
+    /// exact experimental catalog instead of previewing serving. Bundle
+    /// verification reads payloads. Requires HF2Q_UNSAFE_EXPERIMENTS=1.
     #[arg(
         long,
         value_name = "GGUF_ARCH",

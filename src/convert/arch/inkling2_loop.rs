@@ -1,7 +1,5 @@
-//! ADR-070 C1: emit and consume a GGUF v3 **metadata catalog**, not weights.
-//! It has no tensor payloads and no general.file_type. Source tensors, their
-//! storage dependencies and proposed destinations are explicit metadata; no
-//! native NVFP4 codec or serving graph is implied by their presence.
+//! ADR-070: header-only catalog inspection and explicit, source-preserving
+//! bundle conversion. Neither admits an inference graph.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -21,8 +19,11 @@ use crate::convert::source_reader::inkling2_loop::{
 use crate::core::bounded_file::StableRegularFile;
 
 pub(crate) mod catalog;
+mod publication;
 pub(crate) mod schema;
+mod stream;
 mod tokenizer;
+pub(crate) use publication::convert;
 
 use catalog::{catalog, Catalog, Component, Group};
 
@@ -197,6 +198,9 @@ fn load(path: &Path, expected: &Metadata) -> Result<()> {
 pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
     ensure!(projector.is_none(), "inkling2_loop: --mmproj is not admitted; H's vision catalog belongs to the indexed main shard");
     let source = path.is_dir();
+    if !source && crate::core::split_artifact::is_split_document_path(path) {
+        return publication::inspect(path);
+    }
     let tensors = if source {
         inkling_catalog(path)?
     } else {
@@ -226,7 +230,7 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
          Main: {main} ({text} text, {vision} vision); separate MTP: {mtp} BF16 (DSpark/Markov)\n\
          Visits: {} logical ({global} global), 24 physical, core [6,18) x3; MTP taps {TAPS:?}\n\
          Experts: {EXPERT_ENCODING}; MXFP8 declared [32,32], stored [1,32] (H only)\n\
-         Operations: catalog inspection only; weight conversion, quantization, generation, serving, embeddings, vision and drafting not admitted\n\
+         Operations: header inspection here; use convert --experimental-family inkling2_loop --quant inkling2-source-preserved for the full bundle. Generation, serving, embeddings, vision and drafting not admitted\n\
          Source-numeric activation authority unestablished; external DFlash2 candidate not admitted",
         visits.0.len()
     ))

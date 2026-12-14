@@ -26,7 +26,7 @@ pub(crate) fn identifies(config: &serde_json::Value) -> bool {
 
 pub(crate) fn refusal(operation: &str) -> String {
     format!(
-        "Inkling 2 Mini (inkling2_loop): {operation} is not admitted; only metadata inspection is available with HF2Q_UNSAFE_EXPERIMENTS=1 and --experimental-catalog inkling2_loop"
+        "Inkling 2 Mini (inkling2_loop): {operation} is not admitted on this route; HF2Q_UNSAFE_EXPERIMENTS=1 enables --experimental-catalog inkling2_loop or convert --experimental-family inkling2_loop --quant inkling2-source-preserved"
     )
 }
 

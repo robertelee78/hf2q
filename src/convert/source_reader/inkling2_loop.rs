@@ -1,6 +1,7 @@
-//! Header-only sibling of the streaming reader. The ordinary reader exposes
-//! dequantizable tensors, which is not a valid abstraction for these groups.
+//! Physical Inkling checkpoint, not the ordinary dequantizable tensor view.
+//! Catalog inspection stops at the headers; conversion authenticates both payloads.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -215,6 +216,11 @@ struct Descriptor<'a> {
     data_offsets: [u64; 2],
 }
 
+pub(crate) struct Shard {
+    pub file: StableRegularFile,
+    pub offsets: BTreeMap<String, u64>,
+}
+
 impl Member {
     pub(crate) fn file_bytes(&self) -> u64 {
         8 + self.header_bytes as u64 + self.tensor_bytes
@@ -224,7 +230,7 @@ impl Member {
         (self.name == MTP.name) == (tensor.component == Component::Mtp)
     }
 
-    fn read_header(&self, mut file: impl Read, catalog: &Catalog) -> Result<()> {
+    fn read_header(&self, mut file: impl Read, catalog: &Catalog) -> Result<BTreeMap<String, u64>> {
         let mut prefix = [0; 8];
         file.read_exact(&mut prefix)?;
         let len = u64::from_le_bytes(prefix);
@@ -275,8 +281,10 @@ impl Member {
         }
         extents.sort_unstable_by_key(|e| e.0);
         let mut cursor = 0;
+        let mut offsets = BTreeMap::new();
         for (start, end, name) in extents {
             ensure!(start == cursor, "overlap or hole at tensor {name}");
+            offsets.insert(name.to_owned(), 8 + len + start);
             cursor = end;
         }
         ensure!(
@@ -287,10 +295,11 @@ impl Member {
             self.name,
             &hex::encode(Sha256::digest(&bytes)),
             self.header_sha,
-        )
+        )?;
+        Ok(offsets)
     }
 
-    fn validate(&self, root: &Path, catalog: &Catalog) -> Result<()> {
+    fn open(&self, root: &Path, catalog: &Catalog) -> Result<Shard> {
         let member = StableRegularFile::open_exact(&root.join(self.name), self.file_bytes())?
             .with_context(|| {
                 format!(
@@ -299,14 +308,14 @@ impl Member {
                     self.file_bytes()
                 )
             })?;
-        self.read_header(member.try_clone()?, catalog)
+        let offsets = self.read_header(member.try_clone()?, catalog)
             .with_context(|| self.name)?;
         ensure!(
             member.is_stable()?,
             "{} changed while reading header",
             self.name
         );
-        Ok(())
+        Ok(Shard { file: member, offsets })
     }
 }
 
@@ -329,11 +338,15 @@ fn inventory(root: &Path) -> Result<Catalog> {
     Ok(catalog)
 }
 
-pub(crate) fn inkling_catalog(root: &Path) -> Result<Catalog> {
+pub(crate) fn open_checkpoint(root: &Path) -> Result<(Catalog, Shard, Shard)> {
     let catalog = inventory(root)?;
-    MAIN.validate(root, &catalog)?;
-    MTP.validate(root, &catalog)?;
-    Ok(catalog)
+    let main = MAIN.open(root, &catalog)?;
+    let mtp = MTP.open(root, &catalog)?;
+    Ok((catalog, main, mtp))
+}
+
+pub(crate) fn inkling_catalog(root: &Path) -> Result<Catalog> {
+    Ok(open_checkpoint(root)?.0)
 }
 
 #[cfg(test)]

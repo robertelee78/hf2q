@@ -262,6 +262,23 @@ For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop
 with the local HF directory to check the main, vision and bundled draft
 headers together. `info` also accepts its metadata-only catalog GGUF.
 
+To preserve the full pinned Inkling checkpoint, including vision and bundled MTP:
+
+```bash
+export HF2Q_UNSAFE_EXPERIMENTS=1
+hf2q convert "$SOURCE" --experimental-family inkling2_loop \
+  --quant inkling2-source-preserved -o inkling.hf2q.json
+hf2q info --model inkling.hf2q.json --experimental-catalog inkling2_loop
+```
+
+`--dry-run` reports the plan without writing or verifying payloads. Conversion
+checks the official weights, uses at most 4 MiB of tensor staging in addition
+to the catalog, tokenizer and I/O buffers, and publishes all three files together.
+Repeat the same command to verify and reuse a matching bundle; it never overwrites
+a stale one. `info` checks local member and tensor digests, not the HF source.
+The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
+This is not a generic peer export or an inference qualification.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
 and accepts 1-8 on every family. `--kv-cache-budget` is different: it is one shared
