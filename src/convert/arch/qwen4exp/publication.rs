@@ -341,10 +341,9 @@ fn open_set(bundle: &ResolvedSplitBundle) -> Result<VerifiedSet> {
     {
         ensure!(record.name == member.name, "wrong Qwen4 split member order");
         let retained = bundle.member(&record.name)?;
-        if matches!(member.outputs.as_slice(), [dest] if dest.tensor().name == super::layout::TABLE)
-        {
-            VerifiedSet::prepare_table_reads(&retained.file)?;
-        }
+        // This one-pass integrity scan precedes *every* placement. Caching
+        // even the non-table shards competes with the admitted working set.
+        VerifiedSet::prepare_table_reads(&retained.file)?;
         stream.verify(member, &retained.file, &record.sha256)?;
         retained.validate()?;
     }
@@ -404,17 +403,16 @@ pub(crate) struct VerifiedSet {
 }
 
 impl VerifiedSet {
-    /// Verification scans the entire dedicated PLE member *before* the
-    /// native reader opens its own description. Apply the same policy to
-    /// both: neither scan should populate a second table in the file cache.
-    /// Already resident pages may still be served and are charged by L1.
+    /// The verifier and native table reader open separate descriptions.
+    /// Neither scan should populate a second copy in the file cache.
+    /// Already resident table pages may still be served and are charged by L1.
     pub(crate) fn prepare_table_reads(file: &fs::File) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::AsRawFd;
             // SAFETY: the borrowed file owns a live descriptor for this call.
             if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-                return Err(std::io::Error::last_os_error()).context("Qwen4 PLE F_NOCACHE");
+                return Err(std::io::Error::last_os_error()).context("Qwen4 member F_NOCACHE");
             }
         }
         Ok(())

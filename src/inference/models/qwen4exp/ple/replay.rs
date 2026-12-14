@@ -415,16 +415,27 @@ fn compare_placements(
                 let arm = &mut observations[index % arms];
                 let placement = arm.charge.placement;
                 let ns = isolated(device, || trial(placement, phase, block, position))?;
-                let drained = observe(device)?;
+                // Metal's counter can drop a full table before macOS
+                // releases its pages. Observe reclamation outside the timed
+                // cell; never retry a load or reuse a stale admission.
+                let start = Instant::now();
+                let mut drained = observe(device)?;
+                let settled = |p: &Process| {
+                    p.metal_allocated_bytes <= baseline.metal_allocated_bytes + (16 << 20)
+                        && p.footprint_bytes <= baseline.footprint_bytes + (256 << 20)
+                        && p.resident_bytes <= baseline.resident_bytes + (256 << 20)
+                };
+                while !settled(&drained) && start.elapsed().as_secs() < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    drained = observe(device)?;
+                }
                 println!(
                     "{}",
                     json!({"stage":"teardown","placement":placement,"phase":phase,
-                    "block":block,"position":position,"process":drained})
+                    "block":block,"position":position,"reclaim_ns":start.elapsed().as_nanos(),
+                    "settled":settled(&drained),"process":drained})
                 );
-                ensure!(
-                    drained.metal_allocated_bytes <= baseline.metal_allocated_bytes + (16 << 20),
-                    "PLE Metal allocations exceed teardown allowance"
-                );
+                ensure!(settled(&drained), "PLE table still resident after teardown");
                 if phase == "AA" {
                     arm.calibration_ns[index / arms][block] = ns;
                 } else {
