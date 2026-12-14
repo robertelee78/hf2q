@@ -296,8 +296,12 @@ fn compare_placements(
             combined_ns: [0; PAIRS],
         });
     }
-    ensure!(!observations.is_empty(), "no admitted PLE placement");
     let baseline = observe(device)?;
+    let required = observations
+        .iter()
+        .map(|m| m.charge.unified_bytes)
+        .max()
+        .context("no admitted PLE placement")?;
     let arms = observations.len();
     let recheck = |placement| -> Result<()> {
         let live = Budget::observe(Some(device), reserve)?.cap(cap, cap);
@@ -425,17 +429,31 @@ fn compare_placements(
                         && p.footprint_bytes <= baseline.footprint_bytes + (256 << 20)
                         && p.resident_bytes <= baseline.resident_bytes + (256 << 20)
                 };
-                while !settled(&drained) && start.elapsed().as_secs() < 10 {
+                // Host VM availability can lag even proc_pid_rusage.
+                // Require headroom for the entire enrolled comparison,
+                // not just whichever arm happens to come next.
+                let mut available = Budget::observe(Some(device), reserve)?.unified;
+                let initial = available;
+                while (!settled(&drained) || available < required) && start.elapsed().as_secs() < 10
+                {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     drained = observe(device)?;
+                    if settled(&drained) {
+                        available = Budget::observe(Some(device), reserve)?.unified;
+                    }
                 }
                 println!(
                     "{}",
                     json!({"stage":"teardown","placement":placement,"phase":phase,
                     "block":block,"position":position,"reclaim_ns":start.elapsed().as_nanos(),
-                    "settled":settled(&drained),"process":drained})
+                    "initial_available":initial,"available":available,"required":required,
+                    "settled":settled(&drained) && available>=required,"process":drained})
                 );
                 ensure!(settled(&drained), "PLE table still resident after teardown");
+                ensure!(
+                    available >= required,
+                    "PLE host headroom not restored after teardown"
+                );
                 if phase == "AA" {
                     arm.calibration_ns[index / arms][block] = ns;
                 } else {
