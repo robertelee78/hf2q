@@ -206,8 +206,9 @@ pub(super) fn reserve(
     set: &VerifiedSet,
     capacity: usize,
     slots: usize,
+    bundled: bool,
 ) -> Result<Lease> {
-    let plan = Plan::for_set(set, capacity, slots, page_size()?, false)?;
+    let plan = Plan::for_set(set, capacity, slots, page_size()?, bundled)?;
     acquire(
         resident_memory::process(),
         path,
@@ -224,7 +225,6 @@ fn acquire(
     plan: Plan,
     mut sample: impl FnMut() -> Result<Sample>,
 ) -> Result<Lease> {
-    ensure!(!plan.bundled, "bundled MTP is planning-only at G2");
     let commitment = plan.owners.commitment()?;
     let ((before, limits), reservation) = ledger.admit(path, |other| -> Result<_> {
         // Resample after any teardown wait and on every competing reservation.

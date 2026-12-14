@@ -208,8 +208,8 @@ impl Lane {
     }
 }
 
-/// A resource plan is not a reservation. D1 must bind its actual allocations
-/// to the bundled envelope before using it; G2 issues only target leases.
+/// A resource plan is not a reservation. Both graphs acquire one cohort
+/// lease covering all selected weights, prepared views and lane owners.
 #[derive(Debug, Serialize)]
 pub(crate) struct Plan {
     pub(crate) capacity: usize,
@@ -369,14 +369,23 @@ impl Owners {
             times(BLOCK, p(48 * (4 * K + 2 * W) * 2)?)?,
         ])?;
         self.pending = sum(&[self.pending, times(count, pending)?])?;
-        // Shared target embedding/head. The BF16 folded correction and bias
-        // are additional roots, prepared from a 256-row F64 tile.
-        self.prepared = sum(&[self.prepared, p(2 * PADDED * RANK)?, p(2 * PADDED)?])?;
+        // C2 BF16 originals plus a conservative upper bound on all widened
+        // ordered matrix weights, even during placement. The recurrent and
+        // context slices have distinct page boundaries. No duplicate head.
+        self.prepared = sum(&[
+            self.prepared,
+            times(2, self.draft)?,
+            page,
+            p(2 * PADDED * RANK)?,
+            p(2 * PADDED)?,
+        ])?;
+        // F64 projection, bias and bounded accumulators for the shared fold.
         self.staging = sum(&[self.staging, p(8 * W * RANK)?, p(8 * RANK * (W + RANK))?])?;
-        // Block8 envelope: tiled attention (1024 keys), QKV/RoPE, FFN,
+        // One full softmax row, one transient F32 head tile, QKV/RoPE, FFN,
         // recurrence, plus full target, draft, correction and sampler logits.
         let work = sum(&[
-            times(2, p(4 * BLOCK * 24 * WINDOW)?)?,
+            p(4 * (capacity + BLOCK))?,
+            p(4 * super::super::draft::HEAD_TILE as u64 * W)?,
             times(32, p(4 * BLOCK * 4 * W)?)?,
             times(4, p(4 * BLOCK * PADDED)?)?,
         ])?;
