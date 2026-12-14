@@ -36,6 +36,9 @@ from adr069_vision import inputs, tower
 from four_agent import adr069_gates
 from four_agent.adr069_precision import diagnostic_norm
 
+FREEZE_MERGE = '54bd98ffe7ea819c2768dbd73764facb79f86fd2'
+FREEZE_SHA256 = 'ddd0e06c50505553c87cc12b0cb47d511f8211707f7c45222600f094d1bbf613'
+
 
 def utc():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -62,6 +65,7 @@ def reference_violations(policy, paired):
 
 @torch.no_grad()
 def reference(args):
+    require(tower.digest(adr069_gates.FREEZE) == FREEZE_SHA256, 'unreviewed ADR-069 comparison policy')
     policy = adr069_gates.load()['numerical']
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
@@ -80,7 +84,7 @@ def reference(args):
     write(root / 'inputs.json', dict(profile=profile, cases=cases))
     write(root / 'reference.json', dict(schema='hf2q.adr069.v2.vision', profile=profile,
           target=receipt['revision'], host=platform.platform(), torch=torch.__version__,
-          b3=tower.digest(adr069_gates.FREEZE), sources={k: sha(v) for k, v in data.items()},
+          b3=FREEZE_SHA256, b3_merge=FREEZE_MERGE, sources={k: sha(v) for k, v in data.items()},
           time=utc(), producer=producer(), files=inventory(root), reference_violations=rejected, **specs))
     if rejected:
         print(f'WITHHELD: {len(rejected)} reference limit violations; diagnostic comparisons only')
@@ -188,7 +192,8 @@ def check(args):
     root = args.output
     require(tower.digest(root / 'reference.json') == args.seal, 'unsealed reference')
     record = reader(root / 'reference.json')
-    require(record['schema'] == 'hf2q.adr069.v2.vision' and record['b3'] == tower.digest(adr069_gates.FREEZE),
+    require(record['schema'] == 'hf2q.adr069.v2.vision' and record.get('b3_merge') == FREEZE_MERGE
+            and record['b3'] == FREEZE_SHA256 == tower.digest(adr069_gates.FREEZE),
             'wrong V1 reference or B3 policy')
     require(record['producer'] == producer(), 'V1 reference or comparator changed')
     adr069_gates.load()
@@ -209,7 +214,7 @@ def check(args):
     candidate = root / 'candidate'
     result = dict(scope='processor' if processors else 'encoder sites only; not decoder or generation quality',
                   reference=args.seal, manifest=manifest_digest, binary=executable, profile=record['profile'],
-                  b3=record['b3'],
+                  b3=record['b3'], b3_merge=record['b3_merge'],
                   command=command, started=started, processors={}, graph={}, violations=[],
                   reference_violations=record['reference_violations'], qualified=False, stage='execution')
     try:
