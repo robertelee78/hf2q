@@ -115,6 +115,16 @@ fn invalid_ids_offsets_device_and_unadmitted_storage_are_refused() -> Result<()>
     let mut e = envelope();
     for placement in Placement::ALL {
         let cost = d.charge(placement, e)?;
+        if placement == Placement::SsdPrefetch {
+            assert_eq!(cost.cached_file_pages_bytes, e.budget.page);
+            assert_eq!(
+                cost.unified_bytes,
+                cost.staging_pages_bytes
+                    + cost.worker_stack_and_guard_bytes
+                    + cost.file_window_bytes
+                    + e.budget.page
+            );
+        }
         let exact = e.budget.cap(cost.unified_bytes, cost.metal_bytes);
         d.admit(placement, Envelope { budget: exact, ..e })?;
         let short = exact.cap(cost.unified_bytes - 1, cost.metal_bytes);
@@ -141,6 +151,22 @@ fn invalid_ids_offsets_device_and_unadmitted_storage_are_refused() -> Result<()>
 }
 
 #[test]
+fn cached_file_budget_counts_straddling_rows() -> Result<()> {
+    let mut d = tiny()?;
+    d.width = 128;
+    d.rows = 10_000_000;
+    let e = envelope();
+    let pages = e.tokens * HEADS * e.budget.page;
+    for (start, expected) in [(256, pages), (257, 2 * pages)] {
+        d.start = start;
+        let cost = d.charge(Placement::SsdPrefetch, e)?;
+        assert_eq!(cost.cached_file_pages_bytes, expected);
+        assert!(d.admit(Placement::SsdPrefetch, e).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn measured_selection_requires_complete_matched_cells() -> Result<()> {
     let d = tiny()?;
     let e = envelope();
@@ -153,20 +179,36 @@ fn measured_selection_requires_complete_matched_cells() -> Result<()> {
         samples.push(Measurement {
             charge: d.admit(p, e)?,
             workload: [1; 32],
-            combined_ns: vec![ns, ns, 1, ns, 999],
-            process_disk_read_bytes: vec![0; 5],
+            calibration_ns: [[ns; 6]; 2],
+            combined_ns: [ns; 6],
         });
     }
     assert!(Comparison::measured(&d, e, &samples[..2]).is_err());
     assert_eq!(
         Comparison::measured(&d, e, &samples)?.winner(),
-        Placement::Gpu
+        Some(Placement::Gpu)
     );
+    let stop = AtomicBool::new(false);
+    for trials in [[60; 6], [40, 70, 40, 70, 40, 70], [40, 50, 40, 50, 40, 50]] {
+        samples[2].combined_ns = trials;
+        let result = Comparison::measured(&d, e, &samples)?;
+        assert_eq!(result.winner(), None);
+        assert!(result.load(&d, e, [1; 32], None, &stop).is_err());
+    }
     samples[2].combined_ns.fill(40);
+    samples[0].calibration_ns[1].fill(72);
+    assert_eq!(Comparison::measured(&d, e, &samples)?.winner(), None);
+    samples[0].calibration_ns[1].fill(70);
+    let result = Comparison::measured(&d, e, &samples)?;
+    assert_eq!(result.winner(), Some(Placement::SsdPrefetch));
     assert_eq!(
-        Comparison::measured(&d, e, &samples)?.winner(),
-        Placement::SsdPrefetch
+        result.load(&d, e, [1; 32], None, &stop)?.charge(),
+        samples[2].charge
     );
+    assert!(result.load(&d, e, [2; 32], None, &stop).is_err());
+    samples[0].calibration_ns[0][3] = 0;
+    assert!(Comparison::measured(&d, e, &samples).is_err());
+    samples[0].calibration_ns[0][3] = 70;
     samples[1].workload[0] ^= 1;
     assert!(Comparison::measured(&d, e, &samples).is_err());
     Ok(())

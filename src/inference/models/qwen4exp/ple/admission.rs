@@ -89,6 +89,7 @@ pub struct Charge {
     pub pending_history_bytes: usize,
     pub worker_stack_and_guard_bytes: usize,
     pub file_window_bytes: usize,
+    pub cached_file_pages_bytes: usize,
     pub metal_bytes: usize,
     pub max_buffer_bytes: usize,
     pub unified_bytes: usize,
@@ -123,6 +124,7 @@ impl Descriptor {
         let mut metal_bytes = 0;
         let mut max_buffer_bytes = 0;
         let mut worker_stack_and_guard_bytes = 0;
+        let mut cached_file_pages_bytes = 0;
         // F_NOCACHE is applied to the dedicated, retained table member. Charge
         // the maximum single unaligned read in addition to its destination.
         let window = match placement {
@@ -154,6 +156,17 @@ impl Descriptor {
             }
             Placement::SsdPrefetch => {
                 worker_stack_and_guard_bytes = pages(STACK) + budget.page;
+                // F_NOCACHE cannot evict pages warmed by verification. Budget
+                // every possible page touched by one repeated window, even
+                // when process disk counters suggest a partial cache miss.
+                let offset = self.start as usize % budget.page;
+                let per_row = if offset % row == 0 && budget.page % row == 0 {
+                    budget.page
+                } else {
+                    pages(row + budget.page - 1)
+                };
+                cached_file_pages_bytes =
+                    (tokens * HEADS * per_row).min(pages(offset + self.rows * row));
                 row
             }
         };
@@ -161,6 +174,7 @@ impl Descriptor {
         let unified_bytes = resident_pages_bytes
             + staging_pages_bytes
             + worker_stack_and_guard_bytes
+            + cached_file_pages_bytes
             + file_window_bytes;
         Ok(Charge {
             model_set: self.identity,
@@ -175,6 +189,7 @@ impl Descriptor {
             pending_history_bytes,
             worker_stack_and_guard_bytes,
             file_window_bytes,
+            cached_file_pages_bytes,
             metal_bytes,
             max_buffer_bytes,
             unified_bytes,
@@ -191,14 +206,51 @@ impl Descriptor {
     }
 }
 
+pub(super) const PAIRS: usize = 6;
+
 /// Offline, already parity-checked warmed observations of one matched native
 /// work cell. Do not time or choose among routes during generation.
 #[derive(Clone, Debug, Serialize)]
 pub struct Measurement {
     pub charge: Charge,
     pub workload: [u8; 32],
-    pub combined_ns: Vec<u64>,
-    pub process_disk_read_bytes: Vec<u64>,
+    pub calibration_ns: [[u64; PAIRS]; 2],
+    pub combined_ns: [u64; PAIRS],
+}
+
+#[derive(Debug, Serialize)]
+struct Effect {
+    subject: Placement,
+    reference: Placement,
+    ratio: f64,
+    lower: f64,
+    upper: f64,
+    half_width_pp: f64,
+}
+
+impl Effect {
+    // ADR-069 B3, scripts/four_agent/q3_stats.py: paired log ratios,
+    // two-sided 95%, exactly six whole blocks (five degrees of freedom).
+    fn paired(
+        subject: Placement,
+        reference: Placement,
+        b: &[u64; PAIRS],
+        a: &[u64; PAIRS],
+    ) -> Self {
+        let logs: [f64; PAIRS] =
+            std::array::from_fn(|i| (b[i] as f64).ln() - (a[i] as f64).ln());
+        let mean = logs.iter().sum::<f64>() / PAIRS as f64;
+        let ss = logs.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+        let h = 2.5706 * (ss / ((PAIRS - 1) * PAIRS) as f64).sqrt();
+        Self {
+            subject,
+            reference,
+            ratio: mean.exp(),
+            lower: (mean - h).exp(),
+            upper: (mean + h).exp(),
+            half_width_pp: 100.0 * h.exp_m1(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -206,7 +258,9 @@ pub struct Comparison {
     envelope: Envelope,
     model_set: [u8; 32],
     workload: [u8; 32],
-    medians_ns: Vec<(Placement, u64)>,
+    calibration: Vec<Effect>,
+    contrasts: Vec<Effect>,
+    adopted: Option<Placement>,
 }
 
 impl Comparison {
@@ -220,12 +274,7 @@ impl Comparison {
         let first = observations
             .first()
             .context("no Qwen4 PLE placement observations")?;
-        let n = first.combined_ns.len();
-        ensure!(
-            n >= 5 && n % 2 == 1,
-            "need an odd number of at least five warmed PLE trials"
-        );
-        let mut medians_ns = Vec::new();
+        let mut calibration = Vec::with_capacity(observations.len());
         for placement in Placement::ALL {
             let Ok(charge) = source.admit(placement, envelope) else {
                 continue;
@@ -236,34 +285,58 @@ impl Comparison {
                 .with_context(|| format!("missing Qwen4 PLE {placement:?} arm"))?;
             ensure!(
                 arm.workload == first.workload
-                    && arm.combined_ns.len() == n
-                    && arm.process_disk_read_bytes.len() == n
-                    && !arm.combined_ns.contains(&0),
+                    && !arm.combined_ns.contains(&0)
+                    && !arm.calibration_ns.iter().any(|run| run.contains(&0)),
                 "unmatched Qwen4 PLE measurement"
             );
-            let mut trials = arm.combined_ns.clone();
-            let median = *trials.select_nth_unstable(n / 2).1;
-            medians_ns.push((placement, median));
+            let [a, b] = &arm.calibration_ns;
+            calibration.push(Effect::paired(placement, placement, b, a));
         }
         ensure!(
-            medians_ns.len() == observations.len(),
+            calibration.len() == observations.len(),
             "duplicate or inadmissible PLE measurement"
         );
-        medians_ns.sort_by_key(|m| m.1);
-        ensure!(
-            medians_ns.len() == 1 || medians_ns[0].1 != medians_ns[1].1,
-            "unresolved PLE placement tie"
-        );
+        let quiet = calibration
+            .iter()
+            .all(|aa| aa.lower >= 0.975 && aa.upper <= 1.025 && aa.half_width_pp <= 2.5);
+        let mut contrasts = Vec::new();
+        let mut adopted = None;
+        let mut count = 0;
+        for b in observations {
+            let mut matches_all = quiet;
+            for a in observations {
+                if a.charge.placement == b.charge.placement {
+                    continue;
+                }
+                let ab = Effect::paired(
+                    b.charge.placement,
+                    a.charge.placement,
+                    &b.combined_ns,
+                    &a.combined_ns,
+                );
+                matches_all &= ab.upper <= 1.0 && ab.half_width_pp <= 2.5;
+                contrasts.push(ab);
+            }
+            if matches_all {
+                count += 1;
+                adopted = Some(b.charge.placement);
+            }
+        }
+        if count != 1 {
+            adopted = None;
+        }
         Ok(Self {
             envelope,
             model_set: source.identity,
             workload: first.workload,
-            medians_ns,
+            calibration,
+            contrasts,
+            adopted,
         })
     }
 
-    pub fn winner(&self) -> Placement {
-        self.medians_ns[0].0
+    pub fn winner(&self) -> Option<Placement> {
+        self.adopted
     }
 
     pub fn load<'d>(
@@ -280,6 +353,7 @@ impl Comparison {
                 && workload == self.workload,
             "unmatched Qwen4 PLE placement envelope"
         );
-        source.load(self.winner(), envelope, device, cancel)
+        let placement = self.winner().context("unresolved Qwen4 PLE placement")?;
+        source.load(placement, envelope, device, cancel)
     }
 }

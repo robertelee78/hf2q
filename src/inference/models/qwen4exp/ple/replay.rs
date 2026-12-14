@@ -4,6 +4,8 @@
 mod native;
 use super::super::cache::{self, Backend, Plan, Precision};
 use super::*;
+use admission::PAIRS;
+use mlx_native::metal::objc::rc::autoreleasepool;
 use safetensors::{Dtype, SafeTensors};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -249,7 +251,7 @@ fn compare_placements(
     };
     let cancel = AtomicBool::new(false);
     let mut workload = Sha256::new();
-    workload.update(b"qwen4exp.ple.overlap.v1");
+    workload.update(b"qwen4exp.ple.overlap.warm-repeat.v2");
     workload.update(source.identity());
     for token in &oracle.tokens {
         workload.update(token.id.to_le_bytes());
@@ -263,19 +265,32 @@ fn compare_placements(
         "{}",
         json!({"stage":"envelope", "model_set":hex::encode(source.identity()), "device":device.metal_device().name(),
         "ids":oracle.tokens.iter().map(|t|t.id).collect::<Vec<_>>(), "hashes":oracle.hashes, "bf16_sha256":hex::encode(Sha256::digest(bytemuck::cast_slice::<_,u8>(&oracle.values))),
-        "layer":layer.site, "cache_bytes":cache.owned().host, "reserve_bytes":reserve, "envelope":envelope})
+        "layer":layer.site, "cache_bytes":cache.owned().host, "reserve_bytes":reserve, "envelope":envelope,
+        "treatment":"warm repeated window; prefetch charges all addressed pages; no cold inference",
+        "pairs":PAIRS,"workload":hex::encode(workload)})
     );
     let mut observations = Vec::new();
     for placement in Placement::ALL {
-        if let Err(reason) = source.admit(placement, envelope) {
-            println!(
-                "{}",
-                json!({"stage":"withheld", "charge":source.charge(placement,envelope)?, "reason":reason.to_string()})
-            );
-            continue;
-        }
-        // No co-resident comparison tables. Re-check live capacity after each
-        // teardown; a newly constrained arm makes the comparison inconclusive.
+        let charge = match source.admit(placement, envelope) {
+            Ok(charge) => charge,
+            Err(reason) => {
+                println!(
+                    "{}",
+                    json!({"stage":"withheld", "charge":source.charge(placement,envelope)?, "reason":reason.to_string()})
+                );
+                continue;
+            }
+        };
+        observations.push(Measurement {
+            charge,
+            workload,
+            calibration_ns: [[0; PAIRS]; 2],
+            combined_ns: [0; PAIRS],
+        });
+    }
+    ensure!(!observations.is_empty(), "no admitted PLE placement");
+    let baseline = observe(device)?;
+    let recheck = |placement| -> Result<()> {
         let live = Budget::observe(Some(device), reserve)?.cap(cap, cap);
         source.admit(
             placement,
@@ -284,20 +299,19 @@ fn compare_placements(
                 ..envelope
             },
         )?;
+        Ok(())
+    };
+    let mut trial = |placement, phase: &str, block, position| -> Result<u64> {
+        recheck(placement)?;
         let before = observe(device)?;
         let begin = Instant::now();
         let mut reader = source.load(placement, envelope, Some(device), &cancel)?;
         let load_ns = begin.elapsed().as_nanos() as u64;
         let after = observe(device)?;
-        let mut measurement = Measurement {
-            charge: reader.charge(),
-            workload,
-            combined_ns: Vec::new(),
-            process_disk_read_bytes: Vec::new(),
-        };
+        let trial = json!({"phase":phase,"block":block,"position":position,"placement":placement});
         println!(
             "{}",
-            json!({"stage":"placement-load", "charge":reader.charge(), "before":before, "after":after,
+            json!({"stage":"placement-load", "trial":trial, "before":before, "after":after,
             "process_disk_read_bytes":after.disk_read_bytes-before.disk_read_bytes, "load_ns":load_ns})
         );
         let ticket = cache.ticket();
@@ -317,7 +331,12 @@ fn compare_placements(
         } else {
             0
         };
-        for run in 0..=5 {
+        ensure!(
+            unique_file_pages * envelope.budget.page <= reader.charge().cached_file_pages_bytes,
+            "PLE cache charge below pages addressed"
+        );
+        let mut combined_ns = 0;
+        for run in 0..=1 {
             let first = observe(device)?;
             let batch = reader.gather(&cache, &oracle.tokens, &cancel, || layer.run(device))?;
             let end = observe(device)?;
@@ -332,16 +351,13 @@ fn compare_placements(
             let timing = batch.timing();
             println!(
                 "{}",
-                json!({"stage":"gather+native-residual-read", "placement":placement,"run":run,"warmup":run==0,
+                json!({"stage":"gather+native-residual-read", "trial":trial,"warmup":run==0,
                 "unique_file_pages_addressed":unique_file_pages,
                 "timing":timing, "process_disk_read_bytes":physical, "process":end})
             );
-            if run != 0 {
-                measurement.combined_ns.push(timing.combined_ns);
-                measurement.process_disk_read_bytes.push(physical);
-            }
+            combined_ns = timing.combined_ns;
         }
-        if placement == Placement::SsdPrefetch {
+        if phase == "AB" && block == PAIRS - 1 && placement == Placement::SsdPrefetch {
             // A separate bounded witness, never a trial in the comparison.
             // Count successful preads during settled native work, not merely
             // the intersection of two scheduled intervals.
@@ -367,12 +383,58 @@ fn compare_placements(
                 "no completed retained reads during native submission/wait"
             );
         }
-        observations.push(measurement);
+        Ok(combined_ns)
+    };
+    // Complete all calibrations before contrasts. Reverse the whole order
+    // on alternate blocks, thus alternating every pair including the two
+    // copies of each A. Drain Metal before admitting the next table.
+    for phase in ["AA", "AB"] {
+        let copies = if phase == "AA" { 2 } else { 1 };
+        let count = observations.len() * copies;
+        for block in 0..PAIRS {
+            for position in 0..count {
+                let index = if block % 2 == 0 {
+                    position
+                } else {
+                    count - 1 - position
+                };
+                let arm = &mut observations[index / copies];
+                let placement = arm.charge.placement;
+                let ns = autoreleasepool(|| trial(placement, phase, block, position))?;
+                let drained = observe(device)?;
+                println!(
+                    "{}",
+                    json!({"stage":"teardown","placement":placement,"phase":phase,
+                    "block":block,"position":position,"process":drained})
+                );
+                ensure!(
+                    drained.metal_allocated_bytes <= baseline.metal_allocated_bytes + (16 << 20),
+                    "PLE Metal allocations exceed teardown allowance"
+                );
+                if phase == "AA" {
+                    arm.calibration_ns[index % copies][block] = ns;
+                } else {
+                    arm.combined_ns[block] = ns;
+                }
+            }
+        }
     }
     let control = Comparison::measured(source, envelope, &observations)?;
+    let status = if let Some(placement) = control.winner() {
+        recheck(placement)?;
+        autoreleasepool(|| -> Result<()> {
+            let mut reader = control.load(source, envelope, workload, Some(device), &cancel)?;
+            let batch = reader.gather(&cache, &oracle.tokens, &cancel, || layer.run(device))?;
+            oracle.compare(&batch, 0)?;
+            layer.check(data)
+        })?;
+        "adopted"
+    } else {
+        "unresolved"
+    };
     println!(
         "{}",
-        json!({"stage":"matched-layer-cell-only", "comparison":control,"choice":control.winner(),"measurements":observations})
+        json!({"stage":"matched-layer-cell-only", "comparison":control,"status":status,"measurements":observations})
     );
     Ok(())
 }
