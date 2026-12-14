@@ -92,13 +92,10 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires trained bundle and reserved Metal host"]
-fn served_joint_decode_matches_solo_logits_and_cache() -> Result<()> {
+fn load_target() -> Result<PrefixSession> {
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing Flash-1017")?;
-    let _gpu = crate::inference::hf2q_gpu_test_lock();
-    let (mut session, _) = PrefixSession::load(
+    let (session, _) = PrefixSession::load(
         GgufFile::open(bundle.first_shard_path())?,
         GpuContext::new()?,
         2048,
@@ -108,6 +105,59 @@ fn served_joint_decode_matches_solo_logits_and_cache() -> Result<()> {
         None,
         None,
     )?;
+    Ok(session)
+}
+
+#[test]
+#[ignore = "requires trained bundle and reserved Metal host"]
+fn served_serial_scratch_preserves_logits_and_cache() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut session = load_target()?;
+    let mut prompt = vec![0, 128799];
+    prompt.extend(
+        [3476, 477, 277, 5801, 734, 26084]
+            .into_iter()
+            .cycle()
+            .take(509),
+    );
+    session.prefill(&prompt, &EncodeOptions::new(ThinkingMode::Chat), None)?;
+    let start = session.model.cache().snapshot()?;
+    let tokens = [989, 20811, 28, 73615, 20255, 14];
+    let mut fresh = Vec::new();
+    for token in tokens {
+        let logits = session.model.forward(&[token])?;
+        let row = logits.as_logical_slice::<f32>()?;
+        assert!(row.iter().all(|v| v.is_finite()));
+        let expected = Sha256::digest(bytemuck::cast_slice::<f32, u8>(row));
+        fresh.push((expected, digest(&mut session.model)?));
+    }
+    session.model.cache().restore(&start)?;
+    let mut scratch = PromptScratch::default();
+    let mut held = Vec::new();
+    for (token, (expected, cache)) in tokens.into_iter().zip(fresh) {
+        let mut logits = session.commit_token(token, &mut scratch)?;
+        let row = logits.as_logical_mut_slice::<f32>()?;
+        assert_eq!(Sha256::digest(bytemuck::cast_slice(row)), expected);
+        assert_eq!(digest(&mut session.model)?, cache);
+        // A consumer may mask a logit row in place and keep it alive across
+        // the next append. Neither the next layer nor its output may alias it.
+        row.fill(f32::NEG_INFINITY);
+        held.push(logits);
+    }
+    for logits in held {
+        assert!(logits
+            .as_logical_slice::<f32>()?
+            .iter()
+            .all(|&v| v == f32::NEG_INFINITY));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires trained bundle and reserved Metal host"]
+fn served_joint_decode_matches_solo_logits_and_cache() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut session = load_target()?;
     session.reserve_slots(4)?;
     let m = &mut session.model;
     // Stagger compression, ring wraps and slot order. Each step starts from
