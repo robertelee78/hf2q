@@ -19,6 +19,7 @@ use crate::convert::source_reader::inkling2_loop::{
 use crate::core::bounded_file::StableRegularFile;
 
 pub(crate) mod catalog;
+pub(crate) mod profile;
 mod publication;
 pub(crate) mod schema;
 mod stream;

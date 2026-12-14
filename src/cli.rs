@@ -451,8 +451,11 @@ pub struct ConvertCliArgs {
     /// Convert a pinned local checkpoint to an immutable .hf2q.json bundle.
     /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
     /// requires --quant bf16 and includes vision unless --text-only. Inkling
-    /// (inkling2_loop) requires --quant inkling2-source-preserved and always
-    /// includes vision and bundled MTP. Reuse requires full verification.
+    /// (inkling2_loop) takes --quant inkling2-source-preserved from H,
+    /// including vision and MTP. From that verified .hf2q.json only,
+    /// q8_0/q6_k/q5_k_m/q4_k_m write a dependent .c3.gguf overlay.
+    /// Set HF2Q_INKLING_IMATRIX and HF2Q_INKLING_IMATRIX_SHA256 to the
+    /// frozen Inkling calibration file and its independently recorded digest.
     #[arg(
         long, value_parser = ["qwen4exp", "qwen4exp-b2", "inkling2_loop"],
         requires_all = ["hf_dir", "quant", "output"],

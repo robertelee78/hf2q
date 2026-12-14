@@ -3,7 +3,7 @@
 //! Resource admission does not establish H activation or product qualification.
 use super::experts;
 use crate::arch::entries::inkling2_loop::{Visit, VisitPlan, TAPS};
-use crate::convert::arch::inkling2_loop::VerifiedSet;
+use crate::convert::arch::inkling2_loop::{profile, VerifiedSet};
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use mlx_native::{ops::inkling_state as state, DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -17,6 +17,10 @@ mod depth;
 mod load;
 mod moe;
 mod ops;
+mod packed;
+pub use packed::{calibrate, ProfileTarget};
+#[cfg(test)]
+mod profile_proof;
 #[cfg(test)]
 mod proof;
 mod sequence;
@@ -225,6 +229,10 @@ impl<'a> Target<'a> {
             }
             let w = &self.bank.layers[v.physical as usize];
             let slot = &mut self.slots[v.cache_slot as usize];
+            if trace.calibration.is_some() {
+                trace.logical = logical;
+                trace.first = self.cursor == 0;
+            }
             if trace.enabled() {
                 trace.path = format!(
                     "target{}/visit{logical:02}.p{}.pass{}.slot{}",
@@ -329,6 +337,9 @@ fn visit(
 #[derive(Default)]
 struct Trace {
     path: String,
+    logical: usize,
+    first: bool,
+    calibration: Option<profile::Calibration>,
     #[cfg(test)]
     tape: Option<proof::Tape>,
 }

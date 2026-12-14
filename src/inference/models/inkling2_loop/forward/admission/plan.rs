@@ -235,6 +235,48 @@ impl Plan {
         Self::build(Bank::read(set, page, bundled)?, capacity, slots, page)
     }
 
+    pub(super) fn for_overlay(
+        set: &VerifiedSet,
+        overlay: &super::super::profile::Overlay,
+        capacity: usize,
+        page: u64,
+    ) -> Result<Self> {
+        let mut bank = Bank::read(set, page, false)?;
+        let length = overlay
+            .file
+            .shard_info(0)
+            .context("missing C3 overlay")?
+            .file_len;
+        bank.page_cache = sum(&[bank.page_cache, round(length, page)?])?;
+        let mut scratch = 0;
+        for matrix in overlay.profile.plan() {
+            // Each replaced projection is one root. MX W2 has no separate
+            // scale allocation. The source file cache remains fully charged.
+            let original = set
+                .text
+                .tensor_info(&matrix.name())
+                .context("missing C2 root")?;
+            let retained = bank
+                .weights
+                .checked_sub(round(u64::try_from(original.byte_len)?, page)?)
+                .context("C3 replacement exceeds C2 weights")?;
+            let bytes = u64::try_from(matrix.bytes())?;
+            bank.weights = sum(&[retained, round(bytes, page)?])?;
+            bank.largest = bank.largest.max(bytes);
+            if matrix.experts() > 1 {
+                // Only one W2 is active: decoded padded inputs, IDs, F32 output.
+                let rows = experts::S as u64;
+                scratch = scratch.max(sum(&[
+                    round(4 * rows * matrix.stride() as u64, page)?,
+                    round(4 * rows, page)?,
+                    round(4 * rows * W, page)?,
+                ])?);
+            }
+        }
+        bank.staging = sum(&[bank.staging, scratch])?;
+        Self::build(bank, capacity, 1, page)
+    }
+
     pub(super) fn build(bank: Bank, capacity: usize, slots: usize, page: u64) -> Result<Self> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
         ensure!((1..=4).contains(&slots), "invalid Inkling slot count");
