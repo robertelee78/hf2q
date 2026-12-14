@@ -153,7 +153,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// routing and reduction leave Gemma witness and selection kernels unchanged.
 /// Re-reviewed 0.28.21 -> 0.29.3: Gemma witness operations and selection
 /// shaders remain byte-identical. This does not qualify model performance.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.3";
+/// Re-reviewed 0.29.3 -> 0.29.5: Inkling primitives and Flash-1017
+/// attention changes leave Gemma witness operations and shaders unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.5";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

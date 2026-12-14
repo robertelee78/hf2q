@@ -1,6 +1,8 @@
 //! Full-forward attention uses the same chronological slots in every route.
 //! Preserve the old ring until *all* queries have read their causal windows.
 
+mod singleton;
+
 use super::super::cache::flash1017::{arena::Forward, storage::LayerBuffers};
 use super::*;
 use mlx_native::ops::deepseek41_attention::{
@@ -139,7 +141,10 @@ impl<'a> Encode<'a, '_> {
         flash: bool,
     ) -> Result<MlxBuffer> {
         let phases = self.attention_phases(layer);
-        let (qr, q, window) = self.query_window(layer, x, phases)?;
+        let (qr, q, window) = match self.singleton_heads(layer, x, phases)? {
+            Some(heads) => heads,
+            None => self.query_window(layer, x, phases)?,
+        };
         let output = alloc(
             self.device,
             // Wide served heads are already BF16 after inverse rotation.
