@@ -1,0 +1,381 @@
+//! Per-physical-layer packed MoE, candidate arithmetic only. The bundle loader
+//! owns provenance, placement admission and full payload validation. Different
+//! visits may share these immutable banks, never concurrent writable scratch.
+use anyhow::{ensure, Result};
+use mlx_native::ops::{inkling_activation as aq, inkling_expert as op};
+use mlx_native::{CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
+
+pub const CONTROL: &str = "inkling2-a566b244-pdecode-t-eager-cpu-v1";
+const K: usize = 2304;
+const H: usize = 1152;
+const E: usize = 128;
+const S: usize = 8;
+const IDS: [u32; E] = {
+    let mut ids = [0; E];
+    let mut i = 0;
+    while i < E {
+        ids[i] = i as u32;
+        i += 1;
+    }
+    ids
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Nv,
+    Mx,
+}
+
+impl Format {
+    fn layer(index: usize) -> Result<Self> {
+        ensure!(
+            index < 24,
+            "expected physical expert layer, not visit index"
+        );
+        Ok(if index < 20 { Self::Nv } else { Self::Mx })
+    }
+    fn packed_row(self, width: usize) -> usize {
+        match self {
+            Self::Nv => width / 64 * 36,
+            Self::Mx => width / 32 * 33,
+        }
+    }
+    fn activation(self, width: usize) -> (usize, usize) {
+        match self {
+            Self::Nv => (width / 2, width / 16),
+            Self::Mx => (width, width / 32),
+        }
+    }
+    fn factor(self) -> usize {
+        if self == Self::Nv {
+            4
+        } else {
+            0
+        }
+    }
+}
+
+fn alloc(d: &MlxDevice, t: DType, shape: &[usize]) -> Result<MlxBuffer> {
+    Ok(d.alloc_buffer(
+        shape.iter().product::<usize>() * t.size_of(),
+        t,
+        shape.to_vec(),
+    )?)
+}
+
+fn tensor<'a>(
+    file: &'a GgufFile,
+    name: &str,
+    ty: GgmlType,
+    shape: &[usize],
+) -> Result<mlx_native::gguf::GgufTensorSource<'a>> {
+    let src = file.tensor_source(name)?;
+    let info = src.tensor_info();
+    ensure!(
+        info.shape == shape && info.ggml_type == ty,
+        "{name}: wrong Inkling expert type or geometry"
+    );
+    Ok(src)
+}
+
+struct Bank {
+    weights: MlxBuffer,
+    factors: Option<MlxBuffer>,
+}
+
+impl Bank {
+    fn arg(&self) -> op::Packed<'_> {
+        match &self.factors {
+            Some(factors) => op::Packed::Nvfp4 {
+                weights: &self.weights,
+                factors,
+            },
+            None => op::Packed::Mxfp8(&self.weights),
+        }
+    }
+}
+
+pub struct Layer {
+    format: Format,
+    router: MlxBuffer,
+    bias: MlxBuffer,
+    gate_up: Bank,
+    up: MlxBuffer,
+    down: Bank,
+}
+
+impl Layer {
+    /// Unique payload bytes. Does not include the artifact or allocator overhead.
+    pub fn bytes(physical: usize) -> Result<usize> {
+        let f = Format::layer(physical)?;
+        Ok(E * (K * 2 + 4 + K * (f.packed_row(K) + f.packed_row(H)) + 2 * f.factor()))
+    }
+
+    /// Caller supplies the remaining per-layer resident payload allowance.
+    /// Read each plane directly into its final buffer. No expanded weight copy.
+    pub fn load(d: &MlxDevice, file: &GgufFile, physical: usize, allowance: usize) -> Result<Self> {
+        ensure!(
+            Self::bytes(physical)? <= allowance,
+            "Inkling expert bank exceeds admission"
+        );
+        let format = Format::layer(physical)?;
+        let base = format!("blk.{physical}.ffn_");
+        let ty = if format == Format::Nv {
+            GgmlType::NVFP4
+        } else {
+            GgmlType::MXFP8
+        };
+        let router_src = tensor(
+            file,
+            &format!("{base}gate_inp.weight"),
+            GgmlType::BF16,
+            &[E, K],
+        )?;
+        let bias_src = tensor(file, &format!("{base}gate_inp.bias"), GgmlType::F32, &[E])?;
+        let matrix = |name: &str, width| -> Result<_> {
+            let prefix = format!("{base}{name}_exps");
+            let name = format!("{prefix}.weight");
+            let src = tensor(file, &name, ty, &[E, K, width])?;
+            // Verify the marker, amax, divisor and exact companion equality before placement.
+            let rows = file.inkling_expert_rows(&name)?;
+            ensure!(
+                rows.row_bytes() == format.packed_row(width),
+                "wrong packed expert row size"
+            );
+            let scale = if format == Format::Nv {
+                Some(tensor(
+                    file,
+                    &format!("{prefix}.scale"),
+                    GgmlType::F32,
+                    &[E],
+                )?)
+            } else {
+                None
+            };
+            Ok((src, scale))
+        };
+        let (w13, s13) = matrix("gate_up", K)?;
+        let (w2, s2) = matrix("down", H)?;
+        let mut router = alloc(d, DType::BF16, &[E, K])?;
+        router_src.read_exact_at(
+            router_src.range().start,
+            bytemuck::cast_slice_mut(router.as_mut_slice::<u16>()?),
+        )?;
+        let load_f32 = |src: mlx_native::gguf::GgufTensorSource<'_>| -> Result<_> {
+            let mut x = alloc(d, DType::F32, &[E])?;
+            src.read_exact_at(
+                src.range().start,
+                bytemuck::cast_slice_mut(x.as_mut_slice::<f32>()?),
+            )?;
+            Ok(x)
+        };
+        let bias = load_f32(bias_src)?;
+        let row = format.packed_row(K);
+        let mut gate = alloc(d, DType::U8, &[E, H, row])?;
+        let mut up = alloc(d, DType::U8, &[E, H, row])?;
+        let mut offset = w13.range().start;
+        // The GGUF has [expert, gate then up, packed K], not [plane, expert, ...].
+        for (g, u) in gate
+            .as_mut_slice::<u8>()?
+            .chunks_exact_mut(H * row)
+            .zip(up.as_mut_slice::<u8>()?.chunks_exact_mut(H * row))
+        {
+            for chunk in [g, u] {
+                w13.read_exact_at(offset, chunk)?;
+                offset += chunk.len() as u64;
+            }
+        }
+        let mut down = alloc(d, DType::U8, &[E, K, format.packed_row(H)])?;
+        w2.read_exact_at(w2.range().start, down.as_mut_slice::<u8>()?)?;
+        Ok(Self {
+            format,
+            router,
+            bias,
+            gate_up: Bank {
+                weights: gate,
+                factors: s13.map(load_f32).transpose()?,
+            },
+            up,
+            down: Bank {
+                weights: down,
+                factors: s2.map(load_f32).transpose()?,
+            },
+        })
+    }
+}
+
+struct Planes {
+    codes: MlxBuffer,
+    scales: MlxBuffer,
+    outer: Option<MlxBuffer>,
+}
+impl Planes {
+    fn new(d: &MlxDevice, f: Format, rows: usize, width: usize) -> Result<Self> {
+        let (c, s) = f.activation(width);
+        Ok(Self {
+            codes: alloc(d, DType::U8, &[rows, c])?,
+            scales: alloc(d, DType::U8, &[rows, s])?,
+            outer: (f == Format::Nv)
+                .then(|| alloc(d, DType::F32, &[rows]))
+                .transpose()?,
+        })
+    }
+    fn destination(&self) -> aq::Planes<'_> {
+        aq::Planes {
+            codes: &self.codes,
+            scales: &self.scales,
+            outer: self.outer.as_ref(),
+        }
+    }
+    fn source(&self) -> op::Activation<'_> {
+        op::Activation {
+            codes: &self.codes,
+            scales: &self.scales,
+            outer: self.outer.as_ref(),
+        }
+    }
+}
+
+pub struct Workspace {
+    format: Format,
+    rows: usize,
+    logits: MlxBuffer,
+    ids: MlxBuffer,
+    weights: MlxBuffer,
+    first: Planes,
+    second: Planes,
+    w13: MlxBuffer,
+    mid: MlxBuffer,
+    down: MlxBuffer,
+    accumulated: MlxBuffer,
+    output: MlxBuffer,
+}
+
+impl Workspace {
+    /// Exact scratch payload for the lane-major shape, excluding the caller's
+    /// input and shared sticky status. Reusable for any layer in the same format.
+    pub fn bytes(physical: usize, stride: u32, valid: &[u32]) -> Result<usize> {
+        op::Batch::new(stride, valid)?;
+        let f = Format::layer(physical)?;
+        let activation = |k| {
+            let (c, s) = f.activation(k);
+            c + s + f.factor()
+        };
+        Ok(stride as usize
+            * valid.len()
+            * (4 * E + 8 * S + activation(K) + S * activation(H) + 2 * S * (2 * K + H) + 6 * K))
+    }
+    pub fn new(
+        d: &MlxDevice,
+        physical: usize,
+        stride: u32,
+        valid: &[u32],
+        allowance: usize,
+    ) -> Result<Self> {
+        ensure!(
+            Self::bytes(physical, stride, valid)? <= allowance,
+            "Inkling expert workspace exceeds admission"
+        );
+        let format = Format::layer(physical)?;
+        let rows = stride as usize * valid.len();
+        Ok(Self {
+            format,
+            rows,
+            logits: alloc(d, DType::F32, &[rows, E])?,
+            ids: alloc(d, DType::U32, &[rows, S])?,
+            weights: alloc(d, DType::F32, &[rows, S])?,
+            first: Planes::new(d, format, rows, K)?,
+            second: Planes::new(d, format, rows * S, H)?,
+            w13: alloc(d, DType::BF16, &[rows * S, K])?,
+            mid: alloc(d, DType::BF16, &[rows * S, H])?,
+            down: alloc(d, DType::BF16, &[rows * S, K])?,
+            accumulated: alloc(d, DType::F32, &[rows, K])?,
+            output: alloc(d, DType::BF16, &[rows, K])?,
+        })
+    }
+
+    /// Encode without host reads. Order the input before this call. The caller
+    /// owns an initially zero U32[1] status and retains buffers until completion;
+    /// discard the submission on encode error and the result on any status bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        layer: &Layer,
+        stride: u32,
+        valid: &[u32],
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<&MlxBuffer> {
+        let b = op::Batch::new(stride, valid)?;
+        let q = aq::Batch::new(stride, valid)?;
+        ensure!(
+            self.format == layer.format && self.rows == stride as usize * valid.len(),
+            "expert workspace mismatch"
+        );
+        let up = match &layer.gate_up.factors {
+            Some(factors) => op::Packed::Nvfp4 {
+                weights: &layer.up,
+                factors,
+            },
+            None => op::Packed::Mxfp8(&layer.up),
+        };
+        b.dispatch_router(e, r, d, input, &layer.router, &self.logits, status)?;
+        b.dispatch_top8(
+            e,
+            r,
+            d,
+            &self.logits,
+            &layer.bias,
+            &self.ids,
+            &self.weights,
+            status,
+        )?;
+        let routing = op::Routing::Top8(&self.ids);
+        q.dispatch(e, r, d, input, self.first.destination(), status)?;
+        b.dispatch_project(
+            e,
+            r,
+            d,
+            op::Projection::W13Split {
+                gate: layer.gate_up.arg(),
+                up,
+            },
+            &IDS,
+            routing,
+            self.first.source(),
+            &self.w13,
+            status,
+        )?;
+        b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
+        q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
+        b.dispatch_project(
+            e,
+            r,
+            d,
+            op::Projection::W2(layer.down.arg()),
+            &IDS,
+            routing,
+            self.second.source(),
+            &self.down,
+            status,
+        )?;
+        b.dispatch_reduce(
+            e,
+            r,
+            d,
+            &self.ids,
+            &self.weights,
+            &self.down,
+            &self.accumulated,
+            &self.output,
+            status,
+        )?;
+        Ok(&self.output)
+    }
+}
+
+#[cfg(test)]
+mod tests;
