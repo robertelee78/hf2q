@@ -1,0 +1,419 @@
+//! Serial G1 state. A visit owns its cache and a disjoint staging row. Nothing
+//! in the staging row is visible to the next token until both writers succeed.
+use super::*;
+
+mod native;
+#[cfg(test)]
+mod tiny;
+
+const WINDOW: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct Shape {
+    width: usize,
+    heads: usize,
+    kv: usize,
+    dim: usize,
+    relative: usize,
+}
+
+const H: Shape = Shape {
+    width: 2304,
+    heads: 24,
+    kv: 8,
+    dim: 128,
+    relative: 16,
+};
+
+#[cfg(test)]
+const TINY: Shape = Shape {
+    width: 32,
+    heads: 4,
+    kv: 2,
+    dim: 8,
+    relative: 4,
+};
+
+pub(super) struct Slot {
+    shape: Shape,
+    mode: state::Attention,
+    cursor: usize,
+    keys: MlxBuffer,
+    values: MlxBuffer,
+    history: [MlxBuffer; 4],
+    row: Row,
+    pending: Option<(usize, state::Batch)>,
+}
+
+// Reuse the projected and normalized row buffers, including across ring wrap.
+// Only key, value and the four *raw* streams participate in commit.
+struct Row {
+    q: MlxBuffer,
+    rel: MlxBuffer,
+    sink: MlxBuffer,
+    gate: MlxBuffer,
+    dynamic: Option<[MlxBuffer; 2]>,
+    raw: [MlxBuffer; 4],
+    query: MlxBuffer,
+    relative: MlxBuffer,
+    key: MlxBuffer,
+    value: MlxBuffer,
+    gated: MlxBuffer,
+    scratch: Option<MlxBuffer>,
+}
+
+fn finite(site: &str, values: &[f32]) -> Result<()> {
+    if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+        anyhow::bail!("nonfinite Inkling {site}[{i}]");
+    }
+    Ok(())
+}
+
+fn project(
+    o: &mut Ops<'_>,
+    w: &Weights,
+    name: &str,
+    input: &[f32],
+    dest: &mut MlxBuffer,
+) -> Result<()> {
+    let projection = o.linear(w.get(name)?, input, true)?;
+    ensure!(
+        projection.len() == dest.element_count(),
+        "invalid {name} extent"
+    );
+    finite(name, &projection)?;
+    dest.as_logical_mut_slice::<f32>()?
+        .copy_from_slice(&projection);
+    Ok(())
+}
+
+impl Slot {
+    pub(super) fn new(d: &MlxDevice, width: usize, global: bool, capacity: usize) -> Result<Self> {
+        let shape = match width {
+            n if n == H.width => H,
+            #[cfg(test)]
+            n if n == TINY.width => TINY,
+            _ => anyhow::bail!("invalid Inkling sequence width {width}"),
+        };
+        ensure!(
+            (1..=1 << 20).contains(&capacity),
+            "invalid Inkling context capacity"
+        );
+        let mode = if global {
+            state::Attention::Global {
+                capacity: capacity as u32,
+            }
+        } else {
+            state::Attention::Local
+        };
+        let slots = if global { capacity } else { WINDOW };
+        let Shape {
+            heads,
+            kv,
+            dim,
+            relative,
+            ..
+        } = shape;
+        let k = kv * dim;
+        let f = |s: &[usize]| alloc(d, DType::F32, s);
+        let b = |s: &[usize]| alloc(d, DType::BF16, s);
+        Ok(Self {
+            shape,
+            mode,
+            cursor: 0,
+            keys: b(&[1, slots, kv, dim])?,
+            values: b(&[1, slots, kv, dim])?,
+            history: [
+                b(&[1, 4, k])?,
+                b(&[1, 4, k])?,
+                b(&[1, 4, width])?,
+                b(&[1, 4, width])?,
+            ],
+            row: Row {
+                q: f(&[1, heads, dim])?,
+                rel: f(&[1, heads, relative])?,
+                sink: f(&[1, heads])?,
+                gate: f(&[1, heads, dim])?,
+                dynamic: if global {
+                    Some([f(&[1, kv, 4])?, f(&[1, kv, 4])?])
+                } else {
+                    None
+                },
+                raw: [f(&[1, k])?, f(&[1, k])?, f(&[1, width])?, f(&[1, width])?],
+                query: b(&[1, heads, dim])?,
+                relative: b(&[1, heads, relative])?,
+                key: b(&[1, kv, dim])?,
+                value: b(&[1, kv, dim])?,
+                gated: f(&[1, heads, dim])?,
+                scratch: None,
+            },
+            pending: None,
+        })
+    }
+
+    pub(super) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    fn capacity(&self) -> usize {
+        self.keys.shape()[1]
+    }
+
+    fn kv_taps<'a>(&self, w: &'a Weights) -> Result<[&'a MlxBuffer; 2]> {
+        Ok(match self.mode {
+            state::Attention::Global { .. } => [
+                w.get("attn_k_sconv.static_w")?,
+                w.get("attn_v_sconv.static_w")?,
+            ],
+            state::Attention::Local => [
+                w.taps("attn_k_sconv.weight")?,
+                w.taps("attn_v_sconv.weight")?,
+            ],
+        })
+    }
+
+    pub(super) fn attend(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        inputs: &[Vec<f32>],
+        live: &[f32],
+        trace: &mut Trace,
+    ) -> Result<Vec<f32>> {
+        ensure!(self.pending.is_none(), "attention row already pending");
+        ensure!(
+            w.width() == self.shape.width && live.len() == w.width(),
+            "incorrect visit width"
+        );
+        ensure!(
+            matches!(self.mode, state::Attention::Global { .. })
+                == crate::arch::entries::inkling2_loop::GLOBAL.contains(&(w.physical() as u32)),
+            "incorrect attention mode for physical layer {}",
+            w.physical()
+        );
+        let (q, k, v) = match inputs {
+            [x] if matches!(self.mode, state::Attention::Local) => (x, x, x),
+            [q, k, v] => (q, k, v),
+            _ => anyhow::bail!("expected shared local input or three separate attention streams"),
+        };
+        finite("live", live)?;
+        for input in inputs {
+            ensure!(input.len() == w.width(), "incorrect attention input width");
+            finite("attention input", input)?;
+        }
+        let batch = state::Batch::new(
+            self.mode,
+            1,
+            &[state::Lane {
+                start: self.cursor as u32,
+                valid: 1,
+            }],
+        )?;
+        let row = &mut self.row;
+        project(o, w, "attn_q.weight", q, &mut row.q)?;
+        project(o, w, "attn_rel.weight", q, &mut row.rel)?;
+        project(o, w, "attn_k.weight", k, &mut row.raw[0])?;
+        project(o, w, "attn_v.weight", v, &mut row.raw[1])?;
+        if let Some([dk, dv]) = &mut row.dynamic {
+            project(o, w, "attn_k_sconv.weight_proj", k, dk)?;
+            project(o, w, "attn_v_sconv.weight_proj", v, dv)?;
+        }
+        project(o, w, "attn_sink.weight", q, &mut row.sink)?;
+        project(o, w, "attn_gate.weight", q, &mut row.gate)?;
+        self.attention(o, w, batch, trace)?;
+        let row = &mut self.row;
+        for (name, value) in [
+            ("attention/query", &row.query),
+            ("attention/key", &row.key),
+            ("attention/value", &row.value),
+            ("attention/rel", &row.relative),
+        ] {
+            ensure!(
+                value
+                    .as_logical_slice::<bf16>()?
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "nonfinite {name}"
+            );
+            if trace.enabled() {
+                trace.record(name, &floats(value)?);
+            }
+        }
+        let gated = row.gated.as_logical_slice::<f32>()?;
+        finite("attention/gated", gated)?;
+        trace.record("attention/sink", row.sink.as_logical_slice::<f32>()?);
+        trace.record("attention/gated", gated);
+        project(o, w, "attn_output.weight", gated, &mut row.raw[2])?;
+        let residual = self.writer(o, w, batch, live, false, trace)?;
+        finite("residual", &residual)?;
+        trace.record("residual", &residual);
+        self.pending = Some((w.physical(), batch));
+        Ok(residual)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        residual: &[f32],
+        out: &[f32],
+        trace: &mut Trace,
+    ) -> Result<Vec<f32>> {
+        let (p, batch) = self.pending.context("no attention row pending")?;
+        ensure!(
+            w.physical() == p && w.width() == self.shape.width,
+            "mismatched pending visit"
+        );
+        ensure!(
+            residual.len() == w.width() && out.len() == w.width(),
+            "incorrect FFN width"
+        );
+        finite("residual", residual)?;
+        ensure!(
+            out.iter().all(|&x| x.is_finite() && bf(x) == x),
+            "expected finite BF16 MoE output"
+        );
+        self.row.raw[3]
+            .as_logical_mut_slice::<f32>()?
+            .copy_from_slice(out);
+        let result = self.writer(o, w, batch, residual, true, trace)?;
+        finite("output", &result)?;
+        self.commit(o, batch)?;
+        self.pending = None;
+        self.cursor += 1;
+        trace.record("output", &result);
+        if trace.enabled() {
+            trace.ints("cursor", &[self.cursor as i64]);
+            trace.ints(
+                "offset",
+                &[self.cursor.saturating_sub(self.capacity()) as i64],
+            );
+            for (i, history) in self.history.iter().enumerate() {
+                let width = history.shape()[2];
+                let rings = history.as_logical_slice::<bf16>()?;
+                let mut chronological = Vec::with_capacity(self.cursor.min(4) * width);
+                for pos in self.cursor.saturating_sub(4)..self.cursor {
+                    let start = pos % 4 * width;
+                    chronological.extend(rings[start..start + width].iter().map(|x| x.to_f32()));
+                }
+                finite("committed history", &chronological)?;
+                trace.record(&format!("history/{i}"), &chronological);
+            }
+        }
+        Ok(result)
+    }
+
+    // N3 fuses bias and probability into gated PV. Reconstruct these two
+    // diagnostic fields only from its actual query, relative, key and sink
+    // producers. The native graph never consumes this reconstruction. The
+    // reduced-width test control also uses this routine to form its own PV.
+    fn probabilities(&self, w: &Weights, trace: &mut Trace) -> Result<Vec<f32>> {
+        let Shape {
+            heads,
+            kv,
+            dim,
+            relative,
+            ..
+        } = self.shape;
+        let q = self.row.query.as_logical_slice::<bf16>()?;
+        let rel = self.row.relative.as_logical_slice::<bf16>()?;
+        let key = self.row.key.as_logical_slice::<bf16>()?;
+        let prior = self.keys.as_logical_slice::<bf16>()?;
+        let sink = self.row.sink.as_logical_slice::<f32>()?;
+        let table = w.get("attn_rel_logits.weight")?;
+        ensure!(
+            table.shape() == [relative, WINDOW] && table.dtype() == DType::BF16,
+            "invalid relative profile table"
+        );
+        let table = table.as_logical_slice::<bf16>()?;
+        let n = (self.cursor + 1).min(self.capacity());
+        let scale = (dim as f32).sqrt().recip();
+        let mut bias = Vec::with_capacity(heads * n);
+        let mut probability = Vec::with_capacity(heads * n);
+        for h in 0..heads {
+            let group = h / (heads / kv);
+            let mut peak = sink[h];
+            for age in (0..n).rev() {
+                let b = if age < WINDOW {
+                    bf((0..relative)
+                        .map(|r| rel[h * relative + r].to_f32() * table[r * WINDOW + age].to_f32())
+                        .sum())
+                } else {
+                    0.0
+                };
+                bias.push(b);
+                let k = if age == 0 {
+                    key
+                } else {
+                    &prior[(self.cursor - age) % self.capacity() * kv * dim..]
+                };
+                let dot = bf((0..dim)
+                    .map(|i| q[h * dim + i].to_f32() * k[group * dim + i].to_f32())
+                    .sum());
+                let score = bf(bf(dot * scale) + b);
+                peak = peak.max(score);
+                probability.push(score);
+            }
+            let scores = &mut probability[h * n..];
+            let mut denom = 0.0;
+            for score in &mut *scores {
+                *score = (*score - peak).exp();
+                denom += *score;
+            }
+            // Sink is the last logit, with no corresponding value vector.
+            let inv = (denom + (sink[h] - peak).exp()).recip();
+            for score in scores {
+                *score = bf(*score * inv);
+            }
+        }
+        finite("attention/bias", &bias)?;
+        finite("attention/probability", &probability)?;
+        trace.record("attention/bias", &bias);
+        trace.record("attention/probability", &probability);
+        Ok(probability)
+    }
+}
+
+#[cfg(test)]
+impl Slot {
+    /// Import the three preceding B2 input rows, not any graph outputs.
+    pub(super) fn seed(&mut self, kv: &[f32], histories: [&[f32]; 4]) -> Result<()> {
+        ensure!(
+            self.cursor == 0 && self.pending.is_none() && self.capacity() >= 3,
+            "invalid prefix state"
+        );
+        let k = self.shape.kv * self.shape.dim;
+        ensure!(kv.len() == 3 * 2 * k, "invalid prefix KV extent");
+        for (history, input) in self.history.iter().zip(histories) {
+            ensure!(
+                input.len() == 3 * history.shape()[2],
+                "invalid prefix history extent"
+            );
+        }
+        ensure!(
+            kv.iter()
+                .chain(histories.into_iter().flatten())
+                .all(|&x| x.is_finite() && bf(x) == x),
+            "expected finite BF16 prefix"
+        );
+        for (stream, plane) in [&mut self.keys, &mut self.values].into_iter().enumerate() {
+            let dst = plane.as_logical_mut_slice::<bf16>()?;
+            for (row, pair) in dst.chunks_exact_mut(k).zip(kv.chunks_exact(2 * k)) {
+                for (y, &x) in row.iter_mut().zip(&pair[stream * k..]) {
+                    *y = bf16::from_f32(x);
+                }
+            }
+        }
+        for (history, input) in self.history.iter_mut().zip(histories) {
+            for (dst, &x) in history
+                .as_logical_mut_slice::<bf16>()?
+                .iter_mut()
+                .zip(input)
+            {
+                *dst = bf16::from_f32(x);
+            }
+        }
+        self.cursor = 3;
+        Ok(())
+    }
+}

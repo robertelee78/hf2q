@@ -6,10 +6,10 @@ use mlx_native::ops::{inkling_activation as aq, inkling_expert as op};
 use mlx_native::{CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
 
 pub const CONTROL: &str = "inkling2-a566b244-pdecode-t-eager-cpu-v1";
-const K: usize = 2304;
+pub(super) const K: usize = 2304;
 const H: usize = 1152;
 const E: usize = 128;
-const S: usize = 8;
+pub(super) const S: usize = 8;
 const IDS: [u32; E] = {
     let mut ids = [0; E];
     let mut i = 0;
@@ -102,9 +102,23 @@ pub struct Layer {
     gate_up: Bank,
     up: MlxBuffer,
     down: Bank,
+    #[cfg(test)]
+    hit_ids: Option<[u32; S]>,
 }
 
 impl Layer {
+    fn expert_ids(&self) -> &[u32] {
+        #[cfg(test)]
+        if let Some(ids) = &self.hit_ids {
+            return ids;
+        }
+        &IDS
+    }
+
+    pub(super) fn is_nv(&self) -> bool {
+        self.format == Format::Nv
+    }
+
     /// Unique payload bytes. Does not include the artifact or allocator overhead.
     pub fn bytes(physical: usize) -> Result<usize> {
         let f = Format::layer(physical)?;
@@ -200,14 +214,16 @@ impl Layer {
                 weights: down,
                 factors: s2.map(load_f32).transpose()?,
             },
+            #[cfg(test)]
+            hit_ids: None,
         })
     }
 }
 
-struct Planes {
-    codes: MlxBuffer,
-    scales: MlxBuffer,
-    outer: Option<MlxBuffer>,
+pub(super) struct Planes {
+    pub(super) codes: MlxBuffer,
+    pub(super) scales: MlxBuffer,
+    pub(super) outer: Option<MlxBuffer>,
 }
 impl Planes {
     fn new(d: &MlxDevice, f: Format, rows: usize, width: usize) -> Result<Self> {
@@ -239,15 +255,15 @@ impl Planes {
 pub struct Workspace {
     format: Format,
     rows: usize,
-    logits: MlxBuffer,
-    ids: MlxBuffer,
-    weights: MlxBuffer,
-    first: Planes,
-    second: Planes,
-    w13: MlxBuffer,
-    mid: MlxBuffer,
-    down: MlxBuffer,
-    accumulated: MlxBuffer,
+    pub(super) logits: MlxBuffer,
+    pub(super) ids: MlxBuffer,
+    pub(super) weights: MlxBuffer,
+    pub(super) first: Planes,
+    pub(super) second: Planes,
+    pub(super) w13: MlxBuffer,
+    pub(super) mid: MlxBuffer,
+    pub(super) down: MlxBuffer,
+    pub(super) accumulated: MlxBuffer,
     output: MlxBuffer,
 }
 
@@ -335,7 +351,9 @@ impl Workspace {
         )?;
         let routing = op::Routing::Top8(&self.ids);
         q.dispatch(e, r, d, input, self.first.destination(), status)?;
-        b.dispatch_project(
+        // The packed control orders both projections identically across
+        // row counts. A different W13 reduction can change the W2 codes.
+        b.dispatch_ordered_project(
             e,
             r,
             d,
@@ -343,7 +361,7 @@ impl Workspace {
                 gate: layer.gate_up.arg(),
                 up,
             },
-            &IDS,
+            layer.expert_ids(),
             routing,
             self.first.source(),
             &self.w13,
@@ -351,12 +369,12 @@ impl Workspace {
         )?;
         b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
         q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
-        b.dispatch_project(
+        b.dispatch_ordered_project(
             e,
             r,
             d,
             op::Projection::W2(layer.down.arg()),
-            &IDS,
+            layer.expert_ids(),
             routing,
             self.second.source(),
             &self.down,
@@ -376,6 +394,9 @@ impl Workspace {
         Ok(&self.output)
     }
 }
+
+#[cfg(test)]
+pub(super) mod fixture;
 
 #[cfg(test)]
 mod tests;

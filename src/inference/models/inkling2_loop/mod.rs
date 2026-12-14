@@ -1,5 +1,6 @@
 //! Inkling physical-layer consumers. No family dispatch or product admission.
 pub mod experts;
+pub mod forward;
 
 #[cfg(test)]
 #[test]
@@ -15,7 +16,8 @@ fn inkling_native_inventory() -> anyhow::Result<()> {
         ),
         (
             "inkling_expert",
-            "router top8 nvfp4_mv nvfp4_mm mxfp8_mv mxfp8_mm swiglu reduce",
+            "router top8 nvfp4_mv nvfp4_mm mxfp8_mv mxfp8_mm swiglu reduce \
+             nvfp4_ordered_mv nvfp4_ordered_mm mxfp8_ordered_mv mxfp8_ordered_mm",
         ),
         ("inkling_state", "queries kv attention writer commit depth norm"),
     ] {

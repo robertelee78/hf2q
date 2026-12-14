@@ -1,0 +1,188 @@
+use super::*;
+
+impl Slot {
+    fn cache(&self) -> state::VisitCache<'_> {
+        state::VisitCache {
+            keys: &self.keys,
+            values: &self.values,
+            key_history: &self.history[0],
+            value_history: &self.history[1],
+            attention_history: &self.history[2],
+            ffn_history: &self.history[3],
+        }
+    }
+
+    pub(super) fn attention(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        trace: &mut Trace,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            return self.tiny_attention(w, trace);
+        }
+        let d = o.device;
+        let r = &mut o.registry;
+        if let Some(shape) = batch.attention_scratch_shape() {
+            if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
+                self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
+            }
+        }
+        let row = &self.row;
+        let [kt, vt] = self.kv_taps(w)?;
+        let mut e = d.command_encoder()?;
+        batch.dispatch_queries(
+            &mut e,
+            r,
+            d,
+            &row.q,
+            &row.rel,
+            w.get("attn_q_clip.scale")?,
+            w.get("attn_rel_clip.scale")?,
+            &row.query,
+            &row.relative,
+        )?;
+        batch.dispatch_kv(
+            &mut e,
+            r,
+            d,
+            &self.cache(),
+            &row.raw[0],
+            &row.raw[1],
+            kt,
+            vt,
+            row.dynamic.as_ref().map(|[k, v]| (k, v)),
+            &row.key,
+            &row.value,
+        )?;
+        batch.dispatch_attention(
+            &mut e,
+            r,
+            d,
+            &row.query,
+            &row.relative,
+            w.get("attn_rel_logits.weight")?,
+            &row.sink,
+            &row.gate,
+            &self.keys,
+            &self.values,
+            &row.key,
+            &row.value,
+            row.scratch.as_ref(),
+            &row.gated,
+        )?;
+        e.commit_and_wait()?;
+        if trace.enabled() {
+            self.probabilities(w, trace)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn writer(
+        &self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        live: &[f32],
+        ffn: bool,
+        trace: &mut Trace,
+    ) -> Result<Vec<f32>> {
+        let (site, taps, index) = if ffn {
+            ("ffn", w.taps("ffn_sconv.weight")?, 3)
+        } else {
+            ("writer", w.taps("attn_sconv.weight")?, 2)
+        };
+        let boundary = !ffn && w.physical() % 6 == 0;
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            let mut writer = self.tiny_conv(index, taps, None)?;
+            finite(site, &writer)?;
+            trace.record(site, &writer);
+            if !boundary {
+                for (x, &incoming) in writer.iter_mut().zip(live) {
+                    *x += incoming;
+                    if ffn {
+                        *x = bf(*x);
+                    }
+                }
+            }
+            return Ok(writer);
+        }
+        let d = o.device;
+        let r = &mut o.registry;
+        let shape = [1, self.shape.width];
+        let live = upload(d, DType::F32, &shape, live)?;
+        let result = alloc(d, DType::F32, &shape)?;
+        let save = (boundary || trace.enabled())
+            .then(|| alloc(d, DType::F32, &shape))
+            .transpose()?;
+        let raw = &self.row.raw[index];
+        let mut cache = self.cache();
+        let finish = if boundary {
+            state::Finish::Boundary {
+                save: save.as_ref().context("missing boundary block")?,
+            }
+        } else if ffn {
+            state::Finish::Ffn
+        } else {
+            state::Finish::Attention
+        };
+        let mut e = d.command_encoder()?;
+        batch.dispatch_writer(&mut e, r, d, &cache, raw, taps, &live, finish, &result)?;
+        // The ordinary finishes fuse the addition. Expose the unadded writer
+        // via the same native boundary kernel and the same pre-commit history;
+        // never subtract rounded outputs or feed the diagnostic back in.
+        let writer = if let Some(save) = save.as_ref().filter(|_| !boundary) {
+            let writer = alloc(d, DType::F32, &shape)?;
+            if ffn {
+                std::mem::swap(&mut cache.attention_history, &mut cache.ffn_history);
+            }
+            batch.dispatch_writer(
+                &mut e,
+                r,
+                d,
+                &cache,
+                raw,
+                taps,
+                &live,
+                state::Finish::Boundary { save },
+                &writer,
+            )?;
+            Some(writer)
+        } else {
+            None
+        };
+        e.commit_and_wait()?;
+        if trace.enabled() {
+            let conv = writer
+                .as_ref()
+                .unwrap_or(&result)
+                .as_logical_slice::<f32>()?;
+            finite(site, conv)?;
+            trace.record(site, conv);
+        }
+        floats(&result)
+    }
+
+    pub(super) fn commit(&mut self, o: &mut Ops<'_>, batch: state::Batch) -> Result<()> {
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            return self.tiny_commit();
+        }
+        let mut e = o.device.command_encoder()?;
+        batch.dispatch_commit(
+            &mut e,
+            &mut o.registry,
+            o.device,
+            &self.cache(),
+            &self.row.key,
+            &self.row.value,
+            self.row.raw.each_ref(),
+            &[1],
+        )?;
+        e.commit_and_wait()?;
+        Ok(())
+    }
+}
