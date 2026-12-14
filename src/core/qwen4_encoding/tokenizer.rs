@@ -20,6 +20,35 @@ pub(super) const END_CALL: u32 = 248059;
 pub(super) const THINK: u32 = 248068;
 pub(super) const END_THINK: u32 = 248069;
 
+pub(crate) const TOKENIZER_FILES: [(&str, &str); 3] = [
+    ("tiktoken.model", "tokenizer.qwen4.tiktoken_model"),
+    ("tokenizer_config.json", "tokenizer.qwen4.tokenizer_config"),
+    ("generation_config.json", "tokenizer.qwen4.generation_config"),
+];
+
+pub(crate) fn verified_gguf_tokenizer(file: &mlx_native::gguf::GgufFile) -> Result<[&str; 3]> {
+    use mlx_native::gguf::MetadataValue as V;
+    ensure!(
+        file.metadata_string("general.architecture") == Some("qwen4exp")
+            && file.metadata_string("tokenizer.ggml.model") == Some("qwen4")
+            && file.metadata_u32("tokenizer.ggml.bos_token_id") == Some(BASE)
+            && file.metadata_u32("tokenizer.ggml.eos_token_id") == Some(EOS[0])
+            && matches!(file.metadata("tokenizer.qwen4.eos_token_ids"), Some(V::Array(ids))
+                if ids.len() == EOS.len() && ids.iter().zip(EOS).all(|(x, y)| matches!(x, V::Int32(n) if *n == y as i32))),
+        "Qwen4 GGUF tokenizer protocol or stop IDs mismatch"
+    );
+    let lock: Value = serde_json::from_str(include_str!("../../../docs/research/adr069-hub-lock.json"))?;
+    let mut result = [""; 3];
+    for (out, (name, key)) in result.iter_mut().zip(TOKENIZER_FILES) {
+        *out = file.metadata_string(key).with_context(|| format!("missing {key}"))?;
+        let member = &lock["target"]["files"][name];
+        ensure!(out.len() as u64 == member["size"]
+            && hex::encode(Sha256::digest(out.as_bytes())) == member["sha256"],
+            "Qwen4 identity mismatch: {name}");
+    }
+    Ok(result)
+}
+
 /// Only the original pinned ranks and token spellings define the protocol.
 /// Never resolve a template, load Python or use the GPT-2 display alphabet.
 pub struct Qwen4Tokenizer(pub(super) CoreBPE);
@@ -40,14 +69,26 @@ impl Qwen4Tokenizer {
             );
             Ok(bytes)
         };
-        let config: Value = serde_json::from_slice(&read("tokenizer_config.json")?)?;
-        let generation: Value = serde_json::from_slice(&read("generation_config.json")?)?;
+        Self::from_parts(
+            std::str::from_utf8(&read("tiktoken.model")?)?,
+            &read("tokenizer_config.json")?,
+            &read("generation_config.json")?,
+        )
+    }
+
+    pub fn from_gguf(file: &mlx_native::gguf::GgufFile) -> Result<Self> {
+        let [model, config, generation] = verified_gguf_tokenizer(file)?;
+        Self::from_parts(model, config.as_bytes(), generation.as_bytes())
+    }
+
+    fn from_parts(model: &str, config: &[u8], generation: &[u8]) -> Result<Self> {
+        let config: Value = serde_json::from_slice(config)?;
+        let generation: Value = serde_json::from_slice(generation)?;
         ensure!(
             generation["eos_token_id"] == serde_json::json!(EOS),
             "Qwen4 EOS mismatch"
         );
-        let bytes = read("tiktoken.model")?;
-        let ranks = std::str::from_utf8(&bytes)?
+        let ranks = model
             .lines()
             .enumerate()
             .map(|(i, line)| {
