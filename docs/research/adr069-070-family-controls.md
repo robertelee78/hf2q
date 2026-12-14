@@ -4,6 +4,24 @@
 
 **Scope:** a freeze of available evidence and the rules for admitting changes, **not** a hardware pass on the cut. Neither the published release nor the earlier Studio job was built from this cut. No candidate comparison, new model qualification, speed claim, or release is implied. Before touching a shared behavior, list the affected cells below, including negative paths, and seal fresh pre-change evidence on the exact cut for every affected cell. An unavailable model, missing route, undocumented intervention identity, absent matched baseline, unverified producer, failed original gate or unresolved reference difference **blocks that change**. Preserve the failure. Do not count a different checkpoint, a loader test, an issue comment or a passing sibling as the missing measurement. Extend a missing control under independent review *before* changing the behavior; never allow a new family to supply its own existing-family oracle. Run only affected controls at integration.
 
+The [pre-change probe receipt](adr069-070-prechange-probes.json) binds the actual locked cut build and its 14 `generate` refusals, including the separate 1017 refusal. All 69 distinct tests in the eleven hosted-safe groups passed on the M5 Max. Commands, passed leaves and stdout digests identify the original observations. Durations in Cargo logs are not equality targets. `microscaling` sets `HF2Q_UNSAFE_EXPERIMENTS=1` only for its subprocess. The four `*-model` groups listed under `not_run` still need the exact artifacts; these results do not establish model performance or invariance.
+
+Reproduce from a clean checkout of the control cut, with `B4` pointing to this trusted harness. Build the release CLI **after** the integration tests: Cargo may replace the binary with a test-feature build.
+
+```bash
+set -eu
+for group in dispatch convert grammar dflash microscaling gdn glp graft cancel fatal ds-state; do
+  python3 -B "$B4/scripts/verify_family_controls.py" 069 --probe "$group"
+done
+cargo build --release --locked --bin hf2q
+BIN="${CARGO_TARGET_DIR:-target}/release/hf2q"
+for story in 069 070; do
+  python3 -B "$B4/scripts/verify_family_controls.py" "$story" --cli "$BIN"
+done
+```
+
+Later comparisons are cumulative against this same cut, not the last passing branch. An intentional change to a frozen field requires an independently reviewed control amendment before comparison.
+
 ## Authentication and observed controls
 
 From a trusted checkout, with Python 3.11+, `gh`, `jq`, Bash and the repository's normal receipt tools:

@@ -20,6 +20,19 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = 'robertelee78/hf2q'
 FREEZE = ROOT / 'docs/research/adr069-070-family-controls.json'
 DIGEST = '76536684de3173b5ec05ce4cedd2fe8a1526a7cc1c6682e67b549072e6b06666'
+PROBE_DIGEST = 'eb70d4b1d3b33a7a4533bb718d19cdb9cd1c04fec85c88d11b77b9adb261be5f'
+
+
+def prechange(base):
+    raw = FREEZE.with_name('adr069-070-prechange-probes.json').read_bytes()
+    require(sha(raw) == PROBE_DIGEST, 'pre-change probes changed')
+    receipt = loads(raw)
+    require(receipt['cut'] == base, 'wrong pre-change cut')
+    groups = receipt['probes']
+    require(groups.keys() == TESTS.keys() - set(receipt['not_run']), 'missing control group')
+    for name, group in groups.items():
+        require(group['passed'] == sorted(TESTS[name]), 'changed control selectors: ' + name)
+    return receipt
 
 
 def lock():
@@ -230,6 +243,8 @@ def main():
     args = parser.parse_args()
     data = lock()
     report = {'freeze': local(data, args.story)}
+    before = prechange(data['base'])
+    report['prechange'] = {'sha256': PROBE_DIGEST, 'not_run': before['not_run']}
     if args.github:
         report['published'] = published(data)
     if args.archive:
@@ -242,6 +257,7 @@ def main():
         report['published_cli_refusals'] = list(rows)
     if args.cli:
         report['cli'] = dict(binary_sha256=file_sha(args.cli), refusals=cli_probes(args.cli, False))
+        require(report['cli']['refusals'] == before['cli']['refusals'], 'cut CLI refusal drift')
     if args.probe:
         # The joint-decode and Gemma full-input tests require official
         # artifacts. They are not the operator's default release models.

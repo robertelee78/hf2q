@@ -1,0 +1,405 @@
+{
+  "schema": "hf2q.family-controls.pre-change.v1",
+  "cut": "3a0b41e66c8c8265c8ed4d565267662de854355b",
+  "rustc": "1.99.1 (58cf8f9c3 2026-10-13) aarch64-apple-darwin",
+  "cargo_lock_sha256": "692bef452e6b30e89a28ebd84a03e66e2b8630f885981cefd3960eb44fac23eb",
+  "native": "registry mlx-native 0.28.2",
+  "cli_build": "cargo build --release --locked --bin hf2q",
+  "cli": {
+    "binary_sha256": "9c4778078df7b71abbf3b29c98b0f21dc99ef9b5541c50b2ded0270b70c9bfb3",
+    "refusals": {
+      "bert": {
+        "exit": 1,
+        "header": "e94cee1a1587c315ea4d081aec934492e3c8795dc7edb291bcaa01a5b87847f2",
+        "reason": "unsupported GGUF general.architecture=\"bert\""
+      },
+      "deepseek41": {
+        "exit": 1,
+        "header": "14c0de08b9e14544c82b9dc8cef072abd9cbfd09af53560e950f0301295ecccd",
+        "reason": "deepseek41 inference graph is not qualified or admitted"
+      },
+      "deepseek4_fake": {
+        "exit": 1,
+        "header": "78d2c8ffc09853db11079695524320579a114ffeb32f750a841d284c59d283e6",
+        "reason": "unsupported GGUF general.architecture=\"deepseek4_fake\""
+      },
+      "gemma4-copy": {
+        "exit": 1,
+        "header": "a06aaee829fdf3c4ad0af2862bd2f547d580f44733062b9fabf53eed7d3d9877",
+        "reason": "unsupported GGUF general.architecture=\"gemma4-copy\""
+      },
+      "inkling2-mini-gemma4": {
+        "exit": 1,
+        "header": "c02244bdac9aecc3d9426ca56147e36751d0063730ca2c10ac59e9ed4a02097f",
+        "reason": "unsupported GGUF general.architecture=\"inkling2-mini-gemma4\""
+      },
+      "llama": {
+        "exit": 1,
+        "header": "bbaad786283adbc7a61035a46b408fc349ee3bd53822b15a5a3b300c1fc343f7",
+        "reason": "unsupported GGUF general.architecture=\"llama\""
+      },
+      "minimax_m2": {
+        "exit": 1,
+        "header": "297022889bacd29ff17b52693694c7eb86f7d66d63c101d5c0544cba8b09ab11",
+        "reason": "unsupported GGUF general.architecture=\"minimax_m2\""
+      },
+      "nomic-bert": {
+        "exit": 1,
+        "header": "0db17fcbe46b2e8ccae76ed51a090a169cba7ecaa5860ff3da9306e1605695fe",
+        "reason": "unsupported GGUF general.architecture=\"nomic-bert\""
+      },
+      "not-qwen35moe": {
+        "exit": 1,
+        "header": "2537df153e1e55c89dd2d6cedbae6f7ba3b5a162d694f1c8a8254ce8787d2e6b",
+        "reason": "unsupported GGUF general.architecture=\"not-qwen35moe\""
+      },
+      "qwen3_vl": {
+        "exit": 1,
+        "header": "a5cfd14d63cb0b3b911519f6ad9ee522e4771deb2e043a1248285b3d4259b538",
+        "reason": "Qwen3-VL (dense, general.architecture = \"qwen3_vl\")"
+      },
+      "qwen3moe": {
+        "exit": 1,
+        "header": "163cfa2ea6ce924a6ef16521d91951327db0c1382ea98fbd355dfb752b5076a9",
+        "reason": "unsupported GGUF general.architecture=\"qwen3moe\""
+      },
+      "qwen3vl": {
+        "exit": 1,
+        "header": "950f12aacb722d06d9f0a0f965366f3613872e3ed2cc6417cdd073e7956f4344",
+        "reason": "Qwen3-VL (dense, general.architecture = \"qwen3vl\")"
+      },
+      "qwen3vlmoe": {
+        "exit": 1,
+        "header": "a68b015985237bae689e6252471da4e185379d0ec1919217db7fcd45e2c38e2e",
+        "reason": "Qwen3-VL (MoE, general.architecture = \"qwen3vlmoe\")"
+      },
+      "qwen4-not-qwen35": {
+        "exit": 1,
+        "header": "822c34ee5ea66e7facca40956ec5d4f9e1277459891f58b61b2d271f8e8e868c",
+        "reason": "unsupported GGUF general.architecture=\"qwen4-not-qwen35\""
+      }
+    }
+  },
+  "probes": {
+    "dispatch": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "hosted_resolution_kata_unknown_architecture_is_never_approximated",
+        "registration_resolves_from_the_gguf_architecture_not_the_display_name",
+        "load_engine_rejects_unknown_arch_without_gemma_fallback",
+        "iter227_does_not_regress_qwen35_dispatch",
+        "iter227_load_engine_rejects_qwen3vlmoe_with_moe_specific_error",
+        "deepseek41_ids_never_match_0731_or_leak_either_dsml_surface",
+        "deepseek_direct_loader_rejects_1017_before_0731_tokenizer_and_cache",
+        "deepseek_generate_distinguishes_native_0731_from_unadmitted_1017"
+      ],
+      "log_sha256": "f9ed6fd432140979793acf9ce99ca191bc988e02c504b653ec45142e582563fc",
+      "passed": [
+        "deepseek41_ids_never_match_0731_or_leak_either_dsml_surface",
+        "deepseek_direct_loader_rejects_1017_before_0731_tokenizer_and_cache",
+        "deepseek_generate_distinguishes_native_0731_from_unadmitted_1017",
+        "hosted_resolution_kata_unknown_architecture_is_never_approximated",
+        "iter227_does_not_regress_qwen35_dispatch",
+        "iter227_load_engine_rejects_qwen3vlmoe_with_moe_specific_error",
+        "load_engine_rejects_unknown_arch_without_gemma_fallback",
+        "registration_resolves_from_the_gguf_architecture_not_the_display_name"
+      ]
+    },
+    "convert": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--test",
+        "convert_integration",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "convert_llama3_tiny_round_trip",
+        "convert_unsupported_arch_errors_typed",
+        "convert_qwen38_dense_tiny_round_trip",
+        "convert_qwen38_default_produces_projector_bound_pair",
+        "convert_gemma4_real_arch_round_trip",
+        "convert_gemma4_default_produces_projector_bound_pair",
+        "convert_q5_k_m_tiny_qwen35moe_round_trip"
+      ],
+      "log_sha256": "aa6cdd5c644105ca0accf9e2a318ce3c7b8af896da20e0abde9c6f2c789ba630",
+      "passed": [
+        "convert_gemma4_default_produces_projector_bound_pair",
+        "convert_gemma4_real_arch_round_trip",
+        "convert_llama3_tiny_round_trip",
+        "convert_q5_k_m_tiny_qwen35moe_round_trip",
+        "convert_qwen38_default_produces_projector_bound_pair",
+        "convert_qwen38_dense_tiny_round_trip",
+        "convert_unsupported_arch_errors_typed"
+      ]
+    },
+    "grammar": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "engine_token_bytes_table_matches_per_id_raw_bytes",
+        "byte_level_pieces_carry_raw_bytes",
+        "gemma_byte_fallback_tokens_carry_raw_bytes",
+        "grammar_rejects_lone_continuation_byte_inside_json_string",
+        "agentic_grammar_contract_cross_family_question_rejects_null_header",
+        "locked_policy_rejects_caller_constraints_and_activation_modifiers_before_mutation"
+      ],
+      "log_sha256": "12a4a4548138e7f1dda78bf279f736a14b01458a051e2bfeef28ace4a5d950da",
+      "passed": [
+        "agentic_grammar_contract_cross_family_question_rejects_null_header",
+        "byte_level_pieces_carry_raw_bytes",
+        "engine_token_bytes_table_matches_per_id_raw_bytes",
+        "gemma_byte_fallback_tokens_carry_raw_bytes",
+        "grammar_rejects_lone_continuation_byte_inside_json_string",
+        "locked_policy_rejects_caller_constraints_and_activation_modifiers_before_mutation"
+      ]
+    },
+    "dflash": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "rejects_cross_family_shape_instead_of_approximating",
+        "cross_family_target_is_rejected",
+        "parses_pinned_qwen38_contract",
+        "parses_nested_gemma4_speculators_contract",
+        "the_kill_switch_resolves_exactly_the_route_set_of_main",
+        "a_checkpoint_the_adapter_check_does_not_bind_is_not_used",
+        "a_target_that_differs_in_one_shape_keeps_the_route_set_of_main",
+        "auto_qualifies_a_moe_target_only_with_its_batched_verification_route",
+        "configurations_dflash2_never_served_stay_unserved_without_an_error",
+        "a_compatible_external_q8_target_publishes_its_partial_profile_without_leaking_routes"
+      ],
+      "log_sha256": "d1e5b4bdf9c16ab0319f47dee5d5cb3f59041bd6937655202efa0927c72881ec",
+      "passed": [
+        "a_checkpoint_the_adapter_check_does_not_bind_is_not_used",
+        "a_compatible_external_q8_target_publishes_its_partial_profile_without_leaking_routes",
+        "a_target_that_differs_in_one_shape_keeps_the_route_set_of_main",
+        "auto_qualifies_a_moe_target_only_with_its_batched_verification_route",
+        "configurations_dflash2_never_served_stay_unserved_without_an_error",
+        "cross_family_target_is_rejected",
+        "parses_nested_gemma4_speculators_contract",
+        "parses_pinned_qwen38_contract",
+        "rejects_cross_family_shape_instead_of_approximating",
+        "the_kill_switch_resolves_exactly_the_route_set_of_main"
+      ]
+    },
+    "microscaling": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "raw_mxfp4_production_conversion_preserves_all_codes_scales_and_receipts",
+        "raw_mxfp4_reserved_scale_refusal_preserves_existing_artifact_and_proofs",
+        "engram_mxfp8_crosses_bounded_source_shards_and_preserves_extreme_scale_bytes",
+        "raw_engram_native_type43_has_264_byte_rows_final_member_and_unchanged_source_evidence",
+        "gguf_patch_preserves_extent_classified_mxfp8_in_place"
+      ],
+      "log_sha256": "5724d4905923e74b7dda32e9570b66adbf7df315f0bca84afff445da39803c72",
+      "passed": [
+        "engram_mxfp8_crosses_bounded_source_shards_and_preserves_extreme_scale_bytes",
+        "gguf_patch_preserves_extent_classified_mxfp8_in_place",
+        "raw_engram_native_type43_has_264_byte_rows_final_member_and_unchanged_source_evidence",
+        "raw_mxfp4_production_conversion_preserves_all_codes_scales_and_receipts",
+        "raw_mxfp4_reserved_scale_refusal_preserves_existing_artifact_and_proofs"
+      ]
+    },
+    "gdn": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "full_delta_net_layer_gpu_matches_cpu_ref",
+        "gpu_state_propagation_chunked_vs_monolithic",
+        "delta_net_layer_seq1_plus_seq1_eq_seq2_at_same_initial_state",
+        "chunk_arena_byte_exact_parity_at_seq128",
+        "chunk_path_rejects_qk_l2norm_in_kernel"
+      ],
+      "log_sha256": "d705e2ac85111503bcfce7235172214191466a065014f6b1d03ad69031addb69",
+      "passed": [
+        "chunk_arena_byte_exact_parity_at_seq128",
+        "chunk_path_rejects_qk_l2norm_in_kernel",
+        "delta_net_layer_seq1_plus_seq1_eq_seq2_at_same_initial_state",
+        "full_delta_net_layer_gpu_matches_cpu_ref",
+        "gpu_state_propagation_chunked_vs_monolithic"
+      ]
+    },
+    "glp": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "original_repository_artifacts",
+        "legacy_site_width_and_mode_matrix",
+        "same_family_and_shape_cannot_hide_revision_mismatch",
+        "cache_key_partitions_effective_dose_raw_values_mode_and_visit",
+        "logical_visits_do_not_broadcast_and_only_declared_physical_sharing_does",
+        "locked_four_stream_and_writer_shapes_are_distinct_from_0731_and_the_b3_fixture",
+        "extension_cannot_downgrade_or_skip_an_identity_check"
+      ],
+      "log_sha256": "1c1e470a65b652fcdfaf26aec7747b99348083b2ce8a7bc206cccd2cda97b3cc",
+      "passed": [
+        "cache_key_partitions_effective_dose_raw_values_mode_and_visit",
+        "extension_cannot_downgrade_or_skip_an_identity_check",
+        "legacy_site_width_and_mode_matrix",
+        "locked_four_stream_and_writer_shapes_are_distinct_from_0731_and_the_b3_fixture",
+        "logical_visits_do_not_broadcast_and_only_declared_physical_sharing_does",
+        "original_repository_artifacts",
+        "same_family_and_shape_cannot_hide_revision_mismatch"
+      ]
+    },
+    "graft": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "frozen_v1_bytes_identity_and_bind_boundaries",
+        "region_schema_is_closed_typed_and_pinned",
+        "linear_attention_layer_in_bank_is_fatal_and_named",
+        "graft_identity_separates_configurations",
+        "no_guessed_missing_aliased_or_corrupt_index_payloads",
+        "bound_graft_keeps_eligible_requests_off_mtp_at_admission_and_prefill",
+        "graft_configuration_is_part_of_lcp_identity"
+      ],
+      "log_sha256": "6dabcec46f65a9925ce18394e4f19600155c655f4b1b0172f337a35daeb6fddb",
+      "passed": [
+        "bound_graft_keeps_eligible_requests_off_mtp_at_admission_and_prefill",
+        "frozen_v1_bytes_identity_and_bind_boundaries",
+        "graft_configuration_is_part_of_lcp_identity",
+        "graft_identity_separates_configurations",
+        "linear_attention_layer_in_bank_is_fatal_and_named",
+        "no_guessed_missing_aliased_or_corrupt_index_payloads",
+        "region_schema_is_closed_typed_and_pinned"
+      ]
+    },
+    "cancel": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "paired_restore_and_cancellation_recover_wrapped_parents_without_touching_peers",
+        "cancellation_mid_verified_drain_publishes_nothing_and_anchor_rewinds_target_and_mtp",
+        "ancestor_fork_cancellation_preserves_native_main_with_stored_or_refused_spill"
+      ],
+      "log_sha256": "ab2d3f5de1b5edb3ec2c19e9bdadb7e8f9ba1904d29567ee2111c80c3a5d04c7",
+      "passed": [
+        "ancestor_fork_cancellation_preserves_native_main_with_stored_or_refused_spill",
+        "cancellation_mid_verified_drain_publishes_nothing_and_anchor_rewinds_target_and_mtp",
+        "paired_restore_and_cancellation_recover_wrapped_parents_without_touching_peers"
+      ]
+    },
+    "fatal": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "active_stream_receives_one_fatal_error_and_no_done_event",
+        "fatal_close_drains_request_sent_through_preclose_permit",
+        "saturated_fatal_stream_cannot_block_later_reply_fanout",
+        "dead_engine_in_pool_keeps_health_live_and_readiness_unavailable",
+        "a_failed_request_on_an_unhealthy_engine_does_not_touch_the_gpu_again"
+      ],
+      "log_sha256": "aaadeb83a96fd6e8c55f20fca46e7da3b67df1c224af9325262865c9d06f48e2",
+      "passed": [
+        "a_failed_request_on_an_unhealthy_engine_does_not_touch_the_gpu_again",
+        "active_stream_receives_one_fatal_error_and_no_done_event",
+        "dead_engine_in_pool_keeps_health_live_and_readiness_unavailable",
+        "fatal_close_drains_request_sent_through_preclose_permit",
+        "saturated_fatal_stream_cannot_block_later_reply_fanout"
+      ]
+    },
+    "ds-state": {
+      "command": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--bin",
+        "hf2q",
+        "--",
+        "--include-ignored",
+        "--test-threads=1",
+        "effective_modes_and_each_artifact_have_distinct_keys",
+        "keys_bind_each_source_edge_compression_slot_and_graph_parameters",
+        "keys_bind_actual_engram_geometry_mapping_and_candidate_parameters",
+        "prefix_checks_the_schedule_not_just_buffer_sizes",
+        "restore_rejects_a_snapshot_from_a_different_cache_plan",
+        "supervisor_commit_gate_controls_cache_cursor_publication"
+      ],
+      "log_sha256": "2f9f83fecbb2d7e65de4e54aa73d72d85b5b864d0427e9c01746150971603d06",
+      "passed": [
+        "effective_modes_and_each_artifact_have_distinct_keys",
+        "keys_bind_actual_engram_geometry_mapping_and_candidate_parameters",
+        "keys_bind_each_source_edge_compression_slot_and_graph_parameters",
+        "prefix_checks_the_schedule_not_just_buffer_sizes",
+        "restore_rejects_a_snapshot_from_a_different_cache_plan",
+        "supervisor_commit_gate_controls_cache_cursor_publication"
+      ]
+    }
+  },
+  "not_run": [
+    "qwen36-model",
+    "qwen38-model",
+    "gemma-cancel-model",
+    "dflash-model"
+  ]
+}
