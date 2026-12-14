@@ -34,12 +34,16 @@ const CALL: u32 = 200049;
 const PATCH: u32 = 200054;
 const TOOL_TEXT: u32 = 200057;
 
-pub(crate) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
+pub(crate) fn asset_lock(name: &str) -> &'static Value {
     static LOCK: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../docs/research/adr070-hub-lock.json"))
             .expect("ADR-070 H lock")
     });
-    let lock = &LOCK["target"]["files"][name];
+    &LOCK["target"]["files"][name]
+}
+
+pub(crate) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
+    let lock = asset_lock(name);
     let size = lock["size"]
         .as_u64()
         .context("missing tokenizer asset lock")?;

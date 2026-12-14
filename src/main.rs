@@ -444,7 +444,12 @@ fn run(cli: Cli) -> Result<(), AppError> {
         Command::Cache(args) => serve::cmd_cache(args).map_err(AppError::Input),
         Command::Convert(args) => {
             if let Some(family) = &args.experimental_family {
-                return convert::arch::qwen4exp::convert(
+                let convert = if family == arch::entries::inkling2_loop::ENTRY.arch {
+                    convert::arch::inkling2_loop::convert
+                } else {
+                    convert::arch::qwen4exp::convert
+                };
+                return convert(
                     family,
                     args.hf_dir.as_deref().expect("clap requires hf_dir"),
                     args.quant.as_deref().expect("clap requires quant"),
@@ -477,7 +482,7 @@ fn cmd_catalog(
         .inspect_catalog(arch, path, projector)
         .map_err(AppError::Input)?;
     println!("{report}");
-    if !core::split_artifact::is_split_document_path(path) || arch != "qwen4exp" {
+    if !core::split_artifact::is_split_document_path(path) || !matches!(arch, "qwen4exp" | "inkling2_loop") {
         println!("Catalog only: no payload verification, conversion or runtime admission.");
     }
     Ok(())

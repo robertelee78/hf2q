@@ -356,3 +356,29 @@ fn inkling_catalog_needs_both_opt_ins_and_never_admits_a_graph() {
         .assert().failure().stderr(predicate::str::contains("inkling2_loop): weight conversion"));
     assert!(!output.exists());
 }
+
+#[test]
+fn inkling_bundle_rejects_ambiguous_or_incomplete_conversion_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("model.hf2q.json");
+    let convert = |profile: &str| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env_remove("HF2Q_UNSAFE_EXPERIMENTS")
+            .arg("convert").arg(root.path())
+            .args(["--experimental-family", "inkling2_loop", "--quant", profile, "--output"])
+            .arg(&output);
+        cmd
+    };
+    let profile = "inkling2-source-preserved";
+    convert(profile).assert().failure().stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    for wrong in ["bf16", "q8_0", "nvfp4"] {
+        convert(wrong).env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .assert().failure().stderr(predicate::str::contains("requires --quant inkling2-source-preserved"));
+    }
+    convert(profile).env("HF2Q_UNSAFE_EXPERIMENTS", "1").arg("--text-only")
+        .assert().failure().stderr(predicate::str::contains("requires both vision and MTP"));
+    convert(profile).env("HF2Q_UNSAFE_EXPERIMENTS", "1").arg("--mmproj")
+        .assert().failure().stderr(predicate::str::contains("cannot be used with"));
+    assert!(!output.exists());
+    assert!(!root.path().join(".hf2q-split-generations").exists());
+}

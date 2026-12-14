@@ -1,7 +1,7 @@
-//! HF display vocabulary and original template for GGUF interoperability only.
+//! Pinned runtime ranks and controls alongside the interoperable display vocabulary.
 use crate::backends::gguf::types::MetaValue as M;
 use crate::core::inkling_encoding::{asset, InklingTokenizer, EOS, ORDINARY, TOKENS};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -9,6 +9,7 @@ use std::path::Path;
 struct Tokenizer {
     model: Model,
     added_tokens: Vec<Special>,
+    pre_tokenizer: serde_json::Value,
 }
 #[derive(Deserialize)]
 struct Model {
@@ -27,7 +28,12 @@ impl InklingTokenizer {
         let Tokenizer {
             model,
             added_tokens,
+            pre_tokenizer,
         } = serde_json::from_slice(&asset(root, "tokenizer.json")?)?;
+        let pattern = pre_tokenizer["pretokenizers"][0]["pattern"]["Regex"]
+            .as_str()
+            .context("missing Inkling splitter")?;
+        let text = |name| -> Result<M> { Ok(M::String(String::from_utf8(asset(root, name)?)?)) };
         ensure!(
             model.vocab.len() == ORDINARY as usize
                 && added_tokens.len() == (TOKENS - ORDINARY) as usize,
@@ -52,6 +58,11 @@ impl InklingTokenizer {
         let mut types = vec![1; ORDINARY as usize];
         types.resize(TOKENS as usize, 3);
         Ok(vec![
+            ("tokenizer.inkling2.ranks", text("tiktoken/tokenizer.model")?),
+            ("tokenizer.inkling2.config", text("tokenizer_config.json")?),
+            ("tokenizer.inkling2.pattern", M::String(pattern.into())),
+            ("tokenizer.inkling2.special_tokens", text("special_tokens_map.json")?),
+            ("inkling2_loop.generation_config", text("generation_config.json")?),
             ("tokenizer.ggml.model", M::String("gpt2".into())),
             // H's 153-token classifier digest 5635e1c8… selects inkling2 at P.
             ("tokenizer.ggml.pre", M::String("inkling2".into())),
@@ -63,10 +74,7 @@ impl InklingTokenizer {
             ("tokenizer.ggml.eos_token_id", M::U32(EOS)),
             ("tokenizer.ggml.eot_token_id", M::U32(EOS)),
             ("tokenizer.ggml.padding_token_id", M::U32(199999)),
-            (
-                "tokenizer.chat_template",
-                M::String(String::from_utf8(asset(root, "chat_template.jinja")?)?),
-            ),
+            ("tokenizer.chat_template", text("chat_template.jinja")?),
         ])
     }
 }
@@ -116,6 +124,12 @@ fn exported_gguf_matches_h_vocabulary_merges_and_stop_policy() -> Result<()> {
         gguf.metadata("tokenizer.ggml.eos_token_id"),
         Some(V::Uint32(200006))
     ));
+    let ranks = asset(&root, "tiktoken/tokenizer.model")?;
+    assert!(matches!(gguf.metadata("tokenizer.inkling2.ranks"), Some(V::String(s)) if s.as_bytes() == ranks));
+    assert_eq!(
+        gguf.metadata_string("tokenizer.inkling2.pattern"),
+        source["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"].as_str()
+    );
     let template = asset(&root, "chat_template.jinja")?;
     assert!(
         matches!(gguf.metadata("tokenizer.chat_template"),Some(V::String(s)) if s.as_bytes()==template)

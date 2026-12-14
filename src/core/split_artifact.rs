@@ -27,6 +27,12 @@ pub(crate) const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_PUBLICATION_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_GGUF_MEMBERS: usize = 65_535;
 
+// Wire 40 cannot carry split.* metadata. The generation still binds three
+// independent GGUFs, with exactly one unsplit text member.
+pub(crate) const INKLING_PROFILE: &str = "inkling2-source-preserved";
+pub(crate) const INKLING_TEXT: &str = "inkling2.gguf";
+pub(crate) const INKLING_RECEIPT: &str = "conversion.tensor-receipt.json";
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SplitArtifactError {
     #[error("split artifact I/O at {path}: {source}")]
@@ -211,7 +217,21 @@ impl SplitBundleManifest {
         validate_label(&self.profile)?;
         validate_label(&self.text.architecture)?;
         validate_embedding(self.text.embedding_length)?;
-        if self.text.shards.len() < 2
+        let inkling = self.text.architecture == "inkling2_loop";
+        if inkling != (self.profile == INKLING_PROFILE) {
+            return Err(invalid("Inkling architecture/profile mismatch"));
+        }
+        if inkling
+            && (self.text.embedding_length != 2304
+                || self.text.shards.len() != 1
+                || self.text.shards[0].name != INKLING_TEXT
+                || self.companions.len() != 2
+                || self.evidence.len() != 1
+                || self.evidence[0].name != INKLING_RECEIPT)
+        {
+            return Err(invalid("expected complete Inkling text, vision, MTP and receipt bundle"));
+        }
+        if (!inkling && self.text.shards.len() < 2)
             || self.text.shards.len() > MAX_GGUF_MEMBERS
             || self.companions.len() > 2
             || self.evidence.len() > 64
@@ -223,7 +243,7 @@ impl SplitBundleManifest {
                 .is_none_or(|n| n > MAX_GGUF_MEMBERS)
         {
             return Err(invalid(
-                "split manifest member count exceeds bounds (at least two text members required)",
+                "manifest member count exceeds bounds (split text requires at least two shards)",
             ));
         }
         if text_set_identity(&self.text.shards)? != self.text.identity_sha256 {
@@ -231,6 +251,44 @@ impl SplitBundleManifest {
                 "declared text-set identity does not bind every ordered shard",
             ));
         }
+        if !inkling {
+            self.validate_split_names()?;
+        }
+        let mut roles = HashSet::new();
+        for companion in &self.companions {
+            validate_label(&companion.architecture)?;
+            validate_embedding(companion.embedding_length)?;
+            let (role, name, valid_arch) = match companion.role {
+                SplitCompanionRole::VisionProjector => (
+                    0, "mmproj.gguf", !inkling || companion.architecture == "inkling2_vision",
+                ),
+                SplitCompanionRole::DsparkDrafter => (
+                    1, "dspark.gguf",
+                    matches!((self.text.architecture.as_str(), companion.architecture.as_str()),
+                        ("deepseek41", "dflash") | ("inkling2_loop", "inkling2_mtp")),
+                ),
+            };
+            if !valid_arch || !roles.insert(role)
+                || companion.embedding_length != self.text.embedding_length
+                || companion.target_identity_sha256 != self.text.identity_sha256
+                || companion.file.name != name
+            {
+                return Err(invalid("companion role/name/geometry must uniquely bind the whole text set"));
+            }
+        }
+        let mut names = HashSet::with_capacity(self.text.shards.len() + self.evidence.len() + 4);
+        names.insert(SPLIT_MANIFEST_FILE);
+        names.insert(SPLIT_CONVERSION_RECEIPT_FILE);
+        for file in self.files() {
+            file.validate()?;
+            if !names.insert(file.name.as_str()) {
+                return Err(invalid("duplicate or reserved split member name"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_split_names(&self) -> Result<(), SplitArtifactError> {
         let first = &self.text.shards[0].name;
         let suffix = format!("-00001-of-{:05}.gguf", self.text.shards.len());
         let stem = first
@@ -248,33 +306,6 @@ impl SplitBundleManifest {
                 return Err(invalid(
                     "shard names/order/count are not one canonical split set",
                 ));
-            }
-        }
-        let mut roles = HashSet::new();
-        for companion in &self.companions {
-            validate_label(&companion.architecture)?;
-            validate_embedding(companion.embedding_length)?;
-            let (role, name, architecture) = match companion.role {
-                SplitCompanionRole::VisionProjector => (0, "mmproj.gguf", "deepseek41v"),
-                SplitCompanionRole::DsparkDrafter => (1, "dspark.gguf", "dflash"),
-            };
-            if !roles.insert(role)
-                || companion.embedding_length != self.text.embedding_length
-                || companion.target_identity_sha256 != self.text.identity_sha256
-                || companion.file.name != name
-                || (companion.role == SplitCompanionRole::DsparkDrafter
-                    && (companion.architecture != architecture || self.text.architecture != "deepseek41"))
-            {
-                return Err(invalid("companion role/name/geometry must uniquely bind the whole text set"));
-            }
-        }
-        let mut names = HashSet::with_capacity(self.text.shards.len() + self.evidence.len() + 4);
-        names.insert(SPLIT_MANIFEST_FILE);
-        names.insert(SPLIT_CONVERSION_RECEIPT_FILE);
-        for file in self.files() {
-            file.validate()?;
-            if !names.insert(file.name.as_str()) {
-                return Err(invalid("duplicate or reserved split member name"));
             }
         }
         Ok(())
