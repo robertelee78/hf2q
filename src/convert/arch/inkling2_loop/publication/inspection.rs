@@ -38,6 +38,15 @@ impl VerifiedSet {
 
     /// Repeat after placement, before exposing any tensors to execution.
     pub(crate) fn validate(&self) -> Result<()> {
+        let manifest = self.bundle.manifest();
+        ensure!(
+            self.identity == manifest.text.identity_sha256
+                && self.projector_path() == self.bundle.member("mmproj.gguf")?.path
+                && [&self.text, &self.projector, &self.draft].iter().all(|file| {
+                    file.metadata_string(KEY_PAIR_GENERATION) == Some(manifest.generation.as_str())
+                }),
+            "mixed Inkling generation at placement"
+        );
         for record in self.bundle.manifest().files() {
             self.bundle.member(&record.name)?;
         }
