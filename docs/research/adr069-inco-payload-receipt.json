@@ -1,0 +1,40 @@
+{
+  "bytes": 790630934,
+  "chunk_bytes": 8388608,
+  "files": {
+    ".gitattributes": {
+      "git_blob_sha1": "50bbb90c56f7da6c41ef378fa235a891daf5a238",
+      "sha256": "8e63f02a5caa4dbc92838d44dddcfa2c1b76f355503fcbeaa3d6512f7fe132ef",
+      "size": 1581
+    },
+    "LICENSE": {
+      "git_blob_sha1": "3847efe2b812ae646b21684995b0853723c8d53b",
+      "sha256": "a627d1cd8b9abccee0c3ac29ad065ca794927b6c3b5e88680dbc0c9c8655c075",
+      "size": 11338
+    },
+    "README.md": {
+      "git_blob_sha1": "864ab3d77acd77bb9d009b80bd5e6cd9d48ef73f",
+      "sha256": "fc3353bbfc184d0c358fa8089c13263ec286d0ee86e34b8bbc057379dbc792b3",
+      "size": 2726
+    },
+    "assets/dflash2-figure.png": {
+      "git_blob_sha1": "193b679a468160fbbd79815634125c46fd6fd403",
+      "sha256": "6d8dcc9a9472bddb644c881fe83050b5343d09bf5ffb0912e5598e55fe671e99",
+      "size": 286889
+    },
+    "config.json": {
+      "git_blob_sha1": "b2daeb1fd1a7ba4cd3949be7a999338747fe97ee",
+      "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+      "size": 2072
+    },
+    "model.safetensors": {
+      "git_blob_sha1": "ae90b874747ec7a8fcd54aba23e72e1a247b7353",
+      "sha256": "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1",
+      "size": 790326328
+    }
+  },
+  "lock_sha256": "41b2de40c219f64958df56214439165d6135edc1f0549fc93587346b3ce7162c",
+  "proof": "fresh-local-payload-hashes",
+  "repo": "incoai/Qwen4-35B-A3B-DFlash2",
+  "revision": "c5a9152602aa9af9165e518f1df3aa09688217fe"
+}
