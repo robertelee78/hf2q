@@ -10,7 +10,7 @@ use serde::{
 use serde_json::value::RawValue;
 use std::fmt;
 
-pub(super) struct Fields<'a>(pub IndexMap<String, &'a RawValue>);
+pub(crate) struct Fields<'a>(pub IndexMap<String, &'a RawValue>);
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Object;
