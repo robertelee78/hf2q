@@ -51,10 +51,10 @@ impl Encode<'_, '_> {
                 [None, None, None] => SharedWeights::Dense([sg, su, sd]),
                 _ => anyhow::bail!("partial shared expert pack {prefix}"),
             };
-            // Router arithmetic uses F32. Its BF16-rounded input can be
-            // narrowed once for all seven experts in a multirow block.
+            // Keep F32 for routing; all seven experts consume the same
+            // BF16-rounded input, including a single target token.
             let compact;
-            let input = if self.rows > 1 && matches!(weights, SharedWeights::Packed(_)) {
+            let input = if matches!(weights, SharedWeights::Packed(_)) {
                 compact = self.bf16(input)?;
                 &compact
             } else {
