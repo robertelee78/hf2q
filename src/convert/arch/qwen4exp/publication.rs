@@ -377,6 +377,11 @@ fn open_set(bundle: &ResolvedSplitBundle) -> Result<VerifiedSet> {
         text,
         projector: vision,
         identity,
+        digests: stream
+            .tensors
+            .into_iter()
+            .map(StoredTensor::into_digest)
+            .collect(),
     })
 }
 
@@ -391,6 +396,7 @@ pub(crate) struct VerifiedSet {
     text: GgufFile,
     projector: Option<GgufFile>,
     identity: [u8; 32],
+    digests: std::collections::HashMap<String, String>,
 }
 
 impl VerifiedSet {
@@ -400,6 +406,10 @@ impl VerifiedSet {
             "experimental Qwen4 loading requires HF2Q_UNSAFE_EXPERIMENTS=1"
         );
         open_set(&resolve(path)?)
+    }
+
+    pub fn tensor_sha256(&self, name: &str) -> Option<&str> {
+        self.digests.get(name).map(String::as_str)
     }
 
     pub fn text(&self) -> &GgufFile {
