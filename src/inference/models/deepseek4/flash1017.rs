@@ -632,11 +632,10 @@ impl<'a> Encode<'a, '_> {
         scratch: &mut MlxBufferPool,
         prefix: &mut Option<mlx_native::CommandEncoder>,
     ) -> Result<Option<MlxBuffer>> {
-        // Only Step::Encode can carry prompt read-ahead. Short text
-        // verification has no successor to prepare during the GPU pass.
+        // Ordinary single-token decode and short verification can submit
+        // the same prefix. Neither carries prompt read-ahead.
         let overlap = step == Step::All
-            && taps.is_some()
-            && self.rows <= 6
+            && (self.rows == 1 || (taps.is_some() && self.rows <= 6))
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && text_mask.is_none()
