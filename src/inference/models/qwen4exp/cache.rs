@@ -1,0 +1,285 @@
+//! ADR-069 G1. One physical owner per logical slot. All device access here is
+//! to settled shared storage; graph submission and fences belong to the caller.
+//! A pending transaction holds an exclusive slot borrow but writes no live bytes.
+
+mod image;
+mod plan;
+mod position;
+mod transaction;
+
+pub use image::{Anchor, AnchorKey};
+pub use plan::{
+    Auxiliary, Bytes, Component, Extension, Fingerprint, Graft, Identity, Media, Plan, Plane,
+    Precision, Steering, Stream,
+};
+pub use position::{Cursor, Progress, Token};
+pub use transaction::{Payload, Prepared, Request, Transaction};
+
+use anyhow::{bail, ensure, Context, Result};
+use mlx_native::{DType, MlxBuffer, MlxDevice};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub enum Backend<'a> {
+    Host,
+    Metal(&'a MlxDevice),
+}
+
+enum Storage {
+    Host(Vec<u8>),
+    Metal(MlxBuffer),
+}
+
+fn float_bytes(buffer: &MlxBuffer) -> Result<&[u8]> {
+    match buffer.dtype() {
+        DType::BF16 => Ok(bytemuck::cast_slice(buffer.as_slice::<u16>()?)),
+        DType::F32 => Ok(bytemuck::cast_slice(buffer.as_slice::<f32>()?)),
+        _ => bail!("unsupported Qwen4 device plane dtype"),
+    }
+}
+
+fn float_bytes_mut(buffer: &mut MlxBuffer) -> Result<&mut [u8]> {
+    match buffer.dtype() {
+        DType::BF16 => Ok(bytemuck::cast_slice_mut(buffer.as_mut_slice::<u16>()?)),
+        DType::F32 => Ok(bytemuck::cast_slice_mut(buffer.as_mut_slice::<f32>()?)),
+        _ => bail!("unsupported Qwen4 device plane dtype"),
+    }
+}
+
+impl Storage {
+    fn new(backend: Backend<'_>, plane: Plane, rows: usize) -> Result<Self> {
+        let bytes = plane.row_bytes * rows;
+        if let (Backend::Metal(device), Some(precision)) = (backend, plane.precision) {
+            let dtype = precision.dtype();
+            let shape = vec![rows, plane.row_bytes / dtype.size_of()];
+            let buffer = device.alloc_buffer(bytes, dtype, shape)?;
+            ensure!(
+                buffer.data_byte_len() == bytes && buffer.dtype() == dtype,
+                "wrong Qwen4 device allocation"
+            );
+            Ok(Self::Metal(buffer))
+        } else {
+            let mut data = Vec::new();
+            data.try_reserve_exact(bytes)?;
+            data.resize(bytes, 0);
+            Ok(Self::Host(data))
+        }
+    }
+
+    fn read(&self) -> Result<&[u8]> {
+        match self {
+            Self::Host(data) => Ok(data),
+            Self::Metal(buffer) => float_bytes(buffer),
+        }
+    }
+
+    fn write(&mut self) -> Result<&mut [u8]> {
+        match self {
+            Self::Host(data) => Ok(data),
+            Self::Metal(buffer) => float_bytes_mut(buffer),
+        }
+    }
+}
+
+/// Invalidated by a commit, restore, fork or lane transfer. Not serialized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    owner: Uuid,
+    revision: u64,
+}
+
+pub struct Cache {
+    plan: Plan,
+    capacity: usize,
+    owned: Bytes,
+    progress: Progress,
+    ticket: Ticket,
+    storage: Vec<Storage>,
+}
+
+impl Cache {
+    pub fn allocate(
+        plan: Plan,
+        capacity: usize,
+        backend: Backend<'_>,
+        limit: usize,
+    ) -> Result<Self> {
+        let owned = plan.bytes(capacity, matches!(backend, Backend::Metal(_)))?;
+        ensure!(owned.total()? <= limit, "Qwen4 cache exceeds admission");
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(plan.planes.len())?;
+        for &plane in plan.planes() {
+            storage.push(Storage::new(
+                backend,
+                plane,
+                plane.capacity(capacity, plan.packed),
+            )?);
+        }
+        Ok(Self {
+            plan,
+            capacity,
+            owned,
+            progress: Progress::default(),
+            ticket: Ticket {
+                owner: Uuid::new_v4(),
+                revision: 0,
+            },
+            storage,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn owned(&self) -> Bytes {
+        self.owned
+    }
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
+    fn index(&self, key: Component) -> Result<usize> {
+        self.plan
+            .planes()
+            .iter()
+            .position(|p| p.component == key)
+            .context("component absent from Qwen4 cache plan")
+    }
+
+    fn visible(&self, index: usize) -> Result<&[u8]> {
+        let plane = self.plan.planes[index];
+        let n = plane.rows(self.progress.cursor(plane.stream)) * plane.row_bytes;
+        self.storage[index]
+            .read()?
+            .get(..n)
+            .context("short Qwen4 state plane")
+    }
+
+    /// Only initialized bytes. Pools include the provisional row, if any;
+    /// the cursor defines their smaller attention-visible range.
+    pub fn read(&self, component: Component) -> Result<&[u8]> {
+        self.visible(self.index(component)?)
+    }
+
+    pub fn positions(
+        &self,
+        stream: Stream,
+    ) -> Result<impl ExactSizeIterator<Item = Result<Token>> + '_> {
+        Ok(self
+            .read(Component::Positions(stream))?
+            .chunks_exact(Token::BYTES)
+            .map(Token::parse))
+    }
+
+    /// Copy committed rows into a settled graph input. No writable Metal view
+    /// into the cache escapes, even across fork or cancellation.
+    pub fn copy_to_device(&self, key: Component, output: &mut MlxBuffer) -> Result<()> {
+        let i = self.index(key)?;
+        let plane = self.plan.planes[i];
+        let src = self.visible(i)?;
+        let dtype = plane
+            .precision
+            .context("Qwen4 integer state is host-only")?
+            .dtype();
+        ensure!(
+            output.dtype() == dtype && output.data_byte_len() == src.len(),
+            "Qwen4 output buffer geometry mismatch"
+        );
+        let dst = float_bytes_mut(output)?;
+        ensure!(src.len() == dst.len(), "Qwen4 output view mismatch");
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Acquire every mutable mapping *before* the first live byte changes.
+    fn destinations(&mut self) -> Result<Destinations<'_>> {
+        ensure!(self.ticket.revision < u64::MAX, "Qwen4 ticket exhausted");
+        let mut slices = Vec::new();
+        slices.try_reserve_exact(self.storage.len())?;
+        for (storage, &plane) in self.storage.iter_mut().zip(self.plan.planes()) {
+            let dst = storage.write()?;
+            ensure!(
+                dst.len() == plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
+                "Qwen4 destination extent mismatch"
+            );
+            slices.push(dst);
+        }
+        Ok(Destinations {
+            slices,
+            progress: &mut self.progress,
+            revision: &mut self.ticket.revision,
+        })
+    }
+
+    /// Move committed history between independently allocated physical slots
+    /// of the same conversation, including host-to-device and device-to-host.
+    pub fn migrate_from(&mut self, source: &Self) -> Result<()> {
+        ensure!(
+            self.plan.fingerprint == source.plan.fingerprint,
+            "Qwen4 lane identity mismatch"
+        );
+        ensure!(
+            source.progress.target.physical <= self.capacity,
+            "Qwen4 destination too small"
+        );
+        let sources = (0..source.storage.len())
+            .map(|i| source.visible(i))
+            .collect::<Result<Vec<_>>>()?;
+        self.destinations()?.replace(sources, source.progress);
+        Ok(())
+    }
+
+    /// `peak_limit` charges both live allocations, including overlap on grow.
+    pub fn fork(&self, capacity: usize, backend: Backend<'_>, peak_limit: usize) -> Result<Self> {
+        ensure!(
+            capacity >= self.progress.target.physical,
+            "Qwen4 fork truncates history"
+        );
+        let budget = peak_limit
+            .checked_sub(self.owned.total()?)
+            .context("Qwen4 fork exceeds admission")?;
+        let mut branch = Self::allocate(self.plan.clone(), capacity, backend, budget)?;
+        branch.migrate_from(self)?;
+        Ok(branch)
+    }
+
+    pub fn grow(&mut self, capacity: usize, backend: Backend<'_>, peak_limit: usize) -> Result<()> {
+        ensure!(
+            capacity > self.capacity,
+            "Qwen4 growth requires a larger context"
+        );
+        *self = self.fork(capacity, backend, peak_limit)?;
+        Ok(())
+    }
+}
+
+struct Destinations<'a> {
+    slices: Vec<&'a mut [u8]>,
+    progress: &'a mut Progress,
+    revision: &'a mut u64,
+}
+
+impl Destinations<'_> {
+    fn replace(mut self, sources: Vec<&[u8]>, progress: Progress) {
+        for (dst, src) in self.slices.iter_mut().zip(sources) {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        self.publish(progress);
+    }
+
+    fn publish(self, progress: Progress) {
+        *self.progress = progress;
+        *self.revision += 1;
+    }
+}
+
+#[cfg(test)]
+mod replay;
+#[cfg(test)]
+mod tests;
