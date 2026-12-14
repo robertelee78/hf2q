@@ -157,7 +157,16 @@ fn catalog_gguf_rejects_variant_and_stale_companion_metadata() {
         let old = std::mem::replace(&mut kv[i].1, wrong);
         fs::write(&path, emit(&kv).unwrap()).unwrap();
         let err = inspect(&path, None).unwrap_err();
-        assert!(err.to_string().contains(key), "{key}: {err:#}");
+        // The native directory reader checks the wire marker and architecture
+        // together before the catalog can diagnose individual metadata keys.
+        if matches!(key, "general.architecture" | mlx_native::gguf::inkling::ENCODING_KEY) {
+            assert!(
+                err.root_cause().to_string().contains("Inkling expert: conflicting encoding"),
+                "{key}: {err:#}"
+            );
+        } else {
+            assert!(err.to_string().contains(key), "{key}: {err:#}");
+        }
         kv[i].1 = old;
     }
     kv.push((
