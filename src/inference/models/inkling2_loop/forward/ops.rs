@@ -94,15 +94,15 @@ pub(super) fn floats(b: &MlxBuffer) -> Result<Vec<f32>> {
 
 pub(super) struct Ops<'a> {
     pub(super) device: &'a MlxDevice,
-    pub(super) registry: KernelRegistry,
+    pub(super) registry: &'a RefCell<KernelRegistry>,
     pub(super) scratch: moe::Scratch,
 }
 impl<'a> Ops<'a> {
-    pub(super) fn new(device: &'a MlxDevice, width: usize) -> Result<Self> {
+    pub(super) fn new(worker: &'a Worker<'_>, width: usize) -> Result<Self> {
         Ok(Self {
-            device,
-            registry: KernelRegistry::new(),
-            scratch: moe::Scratch::new(device, width)?,
+            device: worker.device,
+            registry: &worker.registry,
+            scratch: moe::Scratch::new(worker.device, width)?,
         })
     }
     pub(super) fn linear(&mut self, w: &MlxBuffer, x: &[f32], rounded: bool) -> Result<Vec<f32>> {
@@ -128,7 +128,14 @@ impl<'a> Ops<'a> {
         let input = upload(self.device, DType::F32, &[1, k], x)?;
         let dst = alloc(self.device, DType::F32, &[1, n])?;
         let mut cmd = self.device.command_encoder()?;
-        dispatch_deepseek41_projection(&mut cmd, &mut self.registry, self.device, &input, w, &dst)?;
+        dispatch_deepseek41_projection(
+            &mut cmd,
+            &mut self.registry.borrow_mut(),
+            self.device,
+            &input,
+            w,
+            &dst,
+        )?;
         cmd.commit_wait_with_gpu_time()?;
         let mut output = floats(&dst)?;
         if rounded {

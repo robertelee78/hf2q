@@ -23,7 +23,7 @@ impl Tape {
             .insert(key.clone(), (ty, x.len(), bytemuck::cast_slice(x).to_vec()));
         assert!(previous.is_none(), "duplicate {key}");
     }
-    fn write(&self, path: &Path) -> Result<()> {
+    pub(super) fn write(&self, path: &Path) -> Result<()> {
         let views = self
             .0
             .iter()
@@ -81,23 +81,31 @@ fn diagnostic() -> Trace {
         tape: Some(Tape::default()),
     }
 }
-fn tiny<'a>(d: &'a MlxDevice, root: &Path) -> Result<Target<'a>> {
+pub(super) fn tiny<'a>(worker: &'a Worker<'_>, root: &Path) -> Result<Target<'a>> {
+    let d = worker.device;
     let bytes = fs::read(root.join("tiny.safetensors"))?;
     let file = convert(&SafeTensors::deserialize(&bytes)?)?;
     let shared = Weights::read(d, &file, None, 32, None)?;
     let layers = (0..24)
         .map(|p| Weights::read(d, &file, Some(p), 32, None))
         .collect::<Result<_>>()?;
-    Target::new(d, "B2".into(), shared, layers, 5, 59)
+    let bank = Rc::new(Bank {
+        identity: "B2".into(),
+        shared,
+        layers,
+        _queue: admission::Queue::new(d, None),
+    });
+    Target::new(worker, bank, cache::Pool::new(None, 1), 5, 59)
 }
 
 fn isolated(
-    d: &MlxDevice,
+    worker: &Worker<'_>,
     root: &Path,
     p: usize,
     official: Option<&Weights>,
     trace: &mut Trace,
 ) -> Result<()> {
+    let d = worker.device;
     let bytes = fs::read(root.join(format!("real{p}.safetensors")))?;
     let src = SafeTensors::deserialize(&bytes)?;
     let synthetic;
@@ -130,7 +138,7 @@ fn isolated(
         "visit_pass_slot",
         &[logical as i64, v.pass as i64, v.cache_slot as i64],
     );
-    let mut slot = Slot::new(d, WIDTH, v.global, 4)?;
+    let mut slot = Slot::new(d, WIDTH, v, 4)?;
     slot.seed(
         &input("kv")?,
         [
@@ -140,7 +148,7 @@ fn isolated(
             &input("history3")?,
         ],
     )?;
-    let mut o = Ops::new(d, WIDTH)?;
+    let mut o = Ops::new(worker, WIDTH)?;
     let bank = (p == 11).then(|| rows("bank")).transpose()?;
     visit(
         &mut o,
@@ -165,7 +173,8 @@ fn directory() -> Result<std::path::PathBuf> {
 fn graph_control() -> Result<()> {
     let d = MlxDevice::new()?;
     let root = directory()?;
-    let mut target = tiny(&d, &root)?;
+    let worker = Worker::new(&d);
+    let mut target = tiny(&worker, &root)?;
     let mut trace = diagnostic();
     assert!(target.token(59).is_err());
     for token in [1, 7, 2, 11, 3] {
@@ -175,25 +184,21 @@ fn graph_control() -> Result<()> {
     }
     assert!(target.token(3).is_err());
     for p in [11, 20] {
-        isolated(&d, &root, p, None, &mut trace)?;
+        isolated(&worker, &root, p, None, &mut trace)?;
     }
     trace
         .tape
         .unwrap()
         .write(&root.join("candidate.safetensors"))?;
-    // Emulate pass 2 aliasing its first-pass slot. Refuse before reuse, then
-    // poison the partial row instead of returning a continuation on retry.
-    let mut broken = tiny(&d, &root)?;
+    // A divergent cursor must be rejected before any other visit changes.
+    let mut broken = tiny(&worker, &root)?;
     broken.token(1)?;
-    let fresh = Slot::new(&d, 32, false, 5)?;
-    broken.slots[24] = fresh;
+    let fresh = Slot::new(&d, 32, VisitPlan::reference().0[18], 5)?;
+    let saved = std::mem::replace(&mut broken.slots[24], fresh);
     assert!(format!("{:#}", broken.token(7).err().unwrap()).contains("cursor mismatch"));
-    assert!(broken
-        .token(7)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("discard"));
+    broken.slots[24] = saved;
+    broken.token(7)?;
+    assert_eq!(broken.position(), 2);
     Ok(())
 }
 
@@ -203,10 +208,11 @@ fn converted_target() -> Result<()> {
     let root = directory()?;
     let d = MlxDevice::new()?;
     let path = std::env::var("HF2Q_INKLING_C2")?;
-    let mut target = Target::load(&d, Path::new(&path), 2)?;
+    let worker = Worker::new(&d);
+    let mut target = Target::load(&worker, Path::new(&path), 2)?;
     let mut trace = diagnostic();
     for p in [11, 20] {
-        isolated(&d, &root, p, Some(&target.layers[p]), &mut trace)?;
+        isolated(&worker, &root, p, Some(&target.bank.layers[p]), &mut trace)?;
     }
     trace
         .tape
@@ -220,7 +226,7 @@ fn converted_target() -> Result<()> {
         let greedy = row.greedy();
         eprintln!(
             "{}",
-            serde_json::json!({"identity":target.identity,"arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false,"position":target.cursor-1,"token":token,"top1":greedy,"peak":row.logits[greedy],"vocab":row.logits.len()})
+            serde_json::json!({"identity":target.identity(),"arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false,"position":target.cursor-1,"token":token,"top1":greedy,"peak":row.logits[greedy],"vocab":row.logits.len()})
         );
     }
     trace

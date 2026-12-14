@@ -24,7 +24,7 @@ impl Slot {
             return self.tiny_attention(w, trace);
         }
         let d = o.device;
-        let r = &mut o.registry;
+        let r = &mut *o.registry.borrow_mut();
         if let Some(shape) = batch.attention_scratch_shape() {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
@@ -111,7 +111,7 @@ impl Slot {
             return Ok(writer);
         }
         let d = o.device;
-        let r = &mut o.registry;
+        let r = &mut *o.registry.borrow_mut();
         let shape = [1, self.shape.width];
         let live = upload(d, DType::F32, &shape, live)?;
         let result = alloc(d, DType::F32, &shape)?;
@@ -174,7 +174,7 @@ impl Slot {
         let mut e = o.device.command_encoder()?;
         batch.dispatch_commit(
             &mut e,
-            &mut o.registry,
+            &mut o.registry.borrow_mut(),
             o.device,
             &self.cache(),
             &self.row.key,

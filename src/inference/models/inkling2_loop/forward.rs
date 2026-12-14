@@ -1,12 +1,17 @@
-//! Serial teacher forcing. One immutable bank per physical layer, one writable
-//! history per visit. This is the experimental B2 arithmetic control, not proof
-//! of H activation arithmetic or admission for a server, cache or transaction.
+//! Serial B2 arithmetic control. Immutable physical weights are shared across
+//! lanes; each lane publishes all visit histories at one token boundary.
+//! Resource admission does not establish H activation or product qualification.
 use super::experts;
 use crate::arch::entries::inkling2_loop::{Visit, VisitPlan, TAPS};
 use crate::convert::arch::inkling2_loop::VerifiedSet;
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use mlx_native::{ops::inkling_state as state, DType, KernelRegistry, MlxBuffer, MlxDevice};
+use std::{cell::RefCell, rc::Rc};
+
+pub mod admission;
+mod cache;
+pub use cache::Checkpoint;
 
 mod depth;
 mod load;
@@ -22,16 +27,38 @@ use sequence::Slot;
 const WIDTH: usize = 2304;
 const VOCAB: usize = 200058;
 
-pub struct Target<'a> {
-    pub identity: String,
+/// Keep compiled pipelines for the lifetime of the serial Metal worker.
+/// Lanes share dispatch metadata, never scratch, history or reservations.
+pub struct Worker<'a> {
+    device: &'a MlxDevice,
+    registry: RefCell<KernelRegistry>,
+}
+
+impl<'a> Worker<'a> {
+    pub fn new(device: &'a MlxDevice) -> Self {
+        Self {
+            device,
+            registry: RefCell::new(KernelRegistry::new()),
+        }
+    }
+}
+
+struct Bank<'a> {
+    identity: String,
     shared: Weights,
     layers: Vec<Weights>,
+    // Field drop order: settle after all weights and all lane buffers.
+    _queue: admission::Queue<'a>,
+}
+
+pub struct Target<'a> {
     slots: Vec<Slot>,
     ops: Ops<'a>,
+    bank: Rc<Bank<'a>>,
     cursor: usize,
     capacity: usize,
     valid: usize,
-    poisoned: bool,
+    state: cache::State,
 }
 
 pub struct Row {
@@ -52,24 +79,67 @@ impl Row {
 impl<'a> Target<'a> {
     pub const ARITHMETIC: &'static str = experts::CONTROL;
 
-    /// Caller owns the exclusive device and placement reservation. Do not use
-    /// this primitive to infer an admitted context from physical RAM.
-    pub fn load(d: &'a MlxDevice, path: &std::path::Path, capacity: usize) -> Result<Self> {
+    pub fn identity(&self) -> &str {
+        &self.bank.identity
+    }
+
+    pub(crate) fn admission(&self) -> Option<&admission::Report> {
+        self.state.admission()
+    }
+
+    fn observe(&self) -> Result<admission::Observation> {
+        self.admission()
+            .context("missing Inkling placement reservation")?
+            .observe(admission::Sample::read(self.ops.device)?)
+    }
+
+    pub fn load(worker: &'a Worker<'_>, path: &std::path::Path, capacity: usize) -> Result<Self> {
+        Self::load_lanes(worker, path, capacity, 1)?
+            .pop()
+            .context("missing target lane")
+    }
+
+    /// Single-device worker. Each lane owns its own workspace and history;
+    /// releasing one cannot release the cohort's reservation.
+    pub fn load_lanes(
+        worker: &'a Worker<'_>,
+        path: &std::path::Path,
+        capacity: usize,
+        lanes: usize,
+    ) -> Result<Vec<Self>> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
+        ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
+        let d = worker.device;
         let set = VerifiedSet::open(path)?;
-        let (shared, layers) = load::physical_weights(d, &set)?;
-        Self::new(d, set.identity, shared, layers, capacity, VOCAB)
+        let lease = admission::reserve(d, path, &set, capacity, lanes)?;
+        let queue = admission::Queue::new(d, Some(&lease));
+        let pool = cache::Pool::new(Some(lease), lanes);
+        let targets = mlx_native::metal::objc::rc::autoreleasepool(|| {
+            let (shared, layers) = load::physical_weights(d, &set)?;
+            let bank = Rc::new(Bank {
+                identity: set.identity,
+                shared,
+                layers,
+                _queue: queue,
+            });
+            (0..lanes)
+                .map(|_| Self::new(worker, Rc::clone(&bank), Rc::clone(&pool), capacity, VOCAB))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        // All lanes share one reservation. Check actual growth once after
+        // placing the entire cohort and before publishing any lane.
+        targets[0].observe()?;
+        Ok(targets)
     }
 
     fn new(
-        d: &'a MlxDevice,
-        identity: String,
-        shared: Weights,
-        layers: Vec<Weights>,
+        worker: &'a Worker<'_>,
+        bank: Rc<Bank<'a>>,
+        pool: Rc<cache::Pool>,
         capacity: usize,
         valid: usize,
     ) -> Result<Self> {
-        let width = shared.width();
+        let width = bank.shared.width();
         let mut slots = Vec::with_capacity(48);
         // Allocation order is cache order. Coda slots precede repeated passes.
         let mut visits = VisitPlan::reference().0;
@@ -79,18 +149,16 @@ impl<'a> Target<'a> {
                 visit.cache_slot as usize == slots.len(),
                 "repeated target cache slot"
             );
-            slots.push(Slot::new(d, width, visit.global, capacity)?);
+            slots.push(Slot::new(worker.device, width, visit, capacity)?);
         }
         Ok(Self {
-            identity,
-            shared,
-            layers,
+            state: cache::State::new(pool, &bank.identity, capacity, valid, &slots)?,
+            bank,
             slots,
-            ops: Ops::new(d, width)?,
+            ops: Ops::new(worker, width)?,
             cursor: 0,
             capacity,
             valid,
-            poisoned: false,
         })
     }
 
@@ -99,39 +167,63 @@ impl<'a> Target<'a> {
     }
 
     fn advance(&mut self, token: u32, trace: &mut Trace) -> Result<Row> {
-        ensure!(!self.poisoned, "discard target after failed visit");
+        self.step(token, trace, true)?.context("missing Inkling head")
+    }
+
+    fn step(&mut self, token: u32, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
+        self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
-        let token = token as usize;
-        ensure!(token < self.valid, "padding or invalid Inkling token");
-        let width = self.shared.width();
+        ensure!(
+            (token as usize) < self.valid,
+            "padding or invalid Inkling token"
+        );
+        self.state.begin(&self.slots, self.cursor)?;
+        let result = mlx_native::metal::objc::rc::autoreleasepool(|| {
+            self.evaluate(token as usize, trace, emit)
+        });
+        match result {
+            Ok(row) => {
+                self.state
+                    .publish(&mut self.slots, &mut self.cursor, token);
+                Ok(row)
+            }
+            Err(error) => {
+                self.state
+                    .abort(&mut self.slots, self.cursor)
+                    .with_context(|| format!("rollback after {error:#}"))?;
+                Err(error)
+            }
+        }
+    }
+
+    fn evaluate(&mut self, token: usize, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
+        let width = self.bank.shared.width();
         let start = token * width;
-        let table = self.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+        let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
         let embedding: Vec<_> = table[start..start + width]
             .iter()
             .map(|v| v.to_f32())
             .collect();
         let mut live = rms(&embedding);
         for (x, g) in live.iter_mut().zip(
-            self.shared
+            self.bank
+                .shared
                 .get("token_embd_norm.weight")?
                 .as_slice::<bf16>()?,
         ) {
             *x = bf(*x * g.to_f32());
         }
-        // Visits publish independently in this serial path. A failed row cannot
-        // be retried against a mixture of the old and new cursors.
-        self.poisoned = true;
         let mut blocks = Vec::with_capacity(4);
         let mut bank = None;
-        let mut taps = Vec::with_capacity(4);
+        let mut taps = Vec::new();
         for (logical, v) in VisitPlan::reference().0.into_iter().enumerate() {
             if v.physical == 6 && v.pass > 1 {
                 bank = Some(restart(&mut blocks, &mut live)?);
             }
-            if TAPS.contains(&(logical as u32)) {
+            if emit && TAPS.contains(&(logical as u32)) {
                 taps.push(live.clone());
             }
-            let w = &self.layers[v.physical as usize];
+            let w = &self.bank.layers[v.physical as usize];
             let slot = &mut self.slots[v.cache_slot as usize];
             if trace.enabled() {
                 trace.path = format!(
@@ -153,10 +245,15 @@ impl<'a> Target<'a> {
             )
             .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
         }
-        let terminal = depth::terminal(&mut self.ops, &self.shared, &live, &blocks)?;
+        // A text-only prefix needs all visit writes but no output projection
+        // or draft captures. The final row still returns the full vocabulary.
+        if !emit {
+            return Ok(None);
+        }
+        let terminal = depth::terminal(&mut self.ops, &self.bank.shared, &live, &blocks)?;
         let projected = self
             .ops
-            .linear(self.shared.get("output.weight")?, &terminal, false)?;
+            .linear(self.bank.shared.get("output.weight")?, &terminal, false)?;
         let logits = finish_head(projected, self.valid)?;
         taps.push(terminal);
         let row = Row {
@@ -171,9 +268,7 @@ impl<'a> Target<'a> {
             trace.record("logits", &row.logits);
             trace.ints("greedy", &[row.greedy() as i64]);
         }
-        self.cursor += 1;
-        self.poisoned = false;
-        Ok(row)
+        Ok(Some(row))
     }
 }
 
@@ -210,7 +305,7 @@ fn visit(
     trace: &mut Trace,
 ) -> Result<Vec<f32>> {
     ensure!(
-        slot.cursor() == position && v.physical as usize == w.physical(),
+        slot.matches(v, position) && v.physical as usize == w.physical(),
         "visit owner or cursor mismatch"
     );
     ensure!(bank.is_some() == (v.pass > 1), "wrong message pass");
@@ -225,7 +320,7 @@ fn visit(
     let out = moe::apply(o, w, &x, trace)?;
     let result = slot.finish(o, w, &residual, &out, trace)?;
     ensure!(
-        slot.cursor() == position + 1 && result.iter().all(|x| x.is_finite()),
+        slot.cursor() == position && result.iter().all(|x| x.is_finite()),
         "invalid visit result"
     );
     Ok(result)
