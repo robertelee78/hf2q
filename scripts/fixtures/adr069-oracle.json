@@ -1,0 +1,23 @@
+{
+  "schema": "hf2q.adr069-oracle.v1",
+  "sources_sha256": "a04e240ec65c15a2704339e457e8cd089fe29a92698411f8a2328da787e6b72d",
+  "payload_receipt_sha256": "17099056005d46fc69471006fb8e8a15fd625d4cecbd3296d1b4b1fbb9b744ac",
+  "ranges_sha256": "c7725f1bf6d09ac641683b727e911fec1e612a4bcdfd4ff388ec5c49ac51a52d",
+  "encoded_sha256": {
+    "codec.q4_K.bytes": "bdb6d4bb61b59700b3273e52789689ad2d4c824ce5670e700cc4e8ef1d0b6dd6",
+    "codec.q8_0.bytes": "5f6c1a94e4b3c80bcc4820546afedb9565580c52237917fe88fe4ebe56ecd8b2"
+  },
+  "seed": 691010,
+  "ids": [13, 248053, 248056, 248056, 248056, 248056, 248054, 71, 248053, 248057, 248054, 248044, 3, 248053, 248057, 248054, 29],
+  "next_id": 83,
+  "image_grid": [[1, 4, 4]],
+  "video_grid": [[2, 2, 2]],
+  "splits": [3, 1, 5, 2, 5, 1],
+  "selector": "descending score, smaller index first; -1 for invalid; partial causal tail outside budget",
+  "findings": {
+    "mtp": "T ignores mtp.*. MT global pre_fc_norm_hidden over pre-collapse streams, separate projected token, own indexed layer and collapse; CPU tensor adapter, not an MLX run.",
+    "external_taps": "Incompatible: P pre-block stream mean, V post-block trained final mixer, Gufo next-block attention read (+1). Training correspondence inconclusive; none is the native MTP residual.",
+    "padding": "T eager mask uses finite dtype minimum. A fully masked attention row has no selected columns but softmax can be uniform. Do not infer a valid token or zero output.",
+    "quantization": "Source is BF16 plus I64 controls. P block Q8_0 and Q4_K references are codec inputs, not C3 mixed-profile qualification."
+  }
+}
