@@ -1,0 +1,78 @@
+"""Decision examples only: deliberately constructed, never model measurements."""
+import unittest
+
+from adr069_gates import check_prefix, load, numerical
+from family_comparison import timing
+
+
+PLAN = load()
+COUNT = PLAN['comparison']['blocks']
+
+
+def arm(duration=100, ttft=1, gap=0.1):
+    return {'makespan_s': duration, 'slots': [
+        {'ttft_p95_s': ttft if i == 3 else 0.5, 'sse_gap_max_s': gap, 'sse_gaps': int(gap is not None)}
+        for i in range(4)]}
+
+
+def campaign(*, durations=(100,), worst=(1,), gap=0.1):
+    return [{'order': list('AB' if i % 2 == 0 else 'BA'), 'A': arm(gap=gap),
+             'B': arm(durations[i % len(durations)], worst[i % len(worst)], gap)} for i in range(COUNT)]
+
+
+class Gates(unittest.TestCase):
+    def test_pass_loss_noise_and_straddling_interval(self):
+        for values, expected in (((98,), 'Pass'), ((100,), 'Pass'), ((101,), 'Fail'),
+                                 ((99, 101), 'Inconclusive'), ((80, 98), 'Inconclusive')):
+            self.assertEqual(timing(campaign(), campaign(durations=values), 4, COUNT)['outcome'], expected)
+        self.assertEqual(timing(campaign(durations=(96, 104)), campaign(), 4, COUNT)['outcome'],
+                         'Inconclusive')
+
+    def test_lower_not_upper_and_independent_run_cap(self):
+        for worst, passed in (((1.025,), True), ((1.026,), False), ((1, 1.08), True),
+                              ((1, 1, 1, 1, 1, 1.51), False)):
+            verdict = timing(campaign(), campaign(worst=worst), 4, COUNT)
+            self.assertEqual(verdict['outcome'] == 'Pass', passed)
+        self.assertEqual(verdict['problems'], ['absolute safety cap: ttft_p95_s'])
+
+    def test_gap_exemption_is_not_missing_telemetry(self):
+        no_gap = campaign(gap=None)
+        self.assertEqual(timing(no_gap, no_gap, 4, COUNT)['outcome'], 'Pass')
+        with self.assertRaisesRegex(ValueError, 'measurable'):
+            timing(no_gap, campaign(), 4, COUNT)
+        partial = campaign()
+        partial[1]['B'] = arm(gap=None)
+        with self.assertRaisesRegex(ValueError, 'measurable'):
+            timing(campaign(), partial, 4, COUNT)
+        partial[1]['B']['slots'][0]['sse_gaps'] = 2
+        with self.assertRaisesRegex(ValueError, 'gap evidence'):
+            timing(campaign(), partial, 4, COUNT)
+        slower = campaign()
+        for block in slower:
+            block['B']['slots'][2]['sse_gap_max_s'] = 0.103
+        self.assertEqual(timing(campaign(), slower, 4, COUNT)['problems'],
+                         ['paired regression: sse_gap_max_s'])
+
+    def test_missing_slot_pair_or_bad_measurement(self):
+        for clients, blocks in ((1, campaign()), (4, campaign()[:-1]), (4, campaign(worst=(float('nan'),)))):
+            with self.assertRaises(ValueError):
+                timing(campaign(), blocks, clients, COUNT)
+
+    def test_compatible_prefix_only(self):
+        slack = PLAN['matrix']['prefix_slack_tokens']
+        self.assertTrue(check_prefix(99, 100, 120, 'append', slack))
+        self.assertFalse(check_prefix(98, 100, 120, 'disk_restore', slack))
+        self.assertFalse(check_prefix(1, 100, 120, 'cold', slack))
+        for cached in (None, 101):
+            with self.assertRaises(ValueError):
+                check_prefix(cached, 100, 120, 'append', slack)
+
+    def test_kl_and_top1_are_joint_obligations(self):
+        limits = PLAN['numerical']['limits']['Q4_K_M']
+        row = dict(rows=17, top1_changes=2, mean_kl=0.0001, max_kl=0.000201,
+                   relative_l2=0.05, relative_peak=0.1)
+        self.assertCountEqual(numerical(row, limits), ['top1_fraction', 'max_kl'])
+
+
+if __name__ == '__main__':
+    unittest.main()
