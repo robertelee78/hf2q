@@ -556,13 +556,44 @@ impl<'a> Encode<'a, '_> {
     }
 
     pub(super) fn project_heads(&mut self, layer: usize, values: &MlxBuffer) -> Result<MlxBuffer> {
+        let name = format!("blk.{layer}.attn_output_b.weight");
+        // Wide grouped A already rounds each result to BF16. Keep it in
+        // that representation only when B would pack it straight back.
+        let compact = values.dtype() == DType::BF16
+            && self.rows >= 2048
+            && self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.weights, GraphWeights::Target(_))
+            && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024);
+        #[cfg(test)]
+        let compact = compact && !trace::capturing();
+        if compact {
+            let (b, source) = self.weights.projection_ref(&name)?;
+            let a = self
+                .weights
+                .raw_matrix(&format!("blk.{layer}.attn_output_a.weight"))?;
+            if source == mlx_native::GgmlType::F32
+                && a.dtype() == DType::BF16
+                && b.buffer.dtype() == DType::BF16
+                && b.shape == [5120, 8192]
+            {
+                let mid = alloc(self.device, DType::BF16, vec![self.rows, 8192], "grouped A")?;
+                let out = alloc(self.device, DType::F32, vec![self.rows, 5120], &name)?;
+                self.session.barrier_between(&[values, a], &[&mid]);
+                dispatch_deepseek41_served_dense_bf16(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    values,
+                    a,
+                    &mid,
+                )?;
+                self.project_spans(&mid, b.buffer, &out, 0, false)?;
+                return Ok(out);
+            }
+        }
         let projected = self.output_groups(layer, values)?;
-        self.linear(
-            &projected,
-            &format!("blk.{layer}.attn_output_b.weight"),
-            true,
-            true,
-        )
+        self.linear(&projected, &name, true, true)
     }
 
     fn output_groups(&mut self, layer: usize, input: &MlxBuffer) -> Result<MlxBuffer> {
