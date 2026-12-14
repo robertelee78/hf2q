@@ -42,6 +42,7 @@ exclude = [
     "!tests/lcp_registry_unit.rs",
     "!tests/fixtures/deepseek_v4_encoding/**",
     "!tests/fixtures/deepseek_v41_encoding/**",
+    "!tests/fixtures/qwen4_encoding/**",
     # Only the small native-consumer inputs are included, not full tokenizers.
     "!tests/fixtures/deepseek41/config.json",
     "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
@@ -167,7 +168,8 @@ console = "0.15"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 # Chat templates consume client JSON object order as part of their wire format.
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+indexmap = { version = "2", features = ["serde"] }
 # ADR-045 setup owns a closed, bounded TOML configuration document. Pin the
 # parser/serializer so canonical producer bytes and hostile-input behavior do
 # not drift under an otherwise unrelated dependency update.
@@ -225,6 +227,8 @@ thiserror = "2"
 # IQ3_XXS, IQ2_S, IQ3_S, IQ2_XS and IQ1_S support expert routing, not generic dense matmul.
 mlx-native = "=0.28.2"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# Original Qwen4 byte ranks and segment-local regex, not tokenizer-compat.
+tiktoken-rs = "=0.12.0"
 # Transitive via tokenizers but we consume it directly to construct
 # the WordPiece builder's AHashMap vocab (tokenizers 0.22 requires it).
 ahash = "0.8"

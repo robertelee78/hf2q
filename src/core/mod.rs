@@ -59,6 +59,7 @@ pub mod mlx_safetensors_loader;
 pub mod model_arch;
 pub(crate) mod paired_artifact;
 pub mod provenance;
+pub mod qwen4_encoding;
 pub mod sha256;
 pub(crate) mod split_artifact;
 pub mod tokenizer_adapter;
