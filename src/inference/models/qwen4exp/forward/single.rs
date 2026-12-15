@@ -389,7 +389,7 @@ impl Single {
                 "hc_ffn_inject.weight",
             )
         };
-        gd::dispatch_residual_join(
+        gd::dispatch_residual_fixed(
             enc,
             b.registry,
             b.device,
@@ -405,6 +405,10 @@ impl Single {
                 mixed: &site.mixed,
             },
             preceding,
+            [
+                measure::experiment(measure::FIXED_DOWN),
+                measure::experiment(measure::FIXED_READ),
+            ],
         )?;
         enc.memory_barrier();
         Ok(())
@@ -578,7 +582,7 @@ impl Single {
         out: &B,
     ) -> Result<()> {
         enc.memory_barrier();
-        gd::dispatch_residual_read(
+        gd::dispatch_residual_fixed(
             enc,
             b.registry,
             b.device,
@@ -593,6 +597,11 @@ impl Single {
                 low: &self.low,
                 mixed: &self.branch,
             },
+            None,
+            [
+                measure::experiment(measure::FIXED_DOWN),
+                measure::experiment(measure::FIXED_READ),
+            ],
         )?;
         enc.memory_barrier();
         self.kernels
@@ -955,7 +964,7 @@ fn routed_dispatch<S>(
     b.integers("experts", &experts);
     measure::mark("routed", b.layer);
     let mut enc = d.command_encoder()?;
-    k.routed(
+    k.routed_layout(
         &mut enc,
         d,
         &experts,
@@ -970,6 +979,10 @@ fn routed_dispatch<S>(
             activated: &s.activated,
             output: &s.output,
         },
+        [
+            measure::experiment(measure::FULL_GATE),
+            measure::experiment(measure::FULL_DOWN),
+        ],
     )?;
     enc.memory_barrier();
     k.add_shared(&mut enc, d, &s.shared, &s.scale, &tables.sigmoid, &s.output)?;

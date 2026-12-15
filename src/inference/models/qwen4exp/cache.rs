@@ -123,7 +123,11 @@ impl Cache {
                 plane.capacity(capacity, plan.packed),
             )?);
         }
-        Ok(Self {
+        Ok(Self::empty(plan, capacity, owned, storage))
+    }
+
+    fn empty(plan:Plan, capacity:usize, owned:Bytes, storage:Vec<Storage>)->Self {
+        Self {
             plan,
             capacity,
             owned,
@@ -133,7 +137,16 @@ impl Cache {
                 revision: 0,
             },
             storage,
-        })
+        }
+    }
+
+    /// Same worker and backends, different prompt. Construct a new owner:
+    /// every plane, including fixed history, is empty at the zero cursor.
+    pub(crate) fn reset_for(&mut self, plan:&Plan)->bool {
+        if self.plan.packed!=plan.packed || self.plan.planes!=plan.planes || self.plan.model_set()!=plan.model_set() {return false;}
+        let storage=std::mem::take(&mut self.storage);
+        *self=Self::empty(plan.clone(),self.capacity,self.owned,storage);
+        true
     }
 
     pub fn capacity(&self) -> usize {

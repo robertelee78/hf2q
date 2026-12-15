@@ -116,7 +116,7 @@ pub enum Component {
     Extension(Auxiliary),
 }
 
-#[derive(Clone, Copy, Serialize, Debug)]
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, Debug)]
 enum Length {
     Physical,
     Groups,
@@ -125,7 +125,7 @@ enum Length {
 
 /// All appendable planes are row-major, including K/V [row, head, width].
 /// Fixed states use one row with all axes flattened in source order.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct Plane {
     pub component: Component,
     pub stream: Stream,

@@ -125,23 +125,24 @@ impl Block<'_> {
         Ok(())
     }
 
-    fn decoder(
+    // PLE belongs to the input of its block, not the preceding block.
+    // Preserve its history even when the decoder consumes the whole suffix.
+    fn prepare_input(
         &mut self,
-        kind: Layer,
-        mut x: Vec<f32>,
+        x: &mut [f32],
         batch: Option<&ple::Batch<'_>>,
-    ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
+    ) -> Result<Option<MlxBuffer>> {
         measure::mark("ple", self.layer);
-        self.capture("input", &x);
+        self.capture("input", x);
         let mut norm = None;
         if let Some(batch) = batch {
             let source = bytemuck::cast_slice(batch.bf16_bits());
             let (delta, normalized) =
                 if self.h == 2048 && self.dtype == DType::BF16 && measure::variant(measure::PLE) {
                     measure::mark("ple_pair", self.layer);
-                    mixer::ple_pair(self, &x, source)?
+                    mixer::ple_pair(self, x, source)?
                 } else {
-                    mixer::ple(self, &x, &decode(DType::BF16, source)?)?
+                    mixer::ple(self, x, &decode(DType::BF16, source)?)?
                 };
             if self.observer.is_some() {
                 let ngrams = decode(DType::BF16, source)?;
@@ -162,6 +163,16 @@ impl Block<'_> {
             }
             norm = Some(normalized);
         }
+        Ok(norm)
+    }
+
+    fn decoder(
+        &mut self,
+        kind: Layer,
+        mut x: Vec<f32>,
+        batch: Option<&ple::Batch<'_>>,
+    ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
+        let norm = self.prepare_input(&mut x, batch)?;
         measure::mark("attn_read", self.layer);
         self.capture("attn.input", &x);
         if self.h == 2048 && self.dtype == DType::BF16 && self.tokens.len() == 1 {
@@ -385,7 +396,20 @@ impl Graph<'_> {
                 observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
                 qsa_probe: false,
             };
-            if end > layer + 1 {
+            let resident_first = layer == 0
+                && if stream {
+                    measure::experiment(measure::WIDE_ZERO)
+                } else {
+                    chain && measure::experiment(measure::STAGE_ZERO)
+                };
+            if end > layer + 1 || resident_first {
+                let mut x = x;
+                if batch.is_some() {
+                    normalized = b.prepare_input(&mut x, batch)?;
+                }
+                if resident_first {
+                    measure::mark("resident_first", layer);
+                }
                 if stream {
                     return single::wide::layers(
                         &mut b,
@@ -393,6 +417,9 @@ impl Graph<'_> {
                         &plan[layer..end],
                         x,
                         cancel,
+                        (measure::experiment(measure::WIDE_STAGE)
+                            && measure::enabled(measure::OUTPUT))
+                        .then_some(&mut staged),
                     );
                 }
                 return single::chain(
@@ -438,9 +465,15 @@ impl Graph<'_> {
             // A QSA block is only eligible past the first stage if all
             // projection consumers stay on device. Histories are per-layer,
             // and the slot is immutable until ordered confirmation succeeds.
-            if stream && layer > PLE_LAYER {
+            let joined = layer == PLE_LAYER
+                && if stream {
+                    measure::experiment(measure::WIDE_PLE)
+                } else {
+                    chain && measure::experiment(measure::CHAIN_PLE)
+                };
+            if stream && (layer > PLE_LAYER || joined) {
                 end = self.descriptor.block;
-            } else if chain && layer > PLE_LAYER {
+            } else if chain && (layer > PLE_LAYER || joined) {
                 let resident = measure::enabled(measure::FOLD);
                 while end < self.descriptor.block
                     && (resident || matches!(plan[end], Layer::DeltaNet))

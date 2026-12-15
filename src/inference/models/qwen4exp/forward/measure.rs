@@ -46,9 +46,9 @@ pub(crate) const OUTPUT: u16 = 8;
 pub(crate) const PREFIX: u16 = 16;
 pub(crate) const ROWS: u16 = 32;
 thread_local! {
-    static ACTIVE:std::cell::Cell<u32>=const{std::cell::Cell::new(DEFAULT_MASK)};
+    static ACTIVE:std::cell::Cell<u64>=const{std::cell::Cell::new(DEFAULT_MASK)};
     static OBSERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
-    static SEEN:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    static SEEN:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
 }
 #[inline]
 pub(crate) fn enabled(bit: u16) -> bool {
@@ -56,6 +56,9 @@ pub(crate) fn enabled(bit: u16) -> bool {
 }
 pub(super) const POOLS: u32 = 1 << 17;
 pub(super) const PLE: u32 = 1 << 18;
+pub(crate) fn reuse_backing() -> bool {
+    experiment(REUSE_BACKING)
+}
 pub(crate) fn wide256() -> bool {
     variant(1 << 24)
 }
@@ -64,7 +67,17 @@ pub(super) const COMPACT: u32 = 1 << 20;
 pub(super) const SIBLINGS: u32 = 1 << 21;
 pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
-const DEFAULT_MASK: u32 = !COMPACT;
+const DEFAULT_MASK: u64 = 4397777027071;
+pub(super) const CHAIN_PLE: u64 = 1 << 32;
+pub(super) const STAGE_ZERO: u64 = 1 << 33;
+pub(super) const WIDE_PLE: u64 = 1 << 34;
+pub(super) const WIDE_ZERO: u64 = 1 << 35;
+pub(super) const FULL_GATE: u64 = 1 << 36;
+pub(super) const FULL_DOWN: u64 = 1 << 37;
+pub(super) const FIXED_DOWN: u64 = 1 << 38;
+pub(super) const FIXED_READ: u64 = 1 << 39;
+pub(super) const REUSE_BACKING: u64 = 1 << 40;
+pub(super) const WIDE_STAGE: u64 = 1 << 41;
 pub(super) const OUT_AHEAD: u32 = 1 << 25;
 pub(super) const QUERY_AHEAD: u32 = 1 << 26;
 pub(super) const SHARED_AHEAD: u32 = 1 << 27;
@@ -73,18 +86,22 @@ pub(super) const DOWN_AHEAD: u32 = 1 << 29;
 pub(super) const CARRY: u32 = 1 << 30;
 pub(super) const PREFILL_ROUTE: u32 = 1 << 31;
 pub(super) fn variant(bit: u32) -> bool {
+    experiment(bit.into())
+}
+#[inline]
+pub(super) fn experiment(bit: u64) -> bool {
     SEEN.set(SEEN.get() | bit);
     ACTIVE.get() & bit != 0
 }
 pub(super) fn tiles() -> (bool, bool) {
-    const DOWN: u32 = 1 << 15;
-    const READ: u32 = 1 << 16;
+    const DOWN: u64 = 1 << 15;
+    const READ: u64 = 1 << 16;
     SEEN.set(SEEN.get() | DOWN | READ);
     (ACTIVE.get() & DOWN != 0, ACTIVE.get() & READ != 0)
 }
 pub(crate) struct Choice {
     index: usize,
-    mask: u32,
+    mask: u64,
     job: String,
     dir: PathBuf,
 }
@@ -95,8 +112,8 @@ impl Choice {
         let dir = PathBuf::from(std::env::var_os("Q4_ARM_LOG")?);
         let index = AT.fetch_add(1, Ordering::Relaxed);
         let deck = std::env::var("Q4_ARM_DECK").unwrap();
-        let choice = u32::from_str_radix(&deck[9 * index..9 * index + 8], 16).unwrap();
-        OBSERVE.set(match deck.as_bytes()[9 * index + 8] {
+        let choice = u64::from_str_radix(&deck[17 * index..17 * index + 16], 16).unwrap();
+        OBSERVE.set(match deck.as_bytes()[17 * index + 16] {
             b't' => true,
             b'u' => false,
             _ => panic!("invalid Qwen4 trace marker"),

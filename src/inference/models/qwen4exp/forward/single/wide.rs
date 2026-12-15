@@ -154,6 +154,7 @@ pub(in super::super) fn layers<'g>(
     kinds: &[Layer],
     mut hidden: Vec<f32>,
     cancel: &AtomicBool,
+    mut staged: Option<&mut Staged<'_>>,
 ) -> Result<Vec<f32>> {
     let start = b.layer;
     let d = b.device;
@@ -225,7 +226,13 @@ pub(in super::super) fn layers<'g>(
         }
         if matches!(kind, Layer::DeltaNet) {
             b.update_bytes(Component::Convolution(b.layer), bytes(&s.delta.next)?)?;
-            b.update_bytes(Component::Recurrent(b.layer), bytes(&s.delta.state)?)?;
+            // routed_dispatch waited for the mixer. No later FFN reader uses
+            // this recurrent plane. Publish only through the window transaction.
+            if let Some(rows) = staged.as_deref_mut() {
+                rows.keep(d, b.layer, &mut s.delta.state)?;
+            } else {
+                b.update_bytes(Component::Recurrent(b.layer), bytes(&s.delta.state)?)?;
+            }
         }
         stream.write(b, s, &mut enc, true)?;
         if carry && i + 1 < banks.len() {
