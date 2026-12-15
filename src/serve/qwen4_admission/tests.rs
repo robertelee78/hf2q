@@ -191,11 +191,23 @@ fn placements_own_one_table_and_one_reader_even_with_four_pending_slots() -> Res
         let four = four.decision.unwrap().bytes;
         let slot = &four.per_slot;
         let additional = slot.committed + slot.pending_except_ple + slot.pending_ple + slot.anchor;
-        assert_eq!(four.peak - one.peak, 3 * additional);
-        assert_eq!(four.ple.unified_bytes, one.ple.unified_bytes);
+        // Compare like-sized workspaces. The single-lane reader can now
+        // consume a wider window, but its table and slot are still unique.
+        assert_eq!(one.ple.resident_pages_bytes, four.ple.resident_pages_bytes);
+        assert!(one.ple.envelope.tokens > four.ple.envelope.tokens);
+        assert!(one.provisional.decode_staging > four.provisional.decode_staging);
+        let common = one.peak
+            - one.ple.unified_bytes as u64
+            - one.provisional.decode_staging
+            - one.per_slot.pending_except_ple;
+        let four_width = common + four.provisional.decode_staging + slot.pending_except_ple;
+        assert_eq!(
+            four.peak,
+            four_width + four.ple.unified_bytes as u64 + 3 * additional
+        );
         assert_eq!(
             four.peak - four.ple.unified_bytes as u64,
-            *shared.get_or_insert(one.peak + 3 * additional - one.ple.unified_bytes as u64)
+            *shared.get_or_insert(four_width + 3 * additional)
         );
         assert_eq!(ledger.total(), four.peak);
         drop(reservation);

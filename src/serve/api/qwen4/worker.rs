@@ -115,7 +115,13 @@ impl Graph for Lane<'_> {
             .slot
             .begin(self.device, self.descriptor, self.namespace, ids)?;
         let (last, prefix) = ids.split_last().context("empty Qwen4 prompt")?;
-        for chunk in prefix[cached..].chunks(self.table.charge().envelope.tokens) {
+        let capacity = self.table.charge().envelope.tokens;
+        let width = if cached < prefix.len() && forward::measure::wide256() {
+            capacity
+        } else {
+            capacity.min(128)
+        };
+        for chunk in prefix[cached..].chunks(width) {
             self.step(chunk, cancel, false)?;
         }
         ensure!(!cancel(), "cancelled Qwen4 prefill");

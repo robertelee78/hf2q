@@ -55,7 +55,14 @@ pub(crate) fn enabled(bit: u16) -> bool {
 }
 pub(super) const POOLS: u32 = 1 << 17;
 pub(super) const PLE: u32 = 1 << 18;
+pub(crate) fn wide256() -> bool {
+    variant(1 << 24)
+}
 pub(super) const TAIL: u32 = 1 << 19;
+pub(super) const COMPACT: u32 = 1 << 20;
+pub(super) const SIBLINGS: u32 = 1 << 21;
+pub(super) const STACK_ROUTE: u32 = 1 << 22;
+pub(super) const JOIN: u32 = 1 << 23;
 pub(super) fn variant(bit: u32) -> bool {
     SEEN.set(SEEN.get() | bit);
     ACTIVE.get() & bit != 0
@@ -98,7 +105,7 @@ impl Choice {
     }
     pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
         let path = self.dir.join(format!("{:04}.json", self.index));
-        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&0xffffff,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&0x1ffffff,"trace":traced,"seen":SEEN.get(),"ok":ok});
         ACTIVE.set(u32::MAX);
         serde_json::to_writer(
             OpenOptions::new()
@@ -218,7 +225,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn begin(id: &str) -> Option<Self> {
-        if ACTIVE.get() & (1 << 24) == 0 {
+        if ACTIVE.get() & (1 << 25) == 0 {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("HF2Q_QWEN4_MEASURE")?);

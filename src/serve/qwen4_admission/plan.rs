@@ -246,7 +246,7 @@ impl Profile<'_> {
         let slots = u64::from(self.slots);
         let tokens = self
             .context
-            .min(WINDOW)
+            .min(if self.slots == 1 { 256 } else { WINDOW })
             .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
         let envelope = ple::Envelope {
             budget,
@@ -370,7 +370,7 @@ pub(super) fn before_transfer(
             .effective_tokens as usize;
     let page = limits.live.page;
     let tokens = context
-        .min(WINDOW)
+        .min(256)
         .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
     let envelope = ple::Envelope {
         budget: limits.live.budget(0),
@@ -396,13 +396,15 @@ pub(super) fn before_transfer(
         weights
     };
     // 2048 mapped roots exceeds the B1 catalog; allow unaligned ends on
-    // both sides. 4 GiB covers the 2 GiB graph, 512 MiB vision, 1 GiB
-    // allocator, three 128-row logits windows and reader staging.
+    // both sides. Charge the same graph, vision, driver and logits as
+    // placement. A 256-row logits window no longer fits a 4 GiB aggregate.
+    let logits =
+        (tokens * crate::core::qwen4_encoding::VOCAB as usize * 4).next_multiple_of(page) as u64;
     let peak = sum(&[
         resident,
         4096 * page as u64,
         (tokens * 16 * 2 * page) as u64,
-        4 << 30,
+        (4 << 30).max((2 << 30) + (512 << 20) + (1 << 30) + 3 * logits),
         slot.committed.max(limits.kv_ceiling.unwrap_or(0)),
         slot.anchor,
         slot.pending_except_ple,

@@ -162,7 +162,14 @@ impl Delta {
             &self.gated.with_shape(vec![t * 32, 128])?,
         )?;
         enc.memory_barrier();
-        k.project(enc, dev, w.get("ssm_out.weight")?, &self.gated, out)?;
+        k.projection(
+            enc,
+            dev,
+            w.get("ssm_out.weight")?,
+            &self.gated,
+            out,
+            t == 1 && measure::variant(measure::COMPACT),
+        )?;
         Ok(())
     }
 }
@@ -219,7 +226,7 @@ impl Experts {
 
     fn encode(&self, b: &Block<'_>, enc: &mut CommandEncoder, k: &Kernels, x: &B) -> Result<()> {
         let w = b.weights;
-        k.feed_forward(
+        k.feed_forward_layout(
             enc,
             b.device,
             FeedForward {
@@ -249,6 +256,7 @@ impl Experts {
                 down: &self.down,
                 output: &self.writer,
             },
+            measure::variant(measure::SIBLINGS),
         )?;
         Ok(())
     }
@@ -256,9 +264,35 @@ impl Experts {
     fn verified(&self, b: &mut Block<'_>) -> Result<bool> {
         // The device's precise::exp is not the platform libm contract.
         // Gate both routing and the actual rounded contributions before G1.
+        if b.observer.is_none() && measure::variant(measure::STACK_ROUTE) {
+            let mut logits = [0f32; 256];
+            let mut ids = [0i64; 8];
+            let mut weights = [-1f32; 8];
+            for (dst, &value) in logits
+                .iter_mut()
+                .zip(self.logits.as_logical_slice::<bf16>()?)
+            {
+                *dst = value.to_f32();
+            }
+            moe::rank::<true>(BF16, &mut logits, &mut ids, &mut weights)?;
+            measure::routes(b.layer, &ids);
+            return self.matches(&ids, &weights);
+        }
         let logits = floats(&self.logits)?;
         let (ids, weights) = moe::route(BF16, logits, 1, 8)?;
         measure::routes(b.layer, &ids);
+        if !self.matches(&ids, &weights)? {
+            return Ok(false);
+        }
+        if b.observer.is_some() {
+            b.capture("router", &floats(&self.logits)?);
+        }
+        b.capture("weights", &weights);
+        b.integers("experts", &ids);
+        Ok(true)
+    }
+
+    fn matches(&self, ids: &[i64], weights: &[f32]) -> Result<bool> {
         let actual = self.ids.as_logical_slice::<i32>()?;
         let scores = self.weights.as_logical_slice::<bf16>()?;
         if ids.iter().zip(actual).any(|(&a, &v)| a != i64::from(v))
@@ -269,11 +303,6 @@ impl Experts {
         {
             return Ok(false);
         }
-        if b.observer.is_some() {
-            b.capture("router", &floats(&self.logits)?);
-        }
-        b.capture("weights", &weights);
-        b.integers("experts", &ids);
         Ok(true)
     }
 }
@@ -324,6 +353,7 @@ impl Single {
         b: &mut Block<'_>,
         enc: &mut CommandEncoder,
         residual: Option<&B>,
+        preceding: Option<gd::ResidualWrite<'_>>,
     ) -> Result<()> {
         let w = b.weights;
         let (site, input, norm, down, up, inject) = if let Some(residual) = residual {
@@ -345,7 +375,7 @@ impl Single {
                 "hc_ffn_inject.weight",
             )
         };
-        gd::dispatch_residual_read(
+        gd::dispatch_residual_join(
             enc,
             b.registry,
             b.device,
@@ -360,6 +390,7 @@ impl Single {
                 low: &self.low,
                 mixed: &site.mixed,
             },
+            preceding,
         )?;
         enc.memory_barrier();
         Ok(())
@@ -370,10 +401,19 @@ impl Single {
         b: &mut Block<'_>,
         kind: Layer,
         mut enc: CommandEncoder,
-        source: Option<&B>,
+        source: Option<&Single>,
+        defer_write: bool,
     ) -> Result<CommandEncoder> {
-        let residual = source.unwrap_or(&self.input);
-        self.read(b, &mut enc, Some(residual))?;
+        let fused = measure::variant(measure::JOIN);
+        let residual = source.map_or(&self.input, |s| &s.ffn.output);
+        // A joined producer materializes the unnormalized residual too:
+        // correction and the attention branch both still consume it.
+        let incoming = source.filter(|_| fused).map(|s| gd::ResidualWrite {
+            original: &s.attn.output,
+            injection: &s.ffn.inject,
+            branch: &s.experts.writer,
+        });
+        self.read(b, &mut enc, Some(residual), incoming)?;
         match kind {
             Layer::DeltaNet => {
                 self.delta
@@ -430,22 +470,34 @@ impl Single {
                     put(&mut self.gated, &y)?;
                     enc = b.device.command_encoder()?;
                 }
-                self.kernels.project(
+                self.kernels.projection(
                     &mut enc,
                     b.device,
                     b.weight("attn_output.weight")?,
                     &self.gated,
                     &self.branch,
+                    measure::variant(measure::COMPACT),
                 )?;
             }
         }
-        self.attn.write(b, &mut enc, residual, &self.branch)?;
+        let preceding = if fused {
+            Some(gd::ResidualWrite {
+                original: residual,
+                injection: &self.attn.inject,
+                branch: &self.branch,
+            })
+        } else {
+            self.attn.write(b, &mut enc, residual, &self.branch)?;
+            None
+        };
         enc.memory_barrier();
-        self.read(b, &mut enc, None)?;
+        self.read(b, &mut enc, None, preceding)?;
         self.experts
             .encode(b, &mut enc, &self.kernels, &self.ffn.mixed)?;
-        self.ffn
-            .write(b, &mut enc, &self.attn.output, &self.experts.writer)?;
+        if !fused || !defer_write {
+            self.ffn
+                .write(b, &mut enc, &self.attn.output, &self.experts.writer)?;
+        }
         Ok(enc)
     }
 
@@ -566,7 +618,7 @@ pub(super) fn run(b: &mut Block<'_>, kind: Layer, mut x: Vec<f32>) -> Result<Vec
     let state = &mut workspace(b, 1)?[0];
     put(&mut state.input, &x)?;
     let enc = b.device.command_encoder()?;
-    state.encode(b, kind, enc, None)?.commit_and_wait()?;
+    state.encode(b, kind, enc, None, false)?.commit_and_wait()?;
     if let Some(corrected) = state.complete(b, kind, None)? {
         return Ok(corrected);
     }
@@ -664,9 +716,9 @@ pub(super) fn chain<'g>(
                     None
                 } else {
                     enc.memory_barrier();
-                    Some(&prev[index - 1].ffn.output)
+                    Some(&prev[index - 1])
                 };
-                enc = slot[0].encode(b, kinds[index], enc, source)?;
+                enc = slot[0].encode(b, kinds[index], enc, source, index + 1 < banks.len())?;
             }
             if let (Some((w, _)), Some(dst)) = (&head, &logits) {
                 states[banks.len() - 1].classify(b, &mut enc, *w, dst)?;

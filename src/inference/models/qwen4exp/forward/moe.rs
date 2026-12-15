@@ -18,32 +18,46 @@ pub(super) fn route(
         .zip(experts.chunks_exact_mut(k))
         .zip(weights.chunks_exact_mut(k))
     {
-        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut mass = 0.0;
-        for x in &mut *row {
-            *x = (*x - max).exp();
-            mass += *x;
-        }
-        ensure!(mass.is_finite(), "non-finite Qwen4 router softmax");
-        let inv = mass.recip();
-        for (id, &x) in row.iter().enumerate() {
-            let p = x * inv;
-            // Insert after equal scores: lower IDs arrived first. Empty
-            // slots rank below even an underflowed zero probability.
-            let rank = top.partition_point(|&w| w >= p);
-            if rank < k {
-                top.copy_within(rank..k - 1, rank + 1);
-                ids.copy_within(rank..k - 1, rank + 1);
-                top[rank] = p;
-                ids[rank] = id as i64;
-            }
-        }
-        let selected = top.iter().sum::<f32>();
-        for p in top {
-            *p = round(dtype, *p / selected);
-        }
+        rank::<false>(dtype, row, ids, top)?;
     }
     Ok((experts, weights))
+}
+
+pub(super) fn rank<const SKIP: bool>(
+    dtype: DType,
+    row: &mut [f32],
+    ids: &mut [i64],
+    top: &mut [f32],
+) -> Result<()> {
+    let k = top.len();
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut mass = 0.0;
+    for x in &mut *row {
+        *x = (*x - max).exp();
+        mass += *x;
+    }
+    ensure!(mass.is_finite(), "non-finite Qwen4 router softmax");
+    let inv = mass.recip();
+    for (id, &x) in row.iter().enumerate() {
+        let p = x * inv;
+        if SKIP && p <= top[k - 1] {
+            continue;
+        }
+        // Insert after equal scores: lower IDs arrived first. Empty
+        // slots rank below even an underflowed zero probability.
+        let rank = top.partition_point(|&w| w >= p);
+        if rank < k {
+            top.copy_within(rank..k - 1, rank + 1);
+            ids.copy_within(rank..k - 1, rank + 1);
+            top[rank] = p;
+            ids[rank] = id as i64;
+        }
+    }
+    let selected = top.iter().sum::<f32>();
+    for p in top {
+        *p = round(dtype, *p / selected);
+    }
+    Ok(())
 }
 
 fn swiglu(dtype: DType, gate: f32, up: f32) -> f32 {
@@ -150,6 +164,16 @@ mod tests {
         for (row, delta) in logits.chunks_exact_mut(256).zip([0.0, 1e-9, 1e-5]) {
             row[..7].fill(2.0);
             row[255] = bf16::from_f32(delta).to_f32();
+        }
+        for row in logits.chunks_exact(256) {
+            let reference = route(DType::BF16, row.to_vec(), 1, 8)?;
+            let mut values = [0.0; 256];
+            values.copy_from_slice(row);
+            let mut ids = [0; 8];
+            let mut weights = [-1.0; 8];
+            rank::<true>(DType::BF16, &mut values, &mut ids, &mut weights)?;
+            assert_eq!(ids.as_slice(), reference.0);
+            assert_eq!(weights.as_slice(), reference.1);
         }
         let (ids, weights) = route(DType::BF16, logits, 3, 8)?;
         for (row, cutoff) in ids.chunks_exact(8).zip([7, 7, 255]) {
