@@ -118,6 +118,7 @@ fn padded(device: &MlxDevice, input: &[f32], width: usize) -> Result<MlxBuffer> 
 pub(super) struct Dense<'d> {
     pub device: &'d MlxDevice,
     pipelines: RefCell<KernelRegistry>,
+    pub(super) single: RefCell<Option<single::Single>>,
 }
 
 impl<'d> Dense<'d> {
@@ -125,6 +126,7 @@ impl<'d> Dense<'d> {
         Self {
             device,
             pipelines: RefCell::new(KernelRegistry::new()),
+            single: RefCell::new(None),
         }
     }
 

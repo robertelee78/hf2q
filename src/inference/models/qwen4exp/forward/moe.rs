@@ -4,7 +4,7 @@ use super::*;
 
 // Rank the full F32 softmax, not logits: distinct logits can tie after softmax.
 // Both pinned profiles have norm_topk_prob=true (B2 reference.config).
-fn route(
+pub(super) fn route(
     dtype: DType,
     mut logits: Vec<f32>,
     rows: usize,

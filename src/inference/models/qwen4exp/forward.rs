@@ -12,6 +12,7 @@ mod mixer;
 mod moe;
 #[cfg(test)]
 mod proof;
+mod single;
 
 use super::{
     cache::{Cache, Component, Payload, Token},
@@ -156,6 +157,19 @@ impl Block<'_> {
         }
         measure::mark("attn_read", self.layer);
         self.capture("attn.input", &x);
+        if self.h == 2048 && self.dtype == DType::BF16 && self.tokens.len() == 1 {
+            measure::mark(
+                match kind {
+                    Layer::DeltaNet => "delta_block",
+                    Layer::Qsa => "attention_block",
+                },
+                self.layer,
+            );
+            let post = single::run(self, kind, x)?;
+            measure::retire();
+            measure::mark("between", self.layer);
+            return Ok((post, norm));
+        }
         let (mixed, inject) = mixer::read(self, "attn", &x)?;
         self.capture("attn.mixed", &mixed);
         self.capture("attn.inject", &inject);
