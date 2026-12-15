@@ -293,6 +293,7 @@ impl Experts {
                 measure::experiment(measure::TILE_GATE_UP),
                 measure::experiment(measure::TILE_DOWN),
                 measure::experiment(measure::TILE_SCALE),
+                measure::experiment(measure::SCALE_FIRST),
             ],
         )?;
         Ok(())
@@ -498,7 +499,7 @@ impl Single {
                 }
                 if measure::enabled(measure::GATE) {
                     let pending = if measure::enabled(measure::HEADS) {
-                        attention::heads(b, &self.qsa, &mut enc)?
+                        attention::heads(b, &self.qsa, &mut enc, None)?
                     } else {
                         enc.commit_and_wait()?;
                         let [q, k, v, iq, ik] = &self.qsa;
@@ -512,7 +513,7 @@ impl Single {
                     self.kernels.attention_gate(
                         &mut enc,
                         b.device,
-                        &pending.output,
+                        &pending.work.output,
                         &self.qsa[0],
                         &self.experts.sigmoid,
                         &self.gated,

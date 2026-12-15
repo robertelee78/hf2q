@@ -33,6 +33,7 @@ impl Attention {
         k: &Kernels,
         table: &B,
         enc: &mut CommandEncoder,
+        scratch: Option<attention::Scratch>,
     ) -> Result<attention::Pending> {
         let d = b.device;
         for (key, dst) in [
@@ -47,8 +48,15 @@ impl Attention {
         {
             k.project(enc, d, b.weight(key)?, &s.input, dst)?;
         }
-        let pending = attention::heads(b, &self.planes, enc)?;
-        k.attention_gate(enc, d, &pending.output, &self.planes[0], table, &self.gated)?;
+        let pending = attention::heads(b, &self.planes, enc, scratch)?;
+        k.attention_gate(
+            enc,
+            d,
+            &pending.work.output,
+            &self.planes[0],
+            table,
+            &self.gated,
+        )?;
         k.project(
             enc,
             d,
@@ -171,6 +179,7 @@ pub(in super::super) fn layers<'g>(
     put(&mut stream.hidden, &hidden)?;
     let carry = measure::variant(measure::CARRY);
     let mut previous: Option<CommandEncoder> = None;
+    let mut scratch = None;
     for (i, (bank, &kind)) in banks.iter().zip(kinds).enumerate() {
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
         b.layer = start + i;
@@ -206,6 +215,7 @@ pub(in super::super) fn layers<'g>(
                     k,
                     &state.experts.sigmoid,
                     &mut enc,
+                    scratch.take(),
                 )?);
             }
             Layer::Qsa => {
@@ -224,6 +234,11 @@ pub(in super::super) fn layers<'g>(
         let mut enc = routed_dispatch(b, k, &state.experts, s, enc, workers)?;
         if let Some(q) = pending {
             q.finish(b)?;
+            // The router boundary waits for attention, and finish copies the
+            // live suffix. Keep only layer-independent storage in this window.
+            if measure::experiment(measure::QSA_SCRATCH) {
+                scratch = Some(q.work);
+            }
         }
         if matches!(kind, Layer::DeltaNet) {
             b.update_bytes(Component::Convolution(b.layer), bytes(&s.delta.next)?)?;

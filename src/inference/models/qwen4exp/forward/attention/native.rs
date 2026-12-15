@@ -120,7 +120,7 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
     let pending = encode(b, p, &mut enc)?;
     enc.commit_and_wait()?;
     pending.finish(b)?;
-    floats(&pending.output)
+    floats(&pending.work.output)
 }
 
 // Prepared buffers, including all inputs and the plan table, must outlive
@@ -129,19 +129,78 @@ pub(in super::super) struct Pending {
     prefix: usize,
     copied: usize,
     copied_pools: usize,
-    _plan: QsaPlan,
-    _projected: MlxBuffer,
-    _phase: Option<MlxBuffer>,
-    index_q: MlxBuffer,
+    pub(in super::super) work: Scratch,
     raw: MlxBuffer,
     pools: MlxBuffer,
+    k: MlxBuffer,
+    v: MlxBuffer,
+}
+
+// Intermediate planes never contain committed history. Reuse only within
+// one consecutive wide traversal: identical positions, prefix and device.
+pub(in super::super) struct Scratch {
+    plan: QsaPlan,
+    projected: MlxBuffer,
+    phase: Option<MlxBuffer>,
+    index_q: MlxBuffer,
     scores: MlxBuffer,
     indices: MlxBuffer,
     probabilities: MlxBuffer,
-    _q: MlxBuffer,
-    k: MlxBuffer,
-    v: MlxBuffer,
+    q: MlxBuffer,
     pub(in super::super) output: MlxBuffer,
+}
+
+impl Scratch {
+    fn new(b: &Block<'_>, cut: usize, input: &Input<'_>) -> Result<Self> {
+        let rows = b.tokens.len();
+        let total = cut + rows;
+        let complete = (total / 4).max(1);
+        let queries: Vec<_> = b
+            .tokens
+            .iter()
+            .map(|t| {
+                Some(QsaPosition {
+                    absolute: t.absolute,
+                    thw: t.rope,
+                })
+            })
+            .collect();
+        let plan = QsaPlan::new(
+            b.device,
+            total,
+            complete,
+            &[QsaSequence {
+                columns: QsaColumns::Contiguous(0),
+                pool_start: 0,
+                prefix: cut,
+                queries: &queries,
+            }],
+        )?;
+        let alloc = |ty, shape: &[usize]| empty(b.device, ty, shape);
+        let (q, phase) = match input {
+            Input::Host(p) => (upload(b.device, b.dtype, &[rows, HEADS, 256], &p.q)?, None),
+            Input::Device(_) => (
+                alloc(b.dtype, &[rows, HEADS, 256])?,
+                Some(upload(
+                    b.device,
+                    b.dtype,
+                    &[rows, 128],
+                    &phases(b.tokens, b.dtype, 64),
+                )?),
+            ),
+        };
+        Ok(Self {
+            scores: alloc(DType::F32, &[rows, plan.score_width()])?,
+            indices: alloc(DType::I32, &[rows, SELECTION_WIDTH])?,
+            probabilities: alloc(DType::F32, &[rows, HEADS, plan.probability_width()])?,
+            projected: alloc(b.dtype, &[rows, 5 * INDEX])?,
+            index_q: alloc(b.dtype, &[rows, 4, INDEX])?,
+            output: alloc(b.dtype, &[rows, HEADS, 256])?,
+            plan,
+            phase,
+            q,
+        })
+    }
 }
 
 enum Input<'a> {
@@ -154,16 +213,17 @@ pub(super) fn encode(
     p: &Projections,
     enc: &mut mlx_native::CommandEncoder,
 ) -> Result<Pending> {
-    submit(b, p.prefix, Input::Host(p), enc)
+    submit(b, p.prefix, Input::Host(p), enc, None)
 }
 
 pub(in super::super) fn heads(
     b: &mut Block<'_>,
     projected: &[MlxBuffer; 5],
     enc: &mut mlx_native::CommandEncoder,
+    scratch: Option<Scratch>,
 ) -> Result<Pending> {
     let prefix = b.cache.read(Component::Keys(b.layer))?.len() / 1024;
-    submit(b, prefix, Input::Device(projected), enc)
+    submit(b, prefix, Input::Device(projected), enc, scratch)
 }
 
 fn submit(
@@ -171,37 +231,19 @@ fn submit(
     cut: usize,
     input: Input<'_>,
     enc: &mut mlx_native::CommandEncoder,
+    scratch: Option<Scratch>,
 ) -> Result<Pending> {
     let rows = b.tokens.len();
     let total = cut + rows;
-    let complete = (total / 4).max(1);
-    let queries: Vec<_> = b
-        .tokens
-        .iter()
-        .map(|t| {
-            Some(QsaPosition {
-                absolute: t.absolute,
-                thw: t.rope,
-            })
-        })
-        .collect();
-    let plan = QsaPlan::new(
-        b.device,
-        total,
-        complete,
-        &[QsaSequence {
-            columns: QsaColumns::Contiguous(0),
-            pool_start: 0,
-            prefix: cut,
-            queries: &queries,
-        }],
-    )?;
+    let mut work = match scratch {
+        Some(work) => work,
+        None => Scratch::new(b, cut, &input)?,
+    };
+    let plan = &work.plan;
     let kernels = QsaKernels::new(b.device, b.registry)?;
     let alloc = |ty, shape: &[usize]| empty(b.device, ty, shape);
     // GGUF keeps Q and K split. Interleave projected rows for prepare rather
     // than packing the entire [640,2048] matrix again at each decode.
-    let mut projected = alloc(b.dtype, &[rows, 5 * INDEX])?;
-    let index_q = alloc(b.dtype, &[rows, 4, INDEX])?;
     let raw = bank(
         b,
         Component::RawTail(b.layer),
@@ -227,9 +269,6 @@ fn submit(
             &[],
         )?
     };
-    let scores = alloc(DType::F32, &[rows, plan.score_width()])?;
-    let indices = alloc(DType::I32, &[rows, SELECTION_WIDTH])?;
-    let probabilities = alloc(DType::F32, &[rows, HEADS, plan.probability_width()])?;
     let prefix = if measure::enabled(measure::KV) {
         b.history.cache.qsa_prefix(b.layer, cut)?
     } else {
@@ -237,9 +276,10 @@ fn submit(
     };
     let copied = if prefix.is_some() { 0 } else { cut };
     let banks = [copied + rows, 2, 256];
-    let (q, k, v, phase) = match input {
+    let (k, v) = match input {
         Input::Host(p) => {
-            for ((dst, q), k) in projected
+            for ((dst, q), k) in work
+                .projected
                 .as_logical_mut_slice::<bf16>()?
                 .chunks_exact_mut(5 * INDEX)
                 .zip(p.index_q.chunks_exact(4 * INDEX))
@@ -249,14 +289,11 @@ fn submit(
                 narrow(&mut dst[4 * INDEX..], k);
             }
             (
-                upload(b.device, b.dtype, &[rows, HEADS, 256], &p.q)?,
                 bank(b, Component::Keys(b.layer), &banks, copied, &p.k)?,
                 bank(b, Component::Values(b.layer), &banks, copied, &p.v)?,
-                None,
             )
         }
         Input::Device(planes) => {
-            let q = alloc(b.dtype, &[rows, HEADS, 256])?;
             let k = bank(b, Component::Keys(b.layer), &banks, copied, &[])?;
             let v = bank(b, Component::Values(b.layer), &banks, copied, &[])?;
             let tail = |buffer: &MlxBuffer| {
@@ -264,85 +301,68 @@ fn submit(
                     .slice_view((copied * 1024) as u64, rows * 512)
                     .with_shape(vec![rows, 2, 256])
             };
-            let phase = upload(
-                b.device,
-                b.dtype,
-                &[rows, 128],
-                &phases(b.tokens, b.dtype, 64),
-            )?;
             enc.memory_barrier();
             kernels.heads(
                 enc,
-                &plan,
+                plan,
                 planes,
                 b.weight("attn_q_norm.weight")?,
                 b.weight("attn_k_norm.weight")?,
-                &phase,
-                &q,
+                work.phase.as_ref().unwrap(),
+                &work.q,
                 &tail(&k)?,
                 &tail(&v)?,
-                &projected,
+                &work.projected,
             )?;
-            (q, k, v, Some(phase))
+            (k, v)
         }
     };
-    let output = alloc(b.dtype, &[rows, HEADS, 256])?;
+    let Scratch {
+        projected,
+        index_q,
+        scores,
+        indices,
+        probabilities,
+        q,
+        output,
+        ..
+    } = &work;
     let q_norm = b.weight("indexer.q_norm.weight")?;
     let k_norm = b.weight("indexer.k_norm.weight")?;
     if let Some(prior) = pool_prefix {
         measure::mark("pool_suffix", b.layer);
         kernels.index_append(
-            enc, &plan, &projected, q_norm, k_norm, prior, &index_q, &raw, &pools, &scores,
+            enc, plan, projected, q_norm, k_norm, prior, index_q, &raw, &pools, scores,
         )?;
     } else {
-        kernels.prepare(
-            enc, &plan, &projected, q_norm, k_norm, &index_q, &raw, &pools,
-        )?;
-        kernels.score(enc, &plan, &index_q, &pools, &scores)?;
+        kernels.prepare(enc, plan, projected, q_norm, k_norm, index_q, &raw, &pools)?;
+        kernels.score(enc, plan, index_q, &pools, scores)?;
     }
     if let Some(old) = prefix {
         kernels.attention_append(
             enc,
-            &plan,
-            &scores,
-            &q,
+            plan,
+            scores,
+            q,
             old,
             &k,
             &v,
-            &indices,
-            &probabilities,
-            &output,
+            indices,
+            probabilities,
+            output,
         )?;
     } else {
-        kernels.attention(
-            enc,
-            &plan,
-            &scores,
-            &q,
-            &k,
-            &v,
-            &indices,
-            &probabilities,
-            &output,
-        )?;
+        kernels.attention(enc, plan, scores, q, &k, &v, indices, probabilities, output)?;
     }
     Ok(Pending {
         prefix: cut,
-        _phase: phase,
+        work,
         copied,
         copied_pools,
-        _plan: plan,
-        _projected: projected,
-        index_q,
         raw,
         pools,
-        scores,
-        indices,
-        probabilities,
-        _q: q,
         k,
         v,
-        output,
     })
 }
 
@@ -351,11 +371,15 @@ impl Pending {
         let Self {
             prefix,
             raw,
-            index_q,
+            work:
+                Scratch {
+                    index_q,
+                    scores,
+                    indices,
+                    probabilities,
+                    ..
+                },
             pools,
-            scores,
-            indices,
-            probabilities,
             k,
             v,
             ..
@@ -380,7 +404,7 @@ impl Pending {
             // varies with the schedule; future groups are not observations.
             for (i, row) in scores
                 .as_logical_slice::<f32>()?
-                .chunks_exact(self._plan.score_width())
+                .chunks_exact(self.work.plan.score_width())
                 .enumerate()
             {
                 let visible = (*prefix + i + 1) / 4;
