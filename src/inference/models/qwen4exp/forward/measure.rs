@@ -18,6 +18,8 @@ struct Trace {
     windows: Vec<(usize, usize, f64)>,
     drains: Vec<(f64, f64)>,
     projections: Vec<(usize, usize, usize, bool, f64, f64, f64, f64)>,
+    narrow: Vec<usize>,
+    exchanged: Vec<usize>,
     decisions: Vec<(f64, String)>,
     reads: Vec<super::ple::Timing>,
     #[serde(skip)]
@@ -25,6 +27,11 @@ struct Trace {
 }
 thread_local! {static TRACE:RefCell<Trace>=RefCell::default();}
 pub(crate) const KV: u16 = 128;
+pub(crate) const HEADS: u16 = 256;
+pub(crate) const FOLD: u16 = 512;
+pub(crate) const DIRECT: u16 = 1024;
+pub(crate) const EXCHANGE: u16 = 2048;
+pub(crate) const PIPE: u16 = 4096;
 
 // Diagnostic binary only. One deck entry for each whole request; never
 // switch while a slot, pending command or recovery branch is active.
@@ -56,7 +63,11 @@ impl Choice {
         let dir = PathBuf::from(std::env::var_os("Q4_ARM_LOG")?);
         let index = AT.fetch_add(1, Ordering::Relaxed);
         let deck = std::env::var("Q4_ARM_DECK").unwrap();
-        let mask = u16::from_str_radix(&deck[3 * index..3 * index + 3], 16).unwrap();
+        let mask = u16::from_str_radix(&deck[4 * index..4 * index + 4], 16).unwrap();
+        assert!(mask & EXCHANGE == 0 || mask & OUTPUT != 0);
+        assert!(mask & PIPE == 0 || mask & FOLD != 0);
+        assert!(mask & FOLD == 0 || mask & HEADS != 0);
+        assert!(mask & HEADS == 0 || mask & GATE != 0);
         ACTIVE.set(mask);
         SEEN.set(0);
         Some(Self {
@@ -68,7 +79,7 @@ impl Choice {
     }
     pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
         let path = self.dir.join(format!("{:04}.json", self.index));
-        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&255,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&32767,"trace":traced,"seen":SEEN.get(),"ok":ok});
         ACTIVE.set(0xffff);
         serde_json::to_writer(
             OpenOptions::new()
@@ -93,6 +104,17 @@ pub(crate) fn mark(name: &'static str, layer: usize) {
 pub(crate) fn window(start: usize, n: usize) {
     if clock::enabled() {
         TRACE.with_borrow_mut(|t| t.windows.push((start, n, clock::now_seconds())));
+    }
+}
+
+pub(super) fn narrow_io() {
+    if clock::enabled() {
+        TRACE.with_borrow_mut(|t| t.narrow.push(t.projections.len()));
+    }
+}
+pub(super) fn exchanged(bytes: usize) {
+    if clock::enabled() {
+        TRACE.with_borrow_mut(|t| t.exchanged.push(bytes));
     }
 }
 
@@ -165,7 +187,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn begin(id: &str) -> Option<Self> {
-        if ACTIVE.get() & 256 == 0 {
+        if ACTIVE.get() & 32768 == 0 {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("HF2Q_QWEN4_MEASURE")?);

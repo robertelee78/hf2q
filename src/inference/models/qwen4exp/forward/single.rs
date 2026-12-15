@@ -397,19 +397,23 @@ impl Single {
                     )?;
                 }
                 if measure::enabled(measure::GATE) {
-                    enc.commit_and_wait()?;
-                    let [q, k, v, iq, ik] = &self.qsa;
-                    enc = b.device.command_encoder()?;
-                    let pending = attention::enqueue(
-                        b,
-                        [floats(q)?, floats(k)?, floats(v)?, floats(iq)?, floats(ik)?],
-                        &mut enc,
-                    )?;
+                    let pending = if measure::enabled(measure::HEADS) {
+                        attention::heads(b, &self.qsa, &mut enc)?
+                    } else {
+                        enc.commit_and_wait()?;
+                        let [q, k, v, iq, ik] = &self.qsa;
+                        enc = b.device.command_encoder()?;
+                        attention::enqueue(
+                            b,
+                            [floats(q)?, floats(k)?, floats(v)?, floats(iq)?, floats(ik)?],
+                            &mut enc,
+                        )?
+                    };
                     self.kernels.attention_gate(
                         &mut enc,
                         b.device,
                         &pending.output,
-                        q,
+                        &self.qsa[0],
                         &self.experts.sigmoid,
                         &self.gated,
                     )?;
@@ -552,10 +556,22 @@ impl<'a> Staged<'a> {
             self.slots.push((layer, empty(dev, F32, &[32, 128, 128])?));
         }
         let (owner, spare) = &mut self.slots[self.used];
+        // On the first exchange an ordinary cache allocation comes back as
+        // a flattened plane. The next scan writes it in native head order.
+        if spare.shape() != state.shape() {
+            *spare = spare.with_shape(state.shape().to_vec())?;
+        }
         *owner = layer;
         std::mem::swap(spare, state);
         self.used += 1;
         Ok(())
+    }
+    pub(super) fn split(self, exchange: bool) -> (&'a mut [(usize, B)], Option<Self>) {
+        if exchange {
+            (&mut self.slots[..self.used], None)
+        } else {
+            (&mut [], Some(self))
+        }
     }
     pub(super) fn get(&self, c: Component) -> Result<Option<Payload<'_>>> {
         let Component::Recurrent(layer) = c else {
@@ -568,9 +584,8 @@ impl<'a> Staged<'a> {
     }
 }
 
-// The first layer may contain QSA and its two host cuts. Only independent
-// DeltaNet histories follow it. Each layer owns its own route witness,
-// convolution and recurrent destination until the whole command settles.
+// With on-device QSA preparation every layer may be chained. Retain each
+// layer's independent outputs until left-to-right route confirmation.
 pub(super) fn chain<'g>(
     b: &mut Block<'g>,
     banks: &'g [Bank],
@@ -586,23 +601,44 @@ pub(super) fn chain<'g>(
     let mut first = 0;
     while first < banks.len() {
         put(&mut states[first].input, &hidden)?;
-        let mut enc = b.device.command_encoder()?;
-        for index in first..banks.len() {
-            ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
-            b.layer = start + index;
-            measure::mark("chain_encode", b.layer);
-            b.weights = Weights(&banks[index]);
-            let (prev, slot) = states.split_at_mut(index);
-            let source = if index == first {
-                None
-            } else {
-                enc.memory_barrier();
-                Some(&prev[index - 1].ffn.output)
-            };
-            enc = slot[0].encode(b, kinds[index], enc, source)?;
+        // The first three settled-history readers can execute while the host
+        // encodes the rest. Both command buffers use the same tracked queue;
+        // the second consumes the first's residual, not any published state.
+        let pipeline = measure::enabled(measure::PIPE) && banks.len() - first > 3;
+        let mut submitted = None;
+        let suffix = (|| -> Result<()> {
+            let mut enc = b.device.command_encoder()?;
+            for index in first..banks.len() {
+                ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
+                if pipeline && index == first + 3 {
+                    let next = b.device.command_encoder()?;
+                    enc.commit();
+                    submitted = Some(enc);
+                    enc = next;
+                }
+                b.layer = start + index;
+                measure::mark("chain_encode", b.layer);
+                b.weights = Weights(&banks[index]);
+                let (prev, slot) = states.split_at_mut(index);
+                let source = if index == first {
+                    None
+                } else {
+                    enc.memory_barrier();
+                    Some(&prev[index - 1].ffn.output)
+                };
+                enc = slot[0].encode(b, kinds[index], enc, source)?;
+            }
+            measure::mark("chain_wait", start + first);
+            enc.commit_and_wait()?;
+            Ok(())
+        })();
+        // A suffix error/cancellation cannot retire resources used by the
+        // prefix. Nor can a successful suffix attest the first GPU status.
+        if let Some(cmd) = submitted {
+            cmd.wait_until_completed()?;
+            cmd.accumulate_gpu_busy();
         }
-        measure::mark("chain_wait", start + first);
-        enc.commit_and_wait()?;
+        suffix?;
         #[cfg(test)]
         after_command(&mut states[first..])?;
         // Validate from left to right. Never examine a later route until all

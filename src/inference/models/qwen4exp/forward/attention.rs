@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 mod native;
 mod tiny;
-pub(super) use native::Pending;
+pub(super) use native::{heads, Pending};
 
 // T:1066–1098. Both admitted layouts interleave T,H,W up to their last
 // frequency: 11/11/10 for B1, 2/1/1 for the reduced checkpoint.

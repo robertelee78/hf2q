@@ -286,10 +286,48 @@ impl Cache {
 
     /// Acquire every mutable mapping *before* the first live byte changes.
     fn destinations(&mut self) -> Result<Destinations<'_>> {
+        Ok(self.destinations_exchanging(&mut [])?.0)
+    }
+
+    // The ordered exchange list comes only from the settled serial graph.
+    // Hold both roots exclusively, but don't change the owner until publish.
+    fn destinations_exchanging<'c, 's>(
+        &'c mut self,
+        rows: &'s mut [(usize, MlxBuffer)],
+    ) -> Result<(Destinations<'c>, Vec<Exchange<'c, 's>>)> {
         ensure!(self.ticket.revision < u64::MAX, "Qwen4 ticket exhausted");
         let mut slices = Vec::new();
         slices.try_reserve_exact(self.storage.len())?;
+        let mut exchanges = Vec::new();
+        exchanges.try_reserve_exact(rows.len())?;
+        let mut roots = rows.iter_mut().peekable();
         for (storage, &plane) in self.storage.iter_mut().zip(self.plan.planes()) {
+            if roots
+                .peek()
+                .is_some_and(|(layer, _)| plane.component == Component::Recurrent(*layer))
+            {
+                let (_, next) = roots.next().unwrap();
+                let Storage::Metal(old) = storage else {
+                    bail!("expected Qwen4 Metal cache")
+                };
+                ensure!(
+                    old.dtype() == DType::F32
+                        && next.dtype() == DType::F32
+                        && old.byte_offset() == 0
+                        && next.byte_offset() == 0
+                        && old.data_byte_len() == plane.row_bytes
+                        && next.data_byte_len() == plane.row_bytes
+                        && std::ptr::eq(old.metal_buffer().device(), next.metal_buffer().device())
+                        && old.contents_ptr() != next.contents_ptr()
+                        && float_bytes_mut(old)?.len() == plane.row_bytes
+                        && float_bytes_mut(next)?.len() == plane.row_bytes,
+                    "invalid Qwen4 recurrent destination"
+                );
+                exchanges.push(Exchange { old, next });
+                // No slice update for an exchanged plane, but indices must align.
+                slices.push(&mut [][..]);
+                continue;
+            }
             let dst = storage.write()?;
             ensure!(
                 dst.len() == plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
@@ -297,11 +335,18 @@ impl Cache {
             );
             slices.push(dst);
         }
-        Ok(Destinations {
-            slices,
-            progress: &mut self.progress,
-            revision: &mut self.ticket.revision,
-        })
+        ensure!(
+            roots.next().is_none(),
+            "unknown or unordered Qwen4 recurrent layer"
+        );
+        Ok((
+            Destinations {
+                slices,
+                progress: &mut self.progress,
+                revision: &mut self.ticket.revision,
+            },
+            exchanges,
+        ))
     }
 
     /// Move committed history between independently allocated physical slots
@@ -344,6 +389,11 @@ impl Cache {
         *self = self.fork(capacity, backend, peak_limit)?;
         Ok(())
     }
+}
+
+struct Exchange<'c, 's> {
+    old: &'c mut MlxBuffer,
+    next: &'s mut MlxBuffer,
 }
 
 struct Destinations<'a> {

@@ -12,6 +12,7 @@ pub struct Pending<'a> {
     tails: &'a [u8],
     boundaries: &'a [usize],
     cancel: &'a AtomicBool,
+    recurrent: &'a mut [(usize, mlx_native::MlxBuffer)],
 }
 
 impl<'a> Batch<'a> {
@@ -103,11 +104,20 @@ impl<'a> Batch<'a> {
             tails: &self.tails[..boundaries.len() * stride],
             boundaries,
             cancel: self.cancel,
+            recurrent: &mut [],
         })
     }
 }
 
 impl<'a> Pending<'a> {
+    pub(in super::super) fn exchange(
+        mut self,
+        rows: &'a mut [(usize, mlx_native::MlxBuffer)],
+    ) -> Self {
+        self.recurrent = rows;
+        self
+    }
+
     /// A producer failure drops the *entire* transaction. G1 alone publishes
     /// accepted tokens, original-ID lookback, all other planes and the tails.
     /// `draft` is empty or supplies the exact MTP span paired with each step.
@@ -123,7 +133,9 @@ impl<'a> Pending<'a> {
             draft.is_empty() || draft.len() == self.boundaries.len(),
             "unpaired PLE/MTP boundaries"
         );
-        let mut tx = slot.transaction(self.ticket, pending_limit)?;
+        let mut tx = slot
+            .transaction(self.ticket, pending_limit)?
+            .exchange(self.recurrent)?;
         let mut first = 0;
         for (step, &end) in self.boundaries.iter().enumerate() {
             check(self.cancel)?;

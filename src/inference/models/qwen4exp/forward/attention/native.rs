@@ -122,6 +122,7 @@ pub(in super::super) struct Pending {
     copied: usize,
     _plan: QsaPlan,
     _projected: MlxBuffer,
+    _phase: Option<MlxBuffer>,
     index_q: MlxBuffer,
     raw: MlxBuffer,
     pools: MlxBuffer,
@@ -134,13 +135,36 @@ pub(in super::super) struct Pending {
     pub(in super::super) output: MlxBuffer,
 }
 
+enum Input<'a> {
+    Host(&'a Projections),
+    Device(&'a [MlxBuffer; 5]),
+}
+
 pub(super) fn encode(
     b: &mut Block<'_>,
     p: &Projections,
     enc: &mut mlx_native::CommandEncoder,
 ) -> Result<Pending> {
+    submit(b, p.prefix, Input::Host(p), enc)
+}
+
+pub(in super::super) fn heads(
+    b: &mut Block<'_>,
+    projected: &[MlxBuffer; 5],
+    enc: &mut mlx_native::CommandEncoder,
+) -> Result<Pending> {
+    let prefix = b.cache.read(Component::Keys(b.layer))?.len() / 1024;
+    submit(b, prefix, Input::Device(projected), enc)
+}
+
+fn submit(
+    b: &mut Block<'_>,
+    cut: usize,
+    input: Input<'_>,
+    enc: &mut mlx_native::CommandEncoder,
+) -> Result<Pending> {
     let rows = b.tokens.len();
-    let total = p.prefix + rows;
+    let total = cut + rows;
     let complete = (total / 4).max(1);
     let queries: Vec<_> = b
         .tokens
@@ -159,7 +183,7 @@ pub(super) fn encode(
         &[QsaSequence {
             columns: QsaColumns::Contiguous(0),
             pool_start: 0,
-            prefix: p.prefix,
+            prefix: cut,
             queries: &queries,
         }],
     )?;
@@ -168,44 +192,80 @@ pub(super) fn encode(
     // GGUF keeps Q and K split. Interleave projected rows for prepare rather
     // than packing the entire [640,2048] matrix again at each decode.
     let mut projected = alloc(b.dtype, &[rows, 5 * INDEX])?;
-    for ((dst, q), k) in projected
-        .as_logical_mut_slice::<bf16>()?
-        .chunks_exact_mut(5 * INDEX)
-        .zip(p.index_q.chunks_exact(4 * INDEX))
-        .zip(p.index_k.chunks_exact(INDEX))
-    {
-        narrow(&mut dst[..4 * INDEX], q);
-        narrow(&mut dst[4 * INDEX..], k);
-    }
     let index_q = alloc(b.dtype, &[rows, 4, INDEX])?;
     let raw = bank(
         b,
         Component::RawTail(b.layer),
         &[plan.raw_rows(), RECORD],
-        p.prefix % 4,
+        cut % 4,
         &[],
     )?;
     let pools = bank(
         b,
         Component::Pools(b.layer),
         &[complete, INDEX],
-        p.prefix / 4,
+        cut / 4,
         &[],
     )?;
     let scores = alloc(DType::F32, &[rows, plan.score_width()])?;
     let indices = alloc(DType::I32, &[rows, SELECTION_WIDTH])?;
     let probabilities = alloc(DType::F32, &[rows, HEADS, plan.probability_width()])?;
-    let q = upload(b.device, b.dtype, &[rows, HEADS, 256], &p.q)?;
-    let keys = Component::Keys(b.layer);
-    let values = Component::Values(b.layer);
     let prefix = if measure::enabled(measure::KV) {
-        b.history.cache.qsa_prefix(b.layer, p.prefix)?
+        b.history.cache.qsa_prefix(b.layer, cut)?
     } else {
         None
     };
-    let copied = if prefix.is_some() { 0 } else { p.prefix };
-    let k = bank(b, keys, &[copied + rows, 2, 256], copied, &p.k)?;
-    let v = bank(b, values, &[copied + rows, 2, 256], copied, &p.v)?;
+    let copied = if prefix.is_some() { 0 } else { cut };
+    let banks = [copied + rows, 2, 256];
+    let (q, k, v, phase) = match input {
+        Input::Host(p) => {
+            for ((dst, q), k) in projected
+                .as_logical_mut_slice::<bf16>()?
+                .chunks_exact_mut(5 * INDEX)
+                .zip(p.index_q.chunks_exact(4 * INDEX))
+                .zip(p.index_k.chunks_exact(INDEX))
+            {
+                narrow(&mut dst[..4 * INDEX], q);
+                narrow(&mut dst[4 * INDEX..], k);
+            }
+            (
+                upload(b.device, b.dtype, &[rows, HEADS, 256], &p.q)?,
+                bank(b, Component::Keys(b.layer), &banks, copied, &p.k)?,
+                bank(b, Component::Values(b.layer), &banks, copied, &p.v)?,
+                None,
+            )
+        }
+        Input::Device(planes) => {
+            let q = alloc(b.dtype, &[rows, HEADS, 256])?;
+            let k = bank(b, Component::Keys(b.layer), &banks, copied, &[])?;
+            let v = bank(b, Component::Values(b.layer), &banks, copied, &[])?;
+            let tail = |buffer: &MlxBuffer| {
+                buffer
+                    .slice_view((copied * 1024) as u64, rows * 512)
+                    .with_shape(vec![rows, 2, 256])
+            };
+            let phase = upload(
+                b.device,
+                b.dtype,
+                &[rows, 128],
+                &phases(b.tokens, b.dtype, 64),
+            )?;
+            enc.memory_barrier();
+            kernels.heads(
+                enc,
+                &plan,
+                planes,
+                b.weight("attn_q_norm.weight")?,
+                b.weight("attn_k_norm.weight")?,
+                &phase,
+                &q,
+                &tail(&k)?,
+                &tail(&v)?,
+                &projected,
+            )?;
+            (q, k, v, Some(phase))
+        }
+    };
     let output = alloc(b.dtype, &[rows, HEADS, 256])?;
     kernels.prepare(
         enc,
@@ -245,7 +305,8 @@ pub(super) fn encode(
         )?;
     }
     Ok(Pending {
-        prefix: p.prefix,
+        prefix: cut,
+        _phase: phase,
         copied,
         _plan: plan,
         _projected: projected,

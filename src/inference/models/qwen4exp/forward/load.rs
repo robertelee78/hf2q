@@ -130,8 +130,48 @@ impl Source {
             plans.push((name, layer, key));
         }
         let mut banks: Vec<Bank> = (0..=d.block).map(|_| Bank::new()).collect();
+        let mut panel_keys = 0usize;
+        let mut panel_bytes = 0usize;
+        let mut read_scratch = Vec::new();
+        let start = std::time::Instant::now();
+        let flags = match std::env::var("QWEN4_EXPERIMENTAL_PANELS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("none") => 0u8,
+            Ok("head") => 1,
+            Ok("head+dense") => 3,
+            Ok("all") => 7,
+            _ => anyhow::bail!("invalid Qwen4 panel experiment"),
+        };
         for (name, layer, key) in plans {
-            let value = if dtype == DType::BF16 {
+            let panel = match key {
+                "output.weight" => flags & 1 != 0,
+                "attn_qkv.weight" | "attn_gate.weight" | "ssm_out.weight" | "attn_q.weight"
+                | "attn_output.weight" => flags & 2 != 0,
+                "ffn_gate_up_exps.weight" | "ffn_down_exps.weight" => flags & 4 != 0,
+                _ => false,
+            };
+            let value = if d.hidden == 2048 && dtype == DType::BF16 && panel {
+                let info = file.tensor_info(name).context(Refusal::Artifact)?;
+                let base = file
+                    .shard_info(info.shard_index)
+                    .context(Refusal::Artifact)?
+                    .tensor_data_offset;
+                let offset = base.checked_add(info.offset).context(Refusal::Artifact)?;
+                let bytes = info
+                    .shape
+                    .iter()
+                    .try_fold(2usize, |a, &n| a.checked_mul(n))
+                    .context(Refusal::Artifact)?;
+                ensure!(bytes == info.byte_len, Refusal::Profile);
+                let input = file.try_clone_shard_file(info.shard_index)?;
+                if read_scratch.is_empty() {
+                    // Startup only. Borrow 2 MiB of L2's 2 GiB graph workspace;
+                    // `limit` covers persistent weight roots, not graph scratch.
+                    read_scratch.resize(1 << 20, 0u16);
+                }
+                panel_bytes += bytes;
+                panel_keys += 1;
+                load_panels(device, &input, offset, &info.shape, &mut read_scratch)?
+            } else if dtype == DType::BF16 {
                 file.load_tensor_mapped(name, device)?
             } else {
                 file.load_tensor_f32(name, device)?
@@ -139,6 +179,11 @@ impl Source {
             ensure!(value.dtype() == dtype, Refusal::Profile);
             banks[layer].insert(key.to_owned(), value);
         }
+        eprintln!(
+            "Q4_LOAD panels={flags} bytes={panel_bytes} tensors={panel_keys} scratch={} us={}",
+            read_scratch.len() * 2,
+            start.elapsed().as_micros()
+        );
         Ok(Graph {
             dense: Dense::new(device),
             registry: KernelRegistry::new(),
@@ -149,4 +194,30 @@ impl Source {
             paired: self.set.projector().is_some(),
         })
     }
+}
+
+/// Consume an already authenticated tensor in contiguous chunks, not a
+/// second persistent mapping. The destination becomes the sole device root.
+fn load_panels(
+    device: &MlxDevice,
+    file: &std::fs::File,
+    offset: u64,
+    shape: &[usize],
+    scratch: &mut [u16],
+) -> Result<MlxBuffer> {
+    use mlx_native::ops::grouped_delta::single::{pack_panels, panel_shape, PANEL_N};
+    use std::os::unix::fs::FileExt;
+    let layout = panel_shape(shape)?;
+    let mut packed = empty(device, DType::BF16, &layout)?;
+    let k = *shape.last().context(Refusal::Artifact)?;
+    let piece = scratch.len() / (PANEL_N * k) * (PANEL_N * k);
+    ensure!(piece > 0, Refusal::Placement);
+    let mut cursor = offset;
+    for dst in packed.as_logical_mut_slice::<u16>()?.chunks_mut(piece) {
+        let src = &mut scratch[..dst.len()];
+        file.read_exact_at(bytemuck::cast_slice_mut(src), cursor)?;
+        pack_panels(src, dst, k)?;
+        cursor += std::mem::size_of_val(src) as u64;
+    }
+    Ok(packed)
 }

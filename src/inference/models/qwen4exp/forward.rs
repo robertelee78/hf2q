@@ -399,9 +399,14 @@ impl Graph<'_> {
         let mut layer = 1;
         while layer < self.descriptor.block {
             let mut end = layer + 1;
-            // Don't queue past a host-dependent PLE gather or QSA preparation.
+            // A QSA block is only eligible past the first stage if all
+            // projection consumers stay on device. Histories are per-layer,
+            // and the slot is immutable until ordered confirmation succeeds.
             if chain && layer > PLE_LAYER {
-                while end < self.descriptor.block && matches!(plan[end], Layer::DeltaNet) {
+                let resident = measure::enabled(measure::FOLD);
+                while end < self.descriptor.block
+                    && (resident || matches!(plan[end], Layer::DeltaNet))
+                {
                     end += 1;
                 }
             }
@@ -446,17 +451,27 @@ impl Graph<'_> {
             bytes(&normalized.context(Refusal::History)?)?,
             &boundaries,
         )?;
-        let ready = pending.prepare(slot, &[], pending_limit, tokens.len(), |_, request| {
-            let key = request.plane.component;
-            if let Some(payload) = staged.get(key)? {
-                return Ok(payload);
-            }
-            let data = updates
-                .iter()
-                .find(|(c, _)| *c == key)
-                .context(Refusal::History)?;
-            Ok(Payload::Host(&data.1))
-        })?;
+        let (exchange, copy) = staged.split(measure::enabled(measure::EXCHANGE));
+        measure::exchanged(exchange.len() * (32 * 128 * 128 * 4));
+        let ready = pending.exchange(exchange).prepare(
+            slot,
+            &[],
+            pending_limit,
+            tokens.len(),
+            |_, request| {
+                let key = request.plane.component;
+                if let Some(staged) = &copy {
+                    if let Some(payload) = staged.get(key)? {
+                        return Ok(payload);
+                    }
+                }
+                let data = updates
+                    .iter()
+                    .find(|(c, _)| *c == key)
+                    .context(Refusal::History)?;
+                Ok(Payload::Host(&data.1))
+            },
+        )?;
         ready.publish();
         measure::retire();
         measure::mark("step_done", layer);

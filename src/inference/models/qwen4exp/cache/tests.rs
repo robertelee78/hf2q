@@ -472,3 +472,72 @@ fn qwen4_settled_device_updates_and_bad_last_view() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "reserved Metal host required"]
+fn recurrent_exchange_preserves_rollback_ownership_and_forks() -> Result<()> {
+    let _guard = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new()?;
+    let plan = tiny(&identity())?;
+    let mut slot = Cache::allocate(plan, 4, Backend::Metal(&device), usize::MAX)?;
+    let limit = append(&mut slot, &[token(0)], &[], 0x16)?;
+    let original = slot.ticket();
+    let key = Component::Recurrent(2);
+    let active = slot.read(key)?.as_ptr();
+    let mut state = device.alloc_buffer(1024, DType::F32, vec![4, 8, 8])?;
+    float_bytes_mut(&mut state)?.fill(0x45);
+    let staged = state.contents_ptr() as *const u8;
+    let mut exchange = [(2, state)];
+    fn other<'a>(r: Request) -> Result<Payload<'a>> {
+        assert_ne!(r.plane.component, Component::Recurrent(2));
+        payload(r, &[0x22; 8192])
+    }
+    {
+        let mut tx = slot
+            .transaction(original, limit - 1)?
+            .exchange(&mut exchange)?;
+        assert!(tx.stage(&[token(1)], &[], other).is_err());
+        assert_eq!(tx.pending_bytes(), 0);
+    }
+    for keep in [0, 1] {
+        let mut tx = slot.transaction(original, limit)?.exchange(&mut exchange)?;
+        tx.stage(&[token(1)], &[], other)?;
+        assert_eq!(tx.pending_bytes(), limit);
+        let ready = tx.prepare(keep)?;
+        if keep == 0 {
+            ready.publish();
+        } else {
+            drop(ready);
+        }
+        assert_eq!(slot.ticket(), original);
+        assert_eq!(slot.read(key)?.as_ptr(), active);
+        assert_eq!(slot.read(key)?, [0x16; 1024]);
+        assert_eq!(exchange[0].1.contents_ptr() as *const u8, staged);
+    }
+    let mut bad = [
+        (1, device.alloc_buffer(1024, DType::F32, vec![4, 8, 8])?),
+        (2, device.alloc_buffer(512, DType::F32, vec![4, 8, 4])?),
+    ];
+    let mut tx = slot.transaction(original, limit)?.exchange(&mut bad)?;
+    tx.stage(&[token(1)], &[], other)?;
+    assert!(tx.prepare(1).is_err());
+    assert_eq!(slot.ticket(), original);
+    assert_eq!(slot.read(Component::Recurrent(1))?, [0x16; 1024]);
+    let mut tx = slot.transaction(original, limit)?.exchange(&mut exchange)?;
+    tx.stage(&[token(1)], &[], other)?;
+    tx.prepare(1)?.publish();
+    assert_eq!(slot.read(key)?.as_ptr(), staged);
+    assert_eq!(exchange[0].1.contents_ptr() as *const u8, active);
+    assert_eq!(slot.read(Component::Recurrent(1))?, [0x22; 1024]);
+    let fork = slot.fork(4, Backend::Host, usize::MAX)?;
+    float_bytes_mut(&mut exchange[0].1)?.fill(0x55);
+    assert_eq!(slot.read(key)?, [0x45; 1024]);
+    let mut tx = slot
+        .transaction(slot.ticket(), usize::MAX)?
+        .exchange(&mut exchange)?;
+    tx.stage(&[token(2)], &[], other)?;
+    tx.prepare(1)?.publish();
+    assert_eq!(slot.read(key)?, [0x55; 1024]);
+    assert_eq!(fork.read(key)?, [0x45; 1024]);
+    Ok(())
+}

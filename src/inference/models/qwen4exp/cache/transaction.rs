@@ -88,6 +88,7 @@ pub struct Transaction<'cache, 'source> {
     steps: Vec<Step<'source>>,
     limit: usize,
     pending: usize,
+    recurrent: &'source mut [(usize, MlxBuffer)],
 }
 
 impl Cache {
@@ -102,11 +103,21 @@ impl Cache {
             steps: Vec::new(),
             limit: pending_limit,
             pending: 0,
+            recurrent: &mut [],
         })
     }
 }
 
 impl<'cache, 'source> Transaction<'cache, 'source> {
+    pub(in super::super) fn exchange(
+        mut self,
+        rows: &'source mut [(usize, MlxBuffer)],
+    ) -> Result<Self> {
+        ensure!(self.steps.is_empty(), "recurrent exchange after staging");
+        self.recurrent = rows;
+        Ok(self)
+    }
+
     pub fn pending_bytes(&self) -> usize {
         self.pending
     }
@@ -153,6 +164,11 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
                 .context("Qwen4 pending payload overflow")?;
         }
         ensure!(
+            self.recurrent.is_empty()
+                || (self.steps.is_empty() && target.len() == 1 && mtp.is_empty()),
+            "exchange requires a single target row"
+        );
+        ensure!(
             pending <= self.limit,
             "Qwen4 pending payload exceeds admission"
         );
@@ -162,6 +178,13 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
             let range = plane.change(from, next);
             if range.is_empty() {
                 continue;
+            }
+            if let Component::Recurrent(layer) = plane.component {
+                // Fixed full F32 plane. Keep the ordinary pending byte charge;
+                // prepare validates the actual roots before any publication.
+                if self.recurrent.iter().any(|(key, _)| *key == layer) {
+                    continue;
+                }
             }
             let bytes = if let Component::Positions(stream) = plane.component {
                 let mut ledger = Vec::new();
@@ -212,9 +235,15 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
         };
         self.steps.truncate(count);
         let progress = self.progress();
-        let destinations = self.cache.destinations()?;
+        let retained = if count == 0 {
+            &mut [][..]
+        } else {
+            self.recurrent
+        };
+        let (destinations, exchanges) = self.cache.destinations_exchanging(retained)?;
         Ok(Prepared {
             destinations,
+            exchanges,
             steps: self.steps,
             progress,
         })
@@ -225,6 +254,7 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
 /// fallible operation, device mapping, or allocation between lanes.
 pub struct Prepared<'cache, 'source> {
     destinations: Destinations<'cache>,
+    exchanges: Vec<super::Exchange<'cache, 'source>>,
     steps: Vec<Step<'source>>,
     progress: Progress,
 }
@@ -238,6 +268,9 @@ impl Prepared<'_, '_> {
             for update in step.updates {
                 self.destinations.slices[update.index][update.range].copy_from_slice(&update.bytes);
             }
+        }
+        for pair in self.exchanges {
+            std::mem::swap(pair.old, pair.next);
         }
         self.destinations.publish(self.progress);
     }

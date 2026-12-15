@@ -84,11 +84,8 @@ fn isolated_real_target() -> Result<()> {
             ids.sort_unstable();
             ids.dedup();
             let w = weights.get("output.weight")?;
-            let mut logits = Vec::with_capacity(ids.len());
-            for &id in &ids {
-                let row = w.slice_view(u64::from(id) * 2048 * 2, 2048);
-                logits.extend(graph.dense.product(&row, &collapse)?);
-            }
+            let full = graph.dense.product(w, &collapse)?;
+            let logits = ids.iter().map(|&id| full[id as usize]).collect();
             tape.numbers.insert("target.collapse".into(), collapse);
             tape.numbers.insert("target.selected_logits".into(), logits);
             tape.indices
@@ -145,7 +142,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
     let (r, _) = recipe()?;
     let source = Source::open(&env_path("HF2Q_QWEN4_FORWARD_OFFICIAL")?)?;
     let dev = MlxDevice::new()?;
-    let mut graph = source.map(&dev, DType::BF16, 12 << 30, Some(&[3, 4, 5, 6]))?;
+    let mut graph = source.map(&dev, DType::BF16, 16 << 30, Some(&[2, 3, 4, 5, 6]))?;
     let cache = cache_for(&source, &dev, Precision::Bf16, 1)?;
     let ticket = cache.ticket();
     let tokens = [Token {
@@ -156,8 +153,8 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         segment: 0,
     }];
     let input = graph.embeddings([0, 1, 7, 9].map(|i| r.ids[i]).into_iter())?;
-    let layers = &qwen4::plan()[3..7];
-    let banks = &graph.banks[3..7];
+    let layers = &qwen4::plan()[2..7];
+    let banks = &graph.banks[2..7];
     let cancel = AtomicBool::new(false);
     let mut retained = Vec::new();
     let mut execute = |case: Option<usize>| -> Result<(Vec<f32>, Updates)> {
@@ -167,7 +164,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
             dense: &graph.dense,
             registry: &mut graph.registry,
             weights: Weights(&banks[0]),
-            layer: 3,
+            layer: 2,
             h: 2048,
             dtype: DType::BF16,
             history: History {
@@ -198,7 +195,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                 },
             )?;
             assert!(injected);
-            for layer in 4..=6 {
+            for layer in [2, 4, 5, 6] {
                 let key = Component::Recurrent(layer);
                 let Some(Payload::Host(state)) = staged.get(key)? else {
                     panic!("missing staged state for {layer}");
@@ -207,7 +204,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
             }
         } else {
             for (i, &kind) in layers.iter().enumerate() {
-                block.layer = 3 + i;
+                block.layer = 2 + i;
                 block.weights = Weights(&banks[i]);
                 hidden = single::run(&mut block, kind, hidden)?;
             }
@@ -215,7 +212,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         Ok((hidden, updates))
     };
     let (expected, planes) = execute(None)?;
-    for i in 0..4 {
+    for i in 0..layers.len() {
         let (actual, staged) = execute(Some(i))?;
         assert_eq!(actual, expected, "output after route dispute at {i}");
         assert_eq!(staged.len(), planes.len());

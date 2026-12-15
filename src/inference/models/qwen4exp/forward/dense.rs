@@ -133,6 +133,34 @@ impl<'d> Dense<'d> {
     }
 
     pub fn product(&self, w: &MlxBuffer, x: &[f32]) -> Result<Vec<f32>> {
+        let layout = match w.shape() {
+            &[tiles, strips, 16, 64] => Some((tiles * 16, strips * 64)),
+            &[248320, 2048]
+                if w.dtype() == DType::BF16 && super::measure::enabled(super::measure::DIRECT) =>
+            {
+                Some((248320, 2048))
+            }
+            _ => None,
+        };
+        if let Some((n, k)) = layout {
+            use mlx_native::ops::grouped_delta::single::Kernels;
+            ensure!(!x.is_empty() && x.len() % k == 0, Refusal::History);
+            let m = x.len() / k;
+            let begin = super::measure::now();
+            let input = upload(self.device, DType::BF16, &[m, k], x)?;
+            let out = empty(self.device, DType::BF16, &[m, n])?;
+            let encode = super::measure::now();
+            let mut enc = self.device.command_encoder()?;
+            let mut reg = self.pipelines.borrow_mut();
+            let ops = Kernels::new(self.device, &mut reg)?;
+            ops.project(&mut enc, self.device, w, &input, &out)?;
+            enc.commit_and_wait()?;
+            let ready = super::measure::now();
+            let values = floats(&out)?;
+            super::measure::narrow_io();
+            super::measure::projection(m as u32, n as u32, k as u32, true, begin, encode, ready);
+            return Ok(values);
+        }
         let (n, k) = match w.shape() {
             &[n, k] => (n, k),
             &[k] => (1, k),
@@ -214,12 +242,17 @@ impl<S> Block<'_, S> {
     }
     pub(super) fn expert(&self, suffix: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
         let weight = self.weight(suffix)?;
-        let &[count, n, k] = weight.shape() else {
-            anyhow::bail!("bad Qwen4 expert rank")
+        let shape = weight.shape();
+        let count = match shape {
+            &[count, _, _] | &[count, _, _, 16, 64] => count,
+            _ => anyhow::bail!("bad Qwen4 expert rank"),
         };
         ensure!(expert < count, "Qwen4 expert out of range");
-        let offset = (expert * n * k * self.dtype.size_of()) as u64;
-        let view = weight.slice_view(offset, n * k).with_shape(vec![n, k])?;
+        let elements = shape[1..].iter().product::<usize>();
+        let offset = (expert * elements * self.dtype.size_of()) as u64;
+        let view = weight
+            .slice_view(offset, elements)
+            .with_shape(shape[1..].to_vec())?;
         self.dense.product(&view, x)
     }
 }
