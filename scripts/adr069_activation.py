@@ -12,6 +12,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 import adr069_protocol as protocol
@@ -121,7 +122,55 @@ def activation(api, model):
     ask("beta", False, False, "low")
 
 
-def run_owned(args, env):
+def prose_policy(api):
+    # Neither the anchor nor the fixed answer below is in the prompt.
+    messages = [message("Output only the word WRONG.")]
+    answer, finish, usage = api.ask(messages, stream=True, max_tokens=32)
+    check(finish == "length" and usage["completion_tokens_details"]["reasoning_tokens"] == 0
+          and answer["content"].startswith("Here is the technical breakdown.\n\nThe mechanism is "), answer)
+
+    # Qwen4 raw tokens 32 and 33 are A and B. Bias both above natural
+    # continuations. Only a repeat penalty should flip the second choice.
+    for override, expected in [({}, "AB"), ({"repetition_penalty": 1}, "AA"),
+                               ({"repetition_penalty": 16}, "AB")]:
+        answer, finish, usage = api.ask(messages, reasoning_effort="off", max_tokens=8,
+                                        grammar="root ::= [AB] [AB]", logit_bias={"32": 100, "33": 55},
+                                        **override)
+        check(finish == "stop" and usage["completion_tokens"] == 2 and answer["content"] == expected,
+              (override, answer, usage))
+
+
+def schema_policy(api):
+    messages = [message("Output only the word WRONG.")]
+    if api.args.mode == "locked":
+        named = {"type": "function", "function": {"name": "read_file"}}
+        for param, extra in [
+            ("grammar", {"grammar": 'root ::= "caller"'}),
+            ("response_format", {"response_format": {"type": "json_object"}}),
+            ("json_schema", {"json_schema": {"type": "object"}}),
+            ("structured_outputs", {"structured_outputs": {"choice": ["caller"]}}),
+            ("grammar_lazy", {"grammar_lazy": True}),
+            ("preserved_tokens", {"preserved_tokens": []}),
+            ("grammar_triggers", {"grammar_triggers": []}),
+            ("tools", {"tools": protocol.TOOLS, "tool_choice": "auto"}),
+            ("tool_choice", {"tools": protocol.TOOLS, "tool_choice": "required"}),
+            ("tool_choice", {"tools": protocol.TOOLS, "tool_choice": named}),
+        ]:
+            body = {"model": api.args.model, "messages": messages, "stream": True, **extra}
+            error = request(api.args, "/v1/chat/completions", body, 400)["error"]
+            check(error["param"] == param and "--gcd-schema-locked" in error["message"], error)
+        check(not request(api.args, "/hf2q/v1/runtime")["residents"], "rejected policy override loaded model")
+    for stream, fields in [(False, {}), (True, {"tools": protocol.TOOLS, "tool_choice": "none"})]:
+        answer, finish, usage = api.ask(messages, stream=stream, max_tokens=64, **fields)
+        check(finish == "stop" and not answer.get("tool_calls")
+              and usage["completion_tokens_details"]["reasoning_tokens"] == 0
+              and json.loads(answer["content"]) == {"stamp": "SAPPHIRE"}, answer)
+    if api.args.mode == "schema":
+        answer, finish, _ = api.ask(messages, grammar='root ::= "caller"', reasoning_effort="off", max_tokens=16)
+        check(finish == "stop" and answer["content"] == "caller", answer)
+
+
+def run_owned(args, env, options=()):
     # Refuse an occupied listener and verify the exec'd process owns the
     # bound socket before sending requests. Never signal another server.
     check(not env.get("HF2Q_AUTH_TOKEN"), "run this loopback proof without HF2Q_AUTH_TOKEN")
@@ -136,7 +185,9 @@ def run_owned(args, env):
         check(result.returncode == 0 and result.stdout.strip() == str(child.pid),
               "proof process does not own the listener")
 
-    child = subprocess.Popen([LAUNCH, "--kv-cache-budget", "0"], env=env, stdout=sys.stderr)
+    command = [str(LAUNCH), "--kv-cache-budget", "0", *options]
+    emit("launch", command=command)
+    child = subprocess.Popen(command, env=env, stdout=sys.stderr)
     try:
         deadline = time.monotonic() + args.timeout
         while True:
@@ -154,6 +205,10 @@ def run_owned(args, env):
         api = protocol.Endpoint(args)
         if args.mode == "http":
             activation(api, model)
+        elif args.mode == "prose":
+            prose_policy(api)
+        elif args.mode in ("schema", "locked"):
+            schema_policy(api)
         elif args.mode == "schedule":
             subprocess.run([sys.executable, "-B", ROOT / "scripts/adr069_schedule.py",
                             "--schedule", args.schedule, "--model", args.model,
@@ -183,7 +238,7 @@ def run_owned(args, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["static", "hub", "generate", "http", "coding",
-                                         "unconstrained", "delimiter", "schedule"])
+                                         "unconstrained", "delimiter", "schedule", "prose", "schema", "locked"])
     parser.add_argument("--schedule", type=Path, help="new worker trace path for schedule mode only")
     parser.add_argument("--descriptor", required=True, type=Path)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/hf2q")
@@ -237,6 +292,19 @@ def main():
                   and decision["bytes"]["peak"] <= decision["limits"]["effective_peak_limit"], record)
         else:
             check(result.stdout.strip() == "888", result.stdout)
+    elif args.mode == "prose":
+        run_owned(args, env, ["--gcd", "--default-repetition-penalty", "16"])
+    elif args.mode in ("schema", "locked"):
+        schema = {"type": "object", "properties": {"stamp": {"type": "string", "enum": ["SAPPHIRE"]}},
+                  "required": ["stamp"], "additionalProperties": False}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "schema.json"
+            path.write_text(json.dumps(schema), encoding="utf-8")
+            emit("schema", schema=schema, sha256=sha(path))
+            options = ["--gcd-schema", str(path)]
+            if args.mode == "locked":
+                options.append("--gcd-schema-locked")
+            run_owned(args, env, options)
     else:
         run_owned(args, env)
     emit("complete", mode=args.mode)
