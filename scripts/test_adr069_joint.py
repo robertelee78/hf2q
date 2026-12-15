@@ -90,14 +90,24 @@ def compare(root, origin, name, report, rows):
             require(state['joint'] == state['solo'] and set(state['joint']) == planes and
                     all(re.fullmatch('[0-9a-f]{64}', s) for s in state['joint'].values()), f'{key} cache planes')
             last[lane] = cache[key] = state['joint']
-    pipelines = next(records)['pipelines']
+    receipt = next(records)
+    pipelines, grids = receipt['pipelines'], receipt['scan_grid']
+    require(isinstance(grids, list) and len(grids) == 2 and all(type(g) is bool for g in grids)
+            and not (small and any(grids)), 'invalid scan grids')
     expected = {'grouped_delta_read_bf16', 'grouped_delta_write_bf16', 'grouped_delta_ple_bf16'}
     if not small:
-        expected.update(('grouped_delta_scan_bf16', 'qsa_select', 'qsa_reduce'))
+        expected.update(('qsa_select', 'qsa_reduce'))
+        if not all(grids):
+            expected.add('grouped_delta_scan_bf16')
+        if grids[0]:
+            expected.add('grouped_delta_scan_stripe')
+        if grids[1]:
+            expected.update(('grouped_delta_scan_short', 'grouped_delta_scan_wide'))
     library = 'runtime_source' if origin == 'runtime' else 'precompiled_metallib'
-    require(set(pipelines) == expected and all(p['origin'] == library for p in pipelines.values()), 'pipeline origin mismatch')
+    require(set(pipelines) == expected and all(p['origin'] == library and p['kernel_name'] == key
+            and p['pipeline_label'] == key for key, p in pipelines.items()), 'pipeline origin or identity mismatch')
     require(not arrays and next(records) == {'complete': True, 'rounds': 4, 'active_pairs': 15} and not list(records), 'unexpected captures')
-    return head['model_set'], head['device'], files[tape.name], cache
+    return head['model_set'], head['device'], files[tape.name], cache, sorted(pipelines)
 
 
 def proof(args):
@@ -111,7 +121,7 @@ def proof(args):
             runtime = compare(args.runtime, 'runtime', model, report, rows)
             precompiled = compare(args.precompiled, 'precompiled', model, report, rows)
             require(runtime == precompiled, f'{model} cross-origin mismatch')
-            report[model] = dict(model_set=runtime[0], device=runtime[1], paired_slots=len(runtime[3]))
+            report[model] = dict(model_set=runtime[0], device=runtime[1], paired_slots=len(runtime[3]), pipelines=runtime[4])
         report['outcome'] = 'pass'
     except (ValueError, KeyError, TypeError, OSError, StopIteration, RuntimeError, OverflowError, SafetensorError) as error:
         report['error'] = f'{type(error).__name__}: {error}'
