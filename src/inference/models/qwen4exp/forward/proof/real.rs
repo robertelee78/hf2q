@@ -184,13 +184,13 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
             let mut injected = false;
             let mut staged = single::Staged::new(&mut retained);
             let mut classified = None;
-            let mut early = Some(single::start_zero(
+            let early = Some(single::start_zero(
                 &mut block,
                 layers[0],
                 &hidden,
                 layers.len(),
             )?);
-            let completed = single::chain(
+            hidden = single::chain(
                 &mut block,
                 banks,
                 layers,
@@ -198,7 +198,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                 &cancel,
                 Some(&mut staged),
                 Some((batch.bf16_bits(), &mut normalized)),
-                &mut early,
+                early,
                 Some((output, &mut classified)),
                 Some(&mut |states| {
                     if !injected {
@@ -207,8 +207,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                     }
                     Ok(())
                 }),
-            );
-            hidden = single::join(early, completed)?;
+            )?;
             assert!(injected);
             if index + 1 == banks.len() {
                 assert!(

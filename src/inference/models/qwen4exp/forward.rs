@@ -461,7 +461,7 @@ impl Graph<'_> {
                     cancel,
                     measure::enabled(measure::OUTPUT).then_some(&mut staged),
                     device_ple.map(|p| (p.bf16_bits(), &mut normalized)),
-                    &mut early,
+                    early.take(),
                     if emit
                         && end == self.descriptor.block
                         && measure::variant(measure::TAIL)
@@ -490,51 +490,42 @@ impl Graph<'_> {
             done
         } else {
             measure::mark("gather", 0);
-            match table.gather(slot, tokens, cancel, || {
+            table.gather(slot, tokens, cancel, || {
                 hidden = decoder(0, 1, std::mem::take(&mut hidden), None)?;
                 Ok(())
-            }) {
-                Ok(batch) => batch,
-                Err(err) => return single::join(early, Err(err)),
-            }
+            })?
         };
         measure::read(batch.timing());
-        let outcome = (|| -> Result<_> {
-            let mut layer = if whole { 0 } else { 1 };
-            while layer < self.descriptor.block {
-                let mut end = layer + 1;
-                // A QSA block is only eligible past the first stage if all
-                // projection consumers stay on device. Histories are per-layer,
-                // and the slot is immutable until ordered confirmation succeeds.
-                let joined = layer == PLE_LAYER
-                    && if stream {
-                        measure::experiment(measure::WIDE_PLE)
-                    } else {
-                        chain && measure::experiment(measure::CHAIN_PLE)
-                    };
-                if stream && (layer > PLE_LAYER || joined) {
-                    end = self.descriptor.block;
-                } else if chain && (layer > PLE_LAYER || joined || whole) {
-                    let resident = measure::enabled(measure::FOLD);
-                    while end < self.descriptor.block
-                        && (resident || matches!(plan[end], Layer::DeltaNet))
-                    {
-                        end += 1;
-                    }
+        let mut layer = if whole { 0 } else { 1 };
+        while layer < self.descriptor.block {
+            let mut end = layer + 1;
+            // A QSA block is only eligible past the first stage if all
+            // projection consumers stay on device. Histories are per-layer,
+            // and the slot is immutable until ordered confirmation succeeds.
+            let joined = layer == PLE_LAYER
+                && if stream {
+                    measure::experiment(measure::WIDE_PLE)
+                } else {
+                    chain && measure::experiment(measure::CHAIN_PLE)
+                };
+            if stream && (layer > PLE_LAYER || joined) {
+                end = self.descriptor.block;
+            } else if chain && (layer > PLE_LAYER || joined || whole) {
+                let resident = measure::enabled(measure::FOLD);
+                while end < self.descriptor.block
+                    && (resident || matches!(plan[end], Layer::DeltaNet))
+                {
+                    end += 1;
                 }
-                hidden = decoder(
-                    layer,
-                    end,
-                    hidden,
-                    (whole || layer == PLE_LAYER).then_some(&batch),
-                )?;
-                layer = end;
             }
-            Ok(hidden)
-        })();
-        // Failure/cancellation inside gather or before the chain borrowed
-        // its prefix cannot leave a command touching the next turn's slot.
-        let hidden = single::join(early, outcome)?;
+            hidden = decoder(
+                layer,
+                end,
+                hidden,
+                (whole || layer == PLE_LAYER).then_some(&batch),
+            )?;
+            layer = end;
+        }
         let layer = self.descriptor.block;
         let result = if emit {
             let pre_mixer = hidden;

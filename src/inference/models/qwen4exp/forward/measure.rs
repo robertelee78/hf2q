@@ -68,9 +68,9 @@ pub(super) const COMPACT: u32 = 1 << 20;
 pub(super) const SIBLINGS: u32 = 1 << 21;
 pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
-const DEFAULT_MASK: u64 = 15311112832883359743;
+const DEFAULT_MASK: u64 = 17616955842097053695;
 pub(super) const QSA_SCRATCH: u64 = 1 << 62;
-pub(super) const SCALE_FIRST: u64 = 1 << 63;
+pub(super) const SHUFFLE_ROUTE: u64 = 1 << 63;
 pub(super) const SCAN_ONE: u64 = 1 << 59;
 pub(super) const SCAN_MANY: u64 = 1 << 60;
 pub(in super::super) fn scan(rows: usize) -> bool {
