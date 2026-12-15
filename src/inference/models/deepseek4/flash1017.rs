@@ -391,8 +391,9 @@ impl Flash1017 {
             scratch.primed = false;
             scratch.next = &[];
         }
-        let next = scratch.next.len();
-        if step != Step::Encode || !Step::can_encode(next, remaining - next, self.max_rows) {
+        // Replay consumes the full text gather before narrowing to its
+        // decoder window. Only the producer needs to be an Encode step.
+        if step != Step::Encode {
             scratch.next = &[];
         }
         let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None, scratch)?;
