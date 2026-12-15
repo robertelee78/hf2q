@@ -8,6 +8,7 @@ mod reduced;
 
 pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
     let gated = match b.h {
+        2048 if measure::enabled(measure::ROWS) => return single::delta(b, x),
         2048 => native(b, x)?,
         16 => reduced::gated(b, x)?,
         h => anyhow::bail!("unsupported Qwen4 DeltaNet width {h}"),

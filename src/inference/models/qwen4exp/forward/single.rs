@@ -59,8 +59,8 @@ struct Delta {
 }
 
 impl Delta {
-    fn new(d: &MlxDevice) -> Result<Self> {
-        let row = |n| empty(d, BF16, &[1, n]);
+    fn new(d: &MlxDevice, t: usize) -> Result<Self> {
+        let row = |n| empty(d, BF16, &[t, n]);
         Ok(Self {
             input: row(8192)?,
             z: row(4096)?,
@@ -71,9 +71,9 @@ impl Delta {
             initial: empty(d, F32, &[32, 128, 128])?,
             state: empty(d, F32, &[32, 128, 128])?,
             qkv: row(8192)?,
-            decay: empty(d, F32, &[1, 32])?,
-            beta: empty(d, F32, &[1, 32])?,
-            core: empty(d, BF16, &[1, 32, 128])?,
+            decay: empty(d, F32, &[t, 32])?,
+            beta: empty(d, F32, &[t, 32])?,
+            core: empty(d, BF16, &[t, 32, 128])?,
             gated: row(4096)?,
         })
     }
@@ -88,7 +88,8 @@ impl Delta {
     ) -> Result<()> {
         let dev = b.device;
         let w = b.weights;
-        let rows = gd::Rows::full(1);
+        let t = x.shape()[0];
+        let rows = gd::Rows::full(t as u32);
         for (key, dst) in [
             ("attn_qkv.weight", &self.input),
             ("attn_gate.weight", &self.z),
@@ -97,18 +98,13 @@ impl Delta {
         ] {
             k.project(enc, dev, w.get(key)?, x, dst)?;
         }
-        for (key, buf) in [
-            (Component::Convolution(b.layer), &mut self.history),
-            (Component::Recurrent(b.layer), &mut self.initial),
-        ] {
-            let committed = b.cache.read(key)?;
-            let dst = buf.as_logical_mut_slice::<u8>()?;
-            if committed.is_empty() {
-                dst.fill(0);
-            } else {
-                ensure!(committed.len() == dst.len(), Refusal::History);
-                dst.copy_from_slice(committed);
-            }
+        let committed = b.cache.read(Component::Convolution(b.layer))?;
+        let dst = self.history.as_logical_mut_slice::<u8>()?;
+        if committed.is_empty() {
+            dst.fill(0);
+        } else {
+            ensure!(committed.len() == dst.len(), Refusal::History);
+            dst.copy_from_slice(committed);
         }
         enc.memory_barrier();
         gd::dispatch_causal_conv(
@@ -140,19 +136,18 @@ impl Delta {
             },
         )?;
         enc.memory_barrier();
-        gd::dispatch_delta_scan(
+        b.history.cache.scan_row(
+            b.layer,
             enc,
             b.registry,
             dev,
-            rows,
-            gd::DeltaScan {
-                qkv: gd::Qkv::Packed(&self.qkv),
+            &mut self.initial,
+            super::super::cache::ScanRow {
+                qkv: &self.qkv,
                 log_decay: &self.decay,
                 beta: &self.beta,
-                initial: &self.initial,
                 state: &self.state,
                 output: &self.core,
-                capture: None,
             },
         )?;
         enc.memory_barrier();
@@ -160,10 +155,10 @@ impl Delta {
             enc,
             b.registry,
             dev,
-            &self.core.with_shape(vec![32, 128])?,
-            &self.z.with_shape(vec![32, 128])?,
+            &self.core.with_shape(vec![t * 32, 128])?,
+            &self.z.with_shape(vec![t * 32, 128])?,
             w.get("ssm_norm.weight")?,
-            &self.gated.with_shape(vec![32, 128])?,
+            &self.gated.with_shape(vec![t * 32, 128])?,
         )?;
         enc.memory_barrier();
         k.project(enc, dev, w.get("ssm_out.weight")?, &self.gated, out)?;
@@ -289,6 +284,7 @@ pub(super) struct Single {
     attn: Mixer,
     delta: Delta,
     qsa: [B; 5],
+    pending: Option<attention::Pending>,
     gated: B,
     branch: B,
     ffn: Mixer,
@@ -304,7 +300,7 @@ impl Single {
             normalized: empty(d, BF16, &[1, 8192])?,
             low: empty(d, BF16, &[1, 256])?,
             attn: Mixer::new(d)?,
-            delta: Delta::new(d)?,
+            delta: Delta::new(d, 1)?,
             qsa: [
                 empty(d, BF16, &[1, 8192])?,
                 empty(d, BF16, &[1, 512])?,
@@ -312,6 +308,7 @@ impl Single {
                 empty(d, BF16, &[1, 512])?,
                 empty(d, BF16, &[1, 128])?,
             ],
+            pending: None,
             gated: empty(d, BF16, &[1, 4096])?,
             branch: empty(d, BF16, &[1, 2048])?,
             ffn: Mixer::new(d)?,
@@ -399,14 +396,34 @@ impl Single {
                         dst,
                     )?;
                 }
-                enc.commit_and_wait()?;
-                let [q, k, v, iq, ik] = &self.qsa;
-                let y = attention::gated(
-                    b,
-                    [floats(q)?, floats(k)?, floats(v)?, floats(iq)?, floats(ik)?],
-                )?;
-                put(&mut self.gated, &y)?;
-                enc = b.device.command_encoder()?;
+                if measure::enabled(measure::GATE) {
+                    enc.commit_and_wait()?;
+                    let [q, k, v, iq, ik] = &self.qsa;
+                    enc = b.device.command_encoder()?;
+                    let pending = attention::enqueue(
+                        b,
+                        [floats(q)?, floats(k)?, floats(v)?, floats(iq)?, floats(ik)?],
+                        &mut enc,
+                    )?;
+                    self.kernels.attention_gate(
+                        &mut enc,
+                        b.device,
+                        &pending.output,
+                        q,
+                        &self.experts.sigmoid,
+                        &self.gated,
+                    )?;
+                    self.pending = Some(pending);
+                } else {
+                    enc.commit_and_wait()?;
+                    let [q, k, v, iq, ik] = &self.qsa;
+                    let y = attention::gated(
+                        b,
+                        [floats(q)?, floats(k)?, floats(v)?, floats(iq)?, floats(ik)?],
+                    )?;
+                    put(&mut self.gated, &y)?;
+                    enc = b.device.command_encoder()?;
+                }
                 self.kernels.project(
                     &mut enc,
                     b.device,
@@ -426,10 +443,21 @@ impl Single {
         Ok(enc)
     }
 
-    fn complete(&self, b: &mut Block<'_>, kind: Layer) -> Result<Option<Vec<f32>>> {
+    fn complete(
+        &mut self,
+        b: &mut Block<'_>,
+        kind: Layer,
+        staged: Option<&mut Staged<'_>>,
+    ) -> Result<Option<Vec<f32>>> {
         if matches!(kind, Layer::DeltaNet) {
             b.update_bytes(Component::Convolution(b.layer), bytes(&self.delta.next)?)?;
-            b.update_bytes(Component::Recurrent(b.layer), bytes(&self.delta.state)?)?;
+            if let Some(rows) = staged {
+                rows.keep(b.device, b.layer, &mut self.delta.state)?;
+            } else {
+                b.update_bytes(Component::Recurrent(b.layer), bytes(&self.delta.state)?)?;
+            }
+        } else if let Some(pending) = self.pending.take() {
+            pending.finish(b)?;
         }
         if b.observer.is_some() {
             for (name, buf) in [
@@ -500,12 +528,44 @@ pub(super) fn run(b: &mut Block<'_>, kind: Layer, mut x: Vec<f32>) -> Result<Vec
     put(&mut state.input, &x)?;
     let enc = b.device.command_encoder()?;
     state.encode(b, kind, enc, None)?.commit_and_wait()?;
-    if let Some(corrected) = state.complete(b, kind)? {
+    if let Some(corrected) = state.complete(b, kind, None)? {
         return Ok(corrected);
     }
     state.copy_result(&mut x)?;
     b.capture("post", &x);
     Ok(x)
+}
+
+// Only the serial target graph owns these destinations. A multi-lane
+// forward can retain several outstanding generations, so it keeps its own
+// staging. Swap only settled planes, never live cache or disputed suffixes.
+pub(super) struct Staged<'a> {
+    used: usize,
+    slots: &'a mut Vec<(usize, B)>,
+}
+impl<'a> Staged<'a> {
+    pub(super) fn new(slots: &'a mut Vec<(usize, B)>) -> Self {
+        Self { slots, used: 0 }
+    }
+    fn keep(&mut self, dev: &MlxDevice, layer: usize, state: &mut B) -> Result<()> {
+        if self.slots.len() == self.used {
+            self.slots.push((layer, empty(dev, F32, &[32, 128, 128])?));
+        }
+        let (owner, spare) = &mut self.slots[self.used];
+        *owner = layer;
+        std::mem::swap(spare, state);
+        self.used += 1;
+        Ok(())
+    }
+    pub(super) fn get(&self, c: Component) -> Result<Option<Payload<'_>>> {
+        let Component::Recurrent(layer) = c else {
+            return Ok(None);
+        };
+        let Some((_, buffer)) = self.slots[..self.used].iter().find(|(n, _)| *n == layer) else {
+            return Ok(None);
+        };
+        Ok(Some(Payload::Host(bytes(buffer)?)))
+    }
 }
 
 // The first layer may contain QSA and its two host cuts. Only independent
@@ -517,6 +577,7 @@ pub(super) fn chain<'g>(
     kinds: &[Layer],
     mut hidden: Vec<f32>,
     cancel: &AtomicBool,
+    mut staged: Option<&mut Staged<'_>>,
     #[cfg(test)] mut after_command: impl FnMut(&mut [Single]) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let start = b.layer;
@@ -558,7 +619,9 @@ pub(super) fn chain<'g>(
             );
             b.weights = Weights(&banks[index]);
             first = index + 1;
-            if let Some(corrected) = states[index].complete(b, kinds[index])? {
+            if let Some(corrected) =
+                states[index].complete(b, kinds[index], staged.as_deref_mut())?
+            {
                 hidden = corrected;
                 break;
             }
@@ -606,6 +669,13 @@ struct Prefill {
     pair: B,
     activated: B,
     output: B,
+    delta: Delta,
+    gate: B,
+    up: B,
+    activation: B,
+    scale: B,
+    shared: B,
+    router: B,
 }
 impl Prefill {
     fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
@@ -616,8 +686,125 @@ impl Prefill {
             pair: empty(d, BF16, &[slots, 1024])?,
             activated: empty(d, BF16, &[slots, 512])?,
             output: empty(d, BF16, &[rows, 2048])?,
+            delta: Delta::new(d, rows)?,
+            gate: empty(d, BF16, &[rows, 512])?,
+            up: empty(d, BF16, &[rows, 512])?,
+            activation: empty(d, BF16, &[rows, 512])?,
+            scale: empty(d, BF16, &[rows, 1])?,
+            shared: empty(d, BF16, &[rows, 2048])?,
+            router: empty(d, BF16, &[rows, 256])?,
         })
     }
+}
+
+impl Single {
+    fn prepare_rows(&mut self, d: &MlxDevice, rows: usize) -> Result<()> {
+        if self
+            .prefill
+            .as_ref()
+            .is_none_or(|s| s.input.shape()[0] != rows)
+        {
+            self.prefill = None;
+            self.prefill = Some(Prefill::new(d, rows)?);
+        }
+        Ok(())
+    }
+}
+
+// The four projections share one input, the scan consumes their BF16
+// outputs directly, and only the final branch crosses the host boundary.
+pub(super) fn delta(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
+    let d = b.device;
+    let state = &mut workspace(b, 1)?[0];
+    state.prepare_rows(d, b.tokens.len())?;
+    let s = state.prefill.as_mut().unwrap();
+    put(&mut s.input, x)?;
+    let mut enc = d.command_encoder()?;
+    s.delta
+        .encode(b, &mut enc, &state.kernels, &s.input, &s.output)?;
+    enc.commit_and_wait()?;
+    b.update_bytes(Component::Convolution(b.layer), bytes(&s.delta.next)?)?;
+    b.update_bytes(Component::Recurrent(b.layer), bytes(&s.delta.state)?)?;
+    floats(&s.output)
+}
+
+pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
+    use mlx_native::ops::grouped_delta::single::Packed;
+    let d = b.device;
+    let rows = x.len() / 2048;
+    let state = &mut workspace(b, 1)?[0];
+    state.prepare_rows(d, rows)?;
+    let s = state.prefill.as_mut().unwrap();
+    let k = &state.kernels;
+    put(&mut s.input, x)?;
+    let mut enc = d.command_encoder()?;
+    for (key, dst) in [
+        ("ffn_gate_inp.weight", &s.router),
+        ("ffn_gate_shexp.weight", &s.gate),
+        ("ffn_up_shexp.weight", &s.up),
+    ] {
+        k.project(&mut enc, d, b.weight(key)?, &s.input, dst)?;
+    }
+    k.project(
+        &mut enc,
+        d,
+        &b.weight("ffn_gate_inp_shexp.weight")?
+            .with_shape(vec![1, 2048])?,
+        &s.input,
+        &s.scale,
+    )?;
+    enc.memory_barrier();
+    k.activate_shared(
+        &mut enc,
+        d,
+        &s.gate,
+        &s.up,
+        &state.experts.silu,
+        &s.activation,
+    )?;
+    enc.memory_barrier();
+    k.project(
+        &mut enc,
+        d,
+        b.weight("ffn_down_shexp.weight")?,
+        &s.activation,
+        &s.shared,
+    )?;
+    enc.commit_and_wait()?;
+    let logits = floats(&s.router)?;
+    b.capture("router", &logits);
+    let (experts, weights) = moe::route(BF16, logits, rows, 8)?;
+    b.capture("weights", &weights);
+    b.integers("experts", &experts);
+    measure::mark("routed", b.layer);
+    let mut enc = d.command_encoder()?;
+    k.routed(
+        &mut enc,
+        d,
+        &experts,
+        &weights,
+        Packed {
+            input: &s.input,
+            gate_up_bank: b.weight("ffn_gate_up_exps.weight")?,
+            down_bank: b.weight("ffn_down_exps.weight")?,
+            silu: &state.experts.silu,
+            packed: &s.packed,
+            pair: &s.pair,
+            activated: &s.activated,
+            output: &s.output,
+        },
+    )?;
+    enc.memory_barrier();
+    k.add_shared(
+        &mut enc,
+        d,
+        &s.shared,
+        &s.scale,
+        &state.experts.sigmoid,
+        &s.output,
+    )?;
+    enc.commit_and_wait()?;
+    floats(&s.output)
 }
 
 /// Multi-row prefill uses host routing. A disputed single-row router
@@ -632,18 +819,9 @@ pub(super) fn routed<S>(
     let d = b.device;
     let rows = x.len() / 2048;
     let state = &mut workspace(b, 1)?[0];
-    if state
-        .prefill
-        .as_ref()
-        .is_none_or(|s| s.input.shape()[0] != rows)
-    {
-        state.prefill = None;
-        state.prefill = Some(Prefill::new(d, rows)?);
-    }
+    state.prepare_rows(d, rows)?;
     let s = state.prefill.as_mut().unwrap();
-    for (dst, &src) in s.input.as_logical_mut_slice::<bf16>()?.iter_mut().zip(x) {
-        *dst = bf16::from_f32(src);
-    }
+    put(&mut s.input, x)?;
     let mut enc = d.command_encoder()?;
     state.kernels.routed(
         &mut enc,

@@ -159,6 +159,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
     let layers = &qwen4::plan()[3..7];
     let banks = &graph.banks[3..7];
     let cancel = AtomicBool::new(false);
+    let mut retained = Vec::new();
     let mut execute = |case: Option<usize>| -> Result<(Vec<f32>, Updates)> {
         let mut updates = Updates::new();
         let mut block = Block {
@@ -180,14 +181,30 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         let mut hidden = input.clone();
         if let Some(index) = case {
             let mut injected = false;
-            hidden = single::chain(&mut block, banks, layers, hidden, &cancel, |states| {
-                if !injected {
-                    injected = true;
-                    single::poison_route(states, index)?;
-                }
-                Ok(())
-            })?;
+            let mut staged = single::Staged::new(&mut retained);
+            hidden = single::chain(
+                &mut block,
+                banks,
+                layers,
+                hidden,
+                &cancel,
+                Some(&mut staged),
+                |states| {
+                    if !injected {
+                        injected = true;
+                        single::poison_route(states, index)?;
+                    }
+                    Ok(())
+                },
+            )?;
             assert!(injected);
+            for layer in 4..=6 {
+                let key = Component::Recurrent(layer);
+                let Some(Payload::Host(state)) = staged.get(key)? else {
+                    panic!("missing staged state for {layer}");
+                };
+                block.update_bytes(key, state)?;
+            }
         } else {
             for (i, &kind) in layers.iter().enumerate() {
                 block.layer = 3 + i;
@@ -202,8 +219,11 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         let (actual, staged) = execute(Some(i))?;
         assert_eq!(actual, expected, "output after route dispute at {i}");
         assert_eq!(staged.len(), planes.len());
-        for ((left, a), (right, b)) in staged.iter().zip(&planes) {
-            assert_eq!(left, right);
+        for (left, a) in &planes {
+            let (_, b) = staged
+                .iter()
+                .find(|(c, _)| c == left)
+                .expect("missing staged plane");
             assert!(a == b, "changed {left:?} after route dispute at {i}");
         }
         assert_eq!(cache.ticket(), ticket);

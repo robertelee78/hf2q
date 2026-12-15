@@ -302,8 +302,32 @@ impl Graph<'_> {
         slot: &mut Cache,
         table: &mut ple::Reader<'_>,
         window: Window<'_>,
-        mut observer: Option<&mut dyn Observer>,
+        observer: Option<&mut dyn Observer>,
     ) -> Result<Output> {
+        self.process(slot, table, window, observer, true)?
+            .context(Refusal::History)
+    }
+
+    /// Advance an indivisible prompt prefix. No prediction can be consumed
+    /// at this cut. The final prompt row still uses the ordinary G2 step.
+    pub(crate) fn prefix(
+        &mut self,
+        slot: &mut Cache,
+        table: &mut ple::Reader<'_>,
+        window: Window<'_>,
+    ) -> Result<()> {
+        self.process(slot, table, window, None, false)?;
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        slot: &mut Cache,
+        table: &mut ple::Reader<'_>,
+        window: Window<'_>,
+        mut observer: Option<&mut dyn Observer>,
+        emit: bool,
+    ) -> Result<Option<Output>> {
         let Window {
             tokens,
             media,
@@ -324,6 +348,8 @@ impl Graph<'_> {
         let mut normalized = None;
         let chain =
             observer.is_none() && h == 2048 && self.dtype == DType::BF16 && tokens.len() == 1;
+        let mut destinations = self.dense.recurrent.borrow_mut();
+        let mut staged = single::Staged::new(&mut destinations);
         let mut decoder = |layer: usize,
                            end: usize,
                            x: Vec<f32>,
@@ -353,6 +379,7 @@ impl Graph<'_> {
                     &plan[layer..end],
                     x,
                     cancel,
+                    measure::enabled(measure::OUTPUT).then_some(&mut staged),
                     #[cfg(test)]
                     |_| Ok(()),
                 );
@@ -381,31 +408,37 @@ impl Graph<'_> {
             hidden = decoder(layer, end, hidden, (layer == PLE_LAYER).then_some(&batch))?;
             layer = end;
         }
-        let pre_mixer = hidden;
         let layer = self.descriptor.block;
-        let mut b = Block {
-            device: self.dense.device,
-            dense: &self.dense,
-            registry: &mut self.registry,
-            weights: Weights(&self.banks[layer]),
-            layer,
-            h,
-            dtype: self.dtype,
-            history: (),
-            observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
-            qsa_probe: false,
+        let result = if emit {
+            let pre_mixer = hidden;
+            let mut b = Block {
+                device: self.dense.device,
+                dense: &self.dense,
+                registry: &mut self.registry,
+                weights: Weights(&self.banks[layer]),
+                layer,
+                h,
+                dtype: self.dtype,
+                history: (),
+                observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+                qsa_probe: false,
+            };
+            measure::mark("head_mixer", layer);
+            b.capture("mtp.capture", &pre_mixer);
+            let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
+            b.capture("collapse", &collapse);
+            measure::mark("head", layer);
+            let logits = b.linear("output.weight", &collapse)?;
+            ensure!(
+                logits.iter().all(|v| v.is_finite()),
+                "nonfinite Qwen4 logits"
+            );
+            b.capture("logits", &logits);
+            Some(Output { logits, pre_mixer })
+        } else {
+            drop(hidden);
+            None
         };
-        measure::mark("head_mixer", layer);
-        b.capture("mtp.capture", &pre_mixer);
-        let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
-        b.capture("collapse", &collapse);
-        measure::mark("head", layer);
-        let logits = b.linear("output.weight", &collapse)?;
-        ensure!(
-            logits.iter().all(|v| v.is_finite()),
-            "nonfinite Qwen4 logits"
-        );
-        b.capture("logits", &logits);
         measure::mark("publish", layer);
         let boundaries = [tokens.len()];
         let pending = batch.roll(
@@ -415,6 +448,9 @@ impl Graph<'_> {
         )?;
         let ready = pending.prepare(slot, &[], pending_limit, tokens.len(), |_, request| {
             let key = request.plane.component;
+            if let Some(payload) = staged.get(key)? {
+                return Ok(payload);
+            }
             let data = updates
                 .iter()
                 .find(|(c, _)| *c == key)
@@ -424,6 +460,6 @@ impl Graph<'_> {
         ready.publish();
         measure::retire();
         measure::mark("step_done", layer);
-        Ok(Output { logits, pre_mixer })
+        Ok(result)
     }
 }

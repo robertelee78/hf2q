@@ -24,6 +24,64 @@ struct Trace {
     commands: Vec<clock::CommandTimeline>,
 }
 thread_local! {static TRACE:RefCell<Trace>=RefCell::default();}
+pub(crate) const KV: u16 = 128;
+
+// Diagnostic binary only. One deck entry for each whole request; never
+// switch while a slot, pending command or recovery branch is active.
+pub(crate) const POOL: u16 = 1;
+pub(crate) const GATE: u16 = 2;
+pub(crate) const INPUT: u16 = 4;
+pub(crate) const OUTPUT: u16 = 8;
+pub(crate) const PREFIX: u16 = 16;
+pub(crate) const ROWS: u16 = 32;
+thread_local! {
+    static ACTIVE:std::cell::Cell<u16>=const{std::cell::Cell::new(0xffff)};
+    static SEEN:std::cell::Cell<u16>=const{std::cell::Cell::new(0)};
+}
+#[inline]
+pub(crate) fn enabled(bit: u16) -> bool {
+    SEEN.set(SEEN.get() | bit);
+    ACTIVE.get() & bit != 0
+}
+pub(crate) struct Choice {
+    index: usize,
+    mask: u16,
+    job: String,
+    dir: PathBuf,
+}
+impl Choice {
+    pub(crate) fn start(id: &str) -> Option<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static AT: AtomicUsize = AtomicUsize::new(0);
+        let dir = PathBuf::from(std::env::var_os("Q4_ARM_LOG")?);
+        let index = AT.fetch_add(1, Ordering::Relaxed);
+        let deck = std::env::var("Q4_ARM_DECK").unwrap();
+        let mask = u16::from_str_radix(&deck[3 * index..3 * index + 3], 16).unwrap();
+        ACTIVE.set(mask);
+        SEEN.set(0);
+        Some(Self {
+            index,
+            mask,
+            job: hex::encode(Sha256::digest(id.as_bytes())),
+            dir,
+        })
+    }
+    pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
+        let path = self.dir.join(format!("{:04}.json", self.index));
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&255,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        ACTIVE.set(0xffff);
+        serde_json::to_writer(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?,
+            &data,
+        )?;
+        Ok(())
+    }
+}
+pub(crate) const SHARED: u16 = 64;
 
 #[inline]
 pub(crate) fn mark(name: &'static str, layer: usize) {
@@ -107,6 +165,9 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn begin(id: &str) -> Option<Self> {
+        if ACTIVE.get() & 256 == 0 {
+            return None;
+        }
         let dir = PathBuf::from(std::env::var_os("HF2Q_QWEN4_MEASURE")?);
         let path = dir.join(format!(
             "{}.jsonl",

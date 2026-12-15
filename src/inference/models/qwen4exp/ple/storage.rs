@@ -25,7 +25,7 @@ pub struct Timing {
 pub(super) enum Storage {
     Cpu(Vec<u16>),
     Gpu(Box<Gpu>),
-    SsdPrefetch,
+    SsdPrefetch(rayon::ThreadPool),
 }
 
 fn fill(source: &Descriptor, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
@@ -163,7 +163,13 @@ impl Storage {
                     cancel,
                 )?)))
             }
-            Placement::SsdPrefetch => Ok(Self::SsdPrefetch),
+            Placement::SsdPrefetch => Ok(Self::SsdPrefetch(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(source.read_lanes(envelope.budget.page))
+                    .stack_size(STACK)
+                    .thread_name(|n| format!("qwen4-ple-{n}"))
+                    .build()?,
+            )),
         }
     }
 
@@ -194,7 +200,68 @@ impl Storage {
         #[cfg(test)]
         let mut completed_preads_during_layer = 0;
         let (read, native, pread_payload_bytes) = match self {
-            Self::SsdPrefetch => {
+            Self::SsdPrefetch(pool)
+                if super::super::forward::measure::enabled(
+                    super::super::forward::measure::POOL,
+                ) =>
+            {
+                let stop = AtomicBool::new(false);
+                let failed = std::sync::OnceLock::new();
+                let mut clocks = [None; HEADS];
+                let count = rows
+                    .as_flattened()
+                    .len()
+                    .div_ceil(pool.current_num_threads());
+                let native = pool.in_place_scope(|scope| {
+                    for ((ids, values), clock) in rows
+                        .as_flattened()
+                        .chunks(count)
+                        .zip(output.chunks_mut(count * width))
+                        .zip(&mut clocks)
+                    {
+                        let (stop, failed) = (&stop, &failed);
+                        #[cfg(test)]
+                        let progress = &progress;
+                        scope.spawn(move |_| {
+                            let begin = Instant::now();
+                            for (&id, dst) in ids.iter().zip(values.chunks_exact_mut(width)) {
+                                if stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if let Err(error) = fill(source, id, dst, cancel) {
+                                    let _ = failed.set(error);
+                                    stop.store(true, Ordering::Release);
+                                    break;
+                                }
+                                #[cfg(test)]
+                                progress.fetch_add(1, Ordering::Release);
+                            }
+                            *clock = Some((begin, Instant::now()));
+                        });
+                    }
+                    #[cfg(test)]
+                    let before = progress.load(Ordering::Acquire);
+                    let native = run_layer();
+                    #[cfg(test)]
+                    {
+                        completed_preads_during_layer = progress.load(Ordering::Acquire) - before;
+                    }
+                    if native.is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    native
+                })?;
+                if let Some(error) = failed.into_inner() {
+                    return Err(error);
+                }
+                let read = clocks
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    .context("empty Qwen4 PLE gather")?;
+                (read, native, selected_bytes)
+            }
+            Self::SsdPrefetch(_) => {
                 let stop = AtomicBool::new(false);
                 std::thread::scope(|scope| -> Result<_> {
                     let worker = std::thread::Builder::new().stack_size(STACK).spawn_scoped(

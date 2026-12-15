@@ -33,19 +33,14 @@ fn bank(
     Ok(buffer)
 }
 
-fn save_index(
-    b: &mut Block<'_>,
-    p: &Projections,
-    raw: &MlxBuffer,
-    pools: &MlxBuffer,
-) -> Result<()> {
-    let end = p.prefix + b.tokens.len();
+fn save_index(b: &mut Block<'_>, prefix: usize, raw: &MlxBuffer, pools: &MlxBuffer) -> Result<()> {
+    let end = prefix + b.tokens.len();
     let open = (end % 4) * RECORD * b.dtype.size_of();
     let records = bytes(raw)?;
     let mut tail = decode(b.dtype, &records[records.len() - open..])?;
     tail.resize(4 * RECORD, 0.);
     let stride = INDEX * b.dtype.size_of();
-    let changed = &bytes(pools)?[(p.prefix / 4) * stride..(end / 4) * stride];
+    let changed = &bytes(pools)?[(prefix / 4) * stride..(end / 4) * stride];
     let mut next = decode(b.dtype, changed)?;
     if b.qsa_probe {
         b.capture("pools", &next);
@@ -113,6 +108,37 @@ fn probe(
 }
 
 pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
+    let mut enc = b.device.command_encoder()?;
+    let pending = encode(b, p, &mut enc)?;
+    enc.commit_and_wait()?;
+    pending.finish(b)?;
+    floats(&pending.output)
+}
+
+// Prepared buffers, including all inputs and the plan table, must outlive
+// submission. The cache never sees the new rows before a successful wait.
+pub(in super::super) struct Pending {
+    prefix: usize,
+    copied: usize,
+    _plan: QsaPlan,
+    _projected: MlxBuffer,
+    index_q: MlxBuffer,
+    raw: MlxBuffer,
+    pools: MlxBuffer,
+    scores: MlxBuffer,
+    indices: MlxBuffer,
+    probabilities: MlxBuffer,
+    _q: MlxBuffer,
+    k: MlxBuffer,
+    v: MlxBuffer,
+    pub(in super::super) output: MlxBuffer,
+}
+
+pub(super) fn encode(
+    b: &mut Block<'_>,
+    p: &Projections,
+    enc: &mut mlx_native::CommandEncoder,
+) -> Result<Pending> {
     let rows = b.tokens.len();
     let total = p.prefix + rows;
     let complete = (total / 4).max(1);
@@ -172,12 +198,17 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
     let q = upload(b.device, b.dtype, &[rows, HEADS, 256], &p.q)?;
     let keys = Component::Keys(b.layer);
     let values = Component::Values(b.layer);
-    let k = bank(b, keys, &[total, 2, 256], p.prefix, &p.k)?;
-    let v = bank(b, values, &[total, 2, 256], p.prefix, &p.v)?;
+    let prefix = if measure::enabled(measure::KV) {
+        b.history.cache.qsa_prefix(b.layer, p.prefix)?
+    } else {
+        None
+    };
+    let copied = if prefix.is_some() { 0 } else { p.prefix };
+    let k = bank(b, keys, &[copied + rows, 2, 256], copied, &p.k)?;
+    let v = bank(b, values, &[copied + rows, 2, 256], copied, &p.v)?;
     let output = alloc(b.dtype, &[rows, HEADS, 256])?;
-    let mut enc = b.device.command_encoder()?;
     kernels.prepare(
-        &mut enc,
+        enc,
         &plan,
         &projected,
         b.weight("indexer.q_norm.weight")?,
@@ -186,49 +217,97 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
         &raw,
         &pools,
     )?;
-    kernels.score(&mut enc, &plan, &index_q, &pools, &scores)?;
-    kernels.attention(
-        &mut enc,
-        &plan,
-        &scores,
-        &q,
-        &k,
-        &v,
-        &indices,
-        &probabilities,
-        &output,
-    )?;
-    enc.commit_and_wait()?;
-    let selected = indices.as_logical_slice::<i32>()?;
-    ensure!(
-        selected.iter().all(|&i| i >= -1),
-        "invalid Qwen4 index score"
-    );
-    b.integers(
-        "indices",
-        &selected.iter().map(|&i| i64::from(i)).collect::<Vec<_>>(),
-    );
-    if b.qsa_probe {
-        probe(b, &raw, &index_q, &pools, &scores, selected, &probabilities)?;
+    kernels.score(enc, &plan, &index_q, &pools, &scores)?;
+    if let Some(old) = prefix {
+        kernels.attention_append(
+            enc,
+            &plan,
+            &scores,
+            &q,
+            old,
+            &k,
+            &v,
+            &indices,
+            &probabilities,
+            &output,
+        )?;
+    } else {
+        kernels.attention(
+            enc,
+            &plan,
+            &scores,
+            &q,
+            &k,
+            &v,
+            &indices,
+            &probabilities,
+            &output,
+        )?;
     }
-    #[cfg(test)]
-    if !b.qsa_probe && b.observer.is_some() {
-        // Record only what the native selector could read. Scratch stride
-        // varies with the schedule; future groups are not observations.
-        for (i, row) in scores
-            .as_logical_slice::<f32>()?
-            .chunks_exact(plan.score_width())
-            .enumerate()
-        {
-            let visible = (p.prefix + i + 1) / 4;
-            if visible != 0 {
-                b.capture("scores", &row[..visible]);
+    Ok(Pending {
+        prefix: p.prefix,
+        copied,
+        _plan: plan,
+        _projected: projected,
+        index_q,
+        raw,
+        pools,
+        scores,
+        indices,
+        probabilities,
+        _q: q,
+        k,
+        v,
+        output,
+    })
+}
+
+impl Pending {
+    pub(in super::super) fn finish(&self, b: &mut Block<'_>) -> Result<()> {
+        let Self {
+            prefix,
+            raw,
+            index_q,
+            pools,
+            scores,
+            indices,
+            probabilities,
+            k,
+            v,
+            ..
+        } = self;
+        let selected = indices.as_logical_slice::<i32>()?;
+        ensure!(
+            selected.iter().all(|&i| i >= -1),
+            "invalid Qwen4 index score"
+        );
+        if b.observer.is_some() {
+            b.integers(
+                "indices",
+                &selected.iter().map(|&i| i64::from(i)).collect::<Vec<_>>(),
+            );
+        }
+        if b.qsa_probe {
+            probe(b, raw, index_q, pools, scores, selected, probabilities)?;
+        }
+        #[cfg(test)]
+        if !b.qsa_probe && b.observer.is_some() {
+            // Record only what the native selector could read. Scratch stride
+            // varies with the schedule; future groups are not observations.
+            for (i, row) in scores
+                .as_logical_slice::<f32>()?
+                .chunks_exact(self._plan.score_width())
+                .enumerate()
+            {
+                let visible = (*prefix + i + 1) / 4;
+                if visible != 0 {
+                    b.capture("scores", &row[..visible]);
+                }
             }
         }
+        save_index(b, *prefix, raw, pools)?;
+        let first = self.copied * 2 * 256 * b.dtype.size_of();
+        b.update_bytes(Component::Keys(b.layer), &bytes(k)?[first..])?;
+        b.update_bytes(Component::Values(b.layer), &bytes(v)?[first..])
     }
-    save_index(b, p, &raw, &pools)?;
-    let first = p.prefix * 2 * 256 * b.dtype.size_of();
-    b.update_bytes(keys, &bytes(&k)?[first..])?;
-    b.update_bytes(values, &bytes(&v)?[first..])?;
-    floats(&output)
 }

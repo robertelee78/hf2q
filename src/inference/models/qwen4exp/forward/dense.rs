@@ -119,6 +119,7 @@ pub(super) struct Dense<'d> {
     pub device: &'d MlxDevice,
     pipelines: RefCell<KernelRegistry>,
     pub(super) single: RefCell<Vec<single::Single>>,
+    pub(super) recurrent: RefCell<Vec<(usize, MlxBuffer)>>,
 }
 
 impl<'d> Dense<'d> {
@@ -127,6 +128,7 @@ impl<'d> Dense<'d> {
             device,
             pipelines: RefCell::new(KernelRegistry::new()),
             single: RefCell::new(Vec::new()),
+            recurrent: RefCell::new(Vec::new()),
         }
     }
 

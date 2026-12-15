@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 mod native;
 mod tiny;
+pub(super) use native::Pending;
 
 // T:1066–1098. Both admitted layouts interleave T,H,W up to their last
 // frequency: 11/11/10 for B1, 2/1/1 for the reduced checkpoint.
@@ -91,10 +92,14 @@ pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
 
 // Both the serial one-row and rectangular paths normalize and rotate in
 // the same order, and advance the index and KV ledger exactly once.
-pub(super) fn gated(
+fn prepare(
     b: &mut Block<'_>,
-    [q_gate, mut k, v, index_q, index_k]: [Vec<f32>; 5],
-) -> Result<Vec<f32>> {
+    q_gate: &[f32],
+    mut k: Vec<f32>,
+    v: Vec<f32>,
+    index_q: Vec<f32>,
+    index_k: Vec<f32>,
+) -> Result<(Projections, Vec<f32>)> {
     let (heads, kv_heads, dim) = match b.h {
         16 => (4, 1, 32),
         2048 if b.dtype == DType::BF16 => (16, 2, 256),
@@ -139,6 +144,24 @@ pub(super) fn gated(
         b.capture("k", &p.k);
         b.capture("v", &p.v);
     }
+    Ok((p, phase))
+}
+
+pub(super) fn enqueue(
+    b: &mut Block<'_>,
+    [q_gate, k, v, index_q, index_k]: [Vec<f32>; 5],
+    enc: &mut mlx_native::CommandEncoder,
+) -> Result<Pending> {
+    let (p, _) = prepare(b, &q_gate, k, v, index_q, index_k)?;
+    native::encode(b, &p, enc)
+}
+
+pub(super) fn gated(
+    b: &mut Block<'_>,
+    [q_gate, k, v, index_q, index_k]: [Vec<f32>; 5],
+) -> Result<Vec<f32>> {
+    let (p, phase) = prepare(b, &q_gate, k, v, index_q, index_k)?;
+    let dim = if b.h == 16 { 32 } else { 256 };
     let mut y = if b.h == 16 {
         tiny::attend(b, p, &phase)?
     } else {

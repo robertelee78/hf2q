@@ -52,6 +52,7 @@ impl Job {
             turn.end(None);
             return Ok(());
         }
+        let choice = measure::Choice::start(&turn.id);
         let trial = measure::Session::begin(&turn.id);
         let result = (|| {
             let (cached, mut row) =
@@ -79,6 +80,7 @@ impl Job {
         let commit = result.is_ok() && !turn.cancelled();
         measure::mark("finish", 0);
         graph.finish(commit)?;
+        let traced = trial.is_some();
         if let Some(t) = trial {
             t.finish(
                 &turn.decoder.req.prompt,
@@ -86,6 +88,9 @@ impl Job {
                 &turn.decoder.generated,
                 commit,
             )?;
+        }
+        if let Some(arm) = choice {
+            arm.finish(commit, traced)?;
         }
         match result {
             Ok(event) => {

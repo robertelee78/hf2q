@@ -104,6 +104,9 @@ fn routed<S>(
 }
 
 pub(super) fn apply<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
+    if b.h == 2048 && b.dtype == DType::BF16 && x.len() > b.h && measure::enabled(measure::SHARED) {
+        return single::shared_rows(b, x);
+    }
     let shared = {
         let mut gate = b.linear("ffn_gate_shexp.weight", x)?;
         let up = b.linear("ffn_up_shexp.weight", x)?;
