@@ -382,6 +382,17 @@ pub(super) struct Runtime {
     pub reservation: Reservation,
 }
 
+#[cfg(target_os = "macos")]
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // Worker locals (including the device) are gone; the reservation
+        // still holds. Never credit hinted bytes to the next admission.
+        if let Err(error) = self.source.retire_weights() {
+            tracing::warn!(%error, "Qwen4 weight retirement hint failed");
+        }
+    }
+}
+
 pub(super) fn activate(
     path: &Path,
     config: &EngineConfig,
