@@ -88,6 +88,40 @@ pub(super) fn ple(b: &mut Block<'_>, x: &[f32], ngrams: &[f32]) -> Result<(Vec<f
     let shape = [t, 4 * b.h];
     let key = upload(dev, d, &shape, &b.linear("ple_key.weight", ngrams)?)?;
     let value = upload(dev, d, &[t, b.h], &b.linear("ple_value.weight", ngrams)?)?;
+    let enc = dev.command_encoder()?;
+    gated_conv(b, x, &key, &value, enc)
+}
+
+/// Both projections consume the exact same PLE BF16 vector. Keep the input
+/// alive through the convolution's completion; only the result and L1 state
+/// ever cross back to the caller.
+pub(super) fn ple_pair(
+    b: &mut Block<'_>,
+    x: &[f32],
+    ngrams: &[u8],
+) -> Result<(Vec<f32>, MlxBuffer)> {
+    let t = b.tokens.len();
+    let dev = b.device;
+    let input = upload_bytes(dev, b.dtype, &[t, 2048], ngrams)?;
+    let key = empty(dev, b.dtype, &[t, 8192])?;
+    let value = empty(dev, b.dtype, &[t, 2048])?;
+    let mut enc = dev.command_encoder()?;
+    let ops = gd::single::Kernels::new(dev, b.registry)?;
+    ops.project(&mut enc, dev, b.weight("ple_key.weight")?, &input, &key)?;
+    ops.project(&mut enc, dev, b.weight("ple_value.weight")?, &input, &value)?;
+    enc.memory_barrier();
+    gated_conv(b, x, &key, &value, enc)
+}
+
+fn gated_conv(
+    b: &mut Block<'_>,
+    x: &[f32],
+    key: &MlxBuffer,
+    value: &MlxBuffer,
+    mut enc: mlx_native::CommandEncoder,
+) -> Result<(Vec<f32>, MlxBuffer)> {
+    let (dev, d, t) = (b.device, b.dtype, b.tokens.len());
+    let shape = [t, 4 * b.h];
     let query = upload(dev, d, &shape, x)?;
     let gated = empty(dev, d, &shape)?;
     let normalized = empty(dev, d, &shape)?;
@@ -100,16 +134,15 @@ pub(super) fn ple(b: &mut Block<'_>, x: &[f32], ngrams: &[f32]) -> Result<(Vec<f
     let next_history = empty(dev, d, &tail)?;
     let w = b.weights;
     let rows = Rows::full(t as u32);
-    let mut enc = dev.command_encoder()?;
     gd::dispatch_ple_gate(
         &mut enc,
         b.registry,
         dev,
         rows,
         gd::PleGate {
-            key: &key,
+            key,
             query: &query,
-            value: &value,
+            value,
             norm_key: w.get("ple_norm_key.weight")?,
             norm_query: w.get("ple_norm_query.weight")?,
             norm_conv: w.get("ple_norm_conv.weight")?,

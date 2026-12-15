@@ -254,6 +254,27 @@ impl Cache {
         }
     }
 
+    /// Only the complete groups of this committed single sequence can be
+    /// used directly. Packed sequences can reset the group phase mid-plane.
+    pub(super) fn qsa_pool_prefix(
+        &self,
+        layer: usize,
+        rows: usize,
+    ) -> Result<Option<mlx_native::ops::qsa::QsaPoolPrefix<'_>>> {
+        if rows < 4 || self.plan.packed {
+            return Ok(None);
+        }
+        let index = self.index(Component::Pools(layer))?;
+        let Storage::Metal(pools) = &self.storage[index] else {
+            return Ok(None);
+        };
+        ensure!(
+            self.visible(index)?.len() == rows.div_ceil(4) * 256,
+            "inconsistent Qwen4 pool cursor"
+        );
+        Ok(Some(mlx_native::ops::qsa::QsaPoolPrefix::new(pools, rows)))
+    }
+
     pub fn positions(
         &self,
         stream: Stream,

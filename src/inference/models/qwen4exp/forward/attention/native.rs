@@ -33,14 +33,22 @@ fn bank(
     Ok(buffer)
 }
 
-fn save_index(b: &mut Block<'_>, prefix: usize, raw: &MlxBuffer, pools: &MlxBuffer) -> Result<()> {
+fn save_index(
+    b: &mut Block<'_>,
+    prefix: usize,
+    raw: &MlxBuffer,
+    pools: &MlxBuffer,
+    copied_pools: usize,
+) -> Result<()> {
     let end = prefix + b.tokens.len();
     let open = (end % 4) * RECORD * b.dtype.size_of();
     let records = bytes(raw)?;
     let mut tail = decode(b.dtype, &records[records.len() - open..])?;
     tail.resize(4 * RECORD, 0.);
     let stride = INDEX * b.dtype.size_of();
-    let changed = &bytes(pools)?[(prefix / 4) * stride..(end / 4) * stride];
+    let start = copied_pools * stride;
+    let count = end / 4 - prefix / 4;
+    let changed = &bytes(pools)?[start..start + count * stride];
     let mut next = decode(b.dtype, changed)?;
     if b.qsa_probe {
         b.capture("pools", &next);
@@ -120,6 +128,7 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
 pub(in super::super) struct Pending {
     prefix: usize,
     copied: usize,
+    copied_pools: usize,
     _plan: QsaPlan,
     _projected: MlxBuffer,
     _phase: Option<MlxBuffer>,
@@ -200,13 +209,24 @@ fn submit(
         cut % 4,
         &[],
     )?;
-    let pools = bank(
-        b,
-        Component::Pools(b.layer),
-        &[complete, INDEX],
-        cut / 4,
-        &[],
-    )?;
+    let pool_prefix = if !b.qsa_probe && measure::variant(measure::POOLS) {
+        b.history.cache.qsa_pool_prefix(b.layer, cut)?
+    } else {
+        None
+    };
+    let copied_pools = if pool_prefix.is_some() { 0 } else { cut / 4 };
+    let pool_rows = (copied_pools + total / 4 - cut / 4).max(1);
+    let pools = if pool_prefix.is_some() {
+        alloc(b.dtype, &[pool_rows, INDEX])?
+    } else {
+        bank(
+            b,
+            Component::Pools(b.layer),
+            &[pool_rows, INDEX],
+            copied_pools,
+            &[],
+        )?
+    };
     let scores = alloc(DType::F32, &[rows, plan.score_width()])?;
     let indices = alloc(DType::I32, &[rows, SELECTION_WIDTH])?;
     let probabilities = alloc(DType::F32, &[rows, HEADS, plan.probability_width()])?;
@@ -267,17 +287,19 @@ fn submit(
         }
     };
     let output = alloc(b.dtype, &[rows, HEADS, 256])?;
-    kernels.prepare(
-        enc,
-        &plan,
-        &projected,
-        b.weight("indexer.q_norm.weight")?,
-        b.weight("indexer.k_norm.weight")?,
-        &index_q,
-        &raw,
-        &pools,
-    )?;
-    kernels.score(enc, &plan, &index_q, &pools, &scores)?;
+    let q_norm = b.weight("indexer.q_norm.weight")?;
+    let k_norm = b.weight("indexer.k_norm.weight")?;
+    if let Some(prior) = pool_prefix {
+        measure::mark("pool_suffix", b.layer);
+        kernels.index_append(
+            enc, &plan, &projected, q_norm, k_norm, prior, &index_q, &raw, &pools, &scores,
+        )?;
+    } else {
+        kernels.prepare(
+            enc, &plan, &projected, q_norm, k_norm, &index_q, &raw, &pools,
+        )?;
+        kernels.score(enc, &plan, &index_q, &pools, &scores)?;
+    }
     if let Some(old) = prefix {
         kernels.attention_append(
             enc,
@@ -308,6 +330,7 @@ fn submit(
         prefix: cut,
         _phase: phase,
         copied,
+        copied_pools,
         _plan: plan,
         _projected: projected,
         index_q,
@@ -366,7 +389,7 @@ impl Pending {
                 }
             }
         }
-        save_index(b, *prefix, raw, pools)?;
+        save_index(b, *prefix, raw, pools, self.copied_pools)?;
         let first = self.copied * 2 * 256 * b.dtype.size_of();
         b.update_bytes(Component::Keys(b.layer), &bytes(k)?[first..])?;
         b.update_bytes(Component::Values(b.layer), &bytes(v)?[first..])

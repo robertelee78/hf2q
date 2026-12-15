@@ -135,9 +135,16 @@ impl Block<'_> {
         self.capture("input", &x);
         let mut norm = None;
         if let Some(batch) = batch {
-            let ngrams = decode(DType::BF16, bytemuck::cast_slice(batch.bf16_bits()))?;
-            let (delta, normalized) = mixer::ple(self, &x, &ngrams)?;
+            let source = bytemuck::cast_slice(batch.bf16_bits());
+            let (delta, normalized) =
+                if self.h == 2048 && self.dtype == DType::BF16 && measure::variant(measure::PLE) {
+                    measure::mark("ple_pair", self.layer);
+                    mixer::ple_pair(self, &x, source)?
+                } else {
+                    mixer::ple(self, &x, &decode(DType::BF16, source)?)?
+                };
             if self.observer.is_some() {
+                let ngrams = decode(DType::BF16, source)?;
                 self.integers(
                     "ids",
                     &self
@@ -353,6 +360,7 @@ impl Graph<'_> {
             && self.dtype == DType::BF16
             && tokens.len() > 1
             && measure::enabled(measure::STREAM);
+        let mut classified = None;
         let mut destinations = self.dense.recurrent.borrow_mut();
         let mut staged = single::Staged::new(&mut destinations);
         let mut decoder = |layer: usize,
@@ -394,6 +402,20 @@ impl Graph<'_> {
                     x,
                     cancel,
                     measure::enabled(measure::OUTPUT).then_some(&mut staged),
+                    if emit
+                        && end == self.descriptor.block
+                        && measure::variant(measure::TAIL)
+                        && (Weights(&self.banks[end])
+                            .get("output.weight")?
+                            .shape()
+                            .len()
+                            == 4
+                            || measure::enabled(measure::DIRECT))
+                    {
+                        Some((Weights(&self.banks[end]), &mut classified))
+                    } else {
+                        None
+                    },
                     #[cfg(test)]
                     |_| Ok(()),
                 );
@@ -444,12 +466,17 @@ impl Graph<'_> {
                 observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
                 qsa_probe: false,
             };
-            measure::mark("head_mixer", layer);
-            b.capture("mtp.capture", &pre_mixer);
-            let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
-            b.capture("collapse", &collapse);
-            measure::mark("head", layer);
-            let logits = b.linear("output.weight", &collapse)?;
+            let logits = if let Some(output) = classified {
+                measure::mark("chain_logits", layer);
+                floats(&output)?
+            } else {
+                measure::mark("head_mixer", layer);
+                b.capture("mtp.capture", &pre_mixer);
+                let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
+                b.capture("collapse", &collapse);
+                measure::mark("head", layer);
+                b.linear("output.weight", &collapse)?
+            };
             ensure!(
                 logits.iter().all(|v| v.is_finite()),
                 "nonfinite Qwen4 logits"

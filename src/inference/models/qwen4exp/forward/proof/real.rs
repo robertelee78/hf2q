@@ -155,6 +155,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
     let input = graph.embeddings([0, 1, 7, 9].map(|i| r.ids[i]).into_iter())?;
     let layers = &qwen4::plan()[2..7];
     let banks = &graph.banks[2..7];
+    let output = Weights(&graph.banks[graph.descriptor.block]);
     let cancel = AtomicBool::new(false);
     let mut retained = Vec::new();
     let mut execute = |case: Option<usize>| -> Result<(Vec<f32>, Updates)> {
@@ -179,6 +180,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         if let Some(index) = case {
             let mut injected = false;
             let mut staged = single::Staged::new(&mut retained);
+            let mut classified = None;
             hidden = single::chain(
                 &mut block,
                 banks,
@@ -186,6 +188,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                 hidden,
                 &cancel,
                 Some(&mut staged),
+                Some((output, &mut classified)),
                 |states| {
                     if !injected {
                         injected = true;
@@ -195,6 +198,22 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                 },
             )?;
             assert!(injected);
+            if index + 1 == banks.len() {
+                assert!(
+                    classified.is_none(),
+                    "unconfirmed last-layer classifier escaped"
+                );
+            } else {
+                block.layer = graph.descriptor.block;
+                block.weights = output;
+                let (collapse, _) = mixer::read(&mut block, "output", &hidden)?;
+                let expected = block.linear("output.weight", &collapse)?;
+                let actual = floats(&classified.context("unpublished suffix did not reclassify")?)?;
+                assert!(
+                    actual == expected,
+                    "classifier retained a stale suffix at {index}"
+                );
+            }
             for layer in [2, 4, 5, 6] {
                 let key = Component::Recurrent(layer);
                 let Some(Payload::Host(state)) = staged.get(key)? else {

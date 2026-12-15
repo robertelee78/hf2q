@@ -20,6 +20,8 @@ struct Trace {
     projections: Vec<(usize, usize, usize, bool, f64, f64, f64, f64)>,
     narrow: Vec<usize>,
     exchanged: Vec<usize>,
+    // Confirmed (CPU) choices for replay, not provisional GPU top-k.
+    routes: Vec<(usize, usize, [u8; 8])>,
     decisions: Vec<(f64, String)>,
     reads: Vec<super::ple::Timing>,
     #[serde(skip)]
@@ -49,7 +51,12 @@ thread_local! {
 }
 #[inline]
 pub(crate) fn enabled(bit: u16) -> bool {
-    let bit = u32::from(bit);
+    variant(u32::from(bit))
+}
+pub(super) const POOLS: u32 = 1 << 17;
+pub(super) const PLE: u32 = 1 << 18;
+pub(super) const TAIL: u32 = 1 << 19;
+pub(super) fn variant(bit: u32) -> bool {
     SEEN.set(SEEN.get() | bit);
     ACTIVE.get() & bit != 0
 }
@@ -72,7 +79,7 @@ impl Choice {
         let dir = PathBuf::from(std::env::var_os("Q4_ARM_LOG")?);
         let index = AT.fetch_add(1, Ordering::Relaxed);
         let deck = std::env::var("Q4_ARM_DECK").unwrap();
-        let choice = u32::from_str_radix(&deck[5 * index..5 * index + 5], 16).unwrap();
+        let choice = u32::from_str_radix(&deck[7 * index..7 * index + 7], 16).unwrap();
         let mask = choice as u16;
         assert!(mask & EXCHANGE == 0 || mask & OUTPUT != 0);
         assert!(mask & STREAM == 0 || mask & (ROWS | SHARED) == (ROWS | SHARED));
@@ -91,7 +98,7 @@ impl Choice {
     }
     pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
         let path = self.dir.join(format!("{:04}.json", self.index));
-        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&0x1ffff,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&0xffffff,"trace":traced,"seen":SEEN.get(),"ok":ok});
         ACTIVE.set(u32::MAX);
         serde_json::to_writer(
             OpenOptions::new()
@@ -105,6 +112,18 @@ impl Choice {
     }
 }
 pub(crate) const SHARED: u16 = 64;
+
+pub(super) fn routes(layer: usize, ids: &[i64]) {
+    if matches!(layer, 1 | 3) && clock::enabled() {
+        TRACE.with_borrow_mut(|t| {
+            t.routes.push((
+                t.windows.len(),
+                layer,
+                std::array::from_fn(|i| ids[i] as u8),
+            ))
+        });
+    }
+}
 
 #[inline]
 pub(crate) fn mark(name: &'static str, layer: usize) {
@@ -199,7 +218,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn begin(id: &str) -> Option<Self> {
-        if ACTIVE.get() & (1 << 17) == 0 {
+        if ACTIVE.get() & (1 << 24) == 0 {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("HF2Q_QWEN4_MEASURE")?);

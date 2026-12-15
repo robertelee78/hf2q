@@ -258,6 +258,7 @@ impl Experts {
         // Gate both routing and the actual rounded contributions before G1.
         let logits = floats(&self.logits)?;
         let (ids, weights) = moe::route(BF16, logits, 1, 8)?;
+        measure::routes(b.layer, &ids);
         let actual = self.ids.as_logical_slice::<i32>()?;
         let scores = self.weights.as_logical_slice::<bf16>()?;
         if ids.iter().zip(actual).any(|(&a, &v)| a != i64::from(v))
@@ -497,6 +498,39 @@ impl Single {
         Ok(None)
     }
 
+    // No observer is attached on the chained path. After the writer, the
+    // normalization, low-rank and attention branch scratch is dead, even for
+    // route correction: that only needs attn.output and ffn.{mixed,inject}.
+    fn classify(
+        &self,
+        b: &mut Block<'_>,
+        enc: &mut CommandEncoder,
+        w: Weights<'_>,
+        out: &B,
+    ) -> Result<()> {
+        enc.memory_barrier();
+        gd::dispatch_residual_read(
+            enc,
+            b.registry,
+            b.device,
+            gd::Rows::full(1),
+            gd::ResidualRead {
+                input: &self.ffn.output,
+                norm: w.get("output_hc_norm.weight")?,
+                down: w.get("output_hc_down.weight")?,
+                up: w.get("output_hc_up.weight")?,
+                injection: None,
+                normalized: &self.normalized,
+                low: &self.low,
+                mixed: &self.branch,
+            },
+        )?;
+        enc.memory_barrier();
+        self.kernels
+            .project(enc, b.device, w.get("output.weight")?, &self.branch, out)?;
+        Ok(())
+    }
+
     fn copy_result(&self, x: &mut [f32]) -> Result<()> {
         for (dst, &v) in x
             .iter_mut()
@@ -594,11 +628,16 @@ pub(super) fn chain<'g>(
     mut hidden: Vec<f32>,
     cancel: &AtomicBool,
     mut staged: Option<&mut Staged<'_>>,
+    head: Option<(Weights<'g>, &mut Option<B>)>,
     #[cfg(test)] mut after_command: impl FnMut(&mut [Single]) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let start = b.layer;
     let mut states = workspace(b, banks.len())?;
     let states = &mut states[..banks.len()];
+    let mut logits = head
+        .as_ref()
+        .map(|_| empty(b.device, BF16, &[1, 248320]))
+        .transpose()?;
     let mut first = 0;
     while first < banks.len() {
         put(&mut states[first].input, &hidden)?;
@@ -628,6 +667,9 @@ pub(super) fn chain<'g>(
                     Some(&prev[index - 1].ffn.output)
                 };
                 enc = slot[0].encode(b, kinds[index], enc, source)?;
+            }
+            if let (Some((w, _)), Some(dst)) = (&head, &logits) {
+                states[banks.len() - 1].classify(b, &mut enc, *w, dst)?;
             }
             measure::mark("chain_wait", start + first);
             enc.commit_and_wait()?;
@@ -660,12 +702,20 @@ pub(super) fn chain<'g>(
                 states[index].complete(b, kinds[index], staged.as_deref_mut())?
             {
                 hidden = corrected;
+                // The next pass overwrites the classifier if any suffix
+                // remains. A final-layer correction needs the ordinary head.
+                if first == banks.len() {
+                    logits = None;
+                }
                 break;
             }
             if first == banks.len() {
                 states[index].copy_result(&mut hidden)?;
             }
         }
+    }
+    if let Some((_, dst)) = head {
+        *dst = logits;
     }
     measure::retire();
     measure::mark("between", b.layer);
