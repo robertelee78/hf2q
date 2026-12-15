@@ -705,5 +705,14 @@ impl ReadHook {
 }
 
 #[cfg(test)]
+impl EngramReader {
+    pub(in crate::inference::models::deepseek4) fn fail_next_read(&mut self) {
+        let hook = Arc::new(ReadHook::default());
+        lock(&hook.state).fail_next = true;
+        Arc::get_mut(&mut self.cancellation).unwrap().hook = Some(hook);
+    }
+}
+
+#[cfg(test)]
 #[path = "reader_tests.rs"]
 mod tests;

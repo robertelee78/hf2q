@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::split_artifact::resolve_split_bundle;
+use crate::inference::models::deepseek4::cache::flash1017::prefix::Execution;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,6 +117,61 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
         }
     }
     serde_json::to_writer(fs::File::create_new(root.join("logits.json"))?, &report)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive Metal"]
+fn served_singleton_recovers_after_reader_failure() -> Result<()> {
+    use super::super::cache::flash1017::prefix::PrefixSession;
+    use super::super::engram::reader::EngramReadError;
+    use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::var_os("MODEL").context("set MODEL")?;
+    let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut session, _) = PrefixSession::load(
+        GgufFile::open(bundle.first_shard_path())?,
+        GpuContext::new()?,
+        8192,
+        2048,
+        Execution::Served,
+        &bundle.manifest().text.identity_sha256,
+        None,
+        None,
+    )?;
+    // Advance beyond the window: a failed append overwrites a live ring row.
+    let prompt: Vec<u32> = (1000..1257).collect();
+    session.prefill(&prompt, &EncodeOptions::new(ThinkingMode::Chat), None)?;
+    let model = session.decode_model()?;
+    let anchor = model.cache().snapshot()?;
+    let mut before = Sha256::new();
+    model.cache().write_image(&mut before)?;
+    let expected = model.forward(&[1257])?;
+    model.cache().restore(&anchor)?;
+    model.reader.fail_next_read();
+    let error = model
+        .forward(&[2999])
+        .err()
+        .context("accepted a failed read")?;
+    assert!(matches!(
+        error.downcast_ref::<EngramReadError>(),
+        Some(EngramReadError::Native(mlx_native::MlxError::IoError(_)))
+    ));
+    assert_eq!(model.cache().position(), prompt.len());
+    assert!(model.cache().snapshot().is_err());
+    model.cache().restore(&anchor)?;
+    let mut recovered = Sha256::new();
+    model.cache().write_image(&mut recovered)?;
+    assert_eq!(before.finalize(), recovered.finalize());
+    let retry = model.forward(&[1257])?;
+    let logits = expected.as_logical_slice::<f32>()?;
+    assert!(logits.iter().all(|x| x.is_finite()));
+    assert!(logits
+        .iter()
+        .map(|x| x.to_bits())
+        .eq(retry.as_logical_slice::<f32>()?.iter().map(|x| x.to_bits())));
     Ok(())
 }
 
