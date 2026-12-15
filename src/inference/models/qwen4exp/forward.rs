@@ -1,9 +1,11 @@
-//! ADR-069 G2. Single-slot preserved-value graph; no serving registration.
-//! One call consumes one indivisible contiguous window. The speculative
+//! ADR-069 G2/G3. Preserved-value target graph. Each participating slot
+//! consumes one indivisible contiguous window per call. The speculative
 //! consumer, not the ordinary target, owns draft positions and draft state.
 mod attention;
+mod budget;
 mod dense;
 mod gdn;
+mod joint;
 mod load;
 mod mixer;
 mod moe;
@@ -16,8 +18,10 @@ use super::{
 };
 use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, VIDEO_ID};
 use anyhow::{ensure, Context, Result};
+pub use budget::{allot, Demand};
 use dense::*;
 use half::bf16;
+pub use joint::{Cancelled, Joint, Lane, Width};
 use load::{Bank, Weights};
 pub use load::{Refusal, Source};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -60,7 +64,15 @@ trait Observer {
 
 type Updates = Vec<(Component, Vec<u8>)>;
 
-struct Block<'a> {
+struct History<'a> {
+    tokens: &'a [Token],
+    cache: &'a Cache,
+    updates: &'a mut Updates,
+}
+
+// A packed projection has no privileged slot. Only a block bound to one
+// real history can run QSA, recurrence, convolution or stage cache writes.
+struct Block<'a, S = History<'a>> {
     device: &'a MlxDevice,
     dense: &'a Dense<'a>,
     registry: &'a mut KernelRegistry,
@@ -68,14 +80,19 @@ struct Block<'a> {
     layer: usize,
     h: usize,
     dtype: DType,
-    tokens: &'a [Token],
-    cache: &'a Cache,
-    updates: &'a mut Updates,
+    history: S,
     observer: Option<&'a mut dyn Observer>,
     qsa_probe: bool,
 }
 
-impl Block<'_> {
+impl<'a> std::ops::Deref for Block<'a> {
+    type Target = History<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.history
+    }
+}
+
+impl<S> Block<'_, S> {
     fn capture(&mut self, site: &str, x: &[f32]) {
         if let Some(o) = self.observer.as_deref_mut() {
             o.floats(self.layer, site, x)
@@ -86,9 +103,12 @@ impl Block<'_> {
             o.integers(self.layer, site, x)
         }
     }
+}
+
+impl Block<'_> {
     fn update_bytes(&mut self, c: Component, x: &[u8]) -> Result<()> {
         ensure!(!x.is_empty(), Refusal::History);
-        self.updates.push((c, x.to_vec()));
+        self.history.updates.push((c, x.to_vec()));
         Ok(())
     }
     fn update(&mut self, c: Component, x: &[f32]) -> Result<()> {
@@ -99,7 +119,7 @@ impl Block<'_> {
             .iter()
             .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
             .collect();
-        self.updates.push((c, data));
+        self.history.updates.push((c, data));
         Ok(())
     }
 
@@ -186,12 +206,11 @@ impl Graph<'_> {
         Ok(x)
     }
 
-    fn input(&self, tokens: &[Token], media: Media<'_>) -> Result<Vec<f32>> {
+    fn append_input(&self, x: &mut Vec<f32>, tokens: &[Token], media: &Media<'_>) -> Result<()> {
         let h = self.descriptor.hidden;
         let mut images = media.image;
         let mut videos = media.video;
         let embeddings = self.embeddings(tokens.iter().map(|t| t.id))?;
-        let mut x = Vec::with_capacity(tokens.len() * 4 * h);
         for (token, original) in tokens.iter().zip(embeddings.chunks_exact(h)) {
             let row = match token.id {
                 IMAGE_ID | VIDEO_ID => {
@@ -217,7 +236,26 @@ impl Graph<'_> {
             }
         }
         ensure!(images.is_empty() && videos.is_empty(), Refusal::Media);
-        Ok(x)
+        Ok(())
+    }
+
+    fn validate_window(&self, slot: &Cache, tokens: &[Token]) -> Result<()> {
+        let mut cursor = slot.progress().target;
+        ensure!(
+            self.descriptor.model_set == slot.plan().model_set()
+                && !tokens.is_empty()
+                && tokens.len() <= slot.capacity() - cursor.physical
+                && tokens.len() <= mlx_native::ops::grouped_delta::MAX_ROWS as usize,
+            Refusal::History
+        );
+        for &token in tokens {
+            ensure!(
+                token.valid && token.segment == 0 && token.absolute as usize == cursor.physical,
+                Refusal::History
+            );
+            cursor.push(token, false).context(Refusal::History)?;
+        }
+        Ok(())
     }
 
     pub fn step(
@@ -243,26 +281,13 @@ impl Graph<'_> {
             cancel,
         } = window;
         let h = self.descriptor.hidden;
-        let mut cursor = slot.progress().target;
-        ensure!(
-            self.descriptor.model_set == slot.plan().model_set()
-                && !tokens.is_empty()
-                && tokens.len() <= slot.capacity() - cursor.physical
-                && tokens.len() <= mlx_native::ops::grouped_delta::MAX_ROWS as usize,
-            Refusal::History
-        );
-        for &token in tokens {
-            ensure!(
-                token.valid && token.segment == 0 && token.absolute as usize == cursor.physical,
-                Refusal::History
-            );
-            cursor.push(token, false).context(Refusal::History)?;
-        }
+        self.validate_window(slot, tokens)?;
         ensure!(
             table.charge().envelope.precision.dtype() == self.dtype,
             Refusal::History
         );
-        let mut hidden = self.input(tokens, media)?;
+        let mut hidden = Vec::with_capacity(tokens.len() * 4 * h);
+        self.append_input(&mut hidden, tokens, &media)?;
         let plan = qwen4::plan();
         let mut updates = Updates::new();
         let mut normalized = None;
@@ -277,9 +302,11 @@ impl Graph<'_> {
                     layer,
                     h,
                     dtype: self.dtype,
-                    tokens,
-                    cache: slot,
-                    updates: &mut updates,
+                    history: History {
+                        tokens,
+                        cache: slot,
+                        updates: &mut updates,
+                    },
                     observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
                     qsa_probe: false,
                 };
@@ -306,9 +333,7 @@ impl Graph<'_> {
             layer,
             h,
             dtype: self.dtype,
-            tokens,
-            cache: slot,
-            updates: &mut updates,
+            history: (),
             observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
             qsa_probe: false,
         };

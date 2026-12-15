@@ -36,6 +36,10 @@ impl<'a> Weights<'a> {
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         let set = Arc::new(VerifiedSet::open(path).context(Refusal::Artifact)?);
+        Self::from_verified(set)
+    }
+
+    pub(crate) fn from_verified(set: Arc<VerifiedSet>) -> Result<Self> {
         // D1 binds generation-independent target and draft value pins, even
         // when speculation is off. The table retains its own descriptor.
         let draft = mtp::Source::from_verified(Arc::clone(&set)).context(Refusal::Profile)?;
@@ -50,6 +54,22 @@ impl Source {
 
     pub fn descriptor(&self) -> &mtp::Descriptor {
         &self.descriptor
+    }
+
+    // Unmapping a Metal root can leave its clean file pages on Darwin's
+    // active list. Hint only on the retired C2 body, using retained handles:
+    // shard zero is metadata and the last shard is the independent PLE table.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retire_weights(&self) -> Result<()> {
+        let text = self.set.text();
+        for index in 1..text.shard_count() - 1 {
+            let file = text.try_clone_shard_file(index)?;
+            let map = memmap2::MmapOptions::new().map_raw_read_only(&file)?;
+            // SAFETY: the temporary read-only view is never dereferenced or
+            // exported. No Rust references or dirty data can be invalidated.
+            unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed)? };
+        }
+        Ok(())
     }
 
     pub fn load<'d>(&self, device: &'d MlxDevice, limit: usize) -> Result<Graph<'d>> {

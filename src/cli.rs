@@ -442,7 +442,7 @@ pub struct ConvertCliArgs {
         requires = "hf_dir",
         conflicts_with_all = [
             "repo", "revision", "source_repo", "source_revision", "source_ref", "quant",
-            "output", "no_clobber", "imatrix", "imatrix_corpus", "imatrix_out",
+            "output", "imatrix", "imatrix_corpus", "imatrix_out",
             "imatrix_n_ctx", "mmproj", "text_only", "mmproj_output"
         ]
     )]
@@ -562,7 +562,7 @@ pub struct ConvertCliArgs {
     pub output: Option<PathBuf>,
 
     /// Internal no-replace publication contract used by managed conversion.
-    #[arg(long, hide = true, default_value_t = false)]
+    #[arg(long, hide = true, default_value_t = false, conflicts_with = "experimental_catalog")]
     pub no_clobber: bool,
 
     /// Build and report the exact tensor/type/byte plan without creating
@@ -869,6 +869,10 @@ pub struct SmokeArgs {
 }
 
 #[derive(clap::Args, Debug)]
+// Keep the public catalog flag free of references to hidden flags: shell
+// completion projects only public arguments. Enforce exclusivity on `info`.
+#[command(group(clap::ArgGroup::new("inspection_mode")
+    .args(["experimental_catalog", "experimental_qwen4_ple"])))]
 pub struct InfoArgs {
     /// Path to the text-model GGUF to inspect.
     #[arg(
@@ -886,7 +890,7 @@ pub struct InfoArgs {
         value_name = "GGUF_ARCH",
         conflicts_with_all = [
             "ctx", "scheduler", "max_slots", "kv_cache_budget", "kv_persist_path",
-            "kv_persist_budget", "slot_spill_budget", "experimental_qwen4_ple"
+            "kv_persist_budget", "slot_spill_budget"
         ]
     )]
     pub experimental_catalog: Option<String>,
@@ -917,6 +921,12 @@ pub struct CompletionsArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct GenerateArgs {
+    /// Opt into the paired Qwen4 BF16 graph (requires HF2Q_UNSAFE_EXPERIMENTS=1).
+    #[arg(long, value_enum, hide = true)]
+    pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
+    #[arg(long, requires = "experimental_qwen4_ple", value_parser = clap::value_parser!(u32).range(1..), hide = true)]
+    pub ctx: Option<u32>,
+
     /// Path to GGUF model file
     #[arg(
         long,
@@ -1337,6 +1347,10 @@ impl DiagnosticQuantArg {
 
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
+    /// Verify the full launch including the listener without mapping weights.
+    #[arg(long, requires = "experimental_qwen4_ple", hide = true)]
+    pub experimental_qwen4_preflight: bool,
+
     /// Local GGUF path, `owner/repository[:SELECTOR]`, or `list`. A selector
     /// may be a canonical quant, publisher label, or exact repository-relative
     /// GGUF filename. Compatible local bytes take precedence over downloads.
@@ -1455,7 +1469,8 @@ pub struct ServeArgs {
 
     /// Default context-overflow policy (Decision #23). Per-request
     /// `hf2q_overflow_policy` overrides this.
-    #[arg(long, value_enum, default_value = "summarize")]
+    #[arg(long, value_enum, default_value = "summarize",
+        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
     pub overflow_policy: OverflowPolicyArg,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
@@ -1609,8 +1624,8 @@ pub struct ServeArgs {
 /// loads it.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServePlanningArgs {
-    /// Check a local Qwen4 BF16 .hf2q.json with this PLE placement. Requires
-    /// HF2Q_UNSAFE_EXPERIMENTS=1. Prints JSON; does not enable execution.
+    /// Experimental paired Qwen4 BF16 placement. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1. `info` only plans; `serve` loads on demand.
     #[arg(long, value_enum, hide = true)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
 

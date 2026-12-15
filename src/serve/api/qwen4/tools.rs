@@ -31,6 +31,10 @@ impl Tools {
         let mut alternatives = Vec::new();
         for tool in tools {
             let name = &tool.function.name;
+            ensure!(
+                !name.is_empty() && !name.contains(['\0', '<', '>', '\n', '\r']),
+                "unsafe Qwen4 function name"
+            );
             if matches!(choice, ToolChoiceValue::Function(wanted) if wanted != name) {
                 continue;
             }
@@ -100,42 +104,29 @@ fn parse_params(mut params: &str, schema: &Value) -> Result<Option<String>> {
         let Some(property) = schema["properties"].get(key) else {
             return Ok(None);
         };
-        // A declared string (including a string enum or union) wins even
-        // when its bytes happen to be a number, null, object or quoted JSON.
-        let value = if property["type"] == "string" {
+        // Only unambiguously string-valued parameters use the raw wire.
+        // Mixed unions require JSON: null and "null" must remain distinct.
+        let value = if raw_string(property) {
             Json::String(raw.into())
-        } else if declares_string(property) {
-            let text = Value::String(raw.into());
-            if accepts_instance(&text, property)? {
-                let Value::String(s) = text else {
-                    unreachable!()
-                };
-                Json::String(s)
-            } else {
-                let Ok(parsed) = serde_json::from_str(raw) else {
-                    return Ok(None);
-                };
-                parsed
-            }
-        } else if let Ok(json) = serde_json::from_str(raw) {
-            json
+        } else if let Ok(value) = serde_json::from_str(raw) {
+            value
         } else {
-            Json::String(raw.into())
+            return Ok(None);
         };
         ensure!(args.insert(key, value).is_none(), "duplicate parameter");
     }
     Ok(Some(serde_json::to_string(&args)?))
 }
 
-fn declares_string(schema: &Value) -> bool {
+fn raw_string(schema: &Value) -> bool {
     schema["type"] == "string"
         || schema["enum"]
             .as_array()
-            .is_some_and(|v| v.iter().any(Value::is_string))
+            .is_some_and(|v| v.iter().all(Value::is_string))
         || ["oneOf", "anyOf"].iter().any(|key| {
             schema[*key]
                 .as_array()
-                .is_some_and(|v| v.iter().any(declares_string))
+                .is_some_and(|v| v.iter().all(raw_string))
         })
 }
 
@@ -241,13 +232,17 @@ impl Rules {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let header = format_literal(&format!("\n<function={name}>\n"));
         self.add(
             &format!("call-{id}"),
-            &format!(r#""\n<function={name}>\n" {sequence} "</function>\n""#),
+            &format!(r#"{header} {sequence} "</function>\n""#),
         )
     }
 
     fn value(&mut self, schema: &Value) -> Result<String> {
+        if !raw_string(schema) {
+            return self.embed(&json_schema::schema_to_gbnf(schema)?);
+        }
         if let Some(branches) = schema
             .get("anyOf")
             .or_else(|| schema.get("oneOf"))
@@ -275,9 +270,7 @@ impl Rules {
             ensure!(!alts.is_empty(), "empty parameter enum");
             return Ok(alts.join(" | "));
         }
-        if schema["type"] == "string"
-            || (schema.as_bool() != Some(false) && schema.get("type").is_none())
-        {
+        if schema["type"] == "string" {
             let min = schema["minLength"].as_u64().unwrap_or_default();
             let max = schema["maxLength"].as_u64();
             let pattern = schema["pattern"].as_str();
@@ -290,18 +283,29 @@ impl Rules {
                 "cannot combine string constraints on Qwen4 raw parameters"
             );
             if let Some(pattern) = pattern {
-                return regex_to_gbnf_body(pattern, Surface::RawOutput)
-                    .map_err(|e| anyhow::anyhow!("{e}"));
+                let literal = regex_to_gbnf_body(pattern, Surface::RawOutput)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                // A source line can contain '<' and a final LF. Only an
+                // *interior* LF can start the parameter terminator.
+                if !interior_lf(&literal)? {
+                    return Ok(literal);
+                }
+                let body = regex_to_gbnf_body(pattern, Surface::QwenRawString)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                return guarded_raw(body);
             }
             if let Some(format) = format {
-                return Ok(json_schema::string_format_gbnf(format, Surface::RawOutput)?);
+                return guarded_raw(json_schema::string_format_gbnf(
+                    format,
+                    Surface::QwenRawString,
+                )?);
             }
             if min != 0 || max.is_some() {
                 ensure!(
                     max.is_none_or(|v| v >= min),
                     "invalid parameter string bounds"
                 );
-                let rep = exact_repetition(r"[^\x00]", min, max);
+                let rep = exact_repetition(r"[^\x00<]", min, max);
                 let mut body = format!("root ::= {}\n", rep.expr);
                 for (name, value) in rep.rules {
                     writeln!(body, "{name} ::= {value}")?;
@@ -324,7 +328,7 @@ impl Rules {
             }
             return Ok("raw".into());
         }
-        self.embed(&json_schema::schema_to_gbnf(schema)?)
+        bail!("unsupported raw Qwen4 string constraint")
     }
 
     fn embed(&mut self, source: &str) -> Result<String> {
@@ -340,4 +344,66 @@ impl Rules {
         self.source.push_str(&body);
         Ok(format!("value-{id}-root"))
     }
+}
+
+fn interior_lf(body: &str) -> Result<bool> {
+    use grammar::GretType::*;
+    let parsed = grammar::parse(&format!("root ::= {body}\n"))?;
+    let root = parsed.rule_id("root").context("missing raw rule")?;
+    for (index, rule) in parsed.rules.iter().enumerate() {
+        let mut iter = rule.iter().peekable();
+        while let Some(first) = iter.next() {
+            match first.ty {
+                CharAny => return Ok(true),
+                Char | CharNot => (),
+                _ => continue,
+            }
+            let mut covers_lf = false;
+            let mut lower = first.value;
+            loop {
+                let upper = iter
+                    .next_if(|e| e.ty == CharRngUpper)
+                    .map_or(lower, |e| e.value);
+                covers_lf |= (lower..=upper).contains(&u32::from('\n'));
+                let Some(next) = iter.next_if(|e| e.ty == CharAlt) else {
+                    break;
+                };
+                lower = next.value;
+            }
+            if covers_lf == (first.ty == Char)
+                && (index != root as usize || !iter.peek().is_some_and(|e| e.ty == End))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// QwenRawString protects wildcards and negated classes. Also inspect the
+// compiled literals and positive ranges, including escaped or hex spellings.
+// An ambiguous raw value must not create a second optional argument.
+fn guarded_raw(body: String) -> Result<String> {
+    use grammar::GretType::*;
+    let parsed = grammar::parse(&format!("root ::= {body}\n"))?;
+    for rule in parsed.rules {
+        let mut positive = false;
+        let mut lower = 0;
+        for element in rule {
+            match element.ty {
+                CharAny => bail!("unbounded Qwen4 parameter wildcard"),
+                Char | CharNot => positive = element.ty == Char,
+                CharAlt | CharRngUpper => (),
+                _ => continue,
+            }
+            if element.ty != CharRngUpper {
+                lower = element.value;
+            }
+            ensure!(
+                !positive || !(lower..=element.value).contains(&u32::from('<')),
+                "ambiguous Qwen4 parameter delimiter in constraint"
+            );
+        }
+    }
+    Ok(body)
 }
