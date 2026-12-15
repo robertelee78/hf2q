@@ -114,6 +114,12 @@ impl Delta {
                 dst,
                 false,
                 t == 1 && key == "attn_qkv.weight" && measure::variant(measure::QUERY_AHEAD),
+                t == 1
+                    && measure::experiment(match key {
+                        "attn_qkv.weight" => measure::TILE_Q,
+                        "attn_gate.weight" => measure::TILE_Z,
+                        _ => measure::TILE_ALPHA,
+                    }),
             )?;
         }
         let committed = b.cache.read(Component::Convolution(b.layer))?;
@@ -187,6 +193,7 @@ impl Delta {
             out,
             t == 1 && measure::variant(measure::COMPACT),
             t == 1 && measure::variant(measure::OUT_AHEAD),
+            t == 1 && measure::experiment(measure::TILE_OUT),
         )?;
         Ok(())
     }
@@ -279,6 +286,13 @@ impl Experts {
                 measure::variant(measure::SHARED_AHEAD),
                 measure::variant(measure::UP_AHEAD),
                 measure::variant(measure::DOWN_AHEAD),
+            ],
+            [
+                measure::experiment(measure::TILE_SIBLINGS),
+                measure::experiment(measure::TILE_SHARED),
+                measure::experiment(measure::TILE_GATE_UP),
+                measure::experiment(measure::TILE_DOWN),
+                measure::experiment(measure::TILE_SCALE),
             ],
         )?;
         Ok(())
@@ -475,6 +489,11 @@ impl Single {
                         dst,
                         false,
                         name == "attn_q.weight" && measure::variant(measure::QUERY_AHEAD),
+                        measure::experiment(if name == "attn_q.weight" {
+                            measure::TILE_Q
+                        } else {
+                            measure::TILE_KV
+                        }),
                     )?;
                 }
                 if measure::enabled(measure::GATE) {
@@ -517,6 +536,7 @@ impl Single {
                     &self.branch,
                     measure::variant(measure::COMPACT),
                     measure::variant(measure::OUT_AHEAD),
+                    measure::experiment(measure::TILE_OUT),
                 )?;
             }
         }
@@ -623,8 +643,16 @@ impl Single {
             ],
         )?;
         enc.memory_barrier();
-        self.kernels
-            .project(enc, b.device, w.get("output.weight")?, &self.branch, out)?;
+        self.kernels.project_ordered(
+            enc,
+            b.device,
+            w.get("output.weight")?,
+            &self.branch,
+            out,
+            false,
+            false,
+            measure::experiment(measure::TILE_HEAD),
+        )?;
         Ok(())
     }
 
