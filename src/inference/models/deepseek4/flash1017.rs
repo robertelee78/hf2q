@@ -75,6 +75,7 @@ pub(crate) struct PromptScratch<'a> {
 enum Gather<'a> {
     Reading(EngramPrefetch<'a>),
     Ready(&'a [half::bf16]),
+    AfterFirst(&'a mut EngramReader, &'a [u64]),
 }
 
 pub struct Flash1017 {
@@ -446,12 +447,34 @@ impl Flash1017 {
             hashes,
         )?;
         let storage = append.storage();
+        // Submit only work independent of the lookup. Sampling and
+        // cache publication stay outside the submitted prefix.
+        let after_first = step == Step::All
+            && rows == 1
+            && self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && taps.is_none()
+            && self.glp.is_none()
+            && text_mask.is_none()
+            && scratch.next.is_empty()
+            && super::submission::retained_reference_pipeline_enabled()
+            && matches!(
+                cfg.layer_plans.first(),
+                Some(LayerPlan::Flash1017 {
+                    engram_slot: None,
+                    ..
+                })
+            );
+        #[cfg(test)]
+        let after_first = after_first && !trace::capturing();
         let prefetch = if std::mem::take(&mut scratch.primed) {
             Gather::Ready(
                 self.reader
                     .prepared_rows(hashes)
                     .context("Engram lookahead mismatch")?,
             )
+        } else if after_first {
+            Gather::AfterFirst(&mut self.reader, hashes)
         } else {
             Gather::Reading(self.reader.prefetch_flash1017(hashes, rows)?)
         };
@@ -478,6 +501,7 @@ impl Flash1017 {
             pass.replay_committed = true;
         }
         let mut prefix = None;
+        let mut first = None;
         let encoded = (|| {
             graph.prepare_phases(&rotary, start)?;
             // A full text chunk overwrites every ID, gathered row and residual.
@@ -494,15 +518,34 @@ impl Flash1017 {
             } else {
                 graph.embed_target(tokens, image.as_ref())?
             };
-            let selected = match prefetch {
-                Gather::Reading(job) => job.wait()?,
-                Gather::Ready(rows) => rows,
-            };
             let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
+            let (state, selected) = match prefetch {
+                Gather::Reading(job) => (state, job.wait()?),
+                Gather::Ready(rows) => (state, rows),
+                Gather::AfterFirst(reader, ids) => {
+                    let state = graph.layer(
+                        0,
+                        &mut scratch.pool,
+                        storage,
+                        &mut pass,
+                        state,
+                        &[],
+                        width,
+                        self.flash,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    first = Some(graph.submit_layer_prefix()?);
+                    let selected = reader.prefetch_flash1017(ids, 1)?.wait()?;
+                    (state, selected)
+                }
+            };
             graph.layers(
                 storage,
                 &mut pass,
                 state,
+                usize::from(first.is_some()),
                 selected,
                 width,
                 self.flash,
@@ -532,7 +575,11 @@ impl Flash1017 {
             tail?;
             prepared?;
         } else {
-            finish_layers(session, prefix)?;
+            // A failed gather still owns the first command. Drain all
+            // submitted work before the poisoned append can be restored.
+            let body = finish_layers(session, prefix);
+            drain_prefix(first)?;
+            body?;
         }
         let logits = encoded?;
         ensure!(
@@ -625,6 +672,7 @@ impl<'a> Encode<'a, '_> {
         storage: &Storage,
         pass: &mut Forward<'_>,
         mut state: MlxBuffer,
+        start_layer: usize,
         selected: &[half::bf16],
         width: usize,
         flash: bool,
@@ -668,7 +716,7 @@ impl<'a> Encode<'a, '_> {
             };
         }
         let mut cropped = None;
-        for layer in 0..self.cfg.layer_plans.len() {
+        for layer in start_layer..self.cfg.layer_plans.len() {
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
             {
