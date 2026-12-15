@@ -1,12 +1,14 @@
-//! ADR-069 G1. One physical owner per logical slot. All device access here is
-//! to settled shared storage; graph submission and fences belong to the caller.
+//! ADR-069 G1. One physical owner per logical slot. A forward may borrow
+//! unpublished K/V capacity for a settled attention dispatch.
 //! A pending transaction holds an exclusive slot borrow but writes no live bytes.
 
+mod attention;
 mod image;
 mod plan;
 mod position;
 mod transaction;
 
+pub(super) use attention::{Attention, ReadWindow};
 pub use image::{Anchor, AnchorKey};
 pub use plan::{
     Auxiliary, Bytes, Component, Extension, Fingerprint, Graft, Identity, Media, Plan, Plane,

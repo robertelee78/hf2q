@@ -34,6 +34,7 @@ fn decoder_window(
     let cancel = AtomicBool::new(false);
     let batch = table.gather(cache, tokens, &cancel, || Ok(()))?;
     let mut updates = Updates::new();
+    let window = ReadWindow::new(cache);
     let mut b = Block {
         device: graph.dense.device,
         dense: &graph.dense,
@@ -44,7 +45,7 @@ fn decoder_window(
         dtype: D,
         history: History {
             tokens,
-            cache,
+            cache: &window,
             updates: &mut updates,
         },
         observer: Some(tape),
@@ -95,10 +96,12 @@ fn attention_window(
     graph: &mut Graph<'_>,
     cache: &mut Cache,
     tokens: &[Token],
+    pending_limit: usize,
     mut tape: Option<&mut Tape>,
 ) -> Result<()> {
     let x = graph.embeddings(tokens.iter().map(|t| t.id))?;
     let mut updates = Updates::new();
+    let window = ReadWindow::new(cache);
     let mut block = Block {
         device: graph.dense.device,
         dense: &graph.dense,
@@ -109,14 +112,14 @@ fn attention_window(
         dtype: D,
         history: History {
             tokens,
-            cache,
+            cache: &window,
             updates: &mut updates,
         },
         observer: tape.as_deref_mut().map(|t| t as &mut dyn Observer),
         qsa_probe: false,
     };
     let output = attention::apply(&mut block, &x)?;
-    let mut tx = cache.transaction(cache.ticket(), 4 << 20)?;
+    let mut tx = cache.transaction(cache.ticket(), pending_limit)?;
     tx.stage(tokens, &[], |request| {
         payload(&updates, request.plane.component)
     })?;
@@ -146,6 +149,7 @@ fn attention_run(
             graph,
             &mut cache,
             &tokens[start..start + size],
+            4 << 20,
             Some(&mut probe),
         )?;
         start += size;
@@ -204,7 +208,7 @@ fn real_continuations() -> Result<()> {
     let long: Vec<_> = (0..PREFIX + N).map(token).collect();
     let mut seed = slot(&source, &device, false, long.len())?;
     for chunk in long[..PREFIX].chunks(128) {
-        attention_window(&mut graph, &mut seed, chunk, None)?;
+        attention_window(&mut graph, &mut seed, chunk, 4 << 20, None)?;
     }
     for (name, chunks) in [
         ("serial", &[1; N][..]),
@@ -242,6 +246,23 @@ fn real_continuations() -> Result<()> {
         )?;
         let mut resumed = slot(&source, &device, false, long.len())?;
         resumed.migrate_from(&seed)?;
+        // Reject a different, full-length branch *after* attention has read
+        // its new K/V rows. Retry in the same allocation, including one-row
+        // cuts, so any exposure of the abandoned suffix reaches the tape.
+        let ticket = resumed.ticket();
+        let before = resumed.snapshot(16 << 20)?.key;
+        let mut rejected = long[PREFIX..].to_vec();
+        for (i, t) in rejected.iter_mut().enumerate() {
+            t.id = id(PREFIX + i + 1);
+        }
+        assert_ne!(rejected, long[PREFIX..]);
+        let failure = attention_window(&mut graph, &mut resumed, &rejected, 0, None).unwrap_err();
+        assert!(
+            failure.to_string().contains("pending payload"),
+            "{failure:#}"
+        );
+        assert_eq!(resumed.ticket(), ticket);
+        assert_eq!(resumed.snapshot(16 << 20)?.key, before);
         attention_run(
             &mut graph,
             resumed,

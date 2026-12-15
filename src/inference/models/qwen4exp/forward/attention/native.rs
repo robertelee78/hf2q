@@ -15,21 +15,13 @@ fn narrow(dst: &mut [bf16], src: &[f32]) {
     }
 }
 
-// Writable scratch is disjoint from committed G1 bytes. Only seed live rows:
-// never import an old provisional pool or padded rows from the raw tail.
-fn bank(
-    b: &Block<'_>,
-    component: Component,
-    shape: &[usize],
-    history: usize,
-    append: &[f32],
-) -> Result<MlxBuffer> {
+// Never import an old provisional pool or padded rows from the raw tail.
+fn bank(b: &Block<'_>, component: Component, shape: &[usize], history: usize) -> Result<MlxBuffer> {
     let mut buffer = empty(b.device, b.dtype, shape)?;
     let count = history * shape[1..].iter().product::<usize>();
-    let (prior, new) = buffer.as_logical_mut_slice::<bf16>()?.split_at_mut(count);
+    let prior = &mut buffer.as_logical_mut_slice::<bf16>()?[..count];
     let seed: &mut [u8] = bytemuck::cast_slice_mut(prior);
     seed.copy_from_slice(&b.cache.read(component)?[..seed.len()]);
-    narrow(new, append);
     Ok(buffer)
 }
 
@@ -157,14 +149,12 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
         Component::RawTail(b.layer),
         &[plan.raw_rows(), RECORD],
         p.prefix % 4,
-        &[],
     )?;
     let pools = bank(
         b,
         Component::Pools(b.layer),
         &[complete, INDEX],
         p.prefix / 4,
-        &[],
     )?;
     let scores = alloc(DType::F32, &[rows, plan.score_width()])?;
     let indices = alloc(DType::I32, &[rows, SELECTION_WIDTH])?;
@@ -172,8 +162,8 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
     let q = upload(b.device, b.dtype, &[rows, HEADS, 256], &p.q)?;
     let keys = Component::Keys(b.layer);
     let values = Component::Values(b.layer);
-    let k = bank(b, keys, &[total, 2, 256], p.prefix, &p.k)?;
-    let v = bank(b, values, &[total, 2, 256], p.prefix, &p.v)?;
+    let k = pack_bf16(&p.k);
+    let v = pack_bf16(&p.v);
     let output = alloc(b.dtype, &[rows, HEADS, 256])?;
     let mut enc = b.device.command_encoder()?;
     kernels.prepare(
@@ -187,18 +177,22 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
         &pools,
     )?;
     kernels.score(&mut enc, &plan, &index_q, &pools, &scores)?;
-    kernels.attention(
-        &mut enc,
-        &plan,
-        &scores,
-        &q,
+    b.cache.attend(
+        b.layer,
         &k,
         &v,
-        &indices,
-        &probabilities,
-        &output,
+        enc,
+        Attention {
+            device: b.device,
+            kernels: &kernels,
+            plan: &plan,
+            scores: &scores,
+            query: &q,
+            indices: &indices,
+            probabilities: &probabilities,
+            output: &output,
+        },
     )?;
-    enc.commit_and_wait()?;
     let selected = indices.as_logical_slice::<i32>()?;
     ensure!(
         selected.iter().all(|&i| i >= -1),
@@ -227,8 +221,7 @@ pub(super) fn attend(b: &mut Block<'_>, p: &Projections) -> Result<Vec<f32>> {
         }
     }
     save_index(b, p, &raw, &pools)?;
-    let first = p.prefix * 2 * 256 * b.dtype.size_of();
-    b.update_bytes(keys, &bytes(&k)?[first..])?;
-    b.update_bytes(values, &bytes(&v)?[first..])?;
+    b.history.updates.push((keys, k));
+    b.history.updates.push((values, v));
     floats(&output)
 }

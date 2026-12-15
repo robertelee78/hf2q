@@ -13,7 +13,7 @@ mod moe;
 mod proof;
 
 use super::{
-    cache::{Cache, Component, Payload, Token},
+    cache::{Attention, Cache, Component, Payload, ReadWindow, Token},
     mtp, ple,
 };
 use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, VIDEO_ID};
@@ -64,9 +64,15 @@ trait Observer {
 
 type Updates = Vec<(Component, Vec<u8>)>;
 
+fn pack_bf16(x: &[f32]) -> Vec<u8> {
+    x.iter()
+        .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+        .collect()
+}
+
 struct History<'a> {
     tokens: &'a [Token],
-    cache: &'a Cache,
+    cache: &'a ReadWindow<'a>,
     updates: &'a mut Updates,
 }
 
@@ -115,11 +121,7 @@ impl Block<'_> {
         if self.dtype == DType::F32 || matches!(c, Component::Recurrent(_)) {
             return self.update_bytes(c, bytemuck::cast_slice(x));
         }
-        let data = x
-            .iter()
-            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-            .collect();
-        self.history.updates.push((c, data));
+        self.history.updates.push((c, pack_bf16(x)));
         Ok(())
     }
 
@@ -291,6 +293,7 @@ impl Graph<'_> {
         let plan = qwen4::plan();
         let mut updates = Updates::new();
         let mut normalized = None;
+        let window = ReadWindow::new(slot);
         let mut decoder =
             |layer: usize, x: Vec<f32>, batch: Option<&ple::Batch<'_>>| -> Result<Vec<f32>> {
                 ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
@@ -304,7 +307,7 @@ impl Graph<'_> {
                     dtype: self.dtype,
                     history: History {
                         tokens,
-                        cache: slot,
+                        cache: &window,
                         updates: &mut updates,
                     },
                     observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
@@ -316,7 +319,7 @@ impl Graph<'_> {
                 }
                 Ok(post)
             };
-        let batch = table.gather(slot, tokens, cancel, || {
+        let batch = table.gather(&window, tokens, cancel, || {
             hidden = decoder(0, std::mem::take(&mut hidden), None)?;
             Ok(())
         })?;

@@ -64,19 +64,18 @@ impl Graph<'_> {
         layer: usize,
         kind: Layer,
         x: &mut Vec<f32>,
-        lanes: &[Lane<'_>],
+        lanes: &[(ReadWindow<'_>, &[Token])],
         states: &mut [State],
         width: &mut Width,
     ) -> Result<()> {
         let h = self.descriptor.hidden;
         let (mixed, inject) = mixer::read(&mut self.block(layer, ()), "attn", x)?;
         let mut branch = Vec::with_capacity(mixed.len());
-        for (lane, state) in lanes.iter().zip(states) {
-            let tokens = lane.window.tokens;
+        for ((cache, tokens), state) in lanes.iter().zip(states) {
             let mut block = self.block(
                 layer,
                 History {
-                    cache: lane.slot,
+                    cache,
                     tokens,
                     updates: &mut state.updates,
                 },
@@ -106,20 +105,19 @@ impl Graph<'_> {
     fn add_ple(
         &mut self,
         x: &mut [f32],
-        lanes: &[Lane<'_>],
+        lanes: &[(ReadWindow<'_>, &[Token])],
         states: &mut [State],
         batches: &[ple::Batch<'_>],
     ) -> Result<()> {
         let mut start = 0;
-        for ((lane, state), batch) in lanes.iter().zip(states).zip(batches) {
-            let tokens = lane.window.tokens;
+        for (((cache, tokens), state), batch) in lanes.iter().zip(states).zip(batches) {
             let end = start + tokens.len() * 4 * self.descriptor.hidden;
             let rows = &mut x[start..end];
             let mut block = self.block(
                 PLE_LAYER,
                 History {
                     tokens,
-                    cache: lane.slot,
+                    cache,
                     updates: &mut state.updates,
                 },
             );
@@ -154,7 +152,6 @@ impl Graph<'_> {
         let mut flags = Vec::with_capacity(lanes.len() + 1);
         flags.push(stop);
         let mut states = Vec::with_capacity(lanes.len());
-        let mut inputs = Vec::with_capacity(lanes.len());
         let mut width = Width::default();
         for lane in lanes.iter() {
             let tokens = lane.window.tokens;
@@ -166,7 +163,6 @@ impl Graph<'_> {
                 end: tokens.len(),
                 ..State::default()
             });
-            inputs.push((&*lane.slot, tokens));
         }
         check(&flags)?;
         let stride = 4 * self.descriptor.hidden;
@@ -175,16 +171,24 @@ impl Graph<'_> {
             self.append_input(&mut x, lane.window.tokens, &lane.window.media)?;
         }
         let plan = qwen4::plan();
+        let windows: Vec<_> = lanes
+            .iter_mut()
+            .map(|lane| (ReadWindow::new(lane.slot), lane.window.tokens))
+            .collect();
+        let inputs: Vec<_> = windows
+            .iter()
+            .map(|(cache, tokens)| (&**cache, *tokens))
+            .collect();
         let batches = table.gather_lanes(&inputs, stop, || {
-            self.packed_layer(0, plan[0], &mut x, lanes, &mut states, &mut width)
+            self.packed_layer(0, plan[0], &mut x, &windows, &mut states, &mut width)
         })?;
         width.ple_selected_bytes = batches[0].timing().selected_bytes;
         for (layer, &kind) in plan.iter().enumerate().take(self.descriptor.block).skip(1) {
             check(&flags)?;
             if layer == PLE_LAYER {
-                self.add_ple(&mut x, lanes, &mut states, &batches)?;
+                self.add_ple(&mut x, &windows, &mut states, &batches)?;
             }
-            self.packed_layer(layer, kind, &mut x, lanes, &mut states, &mut width)?;
+            self.packed_layer(layer, kind, &mut x, &windows, &mut states, &mut width)?;
         }
         check(&flags)?;
         let mut compact;

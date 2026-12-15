@@ -13,7 +13,7 @@ fn isolated_real_target() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let mut graph = source.map(&device, d, 8 << 30, Some(&[1, 3]))?;
     let mut table = reader(&source, &device, p, 9, &cancel)?;
-    let slot = cache_for(&source, &device, p, 9)?;
+    let mut slot = cache_for(&source, &device, p, 9)?;
     let mut tape = Tape::default();
     let input = graph.embeddings([0, 1, 7, 9].map(|i| r.ids[i]).into_iter())?;
     let token = Token {
@@ -27,6 +27,7 @@ fn isolated_real_target() -> Result<()> {
     tape.indices
         .insert("positions".into(), coordinates(&tokens));
     let batch = table.gather(&slot, &tokens, &cancel, || Ok(()))?;
+    let slot = ReadWindow::new(&mut slot);
     for layer in [1, 3] {
         let mut updates = Updates::new();
         let mut b = Block {
