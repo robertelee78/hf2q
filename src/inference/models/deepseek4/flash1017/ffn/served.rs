@@ -2,7 +2,8 @@
 //! products; prefill materializes the six routed products for a later reduce.
 use super::*;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
-    dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_experts,
+    dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_decode_split,
+    dispatch_deepseek41_served_experts,
     served_expert_input_dtype, SharedWeights,
 };
 impl Encode<'_, '_> {
@@ -12,6 +13,7 @@ impl Encode<'_, '_> {
         routes: &Routes,
         prefix: &str,
         decode: bool,
+        expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let hidden = self.shape.hidden_dim();
         let inter = self.shape.intermediate_dim();
@@ -66,6 +68,29 @@ impl Encode<'_, '_> {
                 vec![self.rows, hidden],
                 "decode update",
             )?;
+            if let (SharedWeights::Packed(codes), Some(hc)) = (weights, *expansion) {
+                *expansion = None;
+                // Immutable shared banks need no producer fence. Only the cast and
+                // the shared slot are dependencies here: native orders the routed
+                // reads (including late IDs), reduction and expansion internally.
+                self.session.barrier_between(&[input], &[&activated]);
+                dispatch_deepseek41_served_decode_split(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    &routes.safe_ids,
+                    &routes.weights,
+                    [gate, up, down],
+                    codes,
+                    &activated,
+                    &sum,
+                    self.invalid,
+                    self.shape,
+                    hc,
+                )?;
+                return Ok(sum);
+            }
             self.session.barrier_between(
                 &[
                     input,

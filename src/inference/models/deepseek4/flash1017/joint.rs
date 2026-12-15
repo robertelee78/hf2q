@@ -306,6 +306,7 @@ impl Flash1017 {
                             lane.cropped
                                 .as_ref()
                                 .or_else(|| lane.image.map(|input| &input.mask)),
+                            false,
                         )?,
                     );
                 }

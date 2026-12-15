@@ -516,7 +516,7 @@ impl Encode<'_, '_> {
                 let y = self.draft_attention(layer, &x, ring, &block.base, committed)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
                 let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &next, &previous)?;
-                let y = self.ffn(layer, &x, None)?;
+                let y = self.ffn(layer, &x, None, &mut None)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
             } else {
                 #[cfg(test)]
@@ -593,6 +593,6 @@ impl Encode<'_, '_> {
         ] {
             trace::hold(&format!("blk.{layer}.{name}"), view)?;
         }
-        self.attention_output(layer, &output, phases)
+        self.attention_output(layer, &output, phases, &mut None)
     }
 }

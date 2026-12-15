@@ -14,11 +14,108 @@ use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_router_
 use mlx_native::ops::deepseek41_served_route::{
     dispatch_deepseek41_served_gate, dispatch_deepseek41_served_reduce,
     dispatch_deepseek41_served_route, dispatch_deepseek41_served_swiglu,
+    dispatch_deepseek41_served_route_with_safe_ids,
     dispatch_deepseek41_served_swiglu_raw,
 };
 mod served;
 
+pub(super) struct QueuedFfn {
+    prefix: String,
+    packed: MlxBuffer,
+    routes: Routes,
+}
+
 impl Encode<'_, '_> {
+    fn short_gate(&mut self, x: &MlxBuffer, name: &str) -> Result<MlxBuffer> {
+        let w = self.weights.raw_matrix_ref(name)?;
+        let n = self.shape.experts();
+        let out = alloc(self.device, DType::F32, vec![self.rows, n], "served router")?;
+        self.session.barrier_between(&[x, w.buffer], &[&out]);
+        dispatch_deepseek41_served_gate(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            x,
+            w.buffer,
+            &out,
+            self.shape,
+            self.rows,
+        )?;
+        Ok(out)
+    }
+
+    pub(super) fn queue_shared_first(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+    ) -> Result<Option<QueuedFfn>> {
+        let GraphWeights::Target(weights) = self.weights else {
+            return Ok(None);
+        };
+        let prefix = format!("blk.{layer}");
+        // Companions are installed as a triplet; served_experts validates all three.
+        if weights
+            .decode_weights(&format!("{prefix}.ffn_gate_shexp.weight"))
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let logits = self.short_gate(x, &format!("{prefix}.ffn_gate_inp.weight"))?;
+        let packed = self.bf16(x)?;
+        let bias = self
+            .weights
+            .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
+        let k = self.shape.top_k();
+        let Routes {
+            indices,
+            safe_ids,
+            weights,
+        } = Routes::allocate(self.device, 1, k)?;
+        self.session.barrier_between(
+            &[&logits, bias],
+            &[&indices, &weights, &safe_ids, self.invalid],
+        );
+        dispatch_deepseek41_served_route_with_safe_ids(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            &logits,
+            bias,
+            &indices,
+            &weights,
+            &safe_ids,
+            self.invalid,
+            self.shape,
+            1,
+        )?;
+        let routes = Routes {
+            indices,
+            safe_ids,
+            weights: weights.with_shape(vec![k])?,
+        };
+        Ok(Some(QueuedFfn {
+            prefix,
+            packed,
+            routes,
+        }))
+    }
+
+    pub(super) fn finish_shared_first(
+        &mut self,
+        x: &MlxBuffer,
+        queued: QueuedFfn,
+        expansion: &mut Option<hc::Expansion<'_>>,
+    ) -> Result<MlxBuffer> {
+        let mut operand = linear::ProjectionInput::with_packed(x, queued.packed);
+        self.served_experts(
+            &mut operand,
+            &queued.routes,
+            &queued.prefix,
+            true,
+            expansion,
+        )
+    }
+
     /// `x` is the BF16-rounded FFN norm in F32 storage. The optional mask is
     /// the same host-authored, read-only U8 [1, rows] input used by Engram.
     pub(super) fn ffn(
@@ -26,6 +123,7 @@ impl Encode<'_, '_> {
         layer: usize,
         x: &MlxBuffer,
         text_mask: Option<&MlxBuffer>,
+        expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let prefix = format!("blk.{layer}");
         let moe = Moe {
@@ -37,23 +135,13 @@ impl Encode<'_, '_> {
         // Gate.forward casts both operands to float. No FP8 input or BF16
         // output boundary belongs between the norm and sqrt-softplus.
         let name = format!("{prefix}.ffn_gate_inp.weight");
-        let logits = if moe.served {
+        let logits = if moe.served && self.rows <= 16 {
+            self.short_gate(x, &name)?
+        } else if moe.served {
             let w = self.weights.raw_matrix_ref(&name)?;
             let n = self.shape.experts();
             let out = alloc(self.device, DType::F32, vec![self.rows, n], "served router")?;
-            if self.rows <= 16 {
-                self.session.barrier_between(&[x, w.buffer], &[&out]);
-                dispatch_deepseek41_served_gate(
-                    self.session.encoder_mut(),
-                    self.registry,
-                    self.device,
-                    x,
-                    w.buffer,
-                    &out,
-                    self.shape,
-                    self.rows,
-                )?;
-            } else if matches!(self.shape, DeepSeek41Shape::Main) && w.buffer.dtype() == DType::BF16
+            if matches!(self.shape, DeepSeek41Shape::Main) && w.buffer.dtype() == DType::BF16
             {
                 self.session.barrier_between(&[x, w.buffer], &[&out]);
                 dispatch_deepseek41_served_router_mm(
@@ -125,12 +213,12 @@ impl Encode<'_, '_> {
             && matches!(self.weights, GraphWeights::Target(_));
         let mut operand = linear::ProjectionInput::new(input);
         if lossless_target && self.rows <= 6 && self.floor.is_none() && text_mask.is_none() {
-            return self.served_experts(&mut operand, &routes, &prefix, true);
+            return self.served_experts(&mut operand, &routes, &prefix, true, expansion);
         }
         let routed = if lossless_target
             || (moe.served && matches!(self.shape, DeepSeek41Shape::Dspark) && self.rows <= 16)
         {
-            self.served_experts(&mut operand, &routes, &prefix, false)?
+            self.served_experts(&mut operand, &routes, &prefix, false, &mut None)?
         } else {
             let gate = self.routed_linear(
                 input,
@@ -189,6 +277,7 @@ impl Encode<'_, '_> {
                 false,
                 true,
                 alloc,
+                &mut None,
             )
         };
         let gate = shared("gate")?;
@@ -285,6 +374,16 @@ struct Routes {
     weights: MlxBuffer,
 }
 
+impl Routes {
+    fn allocate(device: &MlxDevice, rows: usize, k: usize) -> Result<Self> {
+        Ok(Self {
+            indices: alloc(device, DType::I32, vec![rows, k], "MoE indices")?,
+            weights: alloc(device, DType::F32, vec![rows, k], "MoE weights")?,
+            safe_ids: alloc(device, DType::U32, vec![rows, k], "MoE safe IDs")?,
+        })
+    }
+}
+
 /// Native operations that do not require the resident expert matrices.
 struct Moe<'a> {
     served: bool,
@@ -304,9 +403,11 @@ impl Moe<'_> {
     ) -> Result<Routes> {
         let rows = logits.shape()[0];
         let k = self.shape.top_k();
-        let indices = alloc(self.device, DType::I32, vec![rows, k], "MoE indices")?;
-        let weights = alloc(self.device, DType::F32, vec![rows, k], "MoE weights")?;
-        let safe_ids = alloc(self.device, DType::U32, vec![rows, k], "MoE safe IDs")?;
+        let Routes {
+            indices,
+            weights,
+            safe_ids,
+        } = Routes::allocate(self.device, rows, k)?;
         let mut score = |x: &MlxBuffer, bias: &MlxBuffer, ids: &MlxBuffer, w: &MlxBuffer| {
             session.barrier_between(&[x, bias], &[ids, w, self.invalid]);
             let route = if self.served {
