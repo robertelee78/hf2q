@@ -283,6 +283,18 @@ pub(super) fn prepare(
     defaults: &Defaults,
     vocab: &Vocabulary,
 ) -> Result<Request, ApiError> {
+    prepare_input(body, context, defaults, vocab, &[])
+}
+
+// The HTTP control has no media owner. Only a graph consumer that already
+// validated the image payloads and projector rows can supply their sizes.
+pub(super) fn prepare_input(
+    body: &[u8],
+    context: usize,
+    defaults: &Defaults,
+    vocab: &Vocabulary,
+    images: &[crate::core::inkling_encoding::ImageSize],
+) -> Result<Request, ApiError> {
     let (req, controls) = options(body)?;
     if !super::known_model(&req.model) {
         return Err(ApiError::model_not_found(&req.model));
@@ -310,7 +322,7 @@ pub(super) fn prepare(
         return Err(invalid("max_tokens", "expected a positive output limit"));
     }
     let mut chat: Chat = serde_json::from_slice(body).map_err(|e| invalid("messages", e))?;
-    if !chat.text_only() {
+    if images.is_empty() && !chat.text_only() {
         return Err(unsupported("messages"));
     }
     let constraints = Constraints::compile(&req, &vocab.tokenizer)?;
@@ -318,7 +330,7 @@ pub(super) fn prepare(
         .map_err(|e| invalid("messages", e))?;
     let prompt = vocab
         .tokenizer
-        .render(&chat, &[])
+        .render(&chat, images)
         .map_err(|e| invalid("messages", e))?;
     let remaining = context.saturating_sub(prompt.ids.len());
     let max = maximum.unwrap_or(512.min(remaining));

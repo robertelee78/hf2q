@@ -4,10 +4,7 @@
 use super::{elements, extend, install, MmapMut, Pool, Rc, Row, Target, VisitPlan, VOCAB};
 use crate::{
     arch::entries::inkling2_loop::{REPO, REVISION},
-    core::{
-        inkling_encoding::{asset_lock, IMAGE, PATCH},
-        split_artifact::INKLING_PROFILE,
-    },
+    core::inkling_encoding::{asset_lock, IMAGE, PATCH},
 };
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -39,18 +36,18 @@ fn text(ids: &[u32]) -> Result<()> {
 
 // A closed producer profile, not request-supplied assertions of compatibility.
 // The canonical bytes (including every disabled site) must agree exactly.
-fn identity(model: &str, origin: Hash, capacity: usize) -> Result<Vec<u8>> {
+fn identity(report: &super::admission::Report, origin: Hash) -> Result<Vec<u8>> {
     let visits = VisitPlan::reference()
         .0
         .map(|v| [v.physical, v.pass, v.cache_slot, u32::from(v.global)]);
     Ok(serde_json::to_vec(&serde_json::json!({
-        "schema":"hf2q.inkling2_loop.recovery.v1", "model":model,
-        "source":REPO, "revision":REVISION, "value_mode":INKLING_PROFILE,
-        "arithmetic":Target::ARITHMETIC, "origin":hex::encode(origin),
+        "schema":"hf2q.inkling2_loop.recovery.v1", "model":report.identity,
+        "source":REPO, "revision":REVISION, "value_mode":report.value_mode,
+        "arithmetic":report.arithmetic, "origin":hex::encode(origin),
         "tokenizer":[asset_lock("tokenizer.json")["sha256"],
             asset_lock("tokenizer_config.json")["sha256"], asset_lock("tiktoken/tokenizer.model")["sha256"]],
         "renderer":"inkling2-native-s1-v1", "template":asset_lock("chat_template.jinja")["sha256"],
-        "capacity":capacity, "visits":visits.as_slice(),
+        "capacity":report.plan.capacity, "visits":visits.as_slice(),
         "kv":"bf16-le/physical/8x128/global-full/local-1024",
         "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
         "head":"T-eager-bf16-projection/f32-softcap30/200058",
@@ -124,17 +121,17 @@ pub struct Recovery {
 
 impl Recovery {
     pub fn new(t: &Target<'_>) -> Result<Self> {
-        let plan = &t
+        let report = t
             .admission()
-            .context("Inkling recovery requires a G2 reservation")?
-            .plan;
+            .context("Inkling recovery requires a G2 reservation")?;
+        let plan = &report.plan;
         ensure!(
             !plan.bundled && t.valid == VOCAB && cfg!(target_endian = "little"),
             "only the G2 serial text target can resume"
         );
         Ok(Self {
             origin: t.state.origin,
-            identity: identity(t.identity(), t.state.origin, t.capacity)?,
+            identity: identity(report, t.state.origin)?,
             quota: usize::try_from(plan.checkpoint_bytes())?,
             committed: None,
             archive: None,

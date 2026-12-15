@@ -52,6 +52,7 @@ struct Endpoint {
     persistent: bool,
     defaults: Defaults,
     identity: String,
+    value_mode: &'static str,
     arithmetic: &'static str,
     binary_sha256: String,
     activation: String,
@@ -93,8 +94,7 @@ fn activate(
     persistent: bool,
     mut defaults: Defaults,
     vocab: Arc<Vocabulary>,
-    identity: String,
-    arithmetic: &'static str,
+    admission: &crate::inference::models::inkling2_loop::forward::admission::Report,
     binary_sha256: String,
 ) -> Result<(Router, mpsc::Receiver<Job>)> {
     check_gate()?;
@@ -112,7 +112,10 @@ fn activate(
         .or(defaults.tool_thinking_token_budget);
     defaults.validate()?;
     ensure!(
-        !identity.is_empty() && (1..=1_048_576).contains(&context),
+        !admission.identity.is_empty()
+            && admission.plan.capacity == context
+            && admission.plan.slots == slots
+            && (1..=1_048_576).contains(&context),
         "invalid Inkling activation"
     );
     ensure!(app.config.queue_capacity > 0, "a bounded queue is required");
@@ -128,8 +131,9 @@ fn activate(
         persistent,
         defaults,
         vocab,
-        identity,
-        arithmetic,
+        identity: admission.identity.clone(),
+        value_mode: admission.value_mode,
+        arithmetic: admission.arithmetic,
         binary_sha256,
         activation: uuid::Uuid::new_v4().simple().to_string(),
         queue,
@@ -198,7 +202,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
     // Do not advertise the ordinary hf2q model pool or its activation API.
     Json(json!({
         "schema_version":"hf2q.inkling.control.v1", "model":REPO, "alias":ALIAS,
-        "revision":REVISION, "artifact":e.identity, "binary_sha256":e.binary_sha256,
+        "revision":REVISION, "artifact":e.identity, "value_mode":e.value_mode, "binary_sha256":e.binary_sha256,
         "activation":e.activation, "arithmetic":e.arithmetic, "source_numeric":false,
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),

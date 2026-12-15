@@ -74,6 +74,8 @@ impl TokenRecord<'_> {
     }
 }
 
+#[cfg(test)]
+mod profiles;
 mod schedule;
 
 fn evidence(path: &std::path::Path) -> Result<File> {
@@ -84,9 +86,9 @@ fn evidence(path: &std::path::Path) -> Result<File> {
         .open(path)?)
 }
 
-fn serve_once(
+fn serve_once<'a>(
     args: &InklingControlArgs,
-    worker: &Worker<'_>,
+    load: impl FnOnce() -> Result<Vec<Target<'a>>>,
     rt: &Runtime,
     binary: &str,
     trace: &mut Option<File>,
@@ -107,8 +109,10 @@ fn serve_once(
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
     let archive = archive(args)?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&args.source)?)?);
-    let targets = Target::load_lanes(worker, &args.model, context, slots)?;
-    let target = &targets[0];
+    let targets = load()?;
+    let admission = targets[0]
+        .admission()
+        .context("missing Inkling admission")?;
     let (router, mut jobs) = activate(
         AppState::new(config),
         context,
@@ -116,8 +120,7 @@ fn serve_once(
         archive.is_some(),
         defaults,
         vocab.clone(),
-        target.identity().to_owned(),
-        Target::ARITHMETIC,
+        admission,
         binary.to_owned(),
     )?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -145,7 +148,8 @@ fn serve_once(
     });
     eprintln!(
         "{}",
-        json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":target.identity(), "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false})
+        json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":admission.identity,
+               "value_mode":admission.value_mode, "arithmetic":admission.arithmetic,"source_numeric":false,"qualified":false})
     );
     // A native fault retires the whole worker. Never submit a queued
     // request to a poisoned device, or publish a partial continuation.
@@ -164,6 +168,20 @@ fn serve_once(
 }
 
 pub(crate) fn run(args: &InklingControlArgs) -> Result<()> {
+    run_with(args, |worker| {
+        Target::load_lanes(
+            worker,
+            &args.model,
+            args.context as usize,
+            usize::from(args.slots),
+        )
+    })
+}
+
+fn run_with(
+    args: &InklingControlArgs,
+    load: impl for<'a> Fn(&'a Worker<'_>) -> Result<Vec<Target<'a>>>,
+) -> Result<()> {
     check_gate()?;
     let mut digest = Sha256::new();
     std::io::copy(&mut File::open(env::current_exe()?)?, &mut digest)?;
@@ -173,6 +191,13 @@ pub(crate) fn run(args: &InklingControlArgs) -> Result<()> {
     let mut schedule = args.schedule.as_deref().map(evidence).transpose()?;
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
-    while serve_once(args, &worker, &rt, &binary, &mut trace, &mut schedule)? {}
+    while serve_once(
+        args,
+        || load(&worker),
+        &rt,
+        &binary,
+        &mut trace,
+        &mut schedule,
+    )? {}
     Ok(())
 }

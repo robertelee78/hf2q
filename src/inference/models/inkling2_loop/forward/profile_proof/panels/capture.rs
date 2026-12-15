@@ -89,6 +89,7 @@ impl Tape {
 fn capture_case(
     target: &mut Target<'_>,
     case: &Case,
+    decoder: &GreedyControl,
     features: &Features,
     logits: &mut Tape,
     states: &mut Tape,
@@ -123,15 +124,17 @@ fn capture_case(
     let mut greedy = Vec::with_capacity(prompt.len() + reply.len());
     let mut compute_ns = 0u64;
     let mut restored = None;
+    let mut response = None;
+    let budget = target
+        .admission()
+        .context("missing admission")?
+        .plan
+        .checkpoint_bytes()
+        .try_into()?;
     for (pos, &id) in prompt.iter().chain(reply).enumerate() {
         if prime != 0 && pos == prime {
             let prefix = target.prefix_key();
-            let budget = target
-                .admission()
-                .context("missing admission")?
-                .plan
-                .checkpoint_bytes();
-            let image = target.checkpoint(budget.try_into()?)?;
+            let image = target.checkpoint(budget)?;
             target.reset()?;
             target.restore(prefix, &image)?;
             ensure!(
@@ -163,6 +166,24 @@ fn capture_case(
         logits.push(&row.logits)?;
         states.push(&row.captures[3])?;
         greedy.push(row.greedy());
+        if pos + 1 == prompt.len() {
+            // Fork at the last prompt logit. Do not show the decoder any
+            // reference reply, or include its work in fixed-history timings.
+            let decode = decoder.panel_request(&case.wire, target.capacity, prompt, &case.sizes)?;
+            let prefix = target.prefix_key();
+            let image = target.checkpoint(budget)?;
+            let start = Instant::now();
+            let mut result = decode(row.logits, &mut |id| Ok(target.token(id)?.logits))?;
+            result["elapsed_ns"] = json!(u64::try_from(start.elapsed().as_nanos())?);
+            target.reset()?;
+            target.restore(prefix, &image)?;
+            ensure!(
+                target.position() == prompt.len() && target.prefix_key() == prefix,
+                "generated branch changed the teacher prefix"
+            );
+            result["prefix"] = json!(hex::encode(prefix));
+            response = Some(result);
+        }
     }
     ensure!(soft.next().is_none(), "unused image rows");
     Ok(
@@ -170,6 +191,7 @@ fn capture_case(
         "request_sha256":case.receipt["request_sha256"],"first_row":offset,"prompt":prompt.len(),
         "continuation":reply.len(),"restored_at":prime,"restored_key":restored,
         "committed":target.position(),"greedy":greedy,"graph_ns":compute_ns,
+        "free_response":response.context("no prompt decision")?,
         "observation":target.observe()?, "process_peak_rss":peak_rss()?}),
     )
 }
@@ -178,7 +200,7 @@ fn capture_case(
 #[ignore = "exclusive Metal; authenticated C3 input manifest, calibration and explicit arm"]
 fn c3_panel_capture() -> Result<()> {
     let _guard = crate::inference::hf2q_gpu_test_lock();
-    let (manifest, mut cases) = read_panel()?;
+    let (manifest, mut cases, decoder) = read_panel()?;
     let panel = env::var("HF2Q_INKLING_CELL_PANEL")?;
     let capacity = env::var("HF2Q_INKLING_CONTEXT")?.parse::<usize>()?;
     cases.retain(|case| {
@@ -244,7 +266,15 @@ fn c3_panel_capture() -> Result<()> {
     let mut records = Vec::new();
     let mut rows = 0usize;
     for case in &cases {
-        let record = capture_case(&mut target, case, &features, &mut logits, &mut states, rows)?;
+        let record = capture_case(
+            &mut target,
+            case,
+            &decoder,
+            &features,
+            &mut logits,
+            &mut states,
+            rows,
+        )?;
         rows += target.position();
         records.push(record);
         eprintln!(

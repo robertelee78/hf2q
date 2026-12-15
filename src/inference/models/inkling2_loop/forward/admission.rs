@@ -118,8 +118,9 @@ impl Limits {
 #[derive(Debug, Serialize)]
 pub(crate) struct Report {
     schema: &'static str,
-    identity: String,
-    arithmetic: &'static str,
+    pub(crate) identity: String,
+    pub(crate) value_mode: &'static str,
+    pub(crate) arithmetic: &'static str,
     qualified: bool,
     pub(crate) before: Sample,
     limits: Limits,
@@ -225,11 +226,13 @@ pub(super) fn reserve_overlay(
     overlay: &super::profile::Overlay,
     identity: &str,
     capacity: usize,
+    slots: usize,
 ) -> Result<Lease> {
-    let plan = Plan::for_overlay(set, overlay, capacity, page_size()?)?;
+    let plan = Plan::for_overlay(set, overlay, capacity, slots, page_size()?)?;
     let mut lease = acquire(resident_memory::process(), path, identity, plan, || {
         Sample::read(d)
     })?;
+    lease.report.value_mode = overlay.profile.name();
     lease.report.arithmetic = super::profile::ARITHMETIC;
     Ok(lease)
 }
@@ -253,6 +256,7 @@ fn acquire(
         report: Report {
             schema: "hf2q.inkling2_loop.admission.v1",
             identity: identity.to_owned(),
+            value_mode: crate::core::split_artifact::INKLING_PROFILE,
             arithmetic: experts::CONTROL,
             qualified: false,
             before,

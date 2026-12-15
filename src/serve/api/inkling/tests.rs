@@ -2,6 +2,8 @@ use super::*;
 use crate::core::inkling_encoding::{Chat, InklingTokenizer, END, EOS, THINK, TOKENS};
 use std::path::PathBuf;
 
+mod panel;
+
 /// Replay a plain, effort-none completion with the same channel masks as
 /// the HTTP consumer. Raw argmax alone does not apply the reasoning budget.
 pub(crate) struct GreedyControl(Vocabulary);

@@ -12,6 +12,9 @@ import re
 
 SCHEMA = 'hf2q.q5.calibration-case.v1'
 FAMILIES = ('qwen38', 'qwen36', 'gemma4', 'deepseek4')
+# FAMILIES is also the default Q3 campaign roster. Experimental calibration
+# inputs must not enroll a model in that campaign or grant it a tool budget.
+CALIBRATION_FAMILIES = FAMILIES + ('inkling2',)
 BUILTINS = ('REPO', 'OUT', 'PYTHON', 'PYTHON_SHA256', 'RUN_ID', 'NONCE32')
 RUNTIME = ('SERVER_PID', 'CLIENT_APPROVAL', 'CLIENT_APPROVAL_SHA256')
 # SERVED_MODEL: the path the server loads; the artifact itself, or its hard link in
@@ -56,7 +59,7 @@ def validate(case):
     """Structural checks independent of variable values."""
     require(isinstance(case, dict) and set(case) <= TOP_KEYS, 'unknown or missing top-level keys')
     require(case.get('schema') == SCHEMA, 'schema must be ' + SCHEMA)
-    require(case.get('family') in FAMILIES, 'family must be one of ' + ','.join(FAMILIES))
+    require(case.get('family') in CALIBRATION_FAMILIES, 'family must be one of ' + ','.join(CALIBRATION_FAMILIES))
     workload = case.get('workload')
     require(isinstance(workload, dict) and isinstance(workload.get('id'), str) and workload['id'], 'workload.id')
     require(workload.get('slots') == 4, 'Q5 calibrates the four-slot configuration (workload.slots == 4)')

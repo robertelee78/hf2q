@@ -43,14 +43,42 @@ impl<'a> ProfileTarget<'a> {
         sha256: &str,
         imatrix_sha256: &str,
     ) -> Result<Self> {
+        Self::place(
+            worker,
+            set,
+            capacity,
+            1,
+            name,
+            overlay,
+            sha256,
+            imatrix_sha256,
+        )?
+        .pop()
+        .map(Self)
+        .context("missing C3 lane")
+    }
+
+    // Only the test executable can feed a C3 cohort to the HTTP scheduler.
+    // The ordinary loader returns the opaque single-lane ProfileTarget.
+    fn place(
+        worker: &'a Worker<'_>,
+        set: &VerifiedSet,
+        capacity: usize,
+        slots: usize,
+        name: &str,
+        overlay: &Path,
+        sha256: &str,
+        imatrix_sha256: &str,
+    ) -> Result<Vec<Target<'a>>> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid C3 context");
         let profile = Profile::parse(name)?;
         let artifact = Overlay::open(overlay, profile, &set.identity, imatrix_sha256, sha256)?;
         let d = worker.device;
-        let lease = admission::reserve_overlay(d, overlay, set, &artifact, sha256, capacity)?;
+        let lease =
+            admission::reserve_overlay(d, overlay, set, &artifact, sha256, capacity, slots)?;
         let queue = admission::Queue::new(d, Some(&lease));
-        let pool = cache::Pool::new(Some(lease), 1);
-        let target = mlx_native::metal::objc::rc::autoreleasepool(|| {
+        let pool = cache::Pool::new(Some(lease), slots);
+        let targets = mlx_native::metal::objc::rc::autoreleasepool(|| {
             let (shared, layers) = load::place(d, set, Some(&artifact))?;
             // Overlay digest covers C2 identity, profile, imatrix and arithmetic.
             let bank = Rc::new(Bank {
@@ -60,10 +88,36 @@ impl<'a> ProfileTarget<'a> {
                 draft: None,
                 _queue: queue,
             });
-            Target::new(worker, bank, pool, capacity, VOCAB)
+            (0..slots)
+                .map(|_| Target::new(worker, Rc::clone(&bank), Rc::clone(&pool), capacity, VOCAB))
+                .collect::<Result<Vec<_>>>()
         })?;
-        target.observe()?;
-        Ok(Self(target))
+        targets[0].observe()?;
+        Ok(targets)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_lanes(
+        worker: &'a Worker<'_>,
+        c2: &Path,
+        capacity: usize,
+        slots: usize,
+        name: &str,
+        overlay: &Path,
+        sha256: &str,
+        imatrix_sha256: &str,
+    ) -> Result<Vec<Target<'a>>> {
+        let set = VerifiedSet::open(c2)?;
+        Self::place(
+            worker,
+            &set,
+            capacity,
+            slots,
+            name,
+            overlay,
+            sha256,
+            imatrix_sha256,
+        )
     }
     pub fn token(&mut self, token: u32) -> Result<Row> {
         self.0.token(token)

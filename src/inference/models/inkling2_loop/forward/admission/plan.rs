@@ -248,6 +248,7 @@ impl Plan {
         set: &VerifiedSet,
         overlay: &super::super::profile::Overlay,
         capacity: usize,
+        slots: usize,
         page: u64,
     ) -> Result<Self> {
         let mut bank = Bank::read(set, page, false)?;
@@ -283,7 +284,7 @@ impl Plan {
             }
         }
         bank.staging = sum(&[bank.staging, scratch])?;
-        Self::build(bank, capacity, 1, page)
+        Self::build(bank, capacity, slots, page)
     }
 
     pub(super) fn build(bank: Bank, capacity: usize, slots: usize, page: u64) -> Result<Self> {

@@ -3,6 +3,7 @@ use super::*;
 use crate::core::inkling_encoding::{
     ImageSize, InklingTokenizer, Message, ASSISTANT, END, EOS, TEXT,
 };
+use crate::serve::api::inkling::GreedyControl;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -13,6 +14,8 @@ mod capture;
 struct Case {
     ids: Tokens,
     receipt: Value,
+    wire: Vec<u8>,
+    sizes: Vec<ImageSize>,
     pngs: Vec<Vec<u8>>,
 }
 
@@ -69,10 +72,17 @@ fn media(request: &Value, record: &Value) -> Result<(Vec<ImageSize>, Vec<Vec<u8>
 #[test]
 #[ignore = "H assets; HF2Q_INKLING_PANEL and independently retained HF2Q_INKLING_PANEL_SHA256"]
 fn native_profile_panel() -> Result<()> {
-    read_panel().map(drop)
+    let (_, cases, decoder) = read_panel()?;
+    for case in cases {
+        let context = case.receipt["context"]
+            .as_u64()
+            .context("missing context")? as usize;
+        drop(decoder.panel_request(&case.wire, context, &case.ids.prompt_ids, &case.sizes)?);
+    }
+    Ok(())
 }
 
-fn read_panel() -> Result<(String, Vec<Case>)> {
+fn read_panel() -> Result<(String, Vec<Case>, GreedyControl)> {
     let tok = InklingTokenizer::load(&PathBuf::from(
         std::env::var_os("HF2Q_INKLING_SOURCE").context("need H assets")?,
     ))?;
@@ -227,6 +237,8 @@ fn read_panel() -> Result<(String, Vec<Case>)> {
         cases.push(Case {
             ids,
             receipt: record,
+            wire: std::mem::take(&mut files[0].3),
+            sizes,
             pngs,
         });
     }
@@ -241,5 +253,5 @@ fn read_panel() -> Result<(String, Vec<Case>)> {
             "unexpected or changed {name}"
         );
     }
-    Ok((sha, cases))
+    Ok((sha, cases, GreedyControl::new(tok)?))
 }

@@ -125,7 +125,11 @@ impl State {
     ) -> Result<Self> {
         let mut key = Sha256::new()
             .chain_update(b"inkling2_loop/text/bf16-kv/f32-head/no-draft/no-modifiers/v1\0")
-            .chain_update(Target::ARITHMETIC)
+            .chain_update(
+                pool.lease
+                    .as_ref()
+                    .map_or(Target::ARITHMETIC, |lease| lease.report.arithmetic),
+            )
             .chain_update([0])
             .chain_update(identity)
             .chain_update(capacity.to_le_bytes())
