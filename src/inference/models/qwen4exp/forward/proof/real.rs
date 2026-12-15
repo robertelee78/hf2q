@@ -142,7 +142,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
     let (r, _) = recipe()?;
     let source = Source::open(&env_path("HF2Q_QWEN4_FORWARD_OFFICIAL")?)?;
     let dev = MlxDevice::new()?;
-    let mut graph = source.map(&dev, DType::BF16, 16 << 30, Some(&[2, 3, 4, 5, 6]))?;
+    let mut graph = source.map(&dev, DType::BF16, 16 << 30, Some(&[0, 1, 2, 3, 4, 5, 6]))?;
     let cache = cache_for(&source, &dev, Precision::Bf16, 1)?;
     let ticket = cache.ticket();
     let tokens = [Token {
@@ -153,19 +153,21 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         segment: 0,
     }];
     let input = graph.embeddings([0, 1, 7, 9].map(|i| r.ids[i]).into_iter())?;
-    let layers = &qwen4::plan()[2..7];
-    let banks = &graph.banks[2..7];
+    let layers = &qwen4::plan()[0..7];
+    let banks = &graph.banks[0..7];
     let output = Weights(&graph.banks[graph.descriptor.block]);
     let cancel = AtomicBool::new(false);
     let mut retained = Vec::new();
-    let mut execute = |case: Option<usize>| -> Result<(Vec<f32>, Updates)> {
+    let mut table = reader(&source, &dev, Precision::Bf16, 1, &cancel)?;
+    let batch = table.gather(&cache, &tokens, &cancel, || Ok(()))?;
+    let mut execute = |case: Option<usize>| -> Result<(Vec<f32>, Updates, Vec<u8>)> {
         let mut updates = Updates::new();
         let mut block = Block {
             device: &dev,
             dense: &graph.dense,
             registry: &mut graph.registry,
             weights: Weights(&banks[0]),
-            layer: 2,
+            layer: 0,
             h: 2048,
             dtype: DType::BF16,
             history: History {
@@ -177,6 +179,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
             qsa_probe: false,
         };
         let mut hidden = input.clone();
+        let mut normalized = None;
         if let Some(index) = case {
             let mut injected = false;
             let mut staged = single::Staged::new(&mut retained);
@@ -188,14 +191,15 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                 hidden,
                 &cancel,
                 Some(&mut staged),
+                Some((batch.bf16_bits(), &mut normalized)),
                 Some((output, &mut classified)),
-                |states| {
+                Some(&mut |states| {
                     if !injected {
                         injected = true;
                         single::poison_route(states, index)?;
                     }
                     Ok(())
-                },
+                }),
             )?;
             assert!(injected);
             if index + 1 == banks.len() {
@@ -214,7 +218,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
                     "classifier retained a stale suffix at {index}"
                 );
             }
-            for layer in [2, 4, 5, 6] {
+            for layer in [0, 1, 2, 4, 5, 6] {
                 let key = Component::Recurrent(layer);
                 let Some(Payload::Host(state)) = staged.get(key)? else {
                     panic!("missing staged state for {layer}");
@@ -223,17 +227,28 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
             }
         } else {
             for (i, &kind) in layers.iter().enumerate() {
-                block.layer = 2 + i;
+                block.layer = i;
                 block.weights = Weights(&banks[i]);
+                if i == PLE_LAYER {
+                    normalized = block.prepare_input(&mut hidden, Some(&batch))?;
+                }
                 hidden = single::run(&mut block, kind, hidden)?;
             }
         }
-        Ok((hidden, updates))
+        Ok((
+            hidden,
+            updates,
+            bytes(&normalized.context("missing PLE history")?)?.to_vec(),
+        ))
     };
-    let (expected, planes) = execute(None)?;
+    let (expected, planes, history) = execute(None)?;
     for i in 0..layers.len() {
-        let (actual, staged) = execute(Some(i))?;
+        let (actual, staged, replayed) = execute(Some(i))?;
         assert_eq!(actual, expected, "output after route dispute at {i}");
+        assert_eq!(
+            replayed, history,
+            "wrong PLE history after route dispute at {i}"
+        );
         assert_eq!(staged.len(), planes.len());
         for (left, a) in &planes {
             let (_, b) = staged

@@ -360,12 +360,28 @@ impl Graph<'_> {
         );
         measure::mark("embedding", 0);
         let mut hidden = Vec::with_capacity(tokens.len() * 4 * h);
-        self.append_input(&mut hidden, tokens, &media)?;
+        let chain =
+            observer.is_none() && h == 2048 && self.dtype == DType::BF16 && tokens.len() == 1;
+        let with_ple = chain
+            && measure::experiment(measure::CHAIN_PLE)
+            && measure::variant(measure::PLE)
+            && measure::experiment(measure::DEVICE_PLE);
+        let whole =
+            with_ple && measure::experiment(measure::FULL_CHAIN) && measure::enabled(measure::FOLD);
+        // No work for a future token. The settled history and this token's
+        // embedding are independent of the n-gram SSD read for this position.
+        let gathered = if whole {
+            measure::mark("gather_embedding", 0);
+            Some(table.gather(slot, tokens, cancel, || {
+                self.append_input(&mut hidden, tokens, &media)
+            })?)
+        } else {
+            self.append_input(&mut hidden, tokens, &media)?;
+            None
+        };
         let plan = qwen4::plan();
         let mut updates = Updates::new();
         let mut normalized = None;
-        let chain =
-            observer.is_none() && h == 2048 && self.dtype == DType::BF16 && tokens.len() == 1;
         let stream = observer.is_none()
             && h == 2048
             && self.dtype == DType::BF16
@@ -404,7 +420,8 @@ impl Graph<'_> {
                 };
             if end > layer + 1 || resident_first {
                 let mut x = x;
-                if batch.is_some() {
+                let device_ple = batch.filter(|_| with_ple);
+                if batch.is_some() && device_ple.is_none() {
                     normalized = b.prepare_input(&mut x, batch)?;
                 }
                 if resident_first {
@@ -420,6 +437,7 @@ impl Graph<'_> {
                         (measure::experiment(measure::WIDE_STAGE)
                             && measure::enabled(measure::OUTPUT))
                         .then_some(&mut staged),
+                        batch.and_then(|p| p.workers),
                     );
                 }
                 return single::chain(
@@ -429,6 +447,7 @@ impl Graph<'_> {
                     x,
                     cancel,
                     measure::enabled(measure::OUTPUT).then_some(&mut staged),
+                    device_ple.map(|p| (p.bf16_bits(), &mut normalized)),
                     if emit
                         && end == self.descriptor.block
                         && measure::variant(measure::TAIL)
@@ -444,7 +463,7 @@ impl Graph<'_> {
                         None
                     },
                     #[cfg(test)]
-                    |_| Ok(()),
+                    None,
                 );
             }
             let (post, norm) = b.decoder(plan[layer], x, batch)?;
@@ -453,13 +472,17 @@ impl Graph<'_> {
             }
             Ok(post)
         };
-        measure::mark("gather", 0);
-        let batch = table.gather(slot, tokens, cancel, || {
-            hidden = decoder(0, 1, std::mem::take(&mut hidden), None)?;
-            Ok(())
-        })?;
+        let batch = if let Some(done) = gathered {
+            done
+        } else {
+            measure::mark("gather", 0);
+            table.gather(slot, tokens, cancel, || {
+                hidden = decoder(0, 1, std::mem::take(&mut hidden), None)?;
+                Ok(())
+            })?
+        };
         measure::read(batch.timing());
-        let mut layer = 1;
+        let mut layer = if whole { 0 } else { 1 };
         while layer < self.descriptor.block {
             let mut end = layer + 1;
             // A QSA block is only eligible past the first stage if all
@@ -473,7 +496,7 @@ impl Graph<'_> {
                 };
             if stream && (layer > PLE_LAYER || joined) {
                 end = self.descriptor.block;
-            } else if chain && (layer > PLE_LAYER || joined) {
+            } else if chain && (layer > PLE_LAYER || joined || whole) {
                 let resident = measure::enabled(measure::FOLD);
                 while end < self.descriptor.block
                     && (resident || matches!(plan[end], Layer::DeltaNet))
@@ -481,7 +504,12 @@ impl Graph<'_> {
                     end += 1;
                 }
             }
-            hidden = decoder(layer, end, hidden, (layer == PLE_LAYER).then_some(&batch))?;
+            hidden = decoder(
+                layer,
+                end,
+                hidden,
+                (whole || layer == PLE_LAYER).then_some(&batch),
+            )?;
             layer = end;
         }
         let layer = self.descriptor.block;

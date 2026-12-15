@@ -6,24 +6,49 @@ use super::*;
 // Both pinned profiles have norm_topk_prob=true (B2 reference.config).
 pub(super) fn route(
     dtype: DType,
+    logits: Vec<f32>,
+    rows: usize,
+    k: usize,
+) -> Result<(Vec<i64>, Vec<f32>)> {
+    route_on(dtype, logits, rows, k, None)
+}
+
+pub(super) fn route_on(
+    dtype: DType,
     mut logits: Vec<f32>,
     rows: usize,
     k: usize,
+    workers: Option<&rayon::ThreadPool>,
 ) -> Result<(Vec<i64>, Vec<f32>)> {
     let n = logits.len() / rows;
     let mut experts = vec![0; rows * k];
     let mut weights = vec![-1.0; rows * k];
     let skip = rows > 1 && measure::variant(measure::PREFILL_ROUTE);
-    for ((row, ids), top) in logits
-        .chunks_exact_mut(n)
-        .zip(experts.chunks_exact_mut(k))
-        .zip(weights.chunks_exact_mut(k))
-    {
+    let one = |((row, ids), top): ((&mut [f32], &mut [i64]), &mut [f32])| {
         if skip {
-            rank::<true>(dtype, row, ids, top)?;
+            rank::<true>(dtype, row, ids, top)
         } else {
-            rank::<false>(dtype, row, ids, top)?;
+            rank::<false>(dtype, row, ids, top)
         }
+    };
+    if let Some(pool) = workers {
+        use rayon::prelude::*;
+        // Only rows may be reordered. Each row retains the exact F32 mass
+        // and tie order, and writes its own contiguous eight slots.
+        pool.install(|| {
+            logits
+                .par_chunks_exact_mut(n)
+                .zip(experts.par_chunks_exact_mut(k))
+                .zip(weights.par_chunks_exact_mut(k))
+                .with_min_len(4)
+                .try_for_each(one)
+        })?;
+    } else {
+        logits
+            .chunks_exact_mut(n)
+            .zip(experts.chunks_exact_mut(k))
+            .zip(weights.chunks_exact_mut(k))
+            .try_for_each(one)?;
     }
     Ok((experts, weights))
 }
@@ -160,6 +185,26 @@ pub(super) fn apply<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ragged_router_keeps_token_order_and_f32_ties() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+        let mut data = vec![0.; 249 * 256];
+        for (i, row) in data.chunks_exact_mut(256).enumerate() {
+            for j in 0..7 {
+                row[(i + j) % 256] = 2.;
+            }
+            row[(i + 128) % 256] = [0., 1e-9, 1e-5][i % 3];
+        }
+        let serial = route(DType::BF16, data.clone(), 249, 8)?;
+        assert_eq!(
+            route_on(DType::BF16, data.clone(), 249, 8, Some(&pool))?,
+            serial
+        );
+        *data.last_mut().unwrap() = f32::NAN;
+        assert!(route_on(DType::BF16, data, 249, 8, Some(&pool)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn router_breaks_only_exact_probability_ties_by_id() -> Result<()> {

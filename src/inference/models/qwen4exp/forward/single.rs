@@ -91,12 +91,21 @@ impl Delta {
         let w = b.weights;
         let t = x.shape()[0];
         let rows = gd::Rows::full(t as u32);
-        for (key, dst) in [
+        let siblings = [
             ("attn_qkv.weight", &self.input),
             ("attn_gate.weight", &self.z),
             ("ssm_beta.weight", &self.logits),
             ("ssm_alpha.weight", &self.alpha),
-        ] {
+        ];
+        // The two short grids have a full 2048-wide dependency chain.
+        // Issue them before, not behind, the large independent projections.
+        let order = if t == 1 && measure::experiment(measure::DELTA_EARLY) {
+            [2, 3, 0, 1]
+        } else {
+            [0, 1, 2, 3]
+        };
+        for i in order {
+            let (key, dst) = siblings[i];
             k.project_ordered(
                 enc,
                 dev,
@@ -322,6 +331,7 @@ impl Experts {
 }
 
 pub(super) struct Single {
+    ple: Option<mixer::PleRow>,
     kernels: Kernels,
     input: B,
     normalized: B,
@@ -341,6 +351,7 @@ impl Single {
     fn new(d: &MlxDevice, registry: &mut KernelRegistry) -> Result<Self> {
         Ok(Self {
             kernels: Kernels::new(d, registry)?,
+            ple: None,
             input: empty(d, BF16, &[1, 8192])?,
             normalized: empty(d, BF16, &[1, 8192])?,
             low: empty(d, BF16, &[1, 256])?,
@@ -426,11 +437,14 @@ impl Single {
         let residual = source.map_or(&self.input, |s| &s.ffn.output);
         // A joined producer materializes the unnormalized residual too:
         // correction and the attention branch both still consume it.
-        let incoming = source.filter(|_| fused).map(|s| gd::ResidualWrite {
-            original: &s.attn.output,
-            injection: &s.ffn.inject,
-            branch: &s.experts.writer,
-        });
+        let incoming =
+            source
+                .filter(|_| fused && b.layer != PLE_LAYER)
+                .map(|s| gd::ResidualWrite {
+                    original: &s.attn.output,
+                    injection: &s.ffn.inject,
+                    branch: &s.experts.writer,
+                });
         self.read(b, &mut enc, Some(residual), incoming)?;
         match kind {
             Layer::DeltaNet => {
@@ -438,16 +452,21 @@ impl Single {
                     .encode(b, &mut enc, &self.kernels, &self.attn.mixed, &self.branch)?
             }
             Layer::Qsa => {
-                for (name, dst) in [
+                let names = [
                     "attn_q.weight",
                     "attn_k.weight",
                     "attn_v.weight",
                     "indexer.q_proj.weight",
                     "indexer.k_proj.weight",
-                ]
-                .into_iter()
-                .zip(&self.qsa)
-                {
+                ];
+                let order = if measure::experiment(measure::QSA_EARLY) {
+                    [1, 2, 3, 4, 0]
+                } else {
+                    [0, 1, 2, 3, 4]
+                };
+                for i in order {
+                    let name = names[i];
+                    let dst = &self.qsa[i];
                     self.kernels.project_ordered(
                         &mut enc,
                         b.device,
@@ -706,8 +725,9 @@ pub(super) fn chain<'g>(
     mut hidden: Vec<f32>,
     cancel: &AtomicBool,
     mut staged: Option<&mut Staged<'_>>,
+    mut ple: Option<(&[u16], &mut Option<B>)>,
     head: Option<(Weights<'g>, &mut Option<B>)>,
-    #[cfg(test)] mut after_command: impl FnMut(&mut [Single]) -> Result<()>,
+    #[cfg(test)] mut after_command: Option<&mut dyn FnMut(&mut [Single]) -> Result<()>>,
 ) -> Result<Vec<f32>> {
     let start = b.layer;
     let mut states = workspace(b, banks.len())?;
@@ -724,6 +744,7 @@ pub(super) fn chain<'g>(
         // the second consumes the first's residual, not any published state.
         let pipeline = measure::enabled(measure::PIPE) && banks.len() - first > 3;
         let mut submitted = None;
+        let mut classifying = None;
         let suffix = (|| -> Result<()> {
             let mut enc = b.device.command_encoder()?;
             for index in first..banks.len() {
@@ -744,9 +765,44 @@ pub(super) fn chain<'g>(
                     enc.memory_barrier();
                     Some(&prev[index - 1])
                 };
-                enc = slot[0].encode(b, kinds[index], enc, source, index + 1 < banks.len())?;
+                if let (PLE_LAYER, Some((values, norm))) = (b.layer, ple.as_mut()) {
+                    // A corrected layer zero invalidates both PLE outputs. If
+                    // replay starts later, retain the already verified history.
+                    let state = &mut slot[0];
+                    if state.ple.is_none() {
+                        state.ple = Some(mixer::PleRow::new(b.device)?);
+                    }
+                    let x = source.map_or(&state.input, |prev| &prev.ffn.output);
+                    measure::mark("ple_device", b.layer);
+                    **norm = Some(state.ple.as_mut().context(Refusal::History)?.encode(
+                        b,
+                        &mut enc,
+                        &state.kernels,
+                        x,
+                        values,
+                    )?);
+                }
+                // PLE consumes an already-rounded residual, not a deferred writer.
+                let defer = index + 1 < banks.len() && b.layer + 1 != PLE_LAYER;
+                enc = slot[0].encode(b, kinds[index], enc, source, defer)?;
             }
             if let (Some((w, _)), Some(dst)) = (&head, &logits) {
+                if measure::experiment(measure::OVERLAP_HEAD) {
+                    // Same input and tracked queue. Only the final slot and
+                    // classifier output remain live on the GPU during checks.
+                    let mut classifier = b.device.command_encoder()?;
+                    measure::mark("head_body", start + first);
+                    enc.commit();
+                    let encoded = states[banks.len() - 1].classify(b, &mut classifier, *w, dst);
+                    if encoded.is_ok() {
+                        measure::mark("head_overlap", start + first);
+                        classifier.commit();
+                        classifying = Some(classifier);
+                    }
+                    measure::mark("chain_wait", start + first);
+                    settle(Some(enc))?;
+                    return encoded;
+                }
                 states[banks.len() - 1].classify(b, &mut enc, *w, dst)?;
             }
             measure::mark("chain_wait", start + first);
@@ -755,42 +811,54 @@ pub(super) fn chain<'g>(
         })();
         // A suffix error/cancellation cannot retire resources used by the
         // prefix. Nor can a successful suffix attest the first GPU status.
-        if let Some(cmd) = submitted {
-            cmd.wait_until_completed()?;
-            cmd.accumulate_gpu_busy();
-        }
-        suffix?;
-        #[cfg(test)]
-        after_command(&mut states[first..])?;
-        // Validate from left to right. Never examine a later route until all
-        // inputs to it have passed. On a mismatch, the current mixer's state
-        // is valid (it precedes the router), but all later outputs are stale.
-        for index in first..banks.len() {
-            b.layer = start + index;
-            measure::mark(
-                match kinds[index] {
-                    Layer::Qsa => "attention_block",
-                    Layer::DeltaNet => "delta_block",
-                },
-                b.layer,
-            );
-            b.weights = Weights(&banks[index]);
-            first = index + 1;
-            if let Some(corrected) =
-                states[index].complete(b, kinds[index], staged.as_deref_mut())?
-            {
-                hidden = corrected;
-                // The next pass overwrites the classifier if any suffix
-                // remains. A final-layer correction needs the ordinary head.
-                if first == banks.len() {
-                    logits = None;
+        let confirmed = (|| -> Result<()> {
+            settle(submitted)?;
+            suffix?;
+            #[cfg(test)]
+            if let Some(inject) = after_command.as_mut() {
+                // Fault injection can overwrite even the classifier input.
+                settle(classifying.take())?;
+                inject(&mut states[first..])?;
+            }
+            // Validate from left to right. Never examine a later route until all
+            // inputs to it have passed. On a mismatch, the current mixer's state
+            // is valid (it precedes the router), but all later outputs are stale.
+            for index in first..banks.len() {
+                if index + 1 == banks.len() && classifying.is_some() {
+                    measure::mark("head_join", start + index);
+                    settle(classifying.take())?;
                 }
-                break;
+                b.layer = start + index;
+                measure::mark(
+                    match kinds[index] {
+                        Layer::Qsa => "attention_block",
+                        Layer::DeltaNet => "delta_block",
+                    },
+                    b.layer,
+                );
+                b.weights = Weights(&banks[index]);
+                first = index + 1;
+                if let Some(corrected) =
+                    states[index].complete(b, kinds[index], staged.as_deref_mut())?
+                {
+                    hidden = corrected;
+                    // The next pass overwrites the classifier if any suffix
+                    // remains. A final-layer correction needs the ordinary head.
+                    if first == banks.len() {
+                        logits = None;
+                    }
+                    break;
+                }
+                if first == banks.len() {
+                    states[index].copy_result(&mut hidden)?;
+                }
             }
-            if first == banks.len() {
-                states[index].copy_result(&mut hidden)?;
-            }
-        }
+            Ok(())
+        })();
+        // Early rejection or an error must not release scratch or launch a
+        // replay until the unconfirmed classification also stops using it.
+        settle(classifying)?;
+        confirmed?;
     }
     if let Some((_, dst)) = head {
         *dst = logits;
@@ -798,6 +866,14 @@ pub(super) fn chain<'g>(
     measure::retire();
     measure::mark("between", b.layer);
     Ok(hidden)
+}
+
+fn settle(command: Option<CommandEncoder>) -> Result<()> {
+    if let Some(cmd) = command {
+        cmd.wait_until_completed()?;
+        cmd.accumulate_gpu_busy();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -905,7 +981,7 @@ pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>
     put(&mut s.input, x)?;
     let enc = d.command_encoder()?;
     let enc = shared_dispatch(b, k, &state.experts, s, enc)?;
-    let mut enc = routed_dispatch(b, k, &state.experts, s, enc)?;
+    let mut enc = routed_dispatch(b, k, &state.experts, s, enc, None)?;
     enc.commit_and_wait()?;
     floats(&s.output)
 }
@@ -952,6 +1028,7 @@ fn routed_dispatch<S>(
     tables: &Experts,
     s: &Prefill,
     mut enc: CommandEncoder,
+    workers: Option<&rayon::ThreadPool>,
 ) -> Result<CommandEncoder> {
     use mlx_native::ops::grouped_delta::single::Packed;
     let d = b.device;
@@ -959,7 +1036,11 @@ fn routed_dispatch<S>(
     enc.commit_and_wait()?;
     let logits = floats(&s.router)?;
     b.capture("router", &logits);
-    let (experts, weights) = moe::route(BF16, logits, rows, 8)?;
+    let pool = workers.filter(|_| measure::experiment(measure::PARALLEL_ROUTING));
+    if pool.is_some() {
+        measure::mark("route_rows", b.layer);
+    }
+    let (experts, weights) = moe::route_on(BF16, logits, rows, 8, pool)?;
     b.capture("weights", &weights);
     b.integers("experts", &experts);
     measure::mark("routed", b.layer);

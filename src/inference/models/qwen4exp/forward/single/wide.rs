@@ -155,6 +155,7 @@ pub(in super::super) fn layers<'g>(
     mut hidden: Vec<f32>,
     cancel: &AtomicBool,
     mut staged: Option<&mut Staged<'_>>,
+    workers: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<f32>> {
     let start = b.layer;
     let d = b.device;
@@ -220,7 +221,7 @@ pub(in super::super) fn layers<'g>(
         let enc = shared_dispatch(b, k, &state.experts, s, enc)?;
         // Consume the previous command before reading router logits. The
         // next command only touches FFN scratch, not the completed KV/GDN.
-        let mut enc = routed_dispatch(b, k, &state.experts, s, enc)?;
+        let mut enc = routed_dispatch(b, k, &state.experts, s, enc, workers)?;
         if let Some(q) = pending {
             q.finish(b)?;
         }

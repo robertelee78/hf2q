@@ -219,5 +219,19 @@ fn load_panels(
         pack_panels(src, dst, k)?;
         cursor += std::mem::size_of_val(src) as u64;
     }
+    #[cfg(target_os = "macos")]
+    {
+        // A second activation can otherwise keep tens of GiB of the input
+        // live alongside the completed device panels. Retire only the clean
+        // copy of this tensor. This hint earns no credit in admission.
+        let bytes = usize::try_from(cursor - offset)?;
+        let source = memmap2::MmapOptions::new()
+            .offset(offset)
+            .len(bytes)
+            .map_raw_read_only(file)?;
+        // SAFETY: the authenticated source is immutable, and this temporary
+        // view is never dereferenced. The packed destination is independent.
+        unsafe { source.unchecked_advise(memmap2::UncheckedAdvice::DontNeed)? };
+    }
     Ok(packed)
 }

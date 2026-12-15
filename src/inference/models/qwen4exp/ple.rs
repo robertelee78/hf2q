@@ -222,6 +222,9 @@ pub struct Batch<'a> {
     ticket: Ticket,
     cancel: &'a AtomicBool,
     timing: Timing,
+    // SSD reads are joined before this borrow escapes. Share the admitted
+    // workers with the row-local CPU router, not a second set of stacks.
+    pub(super) workers: Option<&'a rayon::ThreadPool>,
 }
 
 impl Reader<'_> {
@@ -301,6 +304,7 @@ impl Reader<'_> {
                 cancel: stop,
                 // Wall and transfer figures belong to the entire gather.
                 timing,
+                workers: None,
             });
             offset = end;
         }
@@ -333,6 +337,10 @@ impl Reader<'_> {
             ticket: cache.ticket(),
             cancel,
             timing,
+            workers: match &self.storage {
+                storage::Storage::SsdPrefetch(pool) => Some(pool),
+                _ => None,
+            },
         })
     }
 }
