@@ -274,8 +274,17 @@ class Recorder:
 def refusals(api, context):
     msg = [user('Hi')]
     for value in (True, None, '0.9', -0.1, 1, 0.991, 'off'):
-        err = api.ask(msg, stream=True, expected=400, reasoning={'effort': value})
-        check(err['error']['param'] == 'reasoning_effort', err)
+        for stream, fields in [(False, dict(reasoning_effort=value)), (True, dict(reasoning={'effort': value}))]:
+            err = api.ask(msg, stream=stream, expected=400, **fields)
+            check(err['error']['param'] == 'reasoning_effort', err)
+    for options in [dict(thinking=True, enable_thinking=False), dict(thinking='true')]:
+        err = api.ask(msg, stream=True, expected=400, chat_template_kwargs=options)
+        check(err['error']['param'] in ('thinking', 'enable_thinking'), err)
+    err = api.ask(msg, expected=400, reasoning_effort='none', chat_template_kwargs={'thinking': True})
+    check(err['error']['param'] == 'reasoning_effort', err)
+    for choice in ['required', {'type': 'function', 'function': {'name': 'read_file'}}]:
+        err = api.ask(msg, tools=TOOLS, tool_choice=choice, response_format={'type': 'json_object'}, expected=400)
+        check(err['error']['param'] == 'tool_choice', err)
     for fields in [dict(reasoning_effort='minimal', reasoning={'enabled': True}),
                    dict(reasoning_effort='low', reasoning={'effort': 0.7}),
                    dict(thinking_token_budget=100, max_tokens=12),
@@ -412,6 +421,17 @@ def read_main(api, **options):
     call, = auto['tool_calls']
     check(finish == 'tool_calls' and call['function']['name'] == 'read_file' and
           json.loads(call['function']['arguments']) == {'path': 'src/main.rs'}, auto)
+
+
+def constrained_auto(api):
+    # The text-only grammars would reject the native call envelope. Both
+    # implicit and explicit automatic choice must still see the declaration.
+    options = dict(tools=TOOLS, reasoning_effort='none', temperature=0, max_tokens=512)
+    read_main(api, grammar='root ::= "TEXT"', **options)
+    read_main(api, stream=True, tool_choice='auto', response_format={
+        'type': 'json_schema', 'json_schema': {'name': 'receipt', 'schema': {
+            'type': 'object', 'properties': {'status': {'const': 'complete'}},
+            'required': ['status'], 'additionalProperties': False}}}, **options)
 
 
 def choice_panel(api):
@@ -562,6 +582,7 @@ def main():
                 api.attempt('mixed', lambda: mixed(api))
                 api.attempt('controls', lambda: controls(api, runtime))
                 api.attempt('coding', lambda: coding(api))
+                api.attempt('constrained_auto', lambda: constrained_auto(api))
         if args.trace:
             api.verify_trace(args.trace)
     except Exception as error:

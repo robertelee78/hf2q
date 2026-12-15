@@ -84,7 +84,9 @@ impl Constraints {
             ));
         }
         let mut tools = Vec::new();
-        if output.is_none() && !matches!(choice, ToolChoiceValue::None) {
+        // Automatic choice is made at the native header. TEXT binds the
+        // response grammar; CALL binds only the selected author's schema.
+        if !matches!(choice, ToolChoiceValue::None) {
             for tool in req.tools.iter().flatten() {
                 let f = &tool.function;
                 if matches!(&choice, ToolChoiceValue::Function(wanted) if wanted != &f.name) {

@@ -100,6 +100,12 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
     let multiple = ids(&f["multiple"]["ids"]);
     let expected = [ids(&f["prompt"]), multiple.clone(), ids(&f["bridge"])].concat();
     assert_eq!(req.prompt, expected);
+    let mut disabled = history.clone();
+    disabled["tool_choice"] = json!("none");
+    let disabled = prepare(disabled).unwrap();
+    assert!(disabled.constraints.tools.is_empty());
+    assert_eq!(disabled.prior_calls, req.prior_calls);
+    assert_ne!(disabled.prompt, expected); // no tool declaration in this prefix
     let mut bad = history.clone();
     bad["messages"][4]["tool_call_id"] = json!("b");
     assert_eq!(prepare(bad).err().unwrap().status, 400);
@@ -116,20 +122,30 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
     let stat = &multiple[count(&spans[..3])..count(&spans[..4])];
     let sequence = [prelude, stat, stat, &[EOS]].concat();
     let mut scores = vec![-10.; TOKENS as usize];
-    for truncate in [false, true] {
+    let illegal_text = vocab.tokenizer.ordinary("X")?[0];
+    for (truncate, constrained) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut body = history.clone();
+        if constrained {
+            body["grammar"] = json!(r#"root ::= "On it.""#);
+        }
         if truncate {
             body["max_tokens"] = json!(sequence.len() - 2);
         }
         let mut req = prepare(body).unwrap();
+        assert_eq!(req.prompt, expected);
         let mut decoder = decode::Decode::new(&req, &vocab);
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls = Vec::new();
         let mut finish = None;
-        for &id in &sequence {
+        for (position, &id) in sequence.iter().enumerate() {
             scores.fill(-10.);
             scores[id as usize] = 10.;
+            if constrained && position == spans[0] as usize + 2 {
+                // A higher scoring illegal byte must lose in TEXT. The
+                // same grammar must not constrain THINK or either call.
+                scores[illegal_text as usize] = 20.;
+            }
             let (selected, terminal) = decoder.step(&mut req, &mut scores, |event| {
                 match event {
                     GenerationEvent::Delta {
