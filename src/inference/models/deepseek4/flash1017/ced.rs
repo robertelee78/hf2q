@@ -22,10 +22,6 @@ pub(super) enum Step {
 }
 
 impl Step {
-    pub(super) fn can_encode(rows: usize, remaining: usize, lane_budget: usize) -> bool {
-        rows >= MIN_SPAN && remaining >= MIN_SPAN && lane_budget >= WINDOW
-    }
-
     pub(super) fn plan(
         cache: &Cache,
         served: bool,
@@ -55,7 +51,7 @@ impl Step {
         if !served {
             return Ok(Self::All);
         }
-        if Self::can_encode(rows, remaining, lane_budget) {
+        if rows >= MIN_SPAN && remaining >= MIN_SPAN && lane_budget >= WINDOW {
             return Ok(Self::Encode);
         }
         ensure!(
