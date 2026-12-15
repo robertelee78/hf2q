@@ -143,7 +143,9 @@ impl Encode<'_, '_> {
             let gather = if self.rows <= 6 {
                 width >= 2048 * 8 && self.device.name().starts_with("Apple M5")
             } else {
-                width >= 65536 && self.device.name() == "Apple M5 Ultra"
+                // Gather wins across full and partial tiles once the prefix
+                // spans twice the candidate window.
+                width >= 2 * 2048 * 8 && self.device.name() == "Apple M5 Ultra"
             };
             if self.served.is_some()
                 && gather
