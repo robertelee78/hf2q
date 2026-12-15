@@ -107,9 +107,18 @@ impl Encode<'_, '_> {
             vec![rows, inter],
             "weighted experts",
         )?;
+        // Wide reduction rounds each product before summing. The B3 trace
+        // instead observes the raw projection, before that rounding.
+        let product = input.dtype();
+        #[cfg(test)]
+        let product = if trace::capturing() {
+            DType::F32
+        } else {
+            product
+        };
         let routed = alloc(
             self.device,
-            DType::F32,
+            product,
             vec![rows, hidden],
             "routed experts",
         )?;

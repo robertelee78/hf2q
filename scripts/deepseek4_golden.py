@@ -27,8 +27,8 @@ import time
 MODEL_SHA = "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147"
 MODEL_BYTES = 107431343264
 AGENTIC_SHA = "daaada048f48d613f7e98181eae6c3849253147fed0181c3831a4cfba3de9a86"
-NATIVE_VERSION = "0.29.8"
-NATIVE_CHECKSUM = "5a99dbb115134e6b0bdd98a5301fcbeee768b7297b7685bd5aa109840fd11763"
+NATIVE_VERSION = "0.29.9"
+NATIVE_CHECKSUM = "5603e54a532d942671710687f631b768705894443a94be0f07955e1df6121589"
 CURRENT_NATIVE = (NATIVE_VERSION, NATIVE_CHECKSUM)
 # Offline replay must still verify B1's original raw captures. Live launches
 # and recovery use only the current pin; a window never mixes native builds.

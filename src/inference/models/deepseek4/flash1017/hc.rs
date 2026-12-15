@@ -12,6 +12,7 @@ use mlx_native::ops::deepseek41_served_hc::{
     dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_one,
     dispatch_served_hc_split_sinkhorn,
 };
+use mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_collapse_norm;
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
 
 const MIX_WIDTH: usize = (2 + LANES) * LANES;
@@ -197,6 +198,28 @@ impl Encode<'_, '_> {
         }
         let normalized = match decoded {
             Some(output) => output,
+            // Only the compact prompt path carries a BF16 residual. Preserve
+            // the collapse rounding boundary without materializing it in F32.
+            None if residual.dtype() == DType::BF16
+                && matches!(self.shape, DeepSeek41Shape::Main)
+                && self.rows >= 2048 =>
+            {
+                let weight = self.weights.f32_state(&norm_name)?;
+                let out = alloc(self.device, DType::F32, vec![self.rows, hidden], &norm_name)?;
+                self.session
+                    .barrier_between(&[residual, previous, weight], &[&out]);
+                dispatch_deepseek41_served_collapse_norm(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    residual,
+                    previous,
+                    weight,
+                    &out,
+                    self.cfg.rms_norm_eps,
+                )?;
+                out
+            }
             None => {
                 let input = self.collapse(residual, previous)?;
                 self.norm(&input, &norm_name)?
