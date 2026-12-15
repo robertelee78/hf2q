@@ -49,6 +49,7 @@ thread_local! {
     static ACTIVE:std::cell::Cell<u64>=const{std::cell::Cell::new(DEFAULT_MASK)};
     static OBSERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
     static SEEN:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+    static FIRST_READ:std::cell::Cell<Option<super::ple::Timing>>=const{std::cell::Cell::new(None)};
 }
 #[inline]
 pub(crate) fn enabled(bit: u16) -> bool {
@@ -67,7 +68,13 @@ pub(super) const COMPACT: u32 = 1 << 20;
 pub(super) const SIBLINGS: u32 = 1 << 21;
 pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
-const DEFAULT_MASK: u64 = 576460752033939455;
+const DEFAULT_MASK: u64 = 4358358539118313471;
+pub(super) const SCAN_ONE: u64 = 1 << 59;
+pub(super) const SCAN_MANY: u64 = 1 << 60;
+pub(in super::super) fn scan(rows: usize) -> bool {
+    experiment(if rows == 1 { SCAN_ONE } else { SCAN_MANY })
+}
+pub(super) const START_ZERO: u64 = 1 << 61;
 pub(super) const TILE_OUT: u64 = 1 << 48;
 pub(super) const TILE_Z: u64 = 1 << 49;
 pub(super) const TILE_Q: u64 = 1 << 50;
@@ -144,6 +151,7 @@ impl Choice {
         assert!(mask & HEADS == 0 || mask & GATE != 0);
         ACTIVE.set(choice);
         SEEN.set(0);
+        FIRST_READ.set(None);
         Some(Self {
             index,
             mask: choice,
@@ -153,7 +161,7 @@ impl Choice {
     }
     pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
         let path = self.dir.join(format!("{:04}.json", self.index));
-        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask,"trace":traced,"seen":SEEN.get(),"ok":ok,"first_read":FIRST_READ.take()});
         ACTIVE.set(DEFAULT_MASK);
         OBSERVE.set(true);
         serde_json::to_writer(
@@ -232,6 +240,11 @@ pub(super) fn now() -> f64 {
 }
 
 pub(super) fn read(timing: super::ple::Timing) {
+    // Already timed by the reader on every arm. No additional clocks,
+    // per-token logging or command instrumentation on the clean path.
+    if FIRST_READ.get().is_none() {
+        FIRST_READ.set(Some(timing));
+    }
     if clock::enabled() {
         TRACE.with_borrow_mut(|t| t.reads.push(timing));
     }

@@ -744,6 +744,35 @@ impl<'a> Staged<'a> {
     }
 }
 
+/// First producer only. Its scratch remains in the serial workspace. The
+/// same tracked queue orders the PLE residual read in the rest of the chain.
+pub(super) fn start_zero(
+    b: &mut Block<'_>,
+    kind: Layer,
+    x: &[f32],
+    layers: usize,
+) -> Result<CommandEncoder> {
+    ensure!(
+        b.layer == 0 && matches!(kind, Layer::DeltaNet),
+        "invalid Qwen4 lead command"
+    );
+    let mut w = workspace(b, layers)?;
+    let state = &mut w[0];
+    // Unlike an encoder barrier, the tracked shared residual orders a
+    // producer and consumer in *different* command buffers on this queue.
+    ensure!(
+        state.ffn.output.metal_buffer().hazard_tracking_mode()
+            == mlx_native::metal::MTLHazardTrackingMode::Tracked,
+        "untracked Qwen4 residual"
+    );
+    put(&mut state.input, x)?;
+    measure::mark("launch_zero", 0);
+    let enc = b.device.command_encoder()?;
+    let mut enc = state.encode(b, kind, enc, None, false)?;
+    enc.commit();
+    Ok(enc)
+}
+
 // With on-device QSA preparation every layer may be chained. Retain each
 // layer's independent outputs until left-to-right route confirmation.
 pub(super) fn chain<'g>(
@@ -754,6 +783,7 @@ pub(super) fn chain<'g>(
     cancel: &AtomicBool,
     mut staged: Option<&mut Staged<'_>>,
     mut ple: Option<(&[u16], &mut Option<B>)>,
+    early: &mut Option<CommandEncoder>,
     head: Option<(Weights<'g>, &mut Option<B>)>,
     #[cfg(test)] mut after_command: Option<&mut dyn FnMut(&mut [Single]) -> Result<()>>,
 ) -> Result<Vec<f32>> {
@@ -766,7 +796,13 @@ pub(super) fn chain<'g>(
         .transpose()?;
     let mut first = 0;
     while first < banks.len() {
-        put(&mut states[first].input, &hidden)?;
+        if early.is_none() {
+            put(&mut states[first].input, &hidden)?;
+        }
+        // Transfer ownership only after every fallible setup operation.
+        // Replay starts at a corrected residual, never a second layer zero.
+        let zero = early.take();
+        let begin = first + usize::from(zero.is_some());
         // The first three settled-history readers can execute while the host
         // encodes the rest. Both command buffers use the same tracked queue;
         // the second consumes the first's residual, not any published state.
@@ -775,7 +811,7 @@ pub(super) fn chain<'g>(
         let mut classifying = None;
         let suffix = (|| -> Result<()> {
             let mut enc = b.device.command_encoder()?;
-            for index in first..banks.len() {
+            for index in begin..banks.len() {
                 ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
                 if pipeline && index == first + 3 {
                     let next = b.device.command_encoder()?;
@@ -840,8 +876,7 @@ pub(super) fn chain<'g>(
         // A suffix error/cancellation cannot retire resources used by the
         // prefix. Nor can a successful suffix attest the first GPU status.
         let confirmed = (|| -> Result<()> {
-            settle(submitted)?;
-            suffix?;
+            join(zero, join(submitted, suffix))?;
             #[cfg(test)]
             if let Some(inject) = after_command.as_mut() {
                 // Fault injection can overwrite even the classifier input.
@@ -894,6 +929,17 @@ pub(super) fn chain<'g>(
     measure::retire();
     measure::mark("between", b.layer);
     Ok(hidden)
+}
+
+// Keep device and host errors when cancellation races a GPU failure.
+pub(super) fn join<T>(command: Option<CommandEncoder>, result: Result<T>) -> Result<T> {
+    match (settle(command), result) {
+        (Ok(()), r) => r,
+        (Err(gpu), Ok(_)) => Err(gpu),
+        (Err(gpu), Err(host)) => {
+            Err(gpu.context(format!("Qwen4 prefix failed alongside {host:#}")))
+        }
+    }
 }
 
 fn settle(command: Option<CommandEncoder>) -> Result<()> {

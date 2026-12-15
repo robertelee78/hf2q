@@ -126,7 +126,7 @@ impl Cache {
         Ok(Self::empty(plan, capacity, owned, storage))
     }
 
-    fn empty(plan:Plan, capacity:usize, owned:Bytes, storage:Vec<Storage>)->Self {
+    fn empty(plan: Plan, capacity: usize, owned: Bytes, storage: Vec<Storage>) -> Self {
         Self {
             plan,
             capacity,
@@ -142,10 +142,15 @@ impl Cache {
 
     /// Same worker and backends, different prompt. Construct a new owner:
     /// every plane, including fixed history, is empty at the zero cursor.
-    pub(crate) fn reset_for(&mut self, plan:&Plan)->bool {
-        if self.plan.packed!=plan.packed || self.plan.planes!=plan.planes || self.plan.model_set()!=plan.model_set() {return false;}
-        let storage=std::mem::take(&mut self.storage);
-        *self=Self::empty(plan.clone(),self.capacity,self.owned,storage);
+    pub(crate) fn reset_for(&mut self, plan: &Plan) -> bool {
+        if self.plan.packed != plan.packed
+            || self.plan.planes != plan.planes
+            || self.plan.model_set() != plan.model_set()
+        {
+            return false;
+        }
+        let storage = std::mem::take(&mut self.storage);
+        *self = Self::empty(plan.clone(), self.capacity, self.owned, storage);
         true
     }
 
@@ -223,7 +228,7 @@ impl Cache {
                 &*scratch
             }
         };
-        gd::dispatch_delta_scan(
+        gd::dispatch_delta_grid(
             enc,
             reg,
             dev,
@@ -237,6 +242,7 @@ impl Cache {
                 output: data.output,
                 capture: None,
             },
+            measure::scan(data.qkv.shape()[0]),
         )?;
         Ok(())
     }
