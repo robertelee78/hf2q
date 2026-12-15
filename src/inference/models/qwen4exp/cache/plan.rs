@@ -161,6 +161,19 @@ impl Plane {
         }
     }
 
+    fn immutable_rows(self, cursor: Cursor) -> usize {
+        match self.length {
+            Length::Physical => cursor.physical,
+            Length::Groups => cursor.complete(),
+            Length::Fixed => 0,
+        }
+    }
+
+    pub(super) fn mutable_tail(self, at: Progress) -> std::ops::Range<usize> {
+        let cursor = at.cursor(self.stream);
+        self.immutable_rows(cursor) * self.row_bytes..self.rows(cursor) * self.row_bytes
+    }
+
     pub(super) fn change(self, from: Progress, to: Progress) -> std::ops::Range<usize> {
         let old = from.cursor(self.stream);
         let new = to.cursor(self.stream);
@@ -169,13 +182,20 @@ impl Plane {
         let first = if old == new {
             end
         } else {
-            match self.length {
-                Length::Physical => old.physical,
-                Length::Groups => old.complete(),
-                Length::Fixed => 0,
-            }
+            self.immutable_rows(old)
         };
         first * self.row_bytes..end * self.row_bytes
+    }
+}
+
+impl Plan {
+    /// Fixed states and at most one provisional row per pool. No K/V copies.
+    pub(crate) fn boundary_bytes(&self) -> usize {
+        self.planes
+            .iter()
+            .filter(|p| !matches!(p.length, Length::Physical))
+            .map(|p| p.row_bytes)
+            .sum()
     }
 }
 

@@ -142,9 +142,11 @@ impl Slot {
     fn new(plan: &cache::Plan, context: usize, window: ple::Envelope, page: usize) -> Result<Self> {
         let mut slot = Self::default();
         let payload = plan.bytes(context, true)?.total()?;
-        // One full host image per slot. Its codec is contiguous, without
-        // the allocation padding of live device planes.
-        slot.anchor = (payload + cache::Anchor::OVERHEAD).next_multiple_of(page) as u64;
+        // Restart and in-memory rewind share a budget, never live together.
+        let image = (payload + cache::Anchor::OVERHEAD).next_multiple_of(page);
+        let boundaries =
+            plan.boundary_bytes().next_multiple_of(page) * cache::Plan::boundary_count(context);
+        slot.anchor = image.max(boundaries) as u64;
         for &plane in plan.planes() {
             use cache::Component::*;
             let n = plane.capacity(context, false) * plane.row_bytes;

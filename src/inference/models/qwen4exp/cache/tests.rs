@@ -101,6 +101,57 @@ fn append(cache: &mut Cache, rows: &[Token], draft: &[Token], byte: u8) -> Resul
 }
 
 #[test]
+fn rewind_restores_provisional_and_complete_pools_without_copying_history() -> Result<()> {
+    let mut id = identity();
+    id.native_mtp = Some([4; 32]);
+    let plan = tiny(&id)?;
+    let mut slot = allocated(&plan, 256)?;
+    let base = slot.owned().total()?;
+    let bytes = plan.boundary_bytes();
+    let rows: Vec<_> = (0..7).map(token).collect();
+    append(&mut slot, &rows[..3], &rows[..2], 0x11)?;
+    let three = slot.snapshot(usize::MAX)?;
+    assert!(slot.checkpoint(bytes - 1).is_err());
+    slot.checkpoint(2 * bytes)?;
+    slot.checkpoint(2 * bytes)?;
+    assert_eq!(slot.owned().total()?, base + bytes);
+    append(&mut slot, &rows[3..4], &rows[2..3], 0x22)?;
+    let four = slot.snapshot(usize::MAX)?;
+    slot.checkpoint(2 * bytes)?;
+    assert_eq!(slot.owned().total()?, base + 2 * bytes);
+    assert!(slot
+        .fork(256, Backend::Host, 2 * base + 2 * bytes - 1)
+        .is_err());
+    append(&mut slot, &rows[4..6], &rows[3..5], 0x33)?;
+    let ticket = slot.ticket();
+    let before = slot.snapshot(usize::MAX)?;
+    let last = slot.storage.last_mut().unwrap();
+    let Storage::Host(data) = last else {
+        unreachable!()
+    };
+    let byte = data.pop().unwrap();
+    assert!(slot.rewind(4).is_err());
+    let Storage::Host(data) = slot.storage.last_mut().unwrap() else {
+        unreachable!()
+    };
+    data.push(byte);
+    assert_eq!(slot.ticket(), ticket);
+    assert_eq!(slot.snapshot(usize::MAX)?.bytes, before.bytes);
+    assert_eq!(slot.rewind(5)?, 4);
+    assert_ne!(slot.ticket(), ticket);
+    assert_eq!(slot.snapshot(usize::MAX)?.bytes, four.bytes);
+    assert_eq!(slot.rewind(3)?, 3);
+    assert_eq!(slot.snapshot(usize::MAX)?.bytes, three.bytes);
+    append(&mut slot, &rows[3..6], &rows[2..5], 0x44)?;
+    assert_eq!(slot.rewind(4)?, 3);
+    assert_eq!(slot.snapshot(usize::MAX)?.bytes, three.bytes);
+    slot.restore(before.key, &before.bytes)?;
+    assert_eq!(slot.rewind(4)?, 0);
+    assert_eq!(slot.owned().total()?, base);
+    Ok(())
+}
+
+#[test]
 fn physical_layout_charges_every_decoder_and_native_state() -> Result<()> {
     let mut id = identity();
     let plan = Plan::new(&id)?;

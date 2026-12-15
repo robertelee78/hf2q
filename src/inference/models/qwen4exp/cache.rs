@@ -3,12 +3,14 @@
 //! A pending transaction holds an exclusive slot borrow but writes no live bytes.
 
 mod attention;
+mod boundary;
 mod image;
 mod plan;
 mod position;
 mod transaction;
 
 pub(super) use attention::{Attention, ReadWindow};
+use boundary::Boundary;
 pub use image::{Anchor, AnchorKey};
 pub use plan::{
     Auxiliary, Bytes, Component, Extension, Fingerprint, Graft, Identity, Media, Plan, Plane,
@@ -97,6 +99,7 @@ pub struct Cache {
     progress: Progress,
     ticket: Ticket,
     storage: Vec<Storage>,
+    boundaries: Vec<Boundary>,
 }
 
 impl Cache {
@@ -127,6 +130,7 @@ impl Cache {
                 revision: 0,
             },
             storage,
+            boundaries: Vec::new(),
         })
     }
 
@@ -134,7 +138,9 @@ impl Cache {
         self.capacity
     }
     pub fn owned(&self) -> Bytes {
-        self.owned
+        let mut bytes = self.owned;
+        bytes.host += self.boundary_storage();
+        bytes
     }
     pub fn progress(&self) -> Progress {
         self.progress
@@ -216,6 +222,7 @@ impl Cache {
             slices,
             progress: &mut self.progress,
             revision: &mut self.ticket.revision,
+            boundaries: &mut self.boundaries,
         })
     }
 
@@ -244,7 +251,7 @@ impl Cache {
             "Qwen4 fork truncates history"
         );
         let budget = peak_limit
-            .checked_sub(self.owned.total()?)
+            .checked_sub(self.owned().total()?)
             .context("Qwen4 fork exceeds admission")?;
         let mut branch = Self::allocate(self.plan.clone(), capacity, backend, budget)?;
         branch.migrate_from(self)?;
@@ -265,6 +272,7 @@ struct Destinations<'a> {
     slices: Vec<&'a mut [u8]>,
     progress: &'a mut Progress,
     revision: &'a mut u64,
+    boundaries: &'a mut Vec<Boundary>,
 }
 
 impl Destinations<'_> {
@@ -272,6 +280,7 @@ impl Destinations<'_> {
         for (dst, src) in self.slices.iter_mut().zip(sources) {
             dst[..src.len()].copy_from_slice(src);
         }
+        self.boundaries.clear();
         self.publish(progress);
     }
 

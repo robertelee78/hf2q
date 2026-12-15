@@ -13,25 +13,24 @@ pub(super) struct Slot {
     committed: usize,
     anchor: usize,
     current: Option<Cache>,
-    // A second, exact G1 host image, bounded by L2's one-anchor allowance.
-    // E1 may normalize the assistant response (including BPE at its start),
-    // so an append can hit the prompt even if it misses generated rows.
-    prompt: Option<Cache>,
 }
 
-fn matching(cache: &Cache, plan: &Plan, prompt: &[u32]) -> Result<Option<usize>> {
+fn matching(cache: &Cache, plan: &Plan, prompt: &[u32]) -> Result<usize> {
     let rows = cache.progress().target.physical;
-    if cache.plan().fingerprint() != plan.fingerprint() || rows >= prompt.len() {
-        return Ok(None);
+    if cache.plan().fingerprint() != plan.fingerprint() {
+        return Ok(0);
     }
     let positions = cache.positions(Stream::Target)?;
     ensure!(positions.len() == rows, "corrupt Qwen4 prefix length");
-    for (token, &id) in positions.zip(prompt) {
+    // Re-evaluate the last prompt token for logits, even on an exact hit.
+    let mut matched = 0;
+    for (token, &id) in positions.zip(&prompt[..prompt.len() - 1]) {
         if token?.id != id {
-            return Ok(None);
+            break;
         }
+        matched += 1;
     }
-    Ok(Some(rows))
+    Ok(matched)
 }
 
 impl Slot {
@@ -41,7 +40,6 @@ impl Slot {
             committed,
             anchor,
             current: None,
-            prompt: None,
         }
     }
 
@@ -79,14 +77,10 @@ impl Slot {
             "invalid Qwen4 prompt length"
         );
         if let Some(current) = &mut self.current {
-            if let Some(rows) = matching(current, &plan, prompt)? {
+            let prefix = matching(current, &plan, prompt)?;
+            let rows = current.rewind(prefix)?;
+            if rows != 0 {
                 return Ok(rows);
-            }
-            if let Some(saved) = &self.prompt {
-                if let Some(rows) = matching(saved, &plan, prompt)? {
-                    current.migrate_from(saved)?;
-                    return Ok(rows);
-                }
             }
         }
         // Free the previous allocation *before* replacing it. This also
@@ -105,20 +99,25 @@ impl Slot {
         self.current.as_mut().context("Qwen4 slot not active")
     }
 
-    pub(super) fn checkpoint(&mut self) -> Result<()> {
-        let active = self.current.as_ref().context("Qwen4 slot not active")?;
-        if let Some(saved) = self.prompt.as_mut() {
-            saved.migrate_from(active)?;
+    // Keep the preceding complete page as well as the exact replay point.
+    // Both the single-lane and interleaved worker must respect the same cuts.
+    fn page(len: usize) -> usize {
+        len.saturating_sub(2) / Plan::PREFIX_PAGE * Plan::PREFIX_PAGE
+    }
+
+    pub(super) fn prefill_rows(cursor: usize, len: usize) -> usize {
+        let page = Self::page(len);
+        if cursor < page {
+            page - cursor
         } else {
-            self.prompt = Some(
-                active.fork(
-                    self.context,
-                    Backend::Host,
-                    self.committed
-                        .checked_add(self.anchor)
-                        .context("slot peak")?,
-                )?,
-            );
+            (len - cursor - 1).max(1)
+        }
+    }
+
+    pub(super) fn checkpoint(&mut self, cursor: usize, len: usize) -> Result<()> {
+        if cursor != 0 && (cursor == Self::page(len) || cursor + 1 == len) {
+            let limit = self.anchor;
+            self.cache()?.checkpoint(limit)?;
         }
         Ok(())
     }
@@ -128,7 +127,6 @@ impl Slot {
             // A G2 step publishes one window; never reuse an earlier window
             // of a failed request as if the whole turn had succeeded.
             self.current = None;
-            self.prompt = None;
         }
         Ok(())
     }
@@ -160,6 +158,32 @@ mod tests {
     }
 
     #[test]
+    fn exact_replay_and_ancestor_cuts_for_ragged_grants() {
+        for (len, expected) in [
+            (1, vec![]),
+            (2, vec![1]),
+            (129, vec![128]),
+            (130, vec![128, 129]),
+            (249, vec![128, 248]),
+            (1536, vec![1408, 1535]),
+        ] {
+            for grant in [1, 37, 128, 256] {
+                let mut cuts = Vec::new();
+                let mut cursor = 0;
+                while cursor < len {
+                    if cursor > 0 && (cursor == Slot::page(len) || cursor == len - 1) {
+                        cuts.push(cursor);
+                    }
+                    let count = Slot::prefill_rows(cursor, len).min(grant);
+                    assert!(count > 0 && cursor + count <= len);
+                    cursor += count;
+                }
+                assert_eq!(cuts, expected);
+            }
+        }
+    }
+
+    #[test]
     fn append_normalized_edit_namespace_and_abort() -> Result<()> {
         let mut identity = tests::identity();
         identity.native_mtp = None;
@@ -169,7 +193,7 @@ mod tests {
         let mut slot = Slot::new(8, bytes, bytes);
         assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 2])?, 0);
         append(&mut slot, 1)?;
-        slot.checkpoint()?;
+        slot.checkpoint(1, 2)?;
         append(&mut slot, 2)?;
         slot.finish(true)?;
         assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 2, 3])?, 2);
@@ -177,7 +201,7 @@ mod tests {
         slot.finish(false)?;
         assert_eq!(slot.select(Backend::Host, plan, &[1, 4, 3])?, 0);
         append(&mut slot, 1)?;
-        slot.checkpoint()?;
+        slot.checkpoint(1, 2)?;
         slot.finish(true)?;
         identity.conversation[0] ^= 1;
         assert_eq!(
