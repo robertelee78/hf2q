@@ -78,6 +78,23 @@ struct Projections {
 }
 
 pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
+    let projected = [
+        b.linear("attn_q.weight", x)?,
+        b.linear("attn_k.weight", x)?,
+        b.linear("attn_v.weight", x)?,
+        b.linear("indexer.q_proj.weight", x)?,
+        b.linear("indexer.k_proj.weight", x)?,
+    ];
+    let y = gated(b, projected)?;
+    b.linear("attn_output.weight", &y)
+}
+
+// Both the serial one-row and rectangular paths normalize and rotate in
+// the same order, and advance the index and KV ledger exactly once.
+pub(super) fn gated(
+    b: &mut Block<'_>,
+    [q_gate, mut k, v, index_q, index_k]: [Vec<f32>; 5],
+) -> Result<Vec<f32>> {
     let (heads, kv_heads, dim) = match b.h {
         16 => (4, 1, 32),
         2048 if b.dtype == DType::BF16 => (16, 2, 256),
@@ -90,10 +107,7 @@ pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
     let phase = phases(b.tokens, b.dtype, dim / 4);
     let q_norm = floats(b.weight("attn_q_norm.weight")?)?;
     let k_norm = floats(b.weight("attn_k_norm.weight")?)?;
-    let q_gate = b.linear("attn_q.weight", x)?;
     let mut q = Vec::with_capacity(q_gate.len() / 2);
-    let mut k = b.linear("attn_k.weight", x)?;
-    let v = b.linear("attn_v.weight", x)?;
     for (row, rope) in phase.chunks_exact(dim / 2).enumerate() {
         let start = row * heads * 2 * dim;
         for pair in q_gate[start..start + heads * 2 * dim].chunks_exact(2 * dim) {
@@ -111,8 +125,8 @@ pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
         q,
         k,
         v,
-        index_q: b.linear("indexer.q_proj.weight", x)?,
-        index_k: b.linear("indexer.k_proj.weight", x)?,
+        index_q,
+        index_k,
     };
     if b.qsa_probe {
         let gate: Vec<_> = q_gate
@@ -135,5 +149,5 @@ pub(super) fn apply(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
             *value = round(b.dtype, *value * round(b.dtype, sigmoid(gate)));
         }
     }
-    b.linear("attn_output.weight", &y)
+    Ok(y)
 }

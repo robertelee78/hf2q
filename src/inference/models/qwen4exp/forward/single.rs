@@ -288,6 +288,8 @@ pub(super) struct Single {
     low: B,
     attn: Mixer,
     delta: Delta,
+    qsa: [B; 5],
+    gated: B,
     branch: B,
     ffn: Mixer,
     experts: Experts,
@@ -302,6 +304,14 @@ impl Single {
             low: empty(d, BF16, &[1, 256])?,
             attn: Mixer::new(d)?,
             delta: Delta::new(d)?,
+            qsa: [
+                empty(d, BF16, &[1, 8192])?,
+                empty(d, BF16, &[1, 512])?,
+                empty(d, BF16, &[1, 512])?,
+                empty(d, BF16, &[1, 512])?,
+                empty(d, BF16, &[1, 128])?,
+            ],
+            gated: empty(d, BF16, &[1, 4096])?,
             branch: empty(d, BF16, &[1, 2048])?,
             ffn: Mixer::new(d)?,
             experts: Experts::new(d)?,
@@ -367,10 +377,39 @@ impl Single {
                     .encode(b, &mut enc, &self.kernels, &self.attn.mixed, &self.branch)?
             }
             Layer::Qsa => {
+                for (name, dst) in [
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "indexer.q_proj.weight",
+                    "indexer.k_proj.weight",
+                ]
+                .into_iter()
+                .zip(&self.qsa)
+                {
+                    self.kernels.project(
+                        &mut enc,
+                        b.device,
+                        b.weight(name)?,
+                        &self.attn.mixed,
+                        dst,
+                    )?;
+                }
                 enc.commit_and_wait()?;
-                let y = attention::apply(b, &floats(&self.attn.mixed)?)?;
-                put(&mut self.branch, &y)?;
+                let [q, k, v, iq, ik] = &self.qsa;
+                let y = attention::gated(
+                    b,
+                    [floats(q)?, floats(k)?, floats(v)?, floats(iq)?, floats(ik)?],
+                )?;
+                put(&mut self.gated, &y)?;
                 enc = b.device.command_encoder()?;
+                self.kernels.project(
+                    &mut enc,
+                    b.device,
+                    b.weight("attn_output.weight")?,
+                    &self.gated,
+                    &self.branch,
+                )?;
             }
         }
         self.attn.write(b, &mut enc, &self.input, &self.branch)?;
