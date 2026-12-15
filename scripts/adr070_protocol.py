@@ -18,6 +18,7 @@ python3 scripts/adr070_protocol.py --mode smoke --port 8081 > smoke.jsonl
 python3 scripts/adr070_protocol.py --mode ordinary > ordinary.jsonl
 python3 scripts/adr070_protocol.py --requests ordinary.jsonl > replay.jsonl
 python3 scripts/adr070_protocol.py --mode chat --binary "$HF2Q" > chat.jsonl
+export ADR066_RUST_TOOLCHAIN_BIN="$(dirname "$(rustup which cargo)")"
 python3 scripts/adr070_protocol.py --mode omp --binary "$OMP" --root "$WORK/omp" > omp.jsonl
 """
 import argparse
@@ -522,7 +523,7 @@ def consumers(api):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8081)
-    parser.add_argument('--timeout', type=float, default=7200)
+    parser.add_argument('--timeout', type=float, help='seconds (omp: 3600 maximum; other modes default to 7200)')
     parser.add_argument('--mode', choices=('smoke', 'ordinary', 'choice', 'chat', 'omp'), default='ordinary')
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--root', type=Path)
@@ -532,6 +533,10 @@ def main():
     parser.add_argument('--profile', type=Path, help='require operator settings from the server --profile JSON')
     parser.add_argument('--previous', type=Path, help='require a new activation of the same control after HUP')
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 3600 if args.mode == 'omp' else 7200
+    if args.mode == 'omp' and not 0 < args.timeout <= 3600:
+        parser.error('the isolated omp fixture requires --timeout in (0,3600]')
     if args.mode in ('chat', 'omp') and (not args.binary or (args.mode == 'omp' and not args.root)):
         parser.error('supply --binary for actual clients and a new --root for omp')
     api = Recorder(args)

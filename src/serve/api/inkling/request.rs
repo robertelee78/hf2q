@@ -93,7 +93,7 @@ impl Controls {
                 let value = parse_effort(Some(raw)).map_err(|e| invalid("reasoning_effort", e))?;
                 merge(&mut self.effort, value, "reasoning_effort")
             }
-            "enabled" | "enable_thinking" | "hf2q_enable_thinking" => {
+            "enabled" | "thinking" | "enable_thinking" | "hf2q_enable_thinking" => {
                 let value = serde_json::from_str(raw.get()).map_err(|e| invalid(key, e))?;
                 merge(&mut self.enabled, value, key)
             }
@@ -185,7 +185,10 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls), ApiError> {
                     } else {
                         matches!(
                             field.as_str(),
-                            "enable_thinking" | "reasoning_effort" | "thinking_token_budget"
+                            "thinking"
+                                | "enable_thinking"
+                                | "reasoning_effort"
+                                | "thinking_token_budget"
                         )
                     };
                     if !known {
@@ -393,10 +396,30 @@ mod tests {
             r#""reasoning_effort":"low","reasoning":{"effort":0.7}"#,
             r#""reasoning":{"enabled":true,"enabled":false}"#,
             r#""hf2q_enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true}"#,
+            r#""chat_template_kwargs":{"thinking":true,"enable_thinking":false}"#,
+            r#""chat_template_kwargs":{"thinking":"true"}"#,
+            r#""reasoning":{"thinking":true}"#,
             r#""thinking_token_budget":4,"reasoning":{"max_tokens":5}"#,
         ] {
             assert!(controls(fields).is_err());
         }
+    }
+
+    #[test]
+    fn omp_template_switches_preserve_the_requested_level() {
+        let active = controls(
+            r#""chat_template_kwargs":{"thinking":true,"enable_thinking":true},"enable_thinking":true,"reasoning_effort":"low""#,
+        )
+        .unwrap();
+        assert_eq!(
+            active.resolve(&Defaults::default(), false, 4096).unwrap(),
+            (0.2, 512)
+        );
+        let off = controls(r#""chat_template_kwargs":{"thinking":false}"#).unwrap();
+        assert_eq!(
+            off.resolve(&Defaults::default(), false, 4096).unwrap(),
+            (0., 0)
+        );
     }
 
     #[test]
