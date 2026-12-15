@@ -1099,6 +1099,12 @@ is outstanding. This requires an Engram-free first layer. A read error must
 drain submitted work and invalidate the failed append before the saved
 prefix can be restored. Overlap never changes the chunk or replay boundary.
 
+The lossless served target may use a compact Engram projection for one
+token only when every weight round-trips exactly, including signed zeros.
+Keep the original dot-product order. An inexact matrix, replay with a floor
+or a wider batch must retain the original projection. This does not cache
+the Engram rows or change the precision of the checkpoint.
+
 On M5 Ultra, consecutive complete attention windows may share a dispatch
 when the number of keys is constant. Publish the window before any shorter
 suffix. Singleton routing may overlap the independent residual split, but

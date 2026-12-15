@@ -331,13 +331,16 @@ impl Encode<'_, '_> {
             )
             && fp8_input
             && round_output;
-        let decode = match self.weights {
-            GraphWeights::Target(weights) if short => weights.decode_weights(name),
-            _ => None,
-        };
         // Engram follows the quantized source linear even at decode width.
         // The gate consumes BF16, not a scalar block32 approximation.
         let engram = name.ends_with(".engram_kv.weight");
+        // Keep Engram on the vector fold when an exact companion is absent
+        // or more than one row is requested, never the short attention fold.
+        let one_engram = mxfp8 && engram && rows == 1 && self.floor.is_none();
+        let decode = match self.weights {
+            GraphWeights::Target(weights) if short || one_engram => weights.decode_weights(name),
+            _ => None,
+        };
         // Unlike the paired target Q-A/KV projection, the standalone
         // DSpark window projection is too narrow for the striped kernel.
         // Retained verification rows 6..=11 still use the vector fold.

@@ -163,7 +163,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// changes leave Gemma witness operations and selection shaders unchanged.
 /// Re-reviewed 0.29.10 -> 0.29.11: Flash-1017 scheduling and opt-in pool
 /// changes leave Gemma witness operations and selection shaders unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.11";
+/// Re-reviewed 0.29.11 -> 0.29.12: the Flash-1017 Engram projection
+/// leaves Gemma witness operations and selection shaders unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.12";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

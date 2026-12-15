@@ -10,6 +10,7 @@ impl Deepseek4Weights {
     ) -> Result<(), WeightResidencyError> {
         let mut registry = KernelRegistry::new();
         let mut decode_count = 0;
+        let mut candidates = layers * 8;
         for layer in 0..layers {
             let prefix = format!("blk.{layer}");
             for suffix in [
@@ -21,9 +22,12 @@ impl Deepseek4Weights {
                 "engram_kv",
             ] {
                 let name = format!("{prefix}.{suffix}.weight");
+                if suffix == "engram_kv" && self.tensors.contains_key(&name) {
+                    candidates += 1;
+                }
                 if matches!(
                     suffix,
-                    "attn_q_a" | "attn_kv" | "attn_q_b" | "attn_output_b"
+                    "attn_q_a" | "attn_kv" | "attn_q_b" | "attn_output_b" | "engram_kv"
                 ) && self.compact_decode(&mut registry, [name.as_str()])?
                 {
                     decode_count += 1;
@@ -45,7 +49,7 @@ impl Deepseek4Weights {
         }
         tracing::info!(
             decode_count,
-            candidates = layers * 8,
+            candidates,
             "V4.1 exact MXFP8 decode matrices"
         );
         Ok(())
@@ -99,7 +103,7 @@ impl Deepseek4Weights {
             if t.ggml_type != GgmlType::F32
                 || !matches!(
                     t.buffer.shape(),
-                    [32768, 1280] | [5120, 8192 | 2304] | [1280 | 512 | 2304, 5120]
+                    [32768, 1280] | [5120, 8192 | 2304] | [1280 | 512 | 2304, 5120] | [25600, 6144]
                 )
             {
                 return Ok(false);
