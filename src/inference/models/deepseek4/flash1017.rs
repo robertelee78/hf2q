@@ -59,8 +59,8 @@ const SPAN: usize = 256;
 // Three layers cover the host time to encode the rest of a decode tick.
 const DECODE_PREFIX_LAYERS: usize = 3;
 
-/// One prompt or serial decode, one working set. Prompt width changes retire
-/// the previous buckets before allocating the new shape (notably CED replay).
+/// One prompt or serial decode, one working set. A smaller final replay
+/// can reuse exact buckets from the settled text encoder.
 #[derive(Default)]
 pub(crate) struct PromptScratch<'a> {
     pub(crate) scheduled_rows: usize,
@@ -387,7 +387,20 @@ impl Flash1017 {
             taps = Some(MainTaps::for_suffix(self, tokens.len(), rows)?);
         }
         if scratch.rows != tokens.len() {
-            scratch.pool.clear();
+            if step == Step::Replay
+                && remaining == 0
+                && tokens.len() >= 2048
+                && tokens.len() < scratch.rows
+                && self.served.is_some()
+                && images.is_empty()
+                && draft.is_none()
+                && self.glp.is_none()
+                && matches!(self.shape, DeepSeek41Shape::Main)
+            {
+                scratch.pool.carry_over()?;
+            } else {
+                scratch.pool.clear();
+            }
             scratch.rows = tokens.len();
         }
         // Only GPU-written layer temporaries enter this pool. forward_inner
@@ -894,11 +907,14 @@ impl<'a> Encode<'a, '_> {
         trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
         let mut queued = None;
         let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
-            self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, x| {
+            self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, input| {
                 if fuse && text_mask.is_none() {
-                    queued = graph.queue_shared_first(layer, x)?;
+                    queued = graph.queue_shared_first(layer, input)?;
+                    if queued.is_some() {
+                        return Ok(());
+                    }
                 }
-                Ok(())
+                graph.decode_input(input)
             })
         })?;
         let mut expansion = fuse.then_some(hc::Expansion {

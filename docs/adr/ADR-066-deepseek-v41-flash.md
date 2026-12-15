@@ -1099,6 +1099,16 @@ is outstanding. This requires an Engram-free first layer. A read error must
 drain submitted work and invalidate the failed append before the saved
 prefix can be restored. Overlap never changes the chunk or replay boundary.
 
+On M5 Ultra, consecutive complete attention windows may share a dispatch
+when the number of keys is constant. Publish the window before any shorter
+suffix. Singleton routing may overlap the independent residual split, but
+selection still requires every gate score. At an indexed singleton the main
+query projection may run alongside selection. Attention must wait for both.
+
+A shorter final text replay may reuse matching scratch allocations only
+after the previous chunk has drained. Reuse does not change the admitted
+scratch bound or the prompt schedule.
+
 To repeat the automatic-schedule diagnostic on a reserved host, use the frozen
 `served_ledger` session directory (`ROOT`, with `teacher.json` and the
 original capture/control pairs), its independently recorded ledger
