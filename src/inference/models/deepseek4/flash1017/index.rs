@@ -31,6 +31,7 @@ impl Encode<'_, '_> {
         qr: &MlxBuffer,
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
+        deferred: bool,
     ) -> Result<()> {
         let route = self.cfg.layer_plans[layer];
         let LayerPlan::Flash1017 { attention, .. } = route else {
@@ -105,7 +106,7 @@ impl Encode<'_, '_> {
                     ActivationPrecision::Bf16
                 },
             )?;
-            self.select_index_tiles(&q, &keys, &weights, ratio, step)
+            self.select_index_tiles(&q, &keys, &weights, ratio, step, deferred)
         })
     }
 
@@ -116,6 +117,7 @@ impl Encode<'_, '_> {
         weights: &MlxBuffer,
         ratio: u32,
         step: IndexStep<'_>,
+        deferred: bool,
     ) -> Result<()> {
         let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
             anyhow::bail!("missing V4.1 candidate geometry");
@@ -168,7 +170,12 @@ impl Encode<'_, '_> {
                     let scores = tile(&scratch, 0, [1, rows, 2048 * 8])?;
                     self.session
                         .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
-                    dispatch_deepseek41_served_index_gather(
+                    let gather = if deferred {
+                        mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_served_index_gather_open
+                    } else {
+                        dispatch_deepseek41_served_index_gather
+                    };
+                    gather(
                         self.session.encoder_mut(),
                         self.registry,
                         self.device,
@@ -214,7 +221,12 @@ impl Encode<'_, '_> {
                 let mask = tile(mask, 0, [1, 1, 2048])?;
                 self.session
                     .barrier_between(&[&q, keys, &weights], &[&scores, &ids, &mask]);
-                dispatch_deepseek41_joint_publish(
+                let publish = if deferred {
+                    mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_joint_publish_open
+                } else {
+                    dispatch_deepseek41_joint_publish
+                };
+                publish(
                     self.session.encoder_mut(),
                     self.registry,
                     self.device,

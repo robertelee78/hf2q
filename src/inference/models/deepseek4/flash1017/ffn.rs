@@ -16,6 +16,7 @@ use mlx_native::ops::deepseek41_served_route::{
     dispatch_deepseek41_served_route, dispatch_deepseek41_served_swiglu,
     dispatch_deepseek41_served_route_with_safe_ids,
     dispatch_deepseek41_served_swiglu_raw,
+    dispatch_served_hc_decode_route,
 };
 mod served;
 
@@ -47,7 +48,7 @@ impl Encode<'_, '_> {
     pub(super) fn queue_shared_first(
         &mut self,
         layer: usize,
-        x: &MlxBuffer,
+        input: &hc::DecodeInput<'_>,
     ) -> Result<Option<QueuedFfn>> {
         let GraphWeights::Target(weights) = self.weights else {
             return Ok(None);
@@ -60,34 +61,91 @@ impl Encode<'_, '_> {
         {
             return Ok(None);
         }
-        let logits = self.short_gate(x, &format!("{prefix}.ffn_gate_inp.weight"))?;
-        let packed = self.bf16(x)?;
-        let bias = self
-            .weights
-            .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
+        let gate_name = format!("{prefix}.ffn_gate_inp.weight");
+        let gate = self.weights.raw_matrix_ref(&gate_name)?;
         let k = self.shape.top_k();
         let Routes {
             indices,
             safe_ids,
             weights,
         } = Routes::allocate(self.device, 1, k)?;
-        self.session.barrier_between(
-            &[&logits, bias],
-            &[&indices, &weights, &safe_ids, self.invalid],
-        );
-        dispatch_deepseek41_served_route_with_safe_ids(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            &logits,
-            bias,
-            &indices,
-            &weights,
-            &safe_ids,
-            self.invalid,
-            self.shape,
-            1,
-        )?;
+        let bias = self
+            .weights
+            .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
+        let packed = if gate.buffer.dtype() == DType::BF16 {
+            let logits = alloc(
+                self.device,
+                DType::F32,
+                vec![1, self.shape.experts()],
+                "served router",
+            )?;
+            let packed = alloc(
+                self.device,
+                DType::BF16,
+                input.output.shape().to_vec(),
+                "packed FFN input",
+            )?;
+            let counter = alloc(self.device, DType::U32, vec![1], "router arrivals")?;
+            // Expansion produced the residual. Fence the entire preceding group here;
+            // native fences normalization and the counter reset before routing. Only
+            // the gate is outstanding for the following independent HC split.
+            self.session.barrier();
+            self.session.barrier_between(
+                &[input.output, gate.buffer, bias, &counter],
+                &[
+                    &logits,
+                    &indices,
+                    &weights,
+                    &safe_ids,
+                    self.invalid,
+                    &counter,
+                ],
+            );
+            dispatch_served_hc_decode_route(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input.residual,
+                input.weight,
+                input.previous,
+                input.norm,
+                gate.buffer,
+                bias,
+                input.mixes,
+                input.output,
+                &packed,
+                &logits,
+                &indices,
+                &weights,
+                &safe_ids,
+                self.invalid,
+                &counter,
+                self.cfg.rms_norm_eps,
+            )?;
+            packed
+        } else {
+            self.decode_input(input)?;
+            let logits = self.short_gate(input.output, &gate_name)?;
+            let packed = self.bf16(input.output)?;
+            self.session.barrier_between(
+                &[&logits, bias],
+                &[&indices, &weights, &safe_ids, self.invalid],
+            );
+            dispatch_deepseek41_served_route_with_safe_ids(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &logits,
+                bias,
+                &indices,
+                &weights,
+                &safe_ids,
+                self.invalid,
+                self.shape,
+                1,
+            )?;
+            packed
+        };
         let routes = Routes {
             indices,
             safe_ids,

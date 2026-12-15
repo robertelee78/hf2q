@@ -100,9 +100,12 @@ impl<'a> Encode<'a, '_> {
                     pass,
                     &buffers,
                     true,
-                    row(&qr, i)?,
-                    query,
-                    window,
+                    attention::QueryWindow {
+                        qr: row(&qr, i)?,
+                        q: query,
+                        window,
+                        pending: None,
+                    },
                     &output,
                 )
             })?;

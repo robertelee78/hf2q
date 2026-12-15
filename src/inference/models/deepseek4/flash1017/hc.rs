@@ -18,6 +18,16 @@ use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
 
 const MIX_WIDTH: usize = (2 + LANES) * LANES;
 
+pub(super) struct DecodeInput<'a> {
+    pub(super) residual: &'a MlxBuffer,
+    pub(super) weight: &'a MlxBuffer,
+    pub(super) previous: &'a MlxBuffer,
+    pub(super) norm: &'a MlxBuffer,
+    pub(super) mixes: &'a MlxBuffer,
+    pub(super) output: &'a MlxBuffer,
+    pub(super) ffn: bool,
+}
+
 impl Encode<'_, '_> {
     pub(super) fn collapse(
         &mut self,
@@ -59,7 +69,28 @@ impl Encode<'_, '_> {
         previous: &MlxBuffer,
         next: &MlxBuffer,
     ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
-        self.hc_pre_with(layer, sub, residual, previous, next, |_, _| Ok(()))
+        self.hc_pre_with(layer, sub, residual, previous, next, Self::decode_input)
+    }
+
+    pub(super) fn decode_input(&mut self, input: &DecodeInput<'_>) -> Result<()> {
+        self.session.barrier_between(
+            &[input.residual, input.weight, input.previous, input.norm],
+            &[input.mixes, input.output],
+        );
+        dispatch_served_hc_decode_input(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            input.residual,
+            input.weight,
+            input.previous,
+            input.norm,
+            input.mixes,
+            input.output,
+            self.cfg.rms_norm_eps,
+            input.ffn,
+        )?;
+        Ok(())
     }
 
     pub(super) fn hc_pre_with(
@@ -69,7 +100,7 @@ impl Encode<'_, '_> {
         residual: &MlxBuffer,
         previous: &MlxBuffer,
         next: &MlxBuffer,
-        before_split: impl FnOnce(&mut Self, &MlxBuffer) -> Result<()>,
+        prepare: impl FnOnce(&mut Self, &DecodeInput<'_>) -> Result<()>,
     ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
         let hidden = self.shape.hidden_dim();
         ensure!(
@@ -99,21 +130,15 @@ impl Encode<'_, '_> {
                 // of all 24 coefficients being projected for the next one.
                 let norm = self.weights.f32_state(&norm_name)?;
                 let output = alloc(self.device, DType::F32, vec![self.rows, hidden], &norm_name)?;
-                self.session
-                    .barrier_between(&[residual, weight, previous, norm], &[&mixes, &output]);
-                dispatch_served_hc_decode_input(
-                    self.session.encoder_mut(),
-                    self.registry,
-                    self.device,
+                prepare(self, &DecodeInput {
                     residual,
                     weight,
                     previous,
                     norm,
-                    &mixes,
-                    &output,
-                    self.cfg.rms_norm_eps,
-                    sub == "ffn",
-                )?;
+                    mixes: &mixes,
+                    output: &output,
+                    ffn: sub == "ffn",
+                })?;
                 decoded = Some(output);
             } else {
                 self.session.barrier_between(&[residual, weight], &[&mixes]);
@@ -140,11 +165,6 @@ impl Encode<'_, '_> {
                 self.cfg.rms_norm_eps,
             )?
         };
-        // The norm is independent of the next mix. Queue its consumers here,
-        // but always encode the split before the arena publishes `next`.
-        if let Some(x) = &decoded {
-            before_split(self, x)?;
-        }
         let scale = self.weights.f32_state(&format!("{prefix}_scale.weight"))?;
         let base = self.weights.f32_state(&format!("{prefix}_base.weight"))?;
         let post = alloc(self.device, DType::F32, vec![self.rows, LANES], "HC post")?;

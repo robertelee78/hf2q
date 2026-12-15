@@ -1,6 +1,6 @@
 use super::*;
 
-impl Encode<'_, '_> {
+impl<'a> Encode<'a, '_> {
     // Only the packed one-row target has this combination of Q-A and KV
     // norm orders. Keep raw projection and window taps on the traced path.
     pub(super) fn singleton_heads(
@@ -8,7 +8,8 @@ impl Encode<'_, '_> {
         layer: usize,
         x: &MlxBuffer,
         phases: &MlxBuffer,
-    ) -> Result<Option<(MlxBuffer, MlxBuffer, MlxBuffer)>> {
+    ) -> Result<Option<QueryWindow<'a>>> {
+        use crate::inference::models::deepseek4::layer_plan::{LayerPlan, Source};
         use mlx_native::ops::deepseek41_served_linear::query;
         if self.rows != 1
             || self.served.is_none()
@@ -47,7 +48,16 @@ impl Encode<'_, '_> {
             &[x, qa_norm, kv_norm, phases, self.invalid],
             &[&raw, &qr, &q, &window, self.invalid],
         );
-        query::dispatch(
+        // Only overlap the register selectors in the measured joint
+        // publication range. Packed lanes already computed their queries.
+        let deferred = (40_961..=73_728).contains(&(self.start + 1))
+            && self.device.name() == "Apple M5 Ultra"
+            && !self.session.encoder_mut().is_capturing()
+            && matches!(
+                self.cfg.layer_plans[layer],
+                LayerPlan::Flash1017 { attention: Some(plan), .. } if plan.index == Source::Produce
+            );
+        query::dispatch_ordered(
             self.session.encoder_mut(),
             self.registry,
             self.device,
@@ -66,7 +76,13 @@ impl Encode<'_, '_> {
             &q,
             &window,
             self.invalid,
+            deferred,
         )?;
-        Ok(Some((qr, q, window)))
+        Ok(Some(QueryWindow {
+            qr,
+            q,
+            window,
+            pending: deferred.then_some(qb),
+        }))
     }
 }

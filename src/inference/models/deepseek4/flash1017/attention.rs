@@ -14,8 +14,16 @@ use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_TOP_K as TOP_K;
 use mlx_native::ops::deepseek41_prefill::{dispatch_deepseek41_prefill, DeepSeek41PrefillRoute};
 use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_grouped_bf16;
 use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_dense_bf16;
+use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use mlx_native::ops::transpose::permute_021_f32;
+
+pub(super) struct QueryWindow<'a> {
+    pub(super) qr: MlxBuffer,
+    pub(super) q: MlxBuffer,
+    pub(super) window: MlxBuffer,
+    pub(super) pending: Option<&'a DeepSeek41DecodeWeights>,
+}
 
 pub(super) const HEADS: usize = 64;
 pub(super) const DIM: usize = 512;
@@ -142,9 +150,17 @@ impl<'a> Encode<'a, '_> {
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let phases = self.attention_phases(layer);
-        let (qr, q, window) = match self.singleton_heads(layer, x, phases)? {
+        let heads = match self.singleton_heads(layer, x, phases)? {
             Some(heads) => heads,
-            None => self.query_window(layer, x, phases)?,
+            None => {
+                let (qr, q, window) = self.query_window(layer, x, phases)?;
+                QueryWindow {
+                    qr,
+                    q,
+                    window,
+                    pending: None,
+                }
+            }
         };
         let output = alloc(
             self.device,
@@ -157,10 +173,10 @@ impl<'a> Encode<'a, '_> {
             } else {
                 DType::F32
             },
-            q.shape().to_vec(),
+            heads.q.shape().to_vec(),
             "V4.1 attention output",
         )?;
-        self.attention_heads(layer, x, arena, buffers, flash, qr, q, window, &output)?;
+        self.attention_heads(layer, x, arena, buffers, flash, heads, &output)?;
         self.attention_output(layer, &output, phases, expansion)
     }
 
@@ -172,11 +188,15 @@ impl<'a> Encode<'a, '_> {
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
         flash: bool,
-        qr: MlxBuffer,
-        q: MlxBuffer,
-        window: MlxBuffer,
+        heads: QueryWindow<'_>,
         output: &MlxBuffer,
     ) -> Result<()> {
+        let QueryWindow {
+            qr,
+            q,
+            window,
+            pending,
+        } = heads;
         let ratio = self.cfg.layer_plans[layer].ratio();
         let compressed = ratio != 0;
         let phases = self.attention_phases(layer);
@@ -199,7 +219,20 @@ impl<'a> Encode<'a, '_> {
                 false,
             )?;
         }
-        self.shared_attention(layer, x, &qr, arena, buffers)?;
+        self.shared_attention(layer, x, &qr, arena, buffers, pending.is_some())?;
+        if let Some(qb) = pending {
+            // Selection reads the index query, not the main heads. The
+            // projection's final barrier publishes both before attention.
+            mlx_native::ops::deepseek41_served_linear::query::project_after_index(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &qr,
+                phases,
+                qb,
+                &q,
+            )?;
+        }
         let top_k = if compressed {
             arena.top_k(layer)?
         } else {
@@ -293,11 +326,25 @@ impl<'a> Encode<'a, '_> {
                 policy,
             )?;
         } else {
-            // The served profile partitions attention, not the preceding
-            // weighted projections. Each span sees its own logical K and
-            // the window left by the span immediately before it.
-            for offset in (0..self.rows).step_by(SPAN) {
-                let n = (self.rows - offset).min(SPAN);
+            // A full span can share a launch only when its logical K cannot
+            // change. Rows after the first window read only incoming values.
+            // Publish the ring before any tail, which keeps its original grid.
+            let merge = self.rows >= 2 * SPAN
+                && ratio != 0
+                && self.floor.is_none()
+                && matches!(self.shape, DeepSeek41Shape::Main)
+                && self.device.name() == "Apple M5 Ultra";
+            let mut offset = 0;
+            while offset < self.rows {
+                let left = self.rows - offset;
+                let n = if merge
+                    && left >= 2 * SPAN
+                    && (self.start + offset + SPAN) / ratio as usize >= TOP_K
+                {
+                    left / SPAN * SPAN
+                } else {
+                    left.min(SPAN)
+                };
                 let start = self.start + offset;
                 let p = DeepSeek41AttentionParams {
                     start_pos: start as u32,
@@ -352,6 +399,7 @@ impl<'a> Encode<'a, '_> {
                     route,
                 )?;
                 self.commit_window(&incoming, &out, slab, &p, n)?;
+                offset += n;
             }
         }
         #[cfg(test)]
