@@ -123,6 +123,127 @@ fn wait_at_boundary(hook: &ReadHook, readers: usize) {
 }
 
 #[test]
+fn singleton_reuses_only_successful_reads_and_retires_before_prefill() {
+    let fixture = bf16_fixture();
+    let mut reader = reader(&fixture, 3, 8);
+    let hook = install_hook(&mut reader);
+    let budget = reader.staging_allocation();
+    let ids = |r: &EngramReader| r.lanes.iter().filter_map(Lane::id).collect::<Vec<_>>();
+    let first = &[0, 1, 2, 3, 4];
+    let second = &[4, 3, 1, 3, 2, 0];
+    for panic in [false, true] {
+        let rows = reader.prefetch_flash1017(first, 1).unwrap().wait().unwrap();
+        assert_eq!(bits(rows), expected_selection(&fixture, first));
+        let parked = ids(&reader);
+        assert_eq!(parked.len(), 3);
+        let rows = reader
+            .prefetch_flash1017(second, 1)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(bits(rows), expected_selection(&fixture, second));
+        assert_eq!(ids(&reader), parked);
+        assert_eq!(Arc::strong_count(&reader.cancellation), 1);
+        {
+            let mut state = lock(&hook.state);
+            state.fail_next = !panic;
+            state.panic_next = panic;
+        }
+        let err = reader
+            .prefetch_flash1017(first, 1)
+            .unwrap()
+            .wait()
+            .unwrap_err();
+        if panic {
+            assert!(matches!(err, EngramReadError::WorkerPanicked));
+        } else {
+            assert!(matches!(err, EngramReadError::Native(MlxError::IoError(_))));
+        }
+        assert!(ids(&reader).is_empty());
+        assert_eq!(Arc::strong_count(&reader.cancellation), 1);
+        assert!(reader.prepared_rows(first).is_none());
+    }
+    reader.prefetch_flash1017(first, 1).unwrap().wait().unwrap();
+    let rows = reader
+        .prefetch_flash1017(second, 2)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(bits(rows), expected_selection(&fixture, second));
+    assert!(ids(&reader).is_empty());
+    assert_eq!(reader.staging_allocation(), budget);
+}
+
+#[test]
+fn gated_singleton_readers_exit_on_cancel_drop_or_forgotten_guard() {
+    let fixture = bf16_fixture();
+    let rows = &[4, 0, 2, 1];
+    for action in ["cancel", "drop", "reuse", "destroy"] {
+        let mut reader = reader(&fixture, 2, 8);
+        let hook = install_hook(&mut reader);
+        let cancel = Arc::downgrade(&reader.cancellation);
+        reader.prefetch_flash1017(rows, 1).unwrap().wait().unwrap();
+        {
+            let mut state = lock(&hook.state);
+            state.gate = true;
+            state.entered = 0;
+            state.offsets.clear();
+        }
+        let pending = reader.prefetch_flash1017(rows, 1).unwrap();
+        wait_at_boundary(&hook, 2);
+        match action {
+            "cancel" => pending.cancel().unwrap(),
+            "drop" => drop(pending),
+            "reuse" => {
+                std::mem::forget(pending);
+                assert!(reader.gather(&[]).unwrap().is_empty());
+            }
+            _ => {
+                std::mem::forget(pending);
+                drop(reader);
+                assert!(cancel.upgrade().is_none());
+                continue;
+            }
+        }
+        assert!(reader.lanes.iter().all(|lane| lane.id().is_none()));
+        assert!(lock(&hook.state).offsets.is_empty());
+        assert!(reader.prepared_rows(rows).is_none());
+        assert_eq!(Arc::strong_count(&reader.cancellation), 1);
+        lock(&hook.state).gate = false;
+        let out = reader.prefetch_flash1017(rows, 1).unwrap().wait().unwrap();
+        assert_eq!(bits(out), expected_selection(&fixture, rows));
+    }
+}
+
+#[test]
+fn singleton_partial_spawn_failure_cancels_the_gated_lane() {
+    let fixture = bf16_fixture();
+    let mut reader = reader(&fixture, 2, 8);
+    let hook = install_hook(&mut reader);
+    let rows = &[4, 0, 2, 1];
+    {
+        let mut state = lock(&hook.state);
+        state.gate = true;
+        state.spawns_left = Some(1);
+    }
+    assert!(matches!(
+        reader.prefetch_flash1017(rows, 1),
+        Err(EngramReadError::Io(_))
+    ));
+    assert!(reader.lanes.iter().all(|lane| lane.id().is_none()));
+    assert_eq!(Arc::strong_count(&reader.cancellation), 1);
+    assert!(reader.prepared_rows(rows).is_none());
+    {
+        let mut state = lock(&hook.state);
+        assert_eq!(state.entered, 1);
+        assert!(state.offsets.is_empty());
+        state.gate = false;
+    }
+    let recovered = reader.prefetch_flash1017(rows, 1).unwrap().wait().unwrap();
+    assert_eq!(bits(recovered), expected_selection(&fixture, rows));
+}
+
+#[test]
 fn selection_order_duplicates_and_unique_sorted_physical_reads() {
     let fixture = bf16_fixture();
     let mut reader = reader(&fixture, 2, 12);

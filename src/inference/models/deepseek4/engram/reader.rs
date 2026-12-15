@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+mod singleton;
+use singleton::Lane;
 pub const ENGRAM_TABLE_NAME: &str = "per_layer_token_embd.weight";
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 const MAX_WORKERS: usize = 32;
@@ -192,9 +194,9 @@ fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<()> {
 }
 
 /// Owns only a retained FD and capacity-bounded staging, never a table mapping,
-/// cache, pathname, or device object. Each batch starts at most `workers`
-/// dedicated threads, using disjoint sorted contiguous unique-row partitions.
-/// Every completion path joins all of those threads before exposing the reader.
+/// cache, pathname, or device object. Partitions are disjoint, sorted and
+/// bounded by `workers`. Flash singleton lanes may park between successful
+/// reads. A failed or cancelled job joins all readers before returning.
 pub struct EngramReader {
     file: Arc<File>,
     decoder: GgufRowDecoder,
@@ -205,6 +207,8 @@ pub struct EngramReader {
     output: Box<[bf16]>,
     workers: Box<[Arc<Mutex<WorkerStaging>>]>,
     handles: Box<[Option<JoinHandle<Result<()>>>]>,
+    lanes: Box<[Lane]>,
+    pending: bool,
     cancellation: Arc<Cancellation>,
     selected_rows: usize,
 }
@@ -261,6 +265,7 @@ impl EngramReader {
                     config.workers,
                     size_of::<Arc<Mutex<WorkerStaging>>>()
                         + size_of::<Option<JoinHandle<Result<()>>>>()
+                        + Lane::BYTES
                         + size_of::<Mutex<WorkerStaging>>()
                         - size_of::<GgufRowWorkspace>(),
                 )?)
@@ -333,6 +338,8 @@ impl EngramReader {
                 .map(|_| None)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            lanes: (0..config.workers).map(|_| Lane::default()).collect(),
+            pending: false,
             cancellation: Arc::new(Cancellation {
                 cancelled: AtomicBool::new(false),
                 #[cfg(test)]
@@ -384,7 +391,7 @@ impl EngramReader {
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
-        self.prefetch_groups::<1>(rows)
+        self.prefetch_groups::<1, false>(rows)
     }
 
     pub(in crate::inference::models::deepseek4) fn prefetch_flash1017(
@@ -395,17 +402,26 @@ impl EngramReader {
         // Multi-token work still uses at most four threads. Both paths
         // share fixed partitions, staging capacity and cancellation.
         if tokens == 1 {
-            self.prefetch(rows)
+            self.prefetch_groups::<1, true>(rows)
         } else {
-            self.prefetch_groups::<4>(rows)
+            self.prefetch_groups::<4, false>(rows)
         }
     }
 
-    fn prefetch_groups<const GROUP: usize>(&mut self, rows: &[u64]) -> Result<EngramPrefetch<'_>> {
+    fn prefetch_groups<const GROUP: usize, const SINGLETON: bool>(
+        &mut self,
+        rows: &[u64],
+    ) -> Result<EngramPrefetch<'_>> {
         // Handles can remain only if a caller deliberately forgot its guard.
         // Reclaim those before touching any staging or starting another job.
         self.selected_rows = 0;
-        self.cancel_jobs()?;
+        if self.pending {
+            self.cancel_jobs()?;
+        }
+        // Never charge two reader stacks to one admitted partition.
+        if !SINGLETON {
+            self.shutdown_lanes();
+        }
         if rows.len() > self.config.max_selected_rows {
             return Err(EngramReadError::Capacity {
                 selected: rows.len(),
@@ -452,9 +468,23 @@ impl EngramReader {
         self.cancellation
             .completed_reads
             .store(0, Ordering::Release);
+        self.pending = true;
         for (worker_index, group) in self.workers.chunks(GROUP).enumerate() {
             if lock(&group[0]).row_count == 0 {
                 break;
+            }
+            if SINGLETON {
+                if let Err(err) = self.lanes[worker_index].start(
+                    &group[0],
+                    &self.file,
+                    self.decoder,
+                    self.source_range.clone(),
+                    &self.cancellation,
+                ) {
+                    let _ = self.cancel_jobs();
+                    return Err(err);
+                }
+                continue;
             }
             let partitions = std::array::from_fn::<_, GROUP, _>(|i| group.get(i).cloned());
             let file = Arc::clone(&self.file);
@@ -485,19 +515,22 @@ impl EngramReader {
         })
     }
 
+    fn shutdown_lanes(&mut self) {
+        for lane in &mut self.lanes {
+            lane.shutdown();
+        }
+    }
+
     fn join_jobs(&mut self, cancel: bool) -> Result<()> {
         if cancel {
             self.cancellation.cancel();
         }
         let mut failure = None;
         let mut cancelled = false;
-        for slot in self.handles.iter_mut() {
-            let Some(handle) = slot.take() else {
-                continue;
-            };
-            let result = match handle.join() {
-                Ok(result) => result,
-                Err(_) => Err(EngramReadError::WorkerPanicked),
+        for (slot, lane) in self.handles.iter_mut().zip(&self.lanes) {
+            let result = match slot.take() {
+                Some(handle) => handle.join().unwrap_or(Err(EngramReadError::WorkerPanicked)),
+                None => lane.settle(),
             };
             match result {
                 Ok(()) => {}
@@ -509,6 +542,10 @@ impl EngramReader {
                     }
                 }
             }
+        }
+        self.pending = false;
+        if cancel || failure.is_some() || cancelled {
+            self.shutdown_lanes();
         }
         if let Some(error) = failure {
             Err(error)
@@ -573,7 +610,8 @@ impl<'a> EngramPrefetch<'a> {
             reader
                 .handles
                 .iter()
-                .all(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished)),
+                .all(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished))
+                && reader.lanes.iter().all(Lane::finished),
         )
     }
 
@@ -667,6 +705,7 @@ struct ReadHook {
 #[derive(Default)]
 struct ReadHookState {
     gate: bool,
+    spawns_left: Option<usize>,
     entered: usize,
     offsets: Vec<u64>,
     fail_next: bool,
@@ -675,6 +714,24 @@ struct ReadHookState {
 
 #[cfg(test)]
 impl ReadHook {
+    fn before_spawn(&self) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        match state.spawns_left {
+            Some(0) => {
+                state.spawns_left = None;
+                while state.entered == 0 {
+                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                Err(io::Error::other("injected singleton reader spawn failure"))
+            }
+            Some(n) => {
+                state.spawns_left = Some(n - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     fn boundary(&self, offset: u64, cancellation: &Cancellation) -> io::Result<()> {
         let mut state = lock(&self.state);
         state.entered += 1;
