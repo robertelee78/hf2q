@@ -32,6 +32,8 @@ pub(crate) const FOLD: u16 = 512;
 pub(crate) const DIRECT: u16 = 1024;
 pub(crate) const EXCHANGE: u16 = 2048;
 pub(crate) const PIPE: u16 = 4096;
+pub(crate) const STREAM: u16 = 8192;
+pub(crate) const WIDE_QSA: u16 = 16384;
 
 // Diagnostic binary only. One deck entry for each whole request; never
 // switch while a slot, pending command or recovery branch is active.
@@ -42,17 +44,24 @@ pub(crate) const OUTPUT: u16 = 8;
 pub(crate) const PREFIX: u16 = 16;
 pub(crate) const ROWS: u16 = 32;
 thread_local! {
-    static ACTIVE:std::cell::Cell<u16>=const{std::cell::Cell::new(0xffff)};
-    static SEEN:std::cell::Cell<u16>=const{std::cell::Cell::new(0)};
+    static ACTIVE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};
+    static SEEN:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
 }
 #[inline]
 pub(crate) fn enabled(bit: u16) -> bool {
+    let bit = u32::from(bit);
     SEEN.set(SEEN.get() | bit);
     ACTIVE.get() & bit != 0
 }
+pub(super) fn tiles() -> (bool, bool) {
+    const DOWN: u32 = 1 << 15;
+    const READ: u32 = 1 << 16;
+    SEEN.set(SEEN.get() | DOWN | READ);
+    (ACTIVE.get() & DOWN != 0, ACTIVE.get() & READ != 0)
+}
 pub(crate) struct Choice {
     index: usize,
-    mask: u16,
+    mask: u32,
     job: String,
     dir: PathBuf,
 }
@@ -63,24 +72,27 @@ impl Choice {
         let dir = PathBuf::from(std::env::var_os("Q4_ARM_LOG")?);
         let index = AT.fetch_add(1, Ordering::Relaxed);
         let deck = std::env::var("Q4_ARM_DECK").unwrap();
-        let mask = u16::from_str_radix(&deck[4 * index..4 * index + 4], 16).unwrap();
+        let choice = u32::from_str_radix(&deck[5 * index..5 * index + 5], 16).unwrap();
+        let mask = choice as u16;
         assert!(mask & EXCHANGE == 0 || mask & OUTPUT != 0);
+        assert!(mask & STREAM == 0 || mask & (ROWS | SHARED) == (ROWS | SHARED));
+        assert!(mask & WIDE_QSA == 0 || mask & STREAM != 0);
         assert!(mask & PIPE == 0 || mask & FOLD != 0);
         assert!(mask & FOLD == 0 || mask & HEADS != 0);
         assert!(mask & HEADS == 0 || mask & GATE != 0);
-        ACTIVE.set(mask);
+        ACTIVE.set(choice);
         SEEN.set(0);
         Some(Self {
             index,
-            mask,
+            mask: choice,
             job: hex::encode(Sha256::digest(id.as_bytes())),
             dir,
         })
     }
     pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
         let path = self.dir.join(format!("{:04}.json", self.index));
-        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&32767,"trace":traced,"seen":SEEN.get(),"ok":ok});
-        ACTIVE.set(0xffff);
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&0x1ffff,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        ACTIVE.set(u32::MAX);
         serde_json::to_writer(
             OpenOptions::new()
                 .write(true)
@@ -187,7 +199,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn begin(id: &str) -> Option<Self> {
-        if ACTIVE.get() & 32768 == 0 {
+        if ACTIVE.get() & (1 << 17) == 0 {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("HF2Q_QWEN4_MEASURE")?);

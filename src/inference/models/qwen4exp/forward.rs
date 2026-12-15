@@ -348,6 +348,11 @@ impl Graph<'_> {
         let mut normalized = None;
         let chain =
             observer.is_none() && h == 2048 && self.dtype == DType::BF16 && tokens.len() == 1;
+        let stream = observer.is_none()
+            && h == 2048
+            && self.dtype == DType::BF16
+            && tokens.len() > 1
+            && measure::enabled(measure::STREAM);
         let mut destinations = self.dense.recurrent.borrow_mut();
         let mut staged = single::Staged::new(&mut destinations);
         let mut decoder = |layer: usize,
@@ -373,6 +378,15 @@ impl Graph<'_> {
                 qsa_probe: false,
             };
             if end > layer + 1 {
+                if stream {
+                    return single::wide::layers(
+                        &mut b,
+                        &self.banks[layer..end],
+                        &plan[layer..end],
+                        x,
+                        cancel,
+                    );
+                }
                 return single::chain(
                     &mut b,
                     &self.banks[layer..end],
@@ -402,7 +416,9 @@ impl Graph<'_> {
             // A QSA block is only eligible past the first stage if all
             // projection consumers stay on device. Histories are per-layer,
             // and the slot is immutable until ordered confirmation succeeds.
-            if chain && layer > PLE_LAYER {
+            if stream && layer > PLE_LAYER {
+                end = self.descriptor.block;
+            } else if chain && layer > PLE_LAYER {
                 let resident = measure::enabled(measure::FOLD);
                 while end < self.descriptor.block
                     && (resident || matches!(plan[end], Layer::DeltaNet))

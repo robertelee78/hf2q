@@ -1,0 +1,233 @@
+//! G2 prefill after PLE. Keep both four-stream residuals and each branch in
+//! BF16 across layers; only the authoritative router and cache publication
+//! need completed Metal work. No speculative reads from a later position.
+use super::*;
+
+pub(super) struct Stream {
+    hidden: B,
+    residual: B,
+    normalized: B,
+    low: B,
+    inject: B,
+    attention: Option<Attention>,
+}
+
+struct Attention {
+    planes: [B; 5],
+    gated: B,
+}
+
+impl Attention {
+    fn new(d: &MlxDevice, t: usize) -> Result<Self> {
+        let row = |n| empty(d, BF16, &[t, n]);
+        Ok(Self {
+            planes: [row(8192)?, row(512)?, row(512)?, row(512)?, row(128)?],
+            gated: row(4096)?,
+        })
+    }
+
+    fn encode(
+        &self,
+        b: &mut Block<'_>,
+        s: &Prefill,
+        k: &Kernels,
+        table: &B,
+        enc: &mut CommandEncoder,
+    ) -> Result<attention::Pending> {
+        let d = b.device;
+        for (key, dst) in [
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "indexer.q_proj.weight",
+            "indexer.k_proj.weight",
+        ]
+        .into_iter()
+        .zip(&self.planes)
+        {
+            k.project(enc, d, b.weight(key)?, &s.input, dst)?;
+        }
+        let pending = attention::heads(b, &self.planes, enc)?;
+        k.attention_gate(enc, d, &pending.output, &self.planes[0], table, &self.gated)?;
+        k.project(
+            enc,
+            d,
+            b.weight("attn_output.weight")?,
+            &self.gated,
+            &s.output,
+        )?;
+        Ok(pending)
+    }
+}
+
+impl Stream {
+    fn new(d: &MlxDevice, t: usize) -> Result<Self> {
+        let row = |n| empty(d, BF16, &[t, n]);
+        Ok(Self {
+            hidden: row(8192)?,
+            residual: row(8192)?,
+            normalized: row(8192)?,
+            low: row(256)?,
+            inject: row(4)?,
+            attention: None,
+        })
+    }
+
+    fn read(
+        &self,
+        b: &mut Block<'_>,
+        s: &Prefill,
+        enc: &mut CommandEncoder,
+        ffn: bool,
+    ) -> Result<()> {
+        let (input, norm, down, up, inj) = if ffn {
+            (
+                &self.residual,
+                "hc_ffn_norm.weight",
+                "hc_ffn_down.weight",
+                "hc_ffn_up.weight",
+                "hc_ffn_inject.weight",
+            )
+        } else {
+            (
+                &self.hidden,
+                "hc_attn_norm.weight",
+                "hc_attn_down.weight",
+                "hc_attn_up.weight",
+                "hc_attn_inject.weight",
+            )
+        };
+        let w = b.weights;
+        let (down_tile, read_tile) = measure::tiles();
+        gd::dispatch_residual_read_rows(
+            enc,
+            b.registry,
+            b.device,
+            gd::Rows::full(b.history.tokens.len() as u32),
+            gd::ResidualRead {
+                input,
+                norm: w.get(norm)?,
+                down: w.get(down)?,
+                up: w.get(up)?,
+                injection: Some((w.get(inj)?, &self.inject)),
+                normalized: &self.normalized,
+                low: &self.low,
+                mixed: &s.input,
+            },
+            down_tile,
+            read_tile,
+        )?;
+        enc.memory_barrier();
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        b: &mut Block<'_>,
+        s: &Prefill,
+        enc: &mut CommandEncoder,
+        ffn: bool,
+    ) -> Result<()> {
+        let (input, out) = if ffn {
+            (&self.residual, &self.hidden)
+        } else {
+            (&self.hidden, &self.residual)
+        };
+        enc.memory_barrier();
+        gd::dispatch_residual_write(
+            enc,
+            b.registry,
+            b.device,
+            gd::Rows::full(b.history.tokens.len() as u32),
+            input,
+            &self.inject,
+            &s.output,
+            out,
+        )?;
+        Ok(())
+    }
+}
+
+pub(in super::super) fn layers<'g>(
+    b: &mut Block<'g>,
+    banks: &'g [Bank],
+    kinds: &[Layer],
+    mut hidden: Vec<f32>,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>> {
+    let start = b.layer;
+    let d = b.device;
+    let t = b.tokens.len();
+    let state = &mut workspace(b, 1)?[0];
+    state.prepare_rows(d, t)?;
+    let s = state.prefill.as_mut().unwrap();
+    let k = &state.kernels;
+    let mut stream = match s.stream.take() {
+        Some(stream) => stream,
+        None => Stream::new(d, t)?,
+    };
+    put(&mut stream.hidden, &hidden)?;
+    for (i, (bank, &kind)) in banks.iter().zip(kinds).enumerate() {
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
+        b.layer = start + i;
+        b.weights = Weights(bank);
+        measure::mark(
+            match kind {
+                Layer::DeltaNet => "stream_delta",
+                Layer::Qsa => "stream_qsa",
+            },
+            b.layer,
+        );
+        let mut enc = d.command_encoder()?;
+        stream.read(b, s, &mut enc, false)?;
+        let mut pending = None;
+        match kind {
+            Layer::DeltaNet => s.delta.encode(b, &mut enc, k, &s.input, &s.output)?,
+            Layer::Qsa if measure::enabled(measure::WIDE_QSA) => {
+                measure::mark("stream_device_heads", b.layer);
+                if stream.attention.is_none() {
+                    stream.attention = Some(Attention::new(d, t)?);
+                }
+                pending = Some(stream.attention.as_ref().unwrap().encode(
+                    b,
+                    s,
+                    k,
+                    &state.experts.sigmoid,
+                    &mut enc,
+                )?);
+            }
+            Layer::Qsa => {
+                enc.commit_and_wait()?;
+                let y = attention::apply(b, &floats(&s.input)?)?;
+                put(&mut s.output, &y)?;
+                enc = d.command_encoder()?;
+            }
+        }
+        stream.write(b, s, &mut enc, false)?;
+        enc.memory_barrier();
+        stream.read(b, s, &mut enc, true)?;
+        let enc = shared_dispatch(b, k, &state.experts, s, enc)?;
+        // Consume the previous command before reading router logits. The
+        // next command only touches FFN scratch, not the completed KV/GDN.
+        let mut enc = routed_dispatch(b, k, &state.experts, s, enc)?;
+        if let Some(q) = pending {
+            q.finish(b)?;
+        }
+        if matches!(kind, Layer::DeltaNet) {
+            b.update_bytes(Component::Convolution(b.layer), bytes(&s.delta.next)?)?;
+            b.update_bytes(Component::Recurrent(b.layer), bytes(&s.delta.state)?)?;
+        }
+        stream.write(b, s, &mut enc, true)?;
+        enc.commit_and_wait()?;
+        measure::retire();
+    }
+    for (v, &a) in hidden
+        .iter_mut()
+        .zip(stream.hidden.as_logical_slice::<bf16>()?)
+    {
+        *v = a.to_f32();
+    }
+    s.stream = Some(stream);
+    measure::mark("between", b.layer);
+    Ok(hidden)
+}

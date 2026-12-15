@@ -1,5 +1,6 @@
 //! Single-row BF16 path. Each independent history has its own scratch in a
 //! command, including its own deferred routing witness and state generation.
+pub(super) mod wide;
 use super::*;
 use mlx_native::DType::{BF16, F32, I32};
 use mlx_native::MlxBuffer as B;
@@ -712,6 +713,7 @@ struct Prefill {
     scale: B,
     shared: B,
     router: B,
+    stream: Option<wide::Stream>,
 }
 impl Prefill {
     fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
@@ -729,6 +731,7 @@ impl Prefill {
             scale: empty(d, BF16, &[rows, 1])?,
             shared: empty(d, BF16, &[rows, 2048])?,
             router: empty(d, BF16, &[rows, 256])?,
+            stream: None,
         })
     }
 }
@@ -765,7 +768,6 @@ pub(super) fn delta(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> {
 }
 
 pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
-    use mlx_native::ops::grouped_delta::single::Packed;
     let d = b.device;
     let rows = x.len() / 2048;
     let state = &mut workspace(b, 1)?[0];
@@ -773,7 +775,21 @@ pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>
     let s = state.prefill.as_mut().unwrap();
     let k = &state.kernels;
     put(&mut s.input, x)?;
-    let mut enc = d.command_encoder()?;
+    let enc = d.command_encoder()?;
+    let enc = shared_dispatch(b, k, &state.experts, s, enc)?;
+    let mut enc = routed_dispatch(b, k, &state.experts, s, enc)?;
+    enc.commit_and_wait()?;
+    floats(&s.output)
+}
+
+fn shared_dispatch<S>(
+    b: &Block<'_, S>,
+    k: &Kernels,
+    tables: &Experts,
+    s: &Prefill,
+    mut enc: CommandEncoder,
+) -> Result<CommandEncoder> {
+    let d = b.device;
     for (key, dst) in [
         ("ffn_gate_inp.weight", &s.router),
         ("ffn_gate_shexp.weight", &s.gate),
@@ -790,14 +806,7 @@ pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>
         &s.scale,
     )?;
     enc.memory_barrier();
-    k.activate_shared(
-        &mut enc,
-        d,
-        &s.gate,
-        &s.up,
-        &state.experts.silu,
-        &s.activation,
-    )?;
+    k.activate_shared(&mut enc, d, &s.gate, &s.up, &tables.silu, &s.activation)?;
     enc.memory_barrier();
     k.project(
         &mut enc,
@@ -806,6 +815,19 @@ pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>
         &s.activation,
         &s.shared,
     )?;
+    Ok(enc)
+}
+
+fn routed_dispatch<S>(
+    b: &mut Block<'_, S>,
+    k: &Kernels,
+    tables: &Experts,
+    s: &Prefill,
+    mut enc: CommandEncoder,
+) -> Result<CommandEncoder> {
+    use mlx_native::ops::grouped_delta::single::Packed;
+    let d = b.device;
+    let rows = s.input.shape()[0];
     enc.commit_and_wait()?;
     let logits = floats(&s.router)?;
     b.capture("router", &logits);
@@ -823,7 +845,7 @@ pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>
             input: &s.input,
             gate_up_bank: b.weight("ffn_gate_up_exps.weight")?,
             down_bank: b.weight("ffn_down_exps.weight")?,
-            silu: &state.experts.silu,
+            silu: &tables.silu,
             packed: &s.packed,
             pair: &s.pair,
             activated: &s.activated,
@@ -831,16 +853,8 @@ pub(super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>
         },
     )?;
     enc.memory_barrier();
-    k.add_shared(
-        &mut enc,
-        d,
-        &s.shared,
-        &s.scale,
-        &state.experts.sigmoid,
-        &s.output,
-    )?;
-    enc.commit_and_wait()?;
-    floats(&s.output)
+    k.add_shared(&mut enc, d, &s.shared, &s.scale, &tables.sigmoid, &s.output)?;
+    Ok(enc)
 }
 
 /// Multi-row prefill uses host routing. A disputed single-row router
