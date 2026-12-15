@@ -135,3 +135,78 @@ fn isolated_real_target() -> Result<()> {
     );
     tape.save("real")
 }
+
+// The normal cached transcript exercises a last-layer route disagreement.
+// Poison a *nonfinal* witness and every dependent output. The correction
+// must recompute the suffix and preserve exactly one version of each plane.
+#[test]
+#[ignore = "requires verified B1 conversion, original B2 recipe and Metal"]
+fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
+    let (r, _) = recipe()?;
+    let source = Source::open(&env_path("HF2Q_QWEN4_FORWARD_OFFICIAL")?)?;
+    let dev = MlxDevice::new()?;
+    let mut graph = source.map(&dev, DType::BF16, 12 << 30, Some(&[3, 4, 5, 6]))?;
+    let cache = cache_for(&source, &dev, Precision::Bf16, 1)?;
+    let ticket = cache.ticket();
+    let tokens = [Token {
+        id: r.ids[9],
+        absolute: 0,
+        rope: [7, 11, 13],
+        valid: true,
+        segment: 0,
+    }];
+    let input = graph.embeddings([0, 1, 7, 9].map(|i| r.ids[i]).into_iter())?;
+    let layers = &qwen4::plan()[3..7];
+    let banks = &graph.banks[3..7];
+    let cancel = AtomicBool::new(false);
+    let mut execute = |case: Option<usize>| -> Result<(Vec<f32>, Updates)> {
+        let mut updates = Updates::new();
+        let mut block = Block {
+            device: &dev,
+            dense: &graph.dense,
+            registry: &mut graph.registry,
+            weights: Weights(&banks[0]),
+            layer: 3,
+            h: 2048,
+            dtype: DType::BF16,
+            history: History {
+                tokens: &tokens,
+                cache: &cache,
+                updates: &mut updates,
+            },
+            observer: None,
+            qsa_probe: false,
+        };
+        let mut hidden = input.clone();
+        if let Some(index) = case {
+            let mut injected = false;
+            hidden = single::chain(&mut block, banks, layers, hidden, &cancel, |states| {
+                if !injected {
+                    injected = true;
+                    single::poison_route(states, index)?;
+                }
+                Ok(())
+            })?;
+            assert!(injected);
+        } else {
+            for (i, &kind) in layers.iter().enumerate() {
+                block.layer = 3 + i;
+                block.weights = Weights(&banks[i]);
+                hidden = single::run(&mut block, kind, hidden)?;
+            }
+        }
+        Ok((hidden, updates))
+    };
+    let (expected, planes) = execute(None)?;
+    for i in 0..4 {
+        let (actual, staged) = execute(Some(i))?;
+        assert_eq!(actual, expected, "output after route dispute at {i}");
+        assert_eq!(staged.len(), planes.len());
+        for ((left, a), (right, b)) in staged.iter().zip(&planes) {
+            assert_eq!(left, right);
+            assert!(a == b, "changed {left:?} after route dispute at {i}");
+        }
+        assert_eq!(cache.ticket(), ticket);
+    }
+    Ok(())
+}

@@ -322,39 +322,64 @@ impl Graph<'_> {
         let plan = qwen4::plan();
         let mut updates = Updates::new();
         let mut normalized = None;
-        let mut decoder =
-            |layer: usize, x: Vec<f32>, batch: Option<&ple::Batch<'_>>| -> Result<Vec<f32>> {
-                ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
-                let mut b = Block {
-                    device: self.dense.device,
-                    dense: &self.dense,
-                    registry: &mut self.registry,
-                    weights: Weights(&self.banks[layer]),
-                    layer,
-                    h,
-                    dtype: self.dtype,
-                    history: History {
-                        tokens,
-                        cache: slot,
-                        updates: &mut updates,
-                    },
-                    observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
-                    qsa_probe: false,
-                };
-                let (post, norm) = b.decoder(plan[layer], x, batch)?;
-                if norm.is_some() {
-                    normalized = norm;
-                }
-                Ok(post)
+        let chain =
+            observer.is_none() && h == 2048 && self.dtype == DType::BF16 && tokens.len() == 1;
+        let mut decoder = |layer: usize,
+                           end: usize,
+                           x: Vec<f32>,
+                           batch: Option<&ple::Batch<'_>>|
+         -> Result<Vec<f32>> {
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
+            let mut b = Block {
+                device: self.dense.device,
+                dense: &self.dense,
+                registry: &mut self.registry,
+                weights: Weights(&self.banks[layer]),
+                layer,
+                h,
+                dtype: self.dtype,
+                history: History {
+                    tokens,
+                    cache: slot,
+                    updates: &mut updates,
+                },
+                observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+                qsa_probe: false,
             };
+            if end > layer + 1 {
+                return single::chain(
+                    &mut b,
+                    &self.banks[layer..end],
+                    &plan[layer..end],
+                    x,
+                    cancel,
+                    #[cfg(test)]
+                    |_| Ok(()),
+                );
+            }
+            let (post, norm) = b.decoder(plan[layer], x, batch)?;
+            if norm.is_some() {
+                normalized = norm;
+            }
+            Ok(post)
+        };
         measure::mark("gather", 0);
         let batch = table.gather(slot, tokens, cancel, || {
-            hidden = decoder(0, std::mem::take(&mut hidden), None)?;
+            hidden = decoder(0, 1, std::mem::take(&mut hidden), None)?;
             Ok(())
         })?;
         measure::read(batch.timing());
-        for layer in 1..self.descriptor.block {
-            hidden = decoder(layer, hidden, (layer == PLE_LAYER).then_some(&batch))?;
+        let mut layer = 1;
+        while layer < self.descriptor.block {
+            let mut end = layer + 1;
+            // Don't queue past a host-dependent PLE gather or QSA preparation.
+            if chain && layer > PLE_LAYER {
+                while end < self.descriptor.block && matches!(plan[end], Layer::DeltaNet) {
+                    end += 1;
+                }
+            }
+            hidden = decoder(layer, end, hidden, (layer == PLE_LAYER).then_some(&batch))?;
+            layer = end;
         }
         let pre_mixer = hidden;
         let layer = self.descriptor.block;

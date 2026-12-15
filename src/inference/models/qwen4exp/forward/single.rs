@@ -1,5 +1,5 @@
-//! B1 one-token decode. Preserve all BF16 boundaries on device. A command
-//! completes before the workspace is read or rebound to a different layer.
+//! Single-row BF16 path. Each independent history has its own scratch in a
+//! command, including its own deferred routing witness and state generation.
 use super::*;
 use mlx_native::DType::{BF16, F32, I32};
 use mlx_native::MlxBuffer as B;
@@ -320,12 +320,17 @@ impl Single {
         })
     }
 
-    fn read(&self, b: &mut Block<'_>, enc: &mut CommandEncoder, attn: bool) -> Result<()> {
+    fn read(
+        &self,
+        b: &mut Block<'_>,
+        enc: &mut CommandEncoder,
+        residual: Option<&B>,
+    ) -> Result<()> {
         let w = b.weights;
-        let (site, input, norm, down, up, inject) = if attn {
+        let (site, input, norm, down, up, inject) = if let Some(residual) = residual {
             (
                 &self.attn,
-                &self.input,
+                residual,
                 "hc_attn_norm.weight",
                 "hc_attn_down.weight",
                 "hc_attn_up.weight",
@@ -361,18 +366,15 @@ impl Single {
         Ok(())
     }
 
-    fn run(&mut self, b: &mut Block<'_>, kind: Layer, mut x: Vec<f32>) -> Result<Vec<f32>> {
-        let put = |buf: &mut B, values: &[f32]| -> Result<()> {
-            let output = buf.as_logical_mut_slice::<bf16>()?;
-            ensure!(values.len() == output.len(), Refusal::History);
-            for (dst, &v) in output.iter_mut().zip(values) {
-                *dst = bf16::from_f32(v);
-            }
-            Ok(())
-        };
-        put(&mut self.input, &x)?;
-        let mut enc = b.device.command_encoder()?;
-        self.read(b, &mut enc, true)?;
+    fn encode(
+        &mut self,
+        b: &mut Block<'_>,
+        kind: Layer,
+        mut enc: CommandEncoder,
+        source: Option<&B>,
+    ) -> Result<CommandEncoder> {
+        let residual = source.unwrap_or(&self.input);
+        self.read(b, &mut enc, Some(residual))?;
         match kind {
             Layer::DeltaNet => {
                 self.delta
@@ -414,14 +416,17 @@ impl Single {
                 )?;
             }
         }
-        self.attn.write(b, &mut enc, &self.input, &self.branch)?;
+        self.attn.write(b, &mut enc, residual, &self.branch)?;
         enc.memory_barrier();
-        self.read(b, &mut enc, false)?;
+        self.read(b, &mut enc, None)?;
         self.experts
             .encode(b, &mut enc, &self.kernels, &self.ffn.mixed)?;
         self.ffn
             .write(b, &mut enc, &self.attn.output, &self.experts.writer)?;
-        enc.commit_and_wait()?;
+        Ok(enc)
+    }
+
+    fn complete(&self, b: &mut Block<'_>, kind: Layer) -> Result<Option<Vec<f32>>> {
         if matches!(kind, Layer::DeltaNet) {
             b.update_bytes(Component::Convolution(b.layer), bytes(&self.delta.next)?)?;
             b.update_bytes(Component::Recurrent(b.layer), bytes(&self.delta.state)?)?;
@@ -451,28 +456,146 @@ impl Single {
                 &floats(&self.ffn.inject)?,
             )?;
             b.capture("post", &post);
-            return Ok(post);
+            return Ok(Some(post));
         }
         if b.observer.is_some() {
             b.capture("writer", &floats(&self.experts.writer)?);
         }
+        Ok(None)
+    }
+
+    fn copy_result(&self, x: &mut [f32]) -> Result<()> {
         for (dst, &v) in x
             .iter_mut()
             .zip(self.ffn.output.as_logical_slice::<bf16>()?)
         {
             *dst = v.to_f32();
         }
-        b.capture("post", &x);
-        Ok(x)
+        Ok(())
     }
 }
 
-pub(super) fn run(b: &mut Block<'_>, kind: Layer, x: Vec<f32>) -> Result<Vec<f32>> {
-    let mut workspace = b.dense.single.borrow_mut();
-    if workspace.is_none() {
-        *workspace = Some(Single::new(b.device, b.registry)?);
+fn put(buf: &mut B, values: &[f32]) -> Result<()> {
+    let output = buf.as_logical_mut_slice::<bf16>()?;
+    ensure!(values.len() == output.len(), Refusal::History);
+    for (dst, &v) in output.iter_mut().zip(values) {
+        *dst = bf16::from_f32(v);
     }
-    workspace.as_mut().unwrap().run(b, kind, x)
+    Ok(())
+}
+
+fn workspace<'g, S>(
+    b: &mut Block<'g, S>,
+    count: usize,
+) -> Result<std::cell::RefMut<'g, Vec<Single>>> {
+    let mut states = b.dense.single.borrow_mut();
+    while states.len() < count {
+        states.push(Single::new(b.device, b.registry)?);
+    }
+    Ok(states)
+}
+
+pub(super) fn run(b: &mut Block<'_>, kind: Layer, mut x: Vec<f32>) -> Result<Vec<f32>> {
+    let state = &mut workspace(b, 1)?[0];
+    put(&mut state.input, &x)?;
+    let enc = b.device.command_encoder()?;
+    state.encode(b, kind, enc, None)?.commit_and_wait()?;
+    if let Some(corrected) = state.complete(b, kind)? {
+        return Ok(corrected);
+    }
+    state.copy_result(&mut x)?;
+    b.capture("post", &x);
+    Ok(x)
+}
+
+// The first layer may contain QSA and its two host cuts. Only independent
+// DeltaNet histories follow it. Each layer owns its own route witness,
+// convolution and recurrent destination until the whole command settles.
+pub(super) fn chain<'g>(
+    b: &mut Block<'g>,
+    banks: &'g [Bank],
+    kinds: &[Layer],
+    mut hidden: Vec<f32>,
+    cancel: &AtomicBool,
+    #[cfg(test)] mut after_command: impl FnMut(&mut [Single]) -> Result<()>,
+) -> Result<Vec<f32>> {
+    let start = b.layer;
+    let mut states = workspace(b, banks.len())?;
+    let states = &mut states[..banks.len()];
+    let mut first = 0;
+    while first < banks.len() {
+        put(&mut states[first].input, &hidden)?;
+        let mut enc = b.device.command_encoder()?;
+        for index in first..banks.len() {
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
+            b.layer = start + index;
+            measure::mark("chain_encode", b.layer);
+            b.weights = Weights(&banks[index]);
+            let (prev, slot) = states.split_at_mut(index);
+            let source = if index == first {
+                None
+            } else {
+                enc.memory_barrier();
+                Some(&prev[index - 1].ffn.output)
+            };
+            enc = slot[0].encode(b, kinds[index], enc, source)?;
+        }
+        measure::mark("chain_wait", start + first);
+        enc.commit_and_wait()?;
+        #[cfg(test)]
+        after_command(&mut states[first..])?;
+        // Validate from left to right. Never examine a later route until all
+        // inputs to it have passed. On a mismatch, the current mixer's state
+        // is valid (it precedes the router), but all later outputs are stale.
+        for index in first..banks.len() {
+            b.layer = start + index;
+            measure::mark(
+                match kinds[index] {
+                    Layer::Qsa => "attention_block",
+                    Layer::DeltaNet => "delta_block",
+                },
+                b.layer,
+            );
+            b.weights = Weights(&banks[index]);
+            first = index + 1;
+            if let Some(corrected) = states[index].complete(b, kinds[index])? {
+                hidden = corrected;
+                break;
+            }
+            if first == banks.len() {
+                states[index].copy_result(&mut hidden)?;
+            }
+        }
+    }
+    measure::retire();
+    measure::mark("between", b.layer);
+    Ok(hidden)
+}
+
+#[cfg(test)]
+pub(super) fn poison_route(states: &mut [Single], index: usize) -> Result<()> {
+    states[index].experts.ids.as_logical_mut_slice::<i32>()?[0] = -1;
+    for (offset, slot) in states[index..].iter_mut().enumerate() {
+        slot.ffn
+            .output
+            .as_logical_mut_slice::<bf16>()?
+            .fill(bf16::NAN);
+        if offset > 0 {
+            slot.experts
+                .logits
+                .as_logical_mut_slice::<bf16>()?
+                .fill(bf16::NAN);
+            slot.delta
+                .state
+                .as_logical_mut_slice::<f32>()?
+                .fill(f32::NAN);
+            slot.delta
+                .next
+                .as_logical_mut_slice::<bf16>()?
+                .fill(bf16::NAN);
+        }
+    }
+    Ok(())
 }
 
 // One live shape for the entire graph, not an allocation per expert,
@@ -508,11 +631,7 @@ pub(super) fn routed<S>(
     use mlx_native::ops::grouped_delta::single::Packed;
     let d = b.device;
     let rows = x.len() / 2048;
-    let mut workspace = b.dense.single.borrow_mut();
-    if workspace.is_none() {
-        *workspace = Some(Single::new(d, b.registry)?);
-    }
-    let state = workspace.as_mut().unwrap();
+    let state = &mut workspace(b, 1)?[0];
     if state
         .prefill
         .as_ref()
