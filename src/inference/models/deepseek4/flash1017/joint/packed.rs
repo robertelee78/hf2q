@@ -55,7 +55,7 @@ impl<'a> Encode<'a, '_> {
             let state = self.hc_post(state, &y, &post, &comb)?;
             let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &attn, &ffn)?;
             let y = self
-                .ffn(layer, &x, None)
+                .ffn(layer, &x, None, &mut None)
                 .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
             self.hc_post_into(&state, &y, &post, &comb, &input)?;
             self.session.barrier();
@@ -108,6 +108,6 @@ impl<'a> Encode<'a, '_> {
             })?;
         }
         self.rows = lanes.len();
-        self.project_heads(layer, &heads)
+        self.project_heads(layer, &heads, &mut None)
     }
 }

@@ -72,6 +72,12 @@ pub(crate) struct PromptScratch<'a> {
     pool: MlxBufferPool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static DISABLE_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEAD_SUBMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum Gather<'a> {
     Reading(EngramPrefetch<'a>),
     Ready(&'a [half::bf16]),
@@ -519,34 +525,13 @@ impl Flash1017 {
                 graph.embed_target(tokens, image.as_ref())?
             };
             let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
-            let (state, selected) = match prefetch {
-                Gather::Reading(job) => (state, job.wait()?),
-                Gather::Ready(rows) => (state, rows),
-                Gather::AfterFirst(reader, ids) => {
-                    let state = graph.layer(
-                        0,
-                        &mut scratch.pool,
-                        storage,
-                        &mut pass,
-                        state,
-                        &[],
-                        width,
-                        self.flash,
-                        None,
-                        None,
-                        None,
-                    )?;
-                    first = Some(graph.submit_layer_prefix()?);
-                    let selected = reader.prefetch_flash1017(ids, 1)?.wait()?;
-                    (state, selected)
-                }
-            };
+            // Join the reader at the first layer that depends on its rows.
             graph.layers(
                 storage,
                 &mut pass,
                 state,
-                usize::from(first.is_some()),
-                selected,
+                prefetch,
+                &mut first,
                 width,
                 self.flash,
                 self.glp.as_ref(),
@@ -666,14 +651,18 @@ impl<'a> Encode<'a, '_> {
         Ok(arena)
     }
 
+    fn fuse_singleton_hc(&self) -> bool {
+        self.rows == 1 && self.floor.is_none() && self.device.name() == "Apple M5 Ultra"
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layers(
         &mut self,
         storage: &Storage,
         pass: &mut Forward<'_>,
         mut state: MlxBuffer,
-        start_layer: usize,
-        selected: &[half::bf16],
+        gather: Gather<'_>,
+        first: &mut Option<mlx_native::CommandEncoder>,
         width: usize,
         flash: bool,
         glp: Option<&BoundGlp>,
@@ -697,6 +686,12 @@ impl<'a> Encode<'a, '_> {
         #[cfg(test)]
         let served_main = served_main && !trace::capturing();
         let overlap = served_main && (prompt || decode);
+        // The fused producers keep the same rounded update. Steering and
+        // traces must see the update before expansion, so use served_main.
+        let fuse = served_main
+            && matches!(step, Step::All | Step::Last)
+            && taps.is_none()
+            && self.fuse_singleton_hc();
         let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
         // HC expansion already rounds to BF16. Keep that representation
         // between layers only when the initial embedding is exact too.
@@ -715,6 +710,55 @@ impl<'a> Encode<'a, '_> {
                 None => self.bf16(&state)?,
             };
         }
+        // The leading text chunk has no predecessor to prime its read. Its
+        // first layer needs no Engram data: submit the same prefix as usual
+        // before joining the pending read. Later chunks are already primed.
+        let lead = prompt
+            && served_main
+            && matches!(&gather, Gather::Reading(_))
+            && self.served.is_some_and(|s| s.split > 0)
+            && matches!(
+                self.cfg.layer_plans.first(),
+                Some(LayerPlan::Flash1017 {
+                    engram_slot: None,
+                    ..
+                })
+            );
+        #[cfg(test)]
+        let lead = lead && !DISABLE_LEAD.get();
+        let early = lead || matches!(&gather, Gather::AfterFirst(..));
+        if early {
+            state = self.layer(
+                0,
+                &mut scratch.pool,
+                storage,
+                pass,
+                state,
+                &[],
+                width,
+                flash,
+                None,
+                None,
+                None,
+                fuse,
+            )?;
+            // A wide prompt already has one prefix. Singleton decode also
+            // submits a second prefix at its normal decode boundary.
+            let command = self.submit_layer_prefix()?;
+            if lead {
+                *prefix = Some(command);
+                #[cfg(test)]
+                LEAD_SUBMITTED.set(LEAD_SUBMITTED.get() + 1);
+            } else {
+                *first = Some(command);
+            }
+        }
+        let selected = match gather {
+            Gather::Reading(job) => job.wait()?,
+            Gather::Ready(rows) => rows,
+            Gather::AfterFirst(reader, ids) => reader.prefetch_flash1017(ids, 1)?.wait()?,
+        };
+        let start_layer = usize::from(early);
         let mut cropped = None;
         for layer in start_layer..self.cfg.layer_plans.len() {
             if matches!(step, Step::Encode | Step::Replay)
@@ -746,6 +790,7 @@ impl<'a> Encode<'a, '_> {
                 glp,
                 taps,
                 cropped.as_ref().or(text_mask),
+                fuse,
             )?;
             if overlap && layer + 1 == prefix_layers {
                 *prefix = Some(self.submit_layer_prefix()?);
@@ -807,6 +852,7 @@ impl<'a> Encode<'a, '_> {
         glp: Option<&BoundGlp>,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
+        fuse: bool,
     ) -> Result<MlxBuffer> {
         // Verification owns its pending projections outside layer scratch.
         // Only B3 holds immutable views until the whole submission finishes.
@@ -825,17 +871,46 @@ impl<'a> Encode<'a, '_> {
             self.hc_pre(layer, "attn", state, prev, next)
         })?;
         let buffers = storage.layer(layer, self.start + self.rows)?;
+        let mid = fuse.then(|| self.hc_output(state)).transpose()?;
+        let mut expansion = mid.as_ref().map(|stream| hc::Expansion {
+            residual: state,
+            post: &post,
+            comb: &comb,
+            stream,
+        });
         let y = self
-            .attention(layer, &x, pass, &buffers, flash)
+            .attention(layer, &x, pass, &buffers, flash, &mut expansion)
             .with_context(|| format!("V4.1 attention at layer {layer}"))?;
-        let state = self.hc_post(state, &y, &post, &comb)?;
+        // Only a packed producer takes the offer. Dense projections still
+        // run the standalone HC kernel, even on the same device.
+        if let Some(hc) = expansion {
+            self.hc_post_into(state, &y, &post, &comb, hc.stream)?;
+        }
+        let state = match mid {
+            Some(stream) => stream,
+            None => self.hc_post(state, &y, &post, &comb)?,
+        };
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
+        let mut queued = None;
         let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
-            self.hc_pre(layer, "ffn", &state, prev, next)
+            self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, x| {
+                if fuse && text_mask.is_none() {
+                    queued = graph.queue_shared_first(layer, x)?;
+                }
+                Ok(())
+            })
         })?;
-        let y = self
-            .ffn(layer, &x, text_mask)
+        let mut expansion = fuse.then_some(hc::Expansion {
+            residual: &state,
+            post: &post,
+            comb: &comb,
+            stream: &input,
+        });
+        let y = match queued {
+            Some(ready) => self.finish_shared_first(&x, ready, &mut expansion),
+            None => self.ffn(layer, &x, text_mask, &mut expansion),
+        }
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         #[cfg(test)]
@@ -843,7 +918,9 @@ impl<'a> Encode<'a, '_> {
         // Attention has consumed the old residual. Only this lane's own
         // embedding (or CED tail view) carries state across layer boundaries.
         let state = if recycle {
-            self.hc_post_into(&state, &y, &post, &comb, &input)?;
+            if !fuse || expansion.is_some() {
+                self.hc_post_into(&state, &y, &post, &comb, &input)?;
+            }
             self.session.barrier();
             input
         } else {

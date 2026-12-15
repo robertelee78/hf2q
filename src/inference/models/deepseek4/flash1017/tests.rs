@@ -175,6 +175,96 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires C9a lossless text and exclusive Metal"]
+fn served_prompt_drains_layer_zero_on_read_error() -> Result<()> {
+    use super::super::cache::flash1017::prefix::PrefixSession;
+    use super::super::engram::reader::EngramReadError;
+    use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::var_os("MODEL").context("set MODEL")?;
+    let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut session, _) = PrefixSession::load(
+        GgufFile::open(bundle.first_shard_path())?,
+        GpuContext::new()?,
+        8192,
+        4096,
+        Execution::Served,
+        &bundle.manifest().text.identity_sha256,
+        None,
+        None,
+    )?;
+    // Advance beyond the window: a failed append overwrites a live ring row.
+    let prompt: Vec<u32> = (1000..1257).collect();
+    session.prefill(&prompt, &EncodeOptions::new(ThinkingMode::Chat), None)?;
+    let model = session.decode_model()?;
+    let anchor = model.cache().snapshot()?;
+    let mut before = Sha256::new();
+    model.cache().write_image(&mut before)?;
+    let before = before.finalize();
+    let prompt: Vec<u32> = (1257..5353).collect();
+    // Exactly one CED span must remain for the lead to prime the next
+    // chunk. A shorter suffix forces immediate replay.
+    let suffix: Vec<u32> = (5353..5737).collect();
+    let run = |model: &mut Flash1017, ahead: bool| -> Result<_> {
+        let mut scratch = PromptScratch::default();
+        scratch.scheduled_rows = prompt.len();
+        if ahead {
+            scratch.next = &suffix;
+        }
+        let output = model.prompt_chunk(
+            &prompt,
+            &[],
+            if ahead { suffix.len() } else { 0 },
+            None,
+            &mut scratch,
+        )?;
+        let logits = if ahead {
+            ensure!(scratch.primed && output.is_none());
+            scratch.scheduled_rows = suffix.len();
+            model.prompt_chunk(&suffix, &[], 0, None, &mut scratch)?
+        } else {
+            output
+        }
+        .context("missing replay logits")?;
+        let mut digest = Sha256::new();
+        model.cache().write_image(&mut digest)?;
+        for &f in logits.as_logical_slice::<f32>()? {
+            ensure!(f.is_finite());
+            digest.update(f.to_le_bytes());
+        }
+        Ok(digest.finalize())
+    };
+    for ahead in [false, true] {
+        model.cache().restore(&anchor)?;
+        DISABLE_LEAD.set(true);
+        LEAD_SUBMITTED.set(0);
+        let expected = run(model, ahead)?;
+        assert_eq!(LEAD_SUBMITTED.get(), 0);
+        model.cache().restore(&anchor)?;
+        DISABLE_LEAD.set(false);
+        model.reader.fail_next_read();
+        let e = run(model, ahead).err().context("failed read accepted")?;
+        assert!(matches!(
+            e.downcast_ref::<EngramReadError>(),
+            Some(EngramReadError::Native(mlx_native::MlxError::IoError(_)))
+        ));
+        assert_eq!(LEAD_SUBMITTED.get(), 1);
+        assert_eq!(model.cache().position(), 257);
+        assert!(model.cache().snapshot().is_err());
+        model.cache().restore(&anchor)?;
+        let mut restored = Sha256::new();
+        model.cache().write_image(&mut restored)?;
+        assert_eq!(restored.finalize(), before);
+        let actual = run(model, ahead)?;
+        assert_eq!(actual, expected);
+        assert_eq!(LEAD_SUBMITTED.get(), 2);
+    }
+    Ok(())
+}
+
 /// C9a diagnostic control, not the served profile. Replay a real coding prefix
 /// token by token so each shared-state and HC input has a causal witness.
 #[test]

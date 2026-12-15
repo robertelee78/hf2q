@@ -1088,6 +1088,17 @@ prefill chunk width, even when other slots are idle. This keeps the decoder
 replay boundary independent of concurrent requests and unary versus streamed
 delivery. It does not divide the context length between slots.
 
+On M5 Ultra the served text path can expand a singleton projection directly
+into the residual stream and start shared expert work before the routed
+experts. Steering and diagnostic taps must still see the unexpanded update.
+The indexer can publish direct and candidate IDs together only when both
+selections use the same scores and retain their own tie and pinning rules.
+
+The first eligible prompt chunk can submit layer zero while its Engram read
+is outstanding. This requires an Engram-free first layer. A read error must
+drain submitted work and invalidate the failed append before the saved
+prefix can be restored. Overlap never changes the chunk or replay boundary.
+
 To repeat the automatic-schedule diagnostic on a reserved host, use the frozen
 `served_ledger` session directory (`ROOT`, with `teacher.json` and the
 original capture/control pairs), its independently recorded ledger

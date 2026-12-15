@@ -225,7 +225,7 @@ thiserror = "2"
 # Retained shard clones bind runtime fingerprints to the exact loaded sources.
 # IQ3_XXS, IQ2_S, IQ3_S, IQ2_XS and IQ1_S support expert routing, not generic dense matmul.
 # Served Flash-1017 tracks singleton HC dependencies and schedules compact expert tiles on M5 Ultra.
-mlx-native = "=0.29.9"
+mlx-native = "=0.29.10"
 # Reproduce the served Flash-1017 f32 rotary reduction, including expf rounding.
 libm = "=0.2.16"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }

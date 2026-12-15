@@ -139,6 +139,7 @@ impl<'a> Encode<'a, '_> {
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
         flash: bool,
+        expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let phases = self.attention_phases(layer);
         let (qr, q, window) = match self.singleton_heads(layer, x, phases)? {
@@ -160,7 +161,7 @@ impl<'a> Encode<'a, '_> {
             "V4.1 attention output",
         )?;
         self.attention_heads(layer, x, arena, buffers, flash, qr, q, window, &output)?;
-        self.attention_output(layer, &output, phases)
+        self.attention_output(layer, &output, phases, expansion)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -440,6 +441,7 @@ impl<'a> Encode<'a, '_> {
             true,
             true,
             alloc,
+            &mut None,
         )?;
         let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
         // Only q_a is normalized. There is no per-head normalization after q_b.
@@ -513,6 +515,7 @@ impl<'a> Encode<'a, '_> {
             true,
             true,
             alloc,
+            &mut None,
         )?;
         self.norm(&kv, &format!("blk.{layer}.attn_kv_a_norm.weight"))
     }
@@ -544,6 +547,7 @@ impl<'a> Encode<'a, '_> {
         layer: usize,
         output: &MlxBuffer,
         phases: &MlxBuffer,
+        expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let values = if self.served.is_some() {
             output.with_shape(vec![self.rows, HEADS * DIM])?
@@ -557,10 +561,15 @@ impl<'a> Encode<'a, '_> {
             trace::quant(&format!("blk.{layer}.values"), &rotated, &values)?;
             values
         };
-        self.project_heads(layer, &values)
+        self.project_heads(layer, &values, expansion)
     }
 
-    pub(super) fn project_heads(&mut self, layer: usize, values: &MlxBuffer) -> Result<MlxBuffer> {
+    pub(super) fn project_heads(
+        &mut self,
+        layer: usize,
+        values: &MlxBuffer,
+        expansion: &mut Option<hc::Expansion<'_>>,
+    ) -> Result<MlxBuffer> {
         let name = format!("blk.{layer}.attn_output_b.weight");
         // Wide grouped A already rounds each result to BF16. Keep it in
         // that representation only when B would pack it straight back.
@@ -598,7 +607,14 @@ impl<'a> Encode<'a, '_> {
             }
         }
         let projected = self.output_groups(layer, values)?;
-        self.linear(&projected, &name, true, true)
+        self.linear_with_input(
+            &mut linear::ProjectionInput::new(&projected),
+            &name,
+            true,
+            true,
+            alloc,
+            expansion,
+        )
     }
 
     fn output_groups(&mut self, layer: usize, input: &MlxBuffer) -> Result<MlxBuffer> {

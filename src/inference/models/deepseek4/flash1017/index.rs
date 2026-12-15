@@ -16,7 +16,8 @@ use mlx_native::ops::deepseek41_candidates::{
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
     dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_served_index_gather,
-    dispatch_deepseek41_served_index_radix, DeepSeek41IndexerParams,
+    dispatch_deepseek41_joint_publish, dispatch_deepseek41_served_index_radix,
+    supports_deepseek41_joint_publish, DeepSeek41IndexerParams,
     DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
     DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
@@ -200,6 +201,39 @@ impl Encode<'_, '_> {
             vec![1, capacity, width],
             "V4.1 index scores",
         )?;
+        if let Some(Candidates::Produce(mask)) = &step.candidates {
+            let p = params(0, self.rows);
+            if self.served.is_some()
+                && extra.candidate_block_size == 8
+                && extra.candidate_top_k_blocks == 2048
+                && supports_deepseek41_joint_publish(self.device, &p)
+            {
+                let q = tile(query, 0, [1, 1, HEADS, DIM])?;
+                let weights = tile(weights, 0, [1, 1, HEADS])?;
+                let ids = tile(step.top_k, 0, [1, 1, TOP_K])?;
+                let mask = tile(mask, 0, [1, 1, 2048])?;
+                self.session
+                    .barrier_between(&[&q, keys, &weights], &[&scores, &ids, &mask]);
+                dispatch_deepseek41_joint_publish(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &q,
+                    keys,
+                    &weights,
+                    &scores,
+                    &ids,
+                    &mask,
+                    &p,
+                )?;
+                #[cfg(test)]
+                {
+                    trace::snapshot(self, "candidate_scores", &scores)?;
+                    trace::snapshot(self, "candidate_blocks", &mask)?;
+                }
+                return Ok(());
+            }
+        }
         let banks = if grouped {
             None
         } else {

@@ -44,6 +44,12 @@ impl<'a> ProjectionInput<'a> {
             packed: None,
         }
     }
+pub(super) fn with_packed(source: &'a MlxBuffer, packed: MlxBuffer) -> Self {
+    Self {
+        source,
+        packed: Some(packed),
+    }
+}
 
     pub(super) fn view(&mut self, graph: &mut Encode<'_, '_>, compact: bool) -> Result<&MlxBuffer> {
         if !compact {
@@ -270,6 +276,7 @@ impl Encode<'_, '_> {
             fp8_input,
             round_output,
             allocate,
+            &mut None,
         )
     }
 
@@ -280,6 +287,7 @@ impl Encode<'_, '_> {
         fp8_input: bool,
         round_output: bool,
         allocate: fn(&MlxDevice, DType, Vec<usize>, &str) -> Result<MlxBuffer>,
+        expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let x = operand.source;
         let (weight, source_type) = self.weights.projection_ref(name)?;
@@ -399,16 +407,30 @@ impl Encode<'_, '_> {
             self.project_spans(input, weight.buffer, &out, tail, tail <= 5)?;
         } else if let Some(codes) = decode {
             // Private weights are immutable and fully packed before load returns.
-            self.session.barrier_between(&[input], &[&out]);
-            codes
-                .dispatch(
+            if let Some(hc) = expansion.take() {
+                self.session.barrier_between(
+                    &[input, hc.residual, hc.post, hc.comb],
+                    &[&out, hc.stream],
+                );
+                codes.dispatch_expand(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    &out,
+                    hc,
+                )
+            } else {
+                self.session.barrier_between(&[input], &[&out]);
+                codes.dispatch(
                     self.session.encoder_mut(),
                     self.registry,
                     self.device,
                     input,
                     &out,
                 )
-                .with_context(|| format!("served MXFP8 projection {name}"))?;
+            }
+            .with_context(|| format!("served MXFP8 projection {name}"))?;
         } else if short || vector || wide {
             // Pack once rather than once per output tile. Include the trained
             // Q-A/KV and shared gate/up slices even when stored separately.

@@ -2,6 +2,7 @@
 //! coefficients belong to the sublayer that produced them.
 
 use super::*;
+pub(super) use mlx_native::ops::deepseek41_served_hc::ServedHcExpand as Expansion;
 use mlx_native::ops::deepseek41_engram::dispatch_deepseek41_engram_gate_bf16;
 use mlx_native::ops::deepseek41_hc::{
     dispatch_hc_dspark_split_sinkhorn, dispatch_hc_post, dispatch_hc_pre, dispatch_hc_split_sinkhorn,
@@ -57,6 +58,18 @@ impl Encode<'_, '_> {
         residual: &MlxBuffer,
         previous: &MlxBuffer,
         next: &MlxBuffer,
+    ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
+        self.hc_pre_with(layer, sub, residual, previous, next, |_, _| Ok(()))
+    }
+
+    pub(super) fn hc_pre_with(
+        &mut self,
+        layer: usize,
+        sub: &str,
+        residual: &MlxBuffer,
+        previous: &MlxBuffer,
+        next: &MlxBuffer,
+        before_split: impl FnOnce(&mut Self, &MlxBuffer) -> Result<()>,
     ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
         let hidden = self.shape.hidden_dim();
         ensure!(
@@ -127,6 +140,11 @@ impl Encode<'_, '_> {
                 self.cfg.rms_norm_eps,
             )?
         };
+        // The norm is independent of the next mix. Queue its consumers here,
+        // but always encode the split before the arena publishes `next`.
+        if let Some(x) = &decoded {
+            before_split(self, x)?;
+        }
         let scale = self.weights.f32_state(&format!("{prefix}_scale.weight"))?;
         let base = self.weights.f32_state(&format!("{prefix}_base.weight"))?;
         let post = alloc(self.device, DType::F32, vec![self.rows, LANES], "HC post")?;
@@ -228,6 +246,15 @@ impl Encode<'_, '_> {
         Ok((normalized, post, comb))
     }
 
+    pub(super) fn hc_output(&self, residual: &MlxBuffer) -> Result<MlxBuffer> {
+        alloc(
+            self.device,
+            residual.dtype(),
+            vec![self.rows, LANES, self.shape.hidden_dim()],
+            "HC expansion",
+        )
+    }
+
     pub(super) fn hc_post(
         &mut self,
         residual: &MlxBuffer,
@@ -235,13 +262,7 @@ impl Encode<'_, '_> {
         post: &MlxBuffer,
         comb: &MlxBuffer,
     ) -> Result<MlxBuffer> {
-        let hidden = self.shape.hidden_dim();
-        let output = alloc(
-            self.device,
-            residual.dtype(),
-            vec![self.rows, LANES, hidden],
-            "HC expansion",
-        )?;
+        let output = self.hc_output(residual)?;
         self.hc_post_into(residual, y, post, comb, &output)?;
         Ok(output)
     }
