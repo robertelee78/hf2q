@@ -479,7 +479,7 @@ fn recurrent_exchange_preserves_rollback_ownership_and_forks() -> Result<()> {
     let _guard = crate::inference::hf2q_gpu_test_lock();
     let device = MlxDevice::new()?;
     let plan = tiny(&identity())?;
-    let mut slot = Cache::allocate(plan, 4, Backend::Metal(&device), usize::MAX)?;
+    let mut slot = Cache::allocate(plan, 5, Backend::Metal(&device), usize::MAX)?;
     let limit = append(&mut slot, &[token(0)], &[], 0x16)?;
     let original = slot.ticket();
     let key = Component::Recurrent(2);
@@ -532,12 +532,41 @@ fn recurrent_exchange_preserves_rollback_ownership_and_forks() -> Result<()> {
     let fork = slot.fork(4, Backend::Host, usize::MAX)?;
     float_bytes_mut(&mut exchange[0].1)?.fill(0x55);
     assert_eq!(slot.read(key)?, [0x45; 1024]);
-    let mut tx = slot
-        .transaction(slot.ticket(), usize::MAX)?
-        .exchange(&mut exchange)?;
-    tx.stage(&[token(2)], &[], other)?;
-    tx.prepare(1)?.publish();
-    assert_eq!(slot.read(key)?, [0x55; 1024]);
+    let chunk = [token(2), token(3)];
+    let ticket = slot.ticket();
+    let mut reference = slot.fork(5, Backend::Host, usize::MAX)?;
+    let mut tx = reference.transaction(reference.ticket(), usize::MAX)?;
+    tx.stage(&chunk, &[], |r| match r.plane.component {
+        Component::Recurrent(2) => payload(r, &[0x55; 1024]),
+        _ => other(r),
+    })?;
+    let charge = tx.pending_bytes();
+    tx.prepare(chunk.len())?.publish();
+    for keep in [0, 1, 2] {
+        let mut tx = slot
+            .transaction(ticket, usize::MAX)?
+            .exchange(&mut exchange)?;
+        tx.stage(&chunk, &[], other)?;
+        assert!(tx.stage(&[token(4)], &[], other).is_err());
+        assert_eq!(tx.pending_bytes(), charge);
+        if keep == 1 {
+            assert!(tx.prepare(keep).is_err());
+        } else {
+            tx.prepare(keep)?.publish();
+        }
+        if keep < chunk.len() {
+            assert_eq!(slot.ticket(), ticket);
+            assert_eq!(slot.read(key)?.as_ptr(), staged);
+            assert_eq!(exchange[0].1.contents_ptr() as *const u8, active);
+        }
+    }
+    assert_eq!(slot.read(key)?.as_ptr(), active);
+    for plane in reference.plan.planes() {
+        assert_eq!(
+            slot.read(plane.component)?,
+            reference.read(plane.component)?
+        );
+    }
     assert_eq!(fork.read(key)?, [0x45; 1024]);
     Ok(())
 }

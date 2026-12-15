@@ -163,10 +163,11 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
                 .checked_add(plane.change(from, next).len())
                 .context("Qwen4 pending payload overflow")?;
         }
+        // A single settled state covers the entire chunk, not its interior.
+        // prepare() accepts only zero or the exact staged boundary.
         ensure!(
-            self.recurrent.is_empty()
-                || (self.steps.is_empty() && target.len() == 1 && mtp.is_empty()),
-            "exchange requires a single target row"
+            self.recurrent.is_empty() || (self.steps.is_empty() && mtp.is_empty()),
+            "exchange requires a single target-only boundary"
         );
         ensure!(
             pending <= self.limit,
