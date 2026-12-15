@@ -77,8 +77,8 @@ fn convert(src: &SafeTensors<'_>) -> Result<GgufFile> {
 
 fn diagnostic() -> Trace {
     Trace {
-        path: String::new(),
         tape: Some(Tape::default()),
+        ..Trace::default()
     }
 }
 pub(super) fn tiny<'a>(worker: &'a Worker<'_>, root: &Path) -> Result<Target<'a>> {

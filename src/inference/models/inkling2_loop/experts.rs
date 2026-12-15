@@ -101,7 +101,7 @@ pub struct Layer {
     bias: MlxBuffer,
     gate_up: Bank,
     up: MlxBuffer,
-    down: Bank,
+    down: Option<Bank>,
     #[cfg(test)]
     hit_ids: Option<[u32; S]>,
 }
@@ -131,6 +131,20 @@ impl Layer {
         ensure!(
             Self::bytes(physical)? <= allowance,
             "Inkling expert bank exceeds admission"
+        );
+        Self::place(d, file, physical, false)
+    }
+
+    // C3 places a replacement W2 directly, never a second source bank.
+    pub(super) fn place(
+        d: &MlxDevice,
+        file: &GgufFile,
+        physical: usize,
+        replace_down: bool,
+    ) -> Result<Self> {
+        ensure!(
+            !replace_down || physical >= 20,
+            "only MX W2 can be replaced"
         );
         let format = Format::layer(physical)?;
         let base = format!("blk.{physical}.ffn_");
@@ -199,8 +213,16 @@ impl Layer {
                 offset += chunk.len() as u64;
             }
         }
-        let mut down = alloc(d, DType::U8, &[E, K, format.packed_row(H)])?;
-        w2.read_exact_at(w2.range().start, down.as_mut_slice::<u8>()?)?;
+        let down = if replace_down {
+            None
+        } else {
+            let mut weights = alloc(d, DType::U8, &[E, K, format.packed_row(H)])?;
+            w2.read_exact_at(w2.range().start, weights.as_mut_slice::<u8>()?)?;
+            Some(Bank {
+                weights,
+                factors: s2.map(load_f32).transpose()?,
+            })
+        };
         Ok(Self {
             format,
             router,
@@ -210,10 +232,7 @@ impl Layer {
                 factors: s13.map(load_f32).transpose()?,
             },
             up,
-            down: Bank {
-                weights: down,
-                factors: s2.map(load_f32).transpose()?,
-            },
+            down,
             #[cfg(test)]
             hit_ids: None,
         })
@@ -264,7 +283,7 @@ pub struct Workspace {
     pub(super) mid: MlxBuffer,
     pub(super) down: MlxBuffer,
     pub(super) accumulated: MlxBuffer,
-    output: MlxBuffer,
+    pub(super) output: MlxBuffer,
 }
 
 impl Workspace {
@@ -325,19 +344,45 @@ impl Workspace {
         input: &MlxBuffer,
         status: &MlxBuffer,
     ) -> Result<&MlxBuffer> {
+        let down = layer
+            .down
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("C3 needs a packed W2 dispatch"))?;
+        self.encode_inputs(e, r, d, layer, stride, valid, input, status)?;
+        let b = op::Batch::new(stride, valid)?;
+        b.dispatch_ordered_project(
+            e,
+            r,
+            d,
+            op::Projection::W2(down.arg()),
+            layer.expert_ids(),
+            op::Routing::Top8(&self.ids),
+            self.second.source(),
+            &self.down,
+            status,
+        )?;
+        self.reduce(e, r, d, b, status)?;
+        Ok(&self.output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_inputs(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        layer: &Layer,
+        stride: u32,
+        valid: &[u32],
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
         let b = op::Batch::new(stride, valid)?;
         let q = aq::Batch::new(stride, valid)?;
         ensure!(
             self.format == layer.format && self.rows == stride as usize * valid.len(),
             "expert workspace mismatch"
         );
-        let up = match &layer.gate_up.factors {
-            Some(factors) => op::Packed::Nvfp4 {
-                weights: &layer.up,
-                factors,
-            },
-            None => op::Packed::Mxfp8(&layer.up),
-        };
         b.dispatch_router(e, r, d, input, &layer.router, &self.logits, status)?;
         b.dispatch_top8(
             e,
@@ -349,8 +394,31 @@ impl Workspace {
             &self.weights,
             status,
         )?;
-        let routing = op::Routing::Top8(&self.ids);
         q.dispatch(e, r, d, input, self.first.destination(), status)?;
+        self.encode_mid(e, r, d, layer, b, q, status)
+    }
+
+    // Calibration may replay these producers with a forced top-eight group
+    // after the natural result has completed. It never changes target history.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_mid(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        layer: &Layer,
+        b: op::Batch,
+        q: aq::Batch,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let routing = op::Routing::Top8(&self.ids);
+        let up = match &layer.gate_up.factors {
+            Some(factors) => op::Packed::Nvfp4 {
+                weights: &layer.up,
+                factors,
+            },
+            None => op::Packed::Mxfp8(&layer.up),
+        };
         // The packed control orders both projections identically across
         // row counts. A different W13 reduction can change the W2 codes.
         b.dispatch_ordered_project(
@@ -369,17 +437,17 @@ impl Workspace {
         )?;
         b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
         q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
-        b.dispatch_ordered_project(
-            e,
-            r,
-            d,
-            op::Projection::W2(layer.down.arg()),
-            layer.expert_ids(),
-            routing,
-            self.second.source(),
-            &self.down,
-            status,
-        )?;
+        Ok(())
+    }
+
+    pub(super) fn reduce(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        b: op::Batch,
+        status: &MlxBuffer,
+    ) -> Result<()> {
         b.dispatch_reduce(
             e,
             r,
@@ -391,7 +459,7 @@ impl Workspace {
             &self.output,
             status,
         )?;
-        Ok(&self.output)
+        Ok(())
     }
 }
 

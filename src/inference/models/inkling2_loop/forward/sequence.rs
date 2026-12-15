@@ -78,7 +78,11 @@ fn project(
     input: &[f32],
     dest: &mut MlxBuffer,
 ) -> Result<()> {
-    let projection = o.linear(w.get(name)?, input, true)?;
+    let projection = if let Some(m) = w.packed.iter().find(|m| m.spec.suffix() == name) {
+        m.dense(o, input)?
+    } else {
+        o.linear(w.get(name)?, input, true)?
+    };
     ensure!(
         projection.len() == dest.element_count(),
         "invalid {name} extent"
@@ -247,6 +251,9 @@ impl Slot {
         finite("attention/gated", gated)?;
         trace.record("attention/sink", row.sink.as_logical_slice::<f32>()?);
         trace.record("attention/gated", gated);
+        if let Some(calibration) = &mut trace.calibration {
+            calibration.attention(trace.logical, [q, k, v, gated])?;
+        }
         project(o, w, "attn_output.weight", gated, &mut row.raw[2])?;
         let residual = self.writer(o, w, batch, live, false, trace)?;
         finite("residual", &residual)?;
