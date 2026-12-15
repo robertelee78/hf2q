@@ -46,7 +46,8 @@ pub(crate) const OUTPUT: u16 = 8;
 pub(crate) const PREFIX: u16 = 16;
 pub(crate) const ROWS: u16 = 32;
 thread_local! {
-    static ACTIVE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};
+    static ACTIVE:std::cell::Cell<u32>=const{std::cell::Cell::new(DEFAULT_MASK)};
+    static OBSERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
     static SEEN:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
 }
 #[inline]
@@ -63,6 +64,14 @@ pub(super) const COMPACT: u32 = 1 << 20;
 pub(super) const SIBLINGS: u32 = 1 << 21;
 pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
+const DEFAULT_MASK: u32 = !COMPACT;
+pub(super) const OUT_AHEAD: u32 = 1 << 25;
+pub(super) const QUERY_AHEAD: u32 = 1 << 26;
+pub(super) const SHARED_AHEAD: u32 = 1 << 27;
+pub(super) const UP_AHEAD: u32 = 1 << 28;
+pub(super) const DOWN_AHEAD: u32 = 1 << 29;
+pub(super) const CARRY: u32 = 1 << 30;
+pub(super) const PREFILL_ROUTE: u32 = 1 << 31;
 pub(super) fn variant(bit: u32) -> bool {
     SEEN.set(SEEN.get() | bit);
     ACTIVE.get() & bit != 0
@@ -86,7 +95,12 @@ impl Choice {
         let dir = PathBuf::from(std::env::var_os("Q4_ARM_LOG")?);
         let index = AT.fetch_add(1, Ordering::Relaxed);
         let deck = std::env::var("Q4_ARM_DECK").unwrap();
-        let choice = u32::from_str_radix(&deck[7 * index..7 * index + 7], 16).unwrap();
+        let choice = u32::from_str_radix(&deck[9 * index..9 * index + 8], 16).unwrap();
+        OBSERVE.set(match deck.as_bytes()[9 * index + 8] {
+            b't' => true,
+            b'u' => false,
+            _ => panic!("invalid Qwen4 trace marker"),
+        });
         let mask = choice as u16;
         assert!(mask & EXCHANGE == 0 || mask & OUTPUT != 0);
         assert!(mask & STREAM == 0 || mask & (ROWS | SHARED) == (ROWS | SHARED));
@@ -105,8 +119,9 @@ impl Choice {
     }
     pub(crate) fn finish(self, ok: bool, traced: bool) -> Result<()> {
         let path = self.dir.join(format!("{:04}.json", self.index));
-        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask&0x1ffffff,"trace":traced,"seen":SEEN.get(),"ok":ok});
-        ACTIVE.set(u32::MAX);
+        let data = serde_json::json!({"index":self.index,"job":self.job,"mask":self.mask,"trace":traced,"seen":SEEN.get(),"ok":ok});
+        ACTIVE.set(DEFAULT_MASK);
+        OBSERVE.set(true);
         serde_json::to_writer(
             OpenOptions::new()
                 .write(true)
@@ -225,7 +240,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn begin(id: &str) -> Option<Self> {
-        if ACTIVE.get() & (1 << 25) == 0 {
+        if !OBSERVE.get() {
             return None;
         }
         let dir = PathBuf::from(std::env::var_os("HF2Q_QWEN4_MEASURE")?);

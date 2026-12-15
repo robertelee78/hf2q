@@ -13,12 +13,17 @@ pub(super) fn route(
     let n = logits.len() / rows;
     let mut experts = vec![0; rows * k];
     let mut weights = vec![-1.0; rows * k];
+    let skip = rows > 1 && measure::variant(measure::PREFILL_ROUTE);
     for ((row, ids), top) in logits
         .chunks_exact_mut(n)
         .zip(experts.chunks_exact_mut(k))
         .zip(weights.chunks_exact_mut(k))
     {
-        rank::<false>(dtype, row, ids, top)?;
+        if skip {
+            rank::<true>(dtype, row, ids, top)?;
+        } else {
+            rank::<false>(dtype, row, ids, top)?;
+        }
     }
     Ok((experts, weights))
 }

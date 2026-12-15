@@ -167,6 +167,8 @@ pub(in super::super) fn layers<'g>(
         None => Stream::new(d, t)?,
     };
     put(&mut stream.hidden, &hidden)?;
+    let carry = measure::variant(measure::CARRY);
+    let mut previous: Option<CommandEncoder> = None;
     for (i, (bank, &kind)) in banks.iter().zip(kinds).enumerate() {
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
         b.layer = start + i;
@@ -178,7 +180,15 @@ pub(in super::super) fn layers<'g>(
             },
             b.layer,
         );
-        let mut enc = d.command_encoder()?;
+        // Route descriptors are copied by the encoder. Until the next CPU
+        // routing boundary only the GPU touches the FFN scratch and hidden
+        // stream. The next host routing happens after a checked wait.
+        let mut enc = if let Some(mut enc) = previous.take() {
+            enc.memory_barrier();
+            enc
+        } else {
+            d.command_encoder()?
+        };
         stream.read(b, s, &mut enc, false)?;
         let mut pending = None;
         match kind {
@@ -218,7 +228,11 @@ pub(in super::super) fn layers<'g>(
             b.update_bytes(Component::Recurrent(b.layer), bytes(&s.delta.state)?)?;
         }
         stream.write(b, s, &mut enc, true)?;
-        enc.commit_and_wait()?;
+        if carry && i + 1 < banks.len() {
+            previous = Some(enc);
+        } else {
+            enc.commit_and_wait()?;
+        }
         measure::retire();
     }
     for (v, &a) in hidden

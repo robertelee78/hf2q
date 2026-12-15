@@ -97,7 +97,15 @@ impl Delta {
             ("ssm_beta.weight", &self.logits),
             ("ssm_alpha.weight", &self.alpha),
         ] {
-            k.project(enc, dev, w.get(key)?, x, dst)?;
+            k.project_ordered(
+                enc,
+                dev,
+                w.get(key)?,
+                x,
+                dst,
+                false,
+                t == 1 && key == "attn_qkv.weight" && measure::variant(measure::QUERY_AHEAD),
+            )?;
         }
         let committed = b.cache.read(Component::Convolution(b.layer))?;
         let dst = self.history.as_logical_mut_slice::<u8>()?;
@@ -162,13 +170,14 @@ impl Delta {
             &self.gated.with_shape(vec![t * 32, 128])?,
         )?;
         enc.memory_barrier();
-        k.projection(
+        k.project_ordered(
             enc,
             dev,
             w.get("ssm_out.weight")?,
             &self.gated,
             out,
             t == 1 && measure::variant(measure::COMPACT),
+            t == 1 && measure::variant(measure::OUT_AHEAD),
         )?;
         Ok(())
     }
@@ -226,7 +235,7 @@ impl Experts {
 
     fn encode(&self, b: &Block<'_>, enc: &mut CommandEncoder, k: &Kernels, x: &B) -> Result<()> {
         let w = b.weights;
-        k.feed_forward_layout(
+        k.feed_forward_ordered(
             enc,
             b.device,
             FeedForward {
@@ -257,6 +266,11 @@ impl Experts {
                 output: &self.writer,
             },
             measure::variant(measure::SIBLINGS),
+            [
+                measure::variant(measure::SHARED_AHEAD),
+                measure::variant(measure::UP_AHEAD),
+                measure::variant(measure::DOWN_AHEAD),
+            ],
         )?;
         Ok(())
     }
@@ -430,12 +444,14 @@ impl Single {
                 .into_iter()
                 .zip(&self.qsa)
                 {
-                    self.kernels.project(
+                    self.kernels.project_ordered(
                         &mut enc,
                         b.device,
                         b.weight(name)?,
                         &self.attn.mixed,
                         dst,
+                        false,
+                        name == "attn_q.weight" && measure::variant(measure::QUERY_AHEAD),
                     )?;
                 }
                 if measure::enabled(measure::GATE) {
@@ -470,13 +486,14 @@ impl Single {
                     put(&mut self.gated, &y)?;
                     enc = b.device.command_encoder()?;
                 }
-                self.kernels.projection(
+                self.kernels.project_ordered(
                     &mut enc,
                     b.device,
                     b.weight("attn_output.weight")?,
                     &self.gated,
                     &self.branch,
                     measure::variant(measure::COMPACT),
+                    measure::variant(measure::OUT_AHEAD),
                 )?;
             }
         }
