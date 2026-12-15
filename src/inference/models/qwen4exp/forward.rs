@@ -352,6 +352,7 @@ impl Graph<'_> {
             hidden = decoder(0, std::mem::take(&mut hidden), None)?;
             Ok(())
         })?;
+        measure::read(batch.timing());
         for layer in 1..self.descriptor.block {
             hidden = decoder(layer, hidden, (layer == PLE_LAYER).then_some(&batch))?;
         }

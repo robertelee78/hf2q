@@ -52,12 +52,15 @@ fn swiglu(dtype: DType, gate: f32, up: f32) -> f32 {
 }
 
 fn routed<S>(
-    b: &Block<'_, S>,
+    b: &mut Block<'_, S>,
     x: &[f32],
     experts: &[i64],
     weights: &[f32],
     k: usize,
 ) -> Result<Vec<f32>> {
+    if b.dtype == DType::BF16 && b.h == 2048 && x.len() > b.h {
+        return single::routed(b, x, experts, weights);
+    }
     // T visits experts in ascending ID, then torch.where on [rank, token].
     // Keep that order for both the batched projections and rounded index_add_.
     let mut slots: Vec<_> = (0..experts.len()).collect();

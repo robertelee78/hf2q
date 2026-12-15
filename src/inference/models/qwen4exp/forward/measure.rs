@@ -19,6 +19,7 @@ struct Trace {
     drains: Vec<(f64, f64)>,
     projections: Vec<(usize, usize, usize, bool, f64, f64, f64, f64)>,
     decisions: Vec<(f64, String)>,
+    reads: Vec<super::ple::Timing>,
     #[serde(skip)]
     commands: Vec<clock::CommandTimeline>,
 }
@@ -60,6 +61,12 @@ pub(super) fn now() -> f64 {
         clock::now_seconds()
     } else {
         0.
+    }
+}
+
+pub(super) fn read(timing: super::ple::Timing) {
+    if clock::enabled() {
+        TRACE.with_borrow_mut(|t| t.reads.push(timing));
     }
 }
 

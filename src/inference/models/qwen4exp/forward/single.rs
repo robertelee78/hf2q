@@ -293,6 +293,7 @@ pub(super) struct Single {
     branch: B,
     ffn: Mixer,
     experts: Experts,
+    prefill: Option<Prefill>,
 }
 
 impl Single {
@@ -315,6 +316,7 @@ impl Single {
             branch: empty(d, BF16, &[1, 2048])?,
             ffn: Mixer::new(d)?,
             experts: Experts::new(d)?,
+            prefill: None,
         })
     }
 
@@ -471,4 +473,75 @@ pub(super) fn run(b: &mut Block<'_>, kind: Layer, x: Vec<f32>) -> Result<Vec<f32
         *workspace = Some(Single::new(b.device, b.registry)?);
     }
     workspace.as_mut().unwrap().run(b, kind, x)
+}
+
+// One live shape for the entire graph, not an allocation per expert,
+// layer or tail. Discard a mismatched shape before reserving its successor.
+struct Prefill {
+    input: B,
+    packed: B,
+    pair: B,
+    activated: B,
+    output: B,
+}
+impl Prefill {
+    fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
+        let slots = rows * 8;
+        Ok(Self {
+            input: empty(d, BF16, &[rows, 2048])?,
+            packed: empty(d, BF16, &[slots, 2048])?,
+            pair: empty(d, BF16, &[slots, 1024])?,
+            activated: empty(d, BF16, &[slots, 512])?,
+            output: empty(d, BF16, &[rows, 2048])?,
+        })
+    }
+}
+
+/// Multi-row prefill uses host routing. A disputed single-row router
+/// still falls through to the independent per-expert implementation.
+pub(super) fn routed<S>(
+    b: &mut Block<'_, S>,
+    x: &[f32],
+    experts: &[i64],
+    weights: &[f32],
+) -> Result<Vec<f32>> {
+    use mlx_native::ops::grouped_delta::single::Packed;
+    let d = b.device;
+    let rows = x.len() / 2048;
+    let mut workspace = b.dense.single.borrow_mut();
+    if workspace.is_none() {
+        *workspace = Some(Single::new(d, b.registry)?);
+    }
+    let state = workspace.as_mut().unwrap();
+    if state
+        .prefill
+        .as_ref()
+        .is_none_or(|s| s.input.shape()[0] != rows)
+    {
+        state.prefill = None;
+        state.prefill = Some(Prefill::new(d, rows)?);
+    }
+    let s = state.prefill.as_mut().unwrap();
+    for (dst, &src) in s.input.as_logical_mut_slice::<bf16>()?.iter_mut().zip(x) {
+        *dst = bf16::from_f32(src);
+    }
+    let mut enc = d.command_encoder()?;
+    state.kernels.routed(
+        &mut enc,
+        d,
+        experts,
+        weights,
+        Packed {
+            input: &s.input,
+            gate_up_bank: b.weight("ffn_gate_up_exps.weight")?,
+            down_bank: b.weight("ffn_down_exps.weight")?,
+            silu: &state.experts.silu,
+            packed: &s.packed,
+            pair: &s.pair,
+            activated: &s.activated,
+            output: &s.output,
+        },
+    )?;
+    enc.commit_and_wait()?;
+    floats(&s.output)
 }
