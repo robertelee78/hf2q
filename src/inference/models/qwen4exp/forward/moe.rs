@@ -115,7 +115,9 @@ pub(super) fn apply<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
     let (experts, weights) = route(b.dtype, logits, x.len() / b.h, k)?;
     b.capture("weights", &weights);
     b.integers("experts", &experts);
+    super::measure::mark("routed", b.layer);
     let mut out = routed(b, x, &experts, &weights, k)?;
+    super::measure::mark("shared_gate", b.layer);
     let gates = b.linear("ffn_gate_inp_shexp.weight", x)?;
     for ((dst, row), gate) in out
         .chunks_exact_mut(b.h)

@@ -7,6 +7,7 @@ mod dense;
 mod gdn;
 mod joint;
 mod load;
+pub(crate) mod measure;
 mod mixer;
 mod moe;
 #[cfg(test)]
@@ -129,6 +130,7 @@ impl Block<'_> {
         mut x: Vec<f32>,
         batch: Option<&ple::Batch<'_>>,
     ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
+        measure::mark("ple", self.layer);
         self.capture("input", &x);
         let mut norm = None;
         if let Some(batch) = batch {
@@ -152,24 +154,38 @@ impl Block<'_> {
             }
             norm = Some(normalized);
         }
+        measure::mark("attn_read", self.layer);
         self.capture("attn.input", &x);
         let (mixed, inject) = mixer::read(self, "attn", &x)?;
         self.capture("attn.mixed", &mixed);
         self.capture("attn.inject", &inject);
+        measure::mark(
+            match kind {
+                Layer::DeltaNet => "gdn",
+                Layer::Qsa => "qsa",
+            },
+            self.layer,
+        );
         let branch = match kind {
             Layer::DeltaNet => gdn::apply(self, &mixed)?,
             Layer::Qsa => attention::apply(self, &mixed)?,
         };
         self.capture("branch", &branch);
+        measure::mark("attn_write", self.layer);
         let residual = mixer::write(self, &x, &branch, &inject)?;
         self.capture("ffn.input", &residual);
+        measure::mark("ffn_read", self.layer);
         let (mixed, inject) = mixer::read(self, "ffn", &residual)?;
         self.capture("ffn.mixed", &mixed);
         self.capture("ffn.inject", &inject);
+        measure::mark("moe", self.layer);
         let writer = moe::apply(self, &mixed)?;
         self.capture("writer", &writer);
+        measure::mark("ffn_write", self.layer);
         let post = mixer::write(self, &residual, &writer, &inject)?;
         self.capture("post", &post);
+        measure::retire();
+        measure::mark("between", self.layer);
         Ok((post, norm))
     }
 }
@@ -286,6 +302,7 @@ impl Graph<'_> {
             table.charge().envelope.precision.dtype() == self.dtype,
             Refusal::History
         );
+        measure::mark("embedding", 0);
         let mut hidden = Vec::with_capacity(tokens.len() * 4 * h);
         self.append_input(&mut hidden, tokens, &media)?;
         let plan = qwen4::plan();
@@ -316,6 +333,7 @@ impl Graph<'_> {
                 }
                 Ok(post)
             };
+        measure::mark("gather", 0);
         let batch = table.gather(slot, tokens, cancel, || {
             hidden = decoder(0, std::mem::take(&mut hidden), None)?;
             Ok(())
@@ -337,15 +355,18 @@ impl Graph<'_> {
             observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
             qsa_probe: false,
         };
+        measure::mark("head_mixer", layer);
         b.capture("mtp.capture", &pre_mixer);
         let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
         b.capture("collapse", &collapse);
+        measure::mark("head", layer);
         let logits = b.linear("output.weight", &collapse)?;
         ensure!(
             logits.iter().all(|v| v.is_finite()),
             "nonfinite Qwen4 logits"
         );
         b.capture("logits", &logits);
+        measure::mark("publish", layer);
         let boundaries = [tokens.len()];
         let pending = batch.roll(
             slot,
@@ -361,6 +382,8 @@ impl Graph<'_> {
             Ok(Payload::Host(&data.1))
         })?;
         ready.publish();
+        measure::retire();
+        measure::mark("step_done", layer);
         Ok(Output { logits, pre_mixer })
     }
 }

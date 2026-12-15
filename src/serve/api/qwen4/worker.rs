@@ -81,6 +81,7 @@ impl<'d> Lane<'d> {
         );
         let cache = self.slot.cache()?;
         let start = cache.progress().target.physical;
+        forward::measure::window(start, ids.len());
         tokens(&mut self.tokens, start, ids);
         // A native failure can invalidate device state. Decoder/protocol
         // failures are lane-local and only invalidate the active transaction.
@@ -116,6 +117,7 @@ impl Graph for Lane<'_> {
             self.step(chunk, cancel)?;
         }
         ensure!(!cancel(), "cancelled Qwen4 prefill");
+        forward::measure::mark("checkpoint", 0);
         self.slot.checkpoint()?;
         Ok((cached, self.step(std::slice::from_ref(last), cancel)?))
     }

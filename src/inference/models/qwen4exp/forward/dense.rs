@@ -140,6 +140,7 @@ impl<'d> Dense<'d> {
         );
         let m = x.len() / k;
         let device = self.device;
+        let begin = super::measure::now();
         let out = empty(device, DType::F32, &[m, n])?;
         let pad = w.dtype() == DType::F32 && k < 32;
         let wide;
@@ -149,6 +150,7 @@ impl<'d> Dense<'d> {
         } else {
             (upload(device, DType::F32, &[m, k], x)?, w, k)
         };
+        let encode = super::measure::now();
         let mut enc = device.command_encoder()?;
         let mut registry = self.pipelines.borrow_mut();
         let (m, n, k) = (m as u32, n as u32, k as u32);
@@ -186,11 +188,14 @@ impl<'d> Dense<'d> {
             _ => anyhow::bail!("unsupported Qwen4 projection weight"),
         }
         enc.commit_and_wait()?;
-        Ok(out
+        let ready = super::measure::now();
+        let values = out
             .as_logical_slice::<f32>()?
             .iter()
             .map(|&v| round(w.dtype(), v))
-            .collect())
+            .collect();
+        super::measure::projection(m, n, k, w.dtype() == DType::BF16, begin, encode, ready);
+        Ok(values)
     }
 }
 

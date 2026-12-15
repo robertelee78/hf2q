@@ -1,6 +1,7 @@
 //! A request owns one decoder, output reservation and clock across every
 //! scheduling cut. Never reconstruct grammar, penalties or RNG on resume.
 use super::*;
+use crate::inference::models::qwen4exp::forward::measure;
 use anyhow::Context;
 
 pub(super) struct Turn {
@@ -51,6 +52,7 @@ impl Job {
             turn.end(None);
             return Ok(());
         }
+        let trial = measure::Session::begin(&turn.id);
         let result = (|| {
             let (cached, mut row) =
                 graph.prefill(&turn.decoder.req.prompt, &|| turn.cancelled())?;
@@ -60,6 +62,8 @@ impl Job {
             );
             turn.cached = cached;
             loop {
+                measure::decision(row);
+                measure::mark("sample", 0);
                 if let Some(done) = turn.consume(row)? {
                     return Ok::<_, anyhow::Error>(done);
                 }
@@ -68,11 +72,21 @@ impl Job {
                     .generated
                     .last()
                     .context("missing Qwen4 token")?;
+                measure::mark("decode", 0);
                 row = graph.decode(id, &|| turn.cancelled())?;
             }
         })();
         let commit = result.is_ok() && !turn.cancelled();
+        measure::mark("finish", 0);
         graph.finish(commit)?;
+        if let Some(t) = trial {
+            t.finish(
+                &turn.decoder.req.prompt,
+                turn.cached,
+                &turn.decoder.generated,
+                commit,
+            )?;
+        }
         match result {
             Ok(event) => {
                 turn.end(commit.then_some(event));
