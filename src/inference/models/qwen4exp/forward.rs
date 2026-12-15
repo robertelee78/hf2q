@@ -368,10 +368,7 @@ impl Graph<'_> {
             && measure::experiment(measure::DEVICE_PLE);
         let whole =
             with_ple && measure::experiment(measure::FULL_CHAIN) && measure::enabled(measure::FOLD);
-        // No work for a future token. The settled history and this token's
-        // embedding are independent of the n-gram SSD read for this position.
-        let overlap_read = whole && measure::experiment(measure::START_ZERO);
-        let gathered = if whole && !overlap_read {
+        let gathered = if whole {
             measure::mark("gather_embedding", 0);
             Some(table.gather(slot, tokens, cancel, || {
                 self.append_input(&mut hidden, tokens, &media)
@@ -386,7 +383,6 @@ impl Graph<'_> {
         let mut classified = None;
         let mut destinations = self.dense.recurrent.borrow_mut();
         let mut staged = single::Staged::new(&mut destinations);
-        let mut early = None;
         let stream = observer.is_none()
             && h == 2048
             && self.dtype == DType::BF16
@@ -414,17 +410,6 @@ impl Graph<'_> {
                 observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
                 qsa_probe: false,
             };
-            if overlap_read && batch.is_none() {
-                // This is the current token, never the next one. Only the
-                // first layer is independent of the pending n-gram lookup.
-                early = Some(single::start_zero(
-                    &mut b,
-                    plan[0],
-                    &x,
-                    self.descriptor.block,
-                )?);
-                return Ok(x);
-            }
             let resident_first = layer == 0
                 && if stream {
                     measure::experiment(measure::WIDE_ZERO)
@@ -461,7 +446,6 @@ impl Graph<'_> {
                     cancel,
                     measure::enabled(measure::OUTPUT).then_some(&mut staged),
                     device_ple.map(|p| (p.bf16_bits(), &mut normalized)),
-                    early.take(),
                     if emit
                         && end == self.descriptor.block
                         && measure::variant(measure::TAIL)

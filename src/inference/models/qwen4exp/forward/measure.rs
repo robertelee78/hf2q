@@ -70,13 +70,12 @@ pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
 const DEFAULT_MASK: u64 = 17616955842097053695;
 pub(super) const QSA_SCRATCH: u64 = 1 << 62;
-pub(super) const SHUFFLE_ROUTE: u64 = 1 << 63;
-pub(super) const SCAN_ONE: u64 = 1 << 59;
+pub(super) const SPLIT_GATE: u64 = 1 << 63;
 pub(super) const SCAN_MANY: u64 = 1 << 60;
 pub(in super::super) fn scan(rows: usize) -> bool {
-    experiment(if rows == 1 { SCAN_ONE } else { SCAN_MANY })
+    rows > 1 && experiment(SCAN_MANY)
 }
-pub(super) const START_ZERO: u64 = 1 << 61;
+pub(super) const FUSE_GATE: u64 = 1 << 61;
 pub(super) const TILE_OUT: u64 = 1 << 48;
 pub(super) const TILE_Z: u64 = 1 << 49;
 pub(super) const TILE_Q: u64 = 1 << 50;

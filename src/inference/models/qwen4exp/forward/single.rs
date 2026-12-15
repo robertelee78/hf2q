@@ -294,7 +294,10 @@ impl Experts {
                 measure::experiment(measure::TILE_DOWN),
                 measure::experiment(measure::TILE_SCALE),
             ],
-            measure::experiment(measure::SHUFFLE_ROUTE),
+            [
+                measure::experiment(measure::FUSE_GATE),
+                measure::experiment(measure::SPLIT_GATE),
+            ],
         )?;
         Ok(())
     }
@@ -745,26 +748,6 @@ impl<'a> Staged<'a> {
     }
 }
 
-/// Encode the current token's first layer while the PLE read runs. No
-/// submission yet: failure drops the encoder without touching device state.
-pub(super) fn start_zero(
-    b: &mut Block<'_>,
-    kind: Layer,
-    x: &[f32],
-    layers: usize,
-) -> Result<CommandEncoder> {
-    ensure!(
-        b.layer == 0 && matches!(kind, Layer::DeltaNet),
-        "invalid Qwen4 lead command"
-    );
-    let mut w = workspace(b, layers)?;
-    let state = &mut w[0];
-    put(&mut state.input, x)?;
-    measure::mark("encode_zero", 0);
-    let enc = b.device.command_encoder()?;
-    state.encode(b, kind, enc, None, false)
-}
-
 // With on-device QSA preparation every layer may be chained. Retain each
 // layer's independent outputs until left-to-right route confirmation.
 pub(super) fn chain<'g>(
@@ -775,7 +758,6 @@ pub(super) fn chain<'g>(
     cancel: &AtomicBool,
     mut staged: Option<&mut Staged<'_>>,
     mut ple: Option<(&[u16], &mut Option<B>)>,
-    mut early: Option<CommandEncoder>,
     head: Option<(Weights<'g>, &mut Option<B>)>,
     #[cfg(test)] mut after_command: Option<&mut dyn FnMut(&mut [Single]) -> Result<()>>,
 ) -> Result<Vec<f32>> {
@@ -788,12 +770,7 @@ pub(super) fn chain<'g>(
         .transpose()?;
     let mut first = 0;
     while first < banks.len() {
-        if early.is_none() {
-            put(&mut states[first].input, &hidden)?;
-        }
-        // Replay starts at a corrected residual, never a second layer zero.
-        let zero = early.take();
-        let begin = first + usize::from(zero.is_some());
+        put(&mut states[first].input, &hidden)?;
         // The first three settled-history readers can execute while the host
         // encodes the rest. Both command buffers use the same tracked queue;
         // the second consumes the first's residual, not any published state.
@@ -801,11 +778,8 @@ pub(super) fn chain<'g>(
         let mut submitted = None;
         let mut classifying = None;
         let suffix = (|| -> Result<()> {
-            let mut enc = match zero {
-                Some(prefix) => prefix,
-                None => b.device.command_encoder()?,
-            };
-            for index in begin..banks.len() {
+            let mut enc = b.device.command_encoder()?;
+            for index in first..banks.len() {
                 ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
                 if pipeline && index == first + 3 {
                     let next = b.device.command_encoder()?;
