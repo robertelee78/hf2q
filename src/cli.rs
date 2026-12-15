@@ -442,7 +442,7 @@ pub struct ConvertCliArgs {
         requires = "hf_dir",
         conflicts_with_all = [
             "repo", "revision", "source_repo", "source_revision", "source_ref", "quant",
-            "output", "no_clobber", "imatrix", "imatrix_corpus", "imatrix_out",
+            "output", "imatrix", "imatrix_corpus", "imatrix_out",
             "imatrix_n_ctx", "mmproj", "text_only", "mmproj_output"
         ]
     )]
@@ -562,7 +562,7 @@ pub struct ConvertCliArgs {
     pub output: Option<PathBuf>,
 
     /// Internal no-replace publication contract used by managed conversion.
-    #[arg(long, hide = true, default_value_t = false)]
+    #[arg(long, hide = true, default_value_t = false, conflicts_with = "experimental_catalog")]
     pub no_clobber: bool,
 
     /// Build and report the exact tensor/type/byte plan without creating
@@ -869,6 +869,10 @@ pub struct SmokeArgs {
 }
 
 #[derive(clap::Args, Debug)]
+// Keep the public catalog flag free of references to hidden flags: shell
+// completion projects only public arguments. Enforce exclusivity on `info`.
+#[command(group(clap::ArgGroup::new("inspection_mode")
+    .args(["experimental_catalog", "experimental_qwen4_ple"])))]
 pub struct InfoArgs {
     /// Path to the text-model GGUF to inspect.
     #[arg(
@@ -886,7 +890,7 @@ pub struct InfoArgs {
         value_name = "GGUF_ARCH",
         conflicts_with_all = [
             "ctx", "scheduler", "max_slots", "kv_cache_budget", "kv_persist_path",
-            "kv_persist_budget", "slot_spill_budget", "experimental_qwen4_ple"
+            "kv_persist_budget", "slot_spill_budget"
         ]
     )]
     pub experimental_catalog: Option<String>,
