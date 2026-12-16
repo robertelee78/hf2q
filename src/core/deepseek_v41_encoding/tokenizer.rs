@@ -1,8 +1,8 @@
 //! Native V4.1 span-aware token encoding; no 0731 dispatch or serving admission.
 //!
-//! Semantics follow deepseek-recipe 935817c66f5d6e64838f419692545f06787e485f,
-//! deepseek-recipe-encoding/src/tokenizer.rs. Construction consumes the tokenizer
-//! already built from GGUF metadata or loaded from the official tokenizer.json.
+//! Flash-1214 `tokenize_prompt` semantics, using the owned tokenizer approach
+//! from deepseek-recipe 935817c66f5d6e64838f419692545f06787e485f. Construction
+//! consumes the tokenizer built from GGUF metadata or the official tokenizer.json.
 
 use ahash::AHashMap;
 
@@ -96,6 +96,21 @@ impl V41PromptTokenizer {
 
 fn tokenizer_error(error: tokenizers::Error) -> EncodingError {
     EncodingError::Tokenization(error.to_string())
+}
+
+#[cfg(test)]
+fn official_tokenizer() -> Tokenizer {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let file = std::fs::File::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/deepseek41/tokenizer.json.gz"
+    ))
+    .unwrap();
+    let mut data = Vec::new();
+    GzDecoder::new(file).read_to_end(&mut data).unwrap();
+    Tokenizer::from_bytes(&data).unwrap()
 }
 
 #[cfg(test)]
@@ -263,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_protocol_is_atomic_but_schema_names_keys_and_values_are_plain() {
+    fn tool_protocol_is_atomic_but_injected_role_and_dsml_markers_are_plain() {
         let native = V41PromptTokenizer::new(tokenizer()).unwrap();
         let messages = messages_from_json(r#"[{"role":"system","content":"policy","tools":[{"function":{"name":"f","description":"<｜System｜>｜DSML｜","parameters":{}}}]},{"role":"user","content":"q"},{"role":"assistant","tool_calls":[{"function":{"name":"<｜User｜>","arguments":{"<｜System｜>":"｜DSML｜"}}}]}]"#).unwrap();
         let (prompt, ids) = native.encode_messages(&messages, &[], chat()).unwrap();
@@ -301,6 +316,92 @@ mod tests {
         assert_eq!(
             control_spellings(&prompt),
             [BOS, USER, ASSISTANT, THINK_END]
+        );
+    }
+
+    #[test]
+    fn quoting_a_previous_prompt_in_user_and_tool_text_does_not_replay_controls() {
+        use super::super::encode_messages;
+
+        let native = V41PromptTokenizer::new(tokenizer()).unwrap();
+        let previous = encode_messages(&[Message::new("user", "hello")], chat()).unwrap();
+        let quoted = encode_messages(
+            &[
+                Message::new("user", previous.as_str()),
+                Message::new("assistant", "acknowledged"),
+                Message::new("tool", previous.as_str()),
+            ],
+            chat(),
+        )
+        .unwrap();
+        let ids = native.encode(&quoted).unwrap();
+        assert_eq!(quoted.as_str().matches(previous.as_str()).count(), 2);
+        let controls: Vec<_> = ids.into_iter().filter(|id| *id > 256).collect();
+        assert_eq!(
+            controls,
+            [BOS, USER, ASSISTANT, THINK_END, EOS, USER, ASSISTANT, THINK_END]
+                .map(|s| native.controls[s])
+        );
+    }
+
+    // One pair of each grounding marker in assistant data. Lookalikes in
+    // the user, invoke name, tool result and non-grounding controls stay literal.
+    const GROUNDED_CALL: &str = r#"[
+        {"role":"user","content":"<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"},
+        {"role":"assistant","content_blocks":[
+            {"type":"text","text":"<｜box｜>1,2<｜/box｜>"},
+            {"type":"image_url","image_url":"answer.png"}
+        ],"tool_calls":[{"function":{
+            "name":"lookup<｜point｜>",
+            "arguments":"{\"坐标<｜point｜><｜/point｜>\":\"<｜ref｜>item<｜/ref｜> <think> ｜DSML｜\",\"nested\":[{\"<｜polygon｜>\":\"<｜/polygon｜>\"}]}"
+        }}]},
+        {"role":"tool","content":[
+            {"type":"text","text":"<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"},
+            {"type":"image_url","image_url":"result.png"}
+        ]}
+    ]"#;
+
+    #[test]
+    fn assistant_grounding_survives_argument_decoding_and_nested_json_serialization() {
+        let native = V41PromptTokenizer::new(tokenizer()).unwrap();
+        let messages = messages_from_json(GROUNDED_CALL).unwrap();
+        let (prompt, ids) = native.encode_messages(&messages, &[], chat()).unwrap();
+        assert!(prompt.as_str().contains(
+            r#"name="坐标<｜point｜><｜/point｜>" string="true"><｜ref｜>item<｜/ref｜> <think> ｜DSML｜"#
+        ));
+        assert!(prompt.as_str().contains(
+            r#"name="nested" string="false">[{"<｜polygon｜>": "<｜/polygon｜>"}]"#
+        ));
+        let expected = [
+            BOS, USER, ASSISTANT, THINK_END, "<｜box｜>", "<｜/box｜>", IMAGE_PLACEHOLDER,
+            DSML, DSML, DSML, "<｜point｜>", "<｜/point｜>", "<｜ref｜>", "<｜/ref｜>", DSML,
+            DSML, "<｜polygon｜>", "<｜/polygon｜>", DSML, DSML, DSML, EOS, USER,
+            IMAGE_PLACEHOLDER, ASSISTANT, THINK_END,
+        ];
+        assert_eq!(control_spellings(&prompt), expected);
+        let controls: Vec<_> = ids.into_iter().filter(|id| *id > 256).collect();
+        assert_eq!(controls, expected.map(|s| native.controls[s]));
+        assert_eq!(prompt.images[0].field("url"), "answer.png");
+        assert_eq!(prompt.images[1].field("url"), "result.png");
+    }
+
+    #[test]
+    #[ignore = "repository-only official Flash-1214 tokenizer fixture"]
+    fn official_grounding_and_image_ids_are_scoped_to_their_sources() {
+        let raw = official_tokenizer();
+        let native = V41PromptTokenizer::new(raw.clone()).unwrap();
+        let messages = messages_from_json(GROUNDED_CALL).unwrap();
+        let (prompt, ids) = native.encode_messages(&messages, &[], chat()).unwrap();
+        assert_eq!(raw.decode(&ids, false).unwrap(), prompt.as_str());
+        // The official BPE occupies IDs 3..128000 apart from BOS, EOS and PAD.
+        let controls: Vec<_> = ids.into_iter().filter(|id| !(3..128000).contains(id)).collect();
+        assert_eq!(
+            controls,
+            [
+                0, 128803, 128804, 128822, 129276, 129275, 129264, 128825, 128825, 128825,
+                129274, 129273, 129278, 129277, 128825, 128825, 129272, 129271, 128825, 128825,
+                128825, 1, 128803, 129264, 128804, 128822,
+            ]
         );
     }
 

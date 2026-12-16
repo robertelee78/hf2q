@@ -1,5 +1,5 @@
-//! Ports every parameterized case in pinned `encoding/test_encoding.py` (55 cases),
-//! plus malformed-output, ordering and argument-normalization consumer regressions.
+//! Flash-1214 `encoding/test_encoding.py` rendering and parsing cases plus
+//! consumer regressions. Token ID and control span cases live in `tokenizer`.
 use super::*;
 
 const TOOL: &str = r#"{"type":"function","function":{"name":"lookup","description":"Look up a value","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}}}"#;
@@ -19,10 +19,14 @@ fn options(mode: ThinkingMode) -> EncodeOptions {
     EncodeOptions::new(mode)
 }
 fn chat(messages: &[Message]) -> String {
-    encode_messages(messages, options(ThinkingMode::Chat)).unwrap()
+    encode_messages(messages, options(ThinkingMode::Chat))
+        .unwrap()
+        .into_text()
 }
 fn thinking(messages: &[Message]) -> String {
-    encode_messages(messages, options(ThinkingMode::Thinking)).unwrap()
+    encode_messages(messages, options(ThinkingMode::Thinking))
+        .unwrap()
+        .into_text()
 }
 fn tool() -> ToolDefinition {
     serde_json::from_str(TOOL).unwrap()
@@ -146,7 +150,7 @@ fn v41_maps_all_seven_reference_efforts() {
         opts.reasoning_effort = ReasoningEffort::try_from(&value(effort)).unwrap();
         let prompt = encode_messages(&[Message::new("user", "question")], opts).unwrap();
         assert_eq!(
-            prompt,
+            prompt.as_str(),
             format!(
                 "{BOS}{}{USER}question{ASSISTANT}{THINK_START}",
                 budget(expected)
@@ -179,14 +183,16 @@ fn v41_chat_mode_has_no_reasoning_effort_or_system_token() {
     let mut opts = options(ThinkingMode::Chat);
     opts.reasoning_effort = ReasoningEffort::new(100).unwrap();
     assert_eq!(
-        encode_messages(&[Message::new("user", "hello")], opts).unwrap(),
+        encode_messages(&[Message::new("user", "hello")], opts)
+            .unwrap()
+            .as_str(),
         format!("{BOS}{USER}hello{ASSISTANT}{THINK_END}")
     );
 }
 
 #[test]
-fn v41_rejects_all_four_out_of_range_or_unknown_efforts() {
-    for effort in ["-1", "0", "101", "\"medium\""] {
+fn v41_rejects_out_of_range_or_unknown_efforts() {
+    for effort in ["-1", "0", "101", "\"medium\"", "\"xhigh\""] {
         assert!(
             ReasoningEffort::try_from(&value(effort)).is_err(),
             "{effort}"
@@ -220,7 +226,13 @@ fn v41_mid_conversation_system_message() {
     );
     let mut opts = options(ThinkingMode::Thinking);
     opts.reasoning_effort = ReasoningEffort::new(88).unwrap();
-    assert_eq!(encode_messages(&history, opts).unwrap(), format!("{BOS}{}sys{USER}q1{ASSISTANT}{THINK_END}a1{EOS}{SYSTEM}mid sys{ASSISTANT}{THINK_START}", budget(88)));
+    assert_eq!(
+        encode_messages(&history, opts).unwrap().as_str(),
+        format!(
+            "{BOS}{}sys{USER}q1{ASSISTANT}{THINK_END}a1{EOS}{SYSTEM}mid sys{ASSISTANT}{THINK_START}",
+            budget(88)
+        )
+    );
 }
 
 #[test]
@@ -574,7 +586,7 @@ fn examples_harmony_cases_encode() {
     assert!(prompt.ends_with(&format!("{ASSISTANT}{THINK_END}")));
 }
 
-// Additional acceptance boundaries not explicitly asserted by the upstream 55 cases.
+// Additional acceptance boundaries not explicitly asserted by the upstream cases.
 #[test]
 fn argument_normalization_preserves_order_and_original_non_object_fallbacks() {
     for (arguments, parameters) in [

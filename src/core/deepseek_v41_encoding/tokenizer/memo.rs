@@ -1,4 +1,4 @@
-//! Per-engine memo for ordinary Flash-1017 text. Never cache rendered control
+//! Per-engine memo for ordinary Flash-1214 text. Never cache rendered control
 //! spans, image positions, conversation state, or an unverified digest.
 
 use std::collections::VecDeque;
@@ -96,10 +96,10 @@ impl SpanMemo {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::core::deepseek_v41_encoding::{
+    use super::super::super::{
         messages_from_json, EncodeOptions, Message, ThinkingMode, V41PromptTokenizer,
     };
+    use super::*;
 
     #[test]
     fn only_split_between_lf_and_ascii_letter() {
@@ -126,19 +126,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "repository-only official 1017 tokenizer fixture"]
+    #[ignore = "repository-only official Flash-1214 tokenizer fixture"]
     fn official_memo_matches_unsplit_after_boundary_edits() {
-        use flate2::read::GzDecoder;
-        use std::io::Read;
-
-        let file = std::fs::File::open(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/deepseek41/tokenizer.json.gz"
-        ))
-        .unwrap();
-        let mut data = Vec::new();
-        GzDecoder::new(file).read_to_end(&mut data).unwrap();
-        let raw = Tokenizer::from_bytes(&data).unwrap();
+        let raw = super::super::official_tokenizer();
         let oracle = V41PromptTokenizer::new(raw.clone()).unwrap();
         let served = V41PromptTokenizer::for_embedded(raw).unwrap();
         let mut seed = 1017u32;

@@ -9,10 +9,6 @@ use super::envelope::{flash1017_checkpoint, Envelope, Target};
 use crate::core::{bounded_file::StableRegularFile, split_artifact::ResolvedSplitBundle};
 use crate::inference::models::deepseek4::{resource_admission::ResourcePlan, ARCH_DEEPSEEK41};
 
-// ADR-066-c9a-lossless-results.json: the independently audited local conversion
-// has no Hub receipt. This is the ordered text-set digest, NOT a filename,
-// profile, generation UUID, or a claim that all local conversions are trusted.
-const AUDITED_TEXT: &str = "942dc3b67b5cb54db2db160a7ae2244d9472f90ec1a88ae1c529ed317835678b";
 const MAX_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn read(
@@ -24,21 +20,18 @@ pub(crate) fn read(
     let text = &bundle.manifest().text;
     let checkpoint = flash1017_checkpoint();
     let receipt = crate::serve::api::local_artifacts::split_conversion_receipt(bundle)?;
-    if let Some(source) = receipt.as_ref().and_then(|r| r.source.as_remote()) {
-        let declared = super::source_identity::remote_checkpoint(source, gguf)?;
-        checkpoint.validate_for(&declared)?;
-    } else {
-        ensure!(
-            text.identity_sha256 == AUDITED_TEXT,
-            "Flash-1017 GLP needs the audited text set or a checkpoint-bound conversion receipt"
-        );
-    }
-    let len = std::fs::metadata(path).context("inspect Flash-1017 GLP file")?.len();
-    ensure!(len <= MAX_VECTOR_BYTES, "Flash-1017 GLP exceeds 64 MiB");
+    let source = receipt
+        .as_ref()
+        .and_then(|r| r.source.as_remote())
+        .context("Flash-1214 GLP needs a checkpoint-bound conversion receipt")?;
+    let declared = super::source_identity::remote_checkpoint(source, gguf)?;
+    checkpoint.validate_for(&declared)?;
+    let len = std::fs::metadata(path).context("inspect Flash-1214 GLP file")?.len();
+    ensure!(len <= MAX_VECTOR_BYTES, "Flash-1214 GLP exceeds 64 MiB");
     let bytes = StableRegularFile::open_operator_path_exact(path, len)?
-        .context("Flash-1017 GLP must be a regular file")?
+        .context("Flash-1214 GLP must be a regular file")?
         .read_bounded(MAX_VECTOR_BYTES)?
-        .context("Flash-1017 GLP changed while reading")?;
+        .context("Flash-1214 GLP changed while reading")?;
     let target = Target {
         architecture: ARCH_DEEPSEEK41,
         checkpoint: &checkpoint,
@@ -46,7 +39,7 @@ pub(crate) fn read(
         hidden: u32::try_from(text.embedding_length)?,
         residual_streams: 4,
     };
-    Envelope::read(&bytes, &target, alpha).context("bind Flash-1017 GLP envelope")
+    Envelope::read(&bytes, &target, alpha).context("bind Flash-1214 GLP envelope")
 }
 
 pub(crate) fn plan(envelope: &Envelope, plan: &mut ResourcePlan) -> Result<()> {
@@ -54,6 +47,6 @@ pub(crate) fn plan(envelope: &Envelope, plan: &mut ResourcePlan) -> Result<()> {
     let vector = envelope.vector();
     let bytes = (vector.layers.len() * vector.width * size_of::<f32>()) as u64;
     plan.resident_body_bytes = plan.resident_body_bytes.checked_add(2 * bytes)
-        .context("Flash-1017 GLP resident size overflow")?;
+        .context("Flash-1214 GLP resident size overflow")?;
     Ok(())
 }

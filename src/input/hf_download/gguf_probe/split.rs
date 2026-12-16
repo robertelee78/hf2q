@@ -36,6 +36,15 @@ fn metadata<'a>(
                 b"split.no" => Some((2, index as u64)),
                 b"split.count" => Some((2, shards as u64)),
                 b"split.tensors.count" => Some((5, B2_TENSORS)),
+                // The 1214 publisher pads some tensor directories to a 4 KiB
+                // boundary. A zero-length string also occurs on UD-Q2_K_XL.
+                b"unsloth.reflink_pad" if index != 0 && kind == 8 => {
+                    let pad = reader.string()?;
+                    if pad.len() >= 4096 || pad.iter().any(|&byte| byte != b' ') {
+                        return Err("invalid split reflink padding".into());
+                    }
+                    continue;
+                }
                 _ if index != 0 || key.starts_with(b"split.") => {
                     return Err(format!("unexpected metadata on split member {index}"));
                 }

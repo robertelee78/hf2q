@@ -1,6 +1,39 @@
 # ADR-066 reference lock
 
 Authority: [accepted ADR-066, B2](../adr/ADR-066-deepseek-v41-flash.md#b2-pin-the-v41-reference-identities), approved at `c8a5fc8f9cf1479ed62f5f4c0bd987e13c86242a`.
+Current checkpoint: **DeepSeek-V4.1-Flash-1214**. Reference update based on `17a777ed350d9edc45b319fb7bf1ea5ba676d606`.
+
+The [inventory](adr066-reference-inventory.json) binds Git blob identities and sizes for every member, plus LFS sizes and SHA-256 where applicable. No model is selected from a mutable branch. A Git blob identity hashes `blob <size>\0<payload>`, not the payload alone.
+
+| Role | Pinned revision | Members |
+|---|---|---:|
+| lossless | [ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless @ `460273ee9ae2d5744f580006950c7d5e2581a707`](https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless/tree/460273ee9ae2d5744f580006950c7d5e2581a707) | 104 |
+| official | [deepseek-ai/DeepSeek-V4.1-Flash-1214 @ `1589ebaad349c28fa53ee02584ff0b48c1728522`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522) | 85 |
+| official_previous | [deepseek-ai/DeepSeek-V4.1-Flash-1017 @ `08c8657f02291e11b6f6b63e0e16014f8e748518`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518) | 84 |
+| unsloth | [unsloth/DeepSeek-V4.1-Flash-1214-GGUF @ `d84dcdef7b153330554f89c54070152486b12b8f`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f) | 98 |
+
+`official_previous` is for comparison only. The 48 official weight hashes all changed. The tokenizer, configuration and 96,085 tensor names match, but the template, encoder, and placement of 256 vision tensors differ. Use 1214's own DSpark. The new encoder SHA-256 is `bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f`. The five output fixtures are unchanged. The peer pack (512,229,848,042 bytes) shares the template, tokenizer files and both Engram shard identities with this checkpoint.
+
+Bounded reads of the 192-byte standalone table headers and split-set directories establish the following 1214 storage types. The split numbers are one-based. Inventory membership does not admit a new profile or establish quality.
+
+| Selector | Engram | Table shard / count |
+|---|---|---|
+| UD-IQ1_S; UD-IQ1_M (excluded) | IQ4_NL | 5/5 |
+| UD-IQ2_XXS | Q5_K | 6/6 |
+| UD-Q2_K_XL | Q5_K | 7/7 |
+| UD-IQ3_XXS | Q6_K | 7/7 |
+| UD-IQ3_S | Q6_K | 8/8 |
+| UD-Q3_K_XL | Q8_0 | 8/8 |
+| UD-Q4_K_XL; Q8_0 | Q8_0 | 8/9 |
+| UD-Q8_K_XL | fork MXFP8 (43) | 8/9 |
+| BF16 | BF16 | 8/9 |
+
+The primary peer is [mlx-serve v26.12.4](https://github.com/ddalcu/mlx-serve/tree/83e69b6f65749c5e677364985e0c1334648226ad), binary SHA-256 `87e239c015ae950b10e302e6c868f7c437cfcd4c8dde87ad154fbcbd09b9c5f3`. The tag identifies comparison source, not a build attestation. Reproduce with `python3 scripts/verify_adr066_reference_lock.py --hub --sources --geometry --goldens`; verify each local pack separately with `--pack official` or `--pack lossless`, `--local PATH --allow-large-payload` in a reserved window. Metadata is not a payload, runtime or performance receipt.
+
+## Historical 1017 lock and measurements
+
+All material below describes the earlier checkpoint and tool versions only. Use the [historical inventory](https://github.com/robertelee78/hf2q/blob/17a777ed350d9edc45b319fb7bf1ea5ba676d606/docs/research/adr066-reference-inventory.json) with the corresponding scripts when interpreting older receipts. Do not use it to qualify 1214.
+
 Implementation base: `5f3d488895aa47d2aad3e7f31a7cdfc62182bc1a`.
 
 The complete machine-readable lock is [adr066-reference-inventory.json](adr066-reference-inventory.json).

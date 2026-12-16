@@ -124,9 +124,9 @@ struct Family {
 // is not the official checkpoint. F1 must still prove actual hook placement.
 const V41: Family = Family {
     architecture: "deepseek41",
-    repository: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    revision: "08c8657f02291e11b6f6b63e0e16014f8e748518",
-    source_sha256: "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+    repository: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    revision: "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    source_sha256: "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
     oracle_sha256: "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
     layers: 40,
     hidden: 5120,
@@ -138,7 +138,7 @@ const V41: Family = Family {
     ],
 };
 
-/// Source identity for a model independently verified against the 1017 lock.
+/// Source identity for a model independently verified against the 1214 lock.
 pub(super) fn flash1017_checkpoint() -> CheckpointIdentity {
     CheckpointIdentity {
         repository: Some(V41.repository.to_owned()),
@@ -280,7 +280,7 @@ impl Envelope {
     pub(crate) fn bind_flash1017(self, device: &mlx_native::MlxDevice) -> Result<BoundGlp> {
         ensure!(
             self.coordinates.as_ref().is_some_and(|c| c.architecture == V41.architecture),
-            "Flash-1017 GLP binding requires a validated deepseek41 envelope"
+            "Flash-1214 GLP binding requires a validated deepseek41 envelope"
         );
         let mut device_directions = std::collections::BTreeMap::new();
         for (&layer, direction) in &self.vector.layers {

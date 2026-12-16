@@ -143,7 +143,7 @@ def main():
             result["runtime_log"] = raw
             encoded = json.dumps(result, indent=2, sort_keys=True)
             encoded = encoded.replace(str(args.model.resolve()), "artifact:lossless")
-            encoded = encoded.replace(str(args.binary.resolve()), "executable:mlx-serve-v26.12.2")
+            encoded = encoded.replace(str(args.binary.resolve()), "executable:mlx-serve-v26.12.4")
             encoded = encoded.replace(home, "profile:fresh-temporary-home")
             with args.receipt.open("x") as output:
                 output.write(encoded + "\n")

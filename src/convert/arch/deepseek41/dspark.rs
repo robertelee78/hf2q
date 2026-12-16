@@ -307,8 +307,8 @@ pub(crate) fn metadata(c: &DsparkConfig) -> Vec<(String, MetaValue)> {
     for (key, value) in [
         ("general.architecture", "dflash"),
         ("general.type", "model"),
-        ("general.version", "1017"),
-        ("general.name", "DeepSeek V4.1 Flash 1017 DSpark"),
+        ("general.version", "1214"),
+        ("general.name", "DeepSeek V4.1 Flash 1214 DSpark"),
         ("hf2q.quantization.profile", "dspark-bf16-mxfp4-lossless"),
         (
             "hf2q.dspark.vl_bias_disposition",

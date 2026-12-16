@@ -287,7 +287,7 @@ pub(super) fn validate_drafter(
     for (key, expected) in [
         ("general.architecture", "dflash"),
         ("general.type", "model"),
-        ("general.version", "1017"),
+        ("general.version", "1214"),
     ] {
         expect_string(gguf, role, key, expected)?;
     }

@@ -44,10 +44,13 @@ SOFTWARE.
 Throughout this repository the pinned llama.cpp build is referred to as
 "the peer".
 
-## DeepSeek-V4.1-Flash-1017
+## DeepSeek-V4.1-Flash-1214 and previous 1017 fixtures
 
-The native DeepSeek-V4.1 conversation encoder, embedded conversion chat
-template, configuration and tokenizer fixtures, reference tests, examples and golden
+The native DeepSeek-V4.1 encoder and embedded conversion chat template
+are derived from DeepSeek's 1214 checkpoint at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`:
+https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522
+
+The original configuration, tokenizer, reference tests, examples and golden
 fixtures are derived from DeepSeek's checkpoint and `encoding/encoding.py`
 and `encoding/test_encoding.py` at revision
 `08c8657f02291e11b6f6b63e0e16014f8e748518`:

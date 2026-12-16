@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Developer-only pinned mlx-serve HTTP/SSE capture, not a model/performance simulator.
 
-Authority: ddalcu/mlx-serve c05df81c58d671a718e067b63ebba7e2d2f86f6d:
+Authority: ddalcu/mlx-serve 83e69b6f65749c5e677364985e0c1334648226ad:
 http/respond.zig (close-delimited SSE, Content-Length JSON), http/sse.zig,
-api/chat_stream.zig:1048-1055 and api/format.zig:130-205 (usage/timings).
+api/chat_stream.zig and api/format.zig (usage/timings).
 Client times are receipt-of-complete-event boundaries, NOT engine token times.
 """
 import hashlib

@@ -1,8 +1,8 @@
-# ADR-066: DeepSeek-V4.1-Flash-1017 — conversion, loading, inference and agentic serving
+# ADR-066: DeepSeek-V4.1-Flash-1214 — conversion, loading, inference and agentic serving
 
 - **Status:** Accepted; the 2026-12-11 F1s/F3s/F1–F5 and enumerated feature-continuity amendment is accepted (design). Implementation, hardware qualification and release acceptance remain open; existing accepted tasks and evidence retain their identity.
 - **Date:** 2026-11-02
-- **Updated:** 2026-12-07 — owner priority: latest full-quality V4.1-Flash-1017, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
+- **Updated:** 2026-12-16 — owner priority: latest full-quality V4.1-Flash-1214, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
 - **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
 - **Amendment (2026-12-12):** [Owner decision](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7640633166): the full B1 comparison is an ad hoc diagnostic, not a development, CI, merge or release requirement. References to the B1/S4 invariance gate mean the change-specific 0731 regression checks below.
 - **Amendment (2026-12-13):** [Owner decision](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7679902221): B6 uses plain MLX-Serve for target accuracy and matched committed history for draft accuracy. Automatic MLX-Serve remains the speed and task benchmark.
@@ -17,17 +17,18 @@
 - Stable source ID: ADR-066
 - Original audited baseline: hf2q `188c277e` (2026-11-01), mlx-native `=0.15.15` (`9c67e1f`). The original implementation-audit line references below describe that snapshot, not current capabilities.
 - Current source audit: hf2q `05c25c4c514c809a582bdb1d49a74e871e098df9`, published mlx-native `=0.24.0` (crate SHA-256 `522f97e41655e16367e57116e7f18fa2132ab933d3c6db390bd8a34e8d7900a6`).
-- Official target: `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518`. All 48 weight-file LFS identities and the inspected configuration, tokenizer and reference-code blob identities match the earlier pin `1bae0e1088993b9b82de08f59de5be5a34e42170`; the later inventory adds `chat_template.jinja`. Further revision changes require B2 review.
-- Original third-party references: `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at `8a6ec9cf118e785a362ea94ee123c61c70553be6`; the peer `3c809f443` (V4.1 merge #31086, `74bca3950`); the Unsloth fork for type tables; ds4 `c97964b`; official Rust `deepseek-recipe` `935817c`.
-- Primary served reference: mlx-serve `1932fe6be7bd002c77173ef3dd3729f78ae0acbe` and `ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless` snapshot `85002f89c120efa1bfa10afc497b253d6c90bc2f`. B2 binds the actual running binary and effective settings separately from the source checkout.
+- Official target: `deepseek-ai/DeepSeek-V4.1-Flash-1214` at `1589ebaad349c28fa53ee02584ff0b48c1728522`. The 1017 checkpoint is historical only. All 48 weight identities changed, including native DSpark. Keep the shared V4.1 topology and tokenizer; use the 1214 template, encoding and tool-result boundaries. Neither a prior qualification nor a draft, GLP, prefix or cache bound to the earlier weights carries over. B2 review is required for any subsequent change.
+- Full 40-layer conversion and serving require the 48 source shard sizes and SHA-256 values from B2. Local conversion records a local snapshot, not a Hub identity; keep its receipt with the generation. Reconvert older receiptless bundles. The DSpark companion must declare version `1214` and belong to the same generation. This source check does not replace independent tensor-value auditing or GLP qualification.
+- Third-party references: `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` at `d84dcdef7b153330554f89c54070152486b12b8f`; the peer `3c809f443` (V4.1 merge #31086, `74bca3950`); the Unsloth fork for type tables; ds4 `c97964b`; official Rust `deepseek-recipe` `935817c`.
+- Primary served reference: mlx-serve `83e69b6f65749c5e677364985e0c1334648226ad` and `ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless` snapshot `460273ee9ae2d5744f580006950c7d5e2581a707`. B2 binds the actual running binary and effective settings separately from the source checkout.
 
 ## Context
 
 ### The model
 
-DeepSeek-V4.1-Flash-1017 is a 748B-parameter model with 16B active parameters (`general.size_label = 748B-A16B` in the unsloth GGUF): a 552B MoE backbone and a 196.6B-parameter Engram n-gram table. Text configuration (`config.json` `text_config`):
+DeepSeek-V4.1-Flash-1214 is a 748B-parameter model with 16B active parameters (`general.size_label = 748B-A16B` in the unsloth GGUF): a 552B MoE backbone and a 196.6B-parameter Engram n-gram table. Text configuration (`config.json` `text_config`):
 
-| Area | V4.1-Flash-1017 | hf2q DeepSeek-V4-Flash-0731 (ADR-042) |
+| Area | V4.1-Flash-1214 | hf2q DeepSeek-V4-Flash-0731 (ADR-042) |
 |---|---|---|
 | Layers | 40 + 3 DSpark (`mtp.*`) stages | 43 + 3 DSpark stages (excluded) |
 | Hidden / heads / KV heads / head dim | 5120 / 64 / 1 / 512 | 4096 / 64 / 1 / 512 |
@@ -84,7 +85,7 @@ The original 128 GiB M5 Max/disk estimates and the IQ1_S peer field report motiv
 
 ### Current full-quality target and implementation plan
 
-The primary target is the latest **unpruned 384-expert** 1017 checkpoint, with original FP4 experts, FP8 dense values, Engram, vision and DSpark. A lower-quality quant or pruned model MUST NOT stand in for it.
+The primary target is the latest **unpruned 384-expert** 1214 checkpoint, with original FP4 experts, FP8 dense values, Engram, vision and DSpark. A lower-quality quant or pruned model MUST NOT stand in for it.
 
 The supplied reference pack's retained snapshot inventory contains 80 root safetensors files (309,150,021,216 bytes, including draft and vision) and two original Engram source shards (203,073,077,576 bytes). Its root index contains 1,832 tensors, including 112 `language_model.mtp.*` tensors. The `omlx_deepseek_v41` metadata declares 312 MXFP8 and 129 MXFP4 modules and planar FP8-code/E8M0-scale table locations. Header/extent and inventory-size inspection is not a fresh payload-hash or whole-pack value-equivalence proof; B2 and C8a require those bindings.
 
@@ -106,7 +107,7 @@ The additional IQ types, reduced profiles and M5 Max release remain obligations,
 
 | # | Decision |
 |---|---|
-| P-1 | hf2q supports the latest pinned DeepSeek-V4.1-Flash-1017 through owned official-source conversion and qualified GGUF serving. The first target is the full-quality Lossless baseline matching mlx-serve; additional Unsloth quant support and M5 Max UD-IQ1_S support remain separately qualified obligations. |
+| P-1 | hf2q supports the latest pinned DeepSeek-V4.1-Flash-1214 through owned official-source conversion and qualified GGUF serving. The first target is the full-quality Lossless baseline matching mlx-serve; additional Unsloth quant support and M5 Max UD-IQ1_S support remain separately qualified obligations. |
 | P-2 | Weight types in scope: MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_S kernels, plus the existing Q2_K–Q8_0 family. IQ1_S kernels admit UD-IQ1_S and UD-IQ2_XXS. UD-IQ1_M and any IQ1 output from `hf2q convert` remain out of scope. (Amended 2026-11-02.) |
 | P-3 | The primary `deepseek41-mxfp4-lossless` profile preserves every decoded checkpoint tensor value, not only experts and Engram. Lower-quality profiles write Engram as Q8_0 (MXFP4), Q6_K (IQ3) or Q5_K (IQ2). Lossless Engram uses explicitly marked MXFP8 in the fork's type-43 layout; upstream interoperability limits are disclosed. |
 | P-4 | The release imatrix for hf2q IQ profiles is hf2q-generated. The unsloth imatrix MAY be used as an explicit, receipt-bound operator input for interim IQ artifacts. |
@@ -135,13 +136,13 @@ The defaults below govern execution. Changing the accepted product or numerical 
 - **Request mapping.** Reasoning effort accepts an integer 1–100, a decimal string "1".."100", or a name: `none`/`minimal` → thinking off, `low` 50, `medium` 75, `high` 75, `xhigh` 100, `max` 100 (names follow ADR-062 D5's tiers; numbers follow `encoding.py` and deepseek-recipe); absent with thinking on → 75; bool, float and out-of-range values → 400 with `param=reasoning_effort`. ADR-062 D5's `thinking_token_budget` ceilings apply as an independent cap: by name for named efforts, and for numeric efforts 1–50 → the `low` ceiling, 51–75 → the `high` ceiling, 76–100 → no ceiling. Thinking is on by default. `developer` maps to `system` (the reference raises). Tools attach only to a leading system message (an empty one is inserted otherwise). `tool_choice` `required`/named while thinking keeps hf2q's grammar-constrained path (deepseek-recipe returns 400). Family defaults when the request omits them: temperature 1.0 and top_p 1.0 (model card); `max_tokens` 8,192 without thinking, 65,536 with thinking, 131,072 at effort 100 (deepseek-recipe; the model card's "≥ 256K" recommendation is an operator setting, not a default). Tool namespaces are deferred.
 - **Feature continuity.** V4.1 MUST support native and compatible alternative speculation, GLP steering/calibration (ADR-053/054), GCD/structured output (ADR-052/056/057) and checkpoint-bound KV-grafts (ADR-059), through E8 and F1–F5. Unsupported artifacts and not-yet-qualified combinations fail explicitly during development; permanent family-wide exclusion is not completion. The retired B=4 same-position decode cohort (`decode_cohort.rs`) remains unported: joint decode is the production route and serial decode its fallback.
 
-Flash-1017 automatic tool selection permits multiple invokes in a single
+Flash-1214 automatic tool selection permits multiple invokes in a single
 spaced DSML block by default. An explicit `parallel_tool_calls` value wins.
 Required and named choices retain single-call defaults. A completed outer
 block ends generation, not the first invoke inside it. This does not change
 0731 or other families, or prescribe how a client schedules the tools.
 
-Flash-1017 unary and streaming replies exclude exactly the two formatting
+Flash-1214 unary and streaming replies exclude exactly the two formatting
 newlines before a spaced `calls` opener from assistant prose. Echoing that
 prose with its tool calls restores the separator once and preserves the
 generated prefix. Earlier prose whitespace and ordinary paragraphs remain
@@ -273,8 +274,8 @@ Requirement: The program MUST pin the source checkpoint, unsloth repository, pro
 
 Acceptance:
 
-- `docs/research/adr066-reference-lock.md` records the official checkpoint `08c8657f02291e11b6f6b63e0e16014f8e748518` with per-shard sizes/LFS identities and its unchanged-weight relation to `1bae0e10…`; Unsloth `8a6ec9cf…` with every relevant member identity; `encoding.py` and its five goldens; deepseek-recipe `935817c`; the peer `74bca3950`/`3c809f443`; the Unsloth type-table fork; and ds4 `c97964b`.
-- The primary served reference is mlx-serve source `1932fe6be7bd002c77173ef3dd3729f78ae0acbe` and Lossless pack `85002f89c120efa1bfa10afc497b253d6c90bc2f`. Bind every pack member, tokenizer and Engram identity, freshly verified payload receipts, actual executable/build identity, resolved runtime modes and host settings. Header/size checks and a source checkout alone are not payload or running-binary proof.
+- `docs/research/adr066-reference-lock.md` records the official 1214 checkpoint `1589ebaad349c28fa53ee02584ff0b48c1728522` with per-shard sizes/LFS identities and its differences from 1017; Unsloth `d84dcdef7b153330554f89c54070152486b12b8f` with every relevant member identity; `encoding.py` and its five goldens; deepseek-recipe `935817c`; the peer `74bca3950`/`3c809f443`; the Unsloth type-table fork; and ds4 `c97964b`.
+- The primary served reference is mlx-serve source `83e69b6f65749c5e677364985e0c1334648226ad` and Lossless pack `460273ee9ae2d5744f580006950c7d5e2581a707`. Bind every pack member, tokenizer and Engram identity, freshly verified payload receipts, actual executable/build identity, resolved runtime modes and host settings. Header/size checks and a source checkout alone are not payload or running-binary proof.
 - The lock records the type-43 layout evidence and the published Engram type per quant.
 - A later revision change is a deliberate lock update with its own review.
 
@@ -874,7 +875,7 @@ Requirement: hf2q MUST identify V4.1 artifacts by selector plus shard-set identi
 
 Acceptance:
 
-- `hf2q serve unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q4_K_XL` resolves to the exact shard list; two UD quants with the same `general.file_type` never share a key.
+- `hf2q serve unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-Q4_K_XL` resolves to the exact shard list; two UD quants with the same `general.file_type` never share a key.
 - Hub artifacts carry ordered (filename, bytes, LFS SHA-256) lists; set identity is the SHA-256 over that list.
 - Local sets carry `unverified-local` identity in receipts.
 
@@ -1079,7 +1080,7 @@ Outcome: The full-quality model matches the working reference's served numerical
 
 Requirement: hf2q MUST implement and qualify the B6-served profile, including the applicable CED encoder/decoder replay path, attention precision, output-head policy and DSpark execution. The full-forward diagnostic remains available for localization; successful reference fast paths are not disabled to create an easier benchmark.
 
-`HF2Q_DEEPSEEK41_EXECUTION=served` selects the Flash-1017 profile for
+`HF2Q_DEEPSEEK41_EXECUTION=served` selects the Flash-1214 profile for
 qualification. `diagnostic` (the experimental launcher's default) keeps
 full forward. The lossless files are unchanged. At load time the served
 target and DSpark share an affine 8-bit vocabulary head with groups of 64
@@ -1853,9 +1854,9 @@ Delivery boundary: Merged to main with receipts.
 
 ### D5. Qualify compatible alternative speculative drafters
 
-Outcome: Source-bound alternatives are compared with native DSpark on the actual 1017 target; compatible end-to-end winners become qualified automatic routes.
+Outcome: Source-bound alternatives are compared with native DSpark on the actual 1214 target; compatible end-to-end winners become qualified automatic routes.
 
-Requirement: Evaluate DFlash2-style block-parallel drafting and the published Apache-2.0 `AngelSlim/DS-V4.1-Flash-DFly2-B6@018ab15e33c6af2a458f3a2bca25872e9ceb7e5a`. DFly2 is a distinct architecture, not a renamed DFlash2 or DSpark checkpoint. Its card names the unsuffixed V4.1-Flash target, so compatibility with the pinned 1017 weights, tokenizer, hidden captures, numerical profile and training/export provenance MUST be established before implementation is accepted. A source-bound incompatibility verdict is evidence, not permission to substitute another target or synthetic weights.
+Requirement: Evaluate DFlash2-style block-parallel drafting and the published Apache-2.0 `AngelSlim/DS-V4.1-Flash-DFly2-B6@018ab15e33c6af2a458f3a2bca25872e9ceb7e5a`. DFly2 is a distinct architecture, not a renamed DFlash2 or DSpark checkpoint. Its card names the unsuffixed V4.1-Flash target, so compatibility with the pinned 1214 weights, tokenizer, hidden captures, numerical profile and training/export provenance MUST be established before implementation is accepted. A source-bound incompatibility verdict is evidence, not permission to substitute another target or synthetic weights.
 
 The pinned DFly2 config declares `DFlyDeepseekV41DraftModel` despite `model_type = deepseek_v41`: discriminate by an explicit validated architecture/schema. It declares six rows (anchor plus five proposals), three draft layers reading target KV/index views at layers 28, 32 and 36, shared target embedding/head and hidden/attentive corrections. The card claims no private draft KV cache and fixed sparse reads. Audit those graph and cache contracts against pinned implementation sources; do not infer that a target prefix hit or CED replay is automatically sufficient.
 
@@ -2160,7 +2161,7 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
-#### Q2a hardware receipt — Flash-1017 Lossless
+#### Q2a hardware receipt — Flash-1017 Lossless (historical; not 1214 qualification)
 
 The [C9a audit](../research/ADR-066-c9a-lossless-results.json) accounts for
 96,085 source and 1,419 output tensors. This is the stored-value proof. The
@@ -2552,7 +2553,7 @@ Reduced-quality section M and other profiles remain independently managed after 
 
 ### Positive
 
-hf2q gains DeepSeek-V4.1-Flash-1017 on its target hardware through both an owned conversion path and third-party GGUFs, plus split-set loading, MXFP4 and IQ kernels and off-GPU table reads that later families can reuse. The B1 golden provides a frozen output oracle for investigating 0731 production-route regressions.
+hf2q gains DeepSeek-V4.1-Flash-1214 on its target hardware through both an owned conversion path and third-party GGUFs, plus split-set loading, MXFP4 and IQ kernels and off-GPU table reads that later families can reuse. The B1 golden provides a frozen output oracle for investigating 0731 production-route regressions.
 
 ### Negative
 
@@ -2590,7 +2591,7 @@ It does not qualify rollback, acceptance rates or served performance.
 9. **Lossless Engram option.** Default: offered only with the MXFP4 profiles.
 10. **Engram swaps and caching.** Default: allow local swaps as unverified, with caches tied to the table's contents; keep page-cache bypass only if measurement favours it.
 11. **Staffing and date.** The owner remains integration owner. Publish independent source-bound proofs; set release dates from the full-quality qualification, not the former M2-first sequence.
-12. **Full quality first (owner confirmed).** Latest 1017 with all 384 experts and lossless source values; no IQ1, pruned or blanket-Q8 substitute satisfies the primary target.
+12. **Full quality first (owner confirmed).** Latest 1214 with all 384 experts and lossless source values; no IQ1, pruned or blanket-Q8 substitute satisfies the primary target.
 13. **UD-IQ1_S on the M5 Max.** Retained as a separately qualified lower-quality option, not the first-release prerequisite. Resource limits and any wired-limit change remain explicit operator decisions based on current admission evidence.
 
 ## Successor watchlist
@@ -2612,14 +2613,14 @@ SSD expert streaming for 128 GiB hosts (ds4 measured 11.9–19.3 tok/s decode on
 - [ADR-033: unified quant convert pipeline](ADR-033-unified-quant-convert-pipeline.md)
 - [ADR-004: GGUF compatibility](ADR-004-gguf-compatibility.md)
 - [Shipping contract](../shipping-contract.md)
-- DeepSeek-V4.1-Flash-1017: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
-- Unsloth GGUFs: https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF
+- DeepSeek-V4.1-Flash-1214: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+- Unsloth GGUFs: https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF
 - deepseek-recipe: https://github.com/deepseek-ai/deepseek-recipe
 - The peer's DeepSeek-V4.1 support: upstream PR #31086 (the peer project is named in `NOTICE`).
 - ds4: https://github.com/antirez/ds4
-- Latest official source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518
-- Primary reference source: https://github.com/ddalcu/mlx-serve/tree/1932fe6be7bd002c77173ef3dd3729f78ae0acbe
-- Primary Lossless pack: https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless/tree/85002f89c120efa1bfa10afc497b253d6c90bc2f
+- Latest official source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/08c8657f02291e11b6f6b63e0e16014f8e748518
+- Primary reference source: https://github.com/ddalcu/mlx-serve/tree/83e69b6f65749c5e677364985e0c1334648226ad
+- Primary Lossless pack: https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless/tree/460273ee9ae2d5744f580006950c7d5e2581a707
 - CED and approximate bounded replay: https://arxiv.org/html/2609.19969v1
 - DFly2 candidate and training provenance: https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6/blob/018ab15e33c6af2a458f3a2bca25872e9ceb7e5a/README.md
 - DFly2 exact graph descriptor: https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6/blob/018ab15e33c6af2a458f3a2bca25872e9ceb7e5a/config.json

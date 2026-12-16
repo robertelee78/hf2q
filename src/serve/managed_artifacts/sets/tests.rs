@@ -608,11 +608,11 @@ fn actual_b2_operand_persists_catalog_offline_and_refuses_before_bulk_payload_wo
     assert_eq!(selected.members.len(), 9);
     assert_eq!(
         selected.members[8].filename,
-        "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00009-of-00009.gguf"
+        "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00009-of-00009.gguf"
     );
     assert_eq!(
         selected.members[8].sha256,
-        "c21ad6105a780bc2f44eb7dd41f9b1a1efb4e8ec87618f60b733bc2652bd2ffe"
+        "236422663bfd974e31a8819ff16aa132ab80a94ad3dba19aa9989380501222ce"
     );
     assert!(
         list(root.path(), None).unwrap().is_empty(),

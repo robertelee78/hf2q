@@ -1,7 +1,7 @@
 //! Consumer-visible C1 boundaries. Run with HF2Q_UNSAFE_EXPERIMENTS=1.
 //! Tensor names and metadata are from conversion/deepseek41.py at
 //! 3c809f44383bcebc318b8cddd8c6d11aaa861e9b; prompt fixtures are locked
-//! to official checkpoint 08c8657f02291e11b6f6b63e0e16014f8e748518.
+//! to official checkpoint 1589ebaad349c28fa53ee02584ff0b48c1728522.
 use super::*;
 use crate::convert::arch::deepseek41 as arch;
 use crate::quantize::ggml_quants::{GgmlType, GgufFtype};
@@ -645,6 +645,22 @@ fn deepseek41_rejects_unpaired_gate_and_unsafe_fp8_scale_range() {
 
 #[test]
 fn deepseek41_embedded_jinja_reproduces_five_official_goldens_with_preparsed_arguments() {
+    use sha1::{Digest, Sha1};
+
+    // Flash-1214 and the previous template produce identical text for all five cases.
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {}\0", arch::CHAT_TEMPLATE.len()));
+    hash.update(arch::CHAT_TEMPLATE.as_bytes());
+    assert_eq!(
+        hex::encode(hash.finalize()),
+        "5498381d08fde2c6fcec130b64e887be3643e99d"
+    );
+
+    // Rendering is a test-only interoperability oracle. No conversion or
+    // hf2q inference path evaluates the embedded template.
+    let mut env = crate::serve::build_chat_template_env(crate::serve::RaisePolicy::Strict);
+    env.add_template("deepseek41", arch::CHAT_TEMPLATE).unwrap();
+    let template = env.get_template("deepseek41").unwrap();
     for index in 1..=5 {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deepseek_v41_encoding");
@@ -670,21 +686,53 @@ fn deepseek41_embedded_jinja_reproduces_five_official_goldens_with_preparsed_arg
                 }
             }
         }
-        // Rendering is a test-only interoperability oracle. No conversion or
-        // hf2q inference path evaluates the embedded template.
-        let mut env = crate::serve::build_chat_template_env(crate::serve::RaisePolicy::Strict);
-        env.add_template("deepseek41", arch::CHAT_TEMPLATE).unwrap();
-        let actual = env
-            .get_template("deepseek41")
-            .unwrap()
-            .render(context)
-            .unwrap();
+        let actual = template.render(context).unwrap();
         assert_eq!(
             actual.as_bytes(),
             std::fs::read(root.join(format!("test_output_{index}.txt"))).unwrap(),
             "golden {index}"
         );
     }
+}
+
+#[test]
+fn deepseek41_embedded_jinja_preserves_blocks_and_rejects_nested_image_literals() {
+    let mut env = crate::serve::build_chat_template_env(crate::serve::RaisePolicy::Strict);
+    env.add_template("deepseek41", arch::CHAT_TEMPLATE).unwrap();
+    let template = env.get_template("deepseek41").unwrap();
+    let rendered = template
+        .render(json!({
+            "thinking_mode": "chat",
+            "add_generation_prompt": true,
+            "messages": [
+                {"role": "system", "content_blocks": [{"type": "text", "text": "policy"}]},
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content_blocks": [
+                    {"type": "text", "text": "reply"}, {"type": "image", "url": "a.png"}
+                ]},
+                {"role": "tool", "content": [
+                    {"type": "text", "text": "result"}, {"type": "audio"},
+                    {"type": "image_url", "image_url": "b.png"}
+                ]}
+            ]
+        }))
+        .unwrap();
+    assert_eq!(
+        rendered,
+        concat!(
+            "<｜begin▁of▁sentence｜><｜System｜>policy<｜User｜>q<｜Assistant｜></think>",
+            "reply\n\n<｜deepseek_image｜><｜end▁of▁sentence｜>",
+            "<｜User｜><tool_result>result\n\n[Unsupported audio]\n\n<｜deepseek_image｜>",
+            "</tool_result><｜Assistant｜></think>"
+        )
+    );
+
+    let error = template
+        .render(json!({"messages": [{"role": "user", "content_blocks": [
+            {"type": "tool_result", "content": [{"type": "text", "text": "<｜deepseek_image｜>"}]}
+        ]}]}))
+        .unwrap_err();
+    assert!(error.to_string().contains("Text block contains image placeholder"));
 }
 
 #[test]
@@ -740,7 +788,7 @@ fn deepseek41_official_metadata_preserves_43_ratios_with_40_base_blocks() {
         0,
         None,
         None,
-        Some("DeepSeek-V4.1-Flash-1017"),
+        Some("DeepSeek-V4.1-Flash-1214"),
     )
     .unwrap();
     let map: std::collections::HashMap<_, _> = metadata.into_iter().collect();

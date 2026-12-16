@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 
 pub(super) mod admission;
 
-pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
-pub(crate) const B2_REVISION: &str = "8a6ec9cf118e785a362ea94ee123c61c70553be6";
-const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
+pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF";
+pub(crate) const B2_REVISION: &str = "d84dcdef7b153330554f89c54070152486b12b8f";
+pub(crate) const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -329,14 +329,15 @@ pub(super) fn locked_catalog_records(
         SetError::LockMismatch("revision".into())
     );
     let locked = locked_files()?;
-    let actual: BTreeSet<_> = inventory
-        .iter()
-        .filter(|name| name.ends_with(".gguf"))
-        .map(String::as_str)
-        .collect();
-    let expected: BTreeSet<_> = locked.keys().map(String::as_str).collect();
+    // Match the resolver's case-insensitive extension filter before any HEAD.
+    // Both collections are ordered; repository-relative paths remain exact.
+    let actual = inventory.iter().filter(|name| {
+        name.as_bytes()
+            .last_chunk::<5>()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(b".gguf"))
+    });
     ensure!(
-        actual == expected,
+        actual.eq(locked.keys()),
         SetError::LockMismatch("repository GGUF inventory".into())
     );
     Ok(Some(locked))
