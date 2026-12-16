@@ -172,7 +172,7 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
     LEAD_SUBMITTED.set(0);
     model.reader.fail_next_read();
     let error = model
-        .verify_block(&[2999, 3000, 3001, 3002, 3003, 3004])
+        .verify_block(&[2999, 3000, 3001, 3002, 3003, 3004], false)
         .err()
         .context("accepted a failed verification read")?;
     assert!(matches!(

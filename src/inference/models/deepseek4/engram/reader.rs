@@ -390,7 +390,7 @@ impl EngramReader {
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
-        self.prefetch_groups::<1, false>(rows)
+        self.prefetch_groups::<1, false>(rows, 0)
     }
 
     pub(in crate::inference::models::deepseek4) fn prefetch_flash1017(
@@ -403,7 +403,7 @@ impl EngramReader {
             // On large prompts, serializing four partitions per thread
             // leaves the GPU waiting for the next chunk's random reads.
             2048.. => self.prefetch(rows),
-            _ => self.prefetch_groups::<4, false>(rows),
+            _ => self.prefetch_groups::<4, false>(rows, 0),
         }
     }
 
@@ -413,12 +413,28 @@ impl EngramReader {
         &mut self,
         rows: &[u64],
     ) -> Result<EngramPrefetch<'_>> {
-        self.prefetch_groups::<1, true>(rows)
+        self.prefetch_groups::<1, true>(rows, 0)
+    }
+
+    /// Extend this round's settled seed, never a previous block or request.
+    pub(in crate::inference::models::deepseek4) fn prefetch_after_seed(
+        &mut self,
+        rows: &[u64],
+        seed: usize,
+    ) -> anyhow::Result<EngramPrefetch<'_>> {
+        anyhow::ensure!(
+            rows.get(..seed)
+                .and_then(|ids| self.prepared_rows(ids))
+                .is_some(),
+            "Engram verification seed mismatch"
+        );
+        Ok(self.prefetch_groups::<1, true>(rows, seed)?)
     }
 
     fn prefetch_groups<const GROUP: usize, const PARKED: bool>(
         &mut self,
         rows: &[u64],
+        seed: usize,
     ) -> Result<EngramPrefetch<'_>> {
         // Handles can remain only if a caller deliberately forgot its guard.
         // Reclaim those before touching any staging or starting another job.
@@ -446,10 +462,30 @@ impl EngramReader {
             }
         }
         // Whole-selection validation above precedes all staging/output writes.
-        let selection = &mut self.selection[..rows.len()];
-        for (output_index, (&row, item)) in rows.iter().zip(selection.iter_mut()).enumerate() {
-            *item = Selection { row, output_index };
+        let (ready, selection) = self.selection[..rows.len()].split_at_mut(seed);
+        for (i, (&row, item)) in rows[seed..].iter().zip(selection.iter_mut()).enumerate() {
+            *item = Selection {
+                row,
+                output_index: seed + i,
+            };
         }
+        // The singleton selection is sorted. Move any repeats of its rows
+        // ahead of the pending range without changing the output layout.
+        let mut reused = 0;
+        if seed != 0 {
+            let width = self.decoder.width();
+            for i in 0..selection.len() {
+                let item = selection[i];
+                if let Ok(hit) = ready.binary_search_by_key(&item.row, |s| s.row) {
+                    let from = ready[hit].output_index * width;
+                    self.output
+                        .copy_within(from..from + width, item.output_index * width);
+                    selection.swap(reused, i);
+                    reused += 1;
+                }
+            }
+        }
+        let selection = &mut selection[reused..];
         selection.sort_unstable_by_key(|item| item.row);
         let unique_count = selection
             .iter()
@@ -520,6 +556,7 @@ impl EngramReader {
         Ok(EngramPrefetch {
             reader: Some(self),
             rows: rows.len(),
+            ready: seed + reused,
         })
     }
 
@@ -571,12 +608,11 @@ impl EngramReader {
         }
     }
 
-    fn finish(&mut self, rows: usize) -> Result<&[bf16]> {
+    fn finish(&mut self, rows: usize, mut index: usize) -> Result<&[bf16]> {
         self.join_jobs(false)?;
         let width = self.decoder.width();
         // Each unique row is read exactly once. Scatter its BF16 bits to every
         // original selection position, preserving duplicates without decoding.
-        let mut index = 0;
         for worker in self.workers.iter() {
             let staging = lock(worker);
             for row_index in 0..staging.row_count {
@@ -605,6 +641,7 @@ impl Drop for EngramReader {
 pub struct EngramPrefetch<'a> {
     reader: Option<&'a mut EngramReader>,
     rows: usize,
+    ready: usize,
 }
 
 impl<'a> EngramPrefetch<'a> {
@@ -627,7 +664,7 @@ impl<'a> EngramPrefetch<'a> {
         self.reader
             .take()
             .expect("owned prefetch reader")
-            .finish(self.rows)
+            .finish(self.rows, self.ready)
     }
 
     pub fn cancel(mut self) -> Result<()> {

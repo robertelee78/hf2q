@@ -66,6 +66,7 @@ pub(crate) struct PromptScratch<'a> {
     pub(crate) scheduled_rows: usize,
     pub(crate) next: &'a [u32],
     primed: bool,
+    primed_seed: bool,
     rows: usize,
     embedding: Option<EmbeddingArena>,
     compact_state: Option<MlxBuffer>,
@@ -328,6 +329,7 @@ impl Flash1017 {
     pub(crate) fn verify_block(
         &mut self,
         tokens: &[u32],
+        predicted: bool,
     ) -> Result<(MlxBuffer, MainTaps, VerifiedPools)> {
         ensure!(
             tokens.len() <= ced::WINDOW,
@@ -342,7 +344,10 @@ impl Flash1017 {
                 Some(&taps),
                 Step::All,
                 (tokens.len() > 1).then_some(&mut pools),
-                &mut PromptScratch::default(),
+                &mut PromptScratch {
+                    primed_seed: predicted && self.served.is_some(),
+                    ..Default::default()
+                },
             )?
             .context("missing verification logits")?;
         Ok((logits, taps, pools))
@@ -499,6 +504,15 @@ impl Flash1017 {
                     .prepared_rows(hashes)
                     .context("Engram lookahead mismatch")?,
             )
+        } else if scratch.primed_seed {
+            let job = self
+                .reader
+                .prefetch_after_seed(hashes, extra.engram.output_len(1)?)?;
+            if overlap_decode {
+                Gather::Verifying(job)
+            } else {
+                Gather::Reading(job)
+            }
         } else if overlap_decode && taps.is_some() {
             // Start the longer block read before encoding layer zero.
             // Plain decode still submits that layer before waking readers.

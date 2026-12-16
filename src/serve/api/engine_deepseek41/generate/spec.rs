@@ -54,13 +54,14 @@ fn cycle(
     model: &mut Flash1017,
     draft: &Draft,
     inputs: &[u32],
+    predicted: bool,
     receipt: &mut Receipt,
     mut draw: impl FnMut(&mut [f32]) -> Result<(u32, bool)>,
 ) -> Result<Verified> {
     let anchor = model.cache().snapshot()?;
     let result: Result<Verified> = (|| {
         let start = Instant::now();
-        let (mut logits, taps, pools) = model.verify_block(inputs)?;
+        let (mut logits, taps, pools) = model.verify_block(inputs, predicted)?;
         receipt.verify += start.elapsed();
         let [rows, width] = *logits.shape() else {
             anyhow::bail!("invalid DSpark verification logits")
@@ -156,7 +157,7 @@ pub(super) fn run(
         check_client(events)?;
         let start_verify = Instant::now();
         let verified = supervised_gpu_call(supervisor, "deepseek41_verify", || {
-            cycle(model, draft, &inputs[..=depth], &mut receipt, |row| {
+            cycle(model, draft, &inputs[..=depth], proposed, &mut receipt, |row| {
                 check_client(events)?;
                 // Stage stream bytes in Output.raw until the target, compressed
                 // pools and all three draft windows agree on the new cursor.
@@ -229,7 +230,7 @@ fn converted_dspark_transactions() -> Result<()> {
     // including a bonus. Compare the complete surviving cache to serial.
     for accepted in 0..inputs.len() {
         let mut row = 0;
-        let result = cycle(&mut model, &draft, &inputs, &mut receipt, |_| {
+        let result = cycle(&mut model, &draft, &inputs, false, &mut receipt, |_| {
             let proposed = inputs.get(row + 1).copied().unwrap_or(0);
             let target = if row < accepted {
                 proposed
@@ -256,7 +257,7 @@ fn converted_dspark_transactions() -> Result<()> {
         model.cache().restore(&anchor)?;
     }
     let mut calls = 0;
-    let err = cycle(&mut model, &draft, &inputs, &mut receipt, |_| {
+    let err = cycle(&mut model, &draft, &inputs, false, &mut receipt, |_| {
         calls += 1;
         ensure!(calls == 1, "cancelled");
         Ok((inputs[1], false))
@@ -276,7 +277,7 @@ fn converted_dspark_transactions() -> Result<()> {
             .0 as u32
     };
     let mut verified = Vec::new();
-    cycle(&mut model, &draft, &inputs, &mut receipt, |row| {
+    cycle(&mut model, &draft, &inputs, false, &mut receipt, |row| {
         let id = greedy(row);
         verified.push(id);
         Ok((id, false))

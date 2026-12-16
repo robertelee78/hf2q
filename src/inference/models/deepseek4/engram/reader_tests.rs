@@ -248,6 +248,48 @@ fn singleton_partial_spawn_failure_cancels_the_gated_lane() {
 }
 
 #[test]
+fn verification_extends_only_the_matching_seed_and_reads_each_row_once() {
+    let fixture = bf16_fixture();
+    let mut reader = reader(&fixture, 3, 8);
+    let hook = install_hook(&mut reader);
+    let rows = [4, 1, 4, 0, 1, 2, 0, 4];
+    let seed = &rows[..3];
+    reader.prefetch_decode(seed).unwrap().wait().unwrap();
+    assert!(reader.prefetch_after_seed(&[1, 4, 4], 3).is_err());
+    let job = reader.prefetch_after_seed(&rows, seed.len()).unwrap();
+    assert_eq!(bits(job.wait().unwrap()), expected_selection(&fixture, &rows));
+    assert_eq!(lock(&hook.state).offsets.len(), 4);
+    assert_eq!(
+        bits(reader.prepared_rows(&rows).unwrap()),
+        expected_selection(&fixture, &rows)
+    );
+
+    for suffix in [&[][..], &[1, 4, 1][..]] {
+        reader.prefetch_decode(seed).unwrap().wait().unwrap();
+        let block = [seed, suffix].concat();
+        let job = reader.prefetch_after_seed(&block, seed.len()).unwrap();
+        assert_eq!(
+            bits(job.wait().unwrap()),
+            expected_selection(&fixture, &block)
+        );
+        assert_eq!(reader.cancellation.completed_reads.load(Ordering::Acquire), 0);
+    }
+    reader.prefetch_decode(seed).unwrap().wait().unwrap();
+    drop(reader.prefetch_after_seed(&rows, seed.len()).unwrap());
+    assert!(reader.prepared_rows(seed).is_none());
+    reader.prefetch_decode(seed).unwrap().wait().unwrap();
+    lock(&hook.state).fail_next = true;
+    let job = reader.prefetch_after_seed(&rows, seed.len()).unwrap();
+    assert!(job.wait().is_err());
+    assert!(reader.prepared_rows(seed).is_none());
+    assert!(reader.prepared_rows(&rows).is_none());
+    assert_eq!(
+        bits(reader.gather(&rows).unwrap()),
+        expected_selection(&fixture, &rows)
+    );
+}
+
+#[test]
 fn selection_order_duplicates_and_unique_sorted_physical_reads() {
     let fixture = bf16_fixture();
     let mut reader = reader(&fixture, 2, 12);
