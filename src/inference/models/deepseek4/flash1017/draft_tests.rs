@@ -154,3 +154,34 @@ fn converted_dspark_forward() -> Result<()> {
     }
     Ok(())
 }
+
+impl Draft {
+    pub(crate) fn check_proposal_scratch(&self, model: &mut Flash1017) -> Result<DraftBlock> {
+        use super::super::forward_support::POISON_SCRATCH;
+
+        let pool = model
+            .proposal_pool
+            .take()
+            .context("missing proposal pool")?;
+        let control = self.propose(model, 3476)?;
+        model.proposal_pool = Some(pool);
+        POISON_SCRATCH.set(true);
+        let held = self.propose(model, 3476);
+        POISON_SCRATCH.set(false);
+        let held = held?;
+        let pool = model.proposal_pool.as_ref().unwrap();
+        assert!(pool.free_bytes() > 0);
+        let retained = pool.free_bytes();
+        // A second anchor must not overwrite any still-live part of the first.
+        let _other = self.propose(model, 477)?;
+        assert_eq!(model.proposal_pool.as_ref().unwrap().free_bytes(), retained);
+        for (got, expected) in [
+            (&held.ids, &control.ids),
+            (&held.logits, &control.logits),
+            (&held.confidence, &control.confidence),
+        ] {
+            assert_eq!(got.as_slice::<u8>()?, expected.as_slice::<u8>()?);
+        }
+        Ok(held)
+    }
+}

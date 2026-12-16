@@ -41,6 +41,8 @@ pub(crate) struct TransientScratchStats {
 }
 
 thread_local! {
+    #[cfg(test)]
+    pub(super) static POISON_SCRATCH: Cell<bool> = const { Cell::new(false) };
     // Prefill scratch grows with prompt position (notably the ratio-four
     // indexer score/top-k workspaces). Keeping it in the decode arena retains
     // the cold prompt's multi-gigabyte high-water for the rest of an agentic
@@ -246,8 +248,18 @@ pub(super) fn alloc(
     match TRANSIENT_POOL_PHASE.with(Cell::get) {
         TransientPoolPhase::Prefill => PREFILL_POOL
             .with(|pool| {
-                pool.borrow_mut()
-                    .alloc_uninitialized(device, bytes, dtype, shape)
+                let buffer = pool
+                    .borrow_mut()
+                    .alloc_uninitialized(device, bytes, dtype, shape)?;
+                #[cfg(test)]
+                let buffer = if POISON_SCRATCH.get() {
+                    let mut buffer = buffer;
+                    buffer.as_mut_slice::<u8>()?.fill(0xff);
+                    buffer
+                } else {
+                    buffer
+                };
+                Ok::<_, anyhow::Error>(buffer)
             })
             .with_context(|| format!("allocate pooled DeepSeek-V4 prefill {label}")),
         TransientPoolPhase::Decode => {

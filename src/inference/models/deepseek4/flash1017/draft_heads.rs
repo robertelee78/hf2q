@@ -53,7 +53,8 @@ impl Encode<'_, '_> {
             width.try_into()?,
         )?;
 
-        let mut ids = alloc_host_input(self.device, DType::U32, vec![self.rows + 1], "draft IDs")?;
+        // IDs, confidence and the vocabulary output escape the scratch cycle.
+        let mut ids = alloc_persistent(self.device, DType::U32, vec![self.rows + 1], "draft IDs")?;
         ids.as_mut_slice::<u32>()?[0] = first;
         let mut count = alloc_host_input(self.device, DType::U32, vec![1], "draft vocabulary")?;
         let n = u32::try_from(vocab)?;
@@ -155,7 +156,8 @@ impl Encode<'_, '_> {
             )?;
         }
 
-        let confidence = alloc(self.device, DType::F32, vec![self.rows, 1], "confidence")?;
+        let confidence =
+            alloc_persistent(self.device, DType::F32, vec![self.rows, 1], "confidence")?;
         self.session
             .barrier_between(&[&features, projection], &[&confidence]);
         dispatch_deepseek41_projection(
