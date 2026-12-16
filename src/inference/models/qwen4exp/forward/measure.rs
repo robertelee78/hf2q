@@ -64,11 +64,11 @@ pub(crate) fn wide256() -> bool {
     variant(1 << 24)
 }
 pub(super) const TAIL: u32 = 1 << 19;
-pub(super) const COMPACT: u32 = 1 << 20;
+pub(super) const DEEP_OUT: u32 = 1 << 20;
 pub(super) const SIBLINGS: u32 = 1 << 21;
 pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
-const DEFAULT_MASK: u64 = 18302628885364211711;
+const DEFAULT_MASK: u64 = u64::MAX;
 pub(super) const QSA_SCRATCH: u64 = 1 << 62;
 pub(super) const FUSE_GATE: u64 = 1 << 63;
 pub(super) const PREFIX_FIVE: u64 = 1 << 59;
@@ -88,7 +88,7 @@ pub(crate) fn vector_selector() -> bool {
     experiment(1 << 55)
 }
 pub(super) const FUSE_WRITER: u64 = 1 << 56;
-pub(super) const TILE_DOWN: u64 = 1 << 57;
+pub(super) const DEEP_SHARED: u64 = 1 << 57;
 pub(super) const TILE_SCALE: u64 = 1 << 58;
 pub(super) const DEVICE_PLE: u64 = 1 << 42;
 pub(super) const FULL_CHAIN: u64 = 1 << 43;
@@ -108,8 +108,8 @@ pub(super) const REUSE_BACKING: u64 = 1 << 40;
 pub(super) const WIDE_STAGE: u64 = 1 << 41;
 pub(super) const OUT_AHEAD: u32 = 1 << 25;
 pub(super) const QUERY_AHEAD: u32 = 1 << 26;
-pub(super) const SHARED_AHEAD: u32 = 1 << 27;
-pub(super) const UP_AHEAD: u32 = 1 << 28;
+pub(super) const DEEP_SMALL: u32 = 1 << 27;
+pub(super) const DEEP_SIBLINGS: u32 = 1 << 28;
 pub(super) const DOWN_AHEAD: u32 = 1 << 29;
 pub(super) const CARRY: u32 = 1 << 30;
 pub(super) const PREFILL_ROUTE: u32 = 1 << 31;

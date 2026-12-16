@@ -11,6 +11,13 @@ use mlx_native::{
     },
     CommandEncoder,
 };
+fn depth(four: bool) -> gd::single::Depth {
+    if four {
+        gd::single::Depth::Four
+    } else {
+        gd::single::Depth::Two
+    }
+}
 
 struct Mixer {
     mixed: B,
@@ -114,13 +121,14 @@ impl Delta {
                 dst,
                 false,
                 t == 1 && key == "attn_qkv.weight" && measure::variant(measure::QUERY_AHEAD),
-                t == 1
+                (t == 1
                     && key != "attn_qkv.weight"
                     && measure::experiment(if key == "attn_gate.weight" {
                         measure::TILE_Z
                     } else {
                         measure::TILE_ALPHA
-                    }),
+                    }))
+                .then(|| depth(key != "attn_gate.weight" && measure::variant(measure::DEEP_SMALL))),
             )?;
         }
         let committed = b.cache.read(Component::Convolution(b.layer))?;
@@ -192,9 +200,10 @@ impl Delta {
             w.get("ssm_out.weight")?,
             &self.gated,
             out,
-            t == 1 && measure::variant(measure::COMPACT),
+            false,
             t == 1 && measure::variant(measure::OUT_AHEAD),
-            t == 1 && measure::experiment(measure::TILE_OUT),
+            (t == 1 && measure::experiment(measure::TILE_OUT))
+                .then(|| depth(measure::variant(measure::DEEP_OUT))),
         )?;
         Ok(())
     }
@@ -283,17 +292,15 @@ impl Experts {
                 output: &self.writer,
             },
             measure::variant(measure::SIBLINGS),
-            [
-                measure::variant(measure::SHARED_AHEAD),
-                measure::variant(measure::UP_AHEAD),
-                measure::variant(measure::DOWN_AHEAD),
-            ],
-            [
-                measure::experiment(measure::TILE_SIBLINGS),
-                measure::experiment(measure::TILE_SHARED),
-                measure::experiment(measure::TILE_DOWN),
-                measure::experiment(measure::TILE_SCALE),
-            ],
+            [true, false, measure::variant(measure::DOWN_AHEAD)],
+            gd::single::FeedTiles {
+                siblings: measure::experiment(measure::TILE_SIBLINGS)
+                    .then(|| depth(measure::variant(measure::DEEP_SIBLINGS))),
+                shared: measure::experiment(measure::TILE_SHARED)
+                    .then(|| depth(measure::experiment(measure::DEEP_SHARED))),
+                expert: false,
+                scale: measure::experiment(measure::TILE_SCALE),
+            },
             [
                 measure::experiment(measure::FUSE_GATE),
                 true,
@@ -494,7 +501,8 @@ impl Single {
                         dst,
                         false,
                         name == "attn_q.weight" && measure::variant(measure::QUERY_AHEAD),
-                        name != "attn_q.weight" && measure::experiment(measure::TILE_KV),
+                        (name != "attn_q.weight" && measure::experiment(measure::TILE_KV))
+                            .then(|| depth(measure::variant(measure::DEEP_SMALL))),
                     )?;
                 }
                 if measure::enabled(measure::GATE) {
@@ -535,9 +543,10 @@ impl Single {
                     b.weight("attn_output.weight")?,
                     &self.gated,
                     &self.branch,
-                    measure::variant(measure::COMPACT),
+                    false,
                     measure::variant(measure::OUT_AHEAD),
-                    measure::experiment(measure::TILE_OUT),
+                    measure::experiment(measure::TILE_OUT)
+                        .then(|| depth(measure::variant(measure::DEEP_OUT))),
                 )?;
             }
         }
@@ -652,7 +661,7 @@ impl Single {
             out,
             false,
             false,
-            false,
+            None,
         )?;
         Ok(())
     }
