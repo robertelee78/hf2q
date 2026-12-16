@@ -292,7 +292,7 @@ impl Experts {
                 output: &self.writer,
             },
             measure::variant(measure::SIBLINGS),
-            [true, false, measure::variant(measure::DOWN_AHEAD)],
+            [true, measure::variant(measure::SPLIT_AHEAD), true],
             gd::single::FeedTiles {
                 siblings: measure::experiment(measure::TILE_SIBLINGS)
                     .then(|| depth(measure::variant(measure::DEEP_SIBLINGS))),
@@ -819,17 +819,34 @@ pub(super) fn chain<'g>(
             3
         };
         let pipeline = measure::enabled(measure::PIPE) && banks.len() - first > prefix;
+        // Bridge only the original layer-zero handoff. Keep the five-layer
+        // runway for encoding the body, including on a corrected suffix.
+        let bridge =
+            zero.is_some() && pipeline && prefix == 5 && measure::experiment(measure::BRIDGE);
+        let mut middle = None;
         let mut submitted = None;
         let mut classifying = None;
         let suffix = (|| -> Result<()> {
             let mut enc = b.device.command_encoder()?;
             for index in begin..banks.len() {
                 ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
-                if pipeline && index == first + prefix {
-                    measure::mark(if prefix == 5 { "cut_five" } else { "cut_three" }, b.layer);
+                let handoff = bridge && index == first + 3;
+                if handoff || (pipeline && index == first + prefix) {
+                    let stage = if handoff {
+                        "bridge_three"
+                    } else if prefix == 5 {
+                        "cut_five"
+                    } else {
+                        "cut_three"
+                    };
+                    measure::mark(stage, b.layer);
                     let next = b.device.command_encoder()?;
                     enc.commit();
-                    submitted = Some(enc);
+                    if handoff {
+                        middle = Some(enc);
+                    } else {
+                        submitted = Some(enc);
+                    }
                     enc = next;
                 }
                 b.layer = start + index;
@@ -889,7 +906,7 @@ pub(super) fn chain<'g>(
         // A suffix error/cancellation cannot retire resources used by the
         // prefix. Nor can a successful suffix attest the first GPU status.
         let confirmed = (|| -> Result<()> {
-            join(zero, join(submitted, suffix))?;
+            join(zero, join(middle, join(submitted, suffix)))?;
             #[cfg(test)]
             if let Some(inject) = after_command.as_mut() {
                 // Fault injection can overwrite even the classifier input.

@@ -88,13 +88,10 @@ pub(crate) fn vector_selector() -> bool {
     experiment(1 << 55)
 }
 pub(super) const FUSE_WRITER: u64 = 1 << 56;
-pub(in super::super) fn reader_order(rows: usize) -> (bool, bool) {
-    if rows == 1 {
-        (experiment(1 << 27), experiment(1 << 57))
-    } else {
-        (false, false)
-    }
+pub(in super::super) fn worker_fanout(rows: usize) -> bool {
+    rows == 1 && experiment(1 << 27)
 }
+pub(super) const BRIDGE: u64 = 1 << 57;
 pub(super) const TILE_SCALE: u64 = 1 << 58;
 pub(super) const DEVICE_PLE: u64 = 1 << 42;
 pub(super) const FULL_CHAIN: u64 = 1 << 43;
@@ -115,7 +112,7 @@ pub(super) const WIDE_STAGE: u64 = 1 << 41;
 pub(super) const OUT_AHEAD: u32 = 1 << 25;
 pub(super) const QUERY_AHEAD: u32 = 1 << 26;
 pub(super) const DEEP_SIBLINGS: u32 = 1 << 28;
-pub(super) const DOWN_AHEAD: u32 = 1 << 29;
+pub(super) const SPLIT_AHEAD: u32 = 1 << 29;
 pub(super) const CARRY: u32 = 1 << 30;
 pub(super) const PREFILL_ROUTE: u32 = 1 << 31;
 pub(super) fn variant(bit: u32) -> bool {
