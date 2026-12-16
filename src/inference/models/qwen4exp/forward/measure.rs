@@ -182,7 +182,7 @@ impl Choice {
 pub(crate) const SHARED: u16 = 64;
 
 pub(super) fn routes(layer: usize, ids: &[i64]) {
-    if matches!(layer, 1 | 3) && clock::enabled() {
+    if clock::enabled() {
         TRACE.with_borrow_mut(|t| {
             t.routes.push((
                 t.windows.len(),
