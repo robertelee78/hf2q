@@ -109,9 +109,9 @@ impl Delta {
         let order = if t == 1 { [2, 3, 0, 1] } else { [0, 1, 2, 3] };
         for i in order {
             let (key, dst) = siblings[i];
-            if t == 1 && i == 0 {
-                if let Some(exact) = &w.0.exact {
-                    if b.layer == 0 {
+            if i == 0 {
+                if let Some(exact) = w.exact(key) {
+                    if t == 1 && b.layer == 0 {
                         measure::mark("exact_qkv", 0);
                     }
                     exact.project(enc, dev, x, dst)?;
@@ -498,7 +498,7 @@ impl Single {
                     let name = names[i];
                     let dst = &self.qsa[i];
                     if i == 0 {
-                        if let Some(exact) = &b.weights.0.exact {
+                        if let Some(exact) = b.weights.exact(name) {
                             if b.layer == 3 {
                                 measure::mark("exact_qsa", b.layer);
                             }
@@ -666,7 +666,7 @@ impl Single {
             ],
         )?;
         enc.memory_barrier();
-        if let Some(exact) = &w.0.exact {
+        if let Some(exact) = w.exact("output.weight") {
             measure::mark("exact_head", b.layer);
             exact.project(enc, b.device, &self.branch, out)?;
             return Ok(());

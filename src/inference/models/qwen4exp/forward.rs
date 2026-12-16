@@ -465,11 +465,12 @@ impl Graph<'_> {
                     if emit
                         && end == self.descriptor.block
                         && measure::variant(measure::TAIL)
-                        && (Weights(&self.banks[end])
-                            .get("output.weight")?
-                            .shape()
-                            .len()
-                            == 4
+                        && (Weights(&self.banks[end]).exact("output.weight").is_some()
+                            || Weights(&self.banks[end])
+                                .get("output.weight")?
+                                .shape()
+                                .len()
+                                == 4
                             || measure::enabled(measure::DIRECT))
                     {
                         Some((Weights(&self.banks[end]), &mut classified))

@@ -46,7 +46,11 @@ impl Attention {
         .into_iter()
         .zip(&self.planes)
         {
-            k.project(enc, d, b.weight(key)?, &s.input, dst)?;
+            if let Some(packed) = b.weights.exact(key) {
+                packed.project(enc, d, &s.input, dst)?;
+            } else {
+                k.project(enc, d, b.weight(key)?, &s.input, dst)?;
+            }
         }
         let pending = attention::heads(b, &self.planes, enc, scratch)?;
         k.attention_gate(

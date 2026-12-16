@@ -132,6 +132,29 @@ impl<'d> Dense<'d> {
         }
     }
 
+    fn narrow_product(
+        &self,
+        n: usize,
+        k: usize,
+        x: &[f32],
+        project: impl FnOnce(&mut mlx_native::CommandEncoder, &MlxBuffer, &MlxBuffer) -> Result<()>,
+    ) -> Result<Vec<f32>> {
+        ensure!(!x.is_empty() && x.len() % k == 0, Refusal::History);
+        let m = x.len() / k;
+        let begin = super::measure::now();
+        let input = upload(self.device, DType::BF16, &[m, k], x)?;
+        let out = empty(self.device, DType::BF16, &[m, n])?;
+        let encode = super::measure::now();
+        let mut enc = self.device.command_encoder()?;
+        project(&mut enc, &input, &out)?;
+        enc.commit_and_wait()?;
+        let ready = super::measure::now();
+        let values = floats(&out)?;
+        super::measure::narrow_io();
+        super::measure::projection(m as u32, n as u32, k as u32, true, begin, encode, ready);
+        Ok(values)
+    }
+
     pub fn product(&self, w: &MlxBuffer, x: &[f32]) -> Result<Vec<f32>> {
         let layout = match w.shape() {
             &[tiles, strips, 16, 64] => Some((tiles * 16, strips * 64)),
@@ -144,22 +167,12 @@ impl<'d> Dense<'d> {
         };
         if let Some((n, k)) = layout {
             use mlx_native::ops::grouped_delta::single::Kernels;
-            ensure!(!x.is_empty() && x.len() % k == 0, Refusal::History);
-            let m = x.len() / k;
-            let begin = super::measure::now();
-            let input = upload(self.device, DType::BF16, &[m, k], x)?;
-            let out = empty(self.device, DType::BF16, &[m, n])?;
-            let encode = super::measure::now();
-            let mut enc = self.device.command_encoder()?;
-            let mut reg = self.pipelines.borrow_mut();
-            let ops = Kernels::new(self.device, &mut reg)?;
-            ops.project(&mut enc, self.device, w, &input, &out)?;
-            enc.commit_and_wait()?;
-            let ready = super::measure::now();
-            let values = floats(&out)?;
-            super::measure::narrow_io();
-            super::measure::projection(m as u32, n as u32, k as u32, true, begin, encode, ready);
-            return Ok(values);
+            return self.narrow_product(n, k, x, |enc, input, out| {
+                let mut reg = self.pipelines.borrow_mut();
+                let ops = Kernels::new(self.device, &mut reg)?;
+                ops.project(enc, self.device, w, input, out)?;
+                Ok(())
+            });
         }
         let (n, k) = match w.shape() {
             &[n, k] => (n, k),
@@ -236,9 +249,16 @@ impl<S> Block<'_, S> {
         self.weights.get(suffix)
     }
     pub(super) fn linear(&self, suffix: &str, x: &[f32]) -> Result<Vec<f32>> {
-        self.dense
-            .product(self.weight(suffix)?, x)
-            .with_context(|| format!("Qwen4 block {} {suffix}", self.layer))
+        let result = if let Some(packed) = self.weights.exact(suffix) {
+            self.dense
+                .narrow_product(packed.outputs(), 2048, x, |enc, input, out| {
+                    packed.project(enc, self.device, input, out)?;
+                    Ok(())
+                })
+        } else {
+            self.dense.product(self.weight(suffix)?, x)
+        };
+        result.with_context(|| format!("Qwen4 block {} {suffix}", self.layer))
     }
     pub(super) fn expert(&self, suffix: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
         let weight = self.weight(suffix)?;

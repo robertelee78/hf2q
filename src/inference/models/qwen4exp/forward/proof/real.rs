@@ -83,8 +83,7 @@ fn isolated_real_target() -> Result<()> {
             let mut ids = r.ids.clone();
             ids.sort_unstable();
             ids.dedup();
-            let w = weights.get("output.weight")?;
-            let full = graph.dense.product(w, &collapse)?;
+            let full = head.linear("output.weight", &collapse)?;
             let logits = ids.iter().map(|&id| full[id as usize]).collect();
             tape.numbers.insert("target.collapse".into(), collapse);
             tape.numbers.insert("target.selected_logits".into(), logits);

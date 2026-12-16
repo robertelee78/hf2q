@@ -28,11 +28,18 @@ use mlx_native::ops::grouped_delta::single::ExactProjection;
 pub(super) struct Bank {
     tensors: HashMap<String, MlxBuffer>,
     // At most one eligible projection per bank: QKV, sparse query or untied head.
-    pub(super) exact: Option<ExactProjection>,
+    exact: Option<(String, ExactProjection)>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Weights<'a>(pub &'a Bank);
 impl<'a> Weights<'a> {
+    pub(super) fn exact(self, suffix: &str) -> Option<&'a ExactProjection> {
+        self.0
+            .exact
+            .as_ref()
+            .filter(|(key, _)| key == suffix)
+            .map(|(_, projection)| projection)
+    }
     pub fn get(self, suffix: &str) -> Result<&'a MlxBuffer> {
         self.0
             .tensors
@@ -61,10 +68,10 @@ fn target_key<'a>(
 }
 
 impl Source {
-    // A resident contrast keeps the original BF16 panels for wide prefill
-    // and the uncompressed control. Reserve the all-literal case plus tags
-    // even when most of the tiles are compact. The transient check vector
-    // (one word per tile, under 4 MiB) borrows unused graph scratch at load.
+    // The ordinary matrix reservation covers even an all-literal payload.
+    // Add page-rounded tags. While preparing one matrix at a time, the
+    // original panel (at most 970 MiB) and startup probes use the otherwise
+    // idle 2 GiB graph workspace. No original panel survives the iteration.
     pub(crate) fn exact_planes(
         set: &VerifiedSet,
         page: usize,
@@ -87,12 +94,10 @@ impl Source {
             if info.shape.last() != Some(&2048) {
                 continue;
             }
-            for plane in [info.byte_len, info.byte_len / 256] {
-                let charge = plane
-                    .checked_next_multiple_of(page)
-                    .context(Refusal::Placement)?;
-                bytes = bytes.checked_add(charge).context(Refusal::Placement)?;
-            }
+            let charge = (info.byte_len / 256)
+                .checked_next_multiple_of(page)
+                .context(Refusal::Placement)?;
+            bytes = bytes.checked_add(charge).context(Refusal::Placement)?;
         }
         Ok(bytes)
     }
@@ -250,10 +255,12 @@ impl Source {
                 exact_storage += packed.storage_bytes();
                 exact_count += 1;
                 ensure!(
-                    exact_storage <= exact_bytes && banks[layer].exact.is_none(),
+                    packed.storage_bytes() <= value.data_byte_len() + value.data_byte_len() / 256
+                        && banks[layer].exact.is_none(),
                     Refusal::Placement
                 );
-                banks[layer].exact = Some(packed);
+                banks[layer].exact = Some((key.to_owned(), packed));
+                continue;
             }
             banks[layer].tensors.insert(key.to_owned(), value);
         }
@@ -282,8 +289,8 @@ fn exact_key(key: &str) -> bool {
 }
 
 // A register-layout check alone cannot attest that the consuming pipeline
-// interpreted the operand the same way. Exercise the actual one-row product
-// on every prepared matrix before permitting any use, including in controls.
+// interpreted the operand the same way. Check both the decode and ragged
+// prefill products before releasing each original matrix.
 fn verify_exact(
     dev: &MlxDevice,
     kernels: &mlx_native::ops::grouped_delta::single::Kernels,
@@ -291,20 +298,31 @@ fn verify_exact(
     exact: &ExactProjection,
 ) -> Result<()> {
     let n = panel.shape()[0] * 16;
-    let mut x = empty(dev, DType::BF16, &[1, 2048])?;
-    for (i, v) in x.as_logical_mut_slice::<bf16>()?.iter_mut().enumerate() {
-        *v = bf16::from_f32(((i * 131 + 19) % 1009) as f32 / 512.0 - 1.);
+    for rows in [1, 17] {
+        let mut x = empty(dev, DType::BF16, &[rows, 2048])?;
+        for (i, v) in x.as_logical_mut_slice::<bf16>()?.iter_mut().enumerate() {
+            *v = bf16::from_f32(((i * 131 + 19) % 1009) as f32 / 512.0 - 1.);
+        }
+        let reference = empty(dev, DType::BF16, &[rows, n])?;
+        let candidate = empty(dev, DType::BF16, &[rows, n])?;
+        let mut enc = dev.command_encoder()?;
+        kernels.project_ordered(
+            &mut enc,
+            dev,
+            panel,
+            &x,
+            &reference,
+            false,
+            rows == 1 && n == 8192,
+            None,
+        )?;
+        exact.project(&mut enc, dev, &x, &candidate)?;
+        enc.commit_and_wait()?;
+        ensure!(
+            reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
+            "Qwen4 packed projection startup mismatch rows={rows} outputs={n}"
+        );
     }
-    let reference = empty(dev, DType::BF16, &[1, n])?;
-    let candidate = empty(dev, DType::BF16, &[1, n])?;
-    let mut enc = dev.command_encoder()?;
-    kernels.project_ordered(&mut enc, dev, panel, &x, &reference, false, n == 8192, None)?;
-    exact.project(&mut enc, dev, &x, &candidate)?;
-    enc.commit_and_wait()?;
-    ensure!(
-        reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
-        "Qwen4 packed projection startup mismatch"
-    );
     Ok(())
 }
 
