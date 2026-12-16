@@ -36,8 +36,7 @@ pub struct EngramReaderConfig {
 }
 
 impl EngramReaderConfig {
-    // Four-way parallelism for bulk gathers; one lane per partition for
-    // serial decode and its short speculative verification blocks.
+    // Wide prefill and parked decode each use the full partition budget.
     pub(crate) const FLASH1017_WORKERS: usize = 16;
 }
 
@@ -399,10 +398,12 @@ impl EngramReader {
         rows: &[u64],
         tokens: usize,
     ) -> Result<EngramPrefetch<'_>> {
-        if tokens == 1 {
-            self.prefetch_decode(rows)
-        } else {
-            self.prefetch_groups::<4, false>(rows)
+        match tokens {
+            1 => self.prefetch_decode(rows),
+            // On large prompts, serializing four partitions per thread
+            // leaves the GPU waiting for the next chunk's random reads.
+            2048.. => self.prefetch(rows),
+            _ => self.prefetch_groups::<4, false>(rows),
         }
     }
 
