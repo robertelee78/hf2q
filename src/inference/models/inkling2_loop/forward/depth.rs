@@ -26,12 +26,29 @@ const FORGET_GAIN: [&str; 8] = [
     "loop_mlp_gain.weight",
 ];
 
-fn mix(
-    o: &mut Ops<'_>,
-    query: &MlxBuffer,
-    blocks: &[Vec<f32>],
-    live: &[f32],
-) -> Result<Vec<Vec<f32>>> {
+// Single-query depth has only a handful of scores, with both inputs
+// and all consumers on the host. Preserve the ordered GEMV reduction:
+// 64 strided FMA chains, halves down to four, then a left fold.
+fn depth_score(q: &[f32], row: &[f32]) -> f32 {
+    #[cfg(test)]
+    if q.len() == 32 {
+        return short_dot(q, row);
+    }
+    let mut lanes = [0f32; 64];
+    for (xs, ys) in q.chunks(64).zip(row.chunks(64)) {
+        for ((acc, &x), &y) in lanes.iter_mut().zip(xs).zip(ys) {
+            *acc = x.mul_add(y, *acc);
+        }
+    }
+    for half in [32, 16, 8, 4] {
+        for i in 0..half {
+            lanes[i] += lanes[i + half];
+        }
+    }
+    lanes[0] + lanes[1] + lanes[2] + lanes[3]
+}
+
+fn mix(query: &MlxBuffer, blocks: &[Vec<f32>], live: &[f32]) -> Result<Vec<Vec<f32>>> {
     let width = live.len();
     let count = blocks.len() + 1;
     let mut values = Vec::with_capacity(width * count);
@@ -42,22 +59,18 @@ fn mix(
     let queries = query.as_logical_slice::<f32>()?;
     let scale = (width as f32).sqrt().recip();
     let mut out = Vec::with_capacity(queries.len() / width);
-    // Single-query depth is a matrix-vector product. Multiple queries
-    // contract each pair in increasing K order, as in the eager matrix path.
-    let matrix = if queries.len() == width {
-        Some(upload(o.device, DType::F32, &[count, width], &values)?)
-    } else {
-        None
-    };
     for q in queries.chunks_exact(width) {
-        let mut scores = if let Some(w) = &matrix {
-            o.linear(w, q, false)?
-        } else {
-            values
-                .chunks_exact(width)
-                .map(|v| q.iter().zip(v).fold(0., |s, (&x, &y)| x.mul_add(y, s)))
-                .collect()
-        };
+        let mut scores: Vec<_> = values
+            .chunks_exact(width)
+            .map(|v| {
+                if queries.len() == width {
+                    depth_score(q, v)
+                } else {
+                    // Multiple queries contract in increasing K order.
+                    q.iter().zip(v).fold(0., |s, (&x, &y)| x.mul_add(y, s))
+                }
+            })
+            .collect();
         let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) * scale;
         for s in &mut scores {
             *s = (*s * scale - max).exp();
@@ -158,7 +171,7 @@ pub(super) fn prepare(
     let depth = if w.physical() == 0 {
         None
     } else {
-        Some(mix(o, w.get("attn_depth_query")?, blocks, live)?)
+        Some(mix(w.get("attn_depth_query")?, blocks, live)?)
     };
     let messages = if let Some(bank) = bank {
         ensure!(
@@ -168,7 +181,7 @@ pub(super) fn prepare(
         if trace.enabled() {
             trace.record("bank", &vecs(bank));
         }
-        Some(mix(o, w.get("message_query")?, &bank[..1], &bank[1])?)
+        Some(mix(w.get("message_query")?, &bank[..1], &bank[1])?)
     } else {
         None
     };
@@ -207,7 +220,7 @@ pub(super) fn ffn(
     messages: Option<&[Vec<f32>]>,
     trace: &mut Trace,
 ) -> Result<Vec<f32>> {
-    let x = mix(o, w.get("ffn_depth_query")?, blocks, residual)?;
+    let x = mix(w.get("ffn_depth_query")?, blocks, residual)?;
     let out = normalized(o, w, &x[0], "ffn_norm.weight", messages, 3)?;
     trace.record("mlp_input", &out);
     Ok(out)
@@ -219,6 +232,6 @@ pub(super) fn terminal(
     live: &[f32],
     blocks: &[Vec<f32>],
 ) -> Result<Vec<f32>> {
-    let x = mix(o, w.get("output_depth_query")?, blocks, live)?;
+    let x = mix(w.get("output_depth_query")?, blocks, live)?;
     normalized(o, w, &x[0], "output_norm.weight", None, 0)
 }
