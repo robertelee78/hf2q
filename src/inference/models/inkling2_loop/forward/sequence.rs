@@ -12,6 +12,12 @@ mod tiny;
 const WINDOW: usize = 1024;
 
 #[derive(Clone, Copy)]
+struct Serial<'a> {
+    inputs: &'a [Vec<f32>],
+    live: &'a [f32],
+}
+
+#[derive(Clone, Copy)]
 struct Shape {
     width: usize,
     heads: usize,
@@ -270,8 +276,10 @@ impl Slot {
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
         let batch = self.validate(w, inputs, live)?;
-        self.gate(o, w, batch, trace, Some(inputs))?;
-        self.residual(o, w, batch, live, trace)
+        let residual = self
+            .gate(o, w, batch, trace, Some(Serial { inputs, live }))?
+            .context("missing serial residual")?;
+        self.residual(w, batch, residual, trace)
     }
 
     fn gate(
@@ -280,9 +288,9 @@ impl Slot {
         w: &Weights,
         batch: state::Batch,
         trace: &mut Trace,
-        serial: Option<&[Vec<f32>]>,
-    ) -> Result<()> {
-        self.attention(o, w, batch, trace, serial)?;
+        serial: Option<Serial<'_>>,
+    ) -> Result<Option<Vec<f32>>> {
+        let residual = self.attention(o, w, batch, trace, serial)?;
         let row = &mut self.row;
         for (name, value) in [
             ("attention/query", &row.query),
@@ -305,18 +313,16 @@ impl Slot {
         finite("attention/gated", gated)?;
         trace.record("attention/sink", row.sink.as_logical_slice::<f32>()?);
         trace.record("attention/gated", gated);
-        Ok(())
+        Ok(residual)
     }
 
     fn residual(
         &mut self,
-        o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        live: &[f32],
+        residual: Vec<f32>,
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
-        let residual = self.writer(o, w, batch, live, false, trace)?;
         finite("residual", &residual)?;
         trace.record("residual", &residual);
         self.pending = Some((w.physical(), batch));
@@ -348,7 +354,7 @@ impl Slot {
         self.row.raw[3]
             .as_logical_mut_slice::<f32>()?
             .copy_from_slice(out);
-        let result = self.writer(o, w, batch, residual, true, trace)?;
+        let result = self.writer(o, w, batch, residual, true, trace, None)?;
         finite("output", &result)?;
         #[cfg(test)]
         if self.shape.width == TINY.width {

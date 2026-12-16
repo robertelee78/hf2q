@@ -13,24 +13,24 @@ impl Slot {
     }
 
     // The packed cohort projects the inputs and output across lanes. Serial
-    // execution encodes both into the same command as the attention body.
+    // execution also includes the residual writer in the same submission.
     pub(super) fn attention(
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
         trace: &mut Trace,
-        serial: Option<&[Vec<f32>]>,
-    ) -> Result<()> {
+        serial: Option<Serial<'_>>,
+    ) -> Result<Option<Vec<f32>>> {
         #[cfg(test)]
         if self.shape.width == TINY.width {
-            if let Some(xs) = serial {
+            if let Some(Serial { inputs: xs, .. }) = serial {
                 self.row.projections(|name, i, dst| {
                     project(o, w, name, xs.get(i).unwrap_or(&xs[0]), dst)
                 })?;
             }
             self.tiny_attention(w, trace)?;
-            if serial.is_some() {
+            if let Some(Serial { live, .. }) = serial {
                 project(
                     o,
                     w,
@@ -38,11 +38,13 @@ impl Slot {
                     self.row.gated.as_logical_slice()?,
                     &mut self.row.raw[2],
                 )?;
+                return self.writer(o, w, batch, live, false, trace, None).map(Some);
             }
-            return Ok(());
+            return Ok(None);
         }
         let d = o.device;
-        let r = &mut *o.registry.borrow_mut();
+        let mut registry = o.registry.borrow_mut();
+        let r = &mut *registry;
         let scratch_shape = batch.attention_scratch_shape();
         if let Some(shape) = scratch_shape {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
@@ -51,7 +53,7 @@ impl Slot {
         }
         let mut e = d.command_encoder()?;
         let _uploads = serial
-            .map(|xs| self.row.encode_inputs(d, r, &mut e, w, xs))
+            .map(|s| self.row.encode_inputs(d, r, &mut e, w, s.inputs))
             .transpose()?;
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
@@ -97,7 +99,7 @@ impl Slot {
             scratch_shape.and(row.scratch.as_ref()),
             &row.gated,
         )?;
-        if serial.is_some() {
+        let residual = if let Some(Serial { live, .. }) = serial {
             let gated = row.gated.with_shape(vec![1, row.gated.element_count()])?;
             dispatch_deepseek41_projection(
                 &mut e,
@@ -107,22 +109,26 @@ impl Slot {
                 w.get("attn_output.weight")?,
                 &row.raw[2],
             )?;
-        }
-        e.commit_and_wait()?;
-        if serial.is_some() {
-            // The native consumers round their inputs before arithmetic. Keep
-            // the rounded host/capture planes and check them before any writer
-            // or cache commit. The upload roots live through completion.
+            drop(registry);
+            let result = self.writer(o, w, batch, live, false, trace, Some(e))?;
+            // Both the attention kernels and the convolution round their raw
+            // inputs to BF16. Retain the same capture and history planes;
+            // validate before making the visit eligible for FFN or commit.
             self.row
                 .projections(|name, _, dst| round_projection(name, dst))?;
             round_projection("attn_output.weight", &mut self.row.raw[2])?;
-        }
+            Some(result)
+        } else {
+            e.commit_and_wait()?;
+            None
+        };
         if trace.enabled() {
             self.probabilities(w, trace)?;
         }
-        Ok(())
+        Ok(residual)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn writer(
         &self,
         o: &mut Ops<'_>,
@@ -131,6 +137,7 @@ impl Slot {
         live: &[f32],
         ffn: bool,
         trace: &mut Trace,
+        prior: Option<mlx_native::CommandEncoder>,
     ) -> Result<Vec<f32>> {
         let (site, taps, index) = if ffn {
             ("ffn", w.taps("ffn_sconv.weight")?, 3)
@@ -172,7 +179,10 @@ impl Slot {
         } else {
             state::Finish::Attention
         };
-        let mut e = d.command_encoder()?;
+        let mut e = match prior {
+            Some(e) => e,
+            None => d.command_encoder()?,
+        };
         batch.dispatch_writer(&mut e, r, d, &cache, raw, taps, &live, finish, &result)?;
         // The ordinary finishes fuse the addition. Expose the unadded writer
         // via the same native boundary kernel and the same pre-commit history;

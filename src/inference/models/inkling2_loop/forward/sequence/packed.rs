@@ -77,7 +77,10 @@ pub(in super::super) fn attend(
         .iter_mut()
         .zip(batches)
         .map(|(b, batch)| {
-            let residual = b.slot.residual(b.ops, w, batch, b.live, &mut trace)?;
+            let value = b
+                .slot
+                .writer(b.ops, w, batch, b.live, false, &mut trace, None)?;
+            let residual = b.slot.residual(w, batch, value, &mut trace)?;
             Ok(Attention {
                 residual,
                 messages: b.messages.take(),
