@@ -128,7 +128,7 @@ impl Delta {
                     } else {
                         measure::TILE_ALPHA
                     }))
-                .then(|| depth(key != "attn_gate.weight" && measure::variant(measure::DEEP_SMALL))),
+                .then_some(gd::single::Depth::Two),
             )?;
         }
         let committed = b.cache.read(Component::Convolution(b.layer))?;
@@ -296,8 +296,7 @@ impl Experts {
             gd::single::FeedTiles {
                 siblings: measure::experiment(measure::TILE_SIBLINGS)
                     .then(|| depth(measure::variant(measure::DEEP_SIBLINGS))),
-                shared: measure::experiment(measure::TILE_SHARED)
-                    .then(|| depth(measure::experiment(measure::DEEP_SHARED))),
+                shared: measure::experiment(measure::TILE_SHARED).then_some(gd::single::Depth::Two),
                 expert: false,
                 scale: measure::experiment(measure::TILE_SCALE),
             },
@@ -502,7 +501,7 @@ impl Single {
                         false,
                         name == "attn_q.weight" && measure::variant(measure::QUERY_AHEAD),
                         (name != "attn_q.weight" && measure::experiment(measure::TILE_KV))
-                            .then(|| depth(measure::variant(measure::DEEP_SMALL))),
+                            .then_some(gd::single::Depth::Two),
                     )?;
                 }
                 if measure::enabled(measure::GATE) {

@@ -135,6 +135,20 @@ impl Gpu {
     }
 }
 
+// Enqueue from one worker instead of waking every lane on the Metal
+// submitter. The parent scope still joins all children on every exit.
+fn dispatch<'s>(
+    scope: &rayon::Scope<'s>,
+    background: bool,
+    enqueue: impl FnOnce(&rayon::Scope<'s>) + Send + 's,
+) {
+    if background {
+        scope.spawn(enqueue);
+    } else {
+        enqueue(scope);
+    }
+}
+
 impl Storage {
     pub(super) fn load(
         source: &Descriptor,
@@ -212,33 +226,48 @@ impl Storage {
                     .as_flattened()
                     .len()
                     .div_ceil(pool.current_num_threads());
+                let (background, submit_first) =
+                    super::super::forward::measure::reader_order(rows.len());
+                let lanes = rows
+                    .as_flattened()
+                    .chunks(count)
+                    .zip(output.chunks_mut(count * width))
+                    .zip(&mut clocks);
                 let native = pool.in_place_scope(|scope| {
-                    for ((ids, values), clock) in rows
-                        .as_flattened()
-                        .chunks(count)
-                        .zip(output.chunks_mut(count * width))
-                        .zip(&mut clocks)
-                    {
+                    let schedule = || {
                         let (stop, failed) = (&stop, &failed);
                         #[cfg(test)]
                         let progress = &progress;
-                        scope.spawn(move |_| {
-                            let begin = Instant::now();
-                            for (&id, dst) in ids.iter().zip(values.chunks_exact_mut(width)) {
-                                if stop.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                if let Err(error) = fill(source, id, dst, cancel) {
-                                    let _ = failed.set(error);
-                                    stop.store(true, Ordering::Release);
-                                    break;
-                                }
-                                #[cfg(test)]
-                                progress.fetch_add(1, Ordering::Release);
+                        dispatch(scope, background, move |scope| {
+                            for ((ids, values), clock) in lanes {
+                                scope.spawn(move |_| {
+                                    let begin = Instant::now();
+                                    for (&id, dst) in ids.iter().zip(values.chunks_exact_mut(width))
+                                    {
+                                        if stop.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        if let Err(error) = fill(source, id, dst, cancel) {
+                                            let _ = failed.set(error);
+                                            stop.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                        #[cfg(test)]
+                                        progress.fetch_add(1, Ordering::Release);
+                                    }
+                                    *clock = Some((begin, Instant::now()));
+                                });
                             }
-                            *clock = Some((begin, Instant::now()));
                         });
+                    };
+                    // In the one-row chain the layer callback submits layer
+                    // zero without waiting. Its GPU work can cover these reads.
+                    if submit_first {
+                        let submitted = run_layer()?;
+                        schedule();
+                        return Ok(submitted);
                     }
+                    schedule();
                     #[cfg(test)]
                     let before = progress.load(Ordering::Acquire);
                     let native = run_layer();

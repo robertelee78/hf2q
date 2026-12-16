@@ -327,8 +327,12 @@ fn partial_parallel_table_read_does_not_poison_retry() -> Result<()> {
     let at = end - tail.len() as u64;
     d.file.read_exact_at(&mut tail, at)?;
     d.file.set_len(at)?;
-    assert!(reader.gather(&slot, &tokens, &cancel, || Ok(())).is_err());
-    assert_eq!(ticket, slot.ticket());
+    for n in [3, 1] {
+        assert!(reader
+            .gather(&slot, &tokens[..n], &cancel, || Ok(()))
+            .is_err());
+        assert_eq!(ticket, slot.ticket());
+    }
     d.file.write_all_at(&tail, at)?;
     for n in [3, 1] {
         let batch = reader.gather(&slot, &tokens[..n], &cancel, || Ok(()))?;
@@ -354,16 +358,21 @@ fn descriptor_survives_replacement_and_cancel_retry_does_not_publish() -> Result
     let cancel = AtomicBool::new(false);
     let tokens = [token(0, IMAGE_ID), token(1, VIDEO_ID)];
     let mut reader = d.load(Placement::SsdPrefetch, envelope(), None, &cancel)?;
-    assert!(reader
-        .gather(&slot, &tokens, &cancel, || {
-            cancel.store(true, Ordering::Release);
-            Ok(())
-        })
-        .is_err());
-    cancel.store(false, Ordering::Release);
-    assert!(reader
-        .gather(&slot, &tokens, &cancel, || anyhow::bail!("failed layer"))
-        .is_err());
+    for n in [2, 1] {
+        assert!(reader
+            .gather(&slot, &tokens[..n], &cancel, || {
+                cancel.store(true, Ordering::Release);
+                Ok(())
+            })
+            .is_err());
+        cancel.store(false, Ordering::Release);
+        assert!(reader
+            .gather(&slot, &tokens[..n], &cancel, || anyhow::bail!(
+                "failed layer"
+            ))
+            .is_err());
+        assert_eq!(before, slot.ticket());
+    }
     let norm = [1; 256];
     for keep in [0, 1] {
         let batch = reader.gather(&slot, &tokens, &cancel, || Ok(()))?;
