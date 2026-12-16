@@ -75,6 +75,52 @@ fn mix(
     Ok(out)
 }
 
+// The rank-64 intermediate has two GPU readers and no host reader. Keep
+// it in F32 and use the ordered projection's output barrier between dots.
+fn controlled(
+    o: &mut Ops<'_>,
+    w: &Weights,
+    i: usize,
+    pair: &[f32],
+    x: &[f32],
+    message: &[f32],
+) -> Result<Vec<f32>> {
+    use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
+    let down = w.get(DOWN[i])?;
+    let forget = w.get(FORGET_GAIN[2 * i])?;
+    let gain = w.get(FORGET_GAIN[2 * i + 1])?;
+    let apply = |state: &mut [f32], g: &[f32]| {
+        for j in 0..x.len() {
+            state[j] = (1. - state[j].tanh()) * x[j] + g[j].tanh() * message[j];
+        }
+        rms(state)
+    };
+    #[cfg(test)]
+    if w.width() == 32 {
+        let mid = o.linear(down, pair, false)?;
+        let mut state = o.linear(forget, &mid, false)?;
+        return Ok(apply(&mut state, &o.linear(gain, &mid, false)?));
+    }
+    let input = upload(o.device, DType::F32, &[1, pair.len()], pair)?;
+    let mid = alloc(o.device, DType::F32, &[1, 64])?;
+    let mut state = alloc(o.device, DType::F32, &[1, x.len()])?;
+    let gains = alloc(o.device, DType::F32, &[1, x.len()])?;
+    let mut cmd = o.device.command_encoder()?;
+    let mut registry = o.registry.borrow_mut();
+    for (src, weight, dst) in [
+        (&input, down, &mid),
+        (&mid, forget, &state),
+        (&mid, gain, &gains),
+    ] {
+        dispatch_deepseek41_projection(&mut cmd, &mut registry, o.device, src, weight, dst)?;
+    }
+    cmd.commit_and_wait()?;
+    Ok(apply(
+        state.as_logical_mut_slice()?,
+        gains.as_logical_slice()?,
+    ))
+}
+
 fn normalized(
     o: &mut Ops<'_>,
     w: &Weights,
@@ -87,13 +133,7 @@ fn normalized(
         let message = &bank[i];
         let mut pair = rms(x);
         pair.extend(rms(message));
-        let mid = o.linear(w.get(DOWN[i])?, &pair, false)?;
-        let mut state = o.linear(w.get(FORGET_GAIN[2 * i])?, &mid, false)?;
-        let gain = o.linear(w.get(FORGET_GAIN[2 * i + 1])?, &mid, false)?;
-        for j in 0..x.len() {
-            state[j] = (1. - state[j].tanh()) * x[j] + gain[j].tanh() * message[j];
-        }
-        rms(&state)
+        controlled(o, w, i, &pair, x, message)?
     } else {
         rms(x)
     };
