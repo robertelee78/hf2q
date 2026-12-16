@@ -11,12 +11,12 @@ from safetensors.torch import load_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adr066_oracle import evidence, runner
-from adr066_oracle.reference import ROOT
+from adr066_oracle.reference import LOCK, MEMBERS
 from adr066_replay import inventory
 from adr066_replay.dspark_inventory import Draft
 from adr066_replay.extract_engram import Source
 from adr066_replay.main import THRESHOLDS, frozen_inputs
-from adr066_replay.trained import LAYERS, TOKENS, digest, require
+from adr066_replay.trained import AUDIT, LAYERS, TOKENS, digest, require
 
 
 class TrainedBlock(inventory.Position):
@@ -144,18 +144,33 @@ def captured(root, inputs, files):
 
 
 def qualify(root, proof):
-    _, _, _, frozen, _ = frozen_inputs(proof)
+    _, _, calibration, frozen, _ = frozen_inputs(proof)
     inputs = json.loads((root / 'inputs.json').read_bytes())
-    audit = json.loads((ROOT / 'docs/research/ADR-066-c9a-lossless-results.json').read_bytes())['audit']
+    audit = json.loads(AUDIT.read_bytes())['audit']
+    source = inputs['source']
+    official = json.loads(LOCK.read_bytes())['hub']['official']
+    require(source['inventory_sha256'] == audit['inventory_sha256'] == digest(LOCK)
+            and source['repository'] == audit['repo'] == official['repo']
+            and source['revision'] == audit['revision'] == official['revision'],
+            'wrong trained checkpoint')
+    # Keep the original B3 ceilings. Only the image processor changed among
+    # oracle imports; this comparison executes text and DSpark, never images.
+    for name in MEMBERS:
+        member = source['files'][name]
+        locked = official['files']['inference/' + name]
+        require(member['git_blob_sha1'] == locked['git_blob_sha1'] and member['bytes'] == locked['size'],
+                f'unbound trained source: {name}')
+        if name != 'image_processor.py':
+            require(member == calibration['source']['files'][name], f'B3 source mismatch: {name}')
     contract = json.loads(THRESHOLDS.read_bytes())['diagnostic']['real_dimensions']
     require(list(LAYERS) == contract['layers_Q2a'] and inputs['tokens'] == TOKENS
-            and inputs['publication'] == audit['publication'] and inputs['rows']
-            and inputs['source']['revision'] == frozen['source_revision'], 'wrong capture identity')
+            and inputs['publication'] == audit['publication'] and inputs['rows'], 'wrong capture identity')
     receipts, files = {}, {}
     blocks, draft = captured(root, inputs, files)
     report = dict(schema='hf2q.adr066-trained-inventory.v1', layers=LAYERS, tokens=TOKENS,
                   scope='token-serial real-width per-tensor ceilings only; no served, vision or isolated proof',
-                  inputs_sha256=digest(root / 'inputs.json'), files=files, oracles=receipts, frozen=frozen)
+                  inputs_sha256=digest(root / 'inputs.json'), files=files, oracles=receipts, frozen=frozen,
+                  trained_revision=source['revision'], audit_sha256=digest(AUDIT))
     for name, actual in [('main', blocks), ('dspark', draft)]:
         raw = json.loads((proof / name / 'calibration.json').read_bytes())
         oracle = backbone(root, inputs, receipts) if name == 'main' else reference(root, inputs, receipts)

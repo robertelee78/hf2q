@@ -2161,6 +2161,23 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
+#### Flash-1214 Lossless — stored values and trained replay
+
+The [1214 C9a audit](../research/ADR-066-c9a-1214-lossless-results.json)
+binds the B2 inventory, 96,085 source tensors and 1,419 output tensors to
+the nine text shards, DSpark and projector. It does not certify inference.
+For local GLP, keep the manifest-bound conversion receipt: the source
+shards must match B2 **and** the ordered text digest must match this audit.
+Another local conversion is not approved merely because its directory,
+version or source hashes match. Remote receipts still require checkpoint
+and GGUF provenance checks. Activation verifies the retained text bytes.
+
+Use this publication and the 1214 source for the trained replay below.
+The original B3 synthetic calibration stays frozen. The trained comparison
+requires identical oracle files to that calibration except for the image
+processor, which is pinned to 1214 but not exercised by text or DSpark.
+Vision needs its own 1214 comparison.
+
 #### Q2a hardware receipt — Flash-1017 Lossless (historical; not 1214 qualification)
 
 The [C9a audit](../research/ADR-066-c9a-lossless-results.json) accounts for
