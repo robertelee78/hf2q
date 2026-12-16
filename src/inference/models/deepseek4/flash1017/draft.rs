@@ -293,15 +293,24 @@ impl Draft {
             "DSpark seed or context out of range"
         );
         let rings = model.cache.draft_views()?;
-        submit(
+        // One fixed-width proposal per cycle. Its host inputs and GPU scratch
+        // stay unique until submit drains, even on a partial encode failure.
+        let mut pool = model.proposal_pool.take();
+        let scratch = pool.as_mut();
+        #[cfg(test)]
+        let scratch = scratch.filter(|_| !trace::capturing());
+        let cycle = scratch.map(LayerScratch::enter);
+        let result = submit(
             model,
             &self.weights,
             self.shape,
             position,
             cfg.block_size,
             |graph| graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary)),
-        )?
-        .context("missing DSpark proposal")
+        );
+        drop(cycle);
+        model.proposal_pool = pool;
+        result?.context("missing DSpark proposal")
     }
 
     /// Seed with a prompt prefix at zero. Subsequent calls advance one main

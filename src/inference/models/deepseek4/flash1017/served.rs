@@ -147,7 +147,7 @@ impl Encode<'_, '_> {
         let Some(h) = self.served else {
             return self.linear(normalized, "output.weight", false, false);
         };
-        let out = alloc(
+        let out = alloc_persistent(
             self.device,
             DType::F32,
             vec![self.rows, self.cfg.vocab_size as usize],

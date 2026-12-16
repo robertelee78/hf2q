@@ -93,6 +93,7 @@ pub struct Flash1017 {
     reader: EngramReader,
     hashes: Vec<u64>,
     arena: ForwardArena,
+    proposal_pool: Option<MlxBufferPool>,
     cache: Cache,
     extra_slots: Vec<joint::Slot>,
     identity: CacheIdentity,
@@ -256,6 +257,7 @@ impl Flash1017 {
             .transpose()?;
         Ok(Self {
             cfg,
+            proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
             served,
             shape,
             weights,

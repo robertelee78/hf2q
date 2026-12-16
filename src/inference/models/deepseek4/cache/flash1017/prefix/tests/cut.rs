@@ -61,7 +61,7 @@ fn state(model: &mut Flash1017) -> Result<Vec<u8>> {
 fn digest(model: &mut Flash1017, draft: &Draft, logits: MlxBuffer) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     model.cache().write_image(&mut hash)?;
-    let proposal = draft.propose(model, 3476)?;
+    let proposal = draft.check_proposal_scratch(model)?;
     hash.update(bytemuck::cast_slice::<i32, u8>(
         proposal.ids.as_logical_slice()?,
     ));
