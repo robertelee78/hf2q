@@ -282,6 +282,28 @@ impl Draft {
     /// The anchor is not in the cache yet. Block KV is temporary; neither
     /// the draft windows nor any target state advance on this path.
     pub fn propose(&self, model: &mut Flash1017, first: u32) -> Result<DraftBlock> {
+        self.proposal(model, first, HeadOutput::Owned, |block| block)
+    }
+
+    /// The serving policy reads IDs and confidence only. Discard the full
+    /// Markov logits after validation, before recycling the proposal arena.
+    pub(crate) fn predict(
+        &self,
+        model: &mut Flash1017,
+        first: u32,
+    ) -> Result<(MlxBuffer, MlxBuffer)> {
+        self.proposal(model, first, HeadOutput::ProposalScratch, |block| {
+            (block.ids, block.confidence)
+        })
+    }
+
+    fn proposal<T>(
+        &self,
+        model: &mut Flash1017,
+        first: u32,
+        output: HeadOutput,
+        finish: impl FnOnce(DraftBlock) -> T,
+    ) -> Result<T> {
         let position = self.bound_position(model)?;
         ensure!(
             position != 0 && position == model.cache.position(),
@@ -306,8 +328,11 @@ impl Draft {
             self.shape,
             position,
             cfg.block_size,
-            |graph| graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary)),
-        );
+            |graph| {
+                graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary), output)
+            },
+        )
+        .map(|block| block.map(finish));
         drop(cycle);
         model.proposal_pool = pool;
         result?.context("missing DSpark proposal")
@@ -376,6 +401,7 @@ impl Draft {
                     &standalone.rings,
                     Some(&main),
                     block.as_ref(),
+                    HeadOutput::Owned,
                 )
             },
         )?;
@@ -489,6 +515,7 @@ impl Encode<'_, '_> {
         rings: &[MlxBuffer; STAGES],
         main: Option<&MlxBuffer>,
         block: Option<&Rotary>,
+        output: HeadOutput,
     ) -> Result<Option<DraftBlock>> {
         let cfg = weights.config();
         let main_rows = if main.is_some() { self.rows } else { 0 };
@@ -537,7 +564,7 @@ impl Encode<'_, '_> {
             trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         }
         block
-            .map(|_| self.draft_heads(&state, &previous, first, weights))
+            .map(|_| self.draft_heads(&state, &previous, first, weights, output))
             .transpose()
     }
 

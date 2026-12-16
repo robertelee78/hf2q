@@ -143,16 +143,19 @@ impl Served {
 }
 
 impl Encode<'_, '_> {
-    pub(super) fn vocabulary(&mut self, normalized: &MlxBuffer) -> Result<MlxBuffer> {
+    pub(super) fn vocabulary(
+        &mut self,
+        normalized: &MlxBuffer,
+        output: HeadOutput,
+    ) -> Result<MlxBuffer> {
         let Some(h) = self.served else {
             return self.linear(normalized, "output.weight", false, false);
         };
-        let out = alloc_persistent(
-            self.device,
-            DType::F32,
-            vec![self.rows, self.cfg.vocab_size as usize],
-            "Head8 logits",
-        )?;
+        let shape = vec![self.rows, self.cfg.vocab_size as usize];
+        let out = match output {
+            HeadOutput::Owned => alloc_persistent(self.device, DType::F32, shape, "Head8 logits")?,
+            HeadOutput::ProposalScratch => alloc(self.device, DType::F32, shape, "Head8 logits")?,
+        };
         self.session.barrier_between(
             &[normalized, &h.codes, &h.scales, &h.biases],
             &[self.invalid, &out],

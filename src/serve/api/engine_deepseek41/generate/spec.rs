@@ -132,16 +132,16 @@ pub(super) fn run(
         let proposed = depth > 0 && (!adaptive || policy.draft());
         if proposed {
             let start = Instant::now();
-            let block = supervised_gpu_call(supervisor, "deepseek41_draft", || {
-                draft.propose(model, token)
+            let (ids, confidence) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
+                draft.predict(model, token)
             })?;
-            let ids = block.ids.as_logical_slice::<i32>()?;
+            let ids = ids.as_logical_slice::<i32>()?;
             ensure!(
                 ids.len() == k + 1 && ids[0] == token as i32,
                 "DSpark proposal block changed"
             );
             if adaptive {
-                let confidence = block.confidence.as_logical_slice::<f32>()?;
+                let confidence = confidence.as_logical_slice::<f32>()?;
                 ensure!(confidence.len() == k, "DSpark confidence block changed");
                 depth = policy.choose(&confidence[..depth]);
             }

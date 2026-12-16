@@ -15,6 +15,7 @@ impl Encode<'_, '_> {
         pre_mix: &MlxBuffer,
         first: u32,
         weights: &super::super::dspark::DsparkWeights,
+        output: HeadOutput,
     ) -> Result<DraftBlock> {
         let cfg = weights.config();
         let vocab = cfg.vocab_size;
@@ -30,7 +31,7 @@ impl Encode<'_, '_> {
         let projection = weights.tensor("conf_proj.weight")?.buffer;
         let x = self.collapse(state, pre_mix)?;
         let normalized = self.norm(&x, "output_norm.weight")?;
-        let logits = self.vocabulary(&normalized)?;
+        let logits = self.vocabulary(&normalized, output)?;
 
         // Confidence uses the pre-norm hidden state. Gather each Markov row
         // directly into its suffix so the final dot spans both inputs once.
@@ -53,7 +54,7 @@ impl Encode<'_, '_> {
             width.try_into()?,
         )?;
 
-        // IDs, confidence and the vocabulary output escape the scratch cycle.
+        // IDs and confidence always escape the scratch cycle.
         let mut ids = alloc_persistent(self.device, DType::U32, vec![self.rows + 1], "draft IDs")?;
         ids.as_mut_slice::<u32>()?[0] = first;
         let mut count = alloc_host_input(self.device, DType::U32, vec![1], "draft vocabulary")?;
