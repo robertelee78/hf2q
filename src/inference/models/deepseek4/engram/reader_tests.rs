@@ -143,6 +143,10 @@ fn singleton_reuses_only_successful_reads_and_retires_before_prefill() {
             .unwrap();
         assert_eq!(bits(rows), expected_selection(&fixture, second));
         assert_eq!(ids(&reader), parked);
+        let block = &[2, 4, 2, 3, 1, 1, 0, 3];
+        let rows = reader.prefetch_decode(block).unwrap().wait().unwrap();
+        assert_eq!(bits(rows), expected_selection(&fixture, block));
+        assert_eq!(ids(&reader), parked);
         assert_eq!(Arc::strong_count(&reader.cancellation), 1);
         {
             let mut state = lock(&hook.state);

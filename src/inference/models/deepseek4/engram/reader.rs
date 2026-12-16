@@ -36,8 +36,8 @@ pub struct EngramReaderConfig {
 }
 
 impl EngramReaderConfig {
-    // Four-way parallelism for overlapped chunks, up to sixteen reads
-    // in flight for the 48 uncached row reads in a singleton decode.
+    // Four-way parallelism for bulk gathers; one lane per partition for
+    // serial decode and its short speculative verification blocks.
     pub(crate) const FLASH1017_WORKERS: usize = 16;
 }
 
@@ -399,16 +399,23 @@ impl EngramReader {
         rows: &[u64],
         tokens: usize,
     ) -> Result<EngramPrefetch<'_>> {
-        // Multi-token work still uses at most four threads. Both paths
-        // share fixed partitions, staging capacity and cancellation.
         if tokens == 1 {
-            self.prefetch_groups::<1, true>(rows)
+            self.prefetch_decode(rows)
         } else {
             self.prefetch_groups::<4, false>(rows)
         }
     }
 
-    fn prefetch_groups<const GROUP: usize, const SINGLETON: bool>(
+    /// Keep the admitted workers, not their data. A verification block
+    /// partitions all selected rows together, never one team per token.
+    pub(in crate::inference::models::deepseek4) fn prefetch_decode(
+        &mut self,
+        rows: &[u64],
+    ) -> Result<EngramPrefetch<'_>> {
+        self.prefetch_groups::<1, true>(rows)
+    }
+
+    fn prefetch_groups<const GROUP: usize, const PARKED: bool>(
         &mut self,
         rows: &[u64],
     ) -> Result<EngramPrefetch<'_>> {
@@ -419,7 +426,7 @@ impl EngramReader {
             self.cancel_jobs()?;
         }
         // Never charge two reader stacks to one admitted partition.
-        if !SINGLETON {
+        if !PARKED {
             self.shutdown_lanes();
         }
         if rows.len() > self.config.max_selected_rows {
@@ -473,7 +480,7 @@ impl EngramReader {
             if lock(&group[0]).row_count == 0 {
                 break;
             }
-            if SINGLETON {
+            if PARKED {
                 if let Err(err) = self.lanes[worker_index].start(
                     &group[0],
                     &self.file,

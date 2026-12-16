@@ -164,7 +164,28 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
     model.cache().restore(&anchor)?;
     let mut recovered = Sha256::new();
     model.cache().write_image(&mut recovered)?;
-    assert_eq!(before.finalize(), recovered.finalize());
+    let before = before.finalize();
+    assert_eq!(before, recovered.finalize());
+
+    // Verification launches the readers before layer zero, but joins them
+    // only after submission. All six overwritten rows must be recoverable.
+    LEAD_SUBMITTED.set(0);
+    model.reader.fail_next_read();
+    let error = model
+        .verify_block(&[2999, 3000, 3001, 3002, 3003, 3004])
+        .err()
+        .context("accepted a failed verification read")?;
+    assert!(matches!(
+        error.downcast_ref::<EngramReadError>(),
+        Some(EngramReadError::Native(mlx_native::MlxError::IoError(_)))
+    ));
+    assert_eq!(LEAD_SUBMITTED.get(), 1);
+    assert_eq!(model.cache().position(), prompt.len());
+    assert!(model.cache().snapshot().is_err());
+    model.cache().restore(&anchor)?;
+    let mut recovered = Sha256::new();
+    model.cache().write_image(&mut recovered)?;
+    assert_eq!(before, recovered.finalize());
     let retry = model.forward(&[1257])?;
     let logits = expected.as_logical_slice::<f32>()?;
     assert!(logits.iter().all(|x| x.is_finite()));

@@ -80,6 +80,7 @@ thread_local! {
 
 enum Gather<'a> {
     Reading(EngramPrefetch<'a>),
+    Verifying(EngramPrefetch<'a>),
     Ready(&'a [half::bf16]),
     AfterFirst(&'a mut EngramReader, &'a [u64]),
 }
@@ -470,11 +471,10 @@ impl Flash1017 {
         let storage = append.storage();
         // Submit only work independent of the lookup. Sampling and
         // cache publication stay outside the submitted prefix.
-        let after_first = step == Step::All
-            && rows == 1
+        let overlap_decode = step == Step::All
+            && (rows == 1 || (taps.is_some() && rows <= 6))
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && taps.is_none()
             && self.glp.is_none()
             && text_mask.is_none()
             && scratch.next.is_empty()
@@ -487,14 +487,18 @@ impl Flash1017 {
                 })
             );
         #[cfg(test)]
-        let after_first = after_first && !trace::capturing();
+        let overlap_decode = overlap_decode && !trace::capturing();
         let prefetch = if std::mem::take(&mut scratch.primed) {
             Gather::Ready(
                 self.reader
                     .prepared_rows(hashes)
                     .context("Engram lookahead mismatch")?,
             )
-        } else if after_first {
+        } else if overlap_decode && taps.is_some() {
+            // Start the longer block read before encoding layer zero.
+            // Plain decode still submits that layer before waking readers.
+            Gather::Verifying(self.reader.prefetch_decode(hashes)?)
+        } else if overlap_decode {
             Gather::AfterFirst(&mut self.reader, hashes)
         } else {
             Gather::Reading(self.reader.prefetch_flash1017(hashes, rows)?)
@@ -741,7 +745,7 @@ impl<'a> Encode<'a, '_> {
             );
         #[cfg(test)]
         let lead = lead && !DISABLE_LEAD.get();
-        let early = lead || matches!(&gather, Gather::AfterFirst(..));
+        let early = lead || matches!(&gather, Gather::AfterFirst(..) | Gather::Verifying(_));
         if early {
             state = self.layer(
                 0,
@@ -753,23 +757,23 @@ impl<'a> Encode<'a, '_> {
                 width,
                 flash,
                 None,
-                None,
+                taps,
                 None,
                 fuse,
             )?;
-            // A wide prompt already has one prefix. Singleton decode also
-            // submits a second prefix at its normal decode boundary.
+            // Decode and verification also submit a second prefix at
+            // the normal decode boundary. Drain both before rollback.
             let command = self.submit_layer_prefix()?;
+            #[cfg(test)]
+            LEAD_SUBMITTED.set(LEAD_SUBMITTED.get() + 1);
             if lead {
                 *prefix = Some(command);
-                #[cfg(test)]
-                LEAD_SUBMITTED.set(LEAD_SUBMITTED.get() + 1);
             } else {
                 *first = Some(command);
             }
         }
         let selected = match gather {
-            Gather::Reading(job) => job.wait()?,
+            Gather::Reading(job) | Gather::Verifying(job) => job.wait()?,
             Gather::Ready(rows) => rows,
             Gather::AfterFirst(reader, ids) => reader.prefetch_flash1017(ids, 1)?.wait()?,
         };

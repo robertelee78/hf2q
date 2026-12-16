@@ -1,4 +1,4 @@
-//! A Flash singleton has one fixed staging partition per lane. Keep its
+//! Flash decode has one fixed staging partition per lane. Keep its
 //! reader parked after success only. A lane has no queue: `settle` consumes
 //! the result and releases the cancellation token before another dispatch.
 use super::*;
