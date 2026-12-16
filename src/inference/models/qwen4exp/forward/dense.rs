@@ -261,6 +261,17 @@ impl<S> Block<'_, S> {
         result.with_context(|| format!("Qwen4 block {} {suffix}", self.layer))
     }
     pub(super) fn expert(&self, suffix: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
+        if suffix == "ffn_gate_up_exps.weight" {
+            if let mlx_native::ops::grouped_delta::single::GateUp::Exact(bank) =
+                self.weights.gate_up()?
+            {
+                let projection = bank.select(expert)?;
+                return self.dense.narrow_product(1024, 2048, x, |enc, input, out| {
+                    projection.project(enc, self.device, input, out)?;
+                    Ok(())
+                });
+            }
+        }
         let weight = self.weight(suffix)?;
         let shape = weight.shape();
         let count = match shape {

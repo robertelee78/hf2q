@@ -22,13 +22,14 @@ pub struct Source {
     pub table: ple::Descriptor,
 }
 
-use mlx_native::ops::grouped_delta::single::ExactProjection;
+use mlx_native::ops::grouped_delta::single::{ExactExperts, ExactProjection, GateUp};
 
 #[derive(Default)]
 pub(super) struct Bank {
     tensors: HashMap<String, MlxBuffer>,
     // At most one eligible projection per bank: QKV, sparse query or untied head.
     exact: Option<(String, ExactProjection)>,
+    experts: Option<ExactExperts>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Weights<'a>(pub &'a Bank);
@@ -39,6 +40,12 @@ impl<'a> Weights<'a> {
             .as_ref()
             .filter(|(key, _)| key == suffix)
             .map(|(_, projection)| projection)
+    }
+    pub(super) fn gate_up(self) -> Result<GateUp<'a>> {
+        Ok(match self.0.experts.as_ref() {
+            Some(bank) => GateUp::Exact(bank),
+            None => GateUp::Plain(self.get("ffn_gate_up_exps.weight")?),
+        })
     }
     pub fn get(self, suffix: &str) -> Result<&'a MlxBuffer> {
         self.0
@@ -70,7 +77,7 @@ fn target_key<'a>(
 impl Source {
     // The ordinary matrix reservation covers even an all-literal payload.
     // Add page-rounded tags. While preparing one matrix at a time, the
-    // original panel (at most 970 MiB) and startup probes use the otherwise
+    // original panel (at most 1 GiB) and startup probes use the otherwise
     // idle 2 GiB graph workspace. No original panel survives the iteration.
     pub(crate) fn exact_planes(
         set: &VerifiedSet,
@@ -249,17 +256,43 @@ impl Source {
             };
             ensure!(value.dtype() == dtype, Refusal::Profile);
             if exact_bytes != 0 && panel && exact_key(key) {
-                let packed = ExactProjection::prepare(device, &mut registry, &value)?;
                 let (kernels, _) = packer.as_ref().context(Refusal::Placement)?;
-                verify_exact(device, kernels, &value, &packed)?;
-                exact_storage += packed.storage_bytes();
-                exact_count += 1;
+                let stored = if key == "ffn_gate_up_exps.weight" {
+                    let bank = ExactExperts::prepare(device, &mut registry, &value)?;
+                    // All operands were checked while packing. Exercise the
+                    // correction reader at both ends of the offset table.
+                    for expert in [0, 255usize] {
+                        let n = 1024 * 2048;
+                        let plane = value
+                            .slice_view((expert * n * 2) as u64, n)
+                            .with_shape(vec![64, 32, 16, 64])?;
+                        verify_exact(device, kernels, &plane, &bank.select(expert)?)?;
+                    }
+                    let bytes = bank.storage_bytes();
+                    ensure!(
+                        banks[layer].experts.replace(bank).is_none(),
+                        Refusal::Artifact
+                    );
+                    bytes
+                } else {
+                    let packed = ExactProjection::prepare(device, &mut registry, &value)?;
+                    verify_exact(device, kernels, &value, &packed)?;
+                    let bytes = packed.storage_bytes();
+                    ensure!(
+                        banks[layer]
+                            .exact
+                            .replace((key.to_owned(), packed))
+                            .is_none(),
+                        Refusal::Artifact
+                    );
+                    bytes
+                };
                 ensure!(
-                    packed.storage_bytes() <= value.data_byte_len() + value.data_byte_len() / 256
-                        && banks[layer].exact.is_none(),
+                    stored <= value.data_byte_len() + value.data_byte_len() / 256,
                     Refusal::Placement
                 );
-                banks[layer].exact = Some((key.to_owned(), packed));
+                exact_storage += stored;
+                exact_count += 1;
                 continue;
             }
             banks[layer].tensors.insert(key.to_owned(), value);
@@ -285,7 +318,10 @@ impl Source {
 }
 
 fn exact_key(key: &str) -> bool {
-    matches!(key, "attn_qkv.weight" | "attn_q.weight" | "output.weight")
+    matches!(
+        key,
+        "attn_qkv.weight" | "attn_q.weight" | "output.weight" | "ffn_gate_up_exps.weight"
+    )
 }
 
 // A register-layout check alone cannot attest that the consuming pipeline

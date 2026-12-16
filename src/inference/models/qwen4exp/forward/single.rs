@@ -278,7 +278,7 @@ impl Experts {
                 shared_scale: &w
                     .get("ffn_gate_inp_shexp.weight")?
                     .with_shape(vec![1, 2048])?,
-                gate_up_bank: w.get("ffn_gate_up_exps.weight")?,
+                gate_up_bank: w.gate_up()?,
                 down_bank: w.get("ffn_down_exps.weight")?,
                 silu: &self.silu,
                 sigmoid: &self.sigmoid,
@@ -1175,7 +1175,7 @@ fn routed_dispatch<S>(
         &weights,
         Packed {
             input: &s.input,
-            gate_up_bank: b.weight("ffn_gate_up_exps.weight")?,
+            gate_up_bank: b.weights.gate_up()?,
             down_bank: b.weight("ffn_down_exps.weight")?,
             silu: &tables.silu,
             packed: &s.packed,
@@ -1216,7 +1216,7 @@ pub(super) fn routed<S>(
         weights,
         Packed {
             input: &s.input,
-            gate_up_bank: b.weight("ffn_gate_up_exps.weight")?,
+            gate_up_bank: b.weights.gate_up()?,
             down_bank: b.weight("ffn_down_exps.weight")?,
             silu: &state.experts.silu,
             packed: &s.packed,
