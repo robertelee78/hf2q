@@ -78,6 +78,91 @@ fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
 }
 
 #[test]
+fn prose_and_calls_round_trip_across_verified_block_boundaries() -> Result<()> {
+    use crate::core::deepseek_v41_encoding::{encode_json, EncodeOptions, ThinkingMode, EOS};
+
+    let params = SamplingParams {
+        tool_call_policy: ToolCallPolicy::AutoLazyGrammar,
+        ..Default::default()
+    };
+    let block = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n\
+                 <｜DSML｜ parameter name=\"path\" string=\"true\">lib.rs</｜DSML｜ parameter>\n\
+                 </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for prose in ["Reading.", "Reading.\n", "Reading.  \n\n", "界\n\nNext."] {
+        let raw = format!("{prose}\n\n{block}");
+        let boundary = prose.len() + 2 + CALLS_START.len();
+        for cut in raw
+            .char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= boundary)
+        {
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
+            for fragment in [&raw[..cut], &raw[cut..]] {
+                stream.push(fragment, &[], None)?;
+                stream.publish(Some(&tx))?;
+            }
+            stream.finish("tool_calls", Some(&tx))?;
+            let mut content = String::new();
+            let mut calls = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    GenerationEvent::Delta {
+                        kind: DeltaKind::Content,
+                        text,
+                    } => content.push_str(&text),
+                    GenerationEvent::ToolCallDelta {
+                        name: Some(name),
+                        arguments: Some(arguments),
+                        ..
+                    } => calls.push(serde_json::json!({
+                        "function": {"name": name, "arguments": arguments}
+                    })),
+                    other => panic!("unexpected event {other:?}"),
+                }
+            }
+            assert_eq!(content, prose, "cut={cut}");
+            let echo = serde_json::json!([{
+                "role": "assistant", "content": content, "tool_calls": calls
+            }]);
+            let mut options = EncodeOptions::new(ThinkingMode::Chat);
+            options.add_default_bos_token = false;
+            assert_eq!(
+                encode_json(&echo.to_string(), options)?,
+                format!("{raw}{EOS}")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn trailing_newlines_without_a_call_are_released() -> Result<()> {
+    let params = SamplingParams::default();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
+    stream.push("answer.\n\n", &[], Some(&tx))?;
+    assert!(matches!(
+        rx.try_recv()?,
+        GenerationEvent::Delta { kind: DeltaKind::Content, text } if text == "answer."
+    ));
+    stream.push("<other>\n", &[], Some(&tx))?;
+    stream.finish("stop", Some(&tx))?;
+    let mut rest = String::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            GenerationEvent::Delta {
+                kind: DeltaKind::Content,
+                text,
+            } => rest.push_str(&text),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert_eq!(rest, "\n\n<other>\n");
+    Ok(())
+}
+
+#[test]
 fn length_cut_withholds_unfinished_spaced_tools_but_releases_non_stop_text() -> Result<()> {
     let params = SamplingParams {
         tool_call_policy: ToolCallPolicy::AutoLazyGrammar,

@@ -1063,6 +1063,9 @@ impl ToolCallSplitter {
     pub fn feed(&mut self, fragment: &str) -> Vec<ToolCallEvent> {
         let mut out: Vec<ToolCallEvent> = Vec::new();
         let scan = join_pending(&mut self.tail_buf, fragment);
+        // Flash-1017's encoder supplies the two newlines before `calls` on
+        // every render. They belong to the opener, not the echoed prose.
+        let spaced_calls = matches!(self.dsml, Some((DeepseekEncoding::V41Flash1017, _)));
 
         let mut scan_cursor = 0usize;
         let mut out_cursor = 0usize;
@@ -1142,13 +1145,15 @@ impl ToolCallSplitter {
                     let marker = match kind {
                         Hit::StateFlip(m) | Hit::Swallow(m) => m,
                     };
-                    // Emit text [out_cursor..marker_start] as the current slot.
-                    if marker_start > out_cursor {
-                        let text = scan[out_cursor..marker_start].to_string();
+                    let mut text = &scan[out_cursor..marker_start];
+                    if spaced_calls && !self.in_tool_call && matches!(kind, Hit::StateFlip(_)) {
+                        text = text.strip_suffix("\n\n").unwrap_or(text);
+                    }
+                    if !text.is_empty() {
                         if self.in_tool_call {
-                            out.push(ToolCallEvent::ToolCallText(text));
+                            out.push(ToolCallEvent::ToolCallText(text.to_owned()));
                         } else {
-                            out.push(ToolCallEvent::Content(text));
+                            out.push(ToolCallEvent::Content(text.to_owned()));
                         }
                     }
                     match kind {
@@ -1180,6 +1185,16 @@ impl ToolCallSplitter {
                         }
                         for marker in self.in_call_resync {
                             keep = keep.max(partial_marker(rest, marker));
+                        }
+                        if spaced_calls && !self.in_tool_call {
+                            // A separator can straddle pieces or be fused to
+                            // prose. Retain at most two bytes before the tag.
+                            let before = &rest[..rest.len() - keep];
+                            if before.ends_with("\n\n") {
+                                keep += 2;
+                            } else if keep == 0 && before.ends_with('\n') {
+                                keep += 1;
+                            }
                         }
                         scan.len() - keep
                     };

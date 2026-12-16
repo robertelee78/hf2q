@@ -141,6 +141,12 @@ Required and named choices retain single-call defaults. A completed outer
 block ends generation, not the first invoke inside it. This does not change
 0731 or other families, or prescribe how a client schedules the tools.
 
+Flash-1017 unary and streaming replies exclude exactly the two formatting
+newlines before a spaced `calls` opener from assistant prose. Echoing that
+prose with its tool calls restores the separator once and preserves the
+generated prefix. Earlier prose whitespace and ordinary paragraphs remain
+intact, independent of token or stream boundaries.
+
 ### Global acceptance and exclusions
 
 The first release MUST deliver the latest full-quality `deepseek41-mxfp4-lossless` profile from owned conversion, text, DSpark and vision, four-agent execution, 1M-token context per slot, and an omp multi-turn gate with OpenAI unary/SSE compatibility, native tools, tool-result continuation, structured output and prefix reuse. Q3 and Q4 MUST establish quality and served performance against the working mlx-serve Lossless baseline. The broader program still qualifies every other admissible Unsloth quant, the reduced C8a/C8b profiles and section M; none is advertised before its own gates pass, and none substitutes for or blocks the first full-quality target.
