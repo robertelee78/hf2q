@@ -1,4 +1,4 @@
-//! Serial B2 arithmetic control. Immutable physical weights are shared across
+//! B2 arithmetic control for serial and joint lanes. Immutable physical weights are shared across
 //! lanes; each lane publishes all visit histories at one token boundary.
 //! Resource admission does not establish H activation or product qualification.
 use super::experts;
@@ -17,6 +17,7 @@ mod depth;
 pub mod draft;
 #[cfg(test)]
 mod graft;
+pub mod joint;
 mod load;
 mod moe;
 mod ops;
@@ -31,7 +32,7 @@ const WIDTH: usize = 2304;
 const VOCAB: usize = 200058;
 
 /// Keep compiled pipelines for the lifetime of the serial Metal worker.
-/// Lanes share dispatch metadata, never scratch, history or reservations.
+/// The worker shares dispatch metadata and a packed workspace, not lane history.
 pub struct Worker<'a> {
     device: &'a MlxDevice,
     registry: RefCell<KernelRegistry>,
@@ -51,6 +52,8 @@ struct Bank<'a> {
     shared: Weights,
     layers: Vec<Weights>,
     draft: Option<draft::Model>,
+    // At most one in-flight expert batch on this worker, independent of lane order.
+    joint: RefCell<moe::Scratch>,
     // Field drop order: settle after all weights and all lane buffers.
     _queue: admission::Queue<'a>,
 }
@@ -87,6 +90,18 @@ struct Pending {
     bank: Option<Vec<Vec<f32>>>,
     taps: Vec<Vec<f32>>,
     ffn: Option<Attention>,
+}
+
+impl Pending {
+    fn enter(&mut self, v: Visit) -> Result<()> {
+        if v.physical == 6 && v.pass > 1 {
+            self.bank = Some(restart(&mut self.blocks, &mut self.live)?);
+        }
+        if self.emit && TAPS.contains(&(self.logical as u32)) {
+            self.taps.push(self.live.clone());
+        }
+        Ok(())
+    }
 }
 
 struct Attention {
@@ -167,6 +182,7 @@ impl<'a> Target<'a> {
                 shared,
                 layers,
                 draft,
+                joint: RefCell::default(),
                 _queue: queue,
             });
             (0..lanes)
@@ -389,12 +405,7 @@ impl<'a> Target<'a> {
                 }
                 continue;
             }
-            if v.physical == 6 && v.pass > 1 {
-                p.bank = Some(restart(&mut p.blocks, &mut p.live)?);
-            }
-            if p.emit && TAPS.contains(&(logical as u32)) {
-                p.taps.push(p.live.clone());
-            }
+            p.enter(v)?;
             if trace.enabled() {
                 trace.path = format!(
                     "target{}/visit{logical:02}.p{}.pass{}.slot{}",

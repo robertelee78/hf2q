@@ -4,6 +4,7 @@ use super::*;
 
 mod history;
 mod native;
+pub(super) mod packed;
 #[cfg(test)]
 mod tiny;
 
@@ -176,14 +177,7 @@ impl Slot {
         })
     }
 
-    pub(super) fn attend(
-        &mut self,
-        o: &mut Ops<'_>,
-        w: &Weights,
-        inputs: &[Vec<f32>],
-        live: &[f32],
-        trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
+    fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
         ensure!(self.pending.is_none(), "attention row already pending");
         ensure!(
             w.width() == self.shape.width && live.len() == w.width(),
@@ -195,11 +189,11 @@ impl Slot {
             "incorrect attention mode for physical layer {}",
             w.physical()
         );
-        let (q, k, v) = match inputs {
-            [x] if matches!(self.mode, state::Attention::Local) => (x, x, x),
-            [q, k, v] => (q, k, v),
-            _ => anyhow::bail!("expected shared local input or three separate attention streams"),
-        };
+        ensure!(
+            inputs.len() == 3
+                || (inputs.len() == 1 && matches!(self.mode, state::Attention::Local)),
+            "expected shared local input or three separate attention streams"
+        );
         finite("live", live)?;
         for input in inputs {
             ensure!(input.len() == w.width(), "incorrect attention input width");
@@ -213,6 +207,21 @@ impl Slot {
                 valid: 1,
             }],
         )?;
+        Ok(batch)
+    }
+
+    pub(super) fn attend(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        inputs: &[Vec<f32>],
+        live: &[f32],
+        trace: &mut Trace,
+    ) -> Result<Vec<f32>> {
+        let batch = self.validate(w, inputs, live)?;
+        let q = &inputs[0];
+        let k = inputs.get(1).unwrap_or(q);
+        let v = inputs.get(2).unwrap_or(q);
         let row = &mut self.row;
         project(o, w, "attn_q.weight", q, &mut row.q)?;
         project(o, w, "attn_rel.weight", q, &mut row.rel)?;
@@ -224,6 +233,25 @@ impl Slot {
         }
         project(o, w, "attn_sink.weight", q, &mut row.sink)?;
         project(o, w, "attn_gate.weight", q, &mut row.gate)?;
+        self.gate(o, w, batch, trace)?;
+        let row = &mut self.row;
+        project(
+            o,
+            w,
+            "attn_output.weight",
+            row.gated.as_logical_slice()?,
+            &mut row.raw[2],
+        )?;
+        self.residual(o, w, batch, live, trace)
+    }
+
+    fn gate(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        trace: &mut Trace,
+    ) -> Result<()> {
         self.attention(o, w, batch, trace)?;
         let row = &mut self.row;
         for (name, value) in [
@@ -247,7 +275,17 @@ impl Slot {
         finite("attention/gated", gated)?;
         trace.record("attention/sink", row.sink.as_logical_slice::<f32>()?);
         trace.record("attention/gated", gated);
-        project(o, w, "attn_output.weight", gated, &mut row.raw[2])?;
+        Ok(())
+    }
+
+    fn residual(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        live: &[f32],
+        trace: &mut Trace,
+    ) -> Result<Vec<f32>> {
         let residual = self.writer(o, w, batch, live, false, trace)?;
         finite("residual", &residual)?;
         trace.record("residual", &residual);

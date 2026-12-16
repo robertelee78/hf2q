@@ -175,7 +175,12 @@ impl Lane {
             f(q)?,
         ])?;
         let row_buffers = sum(&[times(n, row)?, times(2 * globals, f(8 * 4)?)?])?;
-        let undo_journals = times(2, b(n * (4 * K + 2 * W))?)?;
+        // The retained predecessor and a displaced journal for each of
+        // eight tentative verification inputs. No full-history block copy.
+        let undo_journals = times(
+            1 + super::super::cache::verify::LIMIT as u64,
+            b(n * (4 * K + 2 * W))?,
+        )?;
         // The final legal position maximizes native split count. All global
         // visits retain scratch; one replacement may coexist during growth.
         let batch = state::Batch::new(
@@ -262,7 +267,9 @@ impl Plan {
             // Upper bound for depth stack, bank, normalization, mix/upload
             // temporaries, terminal, four taps and residuals (all F32 rows).
             depth_messages: times(64 * count, p(4 * W)?)?,
-            routing: times(count, routing(page)?)?,
+            // Individual controls plus a single width-N workspace. Rounding
+            // each row separately bounds each contiguous packed allocation.
+            routing: times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
             staging: sum(&[bank.page_cache, bank.staging, p(4 * W * 2)?])?,
