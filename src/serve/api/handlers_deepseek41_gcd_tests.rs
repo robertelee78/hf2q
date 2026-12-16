@@ -117,7 +117,7 @@ fn bind(config: &ServerConfig, tokenizer: &Tokenizer, extra: Value) -> (String, 
                 GrammarKind::ToolCallBodyAuto => ToolCallPolicy::AutoLazyGrammar,
                 GrammarKind::ToolCallBodyRequired => ToolCallPolicy::Constrained,
             },
-            parallel_tool_calls: effective_parallel_tool_calls(req.parallel_tool_calls),
+            parallel_tool_calls: effective_parallel_tool_calls(&req, &choice, REG),
             reasoning_forced_open: forced,
             thinking_token_budget: budget.thinking_budget,
             reasoning_end_tokens: budget.reasoning_end_tokens,
@@ -217,6 +217,39 @@ fn seeded_auto_ignores_reasoning_then_arms_on_split_spaced_marker() {
     }
     assert!(sampler.tool_complete());
     sampler.finish("tool_calls").unwrap();
+}
+
+#[test]
+fn flash_auto_allows_a_second_invoke_until_the_outer_close_unless_opted_out() {
+    let close = "</｜DSML｜ calls>";
+    let invoke = BODY.strip_suffix(close).unwrap();
+    let tok = tokenizer(&["eos", OPEN, invoke, close]);
+    for requested in [None, Some(false), Some(true)] {
+        let mut extra = json!({"tools":tools(), "hf2q_enable_thinking":false});
+        if let Some(value) = requested {
+            extra["parallel_tool_calls"] = json!(value);
+        }
+        let (_, params) = bind(&ServerConfig::default(), &tok, extra);
+        let mut sampler = Flash1017Sampler::new(&params, &[0]).unwrap();
+        let mut generated = Vec::new();
+        let expected: &[u32] = if requested == Some(false) {
+            &[1, 2, 3]
+        } else {
+            &[1, 2, 2, 3]
+        };
+        for &id in expected {
+            assert!(!sampler.tool_complete());
+            let mut row = [0.0, 0.0, 10.0, 5.0];
+            if generated.is_empty() || generated.len() == 3 {
+                row[id as usize] = 20.0;
+            }
+            let sampled = sampler.sample(&mut row, &generated).unwrap().0;
+            assert_eq!(sampled, id, "{requested:?}");
+            generated.push(sampled);
+        }
+        assert!(sampler.tool_complete());
+        sampler.finish("tool_calls").unwrap();
+    }
 }
 
 #[test]

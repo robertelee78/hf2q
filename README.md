@@ -562,6 +562,11 @@ HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1017.hf2q.json \
 curl http://127.0.0.1:8081/v1/models
 ```
 
+DeepSeek-V4.1-Flash-1017 can return multiple tool calls in one response when
+`tool_choice` is `auto` or omitted. Set `parallel_tool_calls: false` for
+clients that handle only one call per response. Required and named tools
+still default to a single call.
+
 For DeepSeek-V4 through OpenCode's generic OpenAI-compatible provider, use an
 explicit agent profile instead of relying on client defaults. The locally
 validated starting point is `temperature=0.55`, `top_p=0.95`, and the model's

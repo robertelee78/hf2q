@@ -64,12 +64,14 @@ pub(super) fn accepted_single_tool_call_is_terminal(
     params: &SamplingParams,
     runtime: Option<&GrammarRuntime>,
 ) -> bool {
-    !params.parallel_tool_calls
-        && matches!(
-            params.grammar_kind,
-            GrammarKind::ToolCallBodyAuto | GrammarKind::ToolCallBodyRequired
-        )
-        && params.tool_call_policy.enforces_body_grammar()
+    !params.parallel_tool_calls && accepted_tool_block(params, runtime)
+}
+
+fn accepted_tool_block(params: &SamplingParams, runtime: Option<&GrammarRuntime>) -> bool {
+    matches!(
+        params.grammar_kind,
+        GrammarKind::ToolCallBodyAuto | GrammarKind::ToolCallBodyRequired
+    ) && params.tool_call_policy.enforces_body_grammar()
         && runtime.is_some_and(|runtime| {
             !runtime.is_awaiting_trigger() && !runtime.is_dead() && runtime.is_accepted()
         })

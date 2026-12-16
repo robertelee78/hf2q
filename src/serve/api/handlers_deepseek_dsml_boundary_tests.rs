@@ -30,7 +30,11 @@ fn invoke(path: &str) -> String {
 fn deepseek_auto_nonparallel_compiled_grammar_rejects_two_parsed_invokes() {
     let registration = registry::find_for("DeepSeek-V4-Flash-0731").unwrap();
     let req = request();
-    assert!(!effective_parallel_tool_calls(req.parallel_tool_calls));
+    assert!(!effective_parallel_tool_calls(
+        &req,
+        &ToolChoiceValue::Auto,
+        Some(&registration)
+    ));
     let grammar =
         compile_tool_grammar_for_request(&req, &ToolChoiceValue::Auto, Some(&registration), false)
             .expect("actual request compiler")
@@ -403,8 +407,9 @@ fn deepseek_variant_grammar_and_unary_extraction_agree_on_parallel_calls() {
             wire["<｜DSML｜".len()..split].as_bytes().to_vec(),
             wire[split..].as_bytes().to_vec(),
         ]);
-        for parallel in [true, false] {
-            req.parallel_tool_calls = Some(parallel);
+        for requested in [None, Some(true), Some(false)] {
+            req.parallel_tool_calls = requested;
+            let parallel = effective_parallel_tool_calls(&req, &ToolChoiceValue::Auto, reg);
             let grammar = compile_tool_grammar_for_request(&req, &ToolChoiceValue::Auto, reg, false)
                 .unwrap().unwrap();
             let params = SamplingParams {
@@ -420,7 +425,11 @@ fn deepseek_variant_grammar_and_unary_extraction_agree_on_parallel_calls() {
             }
             let accepted = accept_grammar_token(&mut runtime, Some(table.as_slice()), &[], 3).is_ok()
                 && runtime.as_ref().unwrap().is_accepted();
-            assert_eq!(accepted, parallel, "{model}");
+            assert_eq!(
+                accepted,
+                requested.unwrap_or(model == "DeepSeek-V4.1-Flash-1017"),
+                "{model} {requested:?}"
+            );
         }
     }
 }
