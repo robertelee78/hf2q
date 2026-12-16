@@ -78,6 +78,11 @@ thread_local! {
     static LEAD_SUBMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+enum HeadOutput {
+    Owned,
+    ProposalScratch,
+}
+
 enum Gather<'a> {
     Reading(EngramPrefetch<'a>),
     Verifying(EngramPrefetch<'a>),

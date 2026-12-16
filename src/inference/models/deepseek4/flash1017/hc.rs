@@ -324,7 +324,7 @@ impl Encode<'_, '_> {
     ) -> Result<MlxBuffer> {
         let input = self.collapse(residual, pre_mix)?;
         let normalized = self.norm(&input, "output_norm.weight")?;
-        self.vocabulary(&normalized)
+        self.vocabulary(&normalized, HeadOutput::Owned)
     }
 
     pub(super) fn inject_engram(
