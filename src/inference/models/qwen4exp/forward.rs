@@ -562,7 +562,12 @@ impl Graph<'_> {
                 b.linear("output.weight", &collapse)?
             };
             ensure!(
-                logits.iter().all(|v| v.is_finite()),
+                if measure::experiment(measure::VECTOR_HEAD) {
+                    // A non-short-circuit reduction lets LLVM check several logits per lane.
+                    logits.iter().fold(true, |ok, v| ok & v.is_finite())
+                } else {
+                    logits.iter().all(|v| v.is_finite())
+                },
                 "nonfinite Qwen4 logits"
             );
             b.capture("logits", &logits);

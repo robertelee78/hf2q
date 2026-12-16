@@ -110,9 +110,16 @@ impl Decode {
             "Qwen4 logits width mismatch"
         );
         ensure!(
-            logits
-                .iter()
-                .all(|x| x.is_finite() || *x == f32::NEG_INFINITY),
+            if crate::inference::models::qwen4exp::forward::measure::vector_selector() {
+                // Unlike the raw head, the selector also accepts masked tokens.
+                logits.iter().fold(true, |ok, x| {
+                    ok & (x.is_finite() | (*x == f32::NEG_INFINITY))
+                })
+            } else {
+                logits
+                    .iter()
+                    .all(|x| x.is_finite() || *x == f32::NEG_INFINITY)
+            },
             "invalid Qwen4 logits"
         );
         for &(id, bias) in &self.req.bias {

@@ -68,7 +68,7 @@ pub(super) const COMPACT: u32 = 1 << 20;
 pub(super) const SIBLINGS: u32 = 1 << 21;
 pub(super) const STACK_ROUTE: u32 = 1 << 22;
 pub(super) const JOIN: u32 = 1 << 23;
-const DEFAULT_MASK: u64 = 18265474188438405119;
+const DEFAULT_MASK: u64 = 18302628885364211711;
 pub(super) const QSA_SCRATCH: u64 = 1 << 62;
 pub(super) const FUSE_GATE: u64 = 1 << 63;
 pub(super) const PREFIX_FIVE: u64 = 1 << 59;
@@ -79,12 +79,14 @@ pub(in super::super) fn scan(rows: usize) -> bool {
 pub(super) const START_ZERO: u64 = 1 << 61;
 pub(super) const TILE_OUT: u64 = 1 << 48;
 pub(super) const TILE_Z: u64 = 1 << 49;
-pub(super) const TILE_Q: u64 = 1 << 50;
+pub(super) const VECTOR_HEAD: u64 = 1 << 50;
 pub(super) const TILE_ALPHA: u64 = 1 << 51;
 pub(super) const TILE_KV: u64 = 1 << 52;
 pub(super) const TILE_SIBLINGS: u64 = 1 << 53;
 pub(super) const TILE_SHARED: u64 = 1 << 54;
-pub(super) const TILE_HEAD: u64 = 1 << 55;
+pub(crate) fn vector_selector() -> bool {
+    experiment(1 << 55)
+}
 pub(super) const FUSE_WRITER: u64 = 1 << 56;
 pub(super) const TILE_DOWN: u64 = 1 << 57;
 pub(super) const TILE_SCALE: u64 = 1 << 58;

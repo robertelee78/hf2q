@@ -115,10 +115,11 @@ impl Delta {
                 false,
                 t == 1 && key == "attn_qkv.weight" && measure::variant(measure::QUERY_AHEAD),
                 t == 1
-                    && measure::experiment(match key {
-                        "attn_qkv.weight" => measure::TILE_Q,
-                        "attn_gate.weight" => measure::TILE_Z,
-                        _ => measure::TILE_ALPHA,
+                    && key != "attn_qkv.weight"
+                    && measure::experiment(if key == "attn_gate.weight" {
+                        measure::TILE_Z
+                    } else {
+                        measure::TILE_ALPHA
                     }),
             )?;
         }
@@ -493,11 +494,7 @@ impl Single {
                         dst,
                         false,
                         name == "attn_q.weight" && measure::variant(measure::QUERY_AHEAD),
-                        measure::experiment(if name == "attn_q.weight" {
-                            measure::TILE_Q
-                        } else {
-                            measure::TILE_KV
-                        }),
+                        name != "attn_q.weight" && measure::experiment(measure::TILE_KV),
                     )?;
                 }
                 if measure::enabled(measure::GATE) {
@@ -655,7 +652,7 @@ impl Single {
             out,
             false,
             false,
-            measure::experiment(measure::TILE_HEAD),
+            false,
         )?;
         Ok(())
     }
