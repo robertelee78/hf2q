@@ -308,10 +308,10 @@ fn trained_diagnostic_layers() -> Result<()> {
         .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
         .context("missing C9a DSpark")?;
     ensure!(
-        text.identity_sha256 == "942dc3b67b5cb54db2db160a7ae2244d9472f90ec1a88ae1c529ed317835678b"
+        text.identity_sha256 == crate::inference::glp::flash1017::AUDITED_TEXT
             && companion.file.sha256
-                == "037cf6505175026d57a42266ce6157c45ba6c4e48a57969d53c41cb712fc727a",
-        "not the audited C9a pair"
+                == "ae6dbbff6df18ceebb67d8cdabc64fe47fc3774ea66e5a6327f2cd884cdbe019",
+        "not the audited Flash-1214 C9a pair"
     );
     let gguf = GgufFile::open(bundle.first_shard_path())?;
     let table = gguf

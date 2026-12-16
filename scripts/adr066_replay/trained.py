@@ -15,6 +15,7 @@ from adr066_oracle.reference import ROOT, reference
 from adr066_replay.extract_candidates import digest, require
 from verify_adr066_lossless import Files, Header, INVENTORY, publication, source_tensors
 
+AUDIT = ROOT / 'docs/research/ADR-066-c9a-1214-lossless-results.json'
 LAYERS = (0, 1, 2, 14, 20, 24, 39)
 TOKENS = [0, 128799, 3476, 477, 277, 5801, 734, 26084]
 
@@ -97,7 +98,7 @@ def prepare(options):
     rows = list(map(load_file, paths))
     tokens = torch.stack([r['tokens'].long().reshape(()) for r in rows])[None]
     require(tokens.tolist() == [TOKENS], 'wrong coding prefix')
-    expected = json.loads((ROOT / 'docs/research/ADR-066-c9a-lossless-results.json').read_text())['audit']
+    expected = json.loads(AUDIT.read_bytes())['audit']
     require(digest(INVENTORY) == expected['inventory_sha256'], 'unbound B2 inventory')
     official = json.loads(INVENTORY.read_bytes())['hub']['official']
     with Files() as files:
