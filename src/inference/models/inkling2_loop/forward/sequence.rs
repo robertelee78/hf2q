@@ -1,6 +1,7 @@
 //! A visit may write behind the lane's undo journal. The lane alone publishes
 //! the new cursor, after all visits and the head succeed.
 use super::*;
+use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
 
 mod history;
 mod native;
@@ -72,6 +73,7 @@ fn finite(site: &str, values: &[f32]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn project(
     o: &mut Ops<'_>,
     w: &Weights,
@@ -109,44 +111,34 @@ impl Row {
         f("attn_gate.weight", 0, &mut self.gate)
     }
 
-    fn project_inputs(&mut self, o: &mut Ops<'_>, w: &Weights, inputs: &[Vec<f32>]) -> Result<()> {
-        use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
-        #[cfg(test)]
-        if w.width() == TINY.width {
-            return self.projections(|name, i, dst| {
-                project(o, w, name, inputs.get(i).unwrap_or(&inputs[0]), dst)
-            });
-        }
-        // Each dot retains its ordered reduction. Only the submission and
-        // input buffers are shared; the destinations are disjoint row planes.
-        let pack = |i: usize| upload(o.device, DType::F32, &[1, w.width()], &inputs[i]);
+    fn encode_inputs(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        cmd: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        inputs: &[Vec<f32>],
+    ) -> Result<(MlxBuffer, Option<MlxBuffer>, Option<MlxBuffer>)> {
+        let pack = |i: usize| upload(d, DType::F32, &[1, w.width()], &inputs[i]);
         let q = pack(0)?;
         let k = (inputs.len() == 3).then(|| pack(1)).transpose()?;
         let v = (inputs.len() == 3).then(|| pack(2)).transpose()?;
         let streams = [&q, k.as_ref().unwrap_or(&q), v.as_ref().unwrap_or(&q)];
-        let mut cmd = o.device.command_encoder()?;
-        let mut registry = o.registry.borrow_mut();
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![1, dst.element_count()])?;
-            dispatch_deepseek41_projection(
-                &mut cmd,
-                &mut registry,
-                o.device,
-                streams[i],
-                w.get(name)?,
-                &flat,
-            )?;
+            dispatch_deepseek41_projection(cmd, r, d, streams[i], w.get(name)?, &flat)?;
             Ok(())
         })?;
-        cmd.commit_and_wait()?;
-        self.projections(|name, _, dst| {
-            let values = dst.as_logical_mut_slice::<f32>()?;
-            for v in values.iter_mut() {
-                *v = bf(*v);
-            }
-            finite(name, values)
-        })
+        Ok((q, k, v))
     }
+}
+
+fn round_projection(name: &str, dst: &mut MlxBuffer) -> Result<()> {
+    let values = dst.as_logical_mut_slice::<f32>()?;
+    for v in values.iter_mut() {
+        *v = bf(*v);
+    }
+    finite(name, values)
 }
 
 impl Slot {
@@ -278,16 +270,7 @@ impl Slot {
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
         let batch = self.validate(w, inputs, live)?;
-        self.row.project_inputs(o, w, inputs)?;
-        self.gate(o, w, batch, trace)?;
-        let row = &mut self.row;
-        project(
-            o,
-            w,
-            "attn_output.weight",
-            row.gated.as_logical_slice()?,
-            &mut row.raw[2],
-        )?;
+        self.gate(o, w, batch, trace, Some(inputs))?;
         self.residual(o, w, batch, live, trace)
     }
 
@@ -297,8 +280,9 @@ impl Slot {
         w: &Weights,
         batch: state::Batch,
         trace: &mut Trace,
+        serial: Option<&[Vec<f32>]>,
     ) -> Result<()> {
-        self.attention(o, w, batch, trace)?;
+        self.attention(o, w, batch, trace, serial)?;
         let row = &mut self.row;
         for (name, value) in [
             ("attention/query", &row.query),

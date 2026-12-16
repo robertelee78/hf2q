@@ -12,16 +12,34 @@ impl Slot {
         }
     }
 
+    // The packed cohort projects the inputs and output across lanes. Serial
+    // execution encodes both into the same command as the attention body.
     pub(super) fn attention(
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
         trace: &mut Trace,
+        serial: Option<&[Vec<f32>]>,
     ) -> Result<()> {
         #[cfg(test)]
         if self.shape.width == TINY.width {
-            return self.tiny_attention(w, trace);
+            if let Some(xs) = serial {
+                self.row.projections(|name, i, dst| {
+                    project(o, w, name, xs.get(i).unwrap_or(&xs[0]), dst)
+                })?;
+            }
+            self.tiny_attention(w, trace)?;
+            if serial.is_some() {
+                project(
+                    o,
+                    w,
+                    "attn_output.weight",
+                    self.row.gated.as_logical_slice()?,
+                    &mut self.row.raw[2],
+                )?;
+            }
+            return Ok(());
         }
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
@@ -31,9 +49,12 @@ impl Slot {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
             }
         }
+        let mut e = d.command_encoder()?;
+        let _uploads = serial
+            .map(|xs| self.row.encode_inputs(d, r, &mut e, w, xs))
+            .transpose()?;
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
-        let mut e = d.command_encoder()?;
         batch.dispatch_queries(
             &mut e,
             r,
@@ -76,7 +97,26 @@ impl Slot {
             scratch_shape.and(row.scratch.as_ref()),
             &row.gated,
         )?;
+        if serial.is_some() {
+            let gated = row.gated.with_shape(vec![1, row.gated.element_count()])?;
+            dispatch_deepseek41_projection(
+                &mut e,
+                r,
+                d,
+                &gated,
+                w.get("attn_output.weight")?,
+                &row.raw[2],
+            )?;
+        }
         e.commit_and_wait()?;
+        if serial.is_some() {
+            // The native consumers round their inputs before arithmetic. Keep
+            // the rounded host/capture planes and check them before any writer
+            // or cache commit. The upload roots live through completion.
+            self.row
+                .projections(|name, _, dst| round_projection(name, dst))?;
+            round_projection("attn_output.weight", &mut self.row.raw[2])?;
+        }
         if trace.enabled() {
             self.probabilities(w, trace)?;
         }

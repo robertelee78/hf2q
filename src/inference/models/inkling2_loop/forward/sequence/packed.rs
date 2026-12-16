@@ -70,7 +70,7 @@ pub(in super::super) fn attend(
     project("attn_gate.weight", Stream(0), |r| &mut r.gate)?;
     let mut trace = Trace::default();
     for (b, &batch) in branches.iter_mut().zip(&batches) {
-        b.slot.gate(b.ops, w, batch, &mut trace)?;
+        b.slot.gate(b.ops, w, batch, &mut trace, None)?;
     }
     project_rows(w, branches, "attn_output.weight", Gated, |r| &mut r.raw[2])?;
     branches
