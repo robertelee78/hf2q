@@ -13,7 +13,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
-// 1,043 descriptors of at most 176 bytes, plus the three split keys and padding.
+// 1,043 descriptors of at most 176 bytes, three split keys and up to 4 KiB of reflink padding.
 const DIRECTORY_LIMIT: u64 = 192 * 1024;
 
 /// Keep a commitment to what was actually admitted, including when reading a
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn hosted_b2_checks_every_split_key_type_ordinal_and_tensor_extent() {
         // The B2 standalone table uses (0, 1). Restamp just those two
-        // values as in the publisher's Q4_K_XL set: eighth, not last.
+        // values as in the publisher's UD-Q8_K_XL set: eighth, not last.
         let lock: serde_json::Value = serde_json::from_str(super::super::B2_LOCK).unwrap();
         let geometry = &lock["type43_geometry"];
         let mut bytes = hex::decode(geometry["header_hex"].as_str().unwrap()).unwrap();
@@ -208,6 +208,7 @@ mod tests {
         let ordinal = value(b"split.no");
         let count = value(b"split.count");
         let total = value(b"split.tensors.count");
+        let wire = value(b"per_layer_token_embd.weight") + 2 * 8; // rank followed by two u64s
         bytes[ordinal] = 7;
         bytes[count] = 9;
         assert_eq!(split::b2_header(&bytes, logical, 7, 9).unwrap(), (1, 192));
@@ -218,8 +219,50 @@ mod tests {
             assert!(split::b2_header(&bytes, logical, 7, 9).is_err());
             bytes[offset] ^= 1;
         }
+        // In 1214, UD-Q4_K_XL instead shares Q8_0's eighth shard. Model
+        // that directory with the same dimensions but the Q8_0 wire type.
+        let q8 = crate::quantize::ggml_quants::GgmlType::Q8_0 as u32;
+        bytes[wire..wire + 4].copy_from_slice(&q8.to_le_bytes());
+        let q4 = &lock["hub"]["unsloth"]["files"]
+            ["UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00008-of-00009.gguf"];
+        let extent = q4["size"].as_u64().unwrap();
+        assert_eq!(split::b2_header(&bytes, extent, 7, 9).unwrap(), (1, 192));
+        assert!(split::b2_header(&bytes, extent - 1, 7, 9).is_err());
         bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(split::b2_header(&bytes, logical, 7, 9).is_err());
+        assert!(split::b2_header(&bytes, extent, 7, 9).is_err());
+    }
+
+    #[test]
+    fn hosted_b2_accepts_only_bounded_space_padding_on_body_members() {
+        let lock: serde_json::Value = serde_json::from_str(super::super::B2_LOCK).unwrap();
+        let geometry = &lock["type43_geometry"];
+        let header = hex::decode(geometry["header_hex"].as_str().unwrap()).unwrap();
+        let logical = geometry["file_bytes"].as_u64().unwrap();
+        let probe = |key: &[u8], kind: u32, pad: &[u8]| {
+            let mut bytes = header[..24].to_vec();
+            bytes[16..24].copy_from_slice(&4u64.to_le_bytes());
+            bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(key);
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&(pad.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(pad);
+            let added = bytes.len() - 24;
+            bytes.extend_from_slice(&header[24..]);
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            let value = |name: &[u8]| {
+                header.windows(name.len()).position(|v| v == name).unwrap() + name.len() + 4 + added
+            };
+            bytes[value(b"split.no")] = 1;
+            bytes[value(b"split.count")] = 2;
+            split::b2_header(&bytes, logical + 8192, 1, 2)
+        };
+        let key = b"unsloth.reflink_pad";
+        assert!(probe(key, 8, b"").is_ok());
+        assert!(probe(key, 8, &[b' '; 2402]).is_ok());
+        assert!(probe(key, 8, &[b' '; 4096]).is_err());
+        assert!(probe(key, 8, b" \0").is_err());
+        assert!(probe(key, 4, b"").is_err());
+        assert!(probe(b"general.name", 8, b" ").is_err());
     }
 
     #[test]

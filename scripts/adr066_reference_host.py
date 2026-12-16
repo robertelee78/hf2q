@@ -23,9 +23,9 @@ import tempfile
 import time
 
 
-BASE = "5f3d488895aa47d2aad3e7f31a7cdfc62182bc1a"
-SOURCE = "1932fe6be7bd002c77173ef3dd3729f78ae0acbe"
-SNAPSHOT = "85002f89c120efa1bfa10afc497b253d6c90bc2f"
+BASE = "17a777ed350d9edc45b319fb7bf1ea5ba676d606"
+SOURCE = "83e69b6f65749c5e677364985e0c1334648226ad"
+SNAPSHOT = "460273ee9ae2d5744f580006950c7d5e2581a707"
 SWIFT = r'''
 import Foundation
 import Metal
@@ -298,7 +298,7 @@ def collect(args):
                                    "median_iops": statistics.median(s["iops"] for s in group)}
     receipt = {
         "schema": "hf2q.adr066.reference-host.v1", "spec": "ADR-066 Q1 reference-capable M5 Ultra host",
-        "target": "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-Lossless", "draft": "included pack MTP; not loaded",
+        "target": "ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless", "draft": "included pack MTP; not loaded",
         "cycles": 5, "cool_down_sec": 0, "max_tokens": 0, "block_size": None, "prompts": [],
         "device": device,
         "host": {"macos_version": run("/usr/bin/sw_vers", "-productVersion").decode().strip(),

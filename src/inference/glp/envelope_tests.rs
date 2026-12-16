@@ -61,8 +61,8 @@ fn extended(
 
 fn v41_model() -> CheckpointIdentity {
     CheckpointIdentity {
-        repository: Some("deepseek-ai/DeepSeek-V4.1-Flash-1017".into()),
-        revision: Some("08c8657f02291e11b6f6b63e0e16014f8e748518".into()),
+        repository: Some("deepseek-ai/DeepSeek-V4.1-Flash-1214".into()),
+        revision: Some("1589ebaad349c28fa53ee02584ff0b48c1728522".into()),
         ..Default::default()
     }
 }
@@ -71,7 +71,7 @@ fn v41_coordinates() -> Value {
     json!({
         "version": 1,
         "architecture": "deepseek41",
-        "source_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+        "source_sha256": "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
         "oracle_sha256": "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
         "streams": 4, "layout": "per_stream", "index": "layer", "visits": []
     })
@@ -226,7 +226,7 @@ fn flash1017_binds_sparse_sites_and_projects_only_the_active_tail() -> Result<()
         }
     }
 
-    // A shape-compatible legacy writer lacks the 1017 lock.
+    // A shape-compatible legacy writer lacks the 1214 lock.
     let legacy = Target { architecture: "qwen35", residual_streams: 1, ..target };
     let env = Envelope::read(&legacy_vector(WRITER, "project", H), &legacy, None)?;
     assert!(env.bind_flash1017(&device).is_err());

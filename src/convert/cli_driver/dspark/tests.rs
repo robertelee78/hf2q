@@ -547,6 +547,7 @@ fn assert_drafter_identity(
     assert_eq!(companion.file.bytes, std::fs::metadata(drafter).unwrap().len());
     assert_eq!(receipt.drafter_bytes, companion.file.bytes);
     assert_eq!(receipt.profile, "dspark-bf16-mxfp4-lossless");
+    assert_eq!(gguf.metadata_string("general.version"), Some("1214"));
     assert_eq!(
         gguf.metadata_string("hf2q.quantization.profile"),
         Some(receipt.profile.as_str())

@@ -83,7 +83,7 @@ fn sparse_set(dir: &std::path::Path, expert_type: Wire) -> GgufFile {
                 continue;
             }
             let ty = if table {
-                Wire::MXFP8
+                Wire::Q8_0
             } else if spec.name == "blk.39.ffn_down_exps.weight" {
                 expert_type
             } else if spec.name.ends_with("_exps.weight") {
@@ -132,11 +132,13 @@ fn hosted_b2_merged_catalog_includes_late_experts_but_excludes_table_from_ram() 
         plan.envelope.prefill_rows.try_into().unwrap(),
     )
     .unwrap();
-    assert_eq!(plan.excluded_engram_bytes, 202_758_032_400);
+    assert_eq!(plan.excluded_engram_bytes, 208_902_215_200);
     assert_eq!(plan.planned_kv_bytes, 4 * 3_360_710_656);
     assert!(plan
         .require_admission(&CapacitySnapshot::for_info())
         .is_err());
+    let old_table = validate_catalog(&gguf, &cfg, "UD-Q8_K_XL", 32).unwrap_err();
+    assert!(old_table.to_string().contains("MXFP8"));
     let wrong_table = validate_catalog(&gguf, &cfg, "UD-IQ3_S", 32).unwrap_err();
     assert!(wrong_table.to_string().contains("Q6_K"));
 }

@@ -45,9 +45,21 @@ def validate_lock(lock):
                             and identity["lfs_size"] == identity["size"], f"invalid LFS identity: {name}")
     old = lock["hub"]["official_previous"]["files"]
     new = lock["hub"]["official"]["files"]
-    require({k: v for k, v in new.items() if k != "chat_template.jinja"} == old,
-            "official unchanged-member relation failed")
-    require("chat_template.jinja" in new, "latest official template missing")
+    # 1214 shares the architecture and vocabulary, not weights or rendering.
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+        require(name in new and new[name] == old.get(name), f"official geometry or tokenizer differs: {name}")
+    shards = {name for name in new if name.endswith(".safetensors")}
+    require(len(shards) == 48 and shards == {k for k in old if k.endswith(".safetensors")},
+            "official shard set differs")
+    for name in shards:
+        require("lfs_sha256" in new[name] and new[name]["lfs_sha256"] != old[name].get("lfs_sha256"),
+                f"1214 shard missing or reused from 1017: {name}")
+    peer = lock["hub"]["lossless"]["files"]
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        require(name in new and peer.get(name) == new[name], f"Lossless prompt member differs: {name}")
+    for index in (47, 48):
+        name = f"model-{index:05}-of-00048.safetensors"
+        require(name in new and peer.get(f"engram/{name}") == new[name], f"Lossless Engram differs: {name}")
 
 
 def fetch(url):

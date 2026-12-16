@@ -43,7 +43,7 @@ def write_gguf(path: str, vectors: dict[int, list[float]], *, flash_site: str | 
         residual = flash_site == "residual_stream_post_layer"
         coords = {
             "version": 1, "architecture": "deepseek41",
-            "source_sha256": "02797a9e28cc933e0ab6030366e6e330a5a2decef1e2d57e6fa8355080deab9b",
+            "source_sha256": "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
             "oracle_sha256": "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
             "streams": 4 if residual else 1, "layout": "per_stream" if residual else "dense",
             "index": "layer", "visits": [],
@@ -57,8 +57,8 @@ def write_gguf(path: str, vectors: dict[int, list[float]], *, flash_site: str | 
             ("glp.content_sha256", digest.hexdigest()),
             ("hf2q.glp.envelope", json.dumps(coords, separators=(",", ":"))),
             ("general.base_model.count", 1),
-            ("general.base_model.0.repo_url", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
-            ("general.base_model.0.version", "08c8657f02291e11b6f6b63e0e16014f8e748518"),
+            ("general.base_model.0.repo_url", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+            ("general.base_model.0.version", "1589ebaad349c28fa53ee02584ff0b48c1728522"),
         ])
     tensors = [(f"{prefix}{layer}", vec) for layer, vec in sorted(vectors.items())]
 

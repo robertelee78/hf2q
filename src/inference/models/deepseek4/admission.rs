@@ -17,7 +17,7 @@ use crate::input::hf_download::gguf_set::{HubGgufSet, B2_REPOSITORY};
 use crate::serve::{api::engine::EngineMode, load_resource_admission};
 
 // The selector binds a particular set of files, not general.file_type. Table
-// layout from the reviewed B2 Engram guide; byte counts come from the lock.
+// layout from the reviewed B2 shard headers; byte counts come from the lock.
 struct Profile {
     table: GgmlType,
     experts: &'static [GgmlType],
@@ -31,8 +31,9 @@ fn profile(selector: &str) -> Result<Profile> {
         "UD-Q2_K_XL" => (Q5_K, &[IQ3_XXS, IQ2_XXS, IQ2_S, IQ3_S, MXFP4, IQ2_XS]),
         "UD-IQ3_XXS" => (Q6_K, &[MXFP4, Q3_K, IQ3_XXS, IQ2_S, IQ3_S, IQ2_XXS, IQ2_XS]),
         "UD-IQ3_S" => (Q6_K, &[MXFP4, Q3_K, IQ3_XXS, IQ2_S, IQ3_S]),
-        "UD-Q3_K_XL" => (MXFP8, &[MXFP4, IQ3_S, Q3_K, IQ2_S, IQ3_XXS]),
-        "UD-Q4_K_XL" | "UD-Q8_K_XL" => (MXFP8, &[MXFP4]),
+        "UD-Q3_K_XL" => (Q8_0, &[MXFP4, IQ3_S, Q3_K, IQ2_S, IQ3_XXS]),
+        "UD-Q4_K_XL" => (Q8_0, &[MXFP4]),
+        "UD-Q8_K_XL" => (MXFP8, &[MXFP4]),
         _ => bail!("{selector} is not an admitted B2 profile"),
     };
     Ok(Profile { table, experts })

@@ -28,41 +28,40 @@ from verify_adr066_reference_lock import DEFAULT_LOCK, file_identity, require
 from verify_adr066_release_binary import BINARY_SHA256, BINARY_SIZE, hash_stream
 
 ROOT = Path(__file__).resolve().parents[1]
-TAG_COMMIT = "c05df81c58d671a718e067b63ebba7e2d2f86f6d"
-COMPARISON_COMMIT = "1932fe6be7bd002c77173ef3dd3729f78ae0acbe"
+TAG_COMMIT = "83e69b6f65749c5e677364985e0c1334648226ad"
 CONTEXT = 1048576
 # Git-blob identities from the exact installed-release tag's recursive Git tree.
 # These bind the inspected API, template and counter meanings, not a build attestation.
 SOURCE_BLOBS = {
     "src/fixtures/dsv41_chat_template.jinja": "12f15c3aa6e6c44dace51afde17dd1e5323b0f47",
-    "src/host/api/chat_completions.zig": "19541ad7eb2a38a22ad936a715d30f10da93ded4",
-    "src/host/api/chat_stream.zig": "894906e6c63b5f1ce19633de9021fe3f9972159a",
-    "src/host/api/format.zig": "46e4a31f5e3d60636d455ddec57f92b1b444379c",
-    "src/host/api/props.zig": "212e85aad50efe2163c076067b2119932e04985e",
-    "src/host/api/request_text.zig": "b7a7b7d984cb855fce238d8fb17a2496092f710c",
-    "src/host/api/sampling.zig": "c886c19943c507c36f0556414a2a2c66479be552",
-    "src/host/api/tokenize.zig": "7af0268f562454e17212122ff7851d0e25146fd4",
-    "src/host/chat/render.zig": "ff36d03fd375a39fcef79dc5a144ac38a7e5a106",
-    "src/host/chat/template_load.zig": "66c26c02f6473aa46df8c170284c74e878a1d847",
-    "src/host/http/router.zig": "39b44f922281dd1e6068be600560eda32de0d0aa",
-    "src/host/http/sse.zig": "3b898189dd4f1b3364ff1ee8cc24a4a73120aeb9",
+    "src/host/api/chat_completions.zig": "b19efab5855292c69d53277eaeee85965c99475d",
+    "src/host/api/chat_stream.zig": "28a2f75b19b952bf8e2672fea5ec72fe54563903",
+    "src/host/api/format.zig": "7167e80f8135eae60775638a3c2d0580094b6f3a",
+    "src/host/api/props.zig": "d7dd137a4e5fd80ab47479f71b7af243464e3709",
+    "src/host/api/request_text.zig": "a78cf585cc6bdc2fd2d9a969ced3fd664398b8a0",
+    "src/host/api/sampling.zig": "9f638715eef91a49dee09a791d3e6d1758c087e0",
+    "src/host/api/tokenize.zig": "98caf2c47af149aed84f16d107780494f538764b",
+    "src/host/chat/render.zig": "2d2bca91b48606fbd27711333f0d0583c1a84e03",
+    "src/host/chat/template_load.zig": "86f0d61a19da1647ea5773cab31aa254a1e79df5",
+    "src/host/http/router.zig": "e85191fb1b5451a5e128d100d8bcea328fa24206",
+    "src/host/http/sse.zig": "93f57cc66757b5deda3ff57b4eb72018298f55f6",
     "src/host/http/respond.zig": "cf856d0badfecaeeac5b4b10336ee71e348f6a97",
-    "src/engines/mlx/slot.zig": "3c3d8aa2f7b89c41d62096a03ed38dc8240de590",
-    "src/engines/mlx/finish.zig": "d0be00df4a5593a8a157e244919f4635077a0668",
-    "src/engines/mlx/prefill.zig": "270342a137065ea0b1d75fba9321071cfc92c1df",
-    "src/engines/mlx/decode.zig": "c5d40856822c4df5cdb8da202e2a59d47e400151",
-    "src/plugins/deepseek_v41/plugin.zig": "55c61287503de17af5e1110c91749245cc198d1e",
-    "src/plugins/deepseek_v41/numerics.zig": "5b59fc4a0c2d3b49eaa18b724be1c141a084614c",
-    "src/plugins/deepseek_v41/deepseek_v41.zig": "85479563d5edc0158583c95b936980b3beec9db2",
-    "src/host/api/models.zig": "78ec171f4fa3e0bab59aa2888b32858b4cde0fbe",
-    "src/host/api/completions.zig": "09aa899b8be18e4b75520ee6cfdb76c51e892eb2",
-    "src/host/registry/model_settings.zig": "bb0c947f3586734dd1c697277a92bf9a807201f7",
+    "src/engines/mlx/slot.zig": "c2b9d0d49c923b465f57d8e641beb696b1993f5e",
+    "src/engines/mlx/finish.zig": "1cd24079b731a9aac44e8998576d2cf0291c2db6",
+    "src/engines/mlx/prefill.zig": "6ae21566ca0db93719345668181e025023fe44d6",
+    "src/engines/mlx/decode.zig": "6aff7f0cb870c2e6af04aa48acd1c8e9d4fbdb88",
+    "src/plugins/deepseek_v41/plugin.zig": "cdb9f69939d20fd02b0f8dc963b2a2ef7a332457",
+    "src/plugins/deepseek_v41/numerics.zig": "84e2d0a26ac92cb6ad8544a46122a6865a11c667",
+    "src/plugins/deepseek_v41/deepseek_v41.zig": "82ccf83c733e2b6076b5ba8063dbb5bd208306a4",
+    "src/host/api/models.zig": "89a627670f93fce8512d44e56470cc09d3afba34",
+    "src/host/api/completions.zig": "548baad581c723e6dcc4abbb3bc837754d27c288",
+    "src/host/registry/model_settings.zig": "20b231cd0ef3a88b6b29486b68aed8f6e9b3226b",
     "src/host/chat/reasoning/think_tags.zig": "94fd35eaeb6e47c6f2a6de8ca23afeeb3509f4e8",
-    "src/sdk/tokenizer/tokenizer.zig": "704eb1e208454cae98fc4047688d4316e234d69d",
-    "src/host/http/server.zig": "ed90fed91c0906195b9624c53e942e07f75a038d",
-    "src/engines/mlx/generate.zig": "d382e1153cfae76b40c3162f166a0b21626e3847",
-    "src/engines/mlx/generate/prefill_chunk.zig": "c52681b71750124ccab4f2abdcccd859b17ecb50",
-    "src/engines/mlx/spec/stats_log.zig": "c6860f0470a84dda0bf9b439fca3ac8f09df5aab",
+    "src/sdk/tokenizer/tokenizer.zig": "43564dc2231076170adee382bf5ba54798f4eb6e",
+    "src/host/http/server.zig": "0fcf0e89c68b0fb06c4fb34b04c03a5f43c0970f",
+    "src/engines/mlx/generate.zig": "bb4861765f3e6e93ee59f9f025d84112c99d11ba",
+    "src/engines/mlx/generate/prefill_chunk.zig": "638b62d0de2be50bc8351a04c9698802916f2986",
+    "src/engines/mlx/spec/stats_log.zig": "96d8d9c800286d3acac6e7f7565d125110ad479b",
 }
 ARMS = {"automatic": {}, "dspark": {"enable_mtp": True},
         "spec-off": {"enable_mtp": False, "enable_pld": False, "enable_drafter": False}}
@@ -71,7 +70,7 @@ SAMPLING = {"temperature": 0, "seed": 0, "top_p": 1, "top_k": 0,
 # Adopt the recorded B2 properties without changing CLI explicitness: notably
 # --prefill-chunk's presence changes the automatic chunk policy even at 8192.
 SERVER_PROFILE = {
-    "version": "26.12.2", "engine": "mlx", "kv_quant": "off", "kv_attn_mode": "auto",
+    "version": "26.12.4", "engine": "mlx", "kv_quant": "off", "kv_attn_mode": "auto",
     "decode_attn_quant": False, "prefill_chunk": 8192, "max_concurrent": 4,
     "prefill_decode_share": .25, "drafter": "none",
     "prefix_cache": {"ram_enabled": True, "mem_bytes": 2147483648, "disk_bytes": 0},
@@ -120,7 +119,6 @@ def verify_sources(directory):
     for name, expected in SOURCE_BLOBS.items():
         require(source_id((directory / name).read_bytes()) == expected, f"source identity differs: {name}")
     return {"tag_commit": TAG_COMMIT, "files": SOURCE_BLOBS,
-            "comparison_source_commit_distinct": COMPARISON_COMMIT,
             "boundary": "official release-tag association; NOT reproducible/signed source build attestation"}
 
 
@@ -279,7 +277,7 @@ def preflight(args, plan):
     with args.binary.open("rb") as binary:
         require(hash_stream(binary) == (BINARY_SIZE, BINARY_SHA256), "installed binary differs")
     release = json.loads(args.release_receipt.read_bytes())
-    require(release["verified"] and release["tag_commit"] == TAG_COMMIT and release["tag"] == "v26.12.2"
+    require(release["verified"] and release["tag_commit"] == TAG_COMMIT and release["tag"] == "v26.12.4"
             and release["executable"]["sha256"] == BINARY_SHA256
             and release["proof"] == "installed-executable-equals-official-release-asset", "unbound official release")
     host = json.loads(args.host_receipt.read_bytes())
@@ -520,7 +518,7 @@ def run(args):
             try:
                 env = {"HOME": home, "TMPDIR": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", **LEVERS}
                 command = launch_command(args, plan)
-                result["command"] = ["executable:official-v26.12.2" if i == 0 else "artifact:lossless" if x == str(args.model.resolve()) else x for i, x in enumerate(command)]
+                result["command"] = ["executable:official-v26.12.4" if i == 0 else "artifact:lossless" if x == str(args.model.resolve()) else x for i, x in enumerate(command)]
                 result["environment"] = dict(env, HOME="profile:fresh-temporary-home", TMPDIR="profile:fresh-temporary-home")
                 with (args.output / "runtime.log").open("xb") as log:
                     process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -533,7 +531,7 @@ def run(args):
                     props = capture.json("/props", None, "props-ready")
                     require(props["default_generation_settings"]["n_ctx"] == CONTEXT, "effective context differs")
                     require(props["settings"]["max_concurrent"] == 4 and props["settings"]["engine"] == "mlx", "wrong engine/concurrency")
-                    require(props["settings"]["version"] == "26.12.2", "wrong installed release")
+                    require(props["settings"]["version"] == "26.12.4", "wrong installed release")
                     result["models_ready"] = models
                     result["props_ready"] = props
                     expected_settings = props["settings"]

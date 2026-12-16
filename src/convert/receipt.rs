@@ -14,6 +14,8 @@ use crate::input::integrity::VerifiedSourceManifest;
 use crate::core::bounded_file::StableRegularFile;
 use crate::quantize::imatrix::third_party::ImatrixInputReceipt;
 
+mod flash1214;
+
 pub const CONVERSION_RECEIPT_SCHEMA_VERSION: u32 = 3;
 
 /// Hash of one finalized, retained conversion inode. Only the conversion

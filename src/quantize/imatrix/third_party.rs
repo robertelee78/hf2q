@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{snapshot_file, ImatrixData, ImatrixError};
+use crate::input::hf_download::gguf_set::{B2_REPOSITORY, B2_REVISION};
 
 const REFERENCE_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 const MEMBER: &str = "imatrix_unsloth.gguf_file";
@@ -64,17 +65,17 @@ pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), Im
     let bytes = member["lfs_size"]
         .as_u64()
         .ok_or_else(|| invalid("missing B2 size"))?;
-    let repo = hub["repo"]
-        .as_str()
-        .ok_or_else(|| invalid("missing B2 repository"))?;
-    let revision = hub["revision"]
-        .as_str()
-        .ok_or_else(|| invalid("missing B2 revision"))?;
+    if hub["repo"] != B2_REPOSITORY || hub["revision"] != B2_REVISION {
+        return Err(invalid("invalid B2 imatrix repository binding"));
+    }
+    if member["size"].as_u64() != Some(bytes) {
+        return Err(invalid("B2 imatrix LFS size mismatch"));
+    }
     authenticate(
         path,
         sha256,
         bytes,
-        format!("https://huggingface.co/{repo}/resolve/{revision}/{MEMBER}"),
+        format!("https://huggingface.co/{B2_REPOSITORY}/resolve/{B2_REVISION}/{MEMBER}"),
         format!("{:x}", Sha256::digest(REFERENCE_LOCK.as_bytes())),
     )
 }
@@ -275,15 +276,20 @@ mod tests {
         let (data, receipt) = load(Path::new(&path)).unwrap();
         assert_eq!(
             receipt.sha256,
-            "22ed7e8f07a471c8ec773a8062e5e9d72831cc179b9baf63ebf6792c8b3fd8f5"
+            "ff73254db4d352d74e3da05565c780946b1633fb4e7320a1261efecb0fda716d"
         );
-        assert_eq!(receipt.bytes, 789186368);
-        assert_eq!(data.tensor_pair_count(), 592);
-        assert_eq!(receipt.datasets, [
-            "/mnt/disks/unslothai/ubuntu/workspace_39/temp/dsv41_q/corpus/imatrix.conv.jsonl",
-            "/mnt/disks/unslothai/ubuntu/workspace_39/temp/dsv41_q/corpus/imatrix_supp.conv.jsonl",
-            "rows-only(<128 tok experts): temp/dsv41_q/probe/p1.jsonl",
-        ]);
+        assert_eq!(receipt.bytes, 789_183_808);
+        assert_eq!(
+            receipt.origin_url,
+            "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/\
+             d84dcdef7b153330554f89c54070152486b12b8f/imatrix_unsloth.gguf_file"
+        );
+        assert_eq!(
+            receipt.datasets,
+            ["unsloth_calibration_DeepSeek-V4.1-Flash-1214.txt"]
+        );
+        assert_eq!(data.tensor_pair_count(), 590);
+        assert_eq!((data.loaded.chunk_count, data.loaded.chunk_size), (792, 4096));
         let config: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/deepseek41/config.json"
         ))
@@ -312,7 +318,6 @@ mod tests {
                 "hc_attn_fn.weight" | "hc_ffn_fn.weight" => {
                     (dim("hc_mult") * dim("hidden_size"), 1)
                 }
-                "engram_embd.weight" => (dim("engram_head_dim"), 1),
                 "engram_kv.weight" => (
                     (dim("engram_max_ngram_size") - 1)
                         * dim("engram_n_heads")

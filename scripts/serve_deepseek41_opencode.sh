@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Experimental DeepSeek-V4.1-Flash-1017, lossless text by default. Supply MODEL
+# Experimental DeepSeek-V4.1-Flash-1214, lossless text by default. Supply MODEL
 # (local GGUF, first shard or split document) and HF2Q_UNSAFE_EXPERIMENTS=1.
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
 # Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
