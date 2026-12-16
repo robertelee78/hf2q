@@ -1,9 +1,9 @@
 use super::*;
 
 impl<'a> Encode<'a, '_> {
-    // Only the packed one-row target has this combination of Q-A and KV
-    // norm orders. Keep raw projection and window taps on the traced path.
-    pub(super) fn singleton_heads(
+    // Only short packed target projections use these Q-A and KV norm
+    // orders. Keep raw projection and window taps on the traced path.
+    pub(super) fn packed_heads(
         &mut self,
         layer: usize,
         x: &MlxBuffer,
@@ -11,7 +11,8 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<Option<QueryWindow<'a>>> {
         use crate::inference::models::deepseek4::layer_plan::{LayerPlan, Source};
         use mlx_native::ops::deepseek41_served_linear::query;
-        if self.rows != 1
+        let verify = (2..=6).contains(&self.rows) && self.device.name() == "Apple M5 Ultra";
+        if (self.rows != 1 && !verify)
             || self.served.is_none()
             || self.floor.is_some()
             || !matches!(self.shape, DeepSeek41Shape::Main)
@@ -35,22 +36,33 @@ impl<'a> Encode<'a, '_> {
         let kv_norm = self
             .weights
             .f32_state(&format!("blk.{layer}.attn_kv_a_norm.weight"))?;
-        let raw = alloc(self.device, DType::F32, vec![1, 1280 + DIM], "Q-A and KV")?;
-        let qr = alloc(self.device, DType::F32, vec![1, 1280], "query latent")?;
+        let raw = alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, 1280 + DIM],
+            "Q-A and KV",
+        )?;
+        let qr = alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, 1280],
+            "query latent",
+        )?;
         let q = alloc(
             self.device,
             DType::BF16,
-            vec![1, 1, HEADS, DIM],
+            vec![1, self.rows, HEADS, DIM],
             "rotated queries",
         )?;
-        let window = alloc(self.device, DType::BF16, vec![1, 1, DIM], "window")?;
+        let window = alloc(self.device, DType::BF16, vec![1, self.rows, DIM], "window")?;
         self.session.barrier_between(
             &[x, qa_norm, kv_norm, phases, self.invalid],
             &[&raw, &qr, &q, &window, self.invalid],
         );
         // Only overlap the register selectors in the measured joint
         // publication range. Packed lanes already computed their queries.
-        let deferred = (40_961..=73_728).contains(&(self.start + 1))
+        let deferred = self.rows == 1
+            && (40_961..=73_728).contains(&(self.start + 1))
             && self.device.name() == "Apple M5 Ultra"
             && !self.session.encoder_mut().is_capturing()
             && matches!(

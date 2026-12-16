@@ -10,8 +10,8 @@ use mlx_native::ops::deepseek41_hc::{
 use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::deepseek41_served_hc::{
     dispatch_served_hc_decode_input, dispatch_served_hc_dot, dispatch_served_hc_ffn_split,
-    dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_one,
-    dispatch_served_hc_split_sinkhorn,
+    dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_sinkhorn,
+    dispatch_served_hc_split_tracked,
 };
 use mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_collapse_norm;
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
@@ -176,11 +176,11 @@ impl Encode<'_, '_> {
         )?;
         // The next projection uses the previous pre-mix, not the new split.
         // The first dependent expansion tracks post and comb. Trace blits do not.
-        let overlap = decode && self.rows == 1;
+        let overlap = decode && (self.rows == 1 || self.device.name() == "Apple M5 Ultra");
         #[cfg(test)]
         let overlap = overlap && !trace::capturing();
         if overlap {
-            dispatch_served_hc_split_one(
+            dispatch_served_hc_split_tracked(
                 self.session,
                 self.registry,
                 self.device,
@@ -190,6 +190,7 @@ impl Encode<'_, '_> {
                 next,
                 &post,
                 &comb,
+                self.rows as u32,
                 sub == "ffn",
             )?;
         } else {

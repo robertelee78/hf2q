@@ -4,6 +4,9 @@ use super::super::forward_support::alloc_host_input;
 use super::*;
 use mlx_native::ops::argmax::dispatch_argmax_f32;
 use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
+use mlx_native::ops::deepseek41_served_markov::{
+    dispatch_deepseek41_served_markov_select, MARKOV_PARTS,
+};
 use mlx_native::ops::elementwise::elementwise_add;
 use mlx_native::ops::embedding_dense::{embedding_gather_dense_gpu_ids, EmbeddingDenseParams};
 use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
@@ -31,6 +34,14 @@ impl Encode<'_, '_> {
         let projection = weights.tensor("conf_proj.weight")?.buffer;
         let x = self.collapse(state, pre_mix)?;
         let normalized = self.norm(&x, "output_norm.weight")?;
+        // Only predict() discards the logits. Diagnostics and teacher proposals
+        // must retain every conditioned score, not just the greedy winner.
+        let distributed = matches!(output, HeadOutput::ProposalScratch)
+            && self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Dspark)
+            && self.device.name() == "Apple M5 Ultra";
+        #[cfg(test)]
+        let distributed = distributed && !trace::capturing() && TEACHER.get().is_none();
         let logits = self.vocabulary(&normalized, output)?;
 
         // Confidence uses the pre-norm hidden state. Gather each Markov row
@@ -57,10 +68,24 @@ impl Encode<'_, '_> {
         // IDs and confidence always escape the scratch cycle.
         let mut ids = alloc_persistent(self.device, DType::U32, vec![self.rows + 1], "draft IDs")?;
         ids.as_mut_slice::<u32>()?[0] = first;
-        let mut count = alloc_host_input(self.device, DType::U32, vec![1], "draft vocabulary")?;
+        enum Selection {
+            Distributed(MlxBuffer),
+            Materialized { count: MlxBuffer, peak: MlxBuffer },
+        }
         let n = u32::try_from(vocab)?;
-        count.as_mut_slice::<u32>()?[0] = n;
-        let peak = alloc(self.device, DType::F32, vec![1], "draft maximum")?;
+        let selection = if distributed {
+            Selection::Distributed(alloc(
+                self.device,
+                DType::U32,
+                vec![MARKOV_PARTS, 2],
+                "Markov candidates",
+            )?)
+        } else {
+            let mut count = alloc_host_input(self.device, DType::U32, vec![1], "draft vocabulary")?;
+            count.as_mut_slice::<u32>()?[0] = n;
+            let peak = alloc(self.device, DType::F32, vec![1], "draft maximum")?;
+            Selection::Materialized { count, peak }
+        };
         let bias = self
             .served
             .is_none()
@@ -98,6 +123,27 @@ impl Encode<'_, '_> {
             let embed = features
                 .slice_view(offset as u64, rank)
                 .with_shape(vec![1, rank])?;
+            let row = logits.slice_view((i * vocab * size_of::<f32>()) as u64, vocab);
+            let (count, peak) = match &selection {
+                Selection::Distributed(parts) => {
+                    self.session
+                        .barrier_between(&[table, head, &row, &token], &[&embed, parts, &next]);
+                    dispatch_deepseek41_served_markov_select(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        table,
+                        head,
+                        &row,
+                        &token,
+                        &embed,
+                        parts,
+                        &next,
+                    )?;
+                    continue;
+                }
+                Selection::Materialized { count, peak } => (count, peak),
+            };
             self.session.barrier_between(&[table, &token], &[&embed]);
             embedding_gather_dense_gpu_ids(
                 self.session.encoder_mut(),
@@ -108,7 +154,6 @@ impl Encode<'_, '_> {
                 &embed,
                 &gather,
             )?;
-            let row = logits.slice_view((i * vocab * size_of::<f32>()) as u64, vocab);
             if let Some(bias) = &bias {
                 self.session.barrier_between(&[&embed, head], &[bias]);
                 dispatch_deepseek41_projection(
@@ -143,16 +188,15 @@ impl Encode<'_, '_> {
             }
             // Native argmax breaks ties by lower ID. Keep its nonfinite
             // sentinel (signed -1) in the block for validation after finish.
-            self.session
-                .barrier_between(&[&row, &count], &[&next, &peak]);
+            self.session.barrier_between(&[&row, count], &[&next, peak]);
             dispatch_argmax_f32(
                 self.session.encoder_mut(),
                 self.registry,
                 self.device.metal_device(),
                 &row,
                 &next,
-                &peak,
-                &count,
+                peak,
+                count,
                 n,
             )?;
         }

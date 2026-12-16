@@ -334,11 +334,15 @@ impl Encode<'_, '_> {
         // Engram follows the quantized source linear even at decode width.
         // The gate consumes BF16, not a scalar block32 approximation.
         let engram = name.ends_with(".engram_kv.weight");
-        // Keep Engram on the vector fold when an exact companion is absent
-        // or more than one row is requested, never the short attention fold.
-        let one_engram = mxfp8 && engram && rows == 1 && self.floor.is_none();
+        // Both the exact packed companion and the dense fallback retain
+        // the same eight-FMA vector fold across verification widths.
+        let packed_engram = mxfp8
+            && engram
+            && self.floor.is_none()
+            && rows <= 6
+            && (rows == 1 || self.device.name() == "Apple M5 Ultra");
         let decode = match self.weights {
-            GraphWeights::Target(weights) if short || one_engram => weights.decode_weights(name),
+            GraphWeights::Target(weights) if short || packed_engram => weights.decode_weights(name),
             _ => None,
         };
         // Unlike the paired target Q-A/KV projection, the standalone
