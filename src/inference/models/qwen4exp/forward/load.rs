@@ -299,16 +299,12 @@ fn verify_exact(
     let candidate = empty(dev, DType::BF16, &[1, n])?;
     let mut enc = dev.command_encoder()?;
     kernels.project_ordered(&mut enc, dev, panel, &x, &reference, false, n == 8192, None)?;
+    exact.project(&mut enc, dev, &x, &candidate)?;
     enc.commit_and_wait()?;
-    for pairs in [false, true] {
-        let mut enc = dev.command_encoder()?;
-        exact.project(&mut enc, dev, &x, &candidate, pairs)?;
-        enc.commit_and_wait()?;
-        ensure!(
-            reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
-            "Qwen4 packed projection startup mismatch"
-        );
-    }
+    ensure!(
+        reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
+        "Qwen4 packed projection startup mismatch"
+    );
     Ok(())
 }
 
