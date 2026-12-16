@@ -163,6 +163,9 @@ impl Source {
                     .context(Refusal::Artifact)?;
                 ensure!(bytes == info.byte_len, Refusal::Profile);
                 let input = file.try_clone_shard_file(info.shard_index)?;
+                // Verification used a different open file description. Avoid
+                // caching a second body while filling the resident panels.
+                VerifiedSet::prepare_table_reads(&input)?;
                 if read_scratch.is_empty() {
                     // Startup only. Borrow 2 MiB of L2's 2 GiB graph workspace;
                     // `limit` covers persistent weight roots, not graph scratch.
