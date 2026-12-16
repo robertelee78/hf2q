@@ -88,73 +88,72 @@ fn mix(query: &MlxBuffer, blocks: &[Vec<f32>], live: &[f32]) -> Result<Vec<Vec<f
     Ok(out)
 }
 
-// The rank-64 intermediate has two GPU readers and no host reader. Keep
-// it in F32 and use the ordered projection's output barrier between dots.
-fn controlled(
+// The three attention controllers use independent weights and the same
+// message bank. Submit them together; the FFN controller runs later, after
+// attention. Keep each rank-64 intermediate in F32 for both GPU readers.
+fn normalized<const N: usize>(
     o: &mut Ops<'_>,
     w: &Weights,
-    i: usize,
-    pair: &[f32],
-    x: &[f32],
-    message: &[f32],
-) -> Result<Vec<f32>> {
-    use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
-    let down = w.get(DOWN[i])?;
-    let forget = w.get(FORGET_GAIN[2 * i])?;
-    let gain = w.get(FORGET_GAIN[2 * i + 1])?;
-    let apply = |state: &mut [f32], g: &[f32]| {
-        for j in 0..x.len() {
-            state[j] = (1. - state[j].tanh()) * x[j] + g[j].tanh() * message[j];
-        }
-        rms(state)
-    };
-    #[cfg(test)]
-    if w.width() == 32 {
-        let mid = o.linear(down, pair, false)?;
-        let mut state = o.linear(forget, &mid, false)?;
-        return Ok(apply(&mut state, &o.linear(gain, &mid, false)?));
-    }
-    let input = upload(o.device, DType::F32, &[1, pair.len()], pair)?;
-    let mid = alloc(o.device, DType::F32, &[1, 64])?;
-    let mut state = alloc(o.device, DType::F32, &[1, x.len()])?;
-    let gains = alloc(o.device, DType::F32, &[1, x.len()])?;
-    let mut cmd = o.device.command_encoder()?;
-    let mut registry = o.registry.borrow_mut();
-    for (src, weight, dst) in [
-        (&input, down, &mid),
-        (&mid, forget, &state),
-        (&mid, gain, &gains),
-    ] {
-        dispatch_deepseek41_projection(&mut cmd, &mut registry, o.device, src, weight, dst)?;
-    }
-    cmd.commit_and_wait()?;
-    Ok(apply(
-        state.as_logical_mut_slice()?,
-        gains.as_logical_slice()?,
-    ))
-}
-
-fn normalized(
-    o: &mut Ops<'_>,
-    w: &Weights,
-    x: &[f32],
-    gamma: &str,
+    xs: [&[f32]; N],
+    gamma: [&str; N],
     messages: Option<&[Vec<f32>]>,
-    i: usize,
-) -> Result<Vec<f32>> {
-    let mut values = if let Some(bank) = messages {
-        let message = &bank[i];
-        let mut pair = rms(x);
-        pair.extend(rms(message));
-        controlled(o, w, i, &pair, x, message)?
-    } else {
-        rms(x)
-    };
-    for (v, g) in values
-        .iter_mut()
-        .zip(w.get(gamma)?.as_logical_slice::<bf16>()?)
-    {
-        *v = bf(*v * g.to_f32());
+    start: usize,
+) -> Result<[Vec<f32>; N]> {
+    use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
+    let mut values = xs.map(rms);
+    if let Some(bank) = messages {
+        let apply = |j: usize, state: &mut [f32], gains: &[f32]| {
+            let x = xs[j];
+            let message = &bank[start + j];
+            for k in 0..x.len() {
+                state[k] = (1. - state[k].tanh()) * x[k] + gains[k].tanh() * message[k];
+            }
+            rms(state)
+        };
+        let mut work = Vec::with_capacity(N);
+        let mut cmd = None;
+        for (j, pair) in values.iter_mut().enumerate() {
+            let i = start + j;
+            pair.extend(rms(&bank[i]));
+            let down = w.get(DOWN[i])?;
+            let forget = w.get(FORGET_GAIN[2 * i])?;
+            let gain = w.get(FORGET_GAIN[2 * i + 1])?;
+            #[cfg(test)]
+            if w.width() == 32 {
+                let mid = o.linear(down, pair, false)?;
+                let mut state = o.linear(forget, &mid, false)?;
+                *pair = apply(j, &mut state, &o.linear(gain, &mid, false)?);
+                continue;
+            }
+            let input = upload(o.device, DType::F32, &[1, pair.len()], pair)?;
+            let mid = alloc(o.device, DType::F32, &[1, 64])?;
+            let state = alloc(o.device, DType::F32, &[1, w.width()])?;
+            let gains = alloc(o.device, DType::F32, &[1, w.width()])?;
+            let encoder = match &mut cmd {
+                Some(e) => e,
+                None => cmd.insert(o.device.command_encoder()?),
+            };
+            let mut registry = o.registry.borrow_mut();
+            for (src, weight, dst) in [
+                (&input, down, &mid),
+                (&mid, forget, &state),
+                (&mid, gain, &gains),
+            ] {
+                dispatch_deepseek41_projection(encoder, &mut registry, o.device, src, weight, dst)?;
+            }
+            work.push((input, mid, state, gains));
+        }
+        if let Some(mut cmd) = cmd {
+            cmd.commit_and_wait()?;
+            for (j, (_, _, mut state, gains)) in work.into_iter().enumerate() {
+                values[j] = apply(j, state.as_logical_mut_slice()?, gains.as_logical_slice()?);
+            }
+        }
+    }
+    for (row, norm) in values.iter_mut().zip(gamma) {
+        for (v, g) in row.iter_mut().zip(w.get(norm)?.as_logical_slice::<bf16>()?) {
+            *v = bf(*v * g.to_f32());
+        }
     }
     Ok(values)
 }
@@ -185,15 +184,35 @@ pub(super) fn prepare(
     } else {
         None
     };
-    let streams = if global || messages.is_some() { 3 } else { 1 };
-    let mut inputs = Vec::with_capacity(streams);
-    for (i, &norm) in QKV_NORMS.iter().take(streams).enumerate() {
-        let gamma = if global { norm } else { "attn_norm.weight" };
-        let x = depth
+    let stream = |i: usize| {
+        depth
             .as_ref()
-            .map_or(live, |rows| &rows[if global { i } else { 0 }]);
-        inputs.push(normalized(o, w, x, gamma, messages.as_deref(), i)?);
-    }
+            .map_or(live, |rows| rows[if global { i } else { 0 }].as_slice())
+    };
+    let inputs = if global || messages.is_some() {
+        let gamma = if global {
+            QKV_NORMS
+        } else {
+            ["attn_norm.weight"; 3]
+        };
+        Vec::from(normalized(
+            o,
+            w,
+            std::array::from_fn(stream),
+            gamma,
+            messages.as_deref(),
+            0,
+        )?)
+    } else {
+        Vec::from(normalized(
+            o,
+            w,
+            [stream(0)],
+            ["attn_norm.weight"],
+            None,
+            0,
+        )?)
+    };
     if trace.enabled() {
         if let Some(rows) = &depth {
             trace.record("depth", &vecs(rows));
@@ -203,7 +222,7 @@ pub(super) fn prepare(
         if let Some(rows) = &messages {
             trace.record("messages", &vecs(rows));
         }
-        if streams == 1 {
+        if inputs.len() == 1 {
             trace.record("attention_inputs", &inputs[0].repeat(3));
         } else {
             trace.record("attention_inputs", &vecs(&inputs));
@@ -221,7 +240,7 @@ pub(super) fn ffn(
     trace: &mut Trace,
 ) -> Result<Vec<f32>> {
     let x = mix(w.get("ffn_depth_query")?, blocks, residual)?;
-    let out = normalized(o, w, &x[0], "ffn_norm.weight", messages, 3)?;
+    let [out] = normalized(o, w, [&x[0]], ["ffn_norm.weight"], messages, 3)?;
     trace.record("mlp_input", &out);
     Ok(out)
 }
@@ -233,5 +252,6 @@ pub(super) fn terminal(
     blocks: &[Vec<f32>],
 ) -> Result<Vec<f32>> {
     let x = mix(w.get("output_depth_query")?, blocks, live)?;
-    normalized(o, w, &x[0], "output_norm.weight", None, 0)
+    let [out] = normalized(o, w, [&x[0]], ["output_norm.weight"], None, 0)?;
+    Ok(out)
 }
