@@ -1,7 +1,7 @@
 //! Full-forward attention uses the same chronological slots in every route.
 //! Preserve the old ring until *all* queries have read their causal windows.
 
-mod singleton;
+mod packed;
 
 use super::super::cache::flash1017::{arena::Forward, storage::LayerBuffers};
 use super::*;
@@ -150,7 +150,7 @@ impl<'a> Encode<'a, '_> {
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let phases = self.attention_phases(layer);
-        let heads = match self.singleton_heads(layer, x, phases)? {
+        let heads = match self.packed_heads(layer, x, phases)? {
             Some(heads) => heads,
             None => {
                 let (qr, q, window) = self.query_window(layer, x, phases)?;
