@@ -177,6 +177,14 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn preview_seed(&self, token: u32, rows: &mut [u64]) -> Result<()> {
+        ensure!(!self.poisoned, "V4.1 cache requires rollback");
+        let mut history = self.history.clone();
+        let start = history.next_position();
+        hash_config(&self.config)?.hash_chunk(&mut history, start, &[token], None, rows)?;
+        Ok(())
+    }
+
     pub(crate) fn committed_tokens(&self) -> &[u32] {
         &self.tokens
     }

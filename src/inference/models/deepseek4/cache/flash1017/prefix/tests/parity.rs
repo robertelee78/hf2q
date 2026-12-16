@@ -54,19 +54,32 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
     let m = &mut session.model;
     let start = m.cache().snapshot()?;
     let proposals = [989, 20811, 28, 73615, 20255, 14];
+    let before = digest(m)?;
+    draft.predict(m, proposals[0])?;
+    assert_eq!(digest(m)?, before);
+    let err = m.verify_block(&proposals[1..], true).err().context("stale seed")?;
+    assert!(err.to_string().contains("Engram verification seed mismatch"));
+    m.cache().restore(&start)?;
+    assert_eq!(digest(m)?, before);
     let mut serial = Vec::new();
     for id in proposals {
-        let (y, taps, _) = m.verify_block(&[id])?;
+        let (y, taps, _) = m.verify_block(&[id], false)?;
         draft.capture(m, &taps, 0..1)?;
         let logits = y.as_logical_slice::<f32>()?;
         assert!(logits.iter().all(|v| v.is_finite()));
         serial.push((logits.to_vec(), digest(m)?));
     }
     let vocab = serial[0].0.len();
-    for width in 2..=proposals.len() {
+    for (width, predicted) in (2..=proposals.len())
+        .map(|n| (n, false))
+        .chain((1..=proposals.len()).map(|n| (n, true)))
+    {
         for keep in 1..=width {
             m.cache().restore(&start)?;
-            let (y, taps, pools) = m.verify_block(&proposals[..width])?;
+            if predicted {
+                draft.predict(m, proposals[0])?;
+            }
+            let (y, taps, pools) = m.verify_block(&proposals[..width], predicted)?;
             let logits = y.as_logical_slice::<f32>()?;
             assert_eq!(logits.len(), width * vocab);
             for (i, row) in logits.chunks_exact(vocab).enumerate() {

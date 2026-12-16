@@ -270,6 +270,7 @@ impl Draft {
             self.shape,
             end - keep,
             keep,
+            None,
             |graph| {
                 let main = graph.draft_main(&features)?;
                 graph.capture_windows(&main, &rings)?;
@@ -287,6 +288,7 @@ impl Draft {
 
     /// The serving policy reads IDs and confidence only. Discard the full
     /// Markov logits after validation, before recycling the proposal arena.
+    /// On a served slot this also stages the anchor for the ensuing verify.
     pub(crate) fn predict(
         &self,
         model: &mut Flash1017,
@@ -328,6 +330,7 @@ impl Draft {
             self.shape,
             position,
             cfg.block_size,
+            matches!(output, HeadOutput::ProposalScratch).then_some(first),
             |graph| {
                 graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary), output)
             },
@@ -383,6 +386,7 @@ impl Draft {
             self.shape,
             start,
             end - start,
+            None,
             |graph| {
                 if let Some(block) = &block {
                     graph.prepare_phases(block, end)?;
@@ -416,8 +420,21 @@ fn submit(
     shape: DeepSeek41Shape,
     start: usize,
     rows: usize,
+    seed: Option<u32>,
     encode: impl FnOnce(&mut Encode<'_, '_>) -> Result<Option<DraftBlock>>,
 ) -> Result<Option<DraftBlock>> {
+    // The target has already drawn this token. Overlap its random reads
+    // with the proposal, without appending to either cache or draft ring.
+    let pending = if let Some(token) = seed.filter(|_| model.served.is_some()) {
+        let Deepseek4Variant::V41Flash1017(extra) = &model.cfg.variant else {
+            unreachable!()
+        };
+        let ids = &mut model.hashes[..extra.engram.output_len(1)?];
+        model.cache.preview_seed(token, ids)?;
+        Some(model.reader.prefetch_decode(ids)?)
+    } else {
+        None
+    };
     let (executor, registry) = model.ctx.split();
     let device = executor.device();
     let rotary = Rotary::for_forward(device, &model.cfg, start, rows, model.served.is_some())?;
@@ -445,6 +462,9 @@ fn submit(
     // Even a partially encoded window update must settle before rollback.
     session.finish()?;
     let result = encoded?;
+    if let Some(job) = pending {
+        job.wait()?;
+    }
     ensure!(
         invalid.as_slice::<u32>()?[0] == 0,
         "invalid DSpark activation, route or attention"
