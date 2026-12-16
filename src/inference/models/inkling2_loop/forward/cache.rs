@@ -6,6 +6,16 @@ use memmap2::MmapMut;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 
+pub mod recovery;
+
+fn extend(prefix: [u8; 32], token: u32) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(prefix)
+        .chain_update(token.to_le_bytes())
+        .finalize()
+        .into()
+}
+
 pub(super) struct Pool {
     available: Cell<usize>,
     lease: Option<admission::Lease>,
@@ -56,6 +66,9 @@ impl Checkpoint {
 pub(super) struct State {
     origin: [u8; 32],
     prefix: [u8; 32],
+    // A compact K1 anchor borrows append-only global rows only within this
+    // exact lane incarnation. Replacing or shortening history revokes it.
+    lineage: Rc<()>,
     // Keep the previous trim point until its successor actually publishes.
     previous: Option<[u8; 32]>,
     undo: Vec<u16>,
@@ -127,6 +140,7 @@ impl State {
         Ok(Self {
             origin,
             prefix: origin,
+            lineage: Rc::new(()),
             previous: None,
             undo: allocate(n)?,
             staging: allocate(n)?,
@@ -165,13 +179,17 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn publish(&mut self, slots: &mut [Slot], position: &mut usize, token: u32) {
+    pub(super) fn publish(&mut self, slots: &mut [Slot], position: &mut usize, input: InputKey) {
         self.previous = Some(self.prefix);
-        self.prefix = Sha256::new()
-            .chain_update(self.prefix)
-            .chain_update(token.to_le_bytes())
-            .finalize()
-            .into();
+        self.prefix = match input {
+            InputKey::Text(token) => extend(self.prefix, token),
+            InputKey::Image(digest) => Sha256::new()
+                .chain_update(self.prefix)
+                .chain_update(b"image-row/v1\0")
+                .chain_update(digest)
+                .finalize()
+                .into(),
+        };
         std::mem::swap(&mut self.staging, &mut self.undo);
         *position += 1;
         for slot in slots {
@@ -215,6 +233,7 @@ impl Target<'_> {
         }
         self.cursor = 0;
         self.state.prefix = self.state.origin;
+        self.state.lineage = Rc::new(());
         self.state.previous = None;
         Ok(())
     }
@@ -237,6 +256,7 @@ impl Target<'_> {
         install(&mut self.slots, position, true, &self.state.undo)?;
         self.cursor = position;
         self.state.prefix = prefix;
+        self.state.lineage = Rc::new(());
         self.state.previous = None;
         Ok(())
     }
@@ -303,6 +323,7 @@ impl Target<'_> {
         )?;
         self.cursor = image.position;
         self.state.prefix = expected;
+        self.state.lineage = Rc::new(());
         self.state.previous = None;
         Ok(())
     }

@@ -64,6 +64,89 @@ fn schedules(t: &mut Target<'_>) -> Result<Row> {
 }
 
 #[test]
+#[ignore = "reserved Metal worker, authenticated C2 and fresh HF2Q_INKLING_GRAPH"]
+fn cooperative_schedule() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let d = MlxDevice::new()?;
+    let worker = Worker::new(&d);
+    let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
+    let mut lanes = Target::load_lanes(&worker, &path, 1026, 4)?;
+    let mut out = File::create_new(root()?.join("cooperative.jsonl"))?;
+    let mut controls = Vec::new();
+    for (i, target) in lanes.iter_mut().enumerate() {
+        let start = [0, 17, 1023, 1024][i];
+        if start > 0 {
+            seed(target, start)?;
+        }
+        let id = [1, 7, 2, 11][i];
+        let row = record(&format!("control-{start}"), target.token(id)?)?;
+        let hash = fingerprint(target)?;
+        target.trim(start)?;
+        let before = fingerprint(target)?;
+        target.begin_row(id, true)?;
+        assert!(target.resume_row(0, Instant::now()).is_err());
+        let expired = target.resume_row(1, Instant::now())?;
+        assert_eq!(expired.stages, 0);
+        assert!(expired.result.is_pending());
+        // Pause with an uncommitted attention output, just after a slot
+        // write, at a pass boundary and immediately before the head.
+        let cut = [1, 2, 60, 96][i];
+        let end = Instant::now() + Duration::from_secs(60);
+        let slice = target.resume_row(cut, end)?;
+        assert_eq!(slice.stages, cut);
+        assert!(slice.result.is_pending());
+        assert!(target.checkpoint(usize::MAX).is_err());
+        assert!(target.reset().is_err());
+        assert!(target.token(id).is_err());
+        assert_eq!(target.position(), start);
+        target.cancel_row()?;
+        assert_eq!(fingerprint(target)?, before);
+        target.begin_row(id, true)?;
+        controls.push((start, row, hash));
+        writeln!(
+            out,
+            "{}",
+            json!({"lane":i,"position":start,"cancelled_at_stage":cut,
+            "rollback_sha256":hex::encode(before),"expected_sha256":hex::encode(hash)})
+        )?;
+    }
+    let mut done = [false; 4];
+    let mut stage = [0; 4];
+    let limit = Instant::now() + Duration::from_secs(120);
+    while !done.iter().all(|d| *d) {
+        ensure!(Instant::now() < limit, "cooperative forward timeout");
+        for i in [2, 0, 3, 1] {
+            if done[i] {
+                continue;
+            }
+            let (start, expected, hash) = &controls[i];
+            let target = &mut lanes[i];
+            let quantum = [1, 5, 17, 32][i];
+            let slice = target.resume_row(quantum, limit)?;
+            assert!((1..=quantum).contains(&slice.stages));
+            stage[i] += slice.stages;
+            if let Poll::Ready(result) = slice.result {
+                let row = record(&format!("sliced-{start}"), result.context("missing head")?)?;
+                equal(expected, &row);
+                assert_eq!(stage[i], 97);
+                assert_eq!(&fingerprint(target)?, hash);
+                done[i] = true;
+            }
+            let n = *start + usize::from(done[i]);
+            assert_eq!(target.position(), n);
+            assert!(target.slots.iter().all(|s| s.cursor() == n));
+            writeln!(
+                out,
+                "{}",
+                json!({"lane":i,"quantum":quantum,"stages":slice.stages,
+                "stage":stage[i],"committed":n,"head":done[i]})
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "reserved Metal worker and B2 graph fixture"]
 fn restore_rejects_corruption_before_mutation() -> Result<()> {
     let d = MlxDevice::new()?;
@@ -242,6 +325,10 @@ fn authenticated_cohort() -> Result<()> {
         assert_eq!(fingerprint(t)?, before[i]);
         equal(&row, &record(&format!("{pos}-trim"), t.token(7)?)?);
         assert_eq!(fingerprint(t)?, after);
+        if pos == 1023 {
+            // Exercise split -> unsplit on the same physical slot.
+            record("1024-before-rewind", t.token(2)?)?;
+        }
         t.restore(key, &image)?;
         equal(&row, &record(&format!("{pos}-restore"), t.token(7)?)?);
         assert_eq!(fingerprint(t)?, after);

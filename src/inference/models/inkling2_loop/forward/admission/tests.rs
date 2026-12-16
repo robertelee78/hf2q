@@ -98,7 +98,16 @@ fn global_draft_history_and_its_checkpoint_grow_beyond_the_local_window() -> Res
     assert!(draft.owners.pending > target.owners.pending);
     assert!(draft.charge > target.charge + draft.owners.draft + 2 * draft.owners.draft_kv);
     let ledger = Ledger::new();
-    assert!(take(&ledger, draft, idle()).is_err());
+    let charge = draft.charge;
+    let limit = Sample {
+        recommended: charge - 1,
+        ..idle()
+    };
+    assert!(take(&ledger, Plan::build(bank(true), 131_072, 4, PAGE)?, limit).is_err());
+    assert_eq!(ledger.total(), 0);
+    let lease = take(&ledger, draft, idle())?;
+    assert_eq!(ledger.total(), charge);
+    drop(lease);
     assert_eq!(ledger.total(), 0);
     Ok(())
 }
@@ -272,10 +281,10 @@ fn verified_memory_matrix() -> Result<()> {
             }
         }
     }
-    let lease = reserve(&device, &path, &set, 2048, 1)?;
+    let lease = reserve(&device, &path, &set, 2048, 1, false)?;
     let reserved = ledger.total();
     assert_eq!(reserved, lease.report.plan.charge);
-    let rejected = reserve(&device, &path, &set, 1_048_576, 4).unwrap_err();
+    let rejected = reserve(&device, &path, &set, 1_048_576, 4, false).unwrap_err();
     assert_eq!(ledger.total(), reserved);
     let receipt = serde_json::to_value(&lease.report)?;
     drop(lease);

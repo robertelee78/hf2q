@@ -1,0 +1,178 @@
+//! Experimental loopback-only graph consumer. The owner binds before loading and
+//! runs all Metal operations on this thread. A HUP drains the current queue,
+//! drops the bank and re-enters exactly the initial activation path.
+use super::*;
+use crate::{
+    cli::InklingControlArgs,
+    core::inkling_encoding::InklingTokenizer,
+    inference::models::inkling2_loop::forward::{
+        recovery::{Archive, Receipt, Recovery, Turn},
+        Target, Worker,
+    },
+    serve::api::{sse::StreamStats, state::ServerConfig},
+};
+use anyhow::Context;
+use mlx_native::MlxDevice;
+use sha2::{Digest, Sha256};
+use std::{env, fs::File, os::unix::fs::OpenOptionsExt, sync::atomic::AtomicBool, time::Duration};
+use tokio::{
+    runtime::Runtime,
+    signal::unix::{signal, SignalKind},
+};
+
+fn archive(args: &InklingControlArgs) -> Result<Option<Archive>> {
+    let (root, key, budget) = match (&args.archive, &args.archive_key_file, args.archive_bytes) {
+        (None, None, None) => return Ok(None),
+        (Some(root), Some(key), Some(n)) => (root, key, n),
+        _ => anyhow::bail!("archive requires a key and a byte quota"),
+    };
+    ensure!(
+        !key.canonicalize()?.starts_with(root.canonicalize()?),
+        "keep Inkling recovery key outside the archive"
+    );
+    let bytes = crate::core::bounded_file::read_bounded_regular_nofollow(key, 32)?
+        .context("missing Inkling recovery key")?;
+    let key = bytes
+        .as_slice()
+        .try_into()
+        .context("expected a 32-byte recovery key")?;
+    Ok(Some(Archive::open(root, budget, key)?))
+}
+
+/// One decision immediately after an assistant marker. Record the raw
+/// winner before processing as well as every surviving first-token score.
+#[derive(serde::Serialize)]
+struct HeaderChoice {
+    offset: usize,
+    raw_top: usize,
+    allowed: Vec<(usize, f32)>,
+}
+
+/// Optional local evidence, including the actual native input and the exact
+/// generated prefix (the EOS stop is recorded separately from usage).
+#[derive(serde::Serialize)]
+struct TokenRecord<'a> {
+    id: &'a str,
+    stage: &'static str,
+    ids: &'a [u32],
+    cached: usize,
+    terminal: Option<u32>,
+    headers: &'a [HeaderChoice],
+    recovery: Option<Receipt>,
+}
+
+impl TokenRecord<'_> {
+    fn record(self, file: &mut Option<File>) -> Result<()> {
+        use std::io::Write;
+        if let Some(file) = file {
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &self)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+mod schedule;
+
+fn evidence(path: &std::path::Path) -> Result<File> {
+    Ok(File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+fn serve_once(
+    args: &InklingControlArgs,
+    worker: &Worker<'_>,
+    rt: &Runtime,
+    binary: &str,
+    trace: &mut Option<File>,
+    schedule: &mut Option<File>,
+) -> Result<bool> {
+    check_gate()?;
+    let (port, context, slots) = (args.port, args.context as usize, usize::from(args.slots));
+    let defaults: Defaults = match &args.profile {
+        Some(file) => serde_json::from_reader(File::open(file)?)?,
+        None => Defaults::default(),
+    };
+    defaults.validate()?;
+    let config = ServerConfig {
+        port,
+        queue_capacity: 8,
+        ..Default::default()
+    };
+    let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
+    let archive = archive(args)?;
+    let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&args.source)?)?);
+    let targets = Target::load_lanes(worker, &args.model, context, slots)?;
+    let target = &targets[0];
+    let (router, mut jobs) = activate(
+        AppState::new(config),
+        context,
+        slots,
+        archive.is_some(),
+        defaults,
+        vocab.clone(),
+        target.identity().to_owned(),
+        Target::ARITHMETIC,
+        binary.to_owned(),
+    )?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let reload = Arc::new(AtomicBool::new(false));
+    let stop = stopping.clone();
+    let hup = reload.clone();
+    let (mut on_hup, mut on_term, mut on_int) = rt.block_on(async {
+        std::io::Result::Ok((
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    })?;
+    let server = rt.spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = on_hup.recv() => hup.store(true, Relaxed),
+                    _ = on_term.recv() => (),
+                    _ = on_int.recv() => (),
+                }
+                stop.store(true, Relaxed);
+            })
+            .await
+    });
+    eprintln!(
+        "{}",
+        json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":target.identity(), "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false})
+    );
+    // A native fault retires the whole worker. Never submit a queued
+    // request to a poisoned device, or publish a partial continuation.
+    if let Err(error) = schedule::run(
+        targets, archive, &mut jobs, &vocab, &stopping, trace, schedule,
+    ) {
+        jobs.close();
+        server.abort();
+        return Err(error);
+    }
+    rt.block_on(server)??;
+    if let Some(error) = crate::inference::device_settle::take_thread_unsettled() {
+        anyhow::bail!("Inkling queue did not settle: {error}");
+    }
+    Ok(reload.load(Relaxed))
+}
+
+pub(crate) fn run(args: &InklingControlArgs) -> Result<()> {
+    check_gate()?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(env::current_exe()?)?, &mut digest)?;
+    let binary = hex::encode(digest.finalize());
+    let rt = Runtime::new()?;
+    let mut trace = args.trace.as_deref().map(evidence).transpose()?;
+    let mut schedule = args.schedule.as_deref().map(evidence).transpose()?;
+    let device = MlxDevice::new()?;
+    let worker = Worker::new(&device);
+    while serve_once(args, &worker, &rt, &binary, &mut trace, &mut schedule)? {}
+    Ok(())
+}

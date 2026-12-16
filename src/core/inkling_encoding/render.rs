@@ -14,6 +14,38 @@ pub struct Chat {
     tools: Option<Vec<Tool>>,
     reasoning_effort: Option<Box<RawValue>>,
 }
+
+impl Chat {
+    pub(crate) fn text_only(&self) -> bool {
+        self.messages.iter().all(|m| {
+            m.audio.is_none()
+                && !matches!(&m.content, Some(Content::Parts(parts)) if parts.iter().any(|part|
+                    matches!(part, Part::Typed {kind, ..} if !matches!(kind.as_str(), "text" | "input_text"))))
+        })
+    }
+
+    /// Unlike a bridge fragment, a completion must have every prior result.
+    /// The renderer still checks each ID, name, role and argument object.
+    pub(crate) fn prepare_completion(&mut self, level: f64, declare: bool) -> Result<()> {
+        ensure!(!self.messages.is_empty(), "empty Inkling conversation");
+        let mut pending = 0usize;
+        for message in &self.messages {
+            if matches!(message.role, Role::Tool) {
+                pending = pending.checked_sub(1).context("unexpected tool result")?;
+            } else {
+                ensure!(pending == 0, "missing Inkling tool result");
+                pending = message.tool_calls.as_ref().map_or(0, Vec::len);
+            }
+        }
+        ensure!(pending == 0, "missing Inkling tool result");
+        if !declare {
+            self.tools = None;
+        }
+        self.reasoning_effort = Some(serde_json::value::to_raw_value(&level)?);
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Tool {
     #[serde(rename = "type")]
@@ -54,6 +86,7 @@ pub struct Message {
     reasoning_content: Option<String>,
     content: Option<Content>,
     tool_calls: Option<Vec<Call>>,
+    audio: Option<serde::de::IgnoredAny>,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -103,6 +136,23 @@ impl Prompt {
     pub fn call_count(&self) -> usize {
         self.calls.used.len()
     }
+
+    /// External histories needn't number their IDs sequentially. Don't issue
+    /// an ID already used by a client, even when a name recurs on this turn.
+    pub(crate) fn next_call_index(&self) -> Result<usize> {
+        let mut next = self.call_count();
+        for id in &self.calls.used {
+            if let Some(i) = id
+                .strip_prefix("functions.")
+                .and_then(|s| s.rsplit_once(':'))
+                .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+            {
+                next = next.max(i.checked_add(1).context("tool index overflow")?);
+            }
+        }
+        Ok(next)
+    }
+
     /// Consuming the previous state prevents replaying a tool result on this branch.
     pub fn bridge(
         self,
@@ -271,7 +321,7 @@ fn arguments(raw: &RawValue) -> Result<String> {
     }
 }
 
-fn effort(input: Option<&RawValue>) -> Result<String> {
+pub(crate) fn parse_effort(input: Option<&RawValue>) -> Result<f64> {
     let value = match input.map(RawValue::get) {
         None => 0.9,
         Some(s) if s.starts_with('"') => match serde_json::from_str::<String>(s)?.trim() {
@@ -291,6 +341,11 @@ fn effort(input: Option<&RawValue>) -> Result<String> {
         (0.0..=0.99).contains(&value),
         "reasoning_effort must be in [0,0.99]"
     );
+    Ok(value)
+}
+
+fn effort(input: Option<&RawValue>) -> Result<String> {
+    let value = parse_effort(input)?;
     let spelling = if value == 0. {
         "0".to_owned()
     } else {

@@ -1,0 +1,247 @@
+use super::*;
+use crate::core::inkling_encoding::{Chat, InklingTokenizer, END, EOS, THINK, TOKENS};
+use std::path::PathBuf;
+
+/// Replay a plain, effort-none completion with the same channel masks as
+/// the HTTP consumer. Raw argmax alone does not apply the reasoning budget.
+pub(crate) struct GreedyControl(Vocabulary);
+
+impl GreedyControl {
+    pub(crate) fn new(tok: InklingTokenizer) -> Result<Self> {
+        Ok(Self(Vocabulary::new(tok)?))
+    }
+
+    pub(crate) fn tokenizer(&self) -> &InklingTokenizer {
+        &self.0.tokenizer
+    }
+
+    pub(crate) fn decoder(
+        &self,
+        body: &[u8],
+        context: usize,
+        prompt: &[u32],
+    ) -> Result<impl FnMut(&mut [f32]) -> Result<u32> + '_> {
+        let mut req = request::prepare(body, context, &Defaults::default(), &self.0)
+            .map_err(|e| anyhow::anyhow!("invalid recovery request: {e:?}"))?;
+        ensure!(req.prompt == prompt && req.budget == 0 && req.sampling.temperature == 0.);
+        let mut decoder = decode::Decode::new(&req, &self.0);
+        Ok(move |logits: &mut [f32]| {
+            let (token, finish) = decoder.step(&mut req, logits, |_| Ok(()))?;
+            ensure!(decoder.reasoning == 0);
+            ensure!(
+                finish == (token == EOS).then_some("stop"),
+                "incomplete recovery reply"
+            );
+            Ok(token)
+        })
+    }
+}
+
+#[test]
+fn reject_dangling_results_and_nontext_even_alongside_text() {
+    let call = json!({"role":"assistant", "tool_calls":[{
+        "type":"function", "id":"a", "function":{"name":"read", "arguments":"{}"}
+    }]});
+    let user = json!({"role":"user", "content":"continue"});
+    let result = json!({"role":"tool", "tool_call_id":"a", "content":"data"});
+    for messages in [
+        json!([call]),
+        json!([result]),
+        json!([call, user, result]),
+        json!([call, result, result]),
+    ] {
+        let mut chat: Chat =
+            serde_json::from_str(&json!({"messages":messages}).to_string()).unwrap();
+        assert!(chat.prepare_completion(0.9, true).is_err());
+    }
+    for message in [
+        json!({"role":"assistant", "content":"hello", "audio":{"id":"x"}}),
+        json!({"role":"user", "content":[{"type":"text","text":"look"},{"type":"video_url"}]}),
+    ] {
+        let chat: Chat = serde_json::from_str(&json!({"messages":[message]}).to_string()).unwrap();
+        assert!(!chat.text_only());
+    }
+}
+
+/// Replay B2 IDs through the actual request/selection/parser path. The scores
+/// isolate protocol support, not graph quality; the HTTP consumer uses G2.
+#[test]
+#[ignore = "requires authenticated H tokenizer assets, no Metal"]
+fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
+    let source = PathBuf::from(std::env::var("HF2Q_INKLING_SOURCE")?);
+    let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
+    let f: Value = serde_json::from_str(include_str!(
+        "../../../../scripts/fixtures/adr070-render-oracle.json"
+    ))?;
+    let prepare = |body: Value| {
+        request::prepare(
+            &serde_json::to_vec(&body).unwrap(),
+            8192,
+            &Defaults::default(),
+            &vocab,
+        )
+    };
+    let ids = |key: &Value| serde_json::from_value::<Vec<u32>>(key.clone()).unwrap();
+    for (name, expected) in f["effort"].as_object().unwrap() {
+        if name.starts_with("R:") {
+            continue;
+        }
+        let mut body = json!({"model":ALIAS,"messages":[{"role":"user","content":"Hi"}]});
+        if name != "absent" {
+            let raw = name.trim_start_matches("H:");
+            let value = raw.parse::<f64>().map_or_else(|_| json!(raw), |n| json!(n));
+            body["reasoning"] = json!({"effort":value});
+        }
+        assert_eq!(prepare(body).unwrap().prompt, ids(expected), "{name}");
+    }
+    let history = json!({"model":REPO, "messages":f["messages"], "tools":f["tools"],
+                         "temperature":0, "parallel_tool_calls":true});
+    let req = prepare(history.clone()).unwrap();
+    let multiple = ids(&f["multiple"]["ids"]);
+    let expected = [ids(&f["prompt"]), multiple.clone(), ids(&f["bridge"])].concat();
+    assert_eq!(req.prompt, expected);
+    let mut disabled = history.clone();
+    disabled["tool_choice"] = json!("none");
+    let disabled = prepare(disabled).unwrap();
+    assert!(disabled.constraints.tools.is_empty());
+    assert_eq!(disabled.prior_calls, req.prior_calls);
+    assert_ne!(disabled.prompt, expected); // no tool declaration in this prefix
+    let mut bad = history.clone();
+    bad["messages"][4]["tool_call_id"] = json!("b");
+    assert_eq!(prepare(bad).err().unwrap().status, 400);
+    let mut bad = history.clone();
+    bad["messages"][2]["tool_calls"][0]["function"]["arguments"] = json!(r#"{"x":0,"x":1}"#);
+    assert_eq!(prepare(bad).err().unwrap().status, 400);
+    let mut bad = history.clone();
+    bad["tool_choice"] = json!({"type":"function","function":{"name":"other"}});
+    assert_eq!(prepare(bad).err().unwrap().status, 400);
+
+    let spans = ids(&f["multiple"]["counts"]);
+    let count = |slice: &[u32]| slice.iter().sum::<u32>() as usize;
+    let prelude = &multiple[..count(&spans[..2])];
+    let stat = &multiple[count(&spans[..3])..count(&spans[..4])];
+    let sequence = [prelude, stat, stat, &[EOS]].concat();
+    let mut scores = vec![-10.; TOKENS as usize];
+    let illegal_text = vocab.tokenizer.ordinary("X")?[0];
+    for (truncate, constrained) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut body = history.clone();
+        if constrained {
+            body["grammar"] = json!(r#"root ::= "On it.""#);
+        }
+        if truncate {
+            body["max_tokens"] = json!(sequence.len() - 2);
+        }
+        let mut req = prepare(body).unwrap();
+        assert_eq!(req.prompt, expected);
+        let mut decoder = decode::Decode::new(&req, &vocab);
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        let mut finish = None;
+        for (position, &id) in sequence.iter().enumerate() {
+            scores.fill(-10.);
+            scores[id as usize] = 10.;
+            if constrained && position == spans[0] as usize + 2 {
+                // A higher scoring illegal byte must lose in TEXT. The
+                // same grammar must not constrain THINK or either call.
+                scores[illegal_text as usize] = 20.;
+            }
+            let (selected, terminal) = decoder.step(&mut req, &mut scores, |event| {
+                match event {
+                    GenerationEvent::Delta {
+                        kind: DeltaKind::Content,
+                        text: delta,
+                    } => text.push_str(&delta),
+                    GenerationEvent::Delta {
+                        kind: DeltaKind::Reasoning,
+                        text,
+                    } => reasoning.push_str(&text),
+                    GenerationEvent::ToolCallDelta {
+                        id: Some(id),
+                        name: Some(name),
+                        arguments: Some(args),
+                        ..
+                    } => {
+                        assert_eq!(name, "stat");
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&args).unwrap(),
+                            json!({"path":"a.rs"})
+                        );
+                        calls.push(id);
+                    }
+                    _ => panic!("unexpected decoder event"),
+                }
+                Ok(())
+            })?;
+            assert_eq!(selected, id);
+            if terminal.is_some() {
+                finish = terminal;
+                break;
+            }
+        }
+        assert_eq!(reasoning, "Check ᚠ");
+        assert_eq!(text, "On it.");
+        assert_eq!(decoder.reasoning, spans[0] as usize - 3);
+        if truncate {
+            assert_eq!(finish, Some("length"));
+            assert!(calls.is_empty());
+        } else {
+            assert_eq!(finish, Some("tool_calls"));
+            assert_eq!(calls, ["functions.stat:2", "functions.stat:3"]);
+        }
+    }
+    for effort in ["none", "minimal"] {
+        let mut body = history.clone();
+        body["reasoning_effort"] = json!(effort);
+        let mut req = prepare(body).unwrap();
+        let mut decoder = decode::Decode::new(&req, &vocab);
+        let mut calls = Vec::new();
+        let mut finish = None;
+        let empty = [prelude[0], THINK, END];
+        let expected = [empty.as_slice(), stat, &[EOS]].concat();
+        for (i, &id) in expected.iter().enumerate() {
+            scores.fill(-10.);
+            scores[id as usize] = 10.;
+            if i == 2 {
+                scores[prelude[2] as usize] = 20.; // no thought payload
+            } else if i == 4 {
+                scores[THINK as usize] = 20.; // no second frame
+            }
+            let (selected, stop) = decoder.step(&mut req, &mut scores, |event| {
+                match event {
+                    GenerationEvent::ToolCallDelta {
+                        name: Some(name), ..
+                    } => calls.push(name),
+                    _ => panic!("unexpected output from an empty thinking span"),
+                }
+                Ok(())
+            })?;
+            assert_eq!(selected, id);
+            finish = stop;
+        }
+        assert_eq!(calls, ["stat"]);
+        assert_eq!(finish, Some("tool_calls"));
+        assert_eq!(decoder.reasoning, 0);
+        assert_eq!(decoder.generated, expected[..expected.len() - 1]);
+    }
+    let mut body = history;
+    body["thinking_token_budget"] = json!(1);
+    let mut req = prepare(body).unwrap();
+    let mut decoder = decode::Decode::new(&req, &vocab);
+    assert_eq!(prelude[1], THINK);
+    for &id in &prelude[..4] {
+        scores.fill(-10.);
+        scores[id as usize] = 10.;
+        let (selected, _) = decoder.step(&mut req, &mut scores, |_| Ok(()))?;
+        assert_eq!(
+            selected,
+            if decoder.generated.len() == 4 {
+                END
+            } else {
+                id
+            }
+        );
+    }
+    assert_eq!(decoder.reasoning, 1);
+    Ok(())
+}

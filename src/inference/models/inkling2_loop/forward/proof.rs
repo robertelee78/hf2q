@@ -93,6 +93,7 @@ pub(super) fn tiny<'a>(worker: &'a Worker<'_>, root: &Path) -> Result<Target<'a>
         identity: "B2".into(),
         shared,
         layers,
+        draft: None,
         _queue: admission::Queue::new(d, None),
     });
     Target::new(worker, bank, cache::Pool::new(None, 1), 5, 59)
@@ -150,17 +151,19 @@ fn isolated(
     )?;
     let mut o = Ops::new(worker, WIDTH)?;
     let bank = (p == 11).then(|| rows("bank")).transpose()?;
-    visit(
+    let mut blocks = rows("blocks")?;
+    let attention = attend(
         &mut o,
         w,
         v,
         &mut slot,
         3,
         input("live")?,
-        &mut rows("blocks")?,
+        &mut blocks,
         bank.as_deref(),
         trace,
     )?;
+    finish(&mut o, w, &mut slot, 3, attention, &blocks, trace)?;
     Ok(())
 }
 

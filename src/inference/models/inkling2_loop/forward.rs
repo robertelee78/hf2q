@@ -7,13 +7,14 @@ use crate::convert::arch::inkling2_loop::VerifiedSet;
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use mlx_native::{ops::inkling_state as state, DType, KernelRegistry, MlxBuffer, MlxDevice};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, task::Poll, time::Instant};
 
 pub mod admission;
 mod cache;
-pub use cache::Checkpoint;
+pub use cache::{recovery, Checkpoint};
 
 mod depth;
+pub mod draft;
 #[cfg(test)]
 mod graft;
 mod load;
@@ -49,6 +50,7 @@ struct Bank<'a> {
     identity: String,
     shared: Weights,
     layers: Vec<Weights>,
+    draft: Option<draft::Model>,
     // Field drop order: settle after all weights and all lane buffers.
     _queue: admission::Queue<'a>,
 }
@@ -61,6 +63,35 @@ pub struct Target<'a> {
     capacity: usize,
     valid: usize,
     state: cache::State,
+    pending: Option<Pending>,
+}
+
+/// Number of attention, FFN and head stages completed by this call.
+/// A pending row has not advanced any visit's public cursor.
+pub struct Slice<T = Row> {
+    pub stages: usize,
+    pub result: Poll<Option<T>>,
+}
+
+enum InputKey {
+    Text(u32),
+    Image([u8; 32]),
+}
+
+struct Pending {
+    input: InputKey,
+    emit: bool,
+    logical: usize,
+    live: Vec<f32>,
+    blocks: Vec<Vec<f32>>,
+    bank: Option<Vec<Vec<f32>>>,
+    taps: Vec<Vec<f32>>,
+    ffn: Option<Attention>,
+}
+
+struct Attention {
+    residual: Vec<f32>,
+    messages: Option<Vec<Vec<f32>>>,
 }
 
 pub struct Row {
@@ -109,19 +140,33 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
     ) -> Result<Vec<Self>> {
+        Self::place(worker, path, capacity, lanes, false)
+    }
+
+    fn place(
+        worker: &'a Worker<'_>,
+        path: &std::path::Path,
+        capacity: usize,
+        lanes: usize,
+        bundled: bool,
+    ) -> Result<Vec<Self>> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
         ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
         let d = worker.device;
         let set = VerifiedSet::open(path)?;
-        let lease = admission::reserve(d, path, &set, capacity, lanes)?;
+        let lease = admission::reserve(d, path, &set, capacity, lanes, bundled)?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
         let targets = mlx_native::metal::objc::rc::autoreleasepool(|| {
             let (shared, layers) = load::physical_weights(d, &set)?;
+            let draft = bundled
+                .then(|| draft::Model::load(d, &set, &shared))
+                .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
                 shared,
                 layers,
+                draft,
                 _queue: queue,
             });
             (0..lanes)
@@ -158,6 +203,7 @@ impl<'a> Target<'a> {
             bank,
             slots,
             ops: Ops::new(worker, width)?,
+            pending: None,
             cursor: 0,
             capacity,
             valid,
@@ -169,25 +215,98 @@ impl<'a> Target<'a> {
     }
 
     fn advance(&mut self, token: u32, trace: &mut Trace) -> Result<Row> {
-        self.step(token, trace, true)?.context("missing Inkling head")
+        self.step(token, trace, true)?
+            .context("missing Inkling head")
     }
 
     fn step(&mut self, token: u32, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
+        self.begin_row(token, emit)?;
+        match self.run(trace, usize::MAX, None, Self::head)?.result {
+            Poll::Ready(row) => Ok(row),
+            Poll::Pending => unreachable!("unbounded step must finish"),
+        }
+    }
+
+    /// A pending row excludes other mutations until publication or cancellation.
+    pub fn begin_row(&mut self, token: u32, emit: bool) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
         ensure!(
             (token as usize) < self.valid,
             "padding or invalid Inkling token"
         );
+        let live = self.embedding(token as usize)?;
+        self.begin_input(InputKey::Text(token), live, emit)
+    }
+
+    /// The paired projector supplies an already normalized embedding.
+    pub(crate) fn begin_image_row(&mut self, row: &[f32], emit: bool) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        self.state.check(&self.slots, self.cursor)?;
+        ensure!(self.cursor < self.capacity, "Inkling context exhausted");
+        ensure!(
+            row.len() == WIDTH
+                && row
+                    .iter()
+                    .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0),
+            "expected one projected Inkling BF16 row"
+        );
+        let hash = Sha256::digest(bytemuck::cast_slice(row));
+        self.begin_input(InputKey::Image(hash.into()), row.to_vec(), emit)
+    }
+
+    fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
         self.state.begin(&self.slots, self.cursor)?;
+        self.pending = Some(Pending {
+            input,
+            emit,
+            logical: 0,
+            live,
+            blocks: Vec::with_capacity(4),
+            bank: None,
+            taps: if emit {
+                Vec::with_capacity(4)
+            } else {
+                Vec::new()
+            },
+            ffn: None,
+        });
+        Ok(())
+    }
+
+    pub fn cancel_row(&mut self) -> Result<()> {
+        self.pending.take().context("no pending Inkling row")?;
+        self.state.abort(&mut self.slots, self.cursor)
+    }
+
+    /// Yield only between completed native submissions.
+    pub fn resume_row(&mut self, stages: usize, until: Instant) -> Result<Slice> {
+        self.run(&mut Trace::default(), stages, Some(until), Self::head)
+    }
+
+    // The terminal consumer, including any bundled draft writes, runs
+    // inside the target journal and must succeed before publishing the row.
+    fn run<T>(
+        &mut self,
+        trace: &mut Trace,
+        stages: usize,
+        until: Option<Instant>,
+        complete: impl FnOnce(&mut Self, [Vec<f32>; 4], &mut Trace) -> Result<T>,
+    ) -> Result<Slice<T>> {
+        ensure!(stages > 0, "empty Inkling stage budget");
+        let mut pending = self.pending.take().context("no pending Inkling row")?;
         let result = mlx_native::metal::objc::rc::autoreleasepool(|| {
-            self.evaluate(token as usize, trace, emit)
+            self.evaluate(&mut pending, trace, stages, until, complete)
         });
         match result {
-            Ok(row) => {
-                self.state
-                    .publish(&mut self.slots, &mut self.cursor, token);
-                Ok(row)
+            Ok(slice) => {
+                if slice.result.is_ready() {
+                    self.state
+                        .publish(&mut self.slots, &mut self.cursor, pending.input);
+                } else {
+                    self.pending = Some(pending);
+                }
+                Ok(slice)
             }
             Err(error) => {
                 self.state
@@ -198,10 +317,14 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn evaluate(&mut self, token: usize, trace: &mut Trace, emit: bool) -> Result<Option<Row>> {
+    fn embedding(&self, token: usize) -> Result<Vec<f32>> {
         let width = self.bank.shared.width();
         let start = token * width;
-        let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+        let table = self
+            .bank
+            .shared
+            .get("token_embd.weight")?
+            .as_slice::<bf16>()?;
         let embedding: Vec<_> = table[start..start + width]
             .iter()
             .map(|v| v.to_f32())
@@ -215,62 +338,103 @@ impl<'a> Target<'a> {
         ) {
             *x = bf(*x * g.to_f32());
         }
-        let mut blocks = Vec::with_capacity(4);
-        let mut bank = None;
-        let mut taps = Vec::new();
-        for (logical, v) in VisitPlan::reference().0.into_iter().enumerate() {
-            if v.physical == 6 && v.pass > 1 {
-                bank = Some(restart(&mut blocks, &mut live)?);
+        Ok(live)
+    }
+
+    fn evaluate<T>(
+        &mut self,
+        p: &mut Pending,
+        trace: &mut Trace,
+        budget: usize,
+        until: Option<Instant>,
+        complete: impl FnOnce(&mut Self, [Vec<f32>; 4], &mut Trace) -> Result<T>,
+    ) -> Result<Slice<T>> {
+        let plan = VisitPlan::reference().0;
+        let mut stages = 0;
+        while stages < budget && until.is_none_or(|end| Instant::now() < end) {
+            let logical = p.logical;
+            stages += 1;
+            if logical == plan.len() {
+                let terminal =
+                    depth::terminal(&mut self.ops, &self.bank.shared, &p.live, &p.blocks)?;
+                p.taps.push(terminal);
+                let taps = std::mem::take(&mut p.taps)
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("missing target capture"))?;
+                return Ok(Slice {
+                    stages,
+                    result: Poll::Ready(Some(complete(self, taps, trace)?)),
+                });
             }
-            if emit && TAPS.contains(&(logical as u32)) {
-                taps.push(live.clone());
-            }
+            let v = plan[logical];
             let w = &self.bank.layers[v.physical as usize];
             let slot = &mut self.slots[v.cache_slot as usize];
+            if let Some(attention) = p.ffn.take() {
+                p.live = finish(
+                    &mut self.ops,
+                    w,
+                    slot,
+                    self.cursor,
+                    attention,
+                    &p.blocks,
+                    trace,
+                )
+                .with_context(|| format!("position {} visit {logical} {v:?} FFN", self.cursor))?;
+                p.logical += 1;
+                if p.logical == plan.len() && !p.emit {
+                    return Ok(Slice {
+                        stages,
+                        result: Poll::Ready(None),
+                    });
+                }
+                continue;
+            }
+            if v.physical == 6 && v.pass > 1 {
+                p.bank = Some(restart(&mut p.blocks, &mut p.live)?);
+            }
+            if p.emit && TAPS.contains(&(logical as u32)) {
+                p.taps.push(p.live.clone());
+            }
             if trace.enabled() {
                 trace.path = format!(
                     "target{}/visit{logical:02}.p{}.pass{}.slot{}",
                     self.cursor, v.physical, v.pass, v.cache_slot
                 );
             }
-            let incoming = if v.pass > 1 { bank.as_deref() } else { None };
-            live = visit(
+            let incoming = if v.pass > 1 { p.bank.as_deref() } else { None };
+            let attention = attend(
                 &mut self.ops,
                 w,
                 v,
                 slot,
                 self.cursor,
-                live,
-                &mut blocks,
+                std::mem::take(&mut p.live),
+                &mut p.blocks,
                 incoming,
                 trace,
             )
             .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
+            p.ffn = Some(attention);
         }
-        // A text-only prefix needs all visit writes but no output projection
-        // or draft captures. The final row still returns the full vocabulary.
-        if !emit {
-            return Ok(None);
-        }
-        let terminal = depth::terminal(&mut self.ops, &self.bank.shared, &live, &blocks)?;
-        let projected = self
-            .ops
-            .linear(self.bank.shared.get("output.weight")?, &terminal, false)?;
+        Ok(Slice {
+            stages,
+            result: Poll::Pending,
+        })
+    }
+
+    fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
+        let projected =
+            self.ops
+                .linear(self.bank.shared.get("output.weight")?, &captures[3], false)?;
         let logits = finish_head(projected, self.valid)?;
-        taps.push(terminal);
-        let row = Row {
-            logits,
-            captures: taps
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("missing target capture"))?,
-        };
+        let row = Row { logits, captures };
         if trace.enabled() {
             trace.path = format!("target{}", self.cursor);
             trace.record("captures", &vecs(&row.captures));
             trace.record("logits", &row.logits);
             trace.ints("greedy", &[row.greedy() as i64]);
         }
-        Ok(Some(row))
+        Ok(row)
     }
 }
 
@@ -295,7 +459,7 @@ fn restart(blocks: &mut Vec<Vec<f32>>, live: &mut Vec<f32>) -> Result<Vec<Vec<f3
 }
 
 #[allow(clippy::too_many_arguments)]
-fn visit(
+fn attend(
     o: &mut Ops<'_>,
     w: &Weights,
     v: Visit,
@@ -305,7 +469,7 @@ fn visit(
     blocks: &mut Vec<Vec<f32>>,
     bank: Option<&[Vec<f32>]>,
     trace: &mut Trace,
-) -> Result<Vec<f32>> {
+) -> Result<Attention> {
     ensure!(
         slot.matches(v, position) && v.physical as usize == w.physical(),
         "visit owner or cursor mismatch"
@@ -318,6 +482,19 @@ fn visit(
     if v.physical % 6 == 0 {
         blocks.push(live);
     }
+    Ok(Attention { residual, messages })
+}
+
+fn finish(
+    o: &mut Ops<'_>,
+    w: &Weights,
+    slot: &mut Slot,
+    position: usize,
+    attention: Attention,
+    blocks: &[Vec<f32>],
+    trace: &mut Trace,
+) -> Result<Vec<f32>> {
+    let Attention { residual, messages } = attention;
     let x = depth::ffn(o, w, &residual, blocks, messages.as_deref(), trace)?;
     let out = moe::apply(o, w, &x, trace)?;
     let result = slot.finish(o, w, &residual, &out, trace)?;
