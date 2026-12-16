@@ -27,7 +27,7 @@ use mlx_native::ops::grouped_delta::single::ExactProjection;
 #[derive(Default)]
 pub(super) struct Bank {
     tensors: HashMap<String, MlxBuffer>,
-    // At most one eligible projection per bank: QKV or the untied head.
+    // At most one eligible projection per bank: QKV, sparse query or untied head.
     pub(super) exact: Option<ExactProjection>,
 }
 #[derive(Clone, Copy)]
@@ -41,22 +41,45 @@ impl<'a> Weights<'a> {
     }
 }
 
+// Use the same ownership boundary for the admission ledger and the loader.
+// The appended block belongs to MTP, not to the target's prepared projections.
+fn target_key<'a>(
+    name: &'a str,
+    block: usize,
+    only: Option<&[usize]>,
+) -> Result<Option<(usize, &'a str)>> {
+    if name == ple::TABLE {
+        return Ok(None);
+    }
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return Ok(Some((block, name)));
+    };
+    let (index, suffix) = rest.split_once('.').context(Refusal::Artifact)?;
+    let index = index.parse::<usize>()?;
+    ensure!(index <= block, Refusal::Artifact);
+    Ok((index != block && only.is_none_or(|ids| ids.contains(&index))).then_some((index, suffix)))
+}
+
 impl Source {
     // A resident contrast keeps the original BF16 panels for wide prefill
     // and the uncompressed control. Reserve the all-literal case plus tags
     // even when most of the tiles are compact. The transient check vector
     // (one word per tile, under 4 MiB) borrows unused graph scratch at load.
-    pub(crate) fn exact_planes(set: &VerifiedSet, page: usize) -> Result<usize> {
+    pub(crate) fn exact_planes(
+        set: &VerifiedSet,
+        page: usize,
+        block: usize,
+        only: Option<&[usize]>,
+    ) -> Result<usize> {
         if std::env::var("QWEN4_EXPERIMENTAL_PANELS").as_deref() != Ok("all") {
             return Ok(0);
         }
         let file = set.text();
         let mut bytes = 0usize;
         for name in file.tensor_names() {
-            let key = name
-                .strip_prefix("blk.")
-                .and_then(|s| s.split_once('.'))
-                .map_or(name, |(_, key)| key);
+            let Some((_, key)) = target_key(name, block, only)? else {
+                continue;
+            };
             if !exact_key(key) {
                 continue;
             }
@@ -133,25 +156,14 @@ impl Source {
         let file = self.set.text();
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
         ensure!(page.is_power_of_two(), "invalid Qwen4 page size");
-        let exact_bytes = Self::exact_planes(&self.set, page)?;
+        let exact_bytes = Self::exact_planes(&self.set, page, d.block, only)?;
         let mut total = exact_bytes;
         let mut exact_count = 0usize;
         let mut exact_storage = 0usize;
         let mut plans = Vec::new();
         for name in file.tensor_names() {
-            if name == "per_layer_token_embd.weight" {
+            let Some((layer, key)) = target_key(name, d.block, only)? else {
                 continue;
-            }
-            let (layer, key) = if let Some(rest) = name.strip_prefix("blk.") {
-                let (index, suffix) = rest.split_once('.').context(Refusal::Artifact)?;
-                let index = index.parse::<usize>()?;
-                if index == d.block || only.is_some_and(|ids| !ids.contains(&index)) {
-                    continue;
-                }
-                ensure!(index < d.block, Refusal::Artifact);
-                (index, suffix)
-            } else {
-                (d.block, name)
             };
             let info = file.tensor_info(name).context(Refusal::Artifact)?;
             let base = file
@@ -266,7 +278,7 @@ impl Source {
 }
 
 fn exact_key(key: &str) -> bool {
-    matches!(key, "attn_qkv.weight" | "output.weight")
+    matches!(key, "attn_qkv.weight" | "attn_q.weight" | "output.weight")
 }
 
 // A register-layout check alone cannot attest that the consuming pipeline
@@ -287,12 +299,16 @@ fn verify_exact(
     let candidate = empty(dev, DType::BF16, &[1, n])?;
     let mut enc = dev.command_encoder()?;
     kernels.project_ordered(&mut enc, dev, panel, &x, &reference, false, n == 8192, None)?;
-    exact.project(&mut enc, dev, &x, &candidate)?;
     enc.commit_and_wait()?;
-    ensure!(
-        reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
-        "Qwen4 packed projection startup mismatch"
-    );
+    for pairs in [false, true] {
+        let mut enc = dev.command_encoder()?;
+        exact.project(&mut enc, dev, &x, &candidate, pairs)?;
+        enc.commit_and_wait()?;
+        ensure!(
+            reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
+            "Qwen4 packed projection startup mismatch"
+        );
+    }
     Ok(())
 }
 

@@ -21,7 +21,8 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    pub fn from_set(set: &VerifiedSet, draft: mtp::Placement, page: usize) -> Result<Self> {
+    pub fn from_set(set: &VerifiedSet, source: &mtp::Source, page: usize) -> Result<Self> {
+        let draft = source.placement();
         let mut largest_root = draft.largest_root as u64;
         let mut mapped = |file: &mlx_native::GgufFile, exclude: Option<&str>| -> Result<u64> {
             let mut total = 0_u64;
@@ -49,7 +50,10 @@ impl Weights {
             native_mtp: draft.draft_bytes as u64,
             projector,
             prepared_planes: crate::inference::models::qwen4exp::forward::Source::exact_planes(
-                set, page,
+                set,
+                page,
+                source.descriptor().block,
+                None,
             )? as u64,
             largest_root,
         })

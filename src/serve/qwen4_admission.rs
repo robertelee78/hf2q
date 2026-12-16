@@ -290,7 +290,7 @@ fn admit(
         name: &draft.descriptor().profile,
         projector,
         profile: Profile {
-            weights: Weights::from_set(&set, draft.placement(), page)?,
+            weights: Weights::from_set(&set, &draft, page)?,
             table: &table,
             cache: &cache,
             placement,

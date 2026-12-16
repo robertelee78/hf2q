@@ -109,12 +109,13 @@ impl Delta {
         let order = if t == 1 { [2, 3, 0, 1] } else { [0, 1, 2, 3] };
         for i in order {
             let (key, dst) = siblings[i];
-            if t == 1 && i == 0 && measure::experiment(measure::EXACT_QKV) {
+            if t == 1 && i == 0 {
                 if let Some(exact) = &w.0.exact {
+                    let pairs = measure::experiment(measure::PAIRED_QKV);
                     if b.layer == 0 {
-                        measure::mark("exact_qkv", 0);
+                        measure::mark(if pairs { "paired_qkv" } else { "exact_qkv" }, 0);
                     }
-                    exact.project(enc, dev, x, dst)?;
+                    exact.project(enc, dev, x, dst, pairs)?;
                     continue;
                 }
             }
@@ -497,6 +498,15 @@ impl Single {
                 for i in order {
                     let name = names[i];
                     let dst = &self.qsa[i];
+                    if i == 0 && measure::variant(measure::EXACT_QSA) {
+                        if let Some(exact) = &b.weights.0.exact {
+                            if b.layer == 3 {
+                                measure::mark("exact_qsa", b.layer);
+                            }
+                            exact.project(&mut enc, b.device, &self.attn.mixed, dst, false)?;
+                            continue;
+                        }
+                    }
                     self.kernels.project_ordered(
                         &mut enc,
                         b.device,
@@ -657,12 +667,10 @@ impl Single {
             ],
         )?;
         enc.memory_barrier();
-        if measure::variant(measure::EXACT_HEAD) {
-            if let Some(exact) = &w.0.exact {
-                measure::mark("exact_head", b.layer);
-                exact.project(enc, b.device, &self.branch, out)?;
-                return Ok(());
-            }
+        if let Some(exact) = &w.0.exact {
+            measure::mark("exact_head", b.layer);
+            exact.project(enc, b.device, &self.branch, out, false)?;
+            return Ok(());
         }
         self.kernels.project_ordered(
             enc,
