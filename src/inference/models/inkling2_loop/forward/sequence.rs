@@ -329,6 +329,37 @@ impl Slot {
         Ok(residual)
     }
 
+    fn pending_batch(&self, w: &Weights, residual: &[f32]) -> Result<state::Batch> {
+        let (p, batch) = self.pending.context("no attention row pending")?;
+        ensure!(
+            w.physical() == p && w.width() == self.shape.width,
+            "mismatched pending visit"
+        );
+        ensure!(residual.len() == w.width(), "incorrect FFN width");
+        finite("residual", residual)?;
+        Ok(batch)
+    }
+
+    pub(super) fn experts(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        residual: &[f32],
+        x: &[f32],
+        trace: &mut Trace,
+    ) -> Result<Vec<f32>> {
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            let out = moe::apply(o, w, x, trace)?;
+            return self.finish(o, w, residual, &out, trace);
+        }
+        let batch = self.pending_batch(w, residual)?;
+        let command = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
+        let result = self.writer(o, w, batch, residual, true, trace, Some(command))?;
+        moe::check_visit(&o.scratch, w, trace, &self.row.raw[3])?;
+        self.finish_output(result, trace)
+    }
+
     pub(super) fn finish(
         &mut self,
         o: &mut Ops<'_>,
@@ -337,16 +368,8 @@ impl Slot {
         out: &[f32],
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
-        let (p, batch) = self.pending.context("no attention row pending")?;
-        ensure!(
-            w.physical() == p && w.width() == self.shape.width,
-            "mismatched pending visit"
-        );
-        ensure!(
-            residual.len() == w.width() && out.len() == w.width(),
-            "incorrect FFN width"
-        );
-        finite("residual", residual)?;
+        let batch = self.pending_batch(w, residual)?;
+        ensure!(out.len() == w.width(), "incorrect FFN width");
         ensure!(
             out.iter().all(|&x| x.is_finite() && bf(x) == x),
             "expected finite BF16 MoE output"
@@ -355,6 +378,10 @@ impl Slot {
             .as_logical_mut_slice::<f32>()?
             .copy_from_slice(out);
         let result = self.writer(o, w, batch, residual, true, trace, None)?;
+        self.finish_output(result, trace)
+    }
+
+    fn finish_output(&mut self, result: Vec<f32>, trace: &mut Trace) -> Result<Vec<f32>> {
         finite("output", &result)?;
         #[cfg(test)]
         if self.shape.width == TINY.width {

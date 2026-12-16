@@ -507,8 +507,7 @@ fn finish(
 ) -> Result<Vec<f32>> {
     let Attention { residual, messages } = attention;
     let x = depth::ffn(o, w, &residual, blocks, messages.as_deref(), trace)?;
-    let out = moe::apply(o, w, &x, trace)?;
-    let result = slot.finish(o, w, &residual, &out, trace)?;
+    let result = slot.experts(o, w, &residual, &x, trace)?;
     ensure!(
         slot.cursor() == position && result.iter().all(|x| x.is_finite()),
         "invalid visit result"

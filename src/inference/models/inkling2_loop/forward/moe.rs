@@ -89,7 +89,45 @@ fn dispatch<'a>(
     rows: impl ExactSizeIterator<Item = &'a [f32]>,
     trace: &mut Trace,
 ) -> Result<Vec<f32>> {
+    let mut command = device.command_encoder()?;
     let valid = &[1; 4][..rows.len()];
+    let Prepared {
+        workspace,
+        input,
+        status,
+        layer,
+    } = prepare(scratch, w, rows)?;
+    let output = workspace.encode(
+        &mut command,
+        &mut registry.borrow_mut(),
+        device,
+        layer,
+        1,
+        valid,
+        input,
+        status,
+    )?;
+    command.commit_and_wait()?;
+    check_status(status, w)?;
+    let result = floats(output)?;
+    if trace.enabled() {
+        capture(trace, workspace, layer, input, &workspace.accumulated)?;
+    }
+    Ok(result)
+}
+
+struct Prepared<'s> {
+    workspace: &'s mut experts::Workspace,
+    input: &'s MlxBuffer,
+    status: &'s MlxBuffer,
+    layer: &'s experts::Layer,
+}
+
+fn prepare<'a, 's>(
+    scratch: &'s mut Scratch,
+    w: &'s Weights,
+    rows: impl ExactSizeIterator<Item = &'a [f32]>,
+) -> Result<Prepared<'s>> {
     let layer = w
         .expert
         .as_ref()
@@ -108,54 +146,111 @@ fn dispatch<'a>(
         }
     }
     scratch.status.as_mut_slice::<u32>()?[0] = 0;
-    let mut command = device.command_encoder()?;
-    let output = workspace.encode(
+    Ok(Prepared {
+        workspace,
+        input,
+        status: &scratch.status,
+        layer,
+    })
+}
+
+// The convolution and commit both round F32 on first read. Transfer the
+// producer buffer itself to the slot, leaving its previous raw plane in
+// scratch. Both buffers have identical shape and live through completion.
+pub(super) fn encode_visit(
+    o: &mut Ops<'_>,
+    w: &Weights,
+    x: &[f32],
+    raw: &mut MlxBuffer,
+) -> Result<mlx_native::CommandEncoder> {
+    let Prepared {
+        workspace,
+        input,
+        status,
+        layer,
+    } = prepare(&mut o.scratch, w, std::iter::once(x))?;
+    let mut command = o.device.command_encoder()?;
+    workspace.encode(
         &mut command,
-        &mut registry.borrow_mut(),
-        device,
+        &mut o.registry.borrow_mut(),
+        o.device,
         layer,
         1,
-        valid,
+        &[1],
         input,
-        &scratch.status,
+        status,
     )?;
-    command.commit_and_wait()?;
-    let status = scratch.status.as_logical_slice::<u32>()?[0];
+    std::mem::swap(&mut workspace.accumulated, raw);
+    Ok(command)
+}
+
+fn check_status(status: &MlxBuffer, w: &Weights) -> Result<()> {
+    let status = status.as_logical_slice::<u32>()?[0];
     ensure!(
         status == 0,
         "Inkling packed expert failure at physical {}: status {status:#x}",
         w.physical()
     );
-    let result = floats(output)?;
+    Ok(())
+}
+
+pub(super) fn check_visit(
+    scratch: &Scratch,
+    w: &Weights,
+    trace: &mut Trace,
+    raw: &MlxBuffer,
+) -> Result<()> {
+    let scratch = scratch.0.as_ref().context("missing native MoE scratch")?;
+    check_status(&scratch.status, w)?;
     if trace.enabled() {
-        trace.record("moe/router", workspace.logits.as_logical_slice()?);
-        let ids = workspace.ids.as_logical_slice::<u32>()?;
-        let ids: [i64; S] = std::array::from_fn(|i| i64::from(ids[i]));
-        trace.ints("moe/ids", &ids);
-        trace.record("moe/weights", workspace.weights.as_logical_slice()?);
-        activation(
-            trace,
-            "moe/w13",
-            &floats(input)?,
-            K,
-            layer.is_nv(),
-            Some(&workspace.first),
-        )?;
-        trace.record("moe/w2/w13", &floats(&workspace.w13)?);
-        let mid = floats(&workspace.mid)?;
-        trace.record("moe/w2/intermediate", &mid);
-        activation(
-            trace,
-            "moe/w2",
-            &mid,
-            mid.len() / S,
-            layer.is_nv(),
-            Some(&workspace.second),
-        )?;
-        trace.record("moe/down", &floats(&workspace.down)?);
-        trace.record("moe/accumulated", workspace.accumulated.as_logical_slice()?);
+        let layer = w
+            .expert
+            .as_ref()
+            .context("missing packed Inkling experts")?;
+        let workspace = if layer.is_nv() {
+            &scratch.nv
+        } else {
+            &scratch.mx
+        };
+        capture(trace, workspace, layer, &scratch.input, raw)?;
     }
-    Ok(result)
+    Ok(())
+}
+
+fn capture(
+    trace: &mut Trace,
+    workspace: &experts::Workspace,
+    layer: &experts::Layer,
+    input: &MlxBuffer,
+    raw: &MlxBuffer,
+) -> Result<()> {
+    trace.record("moe/router", workspace.logits.as_logical_slice()?);
+    let ids = workspace.ids.as_logical_slice::<u32>()?;
+    let ids: [i64; S] = std::array::from_fn(|i| i64::from(ids[i]));
+    trace.ints("moe/ids", &ids);
+    trace.record("moe/weights", workspace.weights.as_logical_slice()?);
+    activation(
+        trace,
+        "moe/w13",
+        &floats(input)?,
+        K,
+        layer.is_nv(),
+        Some(&workspace.first),
+    )?;
+    trace.record("moe/w2/w13", &floats(&workspace.w13)?);
+    let mid = floats(&workspace.mid)?;
+    trace.record("moe/w2/intermediate", &mid);
+    activation(
+        trace,
+        "moe/w2",
+        &mid,
+        mid.len() / S,
+        layer.is_nv(),
+        Some(&workspace.second),
+    )?;
+    trace.record("moe/down", &floats(&workspace.down)?);
+    trace.record("moe/accumulated", raw.as_logical_slice()?);
+    Ok(())
 }
 
 fn peak(x: &[f32]) -> f32 {
