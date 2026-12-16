@@ -55,13 +55,13 @@ Unsloth publishes split GGUF sets (shard 1 holds metadata only, 0 tensors; `spli
 | UD-Q2_K_XL | 199.6 | Q5_K 135.2 | IQ3_XXS, IQ2_XXS, IQ2_S, IQ3_S, MXFP4, IQ2_XS | Yes |
 | UD-IQ3_XXS | 233.5 | Q6_K 161.3 | MXFP4, Q3_K, IQ3_XXS, IQ2_S, IQ3_S, IQ2_XXS, IQ2_XS | Yes |
 | UD-IQ3_S | 262.3 | Q6_K 161.3 | MXFP4, Q3_K, IQ3_XXS, IQ2_S, IQ3_S | Yes |
-| UD-Q3_K_XL | 282.3 | type 43 202.8 | MXFP4, IQ3_S, Q3_K, IQ2_S, IQ3_XXS | Yes |
-| UD-Q4_K_XL | 297.9 | type 43 202.8 | MXFP4 | Yes |
+| UD-Q3_K_XL | 282.3 | Q8_0 208.9 | MXFP4, IQ3_S, Q3_K, IQ2_S, IQ3_XXS | Yes |
+| UD-Q4_K_XL | 297.9 | Q8_0 208.9 | MXFP4 | Yes |
 | UD-Q8_K_XL | 305.6 | type 43 202.8 | MXFP4 | Yes |
 
 Non-expert tensors are Q8_0, Q6_K, Q5_K, BF16 or F32 in every quant. The Engram table is always one tensor alone in one shard, but not always the last shard (shard 8 of 9 for Q4/Q8). The DSpark drafter ships as a separate `general.architecture = dflash` GGUF (78 tensors, 7.98 GB Q8_0 or 8.51 GB BF16) and vision as `mmproj-BF16/F16.gguf` (0.97 GB). Unsloth's documented Engram-table swap re-stamps two header values in place (`engram/set_split.py`).
 
-**GGML type 43 means two different layouts.** Upstream ggml defines `GGML_TYPE_F8_E4M3 = 43` with block size 1 and no scale (added 2026-10-29). The unsloth fork defines `GGML_TYPE_MXFP8 = 43` as `{u8 e8m0; u8 e4m3[32]}`, 33 bytes per 32 values. The published 202,758,032,592-byte table shard equals 768,022,850 × 264 + 192 header bytes, which only the fork layout fits. The upstream peer reads that tensor as 1 byte per value, which passes its bounds check and decodes garbage; mlx-native's byte-length check (`src/gguf/mod.rs:423-453`) would likewise not notice. ds4 uses a third, private row layout. Upstream's converter writes the Engram table as BF16 (393.2 GB).
+**GGML type 43 means two different layouts.** Of the admitted 1214 hosted profiles, only UD-Q8_K_XL uses this type for Engram. UD-Q3_K_XL and UD-Q4_K_XL use Q8_0 (208,902,215,200 payload bytes plus a 192-byte header). Upstream ggml defines `GGML_TYPE_F8_E4M3 = 43` with block size 1 and no scale (added 2026-10-29). The unsloth fork defines `GGML_TYPE_MXFP8 = 43` as `{u8 e8m0; u8 e4m3[32]}`, 33 bytes per 32 values. The published 202,758,032,592-byte table shard equals 768,022,850 × 264 + 192 header bytes, which only the fork layout fits. The upstream peer reads that tensor as 1 byte per value, which passes its bounds check and decodes garbage; mlx-native's byte-length check (`src/gguf/mod.rs:423-453`) would likewise not notice. ds4 uses a third, private row layout. Upstream's converter writes the Engram table as BF16 (393.2 GB).
 
 ### Original implementation audit (2026-11-01)
 
@@ -2618,7 +2618,7 @@ SSD expert streaming for 128 GiB hosts (ds4 measured 11.9–19.3 tok/s decode on
 - deepseek-recipe: https://github.com/deepseek-ai/deepseek-recipe
 - The peer's DeepSeek-V4.1 support: upstream PR #31086 (the peer project is named in `NOTICE`).
 - ds4: https://github.com/antirez/ds4
-- Latest official source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/08c8657f02291e11b6f6b63e0e16014f8e748518
+- Latest official source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522
 - Primary reference source: https://github.com/ddalcu/mlx-serve/tree/83e69b6f65749c5e677364985e0c1334648226ad
 - Primary Lossless pack: https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless/tree/460273ee9ae2d5744f580006950c7d5e2581a707
 - CED and approximate bounded replay: https://arxiv.org/html/2609.19969v1
