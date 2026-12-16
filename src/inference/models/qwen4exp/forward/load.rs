@@ -132,7 +132,8 @@ impl Source {
         let mut banks: Vec<Bank> = (0..=d.block).map(|_| Bank::new()).collect();
         let mut panel_keys = 0usize;
         let mut panel_bytes = 0usize;
-        let mut read_scratch = Vec::new();
+        let mut registry = KernelRegistry::new();
+        let mut packer = None;
         let start = std::time::Instant::now();
         let flags = match std::env::var("QWEN4_EXPERIMENTAL_PANELS").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("none") => 0u8,
@@ -166,14 +167,22 @@ impl Source {
                 // Verification used a different open file description. Avoid
                 // caching a second body while filling the resident panels.
                 VerifiedSet::prepare_table_reads(&input)?;
-                if read_scratch.is_empty() {
-                    // Startup only. Borrow 2 MiB of L2's 2 GiB graph workspace;
-                    // `limit` covers persistent weight roots, not graph scratch.
-                    read_scratch.resize(1 << 20, 0u16);
+                // Borrow 2 MiB of graph workspace until loading finishes.
+                // Write each final panel on its device as we go, rather than
+                // faulting the whole CPU-filled body back in on first decode.
+                if packer.is_none() {
+                    packer = Some((
+                        mlx_native::ops::grouped_delta::single::Kernels::new(
+                            device,
+                            &mut registry,
+                        )?,
+                        empty(device, DType::BF16, &[1 << 20])?,
+                    ));
                 }
+                let (kernels, stage) = packer.as_mut().context(Refusal::Placement)?;
                 panel_bytes += bytes;
                 panel_keys += 1;
-                load_panels(device, &input, offset, &info.shape, &mut read_scratch)?
+                load_panels(device, &input, offset, &info.shape, kernels, stage)?
             } else if dtype == DType::BF16 {
                 file.load_tensor_mapped(name, device)?
             } else {
@@ -184,12 +193,14 @@ impl Source {
         }
         eprintln!(
             "Q4_LOAD panels={flags} bytes={panel_bytes} tensors={panel_keys} scratch={} us={}",
-            read_scratch.len() * 2,
+            packer
+                .as_ref()
+                .map_or(0, |(_, stage)| stage.data_byte_len()),
             start.elapsed().as_micros()
         );
         Ok(Graph {
             dense: Dense::new(device),
-            registry: KernelRegistry::new(),
+            registry,
             dtype,
             descriptor: d.clone(),
             banks,
@@ -206,21 +217,28 @@ fn load_panels(
     file: &std::fs::File,
     offset: u64,
     shape: &[usize],
-    scratch: &mut [u16],
+    kernels: &mlx_native::ops::grouped_delta::single::Kernels,
+    scratch: &mut MlxBuffer,
 ) -> Result<MlxBuffer> {
-    use mlx_native::ops::grouped_delta::single::{pack_panels, panel_shape, PANEL_N};
+    use mlx_native::ops::grouped_delta::single::{panel_shape, PANEL_N};
     use std::os::unix::fs::FileExt;
     let layout = panel_shape(shape)?;
-    let mut packed = empty(device, DType::BF16, &layout)?;
+    let packed = empty(device, DType::BF16, &layout)?;
     let k = *shape.last().context(Refusal::Artifact)?;
-    let piece = scratch.len() / (PANEL_N * k) * (PANEL_N * k);
+    let piece = scratch.element_count() / (PANEL_N * k) * (PANEL_N * k);
     ensure!(piece > 0, Refusal::Placement);
     let mut cursor = offset;
-    for dst in packed.as_logical_mut_slice::<u16>()?.chunks_mut(piece) {
-        let src = &mut scratch[..dst.len()];
-        file.read_exact_at(bytemuck::cast_slice_mut(src), cursor)?;
-        pack_panels(src, dst, k)?;
-        cursor += std::mem::size_of_val(src) as u64;
+    let count = packed.element_count();
+    for start in (0..count).step_by(piece) {
+        let n = (count - start).min(piece);
+        let words = &mut scratch.as_logical_mut_slice::<u16>()?[..n];
+        file.read_exact_at(bytemuck::cast_slice_mut(words), cursor)?;
+        let src = scratch.slice_view(0, n);
+        let dst = packed.slice_view((start * 2) as u64, n);
+        let mut enc = device.command_encoder()?;
+        kernels.pack_panels(&mut enc, device, &src, &dst, k)?;
+        enc.commit_and_wait()?;
+        cursor += (n * 2) as u64;
     }
     #[cfg(target_os = "macos")]
     {
