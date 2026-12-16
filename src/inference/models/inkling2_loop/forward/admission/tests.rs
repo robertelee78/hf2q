@@ -46,7 +46,7 @@ fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()
         assert_eq!(o.conv, conv);
         assert_eq!(o.checkpoints, global + local + conv + PAGE);
         let journal = (48_u64 * (4 * 1024 + 2 * 2304) * 2).next_multiple_of(PAGE);
-        assert_eq!(o.pending, 2 * journal + (48 * 13 + 8 * 2) * PAGE);
+        assert_eq!(o.pending, 9 * journal + (48 * 13 + 8 * 2) * PAGE);
     }
     let short = Plan::build(bank(false), 1024, 1, PAGE)?;
     let split = Plan::build(bank(false), 1025, 1, PAGE)?;

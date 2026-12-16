@@ -105,13 +105,48 @@ impl<'a> Ops<'a> {
             scratch: moe::Scratch::new(worker.device, width)?,
         })
     }
+    // Same ordered F32 dot for every active row. Pack directly into the
+    // device input and let the consumer choose the rounding boundary.
+    pub(super) fn matrix<'r>(
+        &self,
+        weight: &MlxBuffer,
+        rows: impl ExactSizeIterator<Item = Result<&'r [f32]>>,
+    ) -> Result<MlxBuffer> {
+        let &[n, k] = weight.shape() else {
+            anyhow::bail!("expected a projection matrix")
+        };
+        let count = rows.len();
+        let mut input = alloc(self.device, DType::F32, &[count, k])?;
+        for (dest, src) in input
+            .as_logical_mut_slice::<f32>()?
+            .chunks_exact_mut(k)
+            .zip(rows)
+        {
+            let src = src?;
+            ensure!(src.len() == k, "wrong packed projection width");
+            dest.copy_from_slice(src);
+        }
+        let dst = alloc(self.device, DType::F32, &[count, n])?;
+        let mut cmd = self.device.command_encoder()?;
+        dispatch_deepseek41_projection(
+            &mut cmd,
+            &mut self.registry.borrow_mut(),
+            self.device,
+            &input,
+            weight,
+            &dst,
+        )?;
+        cmd.commit_wait_with_gpu_time()?;
+        Ok(dst)
+    }
+
     pub(super) fn linear(&mut self, w: &MlxBuffer, x: &[f32], rounded: bool) -> Result<Vec<f32>> {
-        let &[n, k] = w.shape() else {
+        let &[_n, k] = w.shape() else {
             anyhow::bail!("expected a matrix")
         };
         ensure!(k == x.len(), "projection input mismatch {k} vs {}", x.len());
         #[cfg(test)]
-        if n * k < 4096 && k <= 64 {
+        if _n * k < 4096 && k <= 64 {
             let values = floats(w)?;
             return Ok(values
                 .chunks_exact(k)
@@ -125,18 +160,7 @@ impl<'a> Ops<'a> {
                 })
                 .collect());
         }
-        let input = upload(self.device, DType::F32, &[1, k], x)?;
-        let dst = alloc(self.device, DType::F32, &[1, n])?;
-        let mut cmd = self.device.command_encoder()?;
-        dispatch_deepseek41_projection(
-            &mut cmd,
-            &mut self.registry.borrow_mut(),
-            self.device,
-            &input,
-            w,
-            &dst,
-        )?;
-        cmd.commit_wait_with_gpu_time()?;
+        let dst = self.matrix(w, std::iter::once(Ok(x)))?;
         let mut output = floats(&dst)?;
         if rounded {
             for value in &mut output {

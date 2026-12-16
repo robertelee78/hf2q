@@ -96,6 +96,37 @@ def cancel(api):
             conn.close()
 
 
+def joint_widths(turns):
+    """Count actual body and head submissions, not concurrent requests.
+
+    Members are logged consecutively in packed row order. Only a completed
+    stage is a submission; an expired time slice may have packed no work.
+    """
+    submissions = {name: defaultdict(int) for name in ('attention','experts','head_rows')}
+    for rows in turns.values():
+        i = 0
+        while i < len(rows):
+            event = rows[i]['joint']
+            if event is None:
+                i += 1
+                continue
+            width, _ = event
+            n = width['rows']
+            check(2 <= n <= 4, event)
+            group = rows[i:i+n]
+            check(len({r['slot'] for r in group}) == n, group)
+            stages = width['attention'] + width['experts'] + int(width['head_rows'] != 0)
+            check(stages in (0, 1) and width['head_rows'] in (0,n), group)
+            for j, r in enumerate(group):
+                check(r['joint'] == [width,j] and r['phase']=='decode' and r['stages']==stages, r)
+                check(r['after'] - r['before'] == int(width['head_rows'] == n), r)
+            for name, counts in submissions.items():
+                if width[name]:
+                    counts[n] += 1
+            i += n
+    return submissions
+
+
 def report(api):
     turns, lanes = defaultdict(list), defaultdict(list)
     outstanding = set(api.ids.values())
@@ -116,7 +147,7 @@ def report(api):
         check(sum(r['stages'] for r in rows) <= 24, rows)
         mixed += int(len(set(phases)) == 2)
         widths[len({r['slot'] for r in rows if r['stages']})] += 1
-    api.log('rounds', count=len(turns), mixed=mixed, widths=widths)
+    api.log('rounds', count=len(turns), mixed=mixed, widths=widths, joint=joint_widths(turns))
     check(mixed and widths[4], 'no actual Mixed or four-lane service')
     with api.args.trace.open() as f:
         traces = defaultdict(list)

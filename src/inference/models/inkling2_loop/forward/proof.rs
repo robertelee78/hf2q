@@ -94,6 +94,7 @@ pub(super) fn tiny<'a>(worker: &'a Worker<'_>, root: &Path) -> Result<Target<'a>
         shared,
         layers,
         draft: None,
+        joint: RefCell::default(),
         _queue: admission::Queue::new(d, None),
     });
     Target::new(worker, bank, cache::Pool::new(None, 1), 5, 59)

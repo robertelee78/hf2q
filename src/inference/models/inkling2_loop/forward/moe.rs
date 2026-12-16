@@ -1,10 +1,11 @@
-//! Single-row target MoE. Only the reduced test geometry uses decoded weights.
+//! Ordered target MoE for one row or an active cohort. Only the reduced test geometry uses decoded weights.
 use super::*;
 use experts::{K, S};
 
 #[cfg(test)]
 pub(super) use experts::fixture::synthetic;
 
+#[derive(Default)]
 pub(super) struct Scratch(Option<Native>);
 
 struct Native {
@@ -13,7 +14,6 @@ struct Native {
     input: MlxBuffer,
     status: MlxBuffer,
 }
-
 impl Scratch {
     pub(super) fn new(device: &MlxDevice, width: usize) -> Result<Self> {
         #[cfg(test)]
@@ -21,16 +21,42 @@ impl Scratch {
             return Ok(Self(None));
         }
         ensure!(width == K, "unsupported Inkling MoE width {width}");
+        Self::allocate(device, 1)
+    }
+
+    fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
+        let valid = &[1; 4][..rows];
         let workspace = |p| {
-            let bytes = experts::Workspace::bytes(p, 1, &[1])?;
-            experts::Workspace::new(device, p, 1, &[1], bytes)
+            let bytes = experts::Workspace::bytes(p, 1, valid)?;
+            experts::Workspace::new(device, p, 1, valid, bytes)
         };
         Ok(Self(Some(Native {
             nv: workspace(0)?,
             mx: workspace(20)?,
-            input: alloc(device, DType::BF16, &[1, K])?,
+            input: alloc(device, DType::BF16, &[rows, K])?,
             status: alloc(device, DType::U32, &[1])?,
         })))
+    }
+
+    pub(super) fn packed(
+        &mut self,
+        o: &Ops<'_>,
+        w: &Weights,
+        rows: &[Vec<f32>],
+    ) -> Result<Vec<f32>> {
+        let n = rows.len();
+        if self.0.as_ref().is_none_or(|s| s.input.shape()[0] != n) {
+            self.0 = None;
+            *self = Self::allocate(o.device, n)?;
+        }
+        dispatch(
+            self,
+            o.device,
+            o.registry,
+            w,
+            rows.iter().map(Vec::as_slice),
+            &mut Trace::default(),
+        )
     }
 }
 
@@ -45,30 +71,51 @@ pub(super) fn apply(
     if w.width() == 32 {
         return tiny(o, w, x, trace);
     }
+    dispatch(
+        &mut o.scratch,
+        o.device,
+        o.registry,
+        w,
+        std::iter::once(x),
+        trace,
+    )
+}
+
+fn dispatch<'a>(
+    scratch: &mut Scratch,
+    device: &MlxDevice,
+    registry: &RefCell<KernelRegistry>,
+    w: &Weights,
+    rows: impl ExactSizeIterator<Item = &'a [f32]>,
+    trace: &mut Trace,
+) -> Result<Vec<f32>> {
+    let valid = &[1; 4][..rows.len()];
     let layer = w
         .expert
         .as_ref()
         .context("missing packed Inkling experts")?;
-    let scratch = o.scratch.0.as_mut().context("missing native MoE scratch")?;
+    let scratch = scratch.0.as_mut().context("missing native MoE scratch")?;
     let workspace = if layer.is_nv() {
         &mut scratch.nv
     } else {
         &mut scratch.mx
     };
     let input = &mut scratch.input;
-    ensure!(x.len() == K, "wrong packed expert width");
-    for (dst, &v) in input.as_mut_slice::<bf16>()?.iter_mut().zip(x) {
-        *dst = bf16::from_f32(v);
+    for (dest, x) in input.as_mut_slice::<bf16>()?.chunks_exact_mut(K).zip(rows) {
+        ensure!(x.len() == K, "wrong packed expert width");
+        for (dst, &v) in dest.iter_mut().zip(x) {
+            *dst = bf16::from_f32(v);
+        }
     }
     scratch.status.as_mut_slice::<u32>()?[0] = 0;
-    let mut command = o.device.command_encoder()?;
+    let mut command = device.command_encoder()?;
     let output = workspace.encode(
         &mut command,
-        &mut o.registry.borrow_mut(),
-        o.device,
+        &mut registry.borrow_mut(),
+        device,
         layer,
         1,
-        &[1],
+        valid,
         input,
         &scratch.status,
     )?;

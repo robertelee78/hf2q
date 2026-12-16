@@ -185,3 +185,160 @@ fn image_suffix_and_short_sse() -> Result<()> {
     );
     Ok(())
 }
+
+// Drive the same request preparation, sampler, job and scheduler as serve.
+// Synchronize just the test admissions so host jitter cannot move a decoder
+// off the first shared stage. Live Mixed service never waits for alignment.
+#[test]
+#[ignore = "exclusive Metal worker, paired C2 and authenticated H tokenizer"]
+fn converted_cohort() -> Result<()> {
+    let _lock = crate::inference::hf2q_gpu_test_lock();
+    let dir = PathBuf::from(env::var("HF2Q_INKLING_GRAPH")?);
+    let path = PathBuf::from(env::var("HF2Q_INKLING_C2")?);
+    let source = PathBuf::from(env::var("HF2Q_INKLING_SOURCE")?);
+    let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
+    let device = MlxDevice::new()?;
+    let worker = Worker::new(&device);
+    let mut owners = Target::load_lanes(&worker, &path, 128, 4)?
+        .into_iter()
+        .map(|t| {
+            let r = Recovery::new(&t)?;
+            Ok((t, r))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let file = dir.join("cohort-ids.jsonl");
+    let log = dir.join("cohort-schedule.jsonl");
+    let mut trace = Some(File::create_new(&file)?);
+    let mut schedule = Some(File::create_new(&log)?);
+    let stopping = AtomicBool::new(false);
+    let mut owner = Owner::new(&mut owners, 4, &vocab, &stopping, &mut trace, &mut schedule)?;
+    let mut next = 0;
+    let prompts = [
+        "Return exactly CEDAR",
+        "What is 5 + 8?",
+        "Count backwards from twenty.",
+        "Name one animal found in the sea.",
+    ];
+    // Control each job alone. Cancel one receiver inside the second shared
+    // input, then reuse the released lane with a fresh generation.
+    for (name, indices) in [
+        ("solo", &[0][..]),
+        ("solo", &[1]),
+        ("solo", &[2]),
+        ("solo", &[3]),
+        ("group", &[2, 0, 3, 1]),
+        ("reuse", &[2]),
+    ] {
+        let mut consumers = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        for &i in indices {
+            let body = json!({"model":ALIAS,"stream":true,"reasoning_effort":"none","temperature":0,"max_tokens":6+i,
+                "messages":[{"role":"user","content":prompts[i]}]});
+            let req = request::prepare(
+                &serde_json::to_vec(&body)?,
+                128,
+                &Defaults::default(),
+                &vocab,
+            )
+            .unwrap();
+            let (tx, rx) = mpsc::channel(32);
+            consumers.push(rx);
+            let id = format!("{name}-{i}");
+            owner.admit(Job {
+                id: id.clone(),
+                req,
+                session: None,
+                tx,
+                start: Instant::now(),
+                image: None,
+            })?;
+            let (slot, handle) = owner
+                .lanes
+                .iter()
+                .enumerate()
+                .find_map(|(j, l)| {
+                    let (a, _) = l.active.as_ref()?;
+                    (a.job.id == id).then_some((j, a.handle))
+                })
+                .unwrap();
+            while owner.lanes[slot]
+                .active
+                .as_ref()
+                .unwrap()
+                .0
+                .decode
+                .is_none()
+            {
+                owner.round += 1;
+                ensure!(
+                    owner.service(handle, true, STAGES, deadline)? > 0,
+                    "cohort prefill timeout"
+                );
+            }
+        }
+        let mut ticks = 0;
+        while owner.lanes.iter().any(|l| l.active.is_some()) {
+            let SchedulerStep::Decode { mut handles } = owner
+                .scheduler
+                .step()
+                .map_err(|e| anyhow::anyhow!("schedule failed {e:?}"))?
+            else {
+                anyhow::bail!("missing ready decoders");
+            };
+            if name == "group" && ticks == 98 {
+                consumers[0].close();
+            }
+            owner.round += 1;
+            let used = owner.decode(&mut handles, &mut next, STAGES, deadline)?;
+            ensure!(
+                (1..=STAGES).contains(&used),
+                "decoder timed out or overspent"
+            );
+            ticks += 1;
+        }
+    }
+    drop(owner);
+    let records = |path| {
+        BufReader::new(File::open(path)?)
+            .lines()
+            .map(|l| Ok(serde_json::from_str::<Value>(&l?)?))
+            .collect::<Result<Vec<_>>>()
+    };
+    let ids = records(file)?;
+    let pair = |key: String| {
+        ids.iter()
+            .filter(|r| r["id"] == key)
+            .map(|r| json!([r["stage"], r["ids"], r["terminal"], r["headers"]]))
+            .collect::<Vec<_>>()
+    };
+    for i in 0..4 {
+        let expected = pair(format!("solo-{i}"));
+        assert_eq!(expected.len(), 2);
+        let actual = if i == 2 { "reuse" } else { "group" };
+        assert_eq!(pair(format!("{actual}-{i}")), expected);
+    }
+    assert_eq!(pair("group-2".into()).len(), 1);
+    let rows = records(log)?;
+    let count = |name: &str, n: usize| {
+        rows.iter()
+            .filter(|r| {
+                r["joint"][0]["rows"] == n && r["joint"][0][name].as_u64().is_some_and(|x| x > 0)
+            })
+            .count()
+    };
+    assert_eq!(count("attention", 4), 49 * 4);
+    assert_eq!(count("experts", 4), 48 * 4);
+    assert_eq!(count("head_rows", 4), 4);
+    assert!(count("head_rows", 3) > 0);
+    let aborted = rows
+        .iter()
+        .find(|r| r["cancelled"] == true)
+        .context("no cancelled row")?;
+    assert_eq!(aborted["id"], "group-2");
+    assert_eq!(aborted["before"], aborted["after"]);
+    eprintln!(
+        "{}",
+        json!({"consumer":"cohort","headers_and_ids_equal":true,"joint4_heads":count("head_rows",4),"joint3_heads":count("head_rows",3),"cancelled":aborted})
+    );
+    Ok(())
+}

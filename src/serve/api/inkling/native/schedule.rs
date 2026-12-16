@@ -1,11 +1,13 @@
 //! One worker, no synthetic batch wait. The scheduler counts only committed
 //! tokens. The device may yield between the attention and FFN of any visit.
 use super::*;
-use crate::inference::models::inkling2_loop::forward::Row;
+use crate::inference::models::inkling2_loop::forward::{joint, Row};
 use crate::serve::scheduler::{
     AdmitRequest, InflightBatchedScheduler, Scheduler, SchedulerStep, SlotHandle, SlotId,
 };
 use std::{io::Write, task::Poll};
+
+mod cohort;
 
 // A stage is one attention, FFN or head submission. A submitted stage is
 // indivisible: the clock limits new submissions, not GPU completion time.
@@ -159,7 +161,57 @@ struct Owner<'a, 'd, 'v, 'f> {
     round: u64,
 }
 
-impl Owner<'_, '_, '_, '_> {
+struct Service<'w> {
+    start: Instant,
+    before: usize,
+    prefill: bool,
+    is_image: bool,
+    stages: usize,
+    cap: usize,
+    joint: Option<(&'w joint::Width, usize)>,
+}
+
+impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
+    fn new(
+        owners: &'a mut [(Target<'d>, Recovery)],
+        capacity: usize,
+        vocab: &'v Vocabulary,
+        stopping: &'f AtomicBool,
+        trace: &'f mut Option<File>,
+        schedule: &'f mut Option<File>,
+    ) -> Result<Self> {
+        let budget = owners[0]
+            .0
+            .admission()
+            .context("missing Inkling reservation")?
+            .plan
+            .fixed_kv_budget()?;
+        let slots = owners.len();
+        let mut scheduler = InflightBatchedScheduler::new_with_kv_budget_and_floor(
+            capacity as u32,
+            slots as u32,
+            budget,
+            budget / slots as u64,
+        );
+        scheduler.set_prefill_chunk_tokens(1);
+        let lanes = owners
+            .iter_mut()
+            .map(|(target, recovery)| Lane {
+                idle: Some((target, recovery)),
+                active: None,
+            })
+            .collect();
+        Ok(Self {
+            scheduler,
+            lanes,
+            vocab,
+            stopping,
+            trace,
+            schedule,
+            round: 0,
+        })
+    }
+
     // Only typed, already projected graph jobs may carry a soft span.
     fn admit(&mut self, job: Job) -> Result<()> {
         if let Some(span) = &job.image {
@@ -269,11 +321,10 @@ impl Owner<'_, '_, '_, '_> {
             let row = before.checked_sub(span.start)?;
             span.rows.get(row * 2304..(row + 1) * 2304)
         });
-        let mut stages = 0;
-        let mut finished = false;
-        let mut cancelled = a.job.tx.is_closed() || self.stopping.load(Relaxed);
         let is_image = image.is_some();
-        if !cancelled {
+        let (stages, row) = if a.job.tx.is_closed() || self.stopping.load(Relaxed) {
+            (0, Poll::Pending)
+        } else {
             if !a.pending {
                 let token = if prefill {
                     a.job.req.prompt[before]
@@ -289,19 +340,55 @@ impl Owner<'_, '_, '_, '_> {
                 a.pending = true;
             }
             let slice = target.resume_row(cap, end)?;
-            stages = slice.stages;
-            a.pending = slice.result.is_pending();
-            cancelled = a.job.tx.is_closed() || self.stopping.load(Relaxed);
+            (slice.stages, slice.result)
+        };
+        self.complete(
+            a,
+            execution,
+            row,
+            Service {
+                start,
+                before,
+                prefill,
+                is_image,
+                stages,
+                cap,
+                joint: None,
+            },
+        )?;
+        Ok(stages)
+    }
+
+    fn complete(
+        &mut self,
+        mut a: Active<'v>,
+        mut execution: Execution<'a, 'd>,
+        row: Poll<Option<Row>>,
+        service: Service<'_>,
+    ) -> Result<()> {
+        let Service {
+            start,
+            before,
+            prefill,
+            is_image,
+            stages,
+            cap,
+            joint,
+        } = service;
+        let handle = a.handle;
+        let lane = &mut self.lanes[handle.slot_id.0 as usize];
+        let cancelled = a.job.tx.is_closed() || self.stopping.load(Relaxed);
+        let mut finished = false;
+        a.pending &= row.is_pending();
+        if let Poll::Ready(row) = row {
             if !cancelled {
-                if let Poll::Ready(row) = slice.result {
-                    if prefill {
-                        self.scheduler.advance_after_prefill(handle, 1);
-                    }
-                    if let Some(row) = row {
-                        finished = a.sample(&mut execution, row, self.trace)?;
-                        if !finished {
-                            self.scheduler.advance_after_decode(handle);
-                        }
+                if prefill {
+                    self.scheduler.advance_after_prefill(handle, 1);
+                }
+                if let Some(row) = row {
+                    finished = a.sample(&mut execution, row, self.trace)?;
+                    if !finished {
+                        self.scheduler.advance_after_decode(handle);
                     }
                 }
             }
@@ -318,7 +405,7 @@ impl Owner<'_, '_, '_, '_> {
                 "{}",
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
                 "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
-                "image":is_image,
+                "image":is_image,"joint":joint,
                 "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;
@@ -337,7 +424,7 @@ impl Owner<'_, '_, '_, '_> {
                 self.scheduler.yield_prefill_turn(handle);
             }
         }
-        Ok(stages)
+        Ok(())
     }
 }
 
@@ -350,19 +437,7 @@ pub(super) fn run(
     trace: &mut Option<File>,
     schedule: &mut Option<File>,
 ) -> Result<()> {
-    let budget = targets[0]
-        .admission()
-        .context("missing Inkling reservation")?
-        .plan
-        .fixed_kv_budget()?;
     let slots = targets.len();
-    let mut scheduler = InflightBatchedScheduler::new_with_kv_budget_and_floor(
-        jobs.max_capacity() as u32,
-        slots as u32,
-        budget,
-        budget / slots as u64,
-    );
-    scheduler.set_prefill_chunk_tokens(1);
     let mut owners = targets
         .into_iter()
         .map(|target| {
@@ -373,22 +448,14 @@ pub(super) fn run(
             Ok((target, recovery))
         })
         .collect::<Result<Vec<_>>>()?;
-    let lanes = owners
-        .iter_mut()
-        .map(|(target, recovery)| Lane {
-            idle: Some((target, recovery)),
-            active: None,
-        })
-        .collect();
-    let mut owner = Owner {
-        scheduler,
-        lanes,
+    let mut owner = Owner::new(
+        &mut owners,
+        jobs.max_capacity(),
         vocab,
         stopping,
         trace,
         schedule,
-        round: 0,
-    };
+    )?;
     let mut next_decode = 0;
     let mut owed_prefill = false;
     loop {
@@ -439,19 +506,7 @@ pub(super) fn run(
             } else {
                 (0, end)
             };
-            decoders.sort_unstable_by_key(|h| (h.slot_id.0 as usize + slots - next_decode) % slots);
-            let width = decoders.len();
-            for h in decoders {
-                if Instant::now() >= until {
-                    break;
-                }
-                // Do not spend a peer's entire time quantum on several
-                // expensive visits of the first lane. One stage per peer
-                // when contended; let a sole lane use all available work.
-                let cap = if width == 1 { left - reserve } else { 1 };
-                left -= owner.service(h, false, cap, until)?;
-                next_decode = (h.slot_id.0 as usize + 1) % slots;
-            }
+            left -= owner.decode(&mut decoders, &mut next_decode, left - reserve, until)?;
         }
         owed_prefill = false;
         if let Some(first) = prefill {
