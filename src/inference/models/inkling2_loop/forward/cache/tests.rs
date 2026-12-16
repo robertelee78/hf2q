@@ -354,6 +354,31 @@ fn authenticated_cohort() -> Result<()> {
     Rc::get_mut(&mut t.bank).unwrap().layers[19]
         .dense
         .insert("attn_q.weight".into(), weight);
+    // A nonfinite FFN writer is detected only after the same submission
+    // has already overwritten this visit's KV and raw history rings.
+    let swap_tap = |t: &mut Target<'_>, value| -> Result<bf16> {
+        let taps = Rc::get_mut(&mut t.bank).unwrap().layers[19]
+            .dense
+            .get_mut("ffn_sconv.weight")
+            .unwrap();
+        Ok(std::mem::replace(
+            &mut taps.as_logical_mut_slice::<bf16>()?[0],
+            value,
+        ))
+    };
+    let tap = swap_tap(&mut t, bf16::NAN)?;
+    let writer_failure = format!(
+        "{:#}",
+        t.token(2).err().context("accepted nonfinite FFN writer")?
+    );
+    swap_tap(&mut t, tap)?;
+    assert!(
+        writer_failure.contains("visit 43")
+            && writer_failure.contains("nonfinite Inkling output[0]"),
+        "{writer_failure}"
+    );
+    assert_eq!(t.position(), 8192);
+    assert_eq!(fingerprint(&t)?, original);
     t.trim(8191)?;
     assert_eq!(before[2], fingerprint(&t)?);
     t.token(7)?;
@@ -364,7 +389,7 @@ fn authenticated_cohort() -> Result<()> {
     writeln!(
         out,
         "{}",
-        json!({"stage":"recovered_submission","failure":failure,"next":t.position(),"scaled_values":changed,"after_sha256":hex::encode(retained.digest()),"observed":observe(&t)?})
+        json!({"stage":"recovered_submission","failure":failure,"writer_failure":writer_failure,"next":t.position(),"scaled_values":changed,"after_sha256":hex::encode(retained.digest()),"observed":observe(&t)?})
     )?;
     let previous_commits = commits();
     drop(t);

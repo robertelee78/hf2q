@@ -197,6 +197,23 @@ impl Slot {
         } else {
             None
         };
+        if ffn {
+            // Both writers must read the old rings. Commit only after the
+            // writer barriers; the diagnostic cache above may have swapped
+            // histories, so bind the original order here. This is still
+            // provisional: serial and joint callers roll back the whole row
+            // on any error, including a failed output check after this wait.
+            batch.dispatch_commit(
+                &mut e,
+                r,
+                d,
+                &self.cache(),
+                &self.row.key,
+                &self.row.value,
+                self.row.raw.each_ref(),
+                &[1],
+            )?;
+        }
         e.commit_and_wait()?;
         if trace.enabled() {
             let conv = writer
@@ -207,25 +224,5 @@ impl Slot {
             trace.record(site, conv);
         }
         floats(&result)
-    }
-
-    pub(super) fn commit(&mut self, o: &mut Ops<'_>, batch: state::Batch) -> Result<()> {
-        #[cfg(test)]
-        if self.shape.width == TINY.width {
-            return self.tiny_commit();
-        }
-        let mut e = o.device.command_encoder()?;
-        batch.dispatch_commit(
-            &mut e,
-            &mut o.registry.borrow_mut(),
-            o.device,
-            &self.cache(),
-            &self.row.key,
-            &self.row.value,
-            self.row.raw.each_ref(),
-            &[1],
-        )?;
-        e.commit_and_wait()?;
-        Ok(())
     }
 }
