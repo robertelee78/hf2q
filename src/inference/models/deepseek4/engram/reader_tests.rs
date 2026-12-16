@@ -113,13 +113,17 @@ fn install_hook(reader: &mut EngramReader) -> Arc<ReadHook> {
 }
 
 fn wait_at_boundary(hook: &ReadHook, readers: usize) {
-    let mut state = lock(&hook.state);
-    while state.entered < readers {
-        state = hook
-            .changed
-            .wait(state)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
+    let (state, _) = hook
+        .changed
+        .wait_timeout_while(lock(&hook.state), std::time::Duration::from_secs(10), |s| {
+            s.entered < readers
+        })
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(
+        state.entered >= readers,
+        "only {} readers entered",
+        state.entered
+    );
 }
 
 #[test]
@@ -340,14 +344,15 @@ fn flash1017_cancelled_bulk_partitions_do_not_leak_into_small_gathers() {
     let hook = install_hook(&mut reader);
     let bulk = [4, 2, 0, 1, 3, 4, 1];
     let budget = reader.staging_allocation();
-    for tokens in [7, 2047, 2048, 8192] {
+    for tokens in [2, 7, 2047, 2048, 8192] {
         {
             let mut state = lock(&hook.state);
             state.gate = true;
             state.entered = 0;
         }
         let cancelled = reader.prefetch_flash1017(&bulk, tokens).unwrap();
-        wait_at_boundary(&hook, 1);
+        // All five distinct rows must reach I/O even if every read stalls.
+        wait_at_boundary(&hook, 5);
         drop(cancelled);
         assert!(reader.prepared_rows(&bulk).is_none());
         lock(&hook.state).gate = false;

@@ -36,7 +36,7 @@ pub struct EngramReaderConfig {
 }
 
 impl EngramReaderConfig {
-    // Wide prefill and parked decode each use the full partition budget.
+    // Prompt gathers and parked decode share the same partition budget.
     pub(crate) const FLASH1017_WORKERS: usize = 16;
 }
 
@@ -390,7 +390,7 @@ impl EngramReader {
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
-        self.prefetch_groups::<1, false>(rows, 0)
+        self.prefetch_partitions::<false>(rows, 0)
     }
 
     pub(in crate::inference::models::deepseek4) fn prefetch_flash1017(
@@ -398,12 +398,11 @@ impl EngramReader {
         rows: &[u64],
         tokens: usize,
     ) -> Result<EngramPrefetch<'_>> {
-        match tokens {
-            1 => self.prefetch_decode(rows),
-            // On large prompts, serializing four partitions per thread
-            // leaves the GPU waiting for the next chunk's random reads.
-            2048.. => self.prefetch(rows),
-            _ => self.prefetch_groups::<4, false>(rows, 0),
+        if tokens == 1 {
+            self.prefetch_decode(rows)
+        } else {
+            // Tool-result suffixes also wait for all partitions before use.
+            self.prefetch(rows)
         }
     }
 
@@ -413,7 +412,7 @@ impl EngramReader {
         &mut self,
         rows: &[u64],
     ) -> Result<EngramPrefetch<'_>> {
-        self.prefetch_groups::<1, true>(rows, 0)
+        self.prefetch_partitions::<true>(rows, 0)
     }
 
     /// Extend this round's settled seed, never a previous block or request.
@@ -428,10 +427,10 @@ impl EngramReader {
                 .is_some(),
             "Engram verification seed mismatch"
         );
-        Ok(self.prefetch_groups::<1, true>(rows, seed)?)
+        Ok(self.prefetch_partitions::<true>(rows, seed)?)
     }
 
-    fn prefetch_groups<const GROUP: usize, const PARKED: bool>(
+    fn prefetch_partitions<const PARKED: bool>(
         &mut self,
         rows: &[u64],
         seed: usize,
@@ -513,13 +512,13 @@ impl EngramReader {
             .completed_reads
             .store(0, Ordering::Release);
         self.pending = true;
-        for (worker_index, group) in self.workers.chunks(GROUP).enumerate() {
-            if lock(&group[0]).row_count == 0 {
+        for (worker_index, worker) in self.workers.iter().enumerate() {
+            if lock(worker).row_count == 0 {
                 break;
             }
             if PARKED {
                 if let Err(err) = self.lanes[worker_index].start(
-                    &group[0],
+                    worker,
                     &self.file,
                     self.decoder,
                     self.source_range.clone(),
@@ -530,19 +529,14 @@ impl EngramReader {
                 }
                 continue;
             }
-            let partitions = std::array::from_fn::<_, GROUP, _>(|i| group.get(i).cloned());
+            let worker = Arc::clone(worker);
             let file = Arc::clone(&self.file);
             let cancellation = Arc::clone(&self.cancellation);
             let decoder = self.decoder;
             let source_range = self.source_range.clone();
             let handle = thread::Builder::new()
                 .stack_size(WORKER_STACK_BYTES)
-                .spawn(move || {
-                    for worker in partitions.into_iter().flatten() {
-                        read_partition(worker, &file, decoder, source_range.clone(), &cancellation)?;
-                    }
-                    Ok(())
-                });
+                .spawn(move || read_partition(worker, &file, decoder, source_range, &cancellation));
             match handle {
                 Ok(handle) => self.handles[worker_index] = Some(handle),
                 Err(error) => {
