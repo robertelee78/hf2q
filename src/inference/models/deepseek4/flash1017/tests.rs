@@ -149,10 +149,23 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
     let mut before = Sha256::new();
     model.cache().write_image(&mut before)?;
     let expected = model.forward(&[1257])?;
+    let mut expected_cache = Sha256::new();
+    model.cache().write_image(&mut expected_cache)?;
     model.cache().restore(&anchor)?;
+    let mut scratch = PromptScratch::default();
+    model.forward_vision(&[3000], &[], &mut scratch)?;
+    model.cache().restore(&anchor)?;
+    let poison = |scratch: &mut PromptScratch<'_>| -> Result<()> {
+        let arena = scratch.embedding.as_mut().context("missing decode embedding")?;
+        arena.ids.as_mut_slice::<u32>()?.fill(u32::MAX);
+        arena.gathered.as_mut_slice::<f32>()?.fill(f32::NAN);
+        arena.state.as_mut_slice::<f32>()?.fill(f32::NAN);
+        Ok(())
+    };
+    poison(&mut scratch)?;
     model.reader.fail_next_read();
     let error = model
-        .forward(&[2999])
+        .forward_vision(&[2999], &[], &mut scratch)
         .err()
         .context("accepted a failed read")?;
     assert!(matches!(
@@ -186,7 +199,11 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
     let mut recovered = Sha256::new();
     model.cache().write_image(&mut recovered)?;
     assert_eq!(before, recovered.finalize());
-    let retry = model.forward(&[1257])?;
+    poison(&mut scratch)?;
+    let retry = model.forward_vision(&[1257], &[], &mut scratch)?;
+    let mut retry_cache = Sha256::new();
+    model.cache().write_image(&mut retry_cache)?;
+    assert_eq!(expected_cache.finalize(), retry_cache.finalize());
     let logits = expected.as_logical_slice::<f32>()?;
     assert!(logits.iter().all(|x| x.is_finite()));
     assert!(logits

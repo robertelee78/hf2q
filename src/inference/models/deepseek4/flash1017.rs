@@ -548,11 +548,14 @@ impl Flash1017 {
         let mut first = None;
         let encoded = (|| {
             graph.prepare_phases(&rotary, start)?;
-            // A full text chunk overwrites every ID, gathered row and residual.
-            // The residual spans all layers, so never lend it to layer scratch.
-            // Reuse only after the prior submission settled, at identical width.
-            let state = if step == Step::Encode && images.is_empty() {
-                let arena = graph.embed_into(tokens, scratch.embedding.take())?;
+            // Plain committed tokens and text chunks overwrite every ID,
+            // gathered row and residual after the previous submission drained.
+            // Draft taps, validation status and logits never share this arena.
+            let reuse = (step == Step::Encode && images.is_empty())
+                || (overlap_decode && taps.is_none());
+            let state = if reuse {
+                let previous = scratch.embedding.take().filter(|a| a.ids.element_count() == rows);
+                let arena = graph.embed_into(tokens, previous)?;
                 let state = arena
                     .state
                     .slice_view(0, arena.state.element_count())
