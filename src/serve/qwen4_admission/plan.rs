@@ -48,7 +48,9 @@ impl Weights {
             shared_embedding_and_head: draft.shared_bytes as u64,
             native_mtp: draft.draft_bytes as u64,
             projector,
-            prepared_planes: 0, // Direct BF16 roots only. No prepared route is admitted.
+            prepared_planes: crate::inference::models::qwen4exp::forward::Source::exact_planes(
+                set, page,
+            )? as u64,
             largest_root,
         })
     }

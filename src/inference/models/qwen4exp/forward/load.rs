@@ -22,18 +22,57 @@ pub struct Source {
     pub table: ple::Descriptor,
 }
 
-pub(super) type Bank = HashMap<String, MlxBuffer>;
+use mlx_native::ops::grouped_delta::single::ExactProjection;
+
+#[derive(Default)]
+pub(super) struct Bank {
+    tensors: HashMap<String, MlxBuffer>,
+    // At most one eligible projection per bank: QKV or the untied head.
+    pub(super) exact: Option<ExactProjection>,
+}
 #[derive(Clone, Copy)]
 pub(super) struct Weights<'a>(pub &'a Bank);
 impl<'a> Weights<'a> {
     pub fn get(self, suffix: &str) -> Result<&'a MlxBuffer> {
         self.0
+            .tensors
             .get(suffix)
             .with_context(|| format!("missing Qwen4 weight {suffix}"))
     }
 }
 
 impl Source {
+    // A resident contrast keeps the original BF16 panels for wide prefill
+    // and the uncompressed control. Reserve the all-literal case plus tags
+    // even when most of the tiles are compact. The transient check vector
+    // (one word per tile, under 4 MiB) borrows unused graph scratch at load.
+    pub(crate) fn exact_planes(set: &VerifiedSet, page: usize) -> Result<usize> {
+        if std::env::var("QWEN4_EXPERIMENTAL_PANELS").as_deref() != Ok("all") {
+            return Ok(0);
+        }
+        let file = set.text();
+        let mut bytes = 0usize;
+        for name in file.tensor_names() {
+            let key = name
+                .strip_prefix("blk.")
+                .and_then(|s| s.split_once('.'))
+                .map_or(name, |(_, key)| key);
+            if !exact_key(key) {
+                continue;
+            }
+            let info = file.tensor_info(name).context(Refusal::Artifact)?;
+            if info.shape.last() != Some(&2048) {
+                continue;
+            }
+            for plane in [info.byte_len, info.byte_len / 256] {
+                let charge = plane
+                    .checked_next_multiple_of(page)
+                    .context(Refusal::Placement)?;
+                bytes = bytes.checked_add(charge).context(Refusal::Placement)?;
+            }
+        }
+        Ok(bytes)
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let set = Arc::new(VerifiedSet::open(path).context(Refusal::Artifact)?);
         Self::from_verified(set)
@@ -94,7 +133,10 @@ impl Source {
         let file = self.set.text();
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
         ensure!(page.is_power_of_two(), "invalid Qwen4 page size");
-        let mut total = 0usize;
+        let exact_bytes = Self::exact_planes(&self.set, page)?;
+        let mut total = exact_bytes;
+        let mut exact_count = 0usize;
+        let mut exact_storage = 0usize;
         let mut plans = Vec::new();
         for name in file.tensor_names() {
             if name == "per_layer_token_embd.weight" {
@@ -129,7 +171,7 @@ impl Source {
             );
             plans.push((name, layer, key));
         }
-        let mut banks: Vec<Bank> = (0..=d.block).map(|_| Bank::new()).collect();
+        let mut banks: Vec<Bank> = (0..=d.block).map(|_| Bank::default()).collect();
         let mut panel_keys = 0usize;
         let mut panel_bytes = 0usize;
         let mut registry = KernelRegistry::new();
@@ -189,8 +231,21 @@ impl Source {
                 file.load_tensor_f32(name, device)?
             };
             ensure!(value.dtype() == dtype, Refusal::Profile);
-            banks[layer].insert(key.to_owned(), value);
+            if exact_bytes != 0 && panel && exact_key(key) {
+                let packed = ExactProjection::prepare(device, &mut registry, &value)?;
+                let (kernels, _) = packer.as_ref().context(Refusal::Placement)?;
+                verify_exact(device, kernels, &value, &packed)?;
+                exact_storage += packed.storage_bytes();
+                exact_count += 1;
+                ensure!(
+                    exact_storage <= exact_bytes && banks[layer].exact.is_none(),
+                    Refusal::Placement
+                );
+                banks[layer].exact = Some(packed);
+            }
+            banks[layer].tensors.insert(key.to_owned(), value);
         }
+        eprintln!("Q4_EXACT tensors={exact_count} bytes={exact_storage} charge={exact_bytes}");
         eprintln!(
             "Q4_LOAD panels={flags} bytes={panel_bytes} tensors={panel_keys} scratch={} us={}",
             packer
@@ -208,6 +263,37 @@ impl Source {
             paired: self.set.projector().is_some(),
         })
     }
+}
+
+fn exact_key(key: &str) -> bool {
+    matches!(key, "attn_qkv.weight" | "output.weight")
+}
+
+// A register-layout check alone cannot attest that the consuming pipeline
+// interpreted the operand the same way. Exercise the actual one-row product
+// on every prepared matrix before permitting any use, including in controls.
+fn verify_exact(
+    dev: &MlxDevice,
+    kernels: &mlx_native::ops::grouped_delta::single::Kernels,
+    panel: &MlxBuffer,
+    exact: &ExactProjection,
+) -> Result<()> {
+    let n = panel.shape()[0] * 16;
+    let mut x = empty(dev, DType::BF16, &[1, 2048])?;
+    for (i, v) in x.as_logical_mut_slice::<bf16>()?.iter_mut().enumerate() {
+        *v = bf16::from_f32(((i * 131 + 19) % 1009) as f32 / 512.0 - 1.);
+    }
+    let reference = empty(dev, DType::BF16, &[1, n])?;
+    let candidate = empty(dev, DType::BF16, &[1, n])?;
+    let mut enc = dev.command_encoder()?;
+    kernels.project_ordered(&mut enc, dev, panel, &x, &reference, false, n == 8192, None)?;
+    exact.project(&mut enc, dev, &x, &candidate)?;
+    enc.commit_and_wait()?;
+    ensure!(
+        reference.as_logical_slice::<u16>()? == candidate.as_logical_slice::<u16>()?,
+        "Qwen4 packed projection startup mismatch"
+    );
+    Ok(())
 }
 
 /// Consume an already authenticated tensor in contiguous chunks, not a

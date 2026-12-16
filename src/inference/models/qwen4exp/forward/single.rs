@@ -106,13 +106,18 @@ impl Delta {
         ];
         // The two short grids have a full 2048-wide dependency chain.
         // Issue them before, not behind, the large independent projections.
-        let order = if t == 1 && measure::experiment(measure::DELTA_EARLY) {
-            [2, 3, 0, 1]
-        } else {
-            [0, 1, 2, 3]
-        };
+        let order = if t == 1 { [2, 3, 0, 1] } else { [0, 1, 2, 3] };
         for i in order {
             let (key, dst) = siblings[i];
+            if t == 1 && i == 0 && measure::experiment(measure::EXACT_QKV) {
+                if let Some(exact) = &w.0.exact {
+                    if b.layer == 0 {
+                        measure::mark("exact_qkv", 0);
+                    }
+                    exact.project(enc, dev, x, dst)?;
+                    continue;
+                }
+            }
             k.project_ordered(
                 enc,
                 dev,
@@ -652,6 +657,13 @@ impl Single {
             ],
         )?;
         enc.memory_barrier();
+        if measure::variant(measure::EXACT_HEAD) {
+            if let Some(exact) = &w.0.exact {
+                measure::mark("exact_head", b.layer);
+                exact.project(enc, b.device, &self.branch, out)?;
+                return Ok(());
+            }
+        }
         self.kernels.project_ordered(
             enc,
             b.device,

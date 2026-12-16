@@ -420,7 +420,9 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
         context: decision.context_per_slot,
         slots: decision.slots as usize,
         ple: terms.ple,
-        weights: (terms.weights.body + terms.weights.shared_embedding_and_head) as usize,
+        weights: (terms.weights.body
+            + terms.weights.shared_embedding_and_head
+            + terms.weights.prepared_planes) as usize,
         committed: slot.committed as usize,
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,
         anchor: slot.anchor as usize,
