@@ -4,9 +4,9 @@
 //! grammar trigger (it may be several pieces behind the sampler).
 
 use super::{
-    accept_grammar_token, accepted_single_tool_call_is_terminal, grammar_runtime, registry,
-    sample_cpu_logits, sampler_config, sampler_pure, validate_grammar_terminal, GrammarKind,
-    GrammarRuntime, SamplingParams, TokenLogprobRecord,
+    accept_grammar_token, accepted_tool_block, grammar_runtime, registry, sample_cpu_logits,
+    sampler_config, sampler_pure, validate_grammar_terminal, GrammarKind, GrammarRuntime,
+    SamplingParams, TokenLogprobRecord,
 };
 use crate::core::deepseek_v41_encoding::THINK_END;
 use anyhow::{ensure, Context, Result};
@@ -227,7 +227,9 @@ impl Flash1017State {
     }
 
     pub(in crate::serve::api) fn tool_complete(&self, params: &SamplingParams) -> bool {
-        accepted_single_tool_call_is_terminal(params, self.runtime.as_ref())
+        // V4.1 repeats invokes *inside* one block. Only the outer close
+        // accepts the grammar, even when several calls are allowed.
+        accepted_tool_block(params, self.runtime.as_ref())
     }
 
     pub(in crate::serve::api) fn finish(&self, params: &SamplingParams, cause: &str) -> Result<()> {

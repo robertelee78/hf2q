@@ -1783,6 +1783,20 @@ pub(crate) fn resolve_api_template_kwargs(
     (!resolved.is_empty()).then_some(resolved)
 }
 
+// Flash-1017 groups invokes inside one closed DSML block. Other families
+// retain the single-call default (notably Gemma's iter-218 loop guard).
+fn effective_parallel_tool_calls(
+    req: &ChatCompletionRequest,
+    choice: &super::schema::ToolChoiceValue,
+    registration: Option<&registry::ModelRegistration>,
+) -> bool {
+    req.parallel_tool_calls.unwrap_or_else(|| {
+        matches!(choice, super::schema::ToolChoiceValue::Auto)
+            && registration.is_some_and(|reg| reg.family == "deepseek41")
+            && req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+    })
+}
+
 /// Run every validation + rendering + tokenization step common to the
 /// streaming and non-streaming chat-completion paths. Returns the prepared
 /// context on success, or an `axum::Response` to return directly on failure.
@@ -1792,10 +1806,6 @@ pub(crate) fn resolve_api_template_kwargs(
 /// resolver response (e.g. to prove `PoolRefused` survives end-to-end
 /// without loading a real model — ADR-005 wave-1.5 Codex fix T1.1) call
 /// `prepare_chat_generation_core` directly with a closure.
-fn effective_parallel_tool_calls(requested: Option<bool>) -> bool {
-    requested.unwrap_or(false)
-}
-
 async fn prepare_chat_generation(
     state: &AppState,
     req: &ChatCompletionRequest,
@@ -2315,12 +2325,13 @@ where
     // scoped (thinking forced open, one tool, no parallel calls, no
     // logprobs) and never stacks with a client budget number; an explicit
     // client budget flows through the shared enforcer below instead.
+    let parallel_tool_calls = effective_parallel_tool_calls(req, &tool_choice, engine.registration());
     let deepseek_required_tool_eligible = deepseek_required_tool_thinking_eligible(
         engine.registration(),
         reasoning_forced_open,
         constrained_tool_choice,
         req_tools.map_or(0, |tools| tools.len()),
-        effective_parallel_tool_calls(req.parallel_tool_calls),
+        parallel_tool_calls,
         req.logprobs.unwrap_or(false),
         reasoning_controls.budget,
     );
@@ -2495,7 +2506,7 @@ where
         logit_bias,
         logprobs: req.logprobs.unwrap_or(false),
         top_logprobs: req.top_logprobs.unwrap_or(0),
-        parallel_tool_calls: effective_parallel_tool_calls(req.parallel_tool_calls),
+        parallel_tool_calls,
         grammar: effective_grammar,
         token_bytes: grammar_token_bytes,
         grammar_kind: effective_grammar_kind,
@@ -5154,27 +5165,7 @@ fn compile_tool_grammar_with_registration(
         _ => unreachable!("None gated above"),
     };
 
-    // iter-218 fix: default `parallel_tool_calls` to FALSE (matches the
-    // peer: "Multiple/parallel tool calling is supported on some models
-    // but **disabled by default**, enable it by passing
-    // `\"parallel_tool_calls\": true`".)
-    //
-    // Pre-iter-218 default `unwrap_or(true)` mis-cited "OpenAI default"
-    // but coupled to the wave-2.6 lazy grammar lifecycle bug (engine.rs
-    // ToolCallClose did NOT re-arm the trigger gate). Combined with the
-    // `gemma4-call*` shape, the unbounded grammar masked the training-
-    // signal `<turn|>` (id 106) terminator and locked the model into
-    // emitting only `<|tool_call>` blocks until max_tokens
-    // (`openwebui_tools_streaming_scenario_2` regression).
-    //
-    // Even with the iter-218 lifecycle fix (release on close), defaulting
-    // to `parallel=true` is structurally noisier: every well-trained
-    // single-tool request would otherwise compile to a `(call)+` shape
-    // that the model has no compelling reason to terminate after a single
-    // call. Matching the peer's default is principled and conservative;
-    // operators wanting parallel calls opt in explicitly via
-    // `parallel_tool_calls: true` in the request body.
-    let parallel = effective_parallel_tool_calls(req.parallel_tool_calls);
+    let parallel = effective_parallel_tool_calls(req, tool_choice, registration);
 
     // Emit per-function GBNF strings and combine into one grammar via
     // alternation. If only one function matches, no alternation is needed.
@@ -5398,11 +5389,18 @@ mod compile_tool_grammar_precondition_tests {
     }
 
     #[test]
-    fn omitted_parallel_tool_calls_matches_explicit_false() {
-        assert!(!effective_parallel_tool_calls(None));
-        assert!(!effective_parallel_tool_calls(Some(false)));
-        assert!(effective_parallel_tool_calls(Some(true)));
-        assert!(!SamplingParams::default().parallel_tool_calls);
+    fn forced_tool_choices_stay_single_by_default_on_flash() {
+        let mut req = req_with("loaded-alias", Some(one_scalar_tool("read")));
+        let reg = Some(&registry::DEEPSEEK41);
+        for choice in [
+            ToolChoiceValue::Required,
+            ToolChoiceValue::Function("read".into()),
+        ] {
+            req.parallel_tool_calls = None;
+            assert!(!effective_parallel_tool_calls(&req, &choice, reg));
+            req.parallel_tool_calls = Some(true);
+            assert!(effective_parallel_tool_calls(&req, &choice, reg));
+        }
     }
 
     /// Required + no tools → hard 400 (was silent Ok(None) before W-θ).
