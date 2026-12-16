@@ -15,7 +15,27 @@ fn region(rows: usize, width: usize, position: usize, undo: bool) -> Range<usize
     }
 }
 
+// Only physical cells live at `at` and overwritten by [at, until) need
+// rollback. A global cache cannot wrap; a long decode can lap a local ring.
+fn overwritten(rows: usize, width: usize, at: usize, until: usize) -> [Range<usize>; 2] {
+    let valid = at.min(rows);
+    let first = at % rows;
+    let end = first + (until - at).min(rows);
+    [
+        first * width..end.min(valid) * width,
+        0..end.saturating_sub(rows).min(valid) * width,
+    ]
+}
+
 impl Slot {
+    pub(in super::super) fn overwritten(&self, at: usize, until: usize) -> [[Range<usize>; 2]; 6] {
+        let k = self.shape.kv * self.shape.dim;
+        let kv = overwritten(self.capacity(), k, at, until);
+        let input = overwritten(4, k, at, until);
+        let output = overwritten(4, self.shape.width, at, until);
+        [kv.clone(), kv, input.clone(), input, output.clone(), output]
+    }
+
     pub(in super::super) fn matches(&self, visit: Visit, position: usize) -> bool {
         self.owner == visit && self.cursor == position && self.pending.is_none()
     }
@@ -68,6 +88,31 @@ impl Slot {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_bands_cover_exactly_the_live_rows_overwritten_once() {
+    for rows in [4, 1024, 2048] {
+        for at in [1, rows - 1, rows, rows + 2, 2 * rows - 1] {
+            for span in [1, 2, rows - 1, rows, rows + 3, 2 * rows] {
+                let mut covered = vec![0; rows * 2];
+                for band in overwritten(rows, 2, at, at + span) {
+                    for n in &mut covered[band] {
+                        *n += 1;
+                    }
+                }
+                let mut expected = vec![0; rows * 2];
+                for step in at..at + span {
+                    let row = step % rows;
+                    if row < at {
+                        expected[2 * row..2 * row + 2].fill(1);
+                    }
+                }
+                assert_eq!(covered, expected, "rows={rows}, at={at}, span={span}");
+            }
+        }
     }
 }
 

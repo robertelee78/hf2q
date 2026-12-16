@@ -110,6 +110,13 @@ impl Active<'_> {
             });
         }
         let Some(finish_reason) = finish else {
+            // At zero budget the only legal next token after THINK is END.
+            // Preserve the last boundary the history renderer can echo.
+            if next == crate::core::inkling_encoding::THINK && job.req.budget == 0 {
+                if let Execution::Text(turn) = execution {
+                    turn.retain_cue(job.req.sampling.max_tokens)?;
+                }
+            }
             self.next = Some(next);
             return Ok(false);
         };

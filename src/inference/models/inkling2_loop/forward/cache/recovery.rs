@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::mem::size_of_val;
 
 mod archive;
+mod cue;
 mod image;
 #[cfg(test)]
 mod proof;
@@ -112,7 +113,7 @@ impl Ledger {
 }
 
 // The single committed parent and its live ledger share an ID allocation.
-// A discard-only pending turn holds just its ledger, not a second snapshot.
+// A pending cue undo and the sole anchor share one lane grant.
 // The lower of the caller's limit and G2's lane grant is binding throughout.
 pub struct Recovery {
     origin: Hash,
@@ -364,6 +365,7 @@ impl Recovery {
 struct Pending {
     ids: Vec<u32>,
     anchor: Option<Anchor>,
+    cue: Option<cue::Cue>,
 }
 
 #[must_use = "dropping the turn cancels its capture"]
@@ -432,7 +434,11 @@ impl<'a, 'd> Turn<'a, 'd> {
                 anchor = Anchor::capture(t, self.owner.payload_quota(t))?;
             }
         }
-        self.pending = Some(Pending { ids, anchor });
+        self.pending = Some(Pending {
+            ids,
+            anchor,
+            cue: None,
+        });
         Ok(())
     }
 
@@ -452,7 +458,7 @@ impl<'a, 'd> Turn<'a, 'd> {
     }
 
     fn publish(&mut self, generated: &[u32]) -> Result<Commit> {
-        let t = &*self.target;
+        let t = &mut *self.target;
         t.state.check(&t.slots, t.cursor)?;
         let mut pending = self
             .pending
@@ -467,6 +473,10 @@ impl<'a, 'd> Turn<'a, 'd> {
                 && generated[..fed].iter().copied().fold(self.expected, extend) == t.prefix_key(),
             "Inkling continuation differs from executed tokens"
         );
+        // Validate the entire executed tail before discarding any of it.
+        if let Some(cue) = pending.cue.take() {
+            cue.restore(t, self.expected, generated)?;
+        }
         let mut commit = Commit {
             cursor: t.cursor,
             anchor: 0,
@@ -480,7 +490,9 @@ impl<'a, 'd> Turn<'a, 'd> {
             if self.receipt.preserved {
                 pending.anchor = self.owner.committed.take().and_then(|l| l.anchor);
             }
-            pending.ids.extend_from_slice(&generated[..fed]);
+            pending
+                .ids
+                .extend_from_slice(&generated[..t.cursor - self.receipt.prompt]);
             let ledger = Ledger {
                 session,
                 ids: pending.ids,

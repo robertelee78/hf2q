@@ -257,6 +257,7 @@ fn wrapped(
     assert_eq!(e.row("wrapped-rewind", retry.target, &row)?, crossed);
     e.log(json!({"stage":"compact_rewind","receipt":retry.receipt()}))?;
     drop(retry);
+    cases::empty_frame(e, &mut owner, lane, &ids[..PRIME + 1])?;
     drop(owner);
     // Fresh archive and owner, a *different* physical slot containing later
     // writes. A successful restore must replace every local/conv wrap cell.

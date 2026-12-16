@@ -11,17 +11,21 @@ pub(super) struct Storage {
     pool: Rc<Pool>,
 }
 
+pub(super) fn charge(t: &Target<'_>, bytes: usize) -> Result<usize> {
+    let page = usize::try_from(t.admission().context("missing G2 grant")?.plan.page)?;
+    bytes
+        .checked_next_multiple_of(page)
+        .and_then(|n| n.checked_add(page)) // owner and header
+        .context("Inkling recovery extent overflow")
+}
+
 impl Storage {
     fn reserve(t: &Target<'_>, bytes: usize, quota: usize) -> Result<Option<Self>> {
         let pool = &t.state.pool;
         let Some(available) = pool.available.get().checked_sub(1) else {
             return Ok(None);
         };
-        let page = usize::try_from(t.admission().context("missing G2 grant")?.plan.page)?;
-        let charge = bytes
-            .checked_next_multiple_of(page)
-            .and_then(|n| n.checked_add(page)) // owner and header
-            .context("Inkling recovery extent overflow")?;
+        let charge = charge(t, bytes)?;
         if charge > quota {
             return Ok(None);
         }

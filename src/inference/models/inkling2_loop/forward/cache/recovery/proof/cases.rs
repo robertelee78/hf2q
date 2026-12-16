@@ -121,6 +121,58 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     Ok(())
 }
 
+// The cue wraps the 1024-row local ring. Every later feedback row evicts
+// live keys/values and the reply laps all four convolution rings.
+pub(super) fn empty_frame(
+    e: &mut Evidence,
+    owner: &mut Recovery,
+    t: &mut Target<'_>,
+    prompt: &[u32],
+) -> Result<()> {
+    use crate::core::inkling_encoding::{ASSISTANT, END as CLOSE, TEXT, THINK};
+    let reply = [ASSISTANT, THINK, CLOSE, ASSISTANT, TEXT, 19, CLOSE];
+    let available = t.state.pool.available.get();
+    for cancel in [true, false] {
+        let mut turn = owner.resume(t, Some("cedar"), prompt)?;
+        assert_eq!(turn.cached(), prompt.len() - 1);
+        turn.prefill(&prompt[turn.cached()..])?;
+        turn.retain(prompt)?;
+        turn.token(ASSISTANT)?;
+        let before = state(turn.target, |_| {})?;
+        let undo = turn.target.state.undo.clone();
+        let previous = turn.target.state.previous;
+        assert!(cue::Cue::capture(turn.target, prompt.len() + 12, 1)?.is_none());
+        turn.retain_cue(12)?;
+        assert!(turn.pending.as_ref().unwrap().cue.is_some());
+        for &id in &reply[1..] {
+            turn.token(id)?;
+        }
+        if cancel {
+            drop(turn);
+            assert_eq!(owner.rank(t, Some("cedar"), prompt).0, prompt.len() - 1);
+            continue;
+        }
+        let commit = turn.finish(&reply)?;
+        assert_eq!((commit.cursor, commit.anchor), (prompt.len() + 1, PRIME));
+        assert_eq!(state(t, |_| {})?, before);
+        assert_eq!(t.state.previous, previous);
+        assert_eq!(t.state.undo, undo);
+        assert_eq!(t.state.pool.available.get(), available);
+        let mut echoed = prompt.to_vec();
+        echoed.extend([ASSISTANT, TEXT, 19, CLOSE, EOS]);
+        let next = owner.resume(t, Some("cedar"), &echoed)?;
+        assert_eq!(
+            (next.receipt().source, next.cached()),
+            (Source::Live, commit.cursor)
+        );
+        e.log(
+            json!({"stage":"empty_frame_wrap","commit":commit,"receipt":next.receipt(),
+            "cue_state":hex::encode(before),"feedback":reply,"echo":&echoed[prompt.len()..]}),
+        )?;
+    }
+    Ok(())
+}
+
 fn render(tok: &InklingTokenizer, messages: Value) -> Result<Vec<u32>> {
     let request = json!({"messages":messages,"reasoning_effort":"high"});
     Ok(tok

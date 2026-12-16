@@ -423,6 +423,23 @@ def read_main(api, **options):
           json.loads(call['function']['arguments']) == {'path': 'src/main.rs'}, auto)
 
 
+def omitted_history(api):
+    session = uuid.uuid4().hex
+    messages = []
+    previous = cached = 0
+    for i in range(4):
+        messages.append(user('What is 2 + 2? Answer with only the digit.' if not i
+                             else 'Repeat the same digit and nothing else.'))
+        answer, finish, usage, _ = api.ask(messages, stream=i % 2 == 0, session=session,
+                                          reasoning_effort='none', temperature=0, max_tokens=20)
+        hit = usage['prompt_tokens_details']['cached_tokens']
+        check(finish == 'stop' and answer['content'].strip() == '4'
+              and not answer.get('reasoning_content'), answer)
+        check((hit == 0 if i == 0 else cached < hit and previous <= hit < usage['prompt_tokens']), usage)
+        previous, cached = usage['prompt_tokens'], hit
+        messages.append(answer)
+
+
 def constrained_auto(api):
     # The text-only grammars would reject the native call envelope. Both
     # implicit and explicit automatic choice must still see the declaration.
@@ -583,6 +600,7 @@ def main():
                 api.attempt('controls', lambda: controls(api, runtime))
                 api.attempt('coding', lambda: coding(api))
                 api.attempt('constrained_auto', lambda: constrained_auto(api))
+                api.attempt('omitted_history', lambda: omitted_history(api))
         if args.trace:
             api.verify_trace(args.trace)
     except Exception as error:
