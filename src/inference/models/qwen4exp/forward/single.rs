@@ -292,7 +292,7 @@ impl Experts {
                 output: &self.writer,
             },
             measure::variant(measure::SIBLINGS),
-            [true, measure::variant(measure::SPLIT_AHEAD), true],
+            [true, false, true],
             gd::single::FeedTiles {
                 siblings: measure::experiment(measure::TILE_SIBLINGS)
                     .then(|| depth(measure::variant(measure::DEEP_SIBLINGS))),

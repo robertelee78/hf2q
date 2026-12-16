@@ -112,7 +112,6 @@ pub(super) const WIDE_STAGE: u64 = 1 << 41;
 pub(super) const OUT_AHEAD: u32 = 1 << 25;
 pub(super) const QUERY_AHEAD: u32 = 1 << 26;
 pub(super) const DEEP_SIBLINGS: u32 = 1 << 28;
-pub(super) const SPLIT_AHEAD: u32 = 1 << 29;
 pub(super) const CARRY: u32 = 1 << 30;
 pub(super) const PREFILL_ROUTE: u32 = 1 << 31;
 pub(super) fn variant(bit: u32) -> bool {
