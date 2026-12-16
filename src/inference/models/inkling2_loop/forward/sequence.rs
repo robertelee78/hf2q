@@ -90,6 +90,65 @@ fn project(
     Ok(())
 }
 
+impl Row {
+    // The local, non-messaged path broadcasts one input. Global and
+    // messaged visits each have three independent normalized streams.
+    fn projections(
+        &mut self,
+        mut f: impl FnMut(&'static str, usize, &mut MlxBuffer) -> Result<()>,
+    ) -> Result<()> {
+        f("attn_q.weight", 0, &mut self.q)?;
+        f("attn_rel.weight", 0, &mut self.rel)?;
+        f("attn_k.weight", 1, &mut self.raw[0])?;
+        f("attn_v.weight", 2, &mut self.raw[1])?;
+        if let Some([dk, dv]) = &mut self.dynamic {
+            f("attn_k_sconv.weight_proj", 1, dk)?;
+            f("attn_v_sconv.weight_proj", 2, dv)?;
+        }
+        f("attn_sink.weight", 0, &mut self.sink)?;
+        f("attn_gate.weight", 0, &mut self.gate)
+    }
+
+    fn project_inputs(&mut self, o: &mut Ops<'_>, w: &Weights, inputs: &[Vec<f32>]) -> Result<()> {
+        use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
+        #[cfg(test)]
+        if w.width() == TINY.width {
+            return self.projections(|name, i, dst| {
+                project(o, w, name, inputs.get(i).unwrap_or(&inputs[0]), dst)
+            });
+        }
+        // Each dot retains its ordered reduction. Only the submission and
+        // input buffers are shared; the destinations are disjoint row planes.
+        let pack = |i: usize| upload(o.device, DType::F32, &[1, w.width()], &inputs[i]);
+        let q = pack(0)?;
+        let k = (inputs.len() == 3).then(|| pack(1)).transpose()?;
+        let v = (inputs.len() == 3).then(|| pack(2)).transpose()?;
+        let streams = [&q, k.as_ref().unwrap_or(&q), v.as_ref().unwrap_or(&q)];
+        let mut cmd = o.device.command_encoder()?;
+        let mut registry = o.registry.borrow_mut();
+        self.projections(|name, i, dst| {
+            let flat = dst.with_shape(vec![1, dst.element_count()])?;
+            dispatch_deepseek41_projection(
+                &mut cmd,
+                &mut registry,
+                o.device,
+                streams[i],
+                w.get(name)?,
+                &flat,
+            )?;
+            Ok(())
+        })?;
+        cmd.commit_and_wait()?;
+        self.projections(|name, _, dst| {
+            let values = dst.as_logical_mut_slice::<f32>()?;
+            for v in values.iter_mut() {
+                *v = bf(*v);
+            }
+            finite(name, values)
+        })
+    }
+}
+
 impl Slot {
     pub(super) fn new(d: &MlxDevice, width: usize, owner: Visit, capacity: usize) -> Result<Self> {
         let global = owner.global;
@@ -219,20 +278,7 @@ impl Slot {
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
         let batch = self.validate(w, inputs, live)?;
-        let q = &inputs[0];
-        let k = inputs.get(1).unwrap_or(q);
-        let v = inputs.get(2).unwrap_or(q);
-        let row = &mut self.row;
-        project(o, w, "attn_q.weight", q, &mut row.q)?;
-        project(o, w, "attn_rel.weight", q, &mut row.rel)?;
-        project(o, w, "attn_k.weight", k, &mut row.raw[0])?;
-        project(o, w, "attn_v.weight", v, &mut row.raw[1])?;
-        if let Some([dk, dv]) = &mut row.dynamic {
-            project(o, w, "attn_k_sconv.weight_proj", k, dk)?;
-            project(o, w, "attn_v_sconv.weight_proj", v, dv)?;
-        }
-        project(o, w, "attn_sink.weight", q, &mut row.sink)?;
-        project(o, w, "attn_gate.weight", q, &mut row.gate)?;
+        self.row.project_inputs(o, w, inputs)?;
         self.gate(o, w, batch, trace)?;
         let row = &mut self.row;
         project(

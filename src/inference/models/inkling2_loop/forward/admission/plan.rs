@@ -274,13 +274,14 @@ impl Plan {
             // middle layer coexists with the original two query matrices.
             staging: sum(&[bank.page_cache, bank.staging, p(4 * W * 2)?])?,
             prepared: times(12, p(4 * W * 4)?)?,
-            // Projection upload, device and host padded logits, and a
+            // Up to three simultaneous stream uploads (or one wider output
+            // projection input), device and host padded logits, and a
             // previous returned row while obtaining the next one.
             scratch: times(
                 count,
                 sum(&[
                     lane.attention_scratch,
-                    p(4 * 24 * 128)?,
+                    times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),
                     times(3, p(4 * PADDED)?)?,
                 ])?,
             )?,
