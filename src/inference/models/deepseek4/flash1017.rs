@@ -69,6 +69,7 @@ pub(crate) struct PromptScratch<'a> {
     primed_seed: bool,
     rows: usize,
     embedding: Option<EmbeddingArena>,
+    compact_ids: Option<MlxBuffer>,
     compact_state: Option<MlxBuffer>,
     pool: MlxBufferPool,
 }
@@ -76,6 +77,7 @@ pub(crate) struct PromptScratch<'a> {
 #[cfg(test)]
 thread_local! {
     static DISABLE_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_DIRECT_GATHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LEAD_SUBMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -375,6 +377,7 @@ impl Flash1017 {
         )?;
         if scratch.rows != tokens.len() || step != Step::Encode || !images.is_empty() {
             scratch.embedding = None;
+            scratch.compact_ids = None;
             scratch.compact_state = None;
         }
         let capture = step == Step::Replay && remaining == 0 && images.is_empty();
@@ -582,7 +585,19 @@ impl Flash1017 {
             // Draft taps, validation status and logits never share this arena.
             let reuse = (step == Step::Encode && images.is_empty())
                 || (overlap_decode && taps.is_none());
-            let state = if reuse {
+            // The wide text encoder consumes four identical BF16 streams.
+            // Keep the F32 path for image fusion, steering, tracing and decode.
+            let direct = overlap_first
+                && matches!(step, Step::Encode | Step::Replay)
+                && rows >= 2048
+                && device.name() == "Apple M5 Ultra"
+                && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
+                    == mlx_native::GgmlType::BF16;
+            #[cfg(test)]
+            let direct = direct && !DISABLE_DIRECT_GATHER.get();
+            let state = if direct {
+                graph.embed_compact(tokens, scratch)?
+            } else if reuse {
                 let previous = scratch.embedding.take().filter(|a| a.ids.element_count() == rows);
                 let arena = graph.embed_into(tokens, previous)?;
                 let state = arena
@@ -681,6 +696,57 @@ impl<'a> Encode<'a, '_> {
         Ok(self.embed_into(tokens, None)?.state)
     }
 
+    fn embed_compact(
+        &mut self,
+        tokens: &[u32],
+        scratch: &mut PromptScratch<'_>,
+    ) -> Result<MlxBuffer> {
+        use mlx_native::ops::embedding_dense::{embedding_gather_bf16_hc4, EmbeddingDenseParams};
+        let table = self.weights.raw_matrix_ref("token_embd.weight")?;
+        let hidden = self.shape.hidden_dim();
+        let vocab = self.cfg.vocab_size as usize;
+        ensure!(
+            table.shape == [vocab, hidden],
+            "V4.1 token embedding shape drift"
+        );
+        let ids = match &mut scratch.compact_ids {
+            Some(ids) => ids,
+            slot => slot.insert(alloc(
+                self.device,
+                DType::U32,
+                vec![self.rows],
+                "token IDs",
+            )?),
+        };
+        ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
+        let state = match scratch.compact_state.take() {
+            Some(state) => state,
+            None => alloc(
+                self.device,
+                DType::BF16,
+                vec![self.rows, 4, hidden],
+                "BF16 HC embeddings",
+            )?,
+        };
+        self.session
+            .barrier_between(&[table.buffer, ids], &[&state]);
+        embedding_gather_bf16_hc4(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            table.buffer,
+            ids,
+            &state,
+            &EmbeddingDenseParams {
+                vocab_size: vocab,
+                embed_dim: hidden,
+                n_tokens: self.rows,
+            },
+        )
+        .context("encode Flash-1214 BF16 HC embedding gather")?;
+        Ok(state)
+    }
+
     fn embed_into(
         &mut self,
         tokens: &[u32],
@@ -771,7 +837,7 @@ impl<'a> Encode<'a, '_> {
             && served_main
             && self.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                 == mlx_native::GgmlType::BF16;
-        if compact {
+        if compact && state.dtype() != DType::BF16 {
             // The prior Encode drained before this same-width chunk. Overwrite
             // its entire residual before any layer can consume it.
             state = match scratch.compact_state.take() {

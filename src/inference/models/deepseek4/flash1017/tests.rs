@@ -300,6 +300,43 @@ fn served_prompt_drains_layer_zero_on_read_error() -> Result<()> {
         assert_eq!(actual, expected);
         assert_eq!(LEAD_SUBMITTED.get(), 2);
     }
+    // Compare the materialized F32 path and direct BF16 gather through two
+    // equal-width Encodes and Replay. Reused scratch starts fully poisoned.
+    if model.ctx.device().name() == "Apple M5 Ultra" {
+        let mut compare = |direct: bool| -> Result<_> {
+            model.cache().restore(&anchor)?;
+            DISABLE_DIRECT_GATHER.set(!direct);
+            let ids: Vec<u32> = (1257..7401).collect();
+            let mut scratch = PromptScratch::default();
+            let mut digest = Sha256::new();
+            for (i, chunk) in ids.chunks_exact(2048).enumerate() {
+                let rest = &ids[(i + 1) * 2048..];
+                scratch.scheduled_rows = chunk.len();
+                scratch.next = &rest[..rest.len().min(2048)];
+                let out = model.prompt_chunk(chunk, &[], rest.len(), None, &mut scratch)?;
+                assert_eq!(scratch.compact_ids.is_some(), direct);
+                model.cache().write_image(&mut digest)?;
+                if rest.is_empty() {
+                    let out = out.context("missing Replay logits")?;
+                    let values = out.as_logical_slice::<f32>()?;
+                    assert!(values.iter().all(|v| v.is_finite()));
+                    digest.update(bytemuck::cast_slice(values));
+                } else {
+                    assert!(scratch.primed && out.is_none());
+                    if let Some(ids) = &mut scratch.compact_ids {
+                        ids.as_mut_slice::<u32>()?.fill(u32::MAX);
+                    }
+                    let state = scratch
+                        .compact_state
+                        .as_mut()
+                        .context("missing compact state")?;
+                    state.as_mut_slice::<u16>()?.fill(0x7fc0);
+                }
+            }
+            Ok(digest.finalize())
+        };
+        assert_eq!(compare(false)?, compare(true)?);
+    }
     Ok(())
 }
 
