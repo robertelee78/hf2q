@@ -1866,6 +1866,15 @@ state; never re-run a narrower reduction after rejection. A cancelled
 slot rewinds to its own pre-step anchor without discarding another slot's
 accepted prefix. No output is released until the step settles.
 
+With explicit DSpark enabled, two through four configured slots use the
+joint worker. Each decoder reserves at most its own row share (one pending
+token plus at most five guesses). Confidence and observed matches belong to
+the request; never calibrate a client's policy using a shared step's elapsed
+time. A disconnected or failed sampler rewinds its own block. A GPU or
+settlement error retires the worker. One-slot operation keeps the serial
+prefetch and adaptive backoff path. Qualification of the shipping default
+remains separate from explicit selection.
+
 Acceptance:
 
 - Cooperative prefill and mixed steps capture the DSpark seed states as the single-slot routes do.

@@ -22284,12 +22284,11 @@ fn worker_run(
         "hf2q-engine worker thread started"
     );
 
-    // A single-slot DSpark request owns an entire speculative transaction.
-    // Keep the selected scheduler's admission and stats but use the common
-    // run-to-completion worker below, not the joint target-only stepper.
+    // Only the one-slot DSpark path uses serial anchor prefetch. Multi-slot
+    // speculation must preserve independent cache and sampler ownership.
     let dspark = matches!(&loaded, LoadedModel::Deepseek41(d) if d.draft.is_some());
     if let EngineMode::SlotAware { max_slots } = mode {
-        if !dspark {
+        if !dspark || max_slots > 1 {
             worker_run_slot_aware(
                 loaded,
                 rx,

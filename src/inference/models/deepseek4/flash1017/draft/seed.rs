@@ -49,11 +49,17 @@ impl Seed {
         &self.taps
     }
 
+    #[cfg(test)]
+    pub(in super::super) fn reject_projection(&mut self) -> Result<()> {
+        self.taps.verify_private(true, true)
+    }
+
     pub(in super::super) fn encode(
         &mut self,
         draft: &Draft,
         slot: usize,
         target: &mut Encode<'_, '_>,
+        project: bool,
     ) -> Result<()> {
         let end = target.start + target.rows;
         ensure!(
@@ -64,7 +70,9 @@ impl Seed {
             "foreign DSpark seed"
         );
         let Some((rings, rotary)) = &self.capture else {
-            self.taps.projected = draft.project_verified(target, &self.taps)?;
+            if project {
+                self.taps.projected = draft.project_verified(target, &self.taps)?;
+            }
             return Ok(());
         };
         // As in serial capture, keep the exact final window. Project each

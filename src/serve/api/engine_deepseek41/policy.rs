@@ -77,6 +77,15 @@ impl Policy {
         }
         rates.iter().position(|&r| r >= 0.98 * best).unwrap_or(0)
     }
+    pub(super) fn observe(&mut self, depth: usize, accepted: usize, consumed: usize) {
+        // Only reached proposals are observations. The mismatch is included;
+        // neither a bonus draw nor the rejected suffix trains calibration.
+        for (i, &index) in self.selected[..depth.min(consumed)].iter().enumerate() {
+            let b = &mut self.bins[index];
+            b.seen = b.seen * 0.97 + 1.;
+            b.hits = b.hits * 0.97 + if i < accepted { 1. } else { 0. };
+        }
+    }
     pub(super) fn record(
         &mut self,
         plain: &PlainCost,
@@ -85,13 +94,7 @@ impl Policy {
         consumed: usize,
         time: Duration,
     ) {
-        // Only reached proposals are observations. The mismatch is included;
-        // neither a bonus draw nor the rejected suffix trains calibration.
-        for (i, &index) in self.selected[..depth.min(consumed)].iter().enumerate() {
-            let b = &mut self.bins[index];
-            b.seen = b.seen * 0.97 + 1.;
-            b.hits = b.hits * 0.97 + if i < accepted { 1. } else { 0. };
-        }
+        self.observe(depth, accepted, consumed);
         let gain = plain.ms * consumed as f32;
         let wall = time.as_secs_f32() * 1000.;
         if self.wall == 0. {

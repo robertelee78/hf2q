@@ -1,12 +1,14 @@
 //! Flash-1017 inflight worker. One scheduler handle owns one complete E5
 //! history. Only the GPU submission is shared; sampling and replies are not.
 use super::*;
-use crate::inference::models::deepseek4::flash1017::ImageSpan;
+#[path = "deepseek41/step.rs"]
+mod step;
+use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
 use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending};
 use crate::serve::api::{
-    engine_deepseek41::{Decode, Deepseek41LoadedModel},
+    engine_deepseek41::{Block, Decode, Deepseek41LoadedModel, JointSpec},
     registry::ModelRegistration,
     sse::GenerationEvent,
 };
@@ -22,6 +24,7 @@ struct Slot {
     images: Vec<ImageSpan>,
     decode: Decode,
     token: Option<u32>,
+    spec: JointSpec,
 }
 
 fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
@@ -33,6 +36,8 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 
 struct Worker {
     cohort: Cohort,
+    draft: Option<Draft>,
+    adaptive: bool,
     vision: Option<VisionEncoder>,
     slots: Vec<Option<Slot>>,
     tokenizer: tokenizers::Tokenizer,
@@ -159,6 +164,7 @@ impl Worker {
             pending,
             images,
             decode,
+            spec: JointSpec::default(),
             token: None,
         });
         Ok(())
@@ -177,13 +183,38 @@ impl Worker {
             .map(|idx| (idx, &prompt[..rows / count], &[] as &[ImageSpan], Some(0)))
             .collect();
         supervised_gpu_call(&self.supervisor, "deepseek41_joint_warmup", || {
-            self.cohort.forward_vision(&lanes)
+            if let Some(draft) = &self.draft {
+                self.cohort
+                    .verify(&lanes, draft, |_, _| unreachable!("prompt warmup"))
+            } else {
+                self.cohort.forward_vision(&lanes)
+            }
         })?;
         if rows / count < self.context {
-            let decode: Vec<_> = (0..count).map(|idx| (idx, &prompt[..1])).collect();
-            supervised_gpu_call(&self.supervisor, "deepseek41_joint_warmup_decode", || {
-                self.cohort.forward(&decode)
-            })?;
+            supervised_gpu_call(
+                &self.supervisor,
+                "deepseek41_joint_warmup_decode",
+                || -> Result<()> {
+                    if let Some(draft) = &self.draft {
+                        let width = self
+                            .cohort
+                            .lane_rows()
+                            .min(self.context - rows / count)
+                            .min(6);
+                        if width >= draft.block_size() {
+                            self.cohort.predict(draft, count - 1, eos)?;
+                        }
+                        let decode: Vec<_> = (0..count)
+                            .map(|idx| (idx, &prompt[..width], &[] as &[ImageSpan], None))
+                            .collect();
+                        self.cohort.verify(&decode, draft, |_, _| Some(1))?;
+                    } else {
+                        let decode: Vec<_> = (0..count).map(|idx| (idx, &prompt[..1])).collect();
+                        self.cohort.forward(&decode)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         for idx in 0..count {
             self.cohort.reset(idx)?;
@@ -266,79 +297,17 @@ impl Worker {
     }
 
     fn tick(&mut self) -> std::result::Result<(), SlotAwareGpuFatal> {
-        let mut sizes = [0usize; 4];
-        let (indices, count, logits) = {
-            let mut lanes: [(usize, &[u32], &[ImageSpan], Option<usize>); 4] =
-                [(0, &[], &[], None); 4];
-            let mut indices = [0; 4];
-            let mut count = 0;
-            let mut prompts = 0;
-            let mut rows = self.cohort.max_rows();
-            for slot in self.slots.iter().flatten() {
-                if slot.token.is_some() {
-                    rows -= 1;
-                } else {
-                    prompts += 1;
-                }
-            }
-            let group = self.cohort.encode_group(
-                self.slots
-                    .iter()
-                    .flatten()
-                    .map(|s| s.token.is_none().then_some(&s.pending)),
-            );
-            let operation = match (prompts, self.slots.iter().flatten().count()) {
-                (0, _) => "joint_decode",
-                (p, n) if p == n => "cooperative_prefill",
-                _ => "mixed",
-            };
-            for (idx, slot) in self.slots.iter().enumerate() {
-                let Some(slot) = slot else { continue };
-                let input = match &slot.token {
-                    Some(id) => std::slice::from_ref(id),
-                    None => {
-                        // Reserve a decode row for every active generator and
-                        // divide the remainder across prompts. Never cross the
-                        // exact boundary at which E5 needs a recovery snapshot.
-                        let chunk = &slot.prompt[slot.pending.next(rows / prompts, group)];
-                        rows -= chunk.len();
-                        prompts -= 1;
-                        chunk
-                    }
-                };
-                sizes[idx] = input.len();
-                indices[count] = idx;
-                let remaining = slot
-                    .token
-                    .is_none()
-                    .then(|| slot.pending.remaining_after(input.len()));
-                lanes[count] = (idx, input, &slot.images, remaining);
-                count += 1;
-            }
-            let _trace = crate::serve::phase_trace::enabled().then(|| {
-                self.scheduler.trace_transaction(
-                    "deepseek41",
-                    operation,
-                    &self
-                        .slots
-                        .iter()
-                        .flatten()
-                        .map(|s| s.handle)
-                        .collect::<Vec<_>>(),
-                )
-            });
-            let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
-                self.cohort.forward_vision(&lanes[..count])
-            })
-            .map_err(|error| SlotAwareGpuFatal {
-                error,
-                kind: SlotAwareFatalKind::Gpu,
-                owned: Vec::new(),
-            })?;
-            tracing::debug!(operation, lanes = count, rows = ?sizes, "Flash-1017 transaction");
-            (indices, count, logits)
-        };
-        for (&idx, logits) in indices[..count].iter().zip(logits) {
+        let step::Step {
+            sizes,
+            indices,
+            logits,
+            mut staged,
+        } = self.submit_step().map_err(|error| SlotAwareGpuFatal {
+            error,
+            kind: SlotAwareFatalKind::Gpu,
+            owned: Vec::new(),
+        })?;
+        for (idx, logits) in indices.into_iter().zip(logits) {
             let lane = &mut self.slots[idx];
             let slot = lane.as_mut().unwrap();
             // A disconnect can race the last submitted prompt row. Let prune
@@ -364,24 +333,39 @@ impl Worker {
                 tracing::info!(slot = idx, source = ?slot.pending.source, cached_tokens = slot.pending.cached_tokens,
                     prompt_tokens = slot.prompt.len(), "DeepSeek-V4.1 prefill complete");
             }
-            let logits = logits
-                .context("missing Flash-1017 completion logits")
-                .map_err(SlotAwareGpuFatal::invariant)?;
-            let sample = slot.decode.sample(
-                &slot.params,
-                events(&slot.reply),
-                &self.tokenizer,
-                &self.eos,
-                self.vocab,
-                logits,
-                slot.pending.cached_tokens,
-            );
+            let sample = if let Some(staged) = staged[idx].take() {
+                staged.and_then(|(consumed, next)| {
+                    slot.decode.publish(events(&slot.reply))?;
+                    // All except the final draw matched a nonterminal guess.
+                    // The common path below handles the final draw or release.
+                    for _ in 1..consumed {
+                        self.scheduler.advance_after_decode(slot.handle);
+                    }
+                    Ok(next)
+                })
+            } else {
+                let logits = logits
+                    .context("missing Flash-1017 completion logits")
+                    .map_err(SlotAwareGpuFatal::invariant)?;
+                slot.decode.sample(
+                    &slot.params,
+                    events(&slot.reply),
+                    &self.tokenizer,
+                    &self.eos,
+                    self.vocab,
+                    logits,
+                    slot.pending.cached_tokens,
+                )
+            };
             if let Ok(Some(token)) = sample {
                 slot.token = Some(token);
                 self.scheduler.advance_after_decode(slot.handle);
                 continue;
             }
             let slot = lane.take().unwrap();
+            if self.draft.is_some() {
+                slot.spec.report(idx, &slot.decode);
+            }
             let result = sample.and_then(|_| {
                 if let Some(trace) = &slot.params.omp_trace {
                     trace.complete(&slot.prompt, self.cohort.committed_tokens(idx)?, slot.pending.cached_tokens)?;
@@ -457,6 +441,7 @@ pub(super) fn run(
     supervisor: EngineSupervisor,
 ) {
     let count = model.session.slot_count();
+    let adaptive = model.adaptive_draft();
     let cohort = match Cohort::new(model.session) {
         Ok(cohort) => cohort,
         Err(error) => {
@@ -467,6 +452,8 @@ pub(super) fn run(
     };
     let mut worker = Worker {
         vision: model.vision,
+        draft: model.draft,
+        adaptive,
         cohort,
         scheduler,
         registration,

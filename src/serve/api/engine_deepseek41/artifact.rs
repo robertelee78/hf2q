@@ -116,7 +116,10 @@ impl Prepared {
             return Ok(());
         };
         plan.include_dspark(self.cache_bytes, draft.bytes, self.cfg.hidden_size)?;
-        ensure!(plan.envelope.slots == 1, "DSpark requires --max-slots 1");
+        ensure!(
+            plan.envelope.slots == 1 || self.execution == Execution::Served,
+            "joint DSpark requires HF2Q_DEEPSEEK41_EXECUTION=served"
+        );
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 //! Experimental DeepSeek-V4.1-Flash-1017 serving.
-//! Explicit execution profile, optional generation-bound vision and single-slot DSpark.
+//! Explicit execution profile, optional generation-bound vision and slot-local DSpark.
 
 mod artifact;
 mod generate;
@@ -9,7 +9,7 @@ mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
-pub(super) use generate::{generate_once, generate_stream, Decode};
+pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec};
 pub(in crate::serve) use vision_admission::validate_vision_request;
 
 use std::path::{Path, PathBuf};
@@ -72,6 +72,10 @@ pub(crate) fn preflight(
 }
 
 impl Deepseek41LoadedModel {
+    pub(super) fn adaptive_draft(&self) -> bool {
+        self.plain_cost.is_some()
+    }
+
     pub(crate) fn load_with_context(
         opts: &LoadOptions,
         effective_context: Option<u32>,
