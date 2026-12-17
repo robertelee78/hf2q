@@ -3,6 +3,7 @@
 
 mod output;
 mod spec;
+pub(in crate::serve::api) use spec::joint::{Block, JointSpec};
 
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;

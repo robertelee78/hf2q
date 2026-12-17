@@ -196,6 +196,7 @@ fn trained_joint_dspark_verify() -> Result<()> {
         ],
         [decoder(3, 1), prompt(384, 0), decoder(6, 6), decoder(2, 1)],
         [decoder(2, 2), decoder(5, 2), decoder(1, 1), decoder(6, 4)],
+        [decoder(1, 1); 4],
     ]);
     let mut expected = vec![[[0u8; 32]; 4]; schedule.len()];
     for slot in 0..4 {
@@ -240,13 +241,18 @@ fn trained_joint_dspark_verify() -> Result<()> {
             });
             let mut seen = [false; 4];
             let mut draws = [const { None }; 4];
+            // Force the private projection fault on a nonzero slot with a
+            // rejected suffix. Only the surviving rows may be recomputed.
+            joint::REJECT_PROJECTION.set((index == 1 && order[0] == 3).then_some(2));
             let outputs = model.verify_cohort(&requests, &draft, |slot, logits| {
                 assert!(!seen[slot] && lanes[slot].1.is_none());
                 seen[slot] = true;
                 assert_eq!(logits.shape()[0], lanes[slot].0);
                 draws[slot] = Some(logits);
                 lanes[slot].2
-            })?;
+            });
+            joint::REJECT_PROJECTION.set(None);
+            let outputs = outputs?;
             for (slot, out) in order.into_iter().zip(&outputs) {
                 assert_eq!(seen[slot], lanes[slot].1.is_none());
                 assert_eq!(model.cache_at(slot)?.position(), positions[slot]);

@@ -435,7 +435,7 @@ impl Draft {
         slot: usize,
         first: u32,
     ) -> Result<DraftBlock> {
-        self.proposal(model, slot, first, HeadOutput::Owned, |block| block)
+        self.proposal(model, slot, first, HeadOutput::Owned, false, |block| block)
     }
 
     /// The serving policy reads IDs and confidence only. Discard the full
@@ -446,9 +446,26 @@ impl Draft {
         model: &mut Flash1017,
         first: u32,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
-        self.proposal(model, 0, first, HeadOutput::ProposalScratch, |block| {
+        self.proposal(model, 0, first, HeadOutput::ProposalScratch, true, |block| {
             (block.ids, block.confidence)
         })
+    }
+
+    /// A joint verify gathers all seeds together, after all proposals finish.
+    pub(crate) fn predict_at(
+        &self,
+        model: &mut Flash1017,
+        slot: usize,
+        first: u32,
+    ) -> Result<(MlxBuffer, MlxBuffer)> {
+        self.proposal(
+            model,
+            slot,
+            first,
+            HeadOutput::ProposalScratch,
+            false,
+            |block| (block.ids, block.confidence),
+        )
     }
 
     fn proposal<T>(
@@ -457,11 +474,12 @@ impl Draft {
         slot: usize,
         first: u32,
         output: HeadOutput,
+        prefetch: bool,
         finish: impl FnOnce(DraftBlock) -> T,
     ) -> Result<T> {
         self.check_target(model)?;
         ensure!(
-            slot == 0 || !matches!(output, HeadOutput::ProposalScratch),
+            slot == 0 || !prefetch,
             "Engram seed prefetch requires slot zero"
         );
         let cache = model.cache_at(slot)?;
@@ -489,7 +507,7 @@ impl Draft {
             self.shape,
             position,
             cfg.block_size,
-            matches!(output, HeadOutput::ProposalScratch).then_some(first),
+            prefetch.then_some(first),
             |graph| {
                 graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary), output)
             },

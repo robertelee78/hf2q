@@ -1,9 +1,10 @@
-//! DSpark target-draw matching, one native slot. The drafter never draws
+//! DSpark target-draw matching, serial and joint slots. The drafter never draws
 //! from the target sampler. A mismatch *is* the next canonical target token;
 //! neither the discarded tail nor the selector can advance its RNG/grammar.
 use super::*;
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017};
 
+pub(super) mod joint;
 #[cfg(test)]
 mod law;
 
@@ -129,6 +130,37 @@ fn copies_use_the_newest_complete_match_in_the_retained_prefix() {
     assert_eq!(copy_proposals(&[], 1), None);
 }
 
+// A prediction always runs the full drafter, even when fewer guesses fit
+// the target's remaining completion or per-lane row budget.
+fn proposal_depth(k: usize, remaining: usize, available: usize, lane_rows: usize) -> Result<usize> {
+    ensure!(
+        remaining > 0 && available > 0 && lane_rows > 0,
+        "DSpark decode exceeded its token budget"
+    );
+    Ok(if available >= k {
+        k.min(remaining - 1).min(available - 1).min(lane_rows - 1)
+    } else {
+        0
+    })
+}
+
+#[test]
+fn verification_never_borrows_another_slots_row_or_draws_past_the_budget() {
+    for (remaining, available, rows, want) in [
+        (50, 50, 1, 0),
+        (50, 50, 3, 2),
+        (3, 50, 6, 2),
+        (1, 50, 6, 0),
+        (50, 4, 6, 0),
+        (50, 5, 6, 4),
+        (50, 6, 512, 5),
+    ] {
+        assert_eq!(proposal_depth(5, remaining, available, rows).unwrap(), want);
+    }
+    assert!(proposal_depth(5, 0, 100, 6).is_err());
+    assert!(proposal_depth(5, 1, 0, 6).is_err());
+}
+
 pub(super) fn run(
     loaded: &mut Deepseek41LoadedModel,
     decode: &mut Decode,
@@ -152,16 +184,8 @@ pub(super) fn run(
         check_client(events)?;
         let remaining = decode.max_tokens - decode.generated.len();
         let available = model.cache().plan().context() - model.cache().position();
-        ensure!(
-            remaining > 0 && available > 0,
-            "DSpark decode exceeded its token budget"
-        );
+        let mut depth = proposal_depth(k, remaining, available, inputs.len())?;
         let start_round = Instant::now();
-        let mut depth = if available >= k {
-            k.min(remaining - 1).min(available - 1)
-        } else {
-            0
-        };
         inputs[0] = token;
         let propose = depth > 0 && (!adaptive || policy.draft());
         let copy = if propose && lookup && depth == 5 {

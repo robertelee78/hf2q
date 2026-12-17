@@ -9,6 +9,7 @@ mod verify;
 thread_local! {
     pub(super) static POISON_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWAP_SEEDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static REJECT_PROJECTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -174,6 +175,12 @@ impl Flash1017 {
             draft.check_target(self)?;
         }
         let mut seeds = draft.map(|_| [const { None }; MAX_SLOTS]);
+        let project = round.is_some()
+            && self.served.is_some()
+            && self.glp.is_none()
+            && super::super::submission::retained_reference_pipeline_enabled();
+        #[cfg(test)]
+        let project = project && !trace::capturing();
         for (index, (slot, tokens, images, intent)) in requests.enumerate() {
             ensure!(
                 slot <= self.extra_slots.len()
@@ -451,7 +458,7 @@ impl Flash1017 {
                 if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
                     let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
                     lane.append.storage();
-                    seed.encode(draft, lane.slot, &mut graph)?;
+                    seed.encode(draft, lane.slot, &mut graph, project)?;
                 }
                 *state = Some(graph.logits(
                     state.as_ref().expect("last layer"),
@@ -471,6 +478,13 @@ impl Flash1017 {
             lane.append.commit();
         }
         if let Some(round) = round {
+            #[cfg(test)]
+            if let Some(slot) = REJECT_PROJECTION.get() {
+                seeds.as_mut().unwrap()[slot]
+                    .as_mut()
+                    .unwrap()
+                    .reject_projection()?;
+            }
             round.settle(
                 self,
                 draft.expect("verification draft"),

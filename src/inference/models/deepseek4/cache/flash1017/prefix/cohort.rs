@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::inference::models::deepseek4::flash1017::ImageSpan;
+use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
 
 use anyhow::{ensure, Context, Result};
 
@@ -113,6 +113,39 @@ impl Cohort {
 
     pub(crate) fn max_rows(&self) -> usize {
         self.max_rows
+    }
+
+    pub(crate) fn lane_rows(&self) -> usize {
+        self.max_rows / self.slots.len()
+    }
+
+    pub(crate) fn predict(
+        &mut self,
+        draft: &Draft,
+        slot: usize,
+        first: u32,
+    ) -> Result<(MlxBuffer, MlxBuffer)> {
+        draft.predict_at(&mut self.model, slot, first)
+    }
+
+    pub(crate) fn verify(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
+        draft: &Draft,
+        draw: impl FnMut(usize, MlxBuffer) -> Option<usize>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        let result = self.model.verify_cohort(lanes, draft, draw);
+        if result.is_err() {
+            // The worker retires on any joint submission error. Also revoke
+            // every participant so a late capture fault cannot expose tentative
+            // tokens via an otherwise valid slot before teardown.
+            for &(slot, ..) in lanes {
+                if let Ok(cache) = self.model.cache_at(slot) {
+                    cache.poisoned = true;
+                }
+            }
+        }
+        result
     }
 
     /// Rank usable E5 anchors, not arbitrary common prefixes. On a cold miss

@@ -4,8 +4,8 @@
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
 # Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
-# HF2Q_DEEPSEEK41_SPECULATION=dspark with MAX_SLOTS=1 activates only the
-# selected generation's drafter. DSPARK alone requests header inspection.
+# HF2Q_DEEPSEEK41_SPECULATION=dspark activates the selected generation's
+# drafter. Multiple slots require served execution. DSPARK alone inspects.
 # HF2Q_DEEPSEEK41_EXECUTION=served selects CED, F16 attention, Head8 and
 # adaptive verification (when DSpark is enabled). diagnostic keeps full forward.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
@@ -190,7 +190,7 @@ if [[ $CHECK_ONLY == 1 ]]; then
     exit 0
 fi
 [[ -z ${DSPARK:-} || ${HF2Q_DEEPSEEK41_SPECULATION-off} == dspark ]] ||
-    fail 3 'DSPARK alone is inspection-only; set HF2Q_DEEPSEEK41_SPECULATION=dspark and MAX_SLOTS=1 to serve'
+    fail 3 'DSPARK alone is inspection-only; set HF2Q_DEEPSEEK41_SPECULATION=dspark to serve'
 
 # The serving factory checks actual Metal headroom before mapping weights.
 if [[ -n ${LOG_FILTER:-} ]]; then
