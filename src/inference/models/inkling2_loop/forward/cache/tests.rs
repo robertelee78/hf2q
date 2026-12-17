@@ -451,7 +451,16 @@ fn prompt_tiles() -> Result<()> {
     let mut t = Target::load(&worker, &path, 16384)?;
     let mut file = File::create_new(root()?.join("prompt-tiles.jsonl"))?;
     let deadline = || Instant::now() + Duration::from_secs(120);
-    for (start, n) in [(0, 5), (1021, 6), (1024, 5), (2046, 6), (8192, 7), (0, 127)] {
+    for (start, n) in [
+        (0, 5),
+        (1021, 6),
+        (1024, 5),
+        (2046, 6),
+        (8192, 7),
+        (0, 127),
+        (896, 129),
+        (0, 133),
+    ] {
         let ids: Vec<_> = (0..n).map(|i| [1, 7, 2, 11, 3][i % 5]).collect();
         seed(&mut t, start)?;
         let expected = t.prefill(&ids)?;

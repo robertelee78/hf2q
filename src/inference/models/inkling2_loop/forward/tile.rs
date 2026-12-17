@@ -13,7 +13,8 @@ pub(super) struct Tile {
 }
 
 impl Target<'_> {
-    pub(crate) const PREFILL_ROWS: usize = 96;
+    // Largest full tile supported by both grouped expert projections.
+    pub(crate) const PREFILL_ROWS: usize = 128;
 
     // A global native split owns 1024 keys. Keep every row on exactly
     // its one-row reduction tree, including the first split at key 1025.
