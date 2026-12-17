@@ -503,12 +503,18 @@ impl<'a> Target<'a> {
 }
 
 fn finish_head(mut projected: Vec<f32>, valid: usize) -> Result<Vec<f32>> {
+    use rayon::prelude::*;
     ensure!(projected.len() >= valid, "truncated target head");
     projected.truncate(valid);
-    for x in &mut projected {
-        ensure!(x.is_finite(), "nonfinite target projection");
-        *x = (*x / 30.).tanh() * 30.;
-    }
+    projected
+        .par_chunks_mut(16 * 1024)
+        .try_for_each(|chunk| -> Result<()> {
+            for x in chunk {
+                ensure!(x.is_finite(), "nonfinite target projection");
+                *x = (*x / 30.).tanh() * 30.;
+            }
+            Ok(())
+        })?;
     Ok(projected)
 }
 
