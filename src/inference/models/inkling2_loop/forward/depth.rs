@@ -127,6 +127,46 @@ fn mix_tile<'a, const N: usize>(
     Ok(out)
 }
 
+fn blend(state: &mut [f32], gains: &[f32], x: &[f32], message: &[f32]) {
+    for k in 0..state.len() {
+        state[k] = (1. - state[k].tanh()) * x[k] + gains[k].tanh() * message[k];
+    }
+}
+
+// Finish learned RMS on the same worker that blended the rows. Each
+// worker keeps the ordered F32 reduction, rounding only after gamma.
+#[inline(never)]
+fn blend_tile(
+    state: &mut [f32],
+    gains: &[f32],
+    x: &[f32],
+    message: &[f32],
+    gamma: &[bf16],
+) -> Vec<f32> {
+    let width = gamma.len();
+    let mut out = vec![0.; state.len()];
+    state
+        .par_chunks_mut(2 * width)
+        .zip(out.par_chunks_mut(2 * width))
+        .enumerate()
+        .for_each(|(part, (src, dst))| {
+            let first = part * 2 * width;
+            let range = first..first + src.len();
+            blend(
+                src,
+                &gains[range.clone()],
+                &x[range.clone()],
+                &message[range],
+            );
+            for (row, out) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+                for ((v, x), g) in out.iter_mut().zip(normalized_values(row)).zip(gamma) {
+                    *v = bf(x * g.to_f32());
+                }
+            }
+        });
+    out
+}
+
 // Each stream is a contiguous set of independent token rows. Preserve
 // the single-row RMS tree and ordered dot for every token; only the grid
 // and command boundaries change. Prompt Q/K/V share a wait. A single
@@ -154,27 +194,7 @@ fn normalized<const N: usize>(
     let mut values: [Vec<f32>; N] = std::array::from_fn(|_| Vec::new());
     if let Some(bank) = messages {
         let apply = |j: usize, state: &mut [f32], gains: &[f32]| {
-            let x = xs[j];
-            let message = &bank[start + j];
-            // Keep small tails and single-row decode off the worker pool.
-            let combine = |(part, dst): (usize, &mut [f32])| {
-                let start = part * 2 * width;
-                let range = start..start + dst.len();
-                let x = &x[range.clone()];
-                let message = &message[range.clone()];
-                let gains = &gains[range];
-                for k in 0..dst.len() {
-                    dst[k] = (1. - dst[k].tanh()) * x[k] + gains[k].tanh() * message[k];
-                }
-            };
-            if rows >= 16 {
-                state
-                    .par_chunks_mut(2 * width)
-                    .enumerate()
-                    .for_each(combine);
-            } else {
-                combine((0, state));
-            }
+            blend(state, gains, xs[j], &bank[start + j]);
             norm(state)
         };
         let mut work = Vec::with_capacity(if rows == 1 { 0 } else { N });
@@ -248,8 +268,25 @@ fn normalized<const N: usize>(
         }
         if let Some(mut cmd) = cmd {
             cmd.commit_and_wait()?;
+            // Keep short tails and single-row decode off the worker pool.
+            let parallel = rows >= 16;
             for (j, (_, _, mut state, gains)) in work.into_iter().enumerate() {
-                values[j] = apply(j, state.as_logical_mut_slice()?, gains.as_logical_slice()?);
+                let state = state.as_logical_mut_slice()?;
+                let gains = gains.as_logical_slice()?;
+                values[j] = if parallel {
+                    blend_tile(
+                        state,
+                        gains,
+                        xs[j],
+                        &bank[start + j],
+                        w.get(gamma[j])?.as_logical_slice()?,
+                    )
+                } else {
+                    apply(j, state, gains)
+                };
+            }
+            if parallel {
+                return Ok(values);
             }
         }
     } else {
