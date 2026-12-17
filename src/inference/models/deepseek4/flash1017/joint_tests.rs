@@ -7,6 +7,8 @@ use super::*;
 use crate::core::split_artifact::resolve_split_bundle;
 use std::{fs, mem, path::{Path, PathBuf}};
 
+mod encode;
+
 const ROWS: usize = 14;
 const VOCAB: usize = 64;
 

@@ -730,11 +730,18 @@ fn drain_prefix(prefix: Option<mlx_native::CommandEncoder>) -> Result<()> {
 }
 
 impl<'a> Encode<'a, '_> {
-    fn submit_layer_prefix(&mut self) -> Result<mlx_native::CommandEncoder> {
+    fn submit_layer_prefix(&mut self) -> Result<Option<mlx_native::CommandEncoder>> {
         let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
         let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
         prefix.commit();
-        Ok(prefix)
+        // GPU reuse is queue-ordered. The hostile-fill test writes on the
+        // CPU, so it must not recycle a root still owned by this prefix.
+        #[cfg(test)]
+        if super::forward_support::POISON_SCRATCH.get() {
+            drain_prefix(Some(prefix))?;
+            return Ok(None);
+        }
+        Ok(Some(prefix))
     }
 
     fn embed(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
@@ -940,9 +947,9 @@ impl<'a> Encode<'a, '_> {
             #[cfg(test)]
             LEAD_SUBMITTED.set(LEAD_SUBMITTED.get() + 1);
             if lead {
-                *prefix = Some(command);
+                *prefix = command;
             } else {
-                *first = Some(command);
+                *first = command;
             }
         }
         let mut start_layer = usize::from(early);
@@ -967,7 +974,7 @@ impl<'a> Encode<'a, '_> {
         let mut cropped = None;
         for layer in start_layer..self.cfg.layer_plans.len() {
             if pending.as_ref().is_some_and(|(later, _)| *later == layer) {
-                *prefix = Some(self.submit_layer_prefix()?);
+                *prefix = self.submit_layer_prefix()?;
                 selected = pending.take().unwrap().1.wait()?;
             }
             if matches!(step, Step::Encode | Step::Replay)
@@ -1002,7 +1009,7 @@ impl<'a> Encode<'a, '_> {
                 fuse,
             )?;
             if overlap && layer + 1 == prefix_layers {
-                *prefix = Some(self.submit_layer_prefix()?);
+                *prefix = self.submit_layer_prefix()?;
             }
         }
         #[cfg(test)]
@@ -1047,6 +1054,63 @@ impl<'a> Encode<'a, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn attention_residual(
+        &mut self,
+        layer: usize,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        input: &MlxBuffer,
+        selected: &[half::bf16],
+        width: usize,
+        flash: bool,
+        taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
+        fuse: bool,
+        reuse: Option<MlxBuffer>,
+    ) -> Result<MlxBuffer> {
+        let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
+        let state = injected.as_ref().unwrap_or(input);
+        if let Some(taps) = taps {
+            taps.record(self, layer, state)?;
+        }
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_in"), state)?;
+        let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
+            self.hc_pre(layer, "attn", state, prev, next)
+        })?;
+        let buffers = storage.layer(layer, self.start + self.rows)?;
+        // Joint Encode supplies a persistent residual because its attention
+        // scratch is recycled before the grouped FFN. Do not offer that
+        // buffer to a fused kernel on the ordinary standalone path.
+        let mid = if fuse {
+            Some(self.hc_output(state)?)
+        } else {
+            reuse
+        };
+        let mut expansion = mid.as_ref().filter(|_| fuse).map(|stream| hc::Expansion {
+            residual: state,
+            post: &post,
+            comb: &comb,
+            stream,
+        });
+        let y = self
+            .attention(layer, &x, pass, &buffers, flash, &mut expansion)
+            .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+        // Only a packed producer takes the offer. Dense projections still
+        // run the standalone HC kernel, even on the same device.
+        if let Some(out) = mid.as_ref().filter(|_| !fuse || expansion.is_some()) {
+            self.hc_post_into(state, &y, &post, &comb, out)?;
+        }
+        let state = match mid {
+            Some(stream) => stream,
+            None => self.hc_post(state, &y, &post, &comb)?,
+        };
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
+        Ok(state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn layer(
         &mut self,
         layer: usize,
@@ -1068,38 +1132,9 @@ impl<'a> Encode<'a, '_> {
         #[cfg(test)]
         let recycle = recycle && !trace::capturing();
         let _layer = recycle.then(|| LayerScratch::enter(scratch));
-        let injected = self.layer_engram(layer, &input, selected, width, text_mask)?;
-        let state = injected.as_ref().unwrap_or(&input);
-        if let Some(taps) = taps {
-            taps.record(self, layer, state)?;
-        }
-        #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.residual_in"), state)?;
-        let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
-            self.hc_pre(layer, "attn", state, prev, next)
-        })?;
-        let buffers = storage.layer(layer, self.start + self.rows)?;
-        let mid = fuse.then(|| self.hc_output(state)).transpose()?;
-        let mut expansion = mid.as_ref().map(|stream| hc::Expansion {
-            residual: state,
-            post: &post,
-            comb: &comb,
-            stream,
-        });
-        let y = self
-            .attention(layer, &x, pass, &buffers, flash, &mut expansion)
-            .with_context(|| format!("V4.1 attention at layer {layer}"))?;
-        // Only a packed producer takes the offer. Dense projections still
-        // run the standalone HC kernel, even on the same device.
-        if let Some(hc) = expansion {
-            self.hc_post_into(state, &y, &post, &comb, hc.stream)?;
-        }
-        let state = match mid {
-            Some(stream) => stream,
-            None => self.hc_post(state, &y, &post, &comb)?,
-        };
-        #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
+        let state = self.attention_residual(
+            layer, storage, pass, &input, selected, width, flash, taps, text_mask, fuse, None,
+        )?;
         let mut queued = None;
         let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
             self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, input| {

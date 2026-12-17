@@ -6,19 +6,11 @@ use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     dispatch_deepseek41_served_experts,
     served_expert_input_dtype, SharedWeights,
 };
-impl Encode<'_, '_> {
-    pub(super) fn served_experts(
-        &mut self,
-        operand: &mut linear::ProjectionInput<'_>,
-        routes: &Routes,
-        prefix: &str,
-        decode: bool,
-        expansion: &mut Option<hc::Expansion<'_>>,
-    ) -> Result<MlxBuffer> {
+impl<'a> Encode<'a, '_> {
+    pub(super) fn expert_banks(&self, prefix: &str) -> Result<[&'a MlxBuffer; 3]> {
         let hidden = self.shape.hidden_dim();
         let inter = self.shape.intermediate_dim();
-        let rows = self.rows * self.shape.top_k();
-        let bank = |op: &str, n, k| -> Result<&MlxBuffer> {
+        let bank = |op: &str, n, k| -> Result<&'a MlxBuffer> {
             let name = format!("{prefix}.ffn_{op}_exps.weight");
             let w = self.weights.raw_matrix_ref(&name)?;
             ensure!(
@@ -31,6 +23,20 @@ impl Encode<'_, '_> {
         let gate = bank("gate", inter, hidden)?;
         let up = bank("up", inter, hidden)?;
         let down = bank("down", hidden, inter)?;
+        Ok([gate, up, down])
+    }
+
+    pub(super) fn served_experts(
+        &mut self,
+        operand: &mut linear::ProjectionInput<'_>,
+        routes: &Routes,
+        prefix: &str,
+        decode: bool,
+        expansion: &mut Option<hc::Expansion<'_>>,
+    ) -> Result<MlxBuffer> {
+        let hidden = self.shape.hidden_dim();
+        let inter = self.shape.intermediate_dim();
+        let [gate, up, down] = self.expert_banks(prefix)?;
         if decode {
             let shared = |op: &str, n, k| -> Result<_> {
                 let name = format!("{prefix}.ffn_{op}_shexp.weight");
@@ -126,6 +132,18 @@ impl Encode<'_, '_> {
         // selected experts; down consumes the weighted result in place.
         let compact = served_expert_input_dtype(self.rows) == DType::BF16;
         let input = operand.view(self, compact)?;
+        self.routed_products(input, routes, [gate, up, down])
+    }
+
+    pub(super) fn routed_products(
+        &mut self,
+        input: &MlxBuffer,
+        routes: &Routes,
+        [gate, up, down]: [&MlxBuffer; 3],
+    ) -> Result<MlxBuffer> {
+        let hidden = self.shape.hidden_dim();
+        let inter = self.shape.intermediate_dim();
+        let rows = input.shape()[0] * self.shape.top_k();
         let activated = alloc(
             self.device,
             input.dtype(),

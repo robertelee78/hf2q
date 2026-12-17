@@ -6,6 +6,13 @@ use super::*;
 pub(super) const WINDOW: usize = 128;
 pub(super) const MIN_SPAN: usize = WINDOW + 256;
 
+// Only concatenate complete 512-row Encode steps. A 2048-row router
+// uses a different reduction order. Never change the Replay or Last width.
+pub(super) fn encode_group(available: usize, remaining: usize) -> Option<usize> {
+    let whole = available.min(remaining.saturating_sub(MIN_SPAN)) / 512;
+    (whole >= 2).then_some(whole.min(3) * 512)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
     All,
@@ -156,6 +163,44 @@ pub(super) fn tail_mask(mask: Option<&MlxBuffer>, rows: usize) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encode_groups_preserve_the_exact_replay_and_last_boundaries() -> Result<()> {
+        assert_eq!(encode_group(1023, 8192), None);
+        assert_eq!(encode_group(2048, 1024 + MIN_SPAN - 1), None);
+        assert_eq!(encode_group(2048, 1024 + MIN_SPAN), Some(1024));
+        assert_eq!(encode_group(2048, 1536 + MIN_SPAN - 1), Some(1024));
+        assert_eq!(encode_group(2048, 1536 + MIN_SPAN), Some(1536));
+        assert_eq!(encode_group(2048, 8192), Some(1536));
+        // Expand every offered group back to its control units. Include
+        // sub-window remainders, exact multiples and the whole Replay tail.
+        for span in 1..=4096 {
+            for offer in [512, 1023, 1024, 1535, 1536, 2048] {
+                let mut left = span;
+                let mut stale = false;
+                while left != 0 {
+                    let rows = encode_group(offer, left).unwrap_or(left.min(512));
+                    let plan = |stale, rows, remaining| {
+                        Step::resolve(true, stale, rows, Intent::Prompt { remaining }, 512)
+                    };
+                    let group = plan(stale, rows, left - rows)?;
+                    let mut width = rows;
+                    while width != 0 {
+                        let part = width.min(512);
+                        left -= part;
+                        width -= part;
+                        assert_eq!(plan(stale, part, left)?, group);
+                        stale = group == Step::Encode;
+                        if rows > 512 {
+                            assert!(stale);
+                        }
+                    }
+                }
+                assert!(!stale);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn stale_decoder_requires_the_entire_window_before_any_anchor_or_draw() -> Result<()> {
         let plan = |rows, remaining, stale| {

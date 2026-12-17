@@ -19,6 +19,7 @@ use mlx_native::ops::deepseek41_served_route::{
     dispatch_served_hc_decode_route,
 };
 mod served;
+mod sweep;
 
 pub(super) struct QueuedFfn {
     prefix: String,
@@ -174,22 +175,7 @@ impl Encode<'_, '_> {
         )
     }
 
-    /// `x` is the BF16-rounded FFN norm in F32 storage. The optional mask is
-    /// the same host-authored, read-only U8 [1, rows] input used by Engram.
-    pub(super) fn ffn(
-        &mut self,
-        layer: usize,
-        x: &MlxBuffer,
-        text_mask: Option<&MlxBuffer>,
-        expansion: &mut Option<hc::Expansion<'_>>,
-    ) -> Result<MlxBuffer> {
-        let prefix = format!("blk.{layer}");
-        let moe = Moe {
-            served: self.served.is_some(),
-            device: self.device,
-            shape: self.shape,
-            invalid: self.invalid,
-        };
+    fn route_logits(&mut self, moe: &Moe<'_>, prefix: &str, x: &MlxBuffer) -> Result<MlxBuffer> {
         // Gate.forward casts both operands to float. No FP8 input or BF16
         // output boundary belongs between the norm and sqrt-softplus.
         let name = format!("{prefix}.ffn_gate_inp.weight");
@@ -230,6 +216,54 @@ impl Encode<'_, '_> {
         } else {
             self.linear(x, &name, false, false)?
         };
+        Ok(logits)
+    }
+
+    fn shared_ffn(
+        &mut self,
+        moe: &Moe<'_>,
+        prefix: &str,
+        operand: &mut linear::ProjectionInput<'_>,
+    ) -> Result<MlxBuffer> {
+        let mut shared = |op: &str| {
+            self.linear_with_input(
+                operand,
+                &format!("{prefix}.ffn_{op}_shexp.weight"),
+                false,
+                true,
+                alloc,
+                &mut None,
+            )
+        };
+        let gate = shared("gate")?;
+        let up = shared("up")?;
+        let activated = moe.activate(self.session, self.registry, &gate, &up, None)?;
+        let shared = self.linear(
+            &activated,
+            &format!("{prefix}.ffn_down_shexp.weight"),
+            true,
+            true,
+        )?;
+        Ok(shared)
+    }
+
+    /// `x` is the BF16-rounded FFN norm in F32 storage. The optional mask is
+    /// the same host-authored, read-only U8 [1, rows] input used by Engram.
+    pub(super) fn ffn(
+        &mut self,
+        layer: usize,
+        x: &MlxBuffer,
+        text_mask: Option<&MlxBuffer>,
+        expansion: &mut Option<hc::Expansion<'_>>,
+    ) -> Result<MlxBuffer> {
+        let prefix = format!("blk.{layer}");
+        let moe = Moe {
+            served: self.served.is_some(),
+            device: self.device,
+            shape: self.shape,
+            invalid: self.invalid,
+        };
+        let logits = self.route_logits(&moe, &prefix, x)?;
         let text_bias = self
             .weights
             .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
@@ -328,25 +362,7 @@ impl Encode<'_, '_> {
         #[cfg(test)]
         trace::hold(&format!("{prefix}.expert_result"), &routed)?;
 
-        let mut shared = |op: &str| {
-            self.linear_with_input(
-                &mut operand,
-                &format!("{prefix}.ffn_{op}_shexp.weight"),
-                false,
-                true,
-                alloc,
-                &mut None,
-            )
-        };
-        let gate = shared("gate")?;
-        let up = shared("up")?;
-        let activated = moe.activate(self.session, self.registry, &gate, &up, None)?;
-        let shared = self.linear(
-            &activated,
-            &format!("{prefix}.ffn_down_shexp.weight"),
-            true,
-            true,
-        )?;
+        let shared = self.shared_ffn(&moe, &prefix, &mut operand)?;
         let sum = moe.reduce(
             self.session,
             self.registry,
@@ -461,11 +477,27 @@ impl Moe<'_> {
     ) -> Result<Routes> {
         let rows = logits.shape()[0];
         let k = self.shape.top_k();
+        let mut routes = Routes::allocate(self.device, rows, k)?;
+        self.route_into(session, registry, logits, text_bias, images, &routes)?;
+        routes.weights = routes.weights.with_shape(vec![rows * k])?;
+        Ok(routes)
+    }
+
+    fn route_into(
+        &self,
+        session: &mut GraphSession<'_>,
+        registry: &mut KernelRegistry,
+        logits: &MlxBuffer,
+        text_bias: &MlxBuffer,
+        images: Option<(&MlxBuffer, &MlxBuffer)>,
+        routes: &Routes,
+    ) -> Result<()> {
+        let rows = logits.shape()[0];
         let Routes {
             indices,
             weights,
             safe_ids,
-        } = Routes::allocate(self.device, rows, k)?;
+        } = routes;
         let mut score = |x: &MlxBuffer, bias: &MlxBuffer, ids: &MlxBuffer, w: &MlxBuffer| {
             session.barrier_between(&[x, bias], &[ids, w, self.invalid]);
             let route = if self.served {
@@ -503,28 +535,24 @@ impl Moe<'_> {
                         .with_shape(vec![run.len(), cols])
                 };
                 let bias = if run[0] == 0 { image_bias } else { text_bias };
-                score(&span(logits)?, bias, &span(&indices)?, &span(&weights)?)?;
+                score(&span(logits)?, bias, &span(indices)?, &span(weights)?)?;
                 first += run.len();
             }
         } else {
-            score(logits, text_bias, &indices, &weights)?;
+            score(logits, text_bias, indices, weights)?;
         }
-        session.barrier_between(&[&indices], &[&safe_ids, self.invalid]);
+        session.barrier_between(&[indices], &[safe_ids, self.invalid]);
         dispatch_deepseek41_moe_sanitize_indices(
             session.encoder_mut(),
             registry,
             self.device,
-            &indices,
-            &safe_ids,
+            indices,
+            safe_ids,
             self.invalid,
             self.shape,
             rows,
         )?;
-        Ok(Routes {
-            indices,
-            safe_ids,
-            weights: weights.with_shape(vec![rows * k])?,
-        })
+        Ok(())
     }
 
     fn activate(

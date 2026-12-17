@@ -61,15 +61,18 @@ impl Pending {
         self.boundary() - self.cursor - rows
     }
 
-    pub(crate) fn next(&self, budget: usize) -> Range<usize> {
-        prompt_range(self.cursor, self.boundary(), budget, self.served_lane_rows)
+    pub(crate) fn next(&self, budget: usize, group: Option<usize>) -> Range<usize> {
+        prompt_range(
+            self.cursor,
+            self.boundary(),
+            budget,
+            group.or(self.served_lane_rows),
+        )
     }
 }
 
-// CED's replay position and projection widths are numerical inputs. A
-// neighbour finishing early must not change the greedy result. Keep the
-// diagnostic graph's work-conserving split, but cap served lanes at their
-// configured share even when the other slots are idle.
+// Served projection widths and the CED recovery boundary are numerical
+// inputs. Only whole, equivalent Encode groups may replace the lane share.
 fn prompt_range(
     cursor: usize,
     boundary: usize,
@@ -189,6 +192,27 @@ impl Cohort {
             end: input.len(),
             recovery,
         })
+    }
+
+    /// Fix one common width before assigning any lanes. Sequential offers
+    /// alone let the last of three prompts take the spare quantum. Neither
+    /// decoders nor a neighbour reaching Replay should wait for wider work.
+    pub(crate) fn encode_group<'a>(
+        &self,
+        lanes: impl Iterator<Item = Option<&'a Pending>>,
+    ) -> Option<usize> {
+        let mut count = 0;
+        let mut shortest = usize::MAX;
+        for prompt in lanes {
+            let pending = prompt?;
+            if pending.key.vision.is_some() {
+                return None;
+            }
+            count += 1;
+            shortest = shortest.min(pending.boundary() - pending.cursor);
+        }
+        self.model
+            .encode_group(self.max_rows.checked_div(count)?, shortest)
     }
 
     pub(crate) fn forward(&mut self, lanes: &[(usize, &[u32])]) -> Result<Vec<MlxBuffer>> {
