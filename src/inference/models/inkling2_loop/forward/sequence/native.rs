@@ -130,11 +130,11 @@ impl Slot {
             }
             depth::Streams::Gated(gates, mut cmd) => {
                 let mut registry = o.registry.borrow_mut();
-                let streams = gates.each_ref().map(|gate| &gate.result);
+                let streams = std::array::from_fn(|i| &gates.get(i).unwrap_or(&gates[0]).result);
                 self.row
                     .project_inputs(d, &mut registry, &mut cmd, w, streams)?;
                 self.encode_attention(d, &mut registry, &mut cmd, w, batch)?;
-                (cmd, None, gates.as_slice())
+                (cmd, None, gates)
             }
         };
         let mut registry = o.registry.borrow_mut();

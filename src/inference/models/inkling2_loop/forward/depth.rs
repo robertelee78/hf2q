@@ -3,7 +3,6 @@
 //! BF16 rounding; only the learned RMS output rounds through BF16.
 use super::*;
 use crate::arch::entries::inkling2_loop::GLOBAL;
-use rayon::prelude::*;
 
 pub(super) const QKV_NORMS: [&str; 3] = [
     "q_input_norm.weight",
@@ -101,32 +100,6 @@ fn mix(query: &MlxBuffer, blocks: &[Vec<f32>], live: &[f32]) -> Result<Vec<Vec<f
     Ok(out)
 }
 
-// Split only the destination rows. Hand workers disjoint slices, not
-// Metal buffers, and never materialize a second token-major matrix.
-fn mix_tile<'a, const N: usize>(
-    queries: &[f32],
-    count: usize,
-    width: usize,
-    source: impl Fn(usize) -> Result<(&'a [Vec<f32>], &'a [f32])> + Sync,
-) -> Result<[Vec<f32>; N]> {
-    ensure!(queries.len() == N * width, "invalid depth query width");
-    let mut out = std::array::from_fn(|_| vec![0.; count * width]);
-    let mut planes = out.each_mut().map(|v| v.chunks_exact_mut(width));
-    let mut rows = (0..count).map(|i| (i, planes.each_mut().map(|p| p.next().unwrap())));
-    let apply = |(i, dst)| {
-        let (blocks, live) = source(i)?;
-        mix_into(queries, blocks, live, dst)
-    };
-    // Scheduling dominates short single-query tails. Multi-query streams
-    // do a serial K reduction per score and cross over much sooner.
-    if count * N >= 48 {
-        rows.par_bridge().try_for_each(apply)?;
-    } else {
-        rows.try_for_each(apply)?;
-    }
-    Ok(out)
-}
-
 fn blend(state: &mut [f32], gains: &[f32], x: &[f32], message: &[f32]) {
     for k in 0..state.len() {
         state[k] = (1. - state[k].tanh()) * x[k] + gains[k].tanh() * message[k];
@@ -144,24 +117,12 @@ fn normalized<const N: usize>(
     start: usize,
 ) -> Result<[Vec<f32>; N]> {
     let width = w.width();
-    let rows = xs[0].len() / width;
-    let norm = |x: &[f32]| {
-        if rows == 1 {
-            return rms(x);
-        }
-        let mut y = Vec::with_capacity(x.len());
-        for row in x.chunks_exact(width) {
-            y.extend(normalized_values(row));
-        }
-        y
-    };
     let mut values: [Vec<f32>; N] = std::array::from_fn(|_| Vec::new());
     if let Some(bank) = messages {
         let apply = |j: usize, state: &mut [f32], gains: &[f32]| {
             blend(state, gains, xs[j], &bank[start + j]);
-            norm(state)
+            rms(state)
         };
-        ensure!(rows == 1, "multirow messages require the prompt controller");
         for (j, x) in xs.iter().enumerate() {
             let i = start + j;
             let down = w.get(DOWN[i])?;
@@ -190,7 +151,7 @@ fn normalized<const N: usize>(
             values[j] = apply(j, &mut state, &gains);
         }
     } else {
-        values = xs.map(norm);
+        values = xs.map(rms);
     }
     for (stream, name) in values.iter_mut().zip(gamma) {
         let weights = w.get(name)?.as_logical_slice::<bf16>()?;
@@ -294,32 +255,90 @@ pub(super) fn prepare(
     Ok((inputs, messages))
 }
 
-// Keep each stream's device storage for the lifetime of this prompt tile.
-// All three attention streams share one fence; FFN reuses stream zero.
-#[derive(Default)]
-pub(super) struct Gates(Vec<Gate>);
+// Query-major planes keep every token of a stream contiguous for the
+// learned gates. Only the active prefix belongs to this half-visit.
+struct Mix {
+    values: MlxBuffer,
+    stats: MlxBuffer,
+    rows: usize,
+    used: usize,
+    pairs: usize,
+}
+
+impl Mix {
+    fn new(d: &MlxDevice, rows: usize, queries: usize, sources: usize) -> Result<Self> {
+        Ok(Self {
+            values: alloc(d, DType::F32, &[queries * rows, WIDTH])?,
+            stats: alloc(d, DType::F32, &[queries * rows, 2 * sources])?,
+            rows,
+            used: 0,
+            pairs: 0,
+        })
+    }
+    fn plane(&self, i: usize) -> Result<MlxBuffer> {
+        let n = self.rows * WIDTH;
+        Ok(self
+            .values
+            .slice_view((4 * i * n) as u64, n)
+            .with_shape(vec![self.rows, WIDTH])?)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        ctl: &state::ordered::gate::Controller,
+        sources: &[&MlxBuffer],
+        query: &MlxBuffer,
+    ) -> Result<()> {
+        self.used = query.element_count() / WIDTH * self.rows;
+        self.pairs = self.used * sources.len();
+        let stats = self
+            .stats
+            .slice_view(0, self.pairs * 2)
+            .with_shape(vec![self.used, 2 * sources.len()])?;
+        let dest = self
+            .values
+            .slice_view(0, self.used * WIDTH)
+            .with_shape(vec![self.used, WIDTH])?;
+        ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?;
+        Ok(())
+    }
+    fn check(&self) -> Result<()> {
+        for pair in self.stats.as_logical_slice::<f32>()?[..2 * self.pairs].chunks_exact(2) {
+            ensure!(
+                pair[0] > 0. && pair[0].is_finite() && pair[1].is_finite(),
+                "invalid prompt depth statistics"
+            );
+        }
+        sequence::finite(
+            "prompt mix",
+            &self.values.as_logical_slice::<f32>()?[..self.used * WIDTH],
+        )
+    }
+}
+
+pub(super) struct Gates {
+    depth: Mix,
+    messages: Mix,
+    paths: [Gate; 3],
+}
 
 pub(super) struct Gate {
-    x: MlxBuffer,
-    message: MlxBuffer,
     pair: MlxBuffer,
     mid: MlxBuffer,
     forget: MlxBuffer,
     gain: MlxBuffer,
     pub(super) result: MlxBuffer,
+    gated: bool,
 }
-
 impl Gate {
     pub(super) fn check(&self) -> Result<()> {
-        for buf in [
-            &self.x,
-            &self.message,
-            &self.pair,
-            &self.mid,
-            &self.forget,
-            &self.gain,
-        ] {
-            sequence::finite("prompt controller", buf.as_logical_slice()?)?;
+        if self.gated {
+            for buf in [&self.pair, &self.mid, &self.forget, &self.gain] {
+                sequence::finite("prompt controller", buf.as_logical_slice()?)?;
+            }
         }
         ensure!(
             sequence::finite_bf16(self.result.as_logical_slice()?),
@@ -329,169 +348,123 @@ impl Gate {
     }
 }
 
-impl Gates {
-    fn encode<const N: usize>(
-        &mut self,
-        o: &Ops<'_>,
-        w: &Weights,
-        ctl: &state::ordered::gate::Controller,
-        xs: [&[f32]; N],
-        gamma: [&str; N],
-        messages: &[Vec<f32>],
-        start: usize,
-    ) -> Result<mlx_native::CommandEncoder> {
-        let d = o.device;
-        let rows = xs[0].len() / WIDTH;
-        let shape = [rows, WIDTH];
-        let plane = || alloc(d, DType::F32, &shape);
-        while self.0.len() < N {
-            self.0.push(Gate {
-                x: plane()?,
-                message: plane()?,
-                pair: alloc(d, DType::F32, &[rows, 2 * WIDTH])?,
-                mid: alloc(d, DType::F32, &[rows, 64])?,
-                forget: plane()?,
-                gain: plane()?,
-                result: alloc(d, DType::BF16, &shape)?,
-            });
-        }
-        let mut e = d.command_encoder()?;
-        let mut registry = o.registry.borrow_mut();
-        for (j, gate) in self.0[..N].iter_mut().enumerate() {
-            let i = start + j;
-            gate.x.as_logical_mut_slice::<f32>()?.copy_from_slice(xs[j]);
-            gate.message
-                .as_logical_mut_slice::<f32>()?
-                .copy_from_slice(&messages[i]);
-            ctl.tile(
-                &mut e,
-                &mut registry,
-                d,
-                &gate.x,
-                &gate.message,
-                &gate.pair,
-                &gate.mid,
-                &gate.forget,
-                &gate.gain,
-                w.get(gamma[j])?,
-                w.get(DOWN[i])?,
-                w.get(FORGET_GAIN[2 * i])?,
-                w.get(FORGET_GAIN[2 * i + 1])?,
-                &gate.result,
-            )?;
-        }
-        Ok(e)
-    }
-}
-
-// Keep the producer and its buffers alive until the expert writer drains.
+// The writer drains the depth producer and its consumers together.
 pub(super) enum Ffn<'a> {
     Host(Vec<f32>),
     Gated(&'a Gate, mlx_native::CommandEncoder),
 }
-
-// The writer drains the gate producer and the projections together.
 pub(super) enum Streams<'a> {
     Host(Vec<Vec<f32>>),
-    Gated(&'a [Gate; 3], mlx_native::CommandEncoder),
+    Gated(&'a [Gate], mlx_native::CommandEncoder),
 }
 
-// Keep one token-major matrix per source stream. A local controller
-// broadcasts the same depth plane to Q, K and V, not three copies.
-pub(super) fn tile_attention<'a>(
-    o: &mut Ops<'_>,
-    gates: &'a mut Gates,
-    ctl: &state::ordered::gate::Controller,
-    w: &Weights,
-    v: Visit,
-    rows: &mut [Pending],
-    trace: &mut Trace,
-) -> Result<(Vec<f32>, Streams<'a>, Option<Vec<Vec<f32>>>)> {
-    let width = w.width();
-    let mut live = Vec::with_capacity(rows.len() * width);
-    for p in rows.iter_mut() {
-        p.enter(v)?;
-        live.extend_from_slice(&p.live);
-    }
-    let depth = if v.physical == 0 {
-        None
-    } else {
-        let queries = w.get("attn_depth_query")?.as_logical_slice::<f32>()?;
-        let source = |i: usize| Ok((rows[i].blocks.as_slice(), rows[i].live.as_slice()));
-        Some(if v.global {
-            Vec::from(mix_tile::<3>(queries, rows.len(), width, source)?)
-        } else {
-            Vec::from(mix_tile::<1>(queries, rows.len(), width, source)?)
-        })
-    };
-    let messages = if v.pass > 1 {
-        let queries = w.get("message_query")?.as_logical_slice::<f32>()?;
-        let bank = |i: usize| {
-            rows[i]
-                .bank
-                .as_deref()
-                .context("missing prompt message bank")
+impl Gates {
+    pub(super) fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
+        let gate = || -> Result<Gate> {
+            Ok(Gate {
+                pair: alloc(d, DType::F32, &[rows, 2 * WIDTH])?,
+                mid: alloc(d, DType::F32, &[rows, 64])?,
+                forget: alloc(d, DType::F32, &[rows, WIDTH])?,
+                gain: alloc(d, DType::F32, &[rows, WIDTH])?,
+                result: alloc(d, DType::BF16, &[rows, WIDTH])?,
+                gated: false,
+            })
         };
-        if trace.enabled() {
-            for i in 0..rows.len() {
-                trace.record("bank", &vecs(bank(i)?));
+        Ok(Self {
+            depth: Mix::new(d, rows, 3, 5)?,
+            messages: Mix::new(d, rows, 4, 2)?,
+            paths: [gate()?, gate()?, gate()?],
+        })
+    }
+
+    // Message four is consumed by FFN, potentially after a scheduler yield.
+    // Do not reuse its plane when overwriting the attention depth mix.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode(
+        &mut self,
+        o: &Ops<'_>,
+        ctl: &state::ordered::gate::Controller,
+        w: &Weights,
+        v: Visit,
+        blocks: &[MlxBuffer],
+        live: &MlxBuffer,
+        bank: &[MlxBuffer],
+        ffn: bool,
+    ) -> Result<(&[Gate], mlx_native::CommandEncoder)> {
+        let d = o.device;
+        let mut e = d.command_encoder()?;
+        let r = &mut *o.registry.borrow_mut();
+        let gated = v.pass > 1;
+        if !ffn && gated {
+            let [a, b] = bank else {
+                anyhow::bail!("missing prompt message bank")
+            };
+            self.messages
+                .encode(&mut e, r, d, ctl, &[a, b], w.get("message_query")?)?;
+        }
+        if !blocks.is_empty() {
+            let mut planes = [live; 5];
+            for (dst, src) in planes.iter_mut().zip(blocks) {
+                *dst = src;
+            }
+            let q = if ffn {
+                "ffn_depth_query"
+            } else {
+                "attn_depth_query"
+            };
+            self.depth
+                .encode(&mut e, r, d, ctl, &planes[..=blocks.len()], w.get(q)?)?;
+        }
+        let count = if !ffn && (gated || v.global) { 3 } else { 1 };
+        let paths = &mut self.paths[..count];
+        for (j, path) in paths.iter_mut().enumerate() {
+            let mixed;
+            let x = if blocks.is_empty() {
+                live
+            } else {
+                mixed = self.depth.plane(if !ffn && v.global { j } else { 0 })?;
+                &mixed
+            };
+            let gamma = w.get(if ffn {
+                "ffn_norm.weight"
+            } else if v.global {
+                QKV_NORMS[j]
+            } else {
+                "attn_norm.weight"
+            })?;
+            path.gated = gated;
+            if gated {
+                let i = if ffn { 3 } else { j };
+                ctl.tile(
+                    &mut e,
+                    r,
+                    d,
+                    x,
+                    &self.messages.plane(i)?,
+                    &path.pair,
+                    &path.mid,
+                    &path.forget,
+                    &path.gain,
+                    gamma,
+                    w.get(DOWN[i])?,
+                    w.get(FORGET_GAIN[2 * i])?,
+                    w.get(FORGET_GAIN[2 * i + 1])?,
+                    &path.result,
+                )?;
+            } else {
+                ctl.chain_norm(&mut e, r, d, x, gamma, &path.result)?;
             }
         }
-        Some(Vec::from(mix_tile::<4>(queries, rows.len(), width, |i| {
-            let b = bank(i)?;
-            ensure!(
-                b.len() == 2,
-                "expected the prior pass's later block and live stream"
-            );
-            Ok((&b[..1], b[1].as_slice()))
-        })?))
-    } else {
-        None
-    };
-    if v.physical % 6 == 0 {
-        for p in rows {
-            p.blocks.push(std::mem::take(&mut p.live));
-        }
+        Ok((paths, e))
     }
-    let inputs = if let Some(messages) = &messages {
-        let planes = depth.as_deref().context("missing prompt depth streams")?;
-        let xs = std::array::from_fn(|j| planes[if v.global { j } else { 0 }].as_slice());
-        let gamma = if v.global {
-            QKV_NORMS
-        } else {
-            ["attn_norm.weight"; 3]
-        };
-        let cmd = gates.encode(o, w, ctl, xs, gamma, messages, 0)?;
-        Streams::Gated(gates.0.first_chunk().unwrap(), cmd)
-    } else {
-        Streams::Host(attention_inputs(o, w, &live, depth.as_deref(), None)?)
-    };
-    Ok((live, inputs, messages))
-}
-
-pub(super) fn tile_ffn<'a>(
-    o: &mut Ops<'_>,
-    gates: &'a mut Gates,
-    ctl: &state::ordered::gate::Controller,
-    w: &Weights,
-    residual: &[f32],
-    rows: &[Pending],
-    messages: Option<&[Vec<f32>]>,
-) -> Result<Ffn<'a>> {
-    let width = w.width();
-    let query = w.get("ffn_depth_query")?.as_logical_slice::<f32>()?;
-    let [x] = mix_tile::<1>(query, rows.len(), width, |i| {
-        Ok((
-            rows[i].blocks.as_slice(),
-            &residual[i * width..(i + 1) * width],
-        ))
-    })?;
-    if let Some(messages) = messages {
-        let cmd = gates.encode(o, w, ctl, [&x], ["ffn_norm.weight"], messages, 3)?;
-        Ok(Ffn::Gated(&gates.0[0], cmd))
-    } else {
-        let [out] = normalized(o, w, [&x], ["ffn_norm.weight"], None, 3)?;
-        Ok(Ffn::Host(out))
+    pub(super) fn check(&self, v: Visit, ffn: bool) -> Result<()> {
+        if ffn || v.physical != 0 {
+            self.depth.check()?;
+        }
+        if !ffn && v.pass > 1 {
+            self.messages.check()?;
+        }
+        Ok(())
     }
 }
 
