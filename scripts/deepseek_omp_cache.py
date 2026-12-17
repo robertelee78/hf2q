@@ -100,16 +100,20 @@ class Trace:
         deadline = time.monotonic() + 5
         while True:
             for row in self.rows():
-                key = row['response_id']
-                require(key in ids and key not in results, 'unassociated or duplicate stream witness')
-                if row['event'] == 'complete':
-                    results[key] = row
-                else:
-                    check_transaction(transactions[key], row)
+                record_witness(row, results, transactions)
             if results.keys() == ids:
                 return results, transactions
             require(time.monotonic() < deadline, 'missing committed token ledger; check HF2Q_DEEPSEEK_OMP_TRACE')
             time.sleep(.005)
+
+
+def record_witness(row, results, transactions):
+    key = row['response_id']
+    require(key in transactions and key not in results, 'unassociated or duplicate stream witness')
+    if row['event'] == 'complete':
+        results[key] = row
+    else:
+        check_transaction(transactions[key], row)
 
 
 def check_transaction(events, row):
@@ -140,7 +144,7 @@ def cancellations(port):
     return int(count)
 
 
-def direct_stream(port, body, directory, trace=None):
+def direct_stream(port, body, directory, trace=None, *, timeout=TIMEOUT):
     """A cancellation must drop the *upstream* connection; no draining intermediary."""
     directory.mkdir()
     payload = encode(body)
@@ -154,7 +158,7 @@ def direct_stream(port, body, directory, trace=None):
     total = 0
     try:
         with (directory / 'response.http').open('xb') as out, socket.create_connection(('127.0.0.1', port), 10) as sock:
-            deadline = time.monotonic() + TIMEOUT
+            deadline = time.monotonic() + timeout
             record['started_ns'] = time.monotonic_ns()
             sock.sendall(wire)
             record['send_finished_ns'] = time.monotonic_ns()
