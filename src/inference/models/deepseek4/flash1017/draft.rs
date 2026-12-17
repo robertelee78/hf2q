@@ -10,6 +10,9 @@ use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use std::ops::Range;
 
+mod seed;
+pub(super) use seed::Seed;
+
 const WINDOW: usize = 128;
 const DIM: usize = 512;
 const STAGES: usize = 3;
@@ -78,6 +81,7 @@ pub(super) struct Projected {
 /// The owning slot and absolute positions are carried through chunk slicing.
 pub struct MainTaps {
     slot: Arc<Deepseek4Config>,
+    lane: usize,
     start: usize,
     values: MlxBuffer,
     mean: MlxBuffer,
@@ -113,17 +117,29 @@ impl MainTaps {
     }
 
     pub(super) fn for_suffix(model: &Flash1017, input_rows: usize, rows: usize) -> Result<Self> {
+        let start =
+            model.cache.position() + input_rows.checked_sub(rows).context("invalid tap suffix")?;
+        Self::for_slot(model.ctx.device(), &model.cfg, 0, start, rows)
+    }
+
+    fn for_slot(
+        device: &MlxDevice,
+        cfg: &Arc<Deepseek4Config>,
+        lane: usize,
+        start: usize,
+        rows: usize,
+    ) -> Result<Self> {
         ensure!(
             (1..=MAX_ENGRAM_CHUNK_TOKENS).contains(&rows),
             "invalid tap length"
         );
-        let device = model.ctx.device();
-        let width = model.shape.hidden_dim() * STAGES;
+        let width = cfg.hidden_size as usize * STAGES;
         let mut mean = alloc_host_input(device, DType::F32, vec![rows, 4], "HC mean")?;
         mean.as_mut_slice::<f32>()?.fill(0.25);
         Ok(Self {
-            slot: model.cfg.clone(),
-            start: model.cache.position() + (input_rows - rows),
+            slot: cfg.clone(),
+            lane,
+            start,
             values: alloc_persistent(device, DType::F32, vec![rows, width], "DSpark main inputs")?,
             mean,
             projected: None,
@@ -131,7 +147,10 @@ impl MainTaps {
     }
 
     fn committed_end(&self, model: &Flash1017, start: usize, rows: &Range<usize>) -> Result<usize> {
-        ensure!(Arc::ptr_eq(&self.slot, &model.cfg), "foreign DSpark taps");
+        ensure!(
+            self.lane == 0 && Arc::ptr_eq(&self.slot, &model.cfg),
+            "foreign DSpark taps"
+        );
         ensure!(
             !rows.is_empty()
                 && rows.end <= self.values.shape()[0]
@@ -255,11 +274,16 @@ impl Draft {
         self.weights.config().block_size
     }
 
-    fn bound_position(&self, model: &Flash1017) -> Result<usize> {
+    pub(super) fn check_target(&self, model: &Flash1017) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&self.slot, &model.cfg) && model.identity.has_draft(),
             "expected the bound DSpark cache"
         );
+        Ok(())
+    }
+
+    fn bound_position(&self, model: &Flash1017) -> Result<usize> {
+        self.check_target(model)?;
         Ok(model.cache.progress().draft)
     }
 
@@ -388,7 +412,16 @@ impl Draft {
     /// The anchor is not in the cache yet. Block KV is temporary; neither
     /// the draft windows nor any target state advance on this path.
     pub fn propose(&self, model: &mut Flash1017, first: u32) -> Result<DraftBlock> {
-        self.proposal(model, first, HeadOutput::Owned, |block| block)
+        self.propose_at(model, 0, first)
+    }
+
+    pub(crate) fn propose_at(
+        &self,
+        model: &mut Flash1017,
+        slot: usize,
+        first: u32,
+    ) -> Result<DraftBlock> {
+        self.proposal(model, slot, first, HeadOutput::Owned, |block| block)
     }
 
     /// The serving policy reads IDs and confidence only. Discard the full
@@ -399,7 +432,7 @@ impl Draft {
         model: &mut Flash1017,
         first: u32,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
-        self.proposal(model, first, HeadOutput::ProposalScratch, |block| {
+        self.proposal(model, 0, first, HeadOutput::ProposalScratch, |block| {
             (block.ids, block.confidence)
         })
     }
@@ -407,13 +440,16 @@ impl Draft {
     fn proposal<T>(
         &self,
         model: &mut Flash1017,
+        slot: usize,
         first: u32,
         output: HeadOutput,
         finish: impl FnOnce(DraftBlock) -> T,
     ) -> Result<T> {
-        let position = self.bound_position(model)?;
+        self.check_target(model)?;
+        let cache = model.cache_at(slot)?;
+        let position = cache.progress().draft;
         ensure!(
-            position != 0 && position == model.cache.position(),
+            position != 0 && position == cache.position(),
             "DSpark windows are not current"
         );
         let cfg = self.weights.config();
@@ -421,7 +457,7 @@ impl Draft {
             (first as usize) < cfg.vocab_size && position + cfg.block_size <= cfg.context_length,
             "DSpark seed or context out of range"
         );
-        let rings = model.cache.draft_views()?;
+        let rings = cache.draft_views()?;
         // One fixed-width proposal per cycle. Its host inputs and GPU scratch
         // stay unique until submit drains, even on a partial encode failure.
         let mut pool = model.proposal_pool.take();

@@ -1846,6 +1846,19 @@ Outcome: DSpark speeds up the four-agent workload, or is recorded as not doing s
 
 Requirement: The program MUST integrate DSpark verify into V4.1 joint decode under the D3 contract, coordinated with ADR-065's joint-verify work. ADR-065 paired-A/B verdicts and ADR-068 govern default selection: enable it automatically in each qualified winning envelope, keep the faster qualified non-speculative route elsewhere, and expose the decision and reason. Do not invent an unstable per-generation timing selector or disable unrelated target accelerations when drafting loses.
 
+[Owner amendment, 2026-12-17](https://github.com/robertelee78/hf2q/issues/630#issuecomment-7822683076):
+the shipping Flash-1214 launcher and server must use speculation by default,
+without an opt-in flag. An explicit off control remains available. The
+selected route and any request-local fallback must be observable. This is a
+release requirement, not permission to select an unqualified route or to
+relax quality, cache isolation, fairness or performance requirements.
+
+Each slot owns its draft cursor and three windows. Encode may leave them
+stale. Replay must replace the full final window, and other captures must
+continue at the slot's published position. A joint target step must validate
+all participants before publishing any cursor. Charge every provisioned
+slot's KV and rollback storage, but count shared drafter weights only once.
+
 Acceptance:
 
 - Cooperative prefill and mixed steps capture the DSpark seed states as the single-slot routes do.

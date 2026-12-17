@@ -115,36 +115,8 @@ impl Prepared {
         let Some(draft) = &self.draft else {
             return Ok(());
         };
+        plan.include_dspark(self.cache_bytes, draft.bytes, self.cfg.hidden_size)?;
         ensure!(plan.envelope.slots == 1, "DSpark requires --max-slots 1");
-        let kv = plan
-            .shared_kv
-            .as_mut()
-            .context("missing DSpark target cache plan")?;
-        let rings = self
-            .cache_bytes
-            .checked_sub(kv.resident_bytes_per_slot)
-            .context("DSpark cache smaller than target")?;
-        ensure!(
-            rings == 3 * 128 * 512 * 2,
-            "unexpected DSpark window layout"
-        );
-        kv.window_bytes += rings;
-        kv.resident_bytes_per_slot = self.cache_bytes;
-        plan.planned_kv_bytes = self.cache_bytes;
-        plan.resident_body_bytes = plan
-            .resident_body_bytes
-            .checked_add(draft.bytes)
-            .context("DSpark weight size overflow")?;
-        let rows = plan.envelope.prefill_rows.min(u64::from(self.context));
-        let taps = rows * (3 * u64::from(self.cfg.hidden_size) + 4) * 4;
-        let snapshot = kv.window_bytes + kv.compressor_state_bytes;
-        let scratch = plan
-            .prefill_scratch_bytes
-            .as_mut()
-            .context("missing DSpark target scratch plan")?;
-        *scratch = scratch
-            .checked_add(taps + snapshot + 2 * rings)
-            .context("DSpark scratch overflow")?;
         Ok(())
     }
 
