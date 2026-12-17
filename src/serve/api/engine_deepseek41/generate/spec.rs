@@ -99,6 +99,36 @@ fn cycle(
     result
 }
 
+// The pending token is not in the committed ledger yet. Match it and
+// the preceding 23 IDs, requiring all five successors to be committed.
+fn copy_proposals(history: &[u32], seed: u32) -> Option<&[u32]> {
+    let history = &history[history.len().saturating_sub(65_536)..];
+    let suffix = history.last_chunk::<23>()?;
+    let start = history[..history.len() - 5]
+        .windows(24)
+        .rposition(|w| w[23] == seed && &w[..23] == suffix)?;
+    Some(&history[start + 24..start + 29])
+}
+
+#[test]
+fn copies_use_the_newest_complete_match_in_the_retained_prefix() {
+    let first: Vec<u32> = (1..=29).collect();
+    let mut later = first.clone();
+    later[28] = 0;
+    let suffix = &first[..23];
+    let mut history = [first.as_slice(), later.as_slice(), suffix].concat();
+    assert_eq!(copy_proposals(&history, 24), Some(&later[24..]));
+    assert_eq!(copy_proposals(&history, 25), None);
+    history.truncate(first.len());
+    history.extend_from_slice(suffix);
+    assert_eq!(copy_proposals(&history, 24), Some(&first[24..]));
+    history[29] = 0;
+    assert_eq!(copy_proposals(&history, 24), None);
+    assert_eq!(copy_proposals(&[1; 28], 1), None);
+    assert_eq!(copy_proposals(&[1; 29], 1), Some(&[1; 5][..]));
+    assert_eq!(copy_proposals(&[], 1), None);
+}
+
 pub(super) fn run(
     loaded: &mut Deepseek41LoadedModel,
     decode: &mut Decode,
@@ -114,6 +144,9 @@ pub(super) fn run(
     let mut policy = super::super::policy::Policy::default();
     let adaptive = loaded.plain_cost.is_some();
     let k = draft.block_size().min(5);
+    let lookup =
+        adaptive && params.v41_images.is_none() && loaded.device.name() == "Apple M5 Ultra";
+    let mut copy_histogram = [0usize; 6];
     let mut inputs = [0; 6];
     loop {
         check_client(events)?;
@@ -130,8 +163,17 @@ pub(super) fn run(
             0
         };
         inputs[0] = token;
-        let proposed = depth > 0 && (!adaptive || policy.draft());
-        if proposed {
+        let propose = depth > 0 && (!adaptive || policy.draft());
+        let copy = if propose && lookup && depth == 5 {
+            copy_proposals(model.cache().committed_tokens(), token)
+        } else {
+            None
+        };
+        // Only predict primes the Engram seed and selects calibration bins.
+        let predicted = propose && copy.is_none();
+        if let Some(ids) = copy {
+            inputs[1..].copy_from_slice(ids);
+        } else if predicted {
             let start = Instant::now();
             let (ids, confidence) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
                 draft.predict(model, token)
@@ -157,18 +199,25 @@ pub(super) fn run(
         check_client(events)?;
         let start_verify = Instant::now();
         let verified = supervised_gpu_call(supervisor, "deepseek41_verify", || {
-            cycle(model, draft, &inputs[..=depth], proposed, &mut receipt, |row| {
-                check_client(events)?;
-                // Stage stream bytes in Output.raw until the target, compressed
-                // pools and all three draft windows agree on the new cursor.
-                decode.draw(params, None, &loaded.tokenizer, &loaded.eos_token_ids, row)
-            })
+            cycle(
+                model,
+                draft,
+                &inputs[..=depth],
+                predicted,
+                &mut receipt,
+                |row| {
+                    check_client(events)?;
+                    // Stage stream bytes in Output.raw until the target, compressed
+                    // pools and all three draft windows agree on the new cursor.
+                    decode.draw(params, None, &loaded.tokenizer, &loaded.eos_token_ids, row)
+                },
+            )
         })?;
         if let Some(plain) = &mut loaded.plain_cost {
             if depth == 0 {
                 plain.sample(start_verify.elapsed());
             }
-            if proposed {
+            if predicted {
                 policy.record(
                     plain,
                     depth,
@@ -178,16 +227,19 @@ pub(super) fn run(
                 );
             }
         }
-        if proposed {
+        if predicted {
             receipt.histogram[verified.accepted] += 1;
             receipt.accepted += verified.accepted;
+        } else if propose {
+            copy_histogram[verified.accepted] += 1;
         }
         decode.output.publish(events)?;
         let Some(next) = verified.next else { break };
         token = next;
     }
     tracing::info!(prompt = decode.prompt_tokens, cached_tokens, adaptive, skipped=policy.skipped, proposed = receipt.proposed,
-        accepted = receipt.accepted, histogram = ?receipt.histogram, delivered = decode.generated.len(),
+        accepted = receipt.accepted, histogram = ?receipt.histogram, copy_histogram = ?copy_histogram,
+        delivered = decode.generated.len(),
         draft_us = receipt.draft.as_micros() as u64, verify_us = receipt.verify.as_micros() as u64,
         commit_us = receipt.commit.as_micros() as u64, rollback_us = receipt.rollback.as_micros() as u64,
         "Flash-1017 DSpark target-draw matching");
