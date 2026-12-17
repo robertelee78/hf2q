@@ -16,8 +16,15 @@ pub(super) fn normalized_values(x: &[f32]) -> impl Iterator<Item = f32> + '_ {
     let mut sums = [0.; 16];
     for chunk in x.chunks(256) {
         let mut partial = [0.; 16];
-        for (i, &v) in chunk.iter().enumerate() {
-            partial[i % 16] += v * v;
+        // Expose the independent lanes without reassociating a sum.
+        let mut groups = chunk.chunks_exact(16);
+        for group in &mut groups {
+            for (acc, &v) in partial.iter_mut().zip(group) {
+                *acc += v * v;
+            }
+        }
+        for (acc, &v) in partial.iter_mut().zip(groups.remainder()) {
+            *acc += v * v;
         }
         for (s, v) in sums.iter_mut().zip(partial) {
             *s += v;
