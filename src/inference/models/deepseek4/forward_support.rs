@@ -49,6 +49,7 @@ thread_local! {
     // session. Separate arenas let serving release prefill scratch after TTFT
     // while preserving the small steady-state decode working set.
     static PREFILL_POOL: RefCell<MlxBufferPool> = RefCell::new(MlxBufferPool::new());
+    static DOUBLE_LEAD: Cell<bool> = const { Cell::new(false) };
     // Multi-layer recorded prefill may recycle GPU-only scratch between
     // layers, but CPU-written parameters must remain unique until the grouped
     // command buffer completes.
@@ -60,6 +61,23 @@ thread_local! {
     /// successful decode allocation after that release is one reallocation
     /// event for E1, independent of the number of buffers in the new arena.
     static DECODE_POOL_WAS_RELEASED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Issue the lead's GPU temporaries from successor-sized roots. Keep the
+/// wider buckets out of decode, host uploads and subsequent submissions.
+pub(super) struct WideLead;
+
+impl WideLead {
+    pub(super) fn enter() -> Self {
+        assert!(!DOUBLE_LEAD.replace(true));
+        Self
+    }
+}
+
+impl Drop for WideLead {
+    fn drop(&mut self) {
+        DOUBLE_LEAD.set(false);
+    }
 }
 
 pub(super) fn begin_prefill_pool_layer() {
@@ -248,9 +266,18 @@ pub(super) fn alloc(
     match TRANSIENT_POOL_PHASE.with(Cell::get) {
         TransientPoolPhase::Prefill => PREFILL_POOL
             .with(|pool| {
-                let buffer = pool
-                    .borrow_mut()
-                    .alloc_uninitialized(device, bytes, dtype, shape)?;
+                let buffer = if DOUBLE_LEAD.get() {
+                    // The checked byte product also bounds twice the element count.
+                    // Expose only the logical lead extent to graph kernels.
+                    let capacity = bytes.checked_mul(2).context("wide lead size overflow")?;
+                    pool.borrow_mut()
+                        .alloc_uninitialized(device, capacity, dtype, vec![elements * 2])?
+                        .slice_view(0, elements)
+                        .with_shape(shape)?
+                } else {
+                    pool.borrow_mut()
+                        .alloc_uninitialized(device, bytes, dtype, shape)?
+                };
                 #[cfg(test)]
                 let buffer = if POISON_SCRATCH.get() {
                     let mut buffer = buffer;

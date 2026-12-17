@@ -121,6 +121,83 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn served_wide_lead_matches_clear_and_refill() -> Result<()> {
+    use super::super::engram::reader::EngramReadError;
+    use sha2::{Digest, Sha256};
+    let path = std::env::var_os("MODEL").context("set MODEL")?;
+    let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let text = &bundle.manifest().text;
+    let gguf = GgufFile::open(bundle.first_shard_path())?;
+    let table = gguf
+        .tensor_info(ENGRAM_TABLE_NAME)
+        .context("missing Engram")?;
+    let identity = CacheIdentity {
+        glp_sha256: None,
+        model_sha256: hex::decode(&text.identity_sha256)?
+            .try_into()
+            .expect("SHA-256"),
+        engram_sha256: hex::decode(&text.shards[table.shard_index].sha256)?
+            .try_into()
+            .expect("SHA-256"),
+        replay: ReplayPolicy::CedLastWindow,
+        attention: AttentionPrecision::F16,
+        flash_attention: true,
+        output_head: OutputHead::Q8Group64,
+        draft: DraftPolicy::Disabled,
+    };
+    let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, 16384, 8192, None)?;
+    let empty = model.cache().snapshot()?;
+    let prompt: Vec<u32> = (1000..1000 + 4096 + 8192 + ced::MIN_SPAN as u32).collect();
+    let run = |model: &mut Flash1017, wide: bool| -> Result<_> {
+        let mut scratch = PromptScratch {
+            disable_wide_lead: !wide,
+            ..Default::default()
+        };
+        let mut digest = Sha256::new();
+        let mut bytes = [0; 2];
+        let mut rest = prompt.as_slice();
+        for (i, n) in [4096, 8192].into_iter().enumerate() {
+            let (chunk, suffix) = rest.split_at(n);
+            rest = suffix;
+            scratch.scheduled_rows = n;
+            scratch.next = &rest[..rest.len().min(8192)];
+            let out = model.prompt_chunk(chunk, &[], rest.len(), None, &mut scratch)?;
+            assert!(scratch.primed && out.is_none());
+            assert_eq!(scratch.wide_lead, wide && i == 0);
+            model.cache().write_image(&mut digest)?;
+            bytes[i] = scratch.pool.free_bytes();
+        }
+        scratch.scheduled_rows = rest.len();
+        let logits = model
+            .prompt_chunk(rest, &[], 0, None, &mut scratch)?
+            .context("missing replay logits")?;
+        model.cache().write_image(&mut digest)?;
+        let values = logits.as_logical_slice::<f32>()?;
+        ensure!(values.iter().all(|x| x.is_finite()));
+        digest.update(bytemuck::cast_slice(values));
+        Ok((digest.finalize(), bytes))
+    };
+    let (expected, control) = run(&mut model, false)?;
+    model.cache().restore(&empty)?;
+    model.reader.fail_next_read();
+    let err = run(&mut model, true)
+        .err()
+        .context("failed read accepted")?;
+    assert!(matches!(
+        err.downcast_ref::<EngramReadError>(),
+        Some(EngramReadError::Native(mlx_native::MlxError::IoError(_)))
+    ));
+    assert!(model.cache().snapshot().is_err());
+    model.cache().restore(&empty)?;
+    let (actual, reserved) = run(&mut model, true)?;
+    assert_eq!(actual, expected);
+    assert!(control[0] < reserved[0] && reserved[0] <= control[1]);
+    assert_eq!(reserved[1], control[1]);
+    Ok(())
+}
+#[test]
 #[ignore = "requires C9a lossless text and exclusive Metal"]
 fn served_singleton_recovers_after_reader_failure() -> Result<()> {
     use super::super::cache::flash1017::prefix::PrefixSession;
