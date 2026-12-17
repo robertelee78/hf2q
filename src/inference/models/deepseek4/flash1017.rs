@@ -445,12 +445,12 @@ impl Flash1017 {
         if step != Step::Encode {
             scratch.next = &[];
         }
-        // Only reserve for a full-width Encode successor, never a terminal Replay.
+        // Encode does not capture draft taps. Reserve only for a second
+        // full-width Encode, never for the Replay that seeds draft windows.
         scratch.wide_lead = tokens.len() == 4096
             && scratch.next.len() == 8192
             && remaining >= scratch.next.len() + ced::MIN_SPAN
-            && self.cache.position() == 0
-            && draft.is_none();
+            && self.cache.position() == 0;
         #[cfg(test)]
         if scratch.disable_wide_lead {
             scratch.wide_lead = false;

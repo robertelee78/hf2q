@@ -123,7 +123,18 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
 #[test]
 #[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
 fn served_wide_lead_matches_clear_and_refill() -> Result<()> {
+    check_wide_lead(false)
+}
+
+#[test]
+#[ignore = "requires C9a lossless text, DSpark and exclusive M5 Ultra"]
+fn served_wide_lead_matches_dspark_clear_and_refill() -> Result<()> {
+    check_wide_lead(true)
+}
+
+fn check_wide_lead(with_draft: bool) -> Result<()> {
     use super::super::engram::reader::EngramReadError;
+    use crate::core::split_artifact::SplitCompanionRole;
     use sha2::{Digest, Sha256};
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
@@ -147,7 +158,39 @@ fn served_wide_lead_matches_clear_and_refill() -> Result<()> {
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Disabled,
     };
-    let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, 16384, 8192, None)?;
+    let (mut model, draft) = if with_draft {
+        let info = bundle
+            .manifest()
+            .companions
+            .iter()
+            .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
+            .context("missing C9a DSpark")?;
+        let companion = GgufFile::open(&bundle.generation_dir().join(&info.file.name))?;
+        let identity = CacheIdentity {
+            draft: DraftPolicy::Dspark {
+                artifact_sha256: hex::decode(&info.file.sha256)?.try_into().expect("SHA-256"),
+                exact_rows: false,
+                adaptive: true,
+                depth: 5,
+            },
+            ..identity
+        };
+        let (model, draft) = Flash1017::load_dspark(
+            gguf,
+            &companion,
+            GpuContext::new()?,
+            identity,
+            16384,
+            8192,
+            None,
+        )?;
+        (model, Some(draft))
+    } else {
+        (
+            Flash1017::load(gguf, GpuContext::new()?, identity, 16384, 8192, None)?,
+            None,
+        )
+    };
     let empty = model.cache().snapshot()?;
     let prompt: Vec<u32> = (1000..1000 + 4096 + 8192 + ced::MIN_SPAN as u32).collect();
     let run = |model: &mut Flash1017, wide: bool| -> Result<_> {
@@ -163,7 +206,7 @@ fn served_wide_lead_matches_clear_and_refill() -> Result<()> {
             rest = suffix;
             scratch.scheduled_rows = n;
             scratch.next = &rest[..rest.len().min(8192)];
-            let out = model.prompt_chunk(chunk, &[], rest.len(), None, &mut scratch)?;
+            let out = model.prompt_chunk(chunk, &[], rest.len(), draft.as_ref(), &mut scratch)?;
             assert!(scratch.primed && out.is_none());
             assert_eq!(scratch.wide_lead, wide && i == 0);
             model.cache().write_image(&mut digest)?;
@@ -171,12 +214,23 @@ fn served_wide_lead_matches_clear_and_refill() -> Result<()> {
         }
         scratch.scheduled_rows = rest.len();
         let logits = model
-            .prompt_chunk(rest, &[], 0, None, &mut scratch)?
+            .prompt_chunk(rest, &[], 0, draft.as_ref(), &mut scratch)?
             .context("missing replay logits")?;
         model.cache().write_image(&mut digest)?;
         let values = logits.as_logical_slice::<f32>()?;
         ensure!(values.iter().all(|x| x.is_finite()));
         digest.update(bytemuck::cast_slice(values));
+        if let Some(draft) = &draft {
+            let (ids, confidence) = draft.predict(model, 1002)?;
+            let ids = ids.as_logical_slice::<i32>()?;
+            let confidence = confidence.as_logical_slice::<f32>()?;
+            assert_eq!(ids.len(), 6);
+            assert_eq!(ids[0], 1002);
+            assert_eq!(confidence.len(), 5);
+            assert!(confidence.iter().all(|x| x.is_finite()));
+            digest.update(bytemuck::cast_slice(ids));
+            digest.update(bytemuck::cast_slice(confidence));
+        }
         Ok((digest.finalize(), bytes))
     };
     let (expected, control) = run(&mut model, false)?;
