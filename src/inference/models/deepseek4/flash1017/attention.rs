@@ -654,6 +654,43 @@ impl<'a> Encode<'a, '_> {
                 return Ok(out);
             }
         }
+        // Packed O-A rounds to BF16 before widening. Keep only those bits
+        // when O-B can read them directly, without touching singleton HC.
+        let verify = (4..=6).contains(&self.rows)
+            && self.served.is_some()
+            && self.floor.is_none()
+            && expansion.is_none()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024)
+            && self.device.name() == "Apple M5 Ultra";
+        #[cfg(test)]
+        let verify = verify && !trace::capturing();
+        if let (true, GraphWeights::Target(target)) = (verify, &self.weights) {
+            let a_name = format!("blk.{layer}.attn_output_a.weight");
+            if let (Some(a), Some(b)) =
+                (target.decode_weights(&a_name), target.decode_weights(&name))
+            {
+                let mid = alloc(self.device, DType::BF16, vec![self.rows, 8192], "grouped A")?;
+                let out = alloc(self.device, DType::F32, vec![self.rows, 5120], &name)?;
+                self.session.barrier_between(&[values], &[&mid]);
+                a.dispatch(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    values,
+                    &mid,
+                )?;
+                self.session.barrier_between(&[&mid], &[&out]);
+                b.dispatch(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &mid,
+                    &out,
+                )?;
+                return Ok(out);
+            }
+        }
         let projected = self.output_groups(layer, values)?;
         self.linear_with_input(
             &mut linear::ProjectionInput::new(&projected),
