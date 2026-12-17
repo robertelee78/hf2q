@@ -1,7 +1,6 @@
 //! A visit may write behind the lane's undo journal. The lane alone publishes
 //! the new cursor, after all visits and the head succeed.
 use super::*;
-use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
 
 mod history;
 mod native;
@@ -57,7 +56,7 @@ pub(super) struct Slot {
 
 // Reuse the projected and normalized row buffers, including across ring wrap.
 // Only key, value and the four *raw* streams participate in commit.
-struct Row {
+pub(super) struct Row {
     q: MlxBuffer,
     rel: MlxBuffer,
     sink: MlxBuffer,
@@ -99,6 +98,60 @@ fn project(
 }
 
 impl Row {
+    fn new(d: &MlxDevice, rows: usize, global: bool, shape: Shape) -> Result<Self> {
+        let width = shape.width;
+        let Shape {
+            heads,
+            kv,
+            dim,
+            relative,
+            ..
+        } = shape;
+        let k = kv * dim;
+        let f = |s: &[usize]| alloc(d, DType::F32, s);
+        let b = |s: &[usize]| alloc(d, DType::BF16, s);
+        Ok(Self {
+            q: f(&[rows, heads, dim])?,
+            rel: f(&[rows, heads, relative])?,
+            sink: f(&[rows, heads])?,
+            gate: f(&[rows, heads, dim])?,
+            dynamic: if global {
+                Some([f(&[rows, kv, 4])?, f(&[rows, kv, 4])?])
+            } else {
+                None
+            },
+            raw: [
+                f(&[rows, k])?,
+                f(&[rows, k])?,
+                f(&[rows, width])?,
+                f(&[rows, width])?,
+            ],
+            query: b(&[rows, heads, dim])?,
+            relative: b(&[rows, heads, relative])?,
+            key: b(&[rows, kv, dim])?,
+            value: b(&[rows, kv, dim])?,
+            gated: f(&[rows, heads, dim])?,
+            scratch: None,
+        })
+    }
+
+    pub(super) fn history_at(&self, index: usize, mut dest: &mut [u16]) -> Result<()> {
+        for raw in &self.raw {
+            let width = raw.shape()[1];
+            let values = &raw.as_logical_slice::<f32>()?[index * width..(index + 1) * width];
+            let (row, rest) = dest.split_at_mut(width);
+            for (dst, &src) in row.iter_mut().zip(values) {
+                *dst = bf16::from_f32(src).to_bits();
+            }
+            dest = rest;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool) -> Result<Self> {
+        Self::new(d, rows, global, H)
+    }
+
     // The local, non-messaged path broadcasts one input. Global and
     // messaged visits each have three independent normalized streams.
     fn projections(
@@ -125,14 +178,15 @@ impl Row {
         w: &Weights,
         inputs: &[Vec<f32>],
     ) -> Result<(MlxBuffer, Option<MlxBuffer>, Option<MlxBuffer>)> {
-        let pack = |i: usize| upload(d, DType::F32, &[1, w.width()], &inputs[i]);
+        let rows = self.q.shape()[0];
+        let pack = |i: usize| upload(d, DType::F32, &[rows, w.width()], &inputs[i]);
         let q = pack(0)?;
         let k = (inputs.len() == 3).then(|| pack(1)).transpose()?;
         let v = (inputs.len() == 3).then(|| pack(2)).transpose()?;
         let streams = [&q, k.as_ref().unwrap_or(&q), v.as_ref().unwrap_or(&q)];
         self.projections(|name, i, dst| {
-            let flat = dst.with_shape(vec![1, dst.element_count()])?;
-            dispatch_deepseek41_projection(cmd, r, d, streams[i], w.get(name)?, &flat)?;
+            let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
+            state::dispatch_ordered_projection(cmd, r, d, streams[i], w.get(name)?, &flat)?;
             Ok(())
         })?;
         Ok((q, k, v))
@@ -148,6 +202,17 @@ fn round_projection(name: &str, dst: &mut MlxBuffer) -> Result<()> {
 }
 
 impl Slot {
+    pub(super) fn with_tile<T>(
+        &mut self,
+        row: &mut Row,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        std::mem::swap(&mut self.row, row);
+        let result = run(self);
+        std::mem::swap(&mut self.row, row);
+        result
+    }
+
     pub(super) fn new(d: &MlxDevice, width: usize, owner: Visit, capacity: usize) -> Result<Self> {
         let global = owner.global;
         let shape = match width {
@@ -168,15 +233,8 @@ impl Slot {
             state::Attention::Local
         };
         let slots = if global { capacity } else { WINDOW };
-        let Shape {
-            heads,
-            kv,
-            dim,
-            relative,
-            ..
-        } = shape;
+        let Shape { kv, dim, .. } = shape;
         let k = kv * dim;
-        let f = |s: &[usize]| alloc(d, DType::F32, s);
         let b = |s: &[usize]| alloc(d, DType::BF16, s);
         Ok(Self {
             owner,
@@ -191,24 +249,7 @@ impl Slot {
                 b(&[1, 4, width])?,
                 b(&[1, 4, width])?,
             ],
-            row: Row {
-                q: f(&[1, heads, dim])?,
-                rel: f(&[1, heads, relative])?,
-                sink: f(&[1, heads])?,
-                gate: f(&[1, heads, dim])?,
-                dynamic: if global {
-                    Some([f(&[1, kv, 4])?, f(&[1, kv, 4])?])
-                } else {
-                    None
-                },
-                raw: [f(&[1, k])?, f(&[1, k])?, f(&[1, width])?, f(&[1, width])?],
-                query: b(&[1, heads, dim])?,
-                relative: b(&[1, heads, relative])?,
-                key: b(&[1, kv, dim])?,
-                value: b(&[1, kv, dim])?,
-                gated: f(&[1, heads, dim])?,
-                scratch: None,
-            },
+            row: Row::new(d, 1, global, shape)?,
             pending: None,
         })
     }
@@ -236,8 +277,9 @@ impl Slot {
 
     fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
         ensure!(self.pending.is_none(), "attention row already pending");
+        let rows = self.row.q.shape()[0];
         ensure!(
-            w.width() == self.shape.width && live.len() == w.width(),
+            w.width() == self.shape.width && live.len() == rows * w.width(),
             "incorrect visit width"
         );
         ensure!(
@@ -253,15 +295,18 @@ impl Slot {
         );
         finite("live", live)?;
         for input in inputs {
-            ensure!(input.len() == w.width(), "incorrect attention input width");
+            ensure!(
+                input.len() == rows * w.width(),
+                "incorrect attention input width"
+            );
             finite("attention input", input)?;
         }
         let batch = state::Batch::new(
             self.mode,
-            1,
+            rows as u32,
             &[state::Lane {
                 start: self.cursor as u32,
-                valid: 1,
+                valid: rows as u32,
             }],
         )?;
         Ok(batch)
@@ -335,7 +380,10 @@ impl Slot {
             w.physical() == p && w.width() == self.shape.width,
             "mismatched pending visit"
         );
-        ensure!(residual.len() == w.width(), "incorrect FFN width");
+        ensure!(
+            residual.len() == self.row.q.shape()[0] * w.width(),
+            "incorrect FFN width"
+        );
         finite("residual", residual)?;
         Ok(batch)
     }

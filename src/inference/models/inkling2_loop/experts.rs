@@ -252,7 +252,29 @@ impl Planes {
     }
 }
 
+// Reuse the map and, for NV only, one decoded plane across both projections.
+// No expanded weight bank or per-expert activation padding.
+struct Grouped {
+    map: MlxBuffer,
+    pairs: Option<MlxBuffer>,
+}
+
+pub(super) fn grouped_words(rows: usize) -> Option<[usize; 2]> {
+    (5..=128)
+        .contains(&rows)
+        .then_some([op::GroupedScratch::MAP_WORDS, rows * S * H])
+}
+
+fn group_shape(f: Format, stride: u32, valid: &[u32]) -> Option<[usize; 2]> {
+    if valid.iter().any(|&v| v != stride) {
+        return None;
+    }
+    let [map, pairs] = grouped_words(stride as usize * valid.len())?;
+    Some([map, if f == Format::Nv { pairs } else { 0 }])
+}
+
 pub struct Workspace {
+    grouped: Option<Grouped>,
     format: Format,
     rows: usize,
     pub(super) logits: MlxBuffer,
@@ -277,9 +299,11 @@ impl Workspace {
             let (c, s) = f.activation(k);
             c + s + f.factor()
         };
-        Ok(stride as usize
-            * valid.len()
-            * (4 * E + 8 * S + activation(K) + S * activation(H) + 2 * S * (2 * K + H) + 6 * K))
+        let extra = group_shape(f, stride, valid).map_or(0, |[map, pairs]| 4 * (map + pairs));
+        Ok(extra
+            + stride as usize
+                * valid.len()
+                * (4 * E + 8 * S + activation(K) + S * activation(H) + 2 * S * (2 * K + H) + 6 * K))
     }
     pub fn new(
         d: &MlxDevice,
@@ -294,7 +318,17 @@ impl Workspace {
         );
         let format = Format::layer(physical)?;
         let rows = stride as usize * valid.len();
+        let grouped = match group_shape(format, stride, valid) {
+            Some([words, pairs]) => Some(Grouped {
+                map: alloc(d, DType::U32, &[words])?,
+                pairs: (pairs != 0)
+                    .then(|| alloc(d, DType::F32, &[rows * S, H]))
+                    .transpose()?,
+            }),
+            None => None,
+        };
         Ok(Self {
+            grouped,
             format,
             rows,
             logits: alloc(d, DType::F32, &[rows, E])?,
@@ -349,36 +383,68 @@ impl Workspace {
             &self.weights,
             status,
         )?;
-        let routing = op::Routing::Top8(&self.ids);
+        // The same workspace may be reused with new valid prefixes. Never
+        // expose poisoned padding to an unmasked gather.
+        let project = |e: &mut CommandEncoder,
+                       r: &mut KernelRegistry,
+                       projection: op::Projection<'_>,
+                       activation: op::Activation<'_>,
+                       out: &MlxBuffer| {
+            if let Some(g) = self
+                .grouped
+                .as_ref()
+                .filter(|_| valid.iter().all(|&v| v == stride))
+            {
+                b.dispatch_grouped_project(
+                    e,
+                    r,
+                    d,
+                    projection,
+                    layer.expert_ids(),
+                    &self.ids,
+                    activation,
+                    out,
+                    status,
+                    op::GroupedScratch {
+                        map: &g.map,
+                        pairs: g.pairs.as_ref(),
+                    },
+                )
+            } else {
+                b.dispatch_ordered_project(
+                    e,
+                    r,
+                    d,
+                    projection,
+                    layer.expert_ids(),
+                    op::Routing::Top8(&self.ids),
+                    activation,
+                    out,
+                    status,
+                )
+            }
+        };
         q.dispatch(e, r, d, input, self.first.destination(), status)?;
         // The packed control orders both projections identically across
         // row counts. A different W13 reduction can change the W2 codes.
-        b.dispatch_ordered_project(
+        project(
             e,
             r,
-            d,
             op::Projection::W13Split {
                 gate: layer.gate_up.arg(),
                 up,
             },
-            layer.expert_ids(),
-            routing,
             self.first.source(),
             &self.w13,
-            status,
         )?;
         b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
         q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
-        b.dispatch_ordered_project(
+        project(
             e,
             r,
-            d,
             op::Projection::W2(layer.down.arg()),
-            layer.expert_ids(),
-            routing,
             self.second.source(),
             &self.down,
-            status,
         )?;
         b.dispatch_reduce(
             e,

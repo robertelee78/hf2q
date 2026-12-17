@@ -24,11 +24,12 @@ impl Scratch {
         Self::allocate(device, 1)
     }
 
-    fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
-        let valid = &[1; 4][..rows];
+    pub(super) fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
+        let stride = u32::try_from(rows)?;
+        let valid = &[stride];
         let workspace = |p| {
-            let bytes = experts::Workspace::bytes(p, 1, valid)?;
-            experts::Workspace::new(device, p, 1, valid, bytes)
+            let bytes = experts::Workspace::bytes(p, stride, valid)?;
+            experts::Workspace::new(device, p, stride, valid, bytes)
         };
         Ok(Self(Some(Native {
             nv: workspace(0)?,
@@ -139,6 +140,7 @@ fn prepare<'a, 's>(
         &mut scratch.mx
     };
     let input = &mut scratch.input;
+    ensure!(rows.len() == input.shape()[0], "incorrect routed row count");
     for (dest, x) in input.as_mut_slice::<bf16>()?.chunks_exact_mut(K).zip(rows) {
         ensure!(x.len() == K, "wrong packed expert width");
         for (dst, &v) in dest.iter_mut().zip(x) {
@@ -168,15 +170,16 @@ pub(super) fn encode_visit(
         input,
         status,
         layer,
-    } = prepare(&mut o.scratch, w, std::iter::once(x))?;
+    } = prepare(&mut o.scratch, w, x.chunks_exact(K))?;
+    ensure!(x.len() == raw.element_count(), "wrong packed input extent");
     let mut command = o.device.command_encoder()?;
     workspace.encode(
         &mut command,
         &mut o.registry.borrow_mut(),
         o.device,
         layer,
-        1,
-        &[1],
+        raw.shape()[0] as u32,
+        &[raw.shape()[0] as u32],
         input,
         status,
     )?;

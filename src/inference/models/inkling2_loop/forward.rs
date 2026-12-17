@@ -24,6 +24,7 @@ mod ops;
 #[cfg(test)]
 mod proof;
 mod sequence;
+mod tile;
 use load::Weights;
 use ops::*;
 use sequence::Slot;
@@ -67,6 +68,7 @@ pub struct Target<'a> {
     valid: usize,
     state: cache::State,
     pending: Option<Pending>,
+    tile: Option<Box<tile::Tile>>,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -93,6 +95,23 @@ struct Pending {
 }
 
 impl Pending {
+    fn new(input: InputKey, live: Vec<f32>, emit: bool) -> Self {
+        Self {
+            input,
+            emit,
+            logical: 0,
+            live,
+            blocks: Vec::with_capacity(4),
+            bank: None,
+            taps: if emit {
+                Vec::with_capacity(4)
+            } else {
+                Vec::new()
+            },
+            ffn: None,
+        }
+    }
+
     fn enter(&mut self, v: Visit) -> Result<()> {
         if v.physical == 6 && v.pass > 1 {
             self.bank = Some(restart(&mut self.blocks, &mut self.live)?);
@@ -220,6 +239,7 @@ impl<'a> Target<'a> {
             slots,
             ops: Ops::new(worker, width)?,
             pending: None,
+            tile: None,
             cursor: 0,
             capacity,
             valid,
@@ -243,7 +263,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// A pending row excludes other mutations until publication or cancellation.
+    /// A pending row or prompt tile excludes mutation until publication or cancellation.
     pub fn begin_row(&mut self, token: u32, emit: bool) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
@@ -273,30 +293,24 @@ impl<'a> Target<'a> {
 
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
         self.state.begin(&self.slots, self.cursor)?;
-        self.pending = Some(Pending {
-            input,
-            emit,
-            logical: 0,
-            live,
-            blocks: Vec::with_capacity(4),
-            bank: None,
-            taps: if emit {
-                Vec::with_capacity(4)
-            } else {
-                Vec::new()
-            },
-            ffn: None,
-        });
+        self.pending = Some(Pending::new(input, live, emit));
         Ok(())
     }
 
     pub fn cancel_row(&mut self) -> Result<()> {
+        if let Some(tile) = self.tile.take() {
+            return tile.cancel(self);
+        }
         self.pending.take().context("no pending Inkling row")?;
         self.state.abort(&mut self.slots, self.cursor)
     }
 
     /// Yield only between completed native submissions.
     pub fn resume_row(&mut self, stages: usize, until: Instant) -> Result<Slice> {
+        ensure!(stages > 0, "empty Inkling stage budget");
+        if let Some(tile) = self.tile.take() {
+            return tile.resume(self, stages, until);
+        }
         self.run(&mut Trace::default(), stages, Some(until), Self::head)
     }
 

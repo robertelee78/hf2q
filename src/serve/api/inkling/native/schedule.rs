@@ -193,7 +193,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             budget,
             budget / slots as u64,
         );
-        scheduler.set_prefill_chunk_tokens(1);
+        scheduler.set_prefill_chunk_tokens(Target::PREFILL_ROWS as u32);
         let lanes = owners
             .iter_mut()
             .map(|(target, recovery)| Lane {
@@ -326,16 +326,23 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             (0, Poll::Pending)
         } else {
             if !a.pending {
-                let token = if prefill {
-                    a.job.req.prompt[before]
-                } else {
-                    a.next.take().context("missing feedback token")?
-                };
-                let emit = !prefill || before + 1 == a.job.req.prompt.len();
                 if let Some(row) = image {
-                    target.begin_image_row(row, emit)?;
+                    // Admission guarantees a text suffix after the image.
+                    target.begin_image_row(row, false)?;
+                } else if prefill {
+                    // Tile text on either side of the image, but never embed a
+                    // projected placeholder or sample at the prefix boundary.
+                    let prompt = &a.job.req.prompt;
+                    let end = a
+                        .job
+                        .image
+                        .as_ref()
+                        .filter(|s| before < s.start)
+                        .map_or(prompt.len(), |s| s.start);
+                    target.begin_prefill(&prompt[before..end], end == prompt.len())?;
                 } else {
-                    target.begin_row(token, emit)?;
+                    let token = a.next.take().context("missing feedback token")?;
+                    target.begin_row(token, true)?;
                 }
                 a.pending = true;
             }
@@ -383,7 +390,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         if let Poll::Ready(row) = row {
             if !cancelled {
                 if prefill {
-                    self.scheduler.advance_after_prefill(handle, 1);
+                    let committed = execution.target().position() - before;
+                    self.scheduler
+                        .advance_after_prefill(handle, committed.try_into()?);
                 }
                 if let Some(row) = row {
                     finished = a.sample(&mut execution, row, self.trace)?;
@@ -482,17 +491,13 @@ pub(super) fn run(
             .map_err(|e| anyhow::anyhow!("Inkling schedule failed: {e:?}"))?;
         let (mut decoders, prefill) = match step {
             SchedulerStep::Idle => continue,
-            SchedulerStep::Prefill {
-                handle,
-                n_tokens: 1,
-            } => (Vec::new(), Some(handle)),
+            SchedulerStep::Prefill { handle, n_tokens } => (Vec::new(), Some((handle, n_tokens))),
             SchedulerStep::Decode { handles } => (handles, None),
             SchedulerStep::Mixed {
                 prefill,
-                n_prefill_tokens: 1,
+                n_prefill_tokens,
                 decode_handles,
-            } => (decode_handles, Some(prefill)),
-            _ => anyhow::bail!("unexpected Inkling prefill quantum"),
+            } => (decode_handles, Some((prefill, n_prefill_tokens))),
         };
         owner.round += 1;
         let start = Instant::now();
@@ -511,10 +516,7 @@ pub(super) fn run(
         owed_prefill = false;
         if let Some(first) = prefill {
             let fifo = owner.scheduler.prefill_quanta_fifo();
-            ensure!(
-                fifo.first() == Some(&(first, 1)),
-                "Inkling prefill order drift"
-            );
+            ensure!(fifo.first() == Some(&first), "Inkling prefill order drift");
             let width = fifo.len();
             owed_prefill = true;
             for (h, _) in fifo {

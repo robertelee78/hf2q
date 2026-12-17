@@ -100,8 +100,11 @@ impl Slot {
             &row.gated,
         )?;
         let residual = if let Some(Serial { live, .. }) = serial {
-            let gated = row.gated.with_shape(vec![1, row.gated.element_count()])?;
-            dispatch_deepseek41_projection(
+            let rows = row.gated.shape()[0];
+            let gated = row
+                .gated
+                .with_shape(vec![rows, row.gated.element_count() / rows])?;
+            state::dispatch_ordered_projection(
                 &mut e,
                 r,
                 d,
@@ -162,7 +165,7 @@ impl Slot {
         }
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
-        let shape = [1, self.shape.width];
+        let shape = [self.row.q.shape()[0], self.shape.width];
         let live = upload(d, DType::F32, &shape, live)?;
         let result = alloc(d, DType::F32, &shape)?;
         let save = (boundary || trace.enabled())
@@ -221,7 +224,7 @@ impl Slot {
                 &self.row.key,
                 &self.row.value,
                 self.row.raw.each_ref(),
-                &[1],
+                &[shape[0] as u32],
             )?;
         }
         e.commit_and_wait()?;

@@ -157,7 +157,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.29.6 -> 0.29.7 (`b4b2f94` -> `48dfe69`): only Inkling
 /// expert operations, their shader, tests and the version pair changed.
 /// Neither Gemma witness operation nor its selection shaders changed.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.7";
+/// Re-reviewed 0.29.7 -> 0.29.18 (`48dfe69` -> `938ba32`): both witness
+/// operations and all four selection shaders remain byte-identical. Shared
+/// graph fencing and buffer reuse changed; this preserves only the protocol.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.18";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

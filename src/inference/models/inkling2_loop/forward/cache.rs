@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 
 pub mod recovery;
+pub(super) mod span;
 pub(super) mod verify;
 
 fn extend(prefix: [u8; 32], token: u32) -> [u8; 32] {

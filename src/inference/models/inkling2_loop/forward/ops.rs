@@ -1,5 +1,4 @@
 use super::*;
-use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_projection;
 
 pub(super) fn bf(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
@@ -13,7 +12,7 @@ pub(super) fn sigmoid(x: f32) -> f32 {
 // Eager F32 row reduction carries four vectors of four lanes. A
 // 256-element chunk finishes before adding it to the next level. The
 // largest normalized axis here is 2304, so a second carry cannot occur.
-pub(super) fn rms(x: &[f32]) -> Vec<f32> {
+pub(super) fn normalized_values(x: &[f32]) -> impl Iterator<Item = f32> + '_ {
     let mut sums = [0.; 16];
     for chunk in x.chunks(256) {
         let mut partial = [0.; 16];
@@ -28,7 +27,11 @@ pub(super) fn rms(x: &[f32]) -> Vec<f32> {
         .map(|j| sums[j] + sums[j + 4] + sums[j + 8] + sums[j + 12])
         .sum::<f32>();
     let norm = (squares / x.len() as f32 + 1e-6).sqrt().recip();
-    x.iter().map(|v| v * norm).collect()
+    x.iter().map(move |v| v * norm)
+}
+
+pub(super) fn rms(x: &[f32]) -> Vec<f32> {
+    normalized_values(x).collect()
 }
 
 // Reduced B2 matrices use four strided accumulators. The last four
@@ -128,7 +131,7 @@ impl<'a> Ops<'a> {
         }
         let dst = alloc(self.device, DType::F32, &[count, n])?;
         let mut cmd = self.device.command_encoder()?;
-        dispatch_deepseek41_projection(
+        state::dispatch_ordered_projection(
             &mut cmd,
             &mut self.registry.borrow_mut(),
             self.device,

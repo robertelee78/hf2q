@@ -141,6 +141,7 @@ struct Lane {
     row_buffers: u64,
     undo_journals: u64,
     attention_scratch: u64,
+    prompt_scratch: u64,
     checkpoint: u64,
 }
 
@@ -198,6 +199,34 @@ impl Lane {
             }
             None => 0,
         };
+        // A suspended prompt tile retains two row sets (local/global), one
+        // expert workspace pair, loop state, stream uploads and a compact
+        // undo. Round rows separately to upper-bound every ragged tail.
+        // Only local KV can wrap. The split path has <=64 row-partitions
+        // total and is never used on the full-width first block.
+        let rows = u64::from(capacity).min(super::super::Target::PREFILL_ROWS as u64);
+        let prompt_scratch = if rows == 1 {
+            0
+        } else {
+            let tile = times(
+                rows,
+                sum(&[
+                    times(2, row)?,
+                    times(2, f(8 * 4)?)?,
+                    routing(page)?,
+                    // Four blocks, bank, live, taps, messages, normalized
+                    // inputs, residuals, controller work and writer scratch.
+                    times(40, f(W)?)?,
+                ])?,
+            )?;
+            let saved = b(2 * locals * K * rows + 8 * n * (K + W))?;
+            let grouped = match experts::grouped_words(rows as usize) {
+                // NV and MX each retain a map; only NV expands activation pairs.
+                Some([map, pairs]) => sum(&[times(2, f(map as u64)?)?, f(pairs as u64)?])?,
+                None => 0,
+            };
+            sum(&[tile, saved, f(64 * 24 * 130)?, grouped])?
+        };
         // A full host snapshot per lane, including the four histories. Allow
         // separate rounded allocations even when the codec packs them tighter.
         let checkpoint = sum(&[global_kv, local_kv, conv, round(METADATA, page)?])?;
@@ -208,6 +237,7 @@ impl Lane {
             row_buffers,
             undo_journals,
             attention_scratch,
+            prompt_scratch,
             checkpoint,
         })
     }
@@ -281,6 +311,7 @@ impl Plan {
                 count,
                 sum(&[
                     lane.attention_scratch,
+                    lane.prompt_scratch,
                     times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),
                     times(3, p(4 * PADDED)?)?,
                 ])?,
