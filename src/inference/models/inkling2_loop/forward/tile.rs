@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct Tile {
     span: cache::span::Span,
     // Live is the incoming depth plane at attention, then its residual at FFN.
-    live: MlxBuffer,
+    write: sequence::native::Writeback,
     blocks: Vec<MlxBuffer>,
     bank: Vec<MlxBuffer>,
     taps: Vec<Vec<f32>>,
@@ -63,6 +63,7 @@ impl Target<'_> {
         {
             row.copy_from_slice(&self.embedding(id as usize)?);
         }
+        let write = sequence::native::Writeback::new(d, live)?;
         let gates = depth::Gates::new(d, n)?;
         let planes = [
             sequence::Row::tile(d, n, false)?,
@@ -72,7 +73,7 @@ impl Target<'_> {
         let span = cache::span::Span::begin(self, ids)?;
         self.tile = Some(Box::new(Tile {
             span,
-            live,
+            write,
             blocks: Vec::with_capacity(4),
             bank: Vec::new(),
             taps: Vec::new(),
@@ -135,7 +136,7 @@ impl Tile {
                 self.taps.push(depth::terminal(
                     &mut t.ops,
                     &t.bank.shared,
-                    &last_row(&self.live)?,
+                    &last_row(&self.write.live)?,
                     &blocks,
                 )?);
                 let captures = std::mem::take(&mut self.taps)
@@ -153,10 +154,10 @@ impl Tile {
             if !self.ffn {
                 ensure!(slot.matches(v, t.cursor), "wrong prompt visit owner");
                 if v.physical == 6 && v.pass > 1 {
-                    self.bank = restart(&mut self.blocks, &mut self.live)?;
+                    self.bank = restart(&mut self.blocks, &mut self.write.live)?;
                 }
                 if self.emit && TAPS.contains(&(logical as u32)) {
-                    self.taps.push(last_row(&self.live)?);
+                    self.taps.push(last_row(&self.write.live)?);
                 }
             }
             let (paths, cmd) = self.gates.encode(
@@ -165,23 +166,29 @@ impl Tile {
                 w,
                 v,
                 &self.blocks,
-                &self.live,
+                &self.write.live,
                 &self.bank,
                 self.ffn,
             )?;
-            let live = self.live.as_logical_slice::<f32>()?;
-            let result = if self.ffn {
+            // A partially written plane must not pass validation by retaining
+            // finite values from the previous visit.
+            #[cfg(test)]
+            self.write
+                .result
+                .as_logical_mut_slice::<f32>()?
+                .fill(f32::NAN);
+            if self.ffn {
                 let x = depth::Ffn::Gated(&paths[0], cmd);
                 std::mem::swap(&mut self.scratch, &mut t.ops.scratch);
                 let result = slot.with_tile(plane, |slot| {
-                    slot.experts(&mut t.ops, w, live, x, &mut trace)
+                    slot.experts(&mut t.ops, w, &mut self.write, x, &mut trace)
                 });
                 std::mem::swap(&mut self.scratch, &mut t.ops.scratch);
                 result.with_context(|| format!("prompt visit {logical} {v:?} FFN"))?
             } else {
                 let inputs = depth::Streams::Gated(paths, cmd);
                 slot.with_tile(plane, |slot| {
-                    slot.attend(&mut t.ops, w, inputs, live, &mut trace)
+                    slot.attend(&mut t.ops, w, inputs, &mut self.write, &mut trace)
                 })
                 .with_context(|| format!("prompt visit {logical} {v:?}"))?
             };
@@ -197,10 +204,12 @@ impl Tile {
                     });
                 }
             } else if v.physical % 6 == 0 {
-                let next = alloc(t.ops.device, DType::F32, self.live.shape())?;
-                self.blocks.push(std::mem::replace(&mut self.live, next));
+                self.blocks
+                    .push(self.write.save.take().context("missing prompt boundary")?);
             }
-            self.live.as_mut_slice::<f32>()?.copy_from_slice(&result);
+            // The span owns rollback. Advance only after the fence and every
+            // check; a yield resumes on the new live plane, even mid-visit.
+            std::mem::swap(&mut self.write.live, &mut self.write.result);
             self.ffn = !self.ffn;
         }
         Ok(Slice {

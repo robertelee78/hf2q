@@ -371,16 +371,17 @@ impl Slot {
         o: &mut Ops<'_>,
         w: &Weights,
         inputs: depth::Streams<'_>,
-        live: &[f32],
+        write: &mut native::Writeback,
         trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
+        let live = write.live.as_logical_slice::<f32>()?;
         let batch = match &inputs {
             depth::Streams::Host(xs) => self.validate(w, xs, live)?,
             depth::Streams::Gated(..) => self.visit_batch(w, live)?,
         };
-        let residual = self.attention(o, w, batch, trace, inputs, live)?;
+        self.attention(o, w, batch, trace, inputs, write)?;
         self.check_gate(trace)?;
-        self.residual(w, batch, residual, trace)
+        self.residual(w, batch, write.result.as_logical_slice()?, trace)
     }
 
     fn check_gate(&mut self, trace: &mut Trace) -> Result<()> {
@@ -410,13 +411,13 @@ impl Slot {
         &mut self,
         w: &Weights,
         batch: state::Batch,
-        residual: Vec<f32>,
+        residual: &[f32],
         trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
-        finite("residual", &residual)?;
-        trace.record("residual", &residual);
+    ) -> Result<()> {
+        finite("residual", residual)?;
+        trace.record("residual", residual);
         self.pending = Some((w.physical(), batch));
-        Ok(residual)
+        Ok(())
     }
 
     fn pending_batch(&self, w: &Weights, residual: &[f32]) -> Result<state::Batch> {
@@ -437,38 +438,28 @@ impl Slot {
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
-        residual: &[f32],
+        write: &mut native::Writeback,
         x: depth::Ffn<'_>,
         trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
+        let residual = write.live.as_logical_slice::<f32>()?;
         #[cfg(test)]
         if self.shape.width == TINY.width {
             let depth::Ffn::Host(values) = x else {
                 anyhow::bail!("tiny fixture has no message controller")
             };
             let out = moe::apply(o, w, &values, trace)?;
-            return self.finish(o, w, residual, &out, trace);
+            let batch = self.stage_output(w, residual, &out)?;
+            self.writer(o, w, batch, write, true, trace, None)?;
+            return self.finish_output(write.result.as_logical_slice()?, trace);
         }
         let batch = self.pending_batch(w, residual)?;
         let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
-        let result = self.writer(o, w, batch, residual, true, trace, Some(command))?;
+        self.writer(o, w, batch, write, true, trace, Some(command))?;
         moe::check_visit(&o.scratch, gate, w, trace, &self.row.raw[3])?;
-        self.finish_output(result, trace)
+        self.finish_output(write.result.as_logical_slice()?, trace)
     }
 
-    #[cfg(test)]
-    fn finish(
-        &mut self,
-        o: &mut Ops<'_>,
-        w: &Weights,
-        residual: &[f32],
-        out: &[f32],
-        trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
-        let batch = self.stage_output(w, residual, out)?;
-        let result = self.writer(o, w, batch, residual, true, trace, None)?;
-        self.finish_output(result, trace)
-    }
     fn stage_output(&mut self, w: &Weights, residual: &[f32], out: &[f32]) -> Result<state::Batch> {
         let batch = self.pending_batch(w, residual)?;
         ensure!(out.len() == w.width(), "incorrect FFN width");
@@ -482,15 +473,15 @@ impl Slot {
         Ok(batch)
     }
 
-    fn finish_output(&mut self, result: Vec<f32>, trace: &mut Trace) -> Result<Vec<f32>> {
-        finite("output", &result)?;
+    fn finish_output(&mut self, result: &[f32], trace: &mut Trace) -> Result<()> {
+        finite("output", result)?;
         #[cfg(test)]
         if self.shape.width == TINY.width {
             self.tiny_commit()?;
         }
         self.pending = None;
         let next = self.cursor + 1;
-        trace.record("output", &result);
+        trace.record("output", result);
         if trace.enabled() {
             trace.ints("cursor", &[next as i64]);
             trace.ints("offset", &[next.saturating_sub(self.capacity()) as i64]);
@@ -506,7 +497,7 @@ impl Slot {
                 trace.record(&format!("history/{i}"), &chronological);
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     // N3 fuses bias and probability into gated PV. Reconstruct these two

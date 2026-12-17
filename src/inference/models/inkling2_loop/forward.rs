@@ -548,7 +548,9 @@ fn attend(
     trace.record("live", &live);
     trace.ints("blocks", &[blocks.len() as i64]);
     let (inputs, messages) = depth::prepare(o, w, &live, blocks, bank, trace)?;
-    let residual = slot.attend(o, w, depth::Streams::Host(inputs), &live, trace)?;
+    let mut write = sequence::native::Writeback::row(o.device, &live)?;
+    slot.attend(o, w, depth::Streams::Host(inputs), &mut write, trace)?;
+    let residual = floats(&write.result)?;
     if v.physical % 6 == 0 {
         blocks.push(live);
     }
@@ -566,7 +568,9 @@ fn finish(
 ) -> Result<Vec<f32>> {
     let Attention { residual, messages } = attention;
     let x = depth::ffn(o, w, &residual, blocks, messages.as_deref(), trace)?;
-    let result = slot.experts(o, w, &residual, depth::Ffn::Host(x), trace)?;
+    let mut write = sequence::native::Writeback::row(o.device, &residual)?;
+    slot.experts(o, w, &mut write, depth::Ffn::Host(x), trace)?;
+    let result = floats(&write.result)?;
     ensure!(
         slot.cursor() == position && result.iter().all(|x| x.is_finite()),
         "invalid visit result"

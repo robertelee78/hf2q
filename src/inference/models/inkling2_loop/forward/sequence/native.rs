@@ -102,8 +102,8 @@ impl Slot {
         batch: state::Batch,
         trace: &mut Trace,
         inputs: depth::Streams<'_>,
-        live: &[f32],
-    ) -> Result<Vec<f32>> {
+        data: &mut Writeback,
+    ) -> Result<()> {
         #[cfg(test)]
         if self.shape.width == TINY.width {
             let depth::Streams::Host(inputs) = inputs else {
@@ -120,7 +120,7 @@ impl Slot {
                 self.row.gated.as_logical_slice()?,
                 &mut self.row.raw[2],
             )?;
-            return self.writer(o, w, batch, live, false, trace, None);
+            return self.writer(o, w, batch, data, false, trace, None);
         }
         let d = o.device;
         let (mut e, _uploads, gates) = match inputs {
@@ -153,7 +153,7 @@ impl Slot {
             &row.raw[2],
         )?;
         drop(registry);
-        let result = self.writer(o, w, batch, live, false, trace, Some(e))?;
+        self.writer(o, w, batch, data, false, trace, Some(e))?;
         // No CPU reads of controller scratch until the writer has drained.
         for gate in gates {
             gate.check()?;
@@ -174,7 +174,7 @@ impl Slot {
         if trace.enabled() {
             self.probabilities(w, trace)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,11 +183,11 @@ impl Slot {
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        live: &[f32],
+        data: &mut Writeback,
         ffn: bool,
         trace: &mut Trace,
         prior: Option<mlx_native::CommandEncoder>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         let site = if ffn { "ffn" } else { "writer" };
         #[cfg(test)]
         if self.shape.width == TINY.width {
@@ -201,20 +201,23 @@ impl Slot {
             finite(site, &writer)?;
             trace.record(site, &writer);
             if !boundary {
-                for (x, &incoming) in writer.iter_mut().zip(live) {
+                for (x, &incoming) in writer.iter_mut().zip(data.live.as_logical_slice::<f32>()?) {
                     *x += incoming;
                     if ffn {
                         *x = bf(*x);
                     }
                 }
             }
-            return Ok(writer);
+            data.result
+                .as_logical_mut_slice::<f32>()?
+                .copy_from_slice(&writer);
+            return Ok(());
         }
         let mut e = match prior {
             Some(e) => e,
             None => o.device.command_encoder()?,
         };
-        let data = self.encode_writer(o, w, batch, live, ffn, trace.enabled(), &mut e)?;
+        self.encode_writer(o, w, batch, data, ffn, trace.enabled(), &mut e)?;
         e.commit_and_wait()?;
         if trace.enabled() {
             let conv = data
@@ -225,7 +228,7 @@ impl Slot {
             finite(site, conv)?;
             trace.record(site, conv);
         }
-        data.read()
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_writer(
@@ -233,11 +236,11 @@ impl Slot {
         o: &Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        live: &[f32],
+        data: &mut Writeback,
         ffn: bool,
         trace: bool,
         e: &mut mlx_native::CommandEncoder,
-    ) -> Result<Writeback> {
+    ) -> Result<()> {
         let (taps, index) = if ffn {
             (w.taps("ffn_sconv.weight")?, 3)
         } else {
@@ -247,27 +250,26 @@ impl Slot {
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], self.shape.width];
-        let live = upload(d, DType::F32, &shape, live)?;
-        let result = alloc(d, DType::F32, &shape)?;
-        let save = (boundary || trace)
+        let live = &data.live;
+        data.save = (boundary || trace)
             .then(|| alloc(d, DType::F32, &shape))
             .transpose()?;
         let raw = &self.row.raw[index];
         let mut cache = self.cache();
         let finish = if boundary {
             state::Finish::Boundary {
-                save: save.as_ref().context("missing boundary block")?,
+                save: data.save.as_ref().context("missing boundary block")?,
             }
         } else if ffn {
             state::Finish::Ffn
         } else {
             state::Finish::Attention
         };
-        batch.dispatch_writer(e, r, d, &cache, raw, taps, &live, finish, &result)?;
+        batch.dispatch_writer(e, r, d, &cache, raw, taps, live, finish, &data.result)?;
         // The ordinary finishes fuse the addition. Expose the unadded writer
         // via the same native boundary kernel and the same pre-commit history;
         // never subtract rounded outputs or feed the diagnostic back in.
-        let writer = if let Some(save) = save.as_ref().filter(|_| !boundary) {
+        data.writer = if let Some(save) = data.save.as_ref().filter(|_| !boundary) {
             let writer = alloc(d, DType::F32, &shape)?;
             if ffn {
                 std::mem::swap(&mut cache.attention_history, &mut cache.ffn_history);
@@ -279,7 +281,7 @@ impl Slot {
                 &cache,
                 raw,
                 taps,
-                &live,
+                live,
                 state::Finish::Boundary { save },
                 &writer,
             )?;
@@ -305,24 +307,30 @@ impl Slot {
             )?;
         }
 
-        Ok(Writeback {
-            result,
-            writer,
-            _live: live,
-            _save: save,
-        })
+        Ok(())
     }
 }
 
-// All bindings stay alive until the whole writer wave completes.
-pub(super) struct Writeback {
-    result: MlxBuffer,
+// Own both planes through the fence. A prompt reuses them across halves;
+// serial and packed rows materialize a host result only at their boundary.
+pub(in super::super) struct Writeback {
+    pub(in super::super) live: MlxBuffer,
+    pub(in super::super) result: MlxBuffer,
     writer: Option<MlxBuffer>,
-    _live: MlxBuffer,
-    _save: Option<MlxBuffer>,
+    pub(in super::super) save: Option<MlxBuffer>,
 }
 impl Writeback {
-    pub(super) fn read(self) -> Result<Vec<f32>> {
-        floats(&self.result)
+    pub(in super::super) fn new(d: &MlxDevice, live: MlxBuffer) -> Result<Self> {
+        let result = alloc(d, DType::F32, live.shape())?;
+        Ok(Self {
+            live,
+            result,
+            writer: None,
+            save: None,
+        })
+    }
+
+    pub(in super::super) fn row(d: &MlxDevice, live: &[f32]) -> Result<Self> {
+        Self::new(d, upload(d, DType::F32, &[1, live.len()], live)?)
     }
 }

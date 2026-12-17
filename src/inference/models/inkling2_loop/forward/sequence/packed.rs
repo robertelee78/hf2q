@@ -126,8 +126,10 @@ pub(in super::super) fn attend(
         .iter()
         .zip(&batches)
         .map(|(b, &batch)| {
+            let mut write = native::Writeback::row(b.ops.device, b.live)?;
             b.slot
-                .encode_writer(b.ops, w, batch, b.live, false, false, &mut e)
+                .encode_writer(b.ops, w, batch, &mut write, false, false, &mut e)?;
+            Ok(write)
         })
         .collect::<Result<Vec<_>>>()?;
     e.commit_and_wait()?;
@@ -136,7 +138,8 @@ pub(in super::super) fn attend(
         .zip(batches)
         .zip(writes)
         .map(|((b, batch), write)| {
-            let residual = b.slot.residual(w, batch, write.read()?, &mut trace)?;
+            let residual = floats(&write.result)?;
+            b.slot.residual(w, batch, &residual, &mut trace)?;
             Ok(Attention {
                 residual,
                 messages: b.messages.take(),
@@ -160,13 +163,17 @@ pub(in super::super) fn finish(
         let residual = &p.ffn.as_ref().unwrap().residual;
         let slot = &mut lane.slots[index];
         let batch = slot.stage_output(w, residual, y)?;
-        writes.push(slot.encode_writer(&lane.ops, w, batch, residual, true, false, &mut e)?);
+        let mut write = native::Writeback::row(lane.ops.device, residual)?;
+        slot.encode_writer(&lane.ops, w, batch, &mut write, true, false, &mut e)?;
+        writes.push(write);
     }
     e.commit_and_wait()?;
     for (lane, write) in lanes.iter_mut().zip(writes) {
         let p = lane.pending.as_mut().unwrap();
         let slot = &mut lane.slots[index];
-        p.live = slot.finish_output(write.read()?, trace)?;
+        let result = floats(&write.result)?;
+        slot.finish_output(&result, trace)?;
+        p.live = result;
         ensure!(slot.cursor() == lane.cursor, "wrong joint FFN position");
         p.ffn = None;
         p.logical += 1;
