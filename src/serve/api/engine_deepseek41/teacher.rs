@@ -328,7 +328,7 @@ fn trained_served_logits() -> Result<()> {
                 start
             );
             let anchor = model.cache().snapshot()?;
-            let (logits, taps, pools) = model.verify_block(&block.ids, false)?;
+            let (logits, taps, pools) = model.verify_block(&block.ids, false, None)?;
             write_scores(&mut main, &logits, 0..scores)?;
             if keep < block.ids.len() {
                 model.cache().retain_verified(&anchor, keep, pools)?;

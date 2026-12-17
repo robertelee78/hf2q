@@ -66,6 +66,14 @@ impl<'a> GraphWeights<'a> {
     }
 }
 
+/// Three private KV tiles and their own validation flag. These never alias
+/// the live draft rings. Only capture() may publish an accepted prefix.
+pub(super) struct Projected {
+    weights: Arc<DsparkWeights>,
+    invalid: MlxBuffer,
+    windows: [MlxBuffer; STAGES],
+}
+
 /// Owned concatenation of the last three post-Engram attention inputs.
 /// The owning slot and absolute positions are carried through chunk slicing.
 pub struct MainTaps {
@@ -73,9 +81,28 @@ pub struct MainTaps {
     start: usize,
     values: MlxBuffer,
     mean: MlxBuffer,
+    pub(super) projected: Option<Projected>,
 }
 
 impl MainTaps {
+    #[cfg(test)]
+    pub(crate) fn verify_private(&mut self, eligible: bool, reject: bool) -> Result<()> {
+        if !eligible {
+            ensure!(self.projected.is_none(), "unexpected private projection");
+            return Ok(());
+        }
+        let projected = self
+            .projected
+            .as_mut()
+            .context("missing private projection")?;
+        let flag = &mut projected.invalid.as_mut_slice::<u32>()?[0];
+        ensure!(*flag == 0, "unexpected private projection fault");
+        if reject {
+            *flag = 1;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn captured_values(&self) -> Result<&[f32]> {
         Ok(self.values.as_logical_slice::<f32>()?)
@@ -99,6 +126,7 @@ impl MainTaps {
             start: model.cache.position() + (input_rows - rows),
             values: alloc_persistent(device, DType::F32, vec![rows, width], "DSpark main inputs")?,
             mean,
+            projected: None,
         })
     }
 
@@ -235,6 +263,51 @@ impl Draft {
         Ok(model.cache.progress().draft)
     }
 
+    // The verification tail still owns the session and its prepared phases.
+    // Encode after the layer scratch has left scope. Preserve the target's
+    // validation flag even when a rejected draft row proves invalid.
+    pub(super) fn project_verified(
+        &self,
+        target: &mut Encode<'_, '_>,
+        taps: &MainTaps,
+    ) -> Result<Option<Projected>> {
+        if !matches!(self.shape, DeepSeek41Shape::Dspark)
+            || target.device.name() != "Apple M5 Ultra"
+            || target.start + target.rows > self.weights.config().context_length
+        {
+            return Ok(None);
+        }
+        // The private tiles outlive the draw. This runs outside LayerScratch;
+        // overlap_decode limits verification to the row-independent fold.
+        debug_assert!(target.rows <= 6);
+        let invalid = target.device.alloc_buffer(4, DType::U32, vec![1])?;
+        let mut graph = Encode {
+            session: target.session,
+            registry: target.registry,
+            device: target.device,
+            cfg: target.cfg,
+            weights: GraphWeights::Draft(&self.weights),
+            served: target.served,
+            floor: None,
+            shape: self.shape,
+            start: target.start,
+            rows: target.rows,
+            invalid: &invalid,
+            rotary: target.rotary,
+        };
+        let main = graph.draft_main(&taps.values)?;
+        let mut stage = |layer| {
+            let mut input = linear::ProjectionInput::new(&main);
+            graph.window(layer, &mut input, &target.rotary.base)
+        };
+        let windows = [stage(0)?, stage(1)?, stage(2)?];
+        Ok(Some(Projected {
+            weights: self.weights.clone(),
+            invalid,
+            windows,
+        }))
+    }
+
     /// Append only the retained target rows. The transaction owner restores
     /// the cache on failure, including any partially written draft windows.
     pub fn capture(
@@ -259,6 +332,38 @@ impl Draft {
             end <= self.weights.config().context_length,
             "DSpark context exhausted"
         );
+        if let Some(Projected {
+            weights,
+            windows,
+            invalid,
+        }) = &taps.projected
+        {
+            ensure!(
+                Arc::ptr_eq(weights, &self.weights),
+                "foreign draft projection"
+            );
+            // A fault on a rejected row must not fail the accepted prefix.
+            // Re-evaluate only the kept rows on the existing path below.
+            if invalid.as_slice::<u32>()?[0] == 0 {
+                let mut rings = model.cache.draft_views()?;
+                let offset = start % WINDOW;
+                let first = rows.len().min(WINDOW - offset);
+                let rest = rows.len() - first;
+                for (ring, window) in rings.iter_mut().zip(windows) {
+                    let src = window.as_logical_slice::<u16>()?;
+                    let dst = ring.as_logical_mut_slice::<u16>()?;
+                    let src = &src[rows.start * DIM..rows.end * DIM];
+                    dst[offset * DIM..(offset + first) * DIM].copy_from_slice(&src[..first * DIM]);
+                    dst[..rest * DIM].copy_from_slice(&src[first * DIM..]);
+                }
+                return model.cache.publish_draft(end);
+            }
+            tracing::debug!(
+                start,
+                end,
+                "recomputing retained DSpark rows after private projection fault"
+            );
+        }
         // Nothing reads a window mid-capture. Earlier rows of a long chunk
         // would be overwritten before the next proposal, so skip their FC too.
         let keep = rows.len().min(WINDOW);

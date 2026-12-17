@@ -24,9 +24,12 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
         .context("missing DSpark")?;
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let companion = GgufFile::open(&bundle.generation_dir().join(&side.file.name))?;
+    let ctx = GpuContext::new()?;
+    let eligible = ctx.device().name() == "Apple M5 Ultra"
+        && crate::inference::models::deepseek4::submission::retained_reference_pipeline_enabled();
     let (mut session, draft) = PrefixSession::load(
         GgufFile::open(bundle.first_shard_path())?,
-        GpuContext::new()?,
+        ctx,
         2048,
         1024,
         Execution::Served,
@@ -57,13 +60,16 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
     let before = digest(m)?;
     draft.predict(m, proposals[0])?;
     assert_eq!(digest(m)?, before);
-    let err = m.verify_block(&proposals[1..], true).err().context("stale seed")?;
+    let err = m
+        .verify_block(&proposals[1..], true, Some(&draft))
+        .err()
+        .context("stale seed")?;
     assert!(err.to_string().contains("Engram verification seed mismatch"));
     m.cache().restore(&start)?;
     assert_eq!(digest(m)?, before);
     let mut serial = Vec::new();
     for id in proposals {
-        let (y, taps, _) = m.verify_block(&[id], false)?;
+        let (y, taps, _) = m.verify_block(&[id], false, None)?;
         draft.capture(m, &taps, 0..1)?;
         let logits = y.as_logical_slice::<f32>()?;
         assert!(logits.iter().all(|v| v.is_finite()));
@@ -79,7 +85,7 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
             if predicted {
                 draft.predict(m, proposals[0])?;
             }
-            let (y, taps, pools) = m.verify_block(&proposals[..width], predicted)?;
+            let (y, taps, pools) = m.verify_block(&proposals[..width], predicted, Some(&draft))?;
             let logits = y.as_logical_slice::<f32>()?;
             assert_eq!(logits.len(), width * vocab);
             for (i, row) in logits.chunks_exact(vocab).enumerate() {
@@ -100,6 +106,59 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
             }
             draft.capture(m, &taps, 0..keep)?;
             assert_eq!(digest(m)?, serial[keep - 1].1, "width {width} keep {keep}");
+        }
+    }
+    m.cache().restore(&start)?;
+    let next = |model: &mut Flash1017| -> Result<[u8; 32]> {
+        let block = draft.propose(model, 1002)?;
+        let mut hash = Sha256::new();
+        hash.update(bytemuck::cast_slice(block.ids.as_logical_slice::<i32>()?));
+        hash.update(bytemuck::cast_slice(
+            block.confidence.as_logical_slice::<f32>()?,
+        ));
+        Ok(hash.finalize().into())
+    };
+    for pos in 507..=511 {
+        prefill(&mut session, &prompt[..pos])?;
+        let m = &mut session.model;
+        assert_eq!(m.cache().position(), pos);
+        let anchor = m.cache().snapshot()?;
+        let initial = digest(m)?;
+        let mut expected = Vec::new();
+        for token in proposals {
+            let (_, taps, _) = m.verify_block(&[token], false, None)?;
+            draft.capture(m, &taps, 0..1)?;
+            expected.push((digest(m)?, next(m)?));
+        }
+        for width in 1..=6 {
+            for keep in 1..=width {
+                for (predicted, reject) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    if reject && !eligible {
+                        continue;
+                    }
+                    m.cache().restore(&anchor)?;
+                    if predicted {
+                        draft.predict(m, proposals[0])?;
+                    }
+                    let (_, mut taps, pools) =
+                        m.verify_block(&proposals[..width], predicted, Some(&draft))?;
+                    taps.verify_private(eligible, reject)?;
+                    if keep < width {
+                        m.cache().retain_verified(&anchor, keep, pools)?;
+                    }
+                    draft.capture(m, &taps, 0..keep)?;
+                    assert_eq!((digest(m)?, next(m)?), expected[keep - 1],
+                               "position {pos} width {width} keep {keep} invalid {reject} seeded {predicted}");
+                }
+            }
+            // Drop a completed, unpublished tail, as on draw cancellation.
+            m.cache().restore(&anchor)?;
+            let (_, taps, _) = m.verify_block(&proposals[..width], false, Some(&draft))?;
+            drop(taps);
+            m.cache().restore(&anchor)?;
+            assert_eq!(digest(m)?, initial);
         }
     }
     Ok(())

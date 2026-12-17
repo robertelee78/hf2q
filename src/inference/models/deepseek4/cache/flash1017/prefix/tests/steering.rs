@@ -44,7 +44,7 @@ fn trained_steering_routes() -> Result<()> {
     ensure!(key.is_some() == glp_alpha.is_some());
     println!("F1 logits={result} policy={:?}", key.map(hex::encode));
     model.cache().restore(&empty)?;
-    let (verified, _, _) = model.verify_block(&ids, false)?;
+    let (verified, _, _) = model.verify_block(&ids, false, None)?;
     ensure!(digest(&verified)? == result, "verify differs from captured target");
     model.cache().restore(&empty)?;
     ensure!(digest(&model.forward(&ids)?)? == result, "cold target differs");
