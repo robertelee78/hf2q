@@ -1,20 +1,22 @@
-//! Seed the draft windows in the same command as the committed target rows.
-//! PendingAppend owns publication: a failed cohort cannot advance any cursor.
+//! Confirmed rows seed their live windows in the target command. Verification
+//! projects only into private tiles until the sampler decides how much to keep.
 use super::*;
 
 pub(in super::super) struct Seed {
     taps: MainTaps,
-    rings: [MlxBuffer; STAGES],
+    capture: Option<([MlxBuffer; STAGES], Rotary)>,
 }
 
 impl Seed {
     pub(in super::super) fn prepare(
         device: &MlxDevice,
-        cfg: &Arc<Deepseek4Config>,
+        draft: &Draft,
         cache: &Cache,
         slot: usize,
         step: Step,
         rows: usize,
+        served: bool,
+        tentative: bool,
     ) -> Result<Self> {
         let end = cache
             .position()
@@ -26,9 +28,20 @@ impl Seed {
             step == Step::Replay || start == cache.progress().draft,
             "noncontiguous DSpark seed"
         );
+        ensure!(
+            end <= draft.weights.config().context_length,
+            "DSpark context exhausted"
+        );
+        let capture = if tentative {
+            None
+        } else {
+            let keep = count.min(WINDOW);
+            let rotary = Rotary::for_forward(device, &draft.slot, end - keep, keep, served)?;
+            Some((cache.draft_views()?, rotary))
+        };
         Ok(Self {
-            taps: MainTaps::for_slot(device, cfg, slot, start, count)?,
-            rings: cache.draft_views()?,
+            taps: MainTaps::for_slot(device, &draft.slot, slot, start, count)?,
+            capture,
         })
     }
 
@@ -37,7 +50,7 @@ impl Seed {
     }
 
     pub(in super::super) fn encode(
-        &self,
+        &mut self,
         draft: &Draft,
         slot: usize,
         target: &mut Encode<'_, '_>,
@@ -50,22 +63,15 @@ impl Seed {
                 && self.taps.values.shape()[0] == target.rows,
             "foreign DSpark seed"
         );
-        ensure!(
-            end <= draft.weights.config().context_length,
-            "DSpark context exhausted"
-        );
+        let Some((rings, rotary)) = &self.capture else {
+            self.taps.projected = draft.project_verified(target, &self.taps)?;
+            return Ok(());
+        };
         // As in serial capture, keep the exact final window. Project each
         // lane separately: the FC reduction depends on its input row count.
         let rows = target.rows.min(WINDOW);
         let start = end - rows;
         let features = self.taps.features(target.rows - rows..target.rows)?;
-        let rotary = Rotary::for_forward(
-            target.device,
-            target.cfg,
-            start,
-            rows,
-            target.served.is_some(),
-        )?;
         let mut graph = Encode {
             session: target.session,
             registry: target.registry,
@@ -78,10 +84,10 @@ impl Seed {
             start,
             rows,
             invalid: target.invalid,
-            rotary: &rotary,
+            rotary,
         };
-        graph.prepare_phases(&rotary, start)?;
+        graph.prepare_phases(rotary, start)?;
         let main = graph.draft_main(&features)?;
-        graph.capture_windows(&main, &self.rings)
+        graph.capture_windows(&main, rings)
     }
 }

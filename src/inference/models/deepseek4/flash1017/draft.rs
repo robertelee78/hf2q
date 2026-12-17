@@ -146,16 +146,22 @@ impl MainTaps {
         })
     }
 
-    fn committed_end(&self, model: &Flash1017, start: usize, rows: &Range<usize>) -> Result<usize> {
+    fn committed_end(
+        &self,
+        model: &mut Flash1017,
+        slot: usize,
+        start: usize,
+        rows: &Range<usize>,
+    ) -> Result<usize> {
         ensure!(
-            self.lane == 0 && Arc::ptr_eq(&self.slot, &model.cfg),
+            self.lane == slot && Arc::ptr_eq(&self.slot, &model.cfg),
             "foreign DSpark taps"
         );
         ensure!(
             !rows.is_empty()
                 && rows.end <= self.values.shape()[0]
                 && self.start + rows.start == start
-                && self.start + rows.end <= model.cache.position(),
+                && self.start + rows.end <= model.cache_at(slot)?.position(),
             "noncontiguous DSpark main input"
         );
         Ok(self.start + rows.end)
@@ -282,11 +288,6 @@ impl Draft {
         Ok(())
     }
 
-    fn bound_position(&self, model: &Flash1017) -> Result<usize> {
-        self.check_target(model)?;
-        Ok(model.cache.progress().draft)
-    }
-
     // The verification tail still owns the session and its prepared phases.
     // Encode after the layer scratch has left scope. Preserve the target's
     // validation flag even when a rejected draft row proves invalid.
@@ -340,18 +341,31 @@ impl Draft {
         taps: &MainTaps,
         rows: Range<usize>,
     ) -> Result<()> {
-        let mut start = self.bound_position(model)?;
+        self.capture_at(model, 0, taps, rows)
+    }
+
+    pub(super) fn capture_at(
+        &self,
+        model: &mut Flash1017,
+        slot: usize,
+        taps: &MainTaps,
+        rows: Range<usize>,
+    ) -> Result<()> {
+        self.check_target(model)?;
+        let served = model.served.is_some();
+        let cache = model.cache_at(slot)?;
+        let mut start = cache.progress().draft;
         // A completed CED replay overwrites every draft key. No row from
         // the stale interval may be read or advertised as a partial hit.
-        if model.served.is_some()
+        if served
             && start < taps.start
             && rows == (0..WINDOW)
-            && taps.start + WINDOW == model.cache.position()
-            && model.cache.progress().decoder == model.cache.position()
+            && taps.start + WINDOW == cache.position()
+            && cache.progress().decoder == cache.position()
         {
             start = taps.start;
         }
-        let end = taps.committed_end(model, start, &rows)?;
+        let end = taps.committed_end(model, slot, start, &rows)?;
         ensure!(
             end <= self.weights.config().context_length,
             "DSpark context exhausted"
@@ -369,7 +383,7 @@ impl Draft {
             // A fault on a rejected row must not fail the accepted prefix.
             // Re-evaluate only the kept rows on the existing path below.
             if invalid.as_slice::<u32>()?[0] == 0 {
-                let mut rings = model.cache.draft_views()?;
+                let mut rings = model.cache_at(slot)?.draft_views()?;
                 let offset = start % WINDOW;
                 let first = rows.len().min(WINDOW - offset);
                 let rest = rows.len() - first;
@@ -380,7 +394,7 @@ impl Draft {
                     dst[offset * DIM..(offset + first) * DIM].copy_from_slice(&src[..first * DIM]);
                     dst[..rest * DIM].copy_from_slice(&src[first * DIM..]);
                 }
-                return model.cache.publish_draft(end);
+                return model.cache_at(slot)?.publish_draft(end);
             }
             tracing::debug!(
                 start,
@@ -392,7 +406,7 @@ impl Draft {
         // would be overwritten before the next proposal, so skip their FC too.
         let keep = rows.len().min(WINDOW);
         let features = taps.features(rows.end - keep..rows.end)?;
-        let rings = model.cache.draft_views()?;
+        let rings = model.cache_at(slot)?.draft_views()?;
         submit(
             model,
             &self.weights,
@@ -406,7 +420,7 @@ impl Draft {
                 Ok(None)
             },
         )?;
-        model.cache.publish_draft(end)
+        model.cache_at(slot)?.publish_draft(end)
     }
 
     /// The anchor is not in the cache yet. Block KV is temporary; neither
@@ -446,6 +460,10 @@ impl Draft {
         finish: impl FnOnce(DraftBlock) -> T,
     ) -> Result<T> {
         self.check_target(model)?;
+        ensure!(
+            slot == 0 || !matches!(output, HeadOutput::ProposalScratch),
+            "Engram seed prefetch requires slot zero"
+        );
         let cache = model.cache_at(slot)?;
         let position = cache.progress().draft;
         ensure!(
@@ -497,7 +515,7 @@ impl Draft {
             .as_mut()
             .context("expected standalone DSpark")?;
         let start = standalone.position.context("discard failed DSpark state")?;
-        let end = taps.committed_end(model, start, &rows)?;
+        let end = taps.committed_end(model, 0, start, &rows)?;
         ensure!(
             start == 0 || rows.len() == 1,
             "expected one DSpark main row"
