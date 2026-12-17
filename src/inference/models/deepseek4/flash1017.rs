@@ -86,6 +86,7 @@ enum HeadOutput {
 
 enum Gather<'a> {
     Reading(EngramPrefetch<'a>),
+    Staged(EngramPrefetch<'a>, &'a [u64], usize),
     Verifying(EngramPrefetch<'a>),
     Ready(&'a [half::bf16]),
     AfterFirst(&'a mut EngramReader, &'a [u64]),
@@ -457,7 +458,7 @@ impl Flash1017 {
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
         };
-        let hashes = &mut self.hashes[..extra.engram.output_len(rows)?];
+        let (hashes, spare) = self.hashes.split_at_mut(extra.engram.output_len(rows)?);
         let (executor, registry) = self.ctx.split();
         let device = executor.device();
         let image = ImageRows::prepare(device, &self.weights, self.shape, &self.cache, tokens, images)?;
@@ -481,13 +482,10 @@ impl Flash1017 {
         let storage = append.storage();
         // Submit only work independent of the lookup. Sampling and
         // cache publication stay outside the submitted prefix.
-        let overlap_decode = step == Step::All
-            && (rows == 1 || (taps.is_some() && rows <= 6))
-            && self.served.is_some()
+        let overlap_first = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && self.glp.is_none()
             && text_mask.is_none()
-            && scratch.next.is_empty()
             && super::submission::retained_reference_pipeline_enabled()
             && matches!(
                 cfg.layer_plans.first(),
@@ -497,7 +495,24 @@ impl Flash1017 {
                 })
             );
         #[cfg(test)]
-        let overlap_decode = overlap_decode && !trace::capturing();
+        let overlap_first = overlap_first && !trace::capturing();
+        let overlap_decode = overlap_first
+            && step == Step::All
+            && (rows == 1 || (taps.is_some() && rows <= 6))
+            && scratch.next.is_empty();
+        let stage = overlap_first
+            && step == Step::Encode
+            && rows >= 2048
+            && taps.is_none()
+            && spare.len() >= hashes.len();
+        #[cfg(test)]
+        let stage = stage && !DISABLE_LEAD.get();
+        let staged_layer = match (stage, &self.served, extra.engram.layers()) {
+            (true, Some(served), &[1, later]) if (2..served.split).contains(&(later as usize)) => {
+                Some(later as usize)
+            }
+            _ => None,
+        };
         let prefetch = if std::mem::take(&mut scratch.primed) {
             Gather::Ready(
                 self.reader
@@ -519,6 +534,20 @@ impl Flash1017 {
             Gather::Verifying(self.reader.prefetch_decode(hashes)?)
         } else if overlap_decode {
             Gather::AfterFirst(&mut self.reader, hashes)
+        } else if let Some(later) = staged_layer {
+            // The half-width lead leaves room for one layer-major permutation.
+            // The next chunk recomputes its own hashes after both uploads.
+            let cols = extra.engram.columns_per_layer();
+            let (early, late) = spare[..hashes.len()].split_at_mut(rows * cols);
+            for ((pair, a), b) in hashes
+                .chunks_exact(cols * 2)
+                .zip(early.chunks_exact_mut(cols))
+                .zip(late.chunks_exact_mut(cols))
+            {
+                a.copy_from_slice(&pair[..cols]);
+                b.copy_from_slice(&pair[cols..]);
+            }
+            Gather::Staged(self.reader.prefetch(early)?, late, later)
         } else {
             Gather::Reading(self.reader.prefetch_flash1017(hashes, rows)?)
         };
@@ -586,8 +615,8 @@ impl Flash1017 {
         })();
         let next = std::mem::take(&mut scratch.next);
         if encoded.is_ok() && !next.is_empty() {
-            // Layer uploads own their bytes. Drain both commands even when
-            // the gather or either GPU command fails before publication.
+            // Layer uploads own their bytes. Drain every command even when
+            // a gather or GPU command fails before publication.
             let submitted = session.commit();
             tracing::debug!(start, rows, next = next.len(), "Flash-1017 Engram read-ahead");
             let prepared = (|| -> Result<()> {
@@ -597,7 +626,9 @@ impl Flash1017 {
                 Ok(())
             })();
             let tail = submitted.wait_until_completed();
+            let lead = drain_prefix(first);
             drain_prefix(prefix)?;
+            lead?;
             tail?;
             prepared?;
         } else {
@@ -767,7 +798,11 @@ impl<'a> Encode<'a, '_> {
             );
         #[cfg(test)]
         let lead = lead && !DISABLE_LEAD.get();
-        let early = lead || matches!(&gather, Gather::AfterFirst(..) | Gather::Verifying(_));
+        let early = lead
+            || matches!(
+                &gather,
+                Gather::AfterFirst(..) | Gather::Verifying(_) | Gather::Staged(..)
+            );
         if early {
             state = self.layer(
                 0,
@@ -794,14 +829,31 @@ impl<'a> Encode<'a, '_> {
                 *first = Some(command);
             }
         }
-        let selected = match gather {
+        let mut start_layer = usize::from(early);
+        let mut pending = None;
+        let mut selected: &[half::bf16] = match gather {
+            Gather::Staged(job, ids, later) => {
+                let (next, read) = job.wait_then(ids, |rows| {
+                    self.layer(
+                        1, &mut scratch.pool, storage, pass, state, rows, width, flash, None,
+                        None, None, false,
+                    )
+                })?;
+                state = next;
+                start_layer = 2;
+                pending = Some((later, read));
+                &[]
+            }
             Gather::Reading(job) | Gather::Verifying(job) => job.wait()?,
             Gather::Ready(rows) => rows,
             Gather::AfterFirst(reader, ids) => reader.prefetch_flash1017(ids, 1)?.wait()?,
         };
-        let start_layer = usize::from(early);
         let mut cropped = None;
         for layer in start_layer..self.cfg.layer_plans.len() {
+            if pending.as_ref().is_some_and(|(later, _)| *later == layer) {
+                *prefix = Some(self.submit_layer_prefix()?);
+                selected = pending.take().unwrap().1.wait()?;
+            }
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
             {
@@ -864,15 +916,14 @@ impl<'a> Encode<'a, '_> {
                 vec![self.rows, width],
                 "Engram layer rows",
             )?;
-            let per_token = selected.len() / self.rows;
-            for (dest, token) in gathered
-                .as_mut_slice::<u16>()?
-                .chunks_exact_mut(width)
-                .zip(selected.chunks_exact(per_token))
-            {
-                dest.copy_from_slice(
-                    token[slot * width..(slot + 1) * width].reinterpret_cast(),
-                );
+            let dest = gathered.as_mut_slice::<u16>()?;
+            if selected.len() == dest.len() {
+                dest.copy_from_slice(selected.reinterpret_cast());
+            } else {
+                let per_token = selected.len() / self.rows;
+                for (out, token) in dest.chunks_exact_mut(width).zip(selected.chunks_exact(per_token)) {
+                    out.copy_from_slice(token[slot * width..(slot + 1) * width].reinterpret_cast());
+                }
             }
             return self.inject_engram(layer, input, &gathered, text_mask).map(Some);
         }

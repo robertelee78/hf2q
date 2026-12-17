@@ -661,6 +661,18 @@ impl<'a> EngramPrefetch<'a> {
             .finish(self.rows, self.ready)
     }
 
+    /// The first upload must own its bytes before the same staging can
+    /// serve a second layer. Never start the next job on a failed upload.
+    pub(in crate::inference::models::deepseek4) fn wait_then<T>(
+        mut self,
+        next: &[u64],
+        consume: impl FnOnce(&[bf16]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, Self)> {
+        let reader = self.reader.take().expect("owned prefetch reader");
+        let value = consume(reader.finish(self.rows, self.ready)?)?;
+        Ok((value, reader.prefetch(next)?))
+    }
+
     pub fn cancel(mut self) -> Result<()> {
         self.reader
             .take()
