@@ -67,6 +67,7 @@ pub(crate) struct PromptScratch<'a> {
     pub(crate) next: &'a [u32],
     primed: bool,
     primed_seed: bool,
+    verification: Option<(&'a Draft, &'a mut Option<draft::Projected>)>,
     wide_lead: bool,
     #[cfg(test)]
     disable_wide_lead: bool,
@@ -336,12 +337,14 @@ impl Flash1017 {
         &mut self,
         tokens: &[u32],
         predicted: bool,
+        draft: Option<&Draft>,
     ) -> Result<(MlxBuffer, MainTaps, VerifiedPools)> {
         ensure!(
             tokens.len() <= ced::WINDOW,
             "verification exceeds attention ring"
         );
-        let taps = MainTaps::allocate(self, tokens.len())?;
+        let mut taps = MainTaps::allocate(self, tokens.len())?;
+        let mut projected = None;
         let mut pools = VerifiedPools::new();
         let logits = self
             .forward_inner(
@@ -352,10 +355,12 @@ impl Flash1017 {
                 (tokens.len() > 1).then_some(&mut pools),
                 &mut PromptScratch {
                     primed_seed: predicted && self.served.is_some(),
+                    verification: draft.map(|d| (d, &mut projected)),
                     ..Default::default()
                 },
             )?
             .context("missing verification logits")?;
+        taps.projected = projected;
         Ok((logits, taps, pools))
     }
 
@@ -643,7 +648,7 @@ impl Flash1017 {
                 .wide_lead
                 .then(super::forward_support::WideLead::enter);
             // Join the reader at the first layer that depends on its rows.
-            graph.layers(
+            let logits = graph.layers(
                 storage,
                 &mut pass,
                 state,
@@ -658,7 +663,15 @@ impl Flash1017 {
                 tail.as_ref(),
                 scratch,
                 &mut prefix,
-            )
+            )?;
+            // The target and its taps are complete in this command. No
+            // window is visible until the draw and any rollback succeed.
+            if overlap_decode {
+                if let (Some(taps), Some((draft, dst))) = (taps, scratch.verification.take()) {
+                    *dst = draft.project_verified(&mut graph, taps)?;
+                }
+            }
+            Ok::<_, anyhow::Error>(logits)
         })();
         let next = std::mem::take(&mut scratch.next);
         if encoded.is_ok() && !next.is_empty() {

@@ -61,7 +61,7 @@ fn cycle(
     let anchor = model.cache().snapshot()?;
     let result: Result<Verified> = (|| {
         let start = Instant::now();
-        let (mut logits, taps, pools) = model.verify_block(inputs, predicted)?;
+        let (mut logits, taps, pools) = model.verify_block(inputs, predicted, Some(draft))?;
         receipt.verify += start.elapsed();
         let [rows, width] = *logits.shape() else {
             anyhow::bail!("invalid DSpark verification logits")
