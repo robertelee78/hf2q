@@ -1821,6 +1821,15 @@ restores the block checkpoint; fatal Metal failures retire the worker. Fingerpri
 the exact draft digest, depth and row policy. Prompt and recovery anchors
 include all three draft windows. This diagnostic is not a performance default.
 
+With adaptive single-slot DSpark enabled on M5 Ultra, text-only requests can
+propose five tokens from a previous occurrence of the same 24-token suffix
+(including the pending seed). Search only the last 65,536 committed IDs of
+this request and take the newest match with five committed successors.
+Otherwise use the ordinary DSpark policy. A copy skips prediction, not target
+verification, rollback or draft-window capture. It does not prime the Engram
+seed or train DSpark confidence bins. Report copy rounds separately by number
+of accepted proposals; neither source counts guesses as delivered tokens.
+
 Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.
