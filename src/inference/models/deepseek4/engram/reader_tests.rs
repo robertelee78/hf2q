@@ -322,6 +322,41 @@ fn sequential_layers_reuse_staging_only_after_a_successful_consumer() {
 }
 
 #[test]
+fn striped_lead_preserves_ragged_repeats_and_next_upload_after_failure() {
+    const N: usize = 16 * 1024 + 3;
+    let payload = (0..N as u16)
+        .map(|i| i.to_le_bytes().repeat(ENGRAM_ROW_WIDTH))
+        .collect::<Vec<_>>();
+    let fixture = fixture(30, None, &payload, Vec::new());
+    let mut reader = reader(&fixture, 16, N + 6);
+    let hook = install_hook(&mut reader);
+    let mut rows = (0..N as u64).rev().collect::<Vec<_>>();
+    rows.extend([0, 1, 2047, 2048, 16386, 16386]);
+    lock(&hook.state).fail_next = true;
+    assert!(reader.prefetch_lead(&rows).unwrap().wait().is_err());
+    assert!(reader.prepared_rows(&rows).is_none());
+    lock(&hook.state).offsets.clear();
+    let job = reader.prefetch_lead(&rows).unwrap();
+    let (_, next) = job
+        .wait_then(&[99, 100, 99], |values| {
+            assert_eq!(values.len(), rows.len() * ENGRAM_ROW_WIDTH);
+            for (&id, row) in rows.iter().zip(values.chunks_exact(ENGRAM_ROW_WIDTH)) {
+                assert!(row.iter().all(|value| value.to_bits() == id as u16));
+            }
+            assert_eq!(lock(&hook.state).offsets.len(), N);
+            Ok(())
+        })
+        .unwrap();
+    let actual = next
+        .wait()
+        .unwrap()
+        .chunks_exact(ENGRAM_ROW_WIDTH)
+        .map(|row| row[0].to_bits())
+        .collect::<Vec<_>>();
+    assert_eq!(actual, [99, 100, 99]);
+}
+
+#[test]
 fn selection_order_duplicates_and_unique_sorted_physical_reads() {
     let fixture = bf16_fixture();
     let mut reader = reader(&fixture, 2, 12);
