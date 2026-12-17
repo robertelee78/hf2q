@@ -263,11 +263,15 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
     let suffix = |model: &mut Flash1017, staged: bool| -> Result<_> {
         let mut digest = Sha256::new();
         let mut scratch = PromptScratch::default();
-        for rows in [31, 32, 160, 528, 1] {
+        // Compare compact and widened attention, including both sides of
+        // the short vector tail boundary (256 + 17 and 256 + 18).
+        for rows in [31, 32, 160, 273, 274, 528, 1] {
             let prior = LEAD_SUBMITTED.get();
             scratch.scheduled_rows = rows;
             DISABLE_LEAD.set(!staged);
+            attention::WIDEN_SUFFIX.set(!staged);
             let result = model.prompt_chunk(&prompt[..rows], &[], 0, draft.as_ref(), &mut scratch);
+            attention::WIDEN_SUFFIX.set(false);
             DISABLE_LEAD.set(false);
             let logits = result?.context("missing continuation logits")?;
             assert_eq!(LEAD_SUBMITTED.get() - prior, usize::from(staged && rows >= 32));

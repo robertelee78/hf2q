@@ -91,7 +91,28 @@ impl Rotary {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WIDEN_SUFFIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn vector_output_tail(rows: usize) -> bool {
+    rows < 1024 && (1..=17).contains(&(rows % SPAN))
+}
+
 impl<'a> Encode<'a, '_> {
+    fn compact_attention(&self) -> bool {
+        #[cfg(test)]
+        if trace::capturing() || (self.rows < 2048 && WIDEN_SUFFIX.get()) {
+            return false;
+        }
+        self.rows >= 32
+            && self.served.is_some()
+            && matches!(self.weights, GraphWeights::Target(_))
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra")
+    }
+
     pub(super) fn attention_phases(&self, layer: usize) -> &'a MlxBuffer {
         if self.cfg.layer_plans[layer].ratio() != 0 {
             &self.rotary.compressed
@@ -164,10 +185,12 @@ impl<'a> Encode<'a, '_> {
         };
         let output = alloc(
             self.device,
-            // Wide served heads are already BF16 after inverse rotation.
-            // Keep them compact through the grouped A projection.
+            // Inverse rotation already rounds to BF16. Keep those bits
+            // through grouped A, except when its tail needs the vector fold.
             if self.served.is_none()
-                || (self.rows >= 2048 && matches!(self.shape, DeepSeek41Shape::Main))
+                || (self.compact_attention()
+                    && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024)
+                    && !vector_output_tail(self.rows))
             {
                 DType::BF16
             } else {
@@ -494,14 +517,8 @@ impl<'a> Encode<'a, '_> {
         let qr = self.norm(&a, &format!("blk.{layer}.attn_q_a_norm.weight"))?;
         // Only q_a is normalized. There is no per-head normalization after q_b.
         let name = format!("blk.{layer}.attn_q_b.weight");
-        let bulk = self.rows >= 2048
-            && self.served.is_some()
-            && matches!(self.weights, GraphWeights::Target(_))
-            && matches!(self.shape, DeepSeek41Shape::Main);
-        // A trace retains the unrotated projection; keep that buffer immutable.
-        #[cfg(test)]
-        let bulk = bulk && !trace::capturing();
-        if bulk {
+        // A trace retains the unrotated projection, so it never takes this path.
+        if self.compact_attention() {
             let (weight, source) = self.weights.projection_ref(&name)?;
             if source == mlx_native::GgmlType::F32
                 && weight.buffer.dtype() == DType::BF16
@@ -619,17 +636,10 @@ impl<'a> Encode<'a, '_> {
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let name = format!("blk.{layer}.attn_output_b.weight");
-        // Wide grouped A already rounds each result to BF16. Keep it in
+        // Grouped A already rounds each result to BF16. Keep it in
         // that representation only when B would pack it straight back.
-        let compact = values.dtype() == DType::BF16
-            && self.rows >= 2048
-            && self.served.is_some()
-            && matches!(self.shape, DeepSeek41Shape::Main)
-            && matches!(self.weights, GraphWeights::Target(_))
-            && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024);
-        #[cfg(test)]
-        let compact = compact && !trace::capturing();
-        if compact {
+        let widened;
+        let values = if values.dtype() == DType::BF16 && self.served.is_some() {
             let (b, source) = self.weights.projection_ref(&name)?;
             let a = self
                 .weights
@@ -653,7 +663,12 @@ impl<'a> Encode<'a, '_> {
                 self.project_spans(&mid, b.buffer, &out, 0, false)?;
                 return Ok(out);
             }
-        }
+            // Noncompact weights still require the original F32 group input.
+            widened = self.f32(values)?;
+            &widened
+        } else {
+            values
+        };
         // Packed O-A rounds to BF16 before widening. Keep only those bits
         // when O-B can read them directly, without touching singleton HC.
         let verify = (4..=6).contains(&self.rows)
@@ -751,7 +766,7 @@ impl<'a> Encode<'a, '_> {
                 "served grouped projection",
             )?;
             let tail = rows % SPAN;
-            let vector = grouped && rows < 1024 && (1..=17).contains(&tail);
+            let vector = grouped && vector_output_tail(rows);
             self.project_spans(input, weights, &out, if vector { tail } else { 0 }, vector)?;
             return Ok(out);
         }
