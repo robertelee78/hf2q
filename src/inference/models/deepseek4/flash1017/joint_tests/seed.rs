@@ -1,0 +1,155 @@
+//! Same trained tokens and schedule through the serial capture oracle and
+//! reordered cohorts. Hash full cache images, logits and proposal outputs.
+use super::*;
+use sha2::{Digest, Sha256};
+
+fn loaded() -> Result<(Flash1017, Draft)> {
+    let path = std::env::var_os("MODEL").context("set MODEL")?;
+    let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
+    let companion = bundle
+        .manifest()
+        .companions
+        .iter()
+        .find(|c| c.file.name == "dspark.gguf")
+        .context("missing DSpark")?;
+    let draft = GgufFile::open(&bundle.generation_dir().join(&companion.file.name))?;
+    let gguf = GgufFile::open(bundle.first_shard_path())?;
+    let text = &bundle.manifest().text;
+    let table = gguf
+        .tensor_info(ENGRAM_TABLE_NAME)
+        .context("missing Engram")?;
+    let identity = CacheIdentity {
+        glp_sha256: None,
+        model_sha256: hex::decode(&text.identity_sha256)?.try_into().unwrap(),
+        engram_sha256: hex::decode(&text.shards[table.shard_index].sha256)?
+            .try_into()
+            .unwrap(),
+        replay: ReplayPolicy::CedLastWindow,
+        attention: AttentionPrecision::F16,
+        flash_attention: true,
+        output_head: OutputHead::Q8Group64,
+        draft: DraftPolicy::Dspark {
+            artifact_sha256: hex::decode(&companion.file.sha256)?.try_into().unwrap(),
+            exact_rows: false,
+            adaptive: true,
+            depth: 5,
+        },
+    };
+    let (mut model, draft) =
+        Flash1017::load_dspark(gguf, &draft, GpuContext::new()?, identity, 4096, 2048, None)?;
+    model.provision_slots(4)?;
+    Ok((model, draft))
+}
+
+fn fingerprint(
+    model: &mut Flash1017,
+    draft: &Draft,
+    slot: usize,
+    logits: Option<&MlxBuffer>,
+) -> Result<[u8; 32]> {
+    let cache = model.cache_at(slot)?;
+    let mut digest = Sha256::new();
+    cache.write_image(&mut digest)?;
+    let end = cache.position();
+    let current = cache.progress();
+    if let Some(logits) = logits {
+        assert_eq!((current.draft, current.decoder), (end, end));
+        let row = logits.as_logical_slice::<f32>()?;
+        assert!(row.len() >= 100_000 && row.iter().all(|v| v.is_finite()));
+        digest.update(bytemuck::cast_slice::<_, u8>(row));
+        let candidate = draft.propose_at(model, slot, 3476)?;
+        digest.update(bytemuck::cast_slice::<_, u8>(
+            candidate.ids.as_logical_slice::<i32>()?,
+        ));
+        digest.update(bytemuck::cast_slice::<_, u8>(
+            candidate.logits.as_logical_slice::<f32>()?,
+        ));
+        digest.update(bytemuck::cast_slice::<_, u8>(
+            candidate.confidence.as_logical_slice::<f32>()?,
+        ));
+    } else {
+        assert!(current.draft < end);
+        assert!(draft.propose_at(model, slot, 3476).is_err());
+    }
+    Ok(digest.finalize().into())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text, DSpark and exclusive M5 Ultra"]
+fn trained_joint_dspark_seeds() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded()?;
+    let anchors = (0..4)
+        .map(|i| model.cache_at(i)?.snapshot())
+        .collect::<Result<Vec<_>>>()?;
+    let ids: Vec<u32> = (1000..1000 + 4 * 3072).collect();
+    let schedule = [
+        [(17, Some(0)), (17, Some(0)), (126, Some(0)), (201, Some(0))],
+        [(512, Some(896)); 4],
+        [(512, Some(384)); 4],
+        [(384, Some(0)); 4],
+        [(1, None); 4],
+        [(512, Some(384)), (384, Some(0)), (200, Some(0)), (1, None)],
+        [(384, Some(0)), (1, None), (1, None), (1, None)],
+    ];
+    let tokens = |i: usize, off: usize, n: usize| &ids[i * 3072 + off..i * 3072 + off + n];
+    let mut expected = vec![[[0u8; 32]; 4]; schedule.len()];
+    for slot in 0..4 {
+        model.cache().restore(&anchors[0])?;
+        let mut pos = 0;
+        let mut scratch = PromptScratch::default();
+        for (index, lanes) in schedule.iter().enumerate() {
+            let (n, remaining) = lanes[slot];
+            let rows = tokens(slot, pos, n);
+            let output = if let Some(left) = remaining {
+                model.prompt_chunk(rows, &[], left, Some(&draft), &mut scratch)?
+            } else {
+                let (output, taps) = model.forward_with_taps(rows)?;
+                draft.capture(&mut model, &taps, 0..n)?;
+                Some(output)
+            };
+            expected[index][slot] = fingerprint(&mut model, &draft, 0, output.as_ref())?;
+            pos += n;
+        }
+    }
+    let restore = |model: &mut Flash1017| -> Result<()> {
+        for (i, anchor) in anchors.iter().enumerate() {
+            model.cache_at(i)?.restore(anchor)?;
+        }
+        Ok(())
+    };
+    restore(&mut model)?;
+    let pair = [0, 1].map(|i| (i, tokens(i, 0, 17), &[] as &[ImageSpan], Some(0)));
+    assert!(model.serve_batch(&pair).is_err());
+    joint::SWAP_SEEDS.set(true);
+    let swapped = model.serve_cohort(&pair, Some(&draft));
+    joint::SWAP_SEEDS.set(false);
+    assert!(
+        format!("{:#}", swapped.err().context("foreign seed published")?)
+            .contains("foreign DSpark seed")
+    );
+    for slot in 0..2 {
+        let cache = model.cache_at(slot)?;
+        assert_eq!(cache.position(), 0);
+        assert!(cache.snapshot().is_err());
+    }
+    for order in [[2, 0, 3, 1], [1, 3, 0, 2]] {
+        restore(&mut model)?;
+        let mut pos = [0; 4];
+        for (index, lanes) in schedule.iter().enumerate() {
+            let requests = order.map(|slot| {
+                let (n, remaining) = lanes[slot];
+                let input = tokens(slot, pos[slot], n);
+                pos[slot] += n;
+                (slot, input, &[] as &[ImageSpan], remaining)
+            });
+            let outputs = model.serve_cohort(&requests, Some(&draft))?;
+            assert_eq!(outputs.len(), 4);
+            for (slot, out) in order.into_iter().zip(&outputs) {
+                let actual = fingerprint(&mut model, &draft, slot, out.as_ref())?;
+                assert_eq!(actual, expected[index][slot], "slot {slot} step {index}");
+            }
+        }
+    }
+    Ok(())
+}

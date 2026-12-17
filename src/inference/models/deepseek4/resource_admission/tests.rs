@@ -452,3 +452,28 @@ fn shared_plan_report_requires_all_configured_flash1017_slots() {
     assert!(below_one.contains("V4.1 shared-source KV bytes per slot"));
     assert!(below_one.contains("resource fit does not authorize serving"));
 }
+
+#[test]
+fn draft_reserves_each_slots_kv_and_restore_state_but_shares_weights_and_taps() {
+    let (_directory, gguf) = fixture(true);
+    let rings = 3 * 128 * 512 * 2;
+    for slots in 1..=4 {
+        let mut plan = ResourcePlan::from_gguf(&gguf, 129, slots, policy()).unwrap();
+        let base = plan.known_required_bytes().unwrap();
+        let target = plan.shared_kv.unwrap();
+        let per_slot = target.resident_bytes_per_slot + rings;
+        let count = u64::from(slots);
+        let rows = plan.envelope.prefill_rows.min(129 * count);
+        let checkpoint = target.window_bytes + target.compressor_state_bytes + 3 * rings;
+        let expected = base + 37 + (rings + checkpoint) * count + rows * (3 * 5120 + 4) * 4;
+        plan.include_dspark(per_slot, 37, 5120).unwrap();
+        assert_eq!(plan.kv_commitment_bytes().unwrap(), per_slot * count);
+        assert_eq!(plan.known_required_bytes().unwrap(), expected);
+        plan.require_admission(&capacity(expected, 0, 1 << 40))
+            .unwrap();
+        assert!(plan
+            .require_admission(&capacity(expected, 1, 1 << 40))
+            .is_err());
+        assert!(plan.include_dspark(per_slot, 37, 5120).is_err());
+    }
+}

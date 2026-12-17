@@ -7,6 +7,7 @@ pub(crate) use cache_plan::SharedKvPlan;
 mod resident;
 pub(crate) use resident::ResidentWeightPlan;
 mod calibration;
+mod draft;
 mod report;
 mod scratch_bounds;
 

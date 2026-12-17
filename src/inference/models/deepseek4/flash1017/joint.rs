@@ -7,6 +7,7 @@ mod sweep;
 #[cfg(test)]
 thread_local! {
     pub(super) static POISON_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SWAP_SEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -21,6 +22,7 @@ pub(super) struct Slot {
 }
 
 struct Lane<'a> {
+    slot: usize,
     order: usize,
     tokens: &'a [u32],
     image: Option<&'a ImageRows>,
@@ -99,6 +101,7 @@ impl Flash1017 {
             requests
                 .iter()
                 .map(|&(slot, ids)| (slot, ids, &[][..], Intent::All)),
+            None,
         )?
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -114,6 +117,7 @@ impl Flash1017 {
             lanes
                 .iter()
                 .map(|&(slot, ids, images)| (slot, ids, images, Intent::All)),
+            None,
         )?
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -124,26 +128,45 @@ impl Flash1017 {
         &mut self,
         lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
     ) -> Result<Vec<Option<MlxBuffer>>> {
-        self.forward_lanes(lanes.iter().map(|&(slot, ids, images, remaining)| {
-            (
-                slot,
-                ids,
-                images,
-                remaining.map_or(Intent::All, |remaining| Intent::Prompt { remaining }),
-            )
-        }))
+        self.serve_cohort(lanes, None)
+    }
+
+    pub(crate) fn serve_cohort(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.forward_lanes(
+            lanes.iter().map(|&(slot, ids, images, remaining)| {
+                (
+                    slot,
+                    ids,
+                    images,
+                    remaining.map_or(Intent::All, |remaining| Intent::Prompt { remaining }),
+                )
+            }),
+            draft,
+        )
     }
 
     fn forward_lanes<'a>(
         &mut self,
         requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)>,
+        draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
         let lane_budget = self.max_rows / self.slot_count();
         let count = requests.len();
         let mut order = [None; MAX_SLOTS];
         let mut total = 0;
         ensure!(count > 0, "empty Flash-1017 cohort");
-        ensure!(!self.identity.has_draft(), "DSpark requires target capture");
+        ensure!(
+            self.identity.has_draft() == draft.is_some(),
+            "DSpark requires target capture"
+        );
+        if let Some(draft) = draft {
+            draft.check_target(self)?;
+        }
+        let mut seeds = draft.map(|_| [const { None }; MAX_SLOTS]);
         for (index, (slot, tokens, images, intent)) in requests.enumerate() {
             ensure!(
                 slot <= self.extra_slots.len()
@@ -205,12 +228,19 @@ impl Flash1017 {
             *chunk = ImageRows::prepare(device, &self.weights, self.shape, cache, tokens, images)?;
             let image = chunk.as_ref();
             let end = offset + extra.engram.output_len(rows)?;
+            let mut draft_end = cache.progress().draft;
+            if let Some(seeds) = &mut seeds {
+                if step != Step::Encode {
+                    seeds[slot] = Some(draft::Seed::prepare(device, cfg, cache, slot, step, rows)?);
+                    draft_end = start + rows;
+                }
+            }
             let append = cache.prepare_append(
                 tokens,
                 image.map(|input| input.text.as_slice()),
                 Progress {
                     decoder: step.decoder(cache, start + rows),
-                    draft: 0,
+                    draft: draft_end,
                 },
                 &mut self.hashes[offset..end],
             )?;
@@ -218,6 +248,7 @@ impl Flash1017 {
             tails[index] = step.tail(&rotary, rows)?;
             phases[index] = Some(rotary);
             lanes.push(Lane {
+                slot,
                 order: index,
                 step,
                 replaying: false,
@@ -230,6 +261,10 @@ impl Flash1017 {
                 append,
             });
             offset = end;
+        }
+        #[cfg(test)]
+        if SWAP_SEEDS.get() {
+            seeds.as_mut().expect("DSpark test").swap(0, 1);
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let prefetch = self
@@ -265,7 +300,7 @@ impl Flash1017 {
                 });
             #[cfg(test)]
             let decode = decode && !trace::capturing();
-            let packed = count > 1 && decode;
+            let packed = count > 1 && decode && draft.is_none();
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
                 graph.prepare_phases(graph.rotary, lane.start)?;
@@ -365,7 +400,10 @@ impl Flash1017 {
                             width,
                             self.flash,
                             self.glp.as_ref(),
-                            None,
+                            seeds
+                                .as_ref()
+                                .and_then(|s| s[lane.slot].as_ref())
+                                .map(draft::Seed::taps),
                             lane.cropped
                                 .as_ref()
                                 .or_else(|| lane.image.map(|input| &input.mask)),
@@ -385,6 +423,10 @@ impl Flash1017 {
                 }
                 if lane.replaying {
                     graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+                }
+                if let (Some(draft), Some(seeds)) = (draft, &seeds) {
+                    let seed = seeds[lane.slot].as_ref().context("missing DSpark seed")?;
+                    seed.encode(draft, lane.slot, &mut graph)?;
                 }
                 *state = Some(graph.logits(
                     state.as_ref().expect("last layer"),
