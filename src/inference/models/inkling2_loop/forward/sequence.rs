@@ -11,12 +11,6 @@ mod tiny;
 const WINDOW: usize = 1024;
 
 #[derive(Clone, Copy)]
-struct Serial<'a> {
-    inputs: &'a [Vec<f32>],
-    live: &'a [f32],
-}
-
-#[derive(Clone, Copy)]
 struct Shape {
     width: usize,
     heads: usize,
@@ -364,24 +358,11 @@ impl Slot {
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
         let batch = self.validate(w, inputs, live)?;
-        let residual = self
-            .gate(o, w, batch, trace, Some(Serial { inputs, live }))?
-            .context("missing serial residual")?;
+        let residual = self.attention(o, w, batch, trace, inputs, live)?;
+        self.check_gate(trace)?;
         self.residual(w, batch, residual, trace)
     }
 
-    fn gate(
-        &mut self,
-        o: &mut Ops<'_>,
-        w: &Weights,
-        batch: state::Batch,
-        trace: &mut Trace,
-        serial: Option<Serial<'_>>,
-    ) -> Result<Option<Vec<f32>>> {
-        let residual = self.attention(o, w, batch, trace, serial)?;
-        self.check_gate(trace)?;
-        Ok(residual)
-    }
     fn check_gate(&mut self, trace: &mut Trace) -> Result<()> {
         let row = &mut self.row;
         for (name, value) in [
@@ -452,7 +433,8 @@ impl Slot {
         self.finish_output(result, trace)
     }
 
-    pub(super) fn finish(
+    #[cfg(test)]
+    fn finish(
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
@@ -460,6 +442,11 @@ impl Slot {
         out: &[f32],
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
+        let batch = self.stage_output(w, residual, out)?;
+        let result = self.writer(o, w, batch, residual, true, trace, None)?;
+        self.finish_output(result, trace)
+    }
+    fn stage_output(&mut self, w: &Weights, residual: &[f32], out: &[f32]) -> Result<state::Batch> {
         let batch = self.pending_batch(w, residual)?;
         ensure!(out.len() == w.width(), "incorrect FFN width");
         ensure!(
@@ -469,8 +456,7 @@ impl Slot {
         self.row.raw[3]
             .as_logical_mut_slice::<f32>()?
             .copy_from_slice(out);
-        let result = self.writer(o, w, batch, residual, true, trace, None)?;
-        self.finish_output(result, trace)
+        Ok(batch)
     }
 
     fn finish_output(&mut self, result: Vec<f32>, trace: &mut Trace) -> Result<Vec<f32>> {

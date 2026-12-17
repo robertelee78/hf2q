@@ -22,20 +22,18 @@ impl Slot {
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        serial: Option<Serial<'_>>,
-    ) -> Result<(mlx_native::CommandEncoder, Option<Uploads>)> {
+        inputs: &[Vec<f32>],
+    ) -> Result<(mlx_native::CommandEncoder, Uploads)> {
         let d = o.device;
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
         let mut e = d.command_encoder()?;
-        let uploads = serial
-            .map(|s| self.row.encode_inputs(d, r, &mut e, w, s.inputs))
-            .transpose()?;
+        let uploads = self.row.encode_inputs(d, r, &mut e, w, inputs)?;
         self.encode_attention(d, r, &mut e, w, batch)?;
         Ok((e, uploads))
     }
 
-    fn encode_attention(
+    pub(super) fn encode_attention(
         &mut self,
         d: &MlxDevice,
         r: &mut KernelRegistry,
@@ -103,70 +101,60 @@ impl Slot {
         w: &Weights,
         batch: state::Batch,
         trace: &mut Trace,
-        serial: Option<Serial<'_>>,
-    ) -> Result<Option<Vec<f32>>> {
+        inputs: &[Vec<f32>],
+        live: &[f32],
+    ) -> Result<Vec<f32>> {
         #[cfg(test)]
         if self.shape.width == TINY.width {
-            if let Some(Serial { inputs: xs, .. }) = serial {
-                self.row.projections(|name, i, dst| {
-                    project(o, w, name, xs.get(i).unwrap_or(&xs[0]), dst)
-                })?;
-            }
+            self.row.projections(|name, i, dst| {
+                project(o, w, name, inputs.get(i).unwrap_or(&inputs[0]), dst)
+            })?;
             self.tiny_attention(w, trace)?;
-            if let Some(Serial { live, .. }) = serial {
-                project(
-                    o,
-                    w,
-                    "attn_output.weight",
-                    self.row.gated.as_logical_slice()?,
-                    &mut self.row.raw[2],
-                )?;
-                return self.writer(o, w, batch, live, false, trace, None).map(Some);
-            }
-            return Ok(None);
+            project(
+                o,
+                w,
+                "attn_output.weight",
+                self.row.gated.as_logical_slice()?,
+                &mut self.row.raw[2],
+            )?;
+            return self.writer(o, w, batch, live, false, trace, None);
         }
         let d = o.device;
-        let (mut e, _uploads) = self.encode_body(o, w, batch, serial)?;
+        let (mut e, _uploads) = self.encode_body(o, w, batch, inputs)?;
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
         let row = &self.row;
-        let residual = if let Some(Serial { live, .. }) = serial {
-            let rows = row.gated.shape()[0];
-            let gated = row
-                .gated
-                .with_shape(vec![rows, row.gated.element_count() / rows])?;
-            state::dispatch_ordered_projection(
-                &mut e,
-                r,
-                d,
-                &gated,
-                w.get("attn_output.weight")?,
-                &row.raw[2],
-            )?;
-            drop(registry);
-            let result = self.writer(o, w, batch, live, false, trace, Some(e))?;
-            // Attention, the writer, history snapshots and commit already
-            // round on read. Only the diagnostic trace reads host F32 values.
-            let validate = |name: &str, dst: &mut MlxBuffer| -> Result<()> {
-                check_projection(name, dst.as_logical_slice()?)?;
-                if trace.enabled() {
-                    for v in dst.as_logical_mut_slice::<f32>()? {
-                        *v = bf(*v);
-                    }
+        let rows = row.gated.shape()[0];
+        let gated = row
+            .gated
+            .with_shape(vec![rows, row.gated.element_count() / rows])?;
+        state::dispatch_ordered_projection(
+            &mut e,
+            r,
+            d,
+            &gated,
+            w.get("attn_output.weight")?,
+            &row.raw[2],
+        )?;
+        drop(registry);
+        let result = self.writer(o, w, batch, live, false, trace, Some(e))?;
+        // Attention, the writer, history snapshots and commit already
+        // round on read. Only the diagnostic trace reads host F32 values.
+        let validate = |name: &str, dst: &mut MlxBuffer| -> Result<()> {
+            check_projection(name, dst.as_logical_slice()?)?;
+            if trace.enabled() {
+                for v in dst.as_logical_mut_slice::<f32>()? {
+                    *v = bf(*v);
                 }
-                Ok(())
-            };
-            self.row.projections(|name, _, dst| validate(name, dst))?;
-            validate("attn_output.weight", &mut self.row.raw[2])?;
-            Some(result)
-        } else {
-            e.commit_and_wait()?;
-            None
+            }
+            Ok(())
         };
+        self.row.projections(|name, _, dst| validate(name, dst))?;
+        validate("attn_output.weight", &mut self.row.raw[2])?;
         if trace.enabled() {
             self.probabilities(w, trace)?;
         }
-        Ok(residual)
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,14 +168,15 @@ impl Slot {
         trace: &mut Trace,
         prior: Option<mlx_native::CommandEncoder>,
     ) -> Result<Vec<f32>> {
-        let (site, taps, index) = if ffn {
-            ("ffn", w.taps("ffn_sconv.weight")?, 3)
-        } else {
-            ("writer", w.taps("attn_sconv.weight")?, 2)
-        };
-        let boundary = !ffn && w.physical() % 6 == 0;
+        let site = if ffn { "ffn" } else { "writer" };
         #[cfg(test)]
         if self.shape.width == TINY.width {
+            let (taps, index) = if ffn {
+                (w.taps("ffn_sconv.weight")?, 3)
+            } else {
+                (w.taps("attn_sconv.weight")?, 2)
+            };
+            let boundary = !ffn && w.physical() % 6 == 0;
             let mut writer = self.tiny_conv(index, taps, None)?;
             finite(site, &writer)?;
             trace.record(site, &writer);
@@ -201,12 +190,46 @@ impl Slot {
             }
             return Ok(writer);
         }
+        let mut e = match prior {
+            Some(e) => e,
+            None => o.device.command_encoder()?,
+        };
+        let data = self.encode_writer(o, w, batch, live, ffn, trace.enabled(), &mut e)?;
+        e.commit_and_wait()?;
+        if trace.enabled() {
+            let conv = data
+                .writer
+                .as_ref()
+                .unwrap_or(&data.result)
+                .as_logical_slice::<f32>()?;
+            finite(site, conv)?;
+            trace.record(site, conv);
+        }
+        data.read()
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_writer(
+        &self,
+        o: &Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        live: &[f32],
+        ffn: bool,
+        trace: bool,
+        e: &mut mlx_native::CommandEncoder,
+    ) -> Result<Writeback> {
+        let (taps, index) = if ffn {
+            (w.taps("ffn_sconv.weight")?, 3)
+        } else {
+            (w.taps("attn_sconv.weight")?, 2)
+        };
+        let boundary = !ffn && w.physical() % 6 == 0;
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], self.shape.width];
         let live = upload(d, DType::F32, &shape, live)?;
         let result = alloc(d, DType::F32, &shape)?;
-        let save = (boundary || trace.enabled())
+        let save = (boundary || trace)
             .then(|| alloc(d, DType::F32, &shape))
             .transpose()?;
         let raw = &self.row.raw[index];
@@ -220,11 +243,7 @@ impl Slot {
         } else {
             state::Finish::Attention
         };
-        let mut e = match prior {
-            Some(e) => e,
-            None => d.command_encoder()?,
-        };
-        batch.dispatch_writer(&mut e, r, d, &cache, raw, taps, &live, finish, &result)?;
+        batch.dispatch_writer(e, r, d, &cache, raw, taps, &live, finish, &result)?;
         // The ordinary finishes fuse the addition. Expose the unadded writer
         // via the same native boundary kernel and the same pre-commit history;
         // never subtract rounded outputs or feed the diagnostic back in.
@@ -234,7 +253,7 @@ impl Slot {
                 std::mem::swap(&mut cache.attention_history, &mut cache.ffn_history);
             }
             batch.dispatch_writer(
-                &mut e,
+                e,
                 r,
                 d,
                 &cache,
@@ -255,7 +274,7 @@ impl Slot {
             // provisional: serial and joint callers roll back the whole row
             // on any error, including a failed output check after this wait.
             batch.dispatch_commit(
-                &mut e,
+                e,
                 r,
                 d,
                 &self.cache(),
@@ -265,15 +284,25 @@ impl Slot {
                 &[shape[0] as u32],
             )?;
         }
-        e.commit_and_wait()?;
-        if trace.enabled() {
-            let conv = writer
-                .as_ref()
-                .unwrap_or(&result)
-                .as_logical_slice::<f32>()?;
-            finite(site, conv)?;
-            trace.record(site, conv);
-        }
-        floats(&result)
+
+        Ok(Writeback {
+            result,
+            writer,
+            _live: live,
+            _save: save,
+        })
+    }
+}
+
+// All bindings stay alive until the whole writer wave completes.
+pub(super) struct Writeback {
+    result: MlxBuffer,
+    writer: Option<MlxBuffer>,
+    _live: MlxBuffer,
+    _save: Option<MlxBuffer>,
+}
+impl Writeback {
+    pub(super) fn read(self) -> Result<Vec<f32>> {
+        floats(&self.result)
     }
 }

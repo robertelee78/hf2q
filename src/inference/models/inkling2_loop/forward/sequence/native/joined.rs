@@ -20,15 +20,7 @@ impl Slot {
         let (inputs, messages) = depth::prepare(o, w, &p.live, &p.blocks, bank, trace)?;
         let batch = self.validate(w, &inputs, &p.live)?;
         let d = o.device;
-        let (mut e, _uploads) = self.encode_body(
-            o,
-            w,
-            batch,
-            Some(Serial {
-                inputs: &inputs,
-                live: &p.live,
-            }),
-        )?;
+        let (mut e, _uploads) = self.encode_body(o, w, batch, &inputs)?;
         let shape = [1, WIDTH];
         let boundary = w.physical() % 6 == 0;
         let live = upload(d, DType::F32, &shape, &p.live)?;

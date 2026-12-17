@@ -331,6 +331,14 @@ impl Plan {
                 count,
                 sum(&[
                     lane.attention_scratch,
+                    // Packed input projection wave: Q, relative, K, V, sink,
+                    // gate and both global dynamic convolution projections.
+                    // Each contiguous root costs at most the per-lane sum.
+                    times(2, p(4 * 24 * 128)?)?,
+                    p(4 * 24 * 16)?,
+                    times(2, p(4 * K)?)?,
+                    p(4 * 24)?,
+                    times(2, p(4 * 8 * 4)?)?,
                     // Four F32 depth blocks and five (inverse RMS, score) pairs.
                     p(4 * W * 4)?,
                     p(5 * 2 * 4)?,

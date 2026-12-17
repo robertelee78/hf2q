@@ -10,25 +10,14 @@ pub(in super::super) struct Branch<'a, 'd> {
     pub(in super::super) messages: Option<Vec<Vec<f32>>>,
 }
 
-enum Input {
-    Stream(usize),
-    Gated,
-}
+type Plane = fn(&mut Row) -> &mut MlxBuffer;
 
-fn project_rows(
-    w: &Weights,
+fn scatter(
     branches: &mut [Branch<'_, '_>],
     name: &str,
-    input: Input,
-    dest: fn(&mut Row) -> &mut MlxBuffer,
+    output: &MlxBuffer,
+    dest: Plane,
 ) -> Result<()> {
-    let rows = branches.iter().map(|b| -> Result<&[f32]> {
-        match input {
-            Input::Stream(i) => Ok(&b.inputs[if b.inputs.len() == 1 { 0 } else { i }]),
-            Input::Gated => Ok(b.slot.row.gated.as_logical_slice()?),
-        }
-    });
-    let output = branches[0].ops.matrix(w.get(name)?, rows)?;
     let values = output.as_logical_slice::<f32>()?;
     finite(name, values)?;
     let width = output.shape()[1];
@@ -42,49 +31,145 @@ fn project_rows(
     Ok(())
 }
 
+// One command per packed projection wave, independent of lane count and
+// global/local mode. Retain all input and output roots through the fence.
+fn project_inputs(w: &Weights, branches: &mut [Branch<'_, '_>]) -> Result<()> {
+    let d = branches[0].ops.device;
+    let n = branches.len();
+    let pack = |i: usize| -> Result<_> {
+        let mut plane = alloc(d, DType::F32, &[n, WIDTH])?;
+        for (dst, b) in plane
+            .as_logical_mut_slice::<f32>()?
+            .chunks_exact_mut(WIDTH)
+            .zip(branches.iter())
+        {
+            dst.copy_from_slice(&b.inputs[i]);
+        }
+        Ok(plane)
+    };
+    let q = pack(0)?;
+    let kv = if branches[0].inputs.len() == 3 {
+        Some([pack(1)?, pack(2)?])
+    } else {
+        None
+    };
+    let (k, v) = kv.as_ref().map_or((&q, &q), |[k, v]| (k, v));
+    let mut outputs = Vec::with_capacity(8);
+    let mut e = d.command_encoder()?;
+    let mut registry = branches[0].ops.registry.borrow_mut();
+    let mut project = |name: &'static str, src: &MlxBuffer, dest: Plane| -> Result<()> {
+        let weight = w.get(name)?;
+        let out = alloc(d, DType::F32, &[n, weight.shape()[0]])?;
+        state::dispatch_ordered_projection(&mut e, &mut registry, d, src, weight, &out)?;
+        outputs.push((name, out, dest));
+        Ok(())
+    };
+    project("attn_q.weight", &q, |r| &mut r.q)?;
+    project("attn_rel.weight", &q, |r| &mut r.rel)?;
+    project("attn_k.weight", k, |r| &mut r.raw[0])?;
+    project("attn_v.weight", v, |r| &mut r.raw[1])?;
+    if branches[0].slot.owner.global {
+        project("attn_k_sconv.weight_proj", k, |r| {
+            &mut r.dynamic.as_mut().unwrap()[0]
+        })?;
+        project("attn_v_sconv.weight_proj", v, |r| {
+            &mut r.dynamic.as_mut().unwrap()[1]
+        })?;
+    }
+    project("attn_sink.weight", &q, |r| &mut r.sink)?;
+    project("attn_gate.weight", &q, |r| &mut r.gate)?;
+    drop(registry);
+    e.commit_and_wait()?;
+    for (name, out, dest) in outputs {
+        scatter(branches, name, &out, dest)?;
+    }
+    Ok(())
+}
+
+fn gate(
+    w: &Weights,
+    branches: &mut [Branch<'_, '_>],
+    batches: &[state::Batch],
+    trace: &mut Trace,
+) -> Result<()> {
+    let d = branches[0].ops.device;
+    let mut e = d.command_encoder()?;
+    for (b, &batch) in branches.iter_mut().zip(batches) {
+        b.slot
+            .encode_attention(d, &mut b.ops.registry.borrow_mut(), &mut e, w, batch)?;
+    }
+    e.commit_and_wait()?;
+    for b in branches {
+        b.slot.check_gate(trace)?;
+    }
+    Ok(())
+}
+
 pub(in super::super) fn attend(
     w: &Weights,
     branches: &mut [Branch<'_, '_>],
 ) -> Result<Vec<Attention>> {
-    use Input::*;
     let batches = branches
         .iter()
         .map(|b| b.slot.validate(w, &b.inputs, b.live))
         .collect::<Result<Vec<_>>>()?;
-    let mut project = |name: &str, input: Input, dest: fn(&mut Row) -> &mut MlxBuffer| {
-        project_rows(w, branches, name, input, dest)
-    };
-    project("attn_q.weight", Stream(0), |r| &mut r.q)?;
-    project("attn_rel.weight", Stream(0), |r| &mut r.rel)?;
-    project("attn_k.weight", Stream(1), |r| &mut r.raw[0])?;
-    project("attn_v.weight", Stream(2), |r| &mut r.raw[1])?;
-    if crate::arch::entries::inkling2_loop::GLOBAL.contains(&(w.physical() as u32)) {
-        project("attn_k_sconv.weight_proj", Stream(1), |r| {
-            &mut r.dynamic.as_mut().unwrap()[0]
-        })?;
-        project("attn_v_sconv.weight_proj", Stream(2), |r| {
-            &mut r.dynamic.as_mut().unwrap()[1]
-        })?;
-    }
-    project("attn_sink.weight", Stream(0), |r| &mut r.sink)?;
-    project("attn_gate.weight", Stream(0), |r| &mut r.gate)?;
+    project_inputs(w, branches)?;
     let mut trace = Trace::default();
-    for (b, &batch) in branches.iter_mut().zip(&batches) {
-        b.slot.gate(b.ops, w, batch, &mut trace, None)?;
-    }
-    project_rows(w, branches, "attn_output.weight", Gated, |r| &mut r.raw[2])?;
+    gate(w, branches, &batches, &mut trace)?;
+    let rows = branches
+        .iter()
+        .map(|b| Ok(b.slot.row.gated.as_logical_slice::<f32>()?));
+    let output = branches[0].ops.matrix(w.get("attn_output.weight")?, rows)?;
+    scatter(branches, "attn_output.weight", &output, |r| &mut r.raw[2])?;
+    let mut e = branches[0].ops.device.command_encoder()?;
+    let writes = branches
+        .iter()
+        .zip(&batches)
+        .map(|(b, &batch)| {
+            b.slot
+                .encode_writer(b.ops, w, batch, b.live, false, false, &mut e)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    e.commit_and_wait()?;
     branches
         .iter_mut()
         .zip(batches)
-        .map(|(b, batch)| {
-            let value = b
-                .slot
-                .writer(b.ops, w, batch, b.live, false, &mut trace, None)?;
-            let residual = b.slot.residual(w, batch, value, &mut trace)?;
+        .zip(writes)
+        .map(|((b, batch), write)| {
+            let residual = b.slot.residual(w, batch, write.read()?, &mut trace)?;
             Ok(Attention {
                 residual,
                 messages: b.messages.take(),
             })
         })
         .collect()
+}
+
+pub(in super::super) fn finish(
+    lanes: &mut [&mut Target<'_>],
+    w: &Weights,
+    v: Visit,
+    out: &[f32],
+    trace: &mut Trace,
+) -> Result<()> {
+    let mut e = lanes[0].ops.device.command_encoder()?;
+    let mut writes = Vec::with_capacity(lanes.len());
+    let index = v.cache_slot as usize;
+    for (lane, y) in lanes.iter_mut().zip(out.chunks_exact(WIDTH)) {
+        let p = lane.pending.as_ref().unwrap();
+        let residual = &p.ffn.as_ref().unwrap().residual;
+        let slot = &mut lane.slots[index];
+        let batch = slot.stage_output(w, residual, y)?;
+        writes.push(slot.encode_writer(&lane.ops, w, batch, residual, true, false, &mut e)?);
+    }
+    e.commit_and_wait()?;
+    for (lane, write) in lanes.iter_mut().zip(writes) {
+        let p = lane.pending.as_mut().unwrap();
+        let slot = &mut lane.slots[index];
+        p.live = slot.finish_output(write.read()?, trace)?;
+        ensure!(slot.cursor() == lane.cursor, "wrong joint FFN position");
+        p.ffn = None;
+        p.logical += 1;
+    }
+    Ok(())
 }

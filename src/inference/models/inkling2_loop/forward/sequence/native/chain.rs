@@ -1,4 +1,4 @@
-//! Bound a single command buffer by both the cooperative budget and VISITS.
+//! Bound a submission window by both the cooperative budget and VISITS.
 //! Each submitted visit needs distinct intermediates until the fence, not a
 //! persistent set for each logical visit. Cache writes use the row journal.
 use super::*;
@@ -8,8 +8,8 @@ use state::ordered::gate::Controller;
 
 pub(in super::super::super) const VISITS: usize = 12;
 // Depth mixes (QKV, four messages, FFN), four gates (pair, bottleneck,
-// forget and gain), three expanded inputs, residual, boundary save and live.
-const DATA: usize = (3 + 4 + 1) * WIDTH + 4 * (4 * WIDTH + 64) + (3 + 3) * WIDTH;
+// forget and gain), residual, boundary save and live.
+const DATA: usize = (3 + 4 + 1) * WIDTH + 4 * (4 * WIDTH + 64) + 3 * WIDTH;
 // At most five depth sources per query. Statistics occupy their own suffix
 // so padding from a previous visit never participates in validation.
 pub(in super::super::super) const FLOATS: usize = DATA + (3 + 4 + 1) * 5 * 2;
@@ -151,12 +151,7 @@ impl Flow<'_> {
             self.ctl
                 .chain_norm(e, self.r, self.d, x, w.get(gamma)?, &y)?;
         }
-        if j == 3 {
-            return Ok(y);
-        }
-        let out = self.pool.v()?;
-        self.ctl.chain_expand(e, self.r, self.d, &y, &out)?;
-        Ok(out)
+        Ok(y)
     }
 }
 impl Slot {
@@ -202,6 +197,28 @@ impl Slot {
         Ok(())
     }
 }
+// Launch a short prefix while encoding the remainder of the same window.
+// The queue orders all dependencies. Drain the prefix even on a later
+// encode error: abort must not restore cache bytes under an active writer.
+#[derive(Default)]
+struct Prefix(Option<CommandEncoder>);
+
+impl Prefix {
+    fn drain(&mut self) -> Result<()> {
+        if let Some(e) = self.0.take() {
+            e.wait_until_completed()?;
+            e.accumulate_gpu_busy();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        let _ = self.drain();
+    }
+}
+
 pub(in super::super::super) fn run(
     t: &mut Target<'_>,
     p: &mut Pending,
@@ -227,9 +244,15 @@ pub(in super::super::super) fn run(
         t.ops.chain.push(Pool::new(d)?);
     }
     let plan = VisitPlan::reference().0;
+    let mut prefix = Prefix::default();
     for (logical, v) in plan.iter().copied().enumerate().skip(p.logical).take(count) {
         if n > 0 && until.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
+        }
+        if n == 2 {
+            let tail = d.command_encoder()?;
+            e.commit();
+            prefix.0 = Some(std::mem::replace(&mut e, tail));
         }
         (|| -> Result<()> {
             let pool = &mut t.ops.chain[n];
@@ -290,11 +313,7 @@ pub(in super::super::super) fn run(
                     });
                 }
                 ctl.paths(&mut e, pipe.r, d, &paths)?;
-                for p in &paths {
-                    let x = pipe.pool.v()?;
-                    ctl.chain_expand(&mut e, pipe.r, d, &p.output, &x)?;
-                    inputs.push(x);
-                }
+                inputs.extend(paths.into_iter().map(|p| p.output));
             } else {
                 for j in 0..streams {
                     inputs.push(pipe.norm(
@@ -389,7 +408,9 @@ pub(in super::super::super) fn run(
         })?;
         n += 1;
     }
-    e.commit_and_wait()?;
+    let tail = e.commit_and_wait();
+    prefix.drain()?;
+    tail?;
     drop(r);
     // The coda precedes extra passes in cache order. Validate in logical
     // order so failures always identify the first affected visit.

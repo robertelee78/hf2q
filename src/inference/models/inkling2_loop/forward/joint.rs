@@ -97,18 +97,7 @@ fn experts(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit
         out.len() == lanes.len() * WIDTH,
         "truncated joint expert result"
     );
-    for (lane, y) in lanes.iter_mut().zip(out.chunks_exact(WIDTH)) {
-        let p = lane.pending.as_mut().unwrap();
-        let a = p.ffn.take().unwrap();
-        let slot = &mut lane.slots[v.cache_slot as usize];
-        p.live = slot.finish(&mut lane.ops, w, &a.residual, y, &mut trace)?;
-        ensure!(
-            slot.cursor() == lane.cursor && p.live.iter().all(|x| x.is_finite()),
-            "wrong joint FFN position"
-        );
-        p.logical += 1;
-    }
-    Ok(())
+    packed::finish(lanes, w, v, &out, &mut trace)
 }
 
 fn head(lanes: &mut [&mut Target<'_>], w: &Weights) -> Result<Vec<Row>> {
