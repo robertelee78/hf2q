@@ -3,11 +3,12 @@
 //! projection kernels. Other schedules retain their individual reductions.
 mod packed;
 mod sweep;
+mod verify;
 
 #[cfg(test)]
 thread_local! {
     pub(super) static POISON_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static SWAP_SEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SWAP_SEEDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -15,6 +16,19 @@ use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
+
+fn requests<'a>(
+    lanes: &'a [(usize, &'a [u32], &'a [ImageSpan], Option<usize>)],
+) -> impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)> {
+    lanes.iter().map(|&(slot, ids, images, remaining)| {
+        (
+            slot,
+            ids,
+            images,
+            remaining.map_or(Intent::All, |remaining| Intent::Prompt { remaining }),
+        )
+    })
+}
 
 pub(super) struct Slot {
     arena: ForwardArena,
@@ -102,6 +116,7 @@ impl Flash1017 {
                 .iter()
                 .map(|&(slot, ids)| (slot, ids, &[][..], Intent::All)),
             None,
+            None,
         )?
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -117,6 +132,7 @@ impl Flash1017 {
             lanes
                 .iter()
                 .map(|&(slot, ids, images)| (slot, ids, images, Intent::All)),
+            None,
             None,
         )?
         .into_iter()
@@ -136,23 +152,14 @@ impl Flash1017 {
         lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
         draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
-        self.forward_lanes(
-            lanes.iter().map(|&(slot, ids, images, remaining)| {
-                (
-                    slot,
-                    ids,
-                    images,
-                    remaining.map_or(Intent::All, |remaining| Intent::Prompt { remaining }),
-                )
-            }),
-            draft,
-        )
+        self.forward_lanes(requests(lanes), draft, None)
     }
 
     fn forward_lanes<'a>(
         &mut self,
         requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)>,
         draft: Option<&Draft>,
+        mut round: Option<verify::Round<'_>>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
         let lane_budget = self.max_rows / self.slot_count();
         let count = requests.len();
@@ -199,9 +206,11 @@ impl Flash1017 {
                 .iter_mut()
                 .map(|s| (&mut s.arena, &mut s.cache)),
         );
+        let mut pools = round.as_mut().map(|r| r.pools.iter_mut());
         for (slot, (((arena, cache), request), chunk)) in
             slots.zip(order).zip(&mut chunks).enumerate()
         {
+            let pool = pools.as_mut().and_then(Iterator::next);
             let Some((index, tokens, images, intent)) = request else {
                 continue;
             };
@@ -224,15 +233,30 @@ impl Flash1017 {
                 served = self.served.is_some(),
                 "Flash-1017 joint route"
             );
-            let pass = arena.begin_forward(start, rows)?;
+            let tentative = pool.is_some() && matches!(intent, Intent::All);
+            let mut pass = arena.begin_forward(start, rows)?;
+            if tentative && rows > 1 {
+                pass.verified = pool;
+            }
             *chunk = ImageRows::prepare(device, &self.weights, self.shape, cache, tokens, images)?;
             let image = chunk.as_ref();
             let end = offset + extra.engram.output_len(rows)?;
             let mut draft_end = cache.progress().draft;
-            if let Some(seeds) = &mut seeds {
+            if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
                 if step != Step::Encode {
-                    seeds[slot] = Some(draft::Seed::prepare(device, cfg, cache, slot, step, rows)?);
-                    draft_end = start + rows;
+                    seeds[slot] = Some(draft::Seed::prepare(
+                        device,
+                        draft,
+                        cache,
+                        slot,
+                        step,
+                        rows,
+                        self.served.is_some(),
+                        tentative,
+                    )?);
+                    if !tentative {
+                        draft_end = start + rows;
+                    }
                 }
             }
             let append = cache.prepare_append(
@@ -263,8 +287,8 @@ impl Flash1017 {
             offset = end;
         }
         #[cfg(test)]
-        if SWAP_SEEDS.get() {
-            seeds.as_mut().expect("DSpark test").swap(0, 1);
+        if let Some(first) = SWAP_SEEDS.get() {
+            seeds.as_mut().expect("DSpark test").swap(first, first + 1);
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let prefetch = self
@@ -424,8 +448,9 @@ impl Flash1017 {
                 if lane.replaying {
                     graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
                 }
-                if let (Some(draft), Some(seeds)) = (draft, &seeds) {
-                    let seed = seeds[lane.slot].as_ref().context("missing DSpark seed")?;
+                if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
+                    let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
+                    lane.append.storage();
                     seed.encode(draft, lane.slot, &mut graph)?;
                 }
                 *state = Some(graph.logits(
@@ -444,6 +469,14 @@ impl Flash1017 {
         );
         for lane in lanes {
             lane.append.commit();
+        }
+        if let Some(round) = round {
+            round.settle(
+                self,
+                draft.expect("verification draft"),
+                seeds.as_ref().expect("verification seeds"),
+                &mut states,
+            )?;
         }
         Ok(states.into_iter().take(count).collect())
     }

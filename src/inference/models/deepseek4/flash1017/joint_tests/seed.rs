@@ -85,6 +85,7 @@ fn trained_joint_dspark_seeds() -> Result<()> {
     let ids: Vec<u32> = (1000..1000 + 4 * 3072).collect();
     let schedule = [
         [(17, Some(0)), (17, Some(0)), (126, Some(0)), (201, Some(0))],
+        [(60, Some(0)); 4],
         [(512, Some(896)); 4],
         [(512, Some(384)); 4],
         [(384, Some(0)); 4],
@@ -119,19 +120,24 @@ fn trained_joint_dspark_seeds() -> Result<()> {
         Ok(())
     };
     restore(&mut model)?;
-    let pair = [0, 1].map(|i| (i, tokens(i, 0, 17), &[] as &[ImageSpan], Some(0)));
-    assert!(model.serve_batch(&pair).is_err());
-    joint::SWAP_SEEDS.set(true);
-    let swapped = model.serve_cohort(&pair, Some(&draft));
-    joint::SWAP_SEEDS.set(false);
-    assert!(
-        format!("{:#}", swapped.err().context("foreign seed published")?)
-            .contains("foreign DSpark seed")
-    );
-    for slot in 0..2 {
-        let cache = model.cache_at(slot)?;
-        assert_eq!(cache.position(), 0);
-        assert!(cache.snapshot().is_err());
+    let trio = [0, 1, 2].map(|i| (i, tokens(i, 0, 17), &[] as &[ImageSpan], Some(0)));
+    assert!(model.serve_batch(&trio).is_err());
+    for first in [0, 1] {
+        restore(&mut model)?;
+        // The second swap fails after slot zero has encoded its ring writes.
+        joint::SWAP_SEEDS.set(Some(first));
+        let swapped = model.serve_cohort(&trio, Some(&draft));
+        joint::SWAP_SEEDS.set(None);
+        assert!(
+            format!("{:#}", swapped.err().context("foreign seed published")?)
+                .contains("foreign DSpark seed")
+        );
+        for slot in 0..3 {
+            let cache = model.cache_at(slot)?;
+            assert_eq!(cache.position(), 0);
+            assert!(cache.snapshot().is_err());
+            assert!(draft.propose_at(&mut model, slot, 3476).is_err());
+        }
     }
     for order in [[2, 0, 3, 1], [1, 3, 0, 2]] {
         restore(&mut model)?;
@@ -151,5 +157,133 @@ fn trained_joint_dspark_seeds() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+// All target rows, including rejected guesses, must have the same logits as
+// serial verification. Only the consumed prefix may affect the next round.
+#[test]
+#[ignore = "requires C9a lossless text, DSpark and exclusive M5 Ultra"]
+fn trained_joint_dspark_verify() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded()?;
+    let anchors = (0..4)
+        .map(|i| model.cache_at(i)?.snapshot())
+        .collect::<Result<Vec<_>>>()?;
+    let ids: Vec<u32> = (1000..1000 + 4 * 2048).collect();
+    let tokens = |slot: usize, pos: usize, n: usize| &ids[slot * 2048 + pos..slot * 2048 + pos + n];
+    // (width, remaining prompt, consumed). None consumed cancels that decoder.
+    let prompt = |n, left| (n, Some(left), None);
+    let decoder = |n, keep| (n, None, Some(keep));
+    let mut schedule = vec![[
+        prompt(125, 0),
+        prompt(126, 0),
+        prompt(127, 0),
+        prompt(124, 0),
+    ]];
+    for turn in 0..6 {
+        schedule.push(std::array::from_fn(|slot| {
+            decoder(6, 1 + (slot + turn) % 6)
+        }));
+    }
+    schedule.extend([
+        [decoder(1, 1), decoder(2, 1), decoder(3, 2), (6, None, None)],
+        [
+            decoder(5, 3),
+            prompt(512, 384),
+            decoder(4, 1),
+            decoder(3, 3),
+        ],
+        [decoder(3, 1), prompt(384, 0), decoder(6, 6), decoder(2, 1)],
+        [decoder(2, 2), decoder(5, 2), decoder(1, 1), decoder(6, 4)],
+    ]);
+    let mut expected = vec![[[0u8; 32]; 4]; schedule.len()];
+    for slot in 0..4 {
+        model.cache().restore(&anchors[0])?;
+        let mut scratch = PromptScratch::default();
+        for (index, lanes) in schedule.iter().enumerate() {
+            let (width, remaining, keep) = lanes[slot];
+            let rows = tokens(slot, model.cache().position(), width);
+            let out = if let Some(left) = remaining {
+                model.prompt_chunk(rows, &[], left, Some(&draft), &mut scratch)?
+            } else {
+                let anchor = model.cache().snapshot()?;
+                let (logits, taps, pools) = model.verify_block(rows, false, Some(&draft))?;
+                if let Some(n) = keep {
+                    if n < width {
+                        model.cache().retain_verified(&anchor, n, pools)?;
+                    }
+                    draft.capture(&mut model, &taps, 0..n)?;
+                } else {
+                    model.cache().restore(&anchor)?;
+                }
+                Some(logits)
+            };
+            expected[index][slot] = fingerprint(&mut model, &draft, 0, out.as_ref())?;
+        }
+    }
+    for order in [[3, 0, 1, 2], [1, 2, 3, 0]] {
+        for (slot, anchor) in anchors.iter().enumerate() {
+            model.cache_at(slot)?.restore(anchor)?;
+        }
+        let mut positions = [0; 4];
+        for (index, lanes) in schedule.iter().enumerate() {
+            let requests = order.map(|slot| {
+                let (n, remaining, keep) = lanes[slot];
+                let input = tokens(slot, positions[slot], n);
+                positions[slot] += if remaining.is_some() {
+                    n
+                } else {
+                    keep.unwrap_or(0)
+                };
+                (slot, input, &[] as &[ImageSpan], remaining)
+            });
+            let mut seen = [false; 4];
+            let mut draws = [const { None }; 4];
+            let outputs = model.verify_cohort(&requests, &draft, |slot, logits| {
+                assert!(!seen[slot] && lanes[slot].1.is_none());
+                seen[slot] = true;
+                assert_eq!(logits.shape()[0], lanes[slot].0);
+                draws[slot] = Some(logits);
+                lanes[slot].2
+            })?;
+            for (slot, out) in order.into_iter().zip(&outputs) {
+                assert_eq!(seen[slot], lanes[slot].1.is_none());
+                assert_eq!(model.cache_at(slot)?.position(), positions[slot]);
+                let actual = fingerprint(
+                    &mut model,
+                    &draft,
+                    slot,
+                    draws[slot].as_ref().or(out.as_ref()),
+                )?;
+                assert_eq!(actual, expected[index][slot], "slot {slot} step {index}");
+            }
+        }
+    }
+    let sparse = [3, 1].map(|i| (i, tokens(i, 1000, 3), &[] as &[ImageSpan], None));
+    let images = |model: &mut Flash1017| -> Result<Vec<[u8; 32]>> {
+        (0..4)
+            .map(|slot| {
+                let mut digest = Sha256::new();
+                model.cache_at(slot)?.write_image(&mut digest)?;
+                Ok(digest.finalize().into())
+            })
+            .collect()
+    };
+    let before = images(&mut model)?;
+    for invalid in [0, 4] {
+        let error = model.verify_cohort(&sparse, &draft, |slot, _| {
+            Some(if slot == 3 { invalid } else { 2 })
+        });
+        assert!(
+            format!("{:#}", error.err().context("accepted invalid width")?)
+                .contains("invalid DSpark consumption")
+        );
+        assert_eq!(images(&mut model)?, before);
+    }
+    let oversized = [(3, tokens(3, 0, 7), &[] as &[ImageSpan], None)];
+    assert!(model
+        .verify_cohort(&oversized, &draft, |_, _| unreachable!())
+        .is_err());
     Ok(())
 }

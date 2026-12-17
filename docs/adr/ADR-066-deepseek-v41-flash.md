@@ -1859,6 +1859,13 @@ continue at the slot's published position. A joint target step must validate
 all participants before publishing any cursor. Charge every provisioned
 slot's KV and rollback storage, but count shared drafter weights only once.
 
+In a mixed step only decoder inputs are tentative. Keep their draft
+projections private until target sampling chooses the consumed prefix.
+Retain exactly those original target rows, including pending compressor
+state; never re-run a narrower reduction after rejection. A cancelled
+slot rewinds to its own pre-step anchor without discarding another slot's
+accepted prefix. No output is released until the step settles.
+
 Acceptance:
 
 - Cooperative prefill and mixed steps capture the DSpark seed states as the single-slot routes do.

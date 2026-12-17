@@ -457,8 +457,12 @@ fn shared_plan_report_requires_all_configured_flash1017_slots() {
 fn draft_reserves_each_slots_kv_and_restore_state_but_shares_weights_and_taps() {
     let (_directory, gguf) = fixture(true);
     let rings = 3 * 128 * 512 * 2;
-    for slots in 1..=4 {
-        let mut plan = ResourcePlan::from_gguf(&gguf, 129, slots, policy()).unwrap();
+    for (slots, max_prefill_rows) in (1..=4).flat_map(|slots| [(slots, 7), (slots, 2048)]) {
+        let limits = ResourcePolicy {
+            max_prefill_rows,
+            ..policy()
+        };
+        let mut plan = ResourcePlan::from_gguf(&gguf, 129, slots, limits).unwrap();
         let base = plan.known_required_bytes().unwrap();
         let target = plan.shared_kv.unwrap();
         let per_slot = target.resident_bytes_per_slot + rings;
