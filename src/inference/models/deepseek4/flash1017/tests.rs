@@ -249,6 +249,51 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
     assert_eq!(actual, expected);
     assert!(control[0] < reserved[0] && reserved[0] <= control[1]);
     assert_eq!(reserved[1], control[1]);
+
+    // Real tool continuations have no primed gather. Compare both Last and
+    // CED Replay to the ordinary single-upload path from the same checkpoint.
+    let anchor = model.cache().snapshot()?;
+    let suffix = |model: &mut Flash1017, staged: bool| -> Result<_> {
+        let mut digest = Sha256::new();
+        let mut scratch = PromptScratch::default();
+        for rows in [31, 32, 160, 528, 1] {
+            let prior = LEAD_SUBMITTED.get();
+            scratch.scheduled_rows = rows;
+            DISABLE_LEAD.set(!staged);
+            let result = model.prompt_chunk(&prompt[..rows], &[], 0, draft.as_ref(), &mut scratch);
+            DISABLE_LEAD.set(false);
+            let logits = result?.context("missing continuation logits")?;
+            assert_eq!(LEAD_SUBMITTED.get() - prior, usize::from(staged && rows >= 32));
+            let values = logits.as_logical_slice::<f32>()?;
+            ensure!(values.iter().all(|x| x.is_finite()));
+            digest.update(bytemuck::cast_slice(values));
+            model.cache().write_image(&mut digest)?;
+            if let Some(draft) = &draft {
+                let (ids, confidence) = draft.predict(model, 1002)?;
+                digest.update(bytemuck::cast_slice(ids.as_logical_slice::<i32>()?));
+                digest.update(bytemuck::cast_slice(confidence.as_logical_slice::<f32>()?));
+            }
+        }
+        Ok(digest.finalize())
+    };
+    let ordinary = suffix(&mut model, false)?;
+    model.cache().restore(&anchor)?;
+    model.reader.fail_next_read();
+    let prior = LEAD_SUBMITTED.get();
+    let mut scratch = PromptScratch::default();
+    scratch.scheduled_rows = 160;
+    let err = model
+        .prompt_chunk(&prompt[..160], &[], 0, draft.as_ref(), &mut scratch)
+        .err()
+        .context("staged suffix accepted a failed read")?;
+    assert!(matches!(
+        err.downcast_ref::<EngramReadError>(),
+        Some(EngramReadError::Native(mlx_native::MlxError::IoError(_)))
+    ));
+    assert_eq!(LEAD_SUBMITTED.get() - prior, 1);
+    assert!(model.cache().snapshot().is_err());
+    model.cache().restore(&anchor)?;
+    assert_eq!(suffix(&mut model, true)?, ordinary);
     Ok(())
 }
 #[test]

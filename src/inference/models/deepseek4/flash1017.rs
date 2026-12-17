@@ -525,10 +525,14 @@ impl Flash1017 {
             && step == Step::All
             && (rows == 1 || (taps.is_some() && rows <= 6))
             && scratch.next.is_empty();
+        // A warm continuation has no previous chunk to prime either table.
+        // Use the same staged uploads as the wide lead, preserving draft taps.
+        let suffix = start > 0
+            && matches!(step, Step::Last | Step::Replay)
+            && (32..2048).contains(&rows)
+            && device.name() == "Apple M5 Ultra";
         let stage = overlap_first
-            && step == Step::Encode
-            && rows >= 2048
-            && taps.is_none()
+            && (suffix || (step == Step::Encode && rows >= 2048 && taps.is_none()))
             && spare.len() >= hashes.len();
         #[cfg(test)]
         let stage = stage && !DISABLE_LEAD.get();
@@ -560,7 +564,7 @@ impl Flash1017 {
         } else if overlap_decode {
             Gather::AfterFirst(&mut self.reader, hashes)
         } else if let Some(later) = staged_layer {
-            // The half-width lead leaves room for one layer-major permutation.
+            // Use the spare half of the hash arena for a layer-major permutation.
             // The next chunk recomputes its own hashes after both uploads.
             let cols = extra.engram.columns_per_layer();
             let (early, late) = spare[..hashes.len()].split_at_mut(rows * cols);
@@ -930,7 +934,7 @@ impl<'a> Encode<'a, '_> {
                 let (next, read) = job.wait_then(ids, |rows| {
                     self.layer(
                         1, &mut scratch.pool, storage, pass, state, rows, width, flash, None,
-                        None, None, false,
+                        taps, None, false,
                     )
                 })?;
                 state = next;
