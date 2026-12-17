@@ -192,7 +192,10 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
         )
     };
     let empty = model.cache().snapshot()?;
-    let prompt: Vec<u32> = (1000..1000 + 4096 + 8192 + ced::MIN_SPAN as u32).collect();
+    // Exercise a shrinking wide Replay with draft taps as well as the
+    // minimum legal final span without a draft.
+    let replay = if with_draft { 2560 } else { ced::MIN_SPAN };
+    let prompt: Vec<u32> = (1000..1000 + 4096 + 8192 + replay as u32).collect();
     let run = |model: &mut Flash1017, wide: bool| -> Result<_> {
         let mut scratch = PromptScratch {
             disable_wide_lead: !wide,
@@ -213,9 +216,13 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
             bytes[i] = scratch.pool.free_bytes();
         }
         scratch.scheduled_rows = rest.len();
+        if with_draft && !wide {
+            scratch.pool.clear();
+        }
         let logits = model
             .prompt_chunk(rest, &[], 0, draft.as_ref(), &mut scratch)?
             .context("missing replay logits")?;
+        assert!(scratch.pool.free_bytes() <= bytes[1]);
         model.cache().write_image(&mut digest)?;
         let values = logits.as_logical_slice::<f32>()?;
         ensure!(values.iter().all(|x| x.is_finite()));

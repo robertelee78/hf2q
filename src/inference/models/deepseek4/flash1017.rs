@@ -422,7 +422,7 @@ impl Flash1017 {
                 && tokens.len() < scratch.rows
                 && self.served.is_some()
                 && images.is_empty()
-                && draft.is_none()
+                && (draft.is_none() || self.ctx.device().name() == "Apple M5 Ultra")
                 && self.glp.is_none()
                 && matches!(self.shape, DeepSeek41Shape::Main);
             if grow || replay {
@@ -846,8 +846,13 @@ impl<'a> Encode<'a, '_> {
         // One wide layer covers the remaining host encode. Never pipeline
         // transient prompt buffers with unretained Metal references.
         let wide = matches!(step, Step::Encode | Step::Replay) && self.rows >= 2048;
-        let prompt =
-            wide && taps.is_none() && super::submission::retained_reference_pipeline_enabled();
+        // Replay records the draft window in the last three layers. Layer zero
+        // can start while the host encodes the remaining layers and the taps.
+        let prompt = wide
+            && (taps.is_none() || (step == Step::Replay && self.device.name() == "Apple M5 Ultra"))
+            && super::submission::retained_reference_pipeline_enabled();
+        #[cfg(test)]
+        let prompt = prompt && (taps.is_none() || !scratch.disable_wide_lead);
         let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
         let served_main = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
