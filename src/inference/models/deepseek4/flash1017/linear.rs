@@ -441,11 +441,17 @@ impl Encode<'_, '_> {
         } else if short || vector || wide {
             // Pack once rather than once per output tile. Include the trained
             // Q-A/KV and shared gate/up slices even when stored separately.
-            let input = if rows >= 2048
+            let suffix = target
+                && (32..2048).contains(&rows)
+                && matches!(
+                    (k, n),
+                    (5120, 512 | 1280 | 2304) | (1280, 32768) | (8192 | 2304, 5120)
+                )
+                && self.device.name() == "Apple M5 Ultra";
+            let prefill = rows >= 2048
                 && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
-                && n % 64 == 0
-                && weight.buffer.dtype() == DType::BF16
-            {
+                && n % 64 == 0;
+            let input = if (suffix || prefill) && weight.buffer.dtype() == DType::BF16 {
                 operand.view(self, true)?
             } else {
                 input
