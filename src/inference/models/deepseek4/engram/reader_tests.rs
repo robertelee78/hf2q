@@ -294,6 +294,34 @@ fn verification_extends_only_the_matching_seed_and_reads_each_row_once() {
 }
 
 #[test]
+fn sequential_layers_reuse_staging_only_after_a_successful_consumer() {
+    let fixture = bf16_fixture();
+    let mut reader = reader(&fixture, 2, 4);
+    let hook = install_hook(&mut reader);
+    let first = [2, 0, 2, 1];
+    let next = [4, 3, 4, 3];
+    let job = reader.prefetch(&first).unwrap();
+    assert!(job.wait_then::<()>(&next, |_| anyhow::bail!("upload")).is_err());
+    assert_eq!(lock(&hook.state).offsets.len(), 3);
+
+    let job = reader.prefetch(&first).unwrap();
+    let (saved, pending) = job
+        .wait_then(&next, |rows| {
+            lock(&hook.state).fail_next = true;
+            Ok(bits(rows))
+        })
+        .unwrap();
+    assert_eq!(saved, expected_selection(&fixture, &first));
+    assert!(pending.wait().is_err());
+    assert!(reader.prepared_rows(&next).is_none());
+
+    let job = reader.prefetch(&first).unwrap();
+    let (saved, pending) = job.wait_then(&next, |rows| Ok(bits(rows))).unwrap();
+    assert_eq!(bits(pending.wait().unwrap()), expected_selection(&fixture, &next));
+    assert_eq!(saved, expected_selection(&fixture, &first));
+}
+
+#[test]
 fn selection_order_duplicates_and_unique_sorted_physical_reads() {
     let fixture = bf16_fixture();
     let mut reader = reader(&fixture, 2, 12);

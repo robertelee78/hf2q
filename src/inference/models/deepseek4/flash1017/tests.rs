@@ -228,7 +228,7 @@ fn served_prompt_drains_layer_zero_on_read_error() -> Result<()> {
         GgufFile::open(bundle.first_shard_path())?,
         GpuContext::new()?,
         8192,
-        4096,
+        8192,
         Execution::Served,
         &bundle.manifest().text.identity_sha256,
         None,
