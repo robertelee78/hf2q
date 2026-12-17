@@ -162,7 +162,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// graph fencing and buffer reuse changed; this preserves only the protocol.
 /// Re-reviewed 0.29.18 -> 0.29.20 (`938ba32` -> `c280924`): both witness
 /// operations and all four selection shaders remain byte-identical.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.20";
+/// Re-reviewed 0.29.20 -> 0.29.23 (`c280924` -> `bc55b7f`): both witness
+/// operations and all four selection shaders remain byte-identical.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.23";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
