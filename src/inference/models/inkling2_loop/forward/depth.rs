@@ -5,18 +5,18 @@ use super::*;
 use crate::arch::entries::inkling2_loop::GLOBAL;
 use rayon::prelude::*;
 
-const QKV_NORMS: [&str; 3] = [
+pub(super) const QKV_NORMS: [&str; 3] = [
     "q_input_norm.weight",
     "k_input_norm.weight",
     "v_input_norm.weight",
 ];
-const DOWN: [&str; 4] = [
+pub(super) const DOWN: [&str; 4] = [
     "loop_attn_down.weight",
     "loop_k_down.weight",
     "loop_v_down.weight",
     "loop_mlp_down.weight",
 ];
-const FORGET_GAIN: [&str; 8] = [
+pub(super) const FORGET_GAIN: [&str; 8] = [
     "loop_attn_forget.weight",
     "loop_attn_gain.weight",
     "loop_k_forget.weight",
@@ -133,46 +133,10 @@ fn blend(state: &mut [f32], gains: &[f32], x: &[f32], message: &[f32]) {
     }
 }
 
-// Finish learned RMS on the same worker that blended the rows. Each
-// worker keeps the ordered F32 reduction, rounding only after gamma.
-#[inline(never)]
-fn blend_tile(
-    state: &mut [f32],
-    gains: &[f32],
-    x: &[f32],
-    message: &[f32],
-    gamma: &[bf16],
-) -> Vec<f32> {
-    let width = gamma.len();
-    let mut out = vec![0.; state.len()];
-    state
-        .par_chunks_mut(2 * width)
-        .zip(out.par_chunks_mut(2 * width))
-        .enumerate()
-        .for_each(|(part, (src, dst))| {
-            let first = part * 2 * width;
-            let range = first..first + src.len();
-            blend(
-                src,
-                &gains[range.clone()],
-                &x[range.clone()],
-                &message[range],
-            );
-            for (row, out) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
-                for ((v, x), g) in out.iter_mut().zip(normalized_values(row)).zip(gamma) {
-                    *v = bf(x * g.to_f32());
-                }
-            }
-        });
-    out
-}
-
-// Each stream is a contiguous set of independent token rows. Preserve
-// the single-row RMS tree and ordered dot for every token; only the grid
-// and command boundaries change. Prompt Q/K/V share a wait. A single
-// row already has both inputs and both tanh consumers on the host.
+// Host blend is only used for a single split or traced row. Multirow
+// messages stay on the device until the learned RMS has rounded to BF16.
 fn normalized<const N: usize>(
-    o: &mut Ops<'_>,
+    _o: &mut Ops<'_>,
     w: &Weights,
     xs: [&[f32]; N],
     gamma: [&str; N],
@@ -197,8 +161,7 @@ fn normalized<const N: usize>(
             blend(state, gains, xs[j], &bank[start + j]);
             norm(state)
         };
-        let mut work = Vec::with_capacity(if rows == 1 { 0 } else { N });
-        let mut cmd = None;
+        ensure!(rows == 1, "multirow messages require the prompt controller");
         for (j, x) in xs.iter().enumerate() {
             let i = start + j;
             let down = w.get(DOWN[i])?;
@@ -209,85 +172,22 @@ fn normalized<const N: usize>(
                 let pair: Vec<_> = normalized_values(x)
                     .chain(normalized_values(&bank[i]))
                     .collect();
-                let mid = o.linear(down, &pair, false)?;
-                let mut state = o.linear(forget, &mid, false)?;
-                values[j] = apply(j, &mut state, &o.linear(gain, &mid, false)?);
+                let mid = _o.linear(down, &pair, false)?;
+                let mut state = _o.linear(forget, &mid, false)?;
+                values[j] = apply(j, &mut state, &_o.linear(gain, &mid, false)?);
                 continue;
             }
-            if rows == 1 {
-                let mut pair = [0.; 2 * WIDTH];
-                for (dst, v) in pair
-                    .iter_mut()
-                    .zip(normalized_values(x).chain(normalized_values(&bank[i])))
-                {
-                    *dst = v;
-                }
-                let mut state = [0.; WIDTH];
-                let mut gains = [0.; WIDTH];
-                state::controller_row(&pair, down, forget, gain, &mut state, &mut gains)?;
-                values[j] = apply(j, &mut state, &gains);
-                continue;
-            }
-            let mut input = alloc(o.device, DType::F32, &[rows, 2 * width])?;
-            for ((pair, x), message) in input
-                .as_logical_mut_slice::<f32>()?
-                .chunks_exact_mut(2 * width)
-                .zip(x.chunks_exact(width))
-                .zip(bank[i].chunks_exact(width))
+            let mut pair = [0.; 2 * WIDTH];
+            for (dst, v) in pair
+                .iter_mut()
+                .zip(normalized_values(x).chain(normalized_values(&bank[i])))
             {
-                for (dest, value) in pair
-                    .iter_mut()
-                    .zip(normalized_values(x).chain(normalized_values(message)))
-                {
-                    *dest = value;
-                }
+                *dst = v;
             }
-            let mid = alloc(o.device, DType::F32, &[rows, 64])?;
-            let state = alloc(o.device, DType::F32, &[rows, width])?;
-            let gains = alloc(o.device, DType::F32, &[rows, width])?;
-            let encoder = match &mut cmd {
-                Some(e) => e,
-                None => cmd.insert(o.device.command_encoder()?),
-            };
-            let mut registry = o.registry.borrow_mut();
-            for (src, weight, dst) in [
-                (&input, down, &mid),
-                (&mid, forget, &state),
-                (&mid, gain, &gains),
-            ] {
-                state::dispatch_ordered_projection(
-                    encoder,
-                    &mut registry,
-                    o.device,
-                    src,
-                    weight,
-                    dst,
-                )?;
-            }
-            work.push((input, mid, state, gains));
-        }
-        if let Some(mut cmd) = cmd {
-            cmd.commit_and_wait()?;
-            // Keep short tails and single-row decode off the worker pool.
-            let parallel = rows >= 16;
-            for (j, (_, _, mut state, gains)) in work.into_iter().enumerate() {
-                let state = state.as_logical_mut_slice()?;
-                let gains = gains.as_logical_slice()?;
-                values[j] = if parallel {
-                    blend_tile(
-                        state,
-                        gains,
-                        xs[j],
-                        &bank[start + j],
-                        w.get(gamma[j])?.as_logical_slice()?,
-                    )
-                } else {
-                    apply(j, state, gains)
-                };
-            }
-            if parallel {
-                return Ok(values);
-            }
+            let mut state = [0.; WIDTH];
+            let mut gains = [0.; WIDTH];
+            state::controller_row(&pair, down, forget, gain, &mut state, &mut gains)?;
+            values[j] = apply(j, &mut state, &gains);
         }
     } else {
         values = xs.map(norm);
@@ -394,10 +294,99 @@ pub(super) fn prepare(
     Ok((inputs, messages))
 }
 
+// Keep each stream's device storage for the lifetime of this prompt tile.
+// All three attention streams share one fence; FFN reuses stream zero.
+#[derive(Default)]
+pub(super) struct Gates(Vec<Gate>);
+
+struct Gate {
+    x: MlxBuffer,
+    message: MlxBuffer,
+    pair: MlxBuffer,
+    mid: MlxBuffer,
+    forget: MlxBuffer,
+    gain: MlxBuffer,
+    result: MlxBuffer,
+}
+
+impl Gates {
+    fn run<const N: usize>(
+        &mut self,
+        o: &Ops<'_>,
+        w: &Weights,
+        ctl: &state::ordered::gate::Controller,
+        xs: [&[f32]; N],
+        gamma: [&str; N],
+        messages: &[Vec<f32>],
+        start: usize,
+    ) -> Result<[Vec<f32>; N]> {
+        let d = o.device;
+        let rows = xs[0].len() / WIDTH;
+        let shape = [rows, WIDTH];
+        let plane = || alloc(d, DType::F32, &shape);
+        while self.0.len() < N {
+            self.0.push(Gate {
+                x: plane()?,
+                message: plane()?,
+                pair: alloc(d, DType::F32, &[rows, 2 * WIDTH])?,
+                mid: alloc(d, DType::F32, &[rows, 64])?,
+                forget: plane()?,
+                gain: plane()?,
+                result: alloc(d, DType::BF16, &shape)?,
+            });
+        }
+        let mut e = d.command_encoder()?;
+        let mut registry = o.registry.borrow_mut();
+        for (j, gate) in self.0[..N].iter_mut().enumerate() {
+            let i = start + j;
+            gate.x.as_logical_mut_slice::<f32>()?.copy_from_slice(xs[j]);
+            gate.message
+                .as_logical_mut_slice::<f32>()?
+                .copy_from_slice(&messages[i]);
+            ctl.tile(
+                &mut e,
+                &mut registry,
+                d,
+                &gate.x,
+                &gate.message,
+                &gate.pair,
+                &gate.mid,
+                &gate.forget,
+                &gate.gain,
+                w.get(gamma[j])?,
+                w.get(DOWN[i])?,
+                w.get(FORGET_GAIN[2 * i])?,
+                w.get(FORGET_GAIN[2 * i + 1])?,
+                &gate.result,
+            )?;
+        }
+        drop(registry);
+        e.commit_and_wait()?;
+        let mut values = std::array::from_fn(|_| Vec::new());
+        for (gate, dst) in self.0.iter().zip(&mut values) {
+            for buf in [
+                &gate.x,
+                &gate.message,
+                &gate.pair,
+                &gate.mid,
+                &gate.forget,
+                &gate.gain,
+            ] {
+                sequence::finite("prompt controller", buf.as_logical_slice()?)?;
+            }
+            *dst = floats(&gate.result)?;
+            sequence::finite("prompt blend", dst)?;
+        }
+        Ok(values)
+    }
+}
+
 // Keep one token-major matrix per source stream. A local controller
 // broadcasts the same depth plane to Q, K and V, not three copies.
 pub(super) fn tile_attention(
     o: &mut Ops<'_>,
+    gates: &mut Gates,
+    ctl: &state::ordered::gate::Controller,
     w: &Weights,
     v: Visit,
     rows: &mut [Pending],
@@ -449,12 +438,25 @@ pub(super) fn tile_attention(
             p.blocks.push(std::mem::take(&mut p.live));
         }
     }
-    let inputs = attention_inputs(o, w, &live, depth.as_deref(), messages.as_deref())?;
+    let inputs = if let Some(messages) = &messages {
+        let planes = depth.as_deref().context("missing prompt depth streams")?;
+        let xs = std::array::from_fn(|j| planes[if v.global { j } else { 0 }].as_slice());
+        let gamma = if v.global {
+            QKV_NORMS
+        } else {
+            ["attn_norm.weight"; 3]
+        };
+        Vec::from(gates.run(o, w, ctl, xs, gamma, messages, 0)?)
+    } else {
+        attention_inputs(o, w, &live, depth.as_deref(), None)?
+    };
     Ok((live, inputs, messages))
 }
 
 pub(super) fn tile_ffn(
     o: &mut Ops<'_>,
+    gates: &mut Gates,
+    ctl: &state::ordered::gate::Controller,
     w: &Weights,
     residual: &[f32],
     rows: &[Pending],
@@ -468,7 +470,11 @@ pub(super) fn tile_ffn(
             &residual[i * width..(i + 1) * width],
         ))
     })?;
-    let [out] = normalized(o, w, [&x], ["ffn_norm.weight"], messages, 3)?;
+    let [out] = if let Some(messages) = messages {
+        gates.run(o, w, ctl, [&x], ["ffn_norm.weight"], messages, 3)?
+    } else {
+        normalized(o, w, [&x], ["ffn_norm.weight"], None, 3)?
+    };
     Ok(out)
 }
 

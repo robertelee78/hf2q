@@ -1,6 +1,6 @@
 //! Allocation bounds, not H payload estimates. Shared Metal storage counts
 //! once in unified memory. The pread page cache is distinct from those roots.
-use super::super::{state, VisitPlan, WIDTH};
+use super::super::{sequence::native::chain, state, VisitPlan, WIDTH};
 use super::{experts, Commitment, Context, VerifiedSet};
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -225,7 +225,18 @@ impl Lane {
                 Some([map, pairs]) => sum(&[times(2, f(map as u64)?)?, f(pairs as u64)?])?,
                 None => 0,
             };
-            sum(&[tile, saved, f(64 * 24 * 130)?, grouped])?
+            // Three persistent prompt gates: input, message, paired rows,
+            // bottleneck, forget, gain and BF16 result per stream.
+            let gates = times(
+                3,
+                sum(&[
+                    times(4, f(rows * W)?)?,
+                    f(2 * rows * W)?,
+                    f(rows * 64)?,
+                    b(rows * W)?,
+                ])?,
+            )?;
+            sum(&[tile, saved, f(64 * 24 * 130)?, grouped, gates])?
         };
         // A full host snapshot per lane, including the four histories. Allow
         // separate rounded allocations even when the codec packs them tighter.
@@ -302,10 +313,16 @@ impl Plan {
             routing: times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
-            staging: sum(&[bank.page_cache, bank.staging, p(4 * W * 2)?])?,
+            staging: sum(&[
+                bank.page_cache,
+                bank.staging,
+                p(4 * W * 2)?,
+                p(experts::PANEL_STAGING as u64)?,
+            ])?,
             prepared: sum(&[
                 times(12, p(4 * W * 4)?)?,
                 p(state::ordered::Depth::TABLE_BYTES as u64)?,
+                p(state::ordered::gate::Controller::GATE_TABLE_BYTES as u64)?,
             ])?,
             // Up to three simultaneous stream uploads (or one wider output
             // projection input), device and host padded logits, and a
@@ -317,6 +334,20 @@ impl Plan {
                     // Four F32 depth blocks and five (inverse RMS, score) pairs.
                     p(4 * W * 4)?,
                     p(5 * 2 * 4)?,
+                    times(4, p(4 * W)?)?,
+                    p(4 * 2 * W)?,
+                    p(4 * 64)?,
+                    // Independent F32, BF16 and sticky status roots per in-flight visit.
+                    times(
+                        chain::VISITS as u64,
+                        sum(&[
+                            p(4 * chain::FLOATS as u64)?,
+                            p(2 * chain::HALVES as u64)?,
+                            p(4)?,
+                        ])?,
+                    )?,
+                    // Initial live row, four saved blocks and two previous-pass rows.
+                    times(7, p(4 * W)?)?,
                     lane.prompt_scratch,
                     times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),
                     times(3, p(4 * PADDED)?)?,

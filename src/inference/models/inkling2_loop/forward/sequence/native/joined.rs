@@ -1,4 +1,4 @@
-//! One submission for the attention and FFN of a visit without messages.
+//! One submission for the attention and FFN of one visit.
 //! GPU cache writes stay behind the row journal until all readbacks pass.
 use super::*;
 
@@ -7,12 +7,17 @@ impl Slot {
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
-        depth: &state::ordered::Depth,
+        depth: &state::ordered::gate::Controller,
         p: &mut Pending,
         until: Option<Instant>,
         trace: &mut Trace,
     ) -> Result<()> {
-        let (inputs, _) = depth::prepare(o, w, &p.live, &p.blocks, None, trace)?;
+        let bank = if self.owner.pass > 1 {
+            Some(p.bank.as_deref().context("missing previous pass")?)
+        } else {
+            None
+        };
+        let (inputs, messages) = depth::prepare(o, w, &p.live, &p.blocks, bank, trace)?;
         let batch = self.validate(w, &inputs, &p.live)?;
         let d = o.device;
         let (mut e, _uploads) = self.encode_body(
@@ -69,6 +74,7 @@ impl Slot {
                 &mut r,
                 d,
                 depth,
+                messages.as_deref(),
                 w,
                 &p.blocks,
                 &residual,
@@ -108,13 +114,13 @@ impl Slot {
         self.check_gate(trace)?;
         finite("residual", residual.as_logical_slice()?)?;
         if let Some(result) = result {
-            moe::check_depth(&o.scratch, p.blocks.len())?;
+            moe::check_depth(&o.scratch, p.blocks.len(), messages.is_some())?;
             moe::check_visit(&o.scratch, w, trace, &self.row.raw[3])?;
             p.live = self.finish_output(floats(&result)?, trace)?;
         } else {
             p.ffn = Some(Attention {
                 residual: self.residual(w, batch, floats(&residual)?, trace)?,
-                messages: None,
+                messages,
             });
         }
         Ok(())

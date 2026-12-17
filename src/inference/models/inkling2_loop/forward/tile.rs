@@ -8,6 +8,7 @@ pub(super) struct Tile {
     rows: Vec<Pending>,
     planes: [sequence::Row; 2],
     scratch: moe::Scratch,
+    gates: depth::Gates,
     messages: Option<Vec<Vec<f32>>>,
     residual: Option<Vec<f32>>,
 }
@@ -67,6 +68,7 @@ impl Target<'_> {
             rows,
             planes,
             scratch,
+            gates: depth::Gates::default(),
             messages: None,
             residual: None,
         }));
@@ -135,6 +137,8 @@ impl Tile {
             if let Some(residual) = self.residual.take() {
                 let x = depth::tile_ffn(
                     &mut t.ops,
+                    &mut self.gates,
+                    t.bank.depth.as_ref().context("missing prompt controller")?,
                     w,
                     &residual,
                     &self.rows,
@@ -161,8 +165,15 @@ impl Tile {
                 }
             } else {
                 ensure!(slot.matches(v, t.cursor), "wrong prompt visit owner");
-                let (live, inputs, messages) =
-                    depth::tile_attention(&mut t.ops, w, v, &mut self.rows, &mut trace)?;
+                let (live, inputs, messages) = depth::tile_attention(
+                    &mut t.ops,
+                    &mut self.gates,
+                    t.bank.depth.as_ref().context("missing prompt controller")?,
+                    w,
+                    v,
+                    &mut self.rows,
+                    &mut trace,
+                )?;
                 self.messages = messages;
                 self.residual = Some(
                     slot.with_tile(plane, |slot| {

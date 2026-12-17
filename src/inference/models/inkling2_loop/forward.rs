@@ -52,8 +52,8 @@ struct Bank<'a> {
     identity: String,
     shared: Weights,
     layers: Vec<Weights>,
-    // Shared immutable exponential map; absent only for the reduced B2 fixture.
-    depth: Option<state::ordered::Depth>,
+    // Shared immutable exponential and tanh maps; absent only for the reduced B2 fixture.
+    depth: Option<state::ordered::gate::Controller>,
     draft: Option<draft::Model>,
     // At most one in-flight expert batch on this worker, independent of lane order.
     joint: RefCell<moe::Scratch>,
@@ -200,7 +200,7 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
-                depth: Some(state::ordered::Depth::new(d)?),
+                depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
                 layers,
                 draft,
@@ -386,6 +386,22 @@ impl<'a> Target<'a> {
         let mut stages = 0;
         while stages < budget && until.is_none_or(|end| Instant::now() < end) {
             let logical = p.logical;
+            let count = ((budget - stages) / 2)
+                .min(plan.len() - logical)
+                .min(sequence::native::chain::VISITS);
+            if count >= 2 && p.ffn.is_none() && !trace.enabled() && self.bank.depth.is_some() {
+                stages +=
+                    sequence::native::chain::run(self, p, count, until).with_context(|| {
+                        format!("position {} joined span from {logical}", self.cursor)
+                    })?;
+                if p.logical == plan.len() && !p.emit {
+                    return Ok(Slice {
+                        stages,
+                        result: Poll::Ready(None),
+                    });
+                }
+                continue;
+            }
             stages += 1;
             if logical == plan.len() {
                 let terminal =
@@ -413,7 +429,7 @@ impl<'a> Target<'a> {
                     trace,
                 )
                 .with_context(|| format!("position {} visit {logical} {v:?} FFN", self.cursor))?;
-            } else if v.pass <= 1 && stages < budget && w.width() == WIDTH && !trace.enabled() {
+            } else if stages < budget && w.width() == WIDTH && !trace.enabled() {
                 ensure!(
                     slot.matches(v, self.cursor) && v.physical as usize == w.physical(),
                     "visit owner or cursor mismatch"
@@ -499,7 +515,7 @@ fn finish_head(mut projected: Vec<f32>, valid: usize) -> Result<Vec<f32>> {
 // At each previous pass exit: [prelude block, saved restart, middle block].
 // Preserve only the prelude in the new depth stack. The two prior pass outputs
 // become the message bank; the restart itself is never a message.
-fn restart(blocks: &mut Vec<Vec<f32>>, live: &mut Vec<f32>) -> Result<Vec<Vec<f32>>> {
+fn restart<T>(blocks: &mut Vec<T>, live: &mut T) -> Result<Vec<T>> {
     ensure!(blocks.len() == 3, "incomplete core depth stack");
     let middle = blocks.pop().unwrap();
     let previous = std::mem::replace(live, blocks.pop().unwrap());

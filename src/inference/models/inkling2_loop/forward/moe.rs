@@ -16,6 +16,23 @@ struct Native {
     status: MlxBuffer,
 }
 impl Scratch {
+    pub(super) fn chain(
+        &mut self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        w: &Weights,
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+        raw: &mut MlxBuffer,
+    ) -> Result<()> {
+        let layer = w.expert.as_ref().context("missing expert")?;
+        let s = self.0.as_mut().context("missing native MoE scratch")?;
+        let space = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
+        space.encode(e, r, d, layer, 1, &[1], input, status)?;
+        std::mem::swap(&mut space.accumulated, raw);
+        Ok(())
+    }
     pub(super) fn new(device: &MlxDevice, width: usize) -> Result<Self> {
         #[cfg(test)]
         if width == 32 {
@@ -30,6 +47,7 @@ impl Scratch {
             .depth = Some(DepthWork {
             bank: alloc(device, DType::F32, &[4, 1, K])?,
             stats: alloc(device, DType::F32, &[1, 5, 2])?,
+            gate: state::ordered::gate::Work::new(device)?,
         });
         Ok(result)
     }
@@ -199,10 +217,11 @@ pub(super) fn encode_visit(
 }
 
 // One serial workspace per lane. The map belongs to the shared weight bank;
-// these two mutable planes never cross lane, tile or cohort boundaries.
+// these mutable planes never cross lane, tile or cohort boundaries.
 struct DepthWork {
     bank: MlxBuffer,
     stats: MlxBuffer,
+    gate: state::ordered::gate::Work,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,7 +230,8 @@ pub(super) fn encode_depth(
     e: &mut mlx_native::CommandEncoder,
     r: &mut KernelRegistry,
     d: &MlxDevice,
-    depth: &state::ordered::Depth,
+    depth: &state::ordered::gate::Controller,
+    msg: Option<&[Vec<f32>]>,
     w: &Weights,
     blocks: &[Vec<f32>],
     residual: &MlxBuffer,
@@ -239,17 +259,36 @@ pub(super) fn encode_depth(
         .stats
         .slice_view(0, 2 * (n + 1))
         .with_shape(vec![1, n + 1, 2])?;
-    depth.dispatch(
-        e,
-        r,
-        d,
-        &bank,
-        residual,
-        w.get("ffn_depth_query")?,
-        w.get("ffn_norm.weight")?,
-        &stats,
-        &s.input,
-    )?;
+    if let Some(m) = msg {
+        work.gate.message(&m[3], normalized_values(&m[3]))?;
+        work.gate.encode(
+            depth,
+            e,
+            r,
+            d,
+            &bank,
+            residual,
+            w.get("ffn_depth_query")?,
+            w.get("ffn_norm.weight")?,
+            &stats,
+            &s.input,
+            w.get("loop_mlp_down.weight")?,
+            w.get("loop_mlp_forget.weight")?,
+            w.get("loop_mlp_gain.weight")?,
+        )?;
+    } else {
+        depth.depth.dispatch(
+            e,
+            r,
+            d,
+            &bank,
+            residual,
+            w.get("ffn_depth_query")?,
+            w.get("ffn_norm.weight")?,
+            &stats,
+            &s.input,
+        )?;
+    }
     s.status.as_mut_slice::<u32>()?[0] = 0;
     let workspace = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
     workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status)?;
@@ -257,9 +296,12 @@ pub(super) fn encode_depth(
     Ok(())
 }
 
-pub(super) fn check_depth(scratch: &Scratch, blocks: usize) -> Result<()> {
+pub(super) fn check_depth(scratch: &Scratch, blocks: usize, message: bool) -> Result<()> {
     let s = scratch.0.as_ref().context("missing native MoE scratch")?;
     let work = s.depth.as_ref().context("missing serial depth workspace")?;
+    if message {
+        work.gate.validate()?;
+    }
     // A zero inverse RMS or nonfinite score can be hidden by a finite blend.
     for pair in work.stats.as_logical_slice::<f32>()?[..2 * (blocks + 1)].chunks_exact(2) {
         ensure!(
@@ -277,7 +319,7 @@ pub(super) fn check_depth(scratch: &Scratch, blocks: usize) -> Result<()> {
     Ok(())
 }
 
-fn check_status(status: &MlxBuffer, w: &Weights) -> Result<()> {
+pub(super) fn check_status(status: &MlxBuffer, w: &Weights) -> Result<()> {
     let status = status.as_logical_slice::<u32>()?[0];
     ensure!(
         status == 0,

@@ -457,13 +457,34 @@ fn joined_deadlines_and_faults() -> Result<()> {
     t.trim(1024)?;
     assert_eq!(original, fingerprint(&t)?);
     let plan = VisitPlan::reference().0;
+    for budget in [4, 5, 11, 12, 23, 24, 29, 47, 96] {
+        t.begin_row(7, true)?;
+        let expired = t.resume_row(budget, Instant::now())?;
+        assert!(expired.result.is_pending() && expired.stages == 0);
+        let slice = t.resume_row(budget, end)?;
+        assert_eq!(slice.stages, budget);
+        assert!(slice.result.is_pending());
+        assert_eq!(t.position(), 1024);
+        t.cancel_row()?;
+        assert_eq!(original, fingerprint(&t)?);
+        t.begin_row(7, true)?;
+        equal(&reference, &finish(&mut t, budget)?);
+        assert_eq!(after, fingerprint(&t)?);
+        t.trim(1024)?;
+        assert_eq!(original, fingerprint(&t)?);
+        writeln!(
+            report,
+            "{}",
+            json!({"budget":budget,"cancelled":hex::encode(original),"replayed":hex::encode(after)})
+        )?;
+    }
     for mode in ["joined", "expire", "alternate"] {
         t.begin_row(7, true)?;
         let mut expired = 0;
         for (j, v) in plan.iter().copied().enumerate() {
             let p = t.pending.as_ref().unwrap();
             assert_eq!(p.logical, j);
-            if v.pass > 1 || mode == "joined" || mode == "alternate" && j % 2 == 0 {
+            if mode == "joined" || mode == "alternate" && j % 2 == 0 {
                 let step = t.resume_row(2, end)?;
                 assert_eq!(step.stages, 2);
                 assert!(step.result.is_pending());
@@ -521,6 +542,35 @@ fn joined_deadlines_and_faults() -> Result<()> {
                 value,
             ))
         };
+        if physical == 6 {
+            for logical in [18, 30] {
+                t.begin_row(7, true)?;
+                let first = t.resume_row(logical * 2, end)?;
+                assert_eq!(first.stages, logical * 2);
+                assert!(first.result.is_pending());
+                let saved = replace(&mut t, bf16::NAN)?;
+                let err = t
+                    .resume_row(4, end)
+                    .err()
+                    .context("repeated NaN was not rejected in the same slice")?;
+                replace(&mut t, saved)?;
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(diagnostic)
+                        && msg.contains(&format!(
+                            "visit {logical} physical {physical} slot {}",
+                            plan[logical].cache_slot
+                        )),
+                    "{msg}"
+                );
+                assert_eq!(original, fingerprint(&t)?);
+                writeln!(
+                    report,
+                    "{}",
+                    json!({"repeated":logical,"error":msg,"restored":hex::encode(original)})
+                )?;
+            }
+        }
         let prior = replace(&mut t, bf16::NAN)?;
         let error = format!(
             "{:#}",
@@ -530,7 +580,9 @@ fn joined_deadlines_and_faults() -> Result<()> {
         );
         replace(&mut t, prior)?;
         assert!(
-            error.contains("joined") && error.contains(diagnostic),
+            error.contains("joined")
+                && error.contains(diagnostic)
+                && error.contains(&format!("physical {physical} slot {physical}")),
             "{error}"
         );
         assert_eq!(t.position(), 1024);

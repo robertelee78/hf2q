@@ -1,0 +1,420 @@
+//! Bound a single command buffer by both the cooperative budget and VISITS.
+//! Each submitted visit needs distinct intermediates until the fence, not a
+//! persistent set for each logical visit. Cache writes use the row journal.
+use super::*;
+use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
+use mlx_native::CommandEncoder;
+use state::ordered::gate::Controller;
+
+pub(in super::super::super) const VISITS: usize = 12;
+// Depth mixes (QKV, four messages, FFN), four gates (pair, bottleneck,
+// forget and gain), three expanded inputs, residual, boundary save and live.
+const DATA: usize = (3 + 4 + 1) * WIDTH + 4 * (4 * WIDTH + 64) + (3 + 3) * WIDTH;
+// At most five depth sources per query. Statistics occupy their own suffix
+// so padding from a previous visit never participates in validation.
+pub(in super::super::super) const FLOATS: usize = DATA + (3 + 4 + 1) * 5 * 2;
+pub(in super::super::super) const HALVES: usize = 4 * WIDTH;
+
+pub(in super::super::super) struct Pool {
+    full: MlxBuffer,
+    half: MlxBuffer,
+    status: MlxBuffer,
+    used: usize,
+    narrow: usize,
+    scores: usize,
+}
+impl Pool {
+    fn new(d: &MlxDevice) -> Result<Self> {
+        Ok(Self {
+            full: alloc(d, DType::F32, &[FLOATS])?,
+            half: alloc(d, DType::BF16, &[HALVES])?,
+            status: alloc(d, DType::U32, &[1])?,
+            used: 0,
+            narrow: 0,
+            scores: 0,
+        })
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.used = 0;
+        self.narrow = 0;
+        self.scores = 0;
+        self.status.as_mut_slice::<u32>()?[0] = 0;
+        Ok(())
+    }
+    fn plane(&mut self, m: usize, n: usize) -> Result<MlxBuffer> {
+        let start = self.used;
+        self.used += m * n;
+        ensure!(self.used <= DATA, "visit scratch exhausted");
+        Ok(self
+            .full
+            .slice_view((4 * start) as u64, m * n)
+            .with_shape(vec![m, n])?)
+    }
+    fn stats(&mut self, m: usize, n: usize) -> Result<MlxBuffer> {
+        let start = DATA + self.scores;
+        self.scores += m * n;
+        ensure!(DATA + self.scores <= FLOATS, "visit stats exhausted");
+        Ok(self
+            .full
+            .slice_view((4 * start) as u64, m * n)
+            .with_shape(vec![m, n])?)
+    }
+    fn bf(&mut self) -> Result<MlxBuffer> {
+        let start = self.narrow;
+        self.narrow += WIDTH;
+        ensure!(self.narrow <= HALVES, "visit BF16 scratch exhausted");
+        Ok(self
+            .half
+            .slice_view((2 * start) as u64, WIDTH)
+            .with_shape(vec![1, WIDTH])?)
+    }
+    fn v(&mut self) -> Result<MlxBuffer> {
+        self.plane(1, WIDTH)
+    }
+    fn validate(&self) -> Result<()> {
+        let values = self.full.as_logical_slice::<f32>()?;
+        let stats = &values[DATA..DATA + self.scores];
+        ensure!(
+            stats
+                .chunks_exact(2)
+                .all(|p| p[0] > 0. && p[0].is_finite() && p[1].is_finite()),
+            "invalid Inkling depth statistics"
+        );
+        ensure!(
+            finite_bf16(&self.half.as_logical_slice::<bf16>()?[..self.narrow]),
+            "nonfinite Inkling depth output or attention row"
+        );
+        // The final allocation is the FFN writer's output.
+        let (work, output) = values[..self.used].split_at(self.used - WIDTH);
+        finite("chain intermediate", work)?;
+        finite("output", output)
+    }
+}
+
+struct Flow<'a> {
+    d: &'a MlxDevice,
+    ctl: &'a Controller,
+    r: &'a mut KernelRegistry,
+    pool: &'a mut Pool,
+}
+impl Flow<'_> {
+    fn mix(
+        &mut self,
+        e: &mut CommandEncoder,
+        x: &[&MlxBuffer],
+        q: &MlxBuffer,
+    ) -> Result<Vec<MlxBuffer>> {
+        let n = q.element_count() / WIDTH;
+        let st = self.pool.stats(n, 2 * x.len())?;
+        let out = self.pool.plane(n, WIDTH)?;
+        self.ctl.chain_mix(e, self.r, self.d, x, q, &st, &out)?;
+        (0..n)
+            .map(|j| {
+                Ok(out
+                    .slice_view((j * WIDTH * 4) as u64, WIDTH)
+                    .with_shape(vec![1, WIDTH])?)
+            })
+            .collect()
+    }
+    fn norm(
+        &mut self,
+        e: &mut CommandEncoder,
+        w: &Weights,
+        x: &MlxBuffer,
+        gamma: &str,
+        msg: Option<&[MlxBuffer]>,
+        j: usize,
+    ) -> Result<MlxBuffer> {
+        let y = self.pool.bf()?;
+        if let Some(m) = msg {
+            let pair = self.pool.plane(1, WIDTH * 2)?;
+            let mid = self.pool.plane(1, 64)?;
+            let forget = self.pool.v()?;
+            let gain = self.pool.v()?;
+            self.ctl.tile(
+                e,
+                self.r,
+                self.d,
+                x,
+                &m[j],
+                &pair,
+                &mid,
+                &forget,
+                &gain,
+                w.get(gamma)?,
+                w.get(DOWN[j])?,
+                w.get(FORGET_GAIN[2 * j])?,
+                w.get(FORGET_GAIN[2 * j + 1])?,
+                &y,
+            )?;
+        } else {
+            self.ctl
+                .chain_norm(e, self.r, self.d, x, w.get(gamma)?, &y)?;
+        }
+        if j == 3 {
+            return Ok(y);
+        }
+        let out = self.pool.v()?;
+        self.ctl.chain_expand(e, self.r, self.d, &y, &out)?;
+        Ok(out)
+    }
+}
+impl Slot {
+    fn chain_body(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        e: &mut CommandEncoder,
+        w: &Weights,
+        batch: state::Batch,
+        xs: &[MlxBuffer],
+    ) -> Result<()> {
+        let q = &xs[0];
+        let k = xs.get(1).unwrap_or(q);
+        let v = xs.get(2).unwrap_or(q);
+        let row = &self.row;
+        let mut group = Vec::with_capacity(8);
+        group.extend([
+            (q, w.get("attn_q.weight")?, &row.q),
+            (q, w.get("attn_rel.weight")?, &row.rel),
+            (k, w.get("attn_k.weight")?, &row.raw[0]),
+            (v, w.get("attn_v.weight")?, &row.raw[1]),
+            (q, w.get("attn_sink.weight")?, &row.sink),
+            (q, w.get("attn_gate.weight")?, &row.gate),
+        ]);
+        if let Some([dk, dv]) = &row.dynamic {
+            group.extend([
+                (k, w.get("attn_k_sconv.weight_proj")?, dk),
+                (v, w.get("attn_v_sconv.weight_proj")?, dv),
+            ]);
+        }
+        state::dispatch_row_group(e, r, d, &group)?;
+        self.encode_attention(d, r, e, w, batch)?;
+        let row = &self.row;
+        state::dispatch_ordered_projection(
+            e,
+            r,
+            d,
+            &row.gated.with_shape(vec![1, row.gated.element_count()])?,
+            w.get("attn_output.weight")?,
+            &row.raw[2],
+        )?;
+        Ok(())
+    }
+}
+pub(in super::super::super) fn run(
+    t: &mut Target<'_>,
+    p: &mut Pending,
+    count: usize,
+    until: Option<Instant>,
+) -> Result<usize> {
+    let d = t.ops.device;
+    let mut r = t.ops.registry.borrow_mut();
+    let ctl = t.bank.depth.as_ref().context("missing chain controller")?;
+    let init = |v: &Vec<f32>| upload(d, DType::F32, &[1, WIDTH], v);
+    let mut live = init(&p.live)?;
+    let mut blocks = p.blocks.iter().map(init).collect::<Result<Vec<_>>>()?;
+    let mut prev = p
+        .bank
+        .as_ref()
+        .map(|bank| bank.iter().map(init).collect::<Result<Vec<_>>>())
+        .transpose()?;
+    let mut n = 0;
+    let mut taps = Vec::new();
+    let mut e = d.command_encoder()?;
+    let mut trace = Trace::default();
+    while t.ops.chain.len() < count {
+        t.ops.chain.push(Pool::new(d)?);
+    }
+    let plan = VisitPlan::reference().0;
+    for (logical, v) in plan.iter().copied().enumerate().skip(p.logical).take(count) {
+        if n > 0 && until.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        (|| -> Result<()> {
+            let pool = &mut t.ops.chain[n];
+            pool.reset()?;
+            let mut pipe = Flow {
+                d,
+                r: &mut r,
+                ctl,
+                pool,
+            };
+            let w = &t.bank.layers[v.physical as usize];
+            let slot = &mut t.slots[v.cache_slot as usize];
+            ensure!(
+                slot.matches(v, t.cursor)
+                    && slot.pending.is_none()
+                    && w.physical() == v.physical as usize,
+                "slot mismatch"
+            );
+            if v.physical == 6 && v.pass > 1 {
+                prev = Some(restart(&mut blocks, &mut live)?);
+            }
+            if p.emit && TAPS.contains(&(logical as u32)) {
+                taps.push(live.with_shape(vec![1, WIDTH])?);
+            }
+            let xs = if v.physical == 0 {
+                vec![live.with_shape(vec![1, WIDTH])?]
+            } else {
+                let x: Vec<_> = blocks.iter().chain([&live]).collect();
+                pipe.mix(&mut e, &x, w.get("attn_depth_query")?)?
+            };
+            let msg = if v.pass > 1 {
+                let pair = prev.as_ref().context("missing prior")?;
+                Some(pipe.mix(&mut e, &[&pair[0], &pair[1]], w.get("message_query")?)?)
+            } else {
+                None
+            };
+            let streams = if v.global || msg.is_some() { 3 } else { 1 };
+            let mut inputs = Vec::with_capacity(streams);
+            if let Some(m) = msg.as_ref() {
+                let mut paths = Vec::with_capacity(3);
+                for j in 0..3 {
+                    paths.push(state::ordered::gate::Path {
+                        x: &xs[if v.global { j } else { 0 }],
+                        msg: &m[j],
+                        gamma: w.get(if v.global {
+                            QKV_NORMS[j]
+                        } else {
+                            "attn_norm.weight"
+                        })?,
+                        down: w.get(DOWN[j])?,
+                        forget_w: w.get(FORGET_GAIN[2 * j])?,
+                        gain_w: w.get(FORGET_GAIN[2 * j + 1])?,
+                        pair: pipe.pool.plane(1, WIDTH * 2)?,
+                        mid: pipe.pool.plane(1, 64)?,
+                        forget: pipe.pool.v()?,
+                        gain: pipe.pool.v()?,
+                        output: pipe.pool.bf()?,
+                    });
+                }
+                ctl.paths(&mut e, pipe.r, d, &paths)?;
+                for p in &paths {
+                    let x = pipe.pool.v()?;
+                    ctl.chain_expand(&mut e, pipe.r, d, &p.output, &x)?;
+                    inputs.push(x);
+                }
+            } else {
+                for j in 0..streams {
+                    inputs.push(pipe.norm(
+                        &mut e,
+                        w,
+                        &xs[if v.global { j } else { 0 }],
+                        if v.global {
+                            QKV_NORMS[j]
+                        } else {
+                            "attn_norm.weight"
+                        },
+                        None,
+                        j,
+                    )?);
+                }
+            }
+            let batch = state::Batch::new(
+                slot.mode,
+                1,
+                &[state::Lane {
+                    start: t.cursor as u32,
+                    valid: 1,
+                }],
+            )?;
+            slot.chain_body(d, pipe.r, &mut e, w, batch, &inputs)?;
+            let residual = pipe.pool.v()?;
+            let save = if v.physical % 6 == 0 {
+                Some(pipe.pool.v()?)
+            } else {
+                None
+            };
+            let finish = if let Some(s) = &save {
+                state::Finish::Boundary { save: s }
+            } else {
+                state::Finish::Attention
+            };
+            batch.dispatch_writer(
+                &mut e,
+                pipe.r,
+                d,
+                &slot.cache(),
+                &slot.row.raw[2],
+                w.taps("attn_sconv.weight")?,
+                &live,
+                finish,
+                &residual,
+            )?;
+            if let Some(b) = save {
+                blocks.push(b);
+            }
+            let x: Vec<_> = blocks.iter().chain([&residual]).collect();
+            let y = pipe.mix(&mut e, &x, w.get("ffn_depth_query")?)?;
+            let expert_input = pipe.norm(&mut e, w, &y[0], "ffn_norm.weight", msg.as_deref(), 3)?;
+            t.ops.scratch.chain(
+                &mut e,
+                pipe.r,
+                d,
+                w,
+                &expert_input,
+                &pipe.pool.status,
+                &mut slot.row.raw[3],
+            )?;
+            live = pipe.pool.v()?;
+            batch.dispatch_writer(
+                &mut e,
+                pipe.r,
+                d,
+                &slot.cache(),
+                &slot.row.raw[3],
+                w.taps("ffn_sconv.weight")?,
+                &residual,
+                state::Finish::Ffn,
+                &live,
+            )?;
+            batch.dispatch_commit(
+                &mut e,
+                pipe.r,
+                d,
+                &slot.cache(),
+                &slot.row.key,
+                &slot.row.value,
+                slot.row.raw.each_ref(),
+                &[1],
+            )?;
+            Ok(())
+        })()
+        .with_context(|| {
+            format!(
+                "visit {logical} physical {} slot {}",
+                v.physical, v.cache_slot
+            )
+        })?;
+        n += 1;
+    }
+    e.commit_and_wait()?;
+    drop(r);
+    // The coda precedes extra passes in cache order. Validate in logical
+    // order so failures always identify the first affected visit.
+    for (i, v) in plan.iter().enumerate().skip(p.logical).take(n) {
+        let slot = &mut t.slots[v.cache_slot as usize];
+        (|| -> Result<()> {
+            slot.row
+                .projections(|name, _, dst| check_projection(name, dst.as_logical_slice()?))?;
+            check_projection("attn_output.weight", slot.row.raw[2].as_logical_slice()?)?;
+            slot.check_gate(&mut trace)?;
+            let pool = &t.ops.chain[i - p.logical];
+            pool.validate()?;
+            moe::check_status(&pool.status, &t.bank.layers[slot.owner.physical as usize])?;
+            Ok(())
+        })()
+        .with_context(|| format!("visit {i} physical {} slot {}", v.physical, v.cache_slot))?;
+    }
+    p.live = floats(&live)?;
+    p.blocks = blocks.iter().map(floats).collect::<Result<Vec<_>>>()?;
+    p.bank = prev
+        .map(|pair| pair.iter().map(floats).collect::<Result<Vec<_>>>())
+        .transpose()?;
+    for tap in &taps {
+        p.taps.push(floats(tap)?);
+    }
+    p.logical += n;
+    Ok(2 * n)
+}

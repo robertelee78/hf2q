@@ -78,6 +78,71 @@ fn tensor<'a>(
     Ok(src)
 }
 
+// Read at most two 64-row strips. W13 stores all gate rows then all up
+// rows within an expert. Panels interleave two gate/up pairs, split into
+// equally sized roots only to keep each Metal allocation bounded.
+const STRIP: usize = 64;
+pub(super) const PANEL_STAGING: usize = 2 * STRIP * (K / 64 * 36);
+
+fn panel_bytes(out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) {
+    for ((((dest, &a), &b), &c), &d) in out.chunks_exact_mut(4).zip(a).zip(b).zip(c).zip(d) {
+        dest.copy_from_slice(&[a, b, c, d]);
+    }
+}
+
+fn load_panels(
+    w13: &mlx_native::gguf::GgufTensorSource<'_>,
+    w2: &mlx_native::gguf::GgufTensorSource<'_>,
+    first: &mut [u8],
+    second: &mut [u8],
+    down: &mut [u8],
+) -> Result<()> {
+    let row = Format::Nv.packed_row(K);
+    let plane = H * row;
+    let mut buf = vec![0u8; PANEL_STAGING];
+    let mut start = w13.range().start;
+    for (lo, hi) in first
+        .chunks_exact_mut(plane)
+        .zip(second.chunks_exact_mut(plane))
+    {
+        let (g, u) = buf.split_at_mut(STRIP * row);
+        let mut offset = start;
+        for dst in lo
+            .chunks_exact_mut(PANEL_STAGING)
+            .chain(hi.chunks_exact_mut(PANEL_STAGING))
+        {
+            w13.read_exact_at(offset, g)?;
+            w13.read_exact_at(offset + plane as u64, u)?;
+            for ((out, gate), up) in dst
+                .chunks_exact_mut(4 * row)
+                .zip(g.chunks_exact(2 * row))
+                .zip(u.chunks_exact(2 * row))
+            {
+                panel_bytes(out, &gate[..row], &up[..row], &gate[row..], &up[row..]);
+            }
+            offset += g.len() as u64;
+        }
+        start += 2 * plane as u64;
+    }
+    let r = Format::Nv.packed_row(H);
+    let mut offset = w2.range().start;
+    for dst in down.chunks_mut(PANEL_STAGING) {
+        let src = &mut buf[..dst.len()];
+        w2.read_exact_at(offset, src)?;
+        for (out, rows) in dst.chunks_exact_mut(4 * r).zip(src.chunks_exact(4 * r)) {
+            panel_bytes(
+                out,
+                &rows[..r],
+                &rows[r..2 * r],
+                &rows[2 * r..3 * r],
+                &rows[3 * r..],
+            );
+        }
+        offset += dst.len() as u64;
+    }
+    Ok(())
+}
+
 struct Bank {
     weights: MlxBuffer,
     factors: Option<MlxBuffer>,
@@ -126,7 +191,7 @@ impl Layer {
     }
 
     /// Caller supplies the remaining per-layer resident payload allowance.
-    /// Read each plane directly into its final buffer. No expanded weight copy.
+    /// Keep the original packed codes and scales. Never expand the weight bank.
     pub fn load(d: &MlxDevice, file: &GgufFile, physical: usize, allowance: usize) -> Result<Self> {
         ensure!(
             Self::bytes(physical)? <= allowance,
@@ -185,22 +250,32 @@ impl Layer {
         };
         let bias = load_f32(bias_src)?;
         let row = format.packed_row(K);
-        let mut gate = alloc(d, DType::U8, &[E, H, row])?;
-        let mut up = alloc(d, DType::U8, &[E, H, row])?;
-        let mut offset = w13.range().start;
-        // The GGUF has [expert, gate then up, packed K], not [plane, expert, ...].
-        for (g, u) in gate
-            .as_mut_slice::<u8>()?
-            .chunks_exact_mut(H * row)
-            .zip(up.as_mut_slice::<u8>()?.chunks_exact_mut(H * row))
-        {
-            for chunk in [g, u] {
-                w13.read_exact_at(offset, chunk)?;
-                offset += chunk.len() as u64;
+        let matrix = |rows: usize, bytes| match format {
+            Format::Nv => alloc(d, DType::U8, &[E, rows / 4, bytes, 4]),
+            Format::Mx => alloc(d, DType::U8, &[E, rows, bytes]),
+        };
+        let mut gate = matrix(H, row)?;
+        let mut up = matrix(H, row)?;
+        let mut down = matrix(K, format.packed_row(H))?;
+        let first = gate.as_mut_slice::<u8>()?;
+        let second = up.as_mut_slice::<u8>()?;
+        let dst = down.as_mut_slice::<u8>()?;
+        match format {
+            Format::Nv => load_panels(&w13, &w2, first, second, dst)?,
+            Format::Mx => {
+                let mut offset = w13.range().start;
+                for (g, u) in first
+                    .chunks_exact_mut(H * row)
+                    .zip(second.chunks_exact_mut(H * row))
+                {
+                    for chunk in [g, u] {
+                        w13.read_exact_at(offset, chunk)?;
+                        offset += chunk.len() as u64;
+                    }
+                }
+                w2.read_exact_at(w2.range().start, dst)?;
             }
         }
-        let mut down = alloc(d, DType::U8, &[E, K, format.packed_row(H)])?;
-        w2.read_exact_at(w2.range().start, down.as_mut_slice::<u8>()?)?;
         Ok(Self {
             format,
             router,

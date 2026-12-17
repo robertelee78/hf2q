@@ -3,7 +3,7 @@
 use super::*;
 
 mod history;
-mod native;
+pub(super) mod native;
 pub(super) mod packed;
 #[cfg(test)]
 mod tiny;
@@ -71,11 +71,27 @@ pub(super) struct Row {
     scratch: Option<MlxBuffer>,
 }
 
-fn finite(site: &str, values: &[f32]) -> Result<()> {
-    if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+// Scan finite tiles as an integer maximum so the CPU can check whole vectors.
+// Only failed tiles need a second pass to identify the first bad element.
+fn check_magnitude(site: &str, values: &[f32], limit: u32) -> Result<()> {
+    let magnitude = |x: &f32| x.to_bits() & 0x7fff_ffff;
+    if values.iter().map(magnitude).fold(0, u32::max) >= limit {
+        let i = values.iter().position(|x| magnitude(x) >= limit).unwrap();
         anyhow::bail!("nonfinite Inkling {site}[{i}]");
     }
     Ok(())
+}
+
+pub(super) fn finite(site: &str, values: &[f32]) -> Result<()> {
+    check_magnitude(site, values, 0x7f80_0000)
+}
+
+fn finite_bf16(values: &[bf16]) -> bool {
+    values
+        .iter()
+        .map(|v| v.to_bits() & 0x7fff)
+        .fold(0, u16::max)
+        < 0x7f80
 }
 
 #[cfg(test)]
@@ -196,13 +212,7 @@ impl Row {
 // The exact midpoint between max finite BF16 and overflow ties to infinity.
 // Compare unsigned magnitudes so infinities and every NaN fail as well.
 fn check_projection(name: &str, values: &[f32]) -> Result<()> {
-    const LIMIT: u32 = 0x7f7f_8000;
-    let magnitude = |x: &f32| x.to_bits() & 0x7fff_ffff;
-    if values.iter().map(magnitude).fold(0, u32::max) >= LIMIT {
-        let i = values.iter().position(|x| magnitude(x) >= LIMIT).unwrap();
-        anyhow::bail!("nonfinite Inkling {name}[{i}]");
-    }
-    Ok(())
+    check_magnitude(name, values, 0x7f7f_8000)
 }
 
 #[test]
@@ -210,6 +220,20 @@ fn projection_rejects_bf16_overflow_before_history_publication() {
     for sign in [0u32, 1 << 31] {
         let value = |bits: u32| f32::from_bits(sign | bits);
         let last = value(0x7f7f_7fff);
+        let mut raw = [value(0x7f7f_ffff); 131];
+        let mut narrow = [bf16::from_bits((sign >> 16) as u16 | 0x7f7f); 131];
+        finite("raw", &raw).unwrap();
+        assert!(finite_bf16(&narrow));
+        for bits in [0x7f80u16, 0x7f81, 0x7fc0, 0x7fff] {
+            raw[129] = value(u32::from(bits) << 16);
+            raw[130] = value(0x7fff_ffff);
+            narrow[130] = bf16::from_bits((sign >> 16) as u16 | bits);
+            assert_eq!(
+                finite("raw", &raw).unwrap_err().to_string(),
+                "nonfinite Inkling raw[129]"
+            );
+            assert!(!finite_bf16(&narrow));
+        }
         assert!(bf(last).is_finite());
         for bits in [0x7f7f_8000, 0x7f80_0000, 0x7f80_0001, 0x7fc0_0000] {
             let x = value(bits);
@@ -367,10 +391,7 @@ impl Slot {
             ("attention/rel", &row.relative),
         ] {
             ensure!(
-                value
-                    .as_logical_slice::<bf16>()?
-                    .iter()
-                    .all(|v| v.is_finite()),
+                finite_bf16(value.as_logical_slice::<bf16>()?),
                 "nonfinite {name}"
             );
             if trace.enabled() {

@@ -1,5 +1,6 @@
 use super::*;
 
+pub(in super::super) mod chain;
 mod joined;
 
 type Uploads = (MlxBuffer, Option<MlxBuffer>, Option<MlxBuffer>);
@@ -26,20 +27,32 @@ impl Slot {
         let d = o.device;
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
+        let mut e = d.command_encoder()?;
+        let uploads = serial
+            .map(|s| self.row.encode_inputs(d, r, &mut e, w, s.inputs))
+            .transpose()?;
+        self.encode_attention(d, r, &mut e, w, batch)?;
+        Ok((e, uploads))
+    }
+
+    fn encode_attention(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        e: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        batch: state::Batch,
+    ) -> Result<()> {
         let scratch_shape = batch.attention_scratch_shape();
         if let Some(shape) = scratch_shape {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
             }
         }
-        let mut e = d.command_encoder()?;
-        let uploads = serial
-            .map(|s| self.row.encode_inputs(d, r, &mut e, w, s.inputs))
-            .transpose()?;
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
         batch.dispatch_queries(
-            &mut e,
+            e,
             r,
             d,
             &row.q,
@@ -50,7 +63,7 @@ impl Slot {
             &row.relative,
         )?;
         batch.dispatch_kv(
-            &mut e,
+            e,
             r,
             d,
             &self.cache(),
@@ -63,7 +76,7 @@ impl Slot {
             &row.value,
         )?;
         batch.dispatch_attention(
-            &mut e,
+            e,
             r,
             d,
             &row.query,
@@ -79,7 +92,7 @@ impl Slot {
             scratch_shape.and(row.scratch.as_ref()),
             &row.gated,
         )?;
-        Ok((e, uploads))
+        Ok(())
     }
 
     // The packed cohort projects the inputs and output across lanes. Serial
