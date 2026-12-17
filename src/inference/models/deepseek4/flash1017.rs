@@ -550,7 +550,7 @@ impl Flash1017 {
                 a.copy_from_slice(&pair[..cols]);
                 b.copy_from_slice(&pair[cols..]);
             }
-            Gather::Staged(self.reader.prefetch(early)?, late, later)
+            Gather::Staged(self.reader.prefetch_lead(early)?, late, later)
         } else {
             Gather::Reading(self.reader.prefetch_flash1017(hashes, rows)?)
         };

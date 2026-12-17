@@ -17,6 +17,23 @@ use std::thread::{self, JoinHandle};
 
 mod singleton;
 use singleton::Lane;
+
+// A single contiguous range can leave a few readers doing all the disk I/O.
+// Give each worker a sorted slice of every band. Scatter visits the same
+// slices in selection order, so duplicate rows still cost one physical read.
+#[derive(Clone, Copy)]
+struct Bands {
+    capacity: usize,
+    step: usize,
+}
+
+impl Bands {
+    fn ranges(self) -> impl Iterator<Item = Range<usize>> {
+        (0..self.capacity)
+            .step_by(self.step)
+            .map(move |start| start..(start + self.step).min(self.capacity))
+    }
+}
 pub const ENGRAM_TABLE_NAME: &str = "per_layer_token_embd.weight";
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 const MAX_WORKERS: usize = 32;
@@ -390,7 +407,14 @@ impl EngramReader {
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
-        self.prefetch_partitions::<false>(rows, 0)
+        self.prefetch_partitions::<false>(rows, 0, false)
+    }
+
+    pub(in crate::inference::models::deepseek4) fn prefetch_lead(
+        &mut self,
+        rows: &[u64],
+    ) -> Result<EngramPrefetch<'_>> {
+        self.prefetch_partitions::<false>(rows, 0, true)
     }
 
     pub(in crate::inference::models::deepseek4) fn prefetch_flash1017(
@@ -412,7 +436,7 @@ impl EngramReader {
         &mut self,
         rows: &[u64],
     ) -> Result<EngramPrefetch<'_>> {
-        self.prefetch_partitions::<true>(rows, 0)
+        self.prefetch_partitions::<true>(rows, 0, false)
     }
 
     /// Extend this round's settled seed, never a previous block or request.
@@ -427,13 +451,14 @@ impl EngramReader {
                 .is_some(),
             "Engram verification seed mismatch"
         );
-        Ok(self.prefetch_partitions::<true>(rows, seed)?)
+        Ok(self.prefetch_partitions::<true>(rows, seed, false)?)
     }
 
     fn prefetch_partitions<const PARKED: bool>(
         &mut self,
         rows: &[u64],
         seed: usize,
+        lead: bool,
     ) -> Result<EngramPrefetch<'_>> {
         // Handles can remain only if a caller deliberately forgot its guard.
         // Reclaim those before touching any staging or starting another job.
@@ -492,17 +517,33 @@ impl EngramReader {
             .filter(|&(i, item)| i == 0 || selection[i - 1].row != item.row)
             .count();
         let partition = unique_count.div_ceil(self.config.workers).max(1);
+        let stripe = lead
+            && self.config.workers == EngramReaderConfig::FLASH1017_WORKERS
+            && partition >= 1024;
+        let bands = Bands {
+            capacity: partition,
+            step: if stripe {
+                partition.div_ceil(8)
+            } else {
+                partition
+            },
+        };
         let mut selection_index = 0;
-        for worker in self.workers.iter() {
-            let mut staging = lock(worker);
-            staging.row_count = 0;
-            while selection_index < selection.len() && staging.row_count < partition {
-                let row = selection[selection_index].row;
-                let index = staging.row_count;
-                staging.rows[index] = row;
-                staging.row_count += 1;
-                while selection_index < selection.len() && selection[selection_index].row == row {
-                    selection_index += 1;
+        for range in bands.ranges() {
+            for worker in self.workers.iter() {
+                let mut staging = lock(worker);
+                if range.start == 0 {
+                    staging.row_count = 0;
+                }
+                while selection_index < selection.len() && staging.row_count < range.end {
+                    let row = selection[selection_index].row;
+                    let index = staging.row_count;
+                    staging.rows[index] = row;
+                    staging.row_count += 1;
+                    while selection_index < selection.len() && selection[selection_index].row == row
+                    {
+                        selection_index += 1;
+                    }
                 }
             }
         }
@@ -551,6 +592,7 @@ impl EngramReader {
             reader: Some(self),
             rows: rows.len(),
             ready: seed + reused,
+            bands,
         })
     }
 
@@ -602,23 +644,26 @@ impl EngramReader {
         }
     }
 
-    fn finish(&mut self, rows: usize, mut index: usize) -> Result<&[bf16]> {
+    fn finish(&mut self, rows: usize, mut index: usize, bands: Bands) -> Result<&[bf16]> {
         self.join_jobs(false)?;
         let width = self.decoder.width();
         // Each unique row is read exactly once. Scatter its BF16 bits to every
         // original selection position, preserving duplicates without decoding.
-        for worker in self.workers.iter() {
-            let staging = lock(worker);
-            for row_index in 0..staging.row_count {
-                let row = staging.rows[row_index];
-                let values = &staging.values[row_index * width..(row_index + 1) * width];
-                while index < rows && self.selection[index].row == row {
-                    let start = self.selection[index].output_index * width;
-                    self.output[start..start + width].copy_from_slice(values);
-                    index += 1;
+        for range in bands.ranges() {
+            for worker in self.workers.iter() {
+                let staging = lock(worker);
+                for row_index in range.start..range.end.min(staging.row_count) {
+                    let row = staging.rows[row_index];
+                    let values = &staging.values[row_index * width..(row_index + 1) * width];
+                    while index < rows && self.selection[index].row == row {
+                        let start = self.selection[index].output_index * width;
+                        self.output[start..start + width].copy_from_slice(values);
+                        index += 1;
+                    }
                 }
             }
         }
+        debug_assert_eq!(index, rows);
         self.selected_rows = rows;
         Ok(&self.output[..rows * width])
     }
@@ -636,6 +681,7 @@ pub struct EngramPrefetch<'a> {
     reader: Option<&'a mut EngramReader>,
     rows: usize,
     ready: usize,
+    bands: Bands,
 }
 
 impl<'a> EngramPrefetch<'a> {
@@ -658,7 +704,7 @@ impl<'a> EngramPrefetch<'a> {
         self.reader
             .take()
             .expect("owned prefetch reader")
-            .finish(self.rows, self.ready)
+            .finish(self.rows, self.ready, self.bands)
     }
 
     /// The first upload must own its bytes before the same staging can
@@ -669,7 +715,7 @@ impl<'a> EngramPrefetch<'a> {
         consume: impl FnOnce(&[bf16]) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Self)> {
         let reader = self.reader.take().expect("owned prefetch reader");
-        let value = consume(reader.finish(self.rows, self.ready)?)?;
+        let value = consume(reader.finish(self.rows, self.ready, self.bands)?)?;
         Ok((value, reader.prefetch(next)?))
     }
 
