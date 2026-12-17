@@ -9,8 +9,8 @@ use std::{io::Write, task::Poll};
 
 mod cohort;
 
-// A stage is one attention, FFN or head submission. A submitted stage is
-// indivisible: the clock limits new submissions, not GPU completion time.
+// Attention, FFN and head count as separate stages even when submitted
+// together. The clock limits new work, not GPU completion time.
 const STAGES: usize = 24;
 const QUANTUM: Duration = Duration::from_millis(20);
 

@@ -355,6 +355,10 @@ impl Slot {
         serial: Option<Serial<'_>>,
     ) -> Result<Option<Vec<f32>>> {
         let residual = self.attention(o, w, batch, trace, serial)?;
+        self.check_gate(trace)?;
+        Ok(residual)
+    }
+    fn check_gate(&mut self, trace: &mut Trace) -> Result<()> {
         let row = &mut self.row;
         for (name, value) in [
             ("attention/query", &row.query),
@@ -377,7 +381,7 @@ impl Slot {
         finite("attention/gated", gated)?;
         trace.record("attention/sink", row.sink.as_logical_slice::<f32>()?);
         trace.record("attention/gated", gated);
-        Ok(residual)
+        Ok(())
     }
 
     fn residual(

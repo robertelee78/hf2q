@@ -303,7 +303,10 @@ impl Plan {
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
             staging: sum(&[bank.page_cache, bank.staging, p(4 * W * 2)?])?,
-            prepared: times(12, p(4 * W * 4)?)?,
+            prepared: sum(&[
+                times(12, p(4 * W * 4)?)?,
+                p(state::ordered::Depth::TABLE_BYTES as u64)?,
+            ])?,
             // Up to three simultaneous stream uploads (or one wider output
             // projection input), device and host padded logits, and a
             // previous returned row while obtaining the next one.
@@ -311,6 +314,9 @@ impl Plan {
                 count,
                 sum(&[
                     lane.attention_scratch,
+                    // Four F32 depth blocks and five (inverse RMS, score) pairs.
+                    p(4 * W * 4)?,
+                    p(5 * 2 * 4)?,
                     lane.prompt_scratch,
                     times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),
                     times(3, p(4 * PADDED)?)?,

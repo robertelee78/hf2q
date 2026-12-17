@@ -9,6 +9,7 @@ pub(super) use experts::fixture::synthetic;
 pub(super) struct Scratch(Option<Native>);
 
 struct Native {
+    depth: Option<DepthWork>,
     nv: experts::Workspace,
     mx: experts::Workspace,
     input: MlxBuffer,
@@ -21,7 +22,16 @@ impl Scratch {
             return Ok(Self(None));
         }
         ensure!(width == K, "unsupported Inkling MoE width {width}");
-        Self::allocate(device, 1)
+        let mut result = Self::allocate(device, 1)?;
+        result
+            .0
+            .as_mut()
+            .context("missing native MoE scratch")?
+            .depth = Some(DepthWork {
+            bank: alloc(device, DType::F32, &[4, 1, K])?,
+            stats: alloc(device, DType::F32, &[1, 5, 2])?,
+        });
+        Ok(result)
     }
 
     pub(super) fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
@@ -32,6 +42,7 @@ impl Scratch {
             experts::Workspace::new(device, p, stride, valid, bytes)
         };
         Ok(Self(Some(Native {
+            depth: None,
             nv: workspace(0)?,
             mx: workspace(20)?,
             input: alloc(device, DType::BF16, &[rows, K])?,
@@ -185,6 +196,85 @@ pub(super) fn encode_visit(
     )?;
     std::mem::swap(&mut workspace.accumulated, raw);
     Ok(command)
+}
+
+// One serial workspace per lane. The map belongs to the shared weight bank;
+// these two mutable planes never cross lane, tile or cohort boundaries.
+struct DepthWork {
+    bank: MlxBuffer,
+    stats: MlxBuffer,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_depth(
+    scratch: &mut Scratch,
+    e: &mut mlx_native::CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    depth: &state::ordered::Depth,
+    w: &Weights,
+    blocks: &[Vec<f32>],
+    residual: &MlxBuffer,
+    raw: &mut MlxBuffer,
+) -> Result<()> {
+    let layer = w
+        .expert
+        .as_ref()
+        .context("missing packed Inkling experts")?;
+    let s = scratch.0.as_mut().context("missing native MoE scratch")?;
+    let work = s.depth.as_mut().context("missing serial depth workspace")?;
+    let n = blocks.len();
+    ensure!((1..=4).contains(&n), "invalid Inkling depth stack");
+    for (dest, src) in work
+        .bank
+        .as_logical_mut_slice::<f32>()?
+        .chunks_exact_mut(K)
+        .zip(blocks)
+    {
+        ensure!(src.len() == K, "invalid depth stream");
+        dest.copy_from_slice(src);
+    }
+    let bank = work.bank.slice_view(0, n * K).with_shape(vec![n, 1, K])?;
+    let stats = work
+        .stats
+        .slice_view(0, 2 * (n + 1))
+        .with_shape(vec![1, n + 1, 2])?;
+    depth.dispatch(
+        e,
+        r,
+        d,
+        &bank,
+        residual,
+        w.get("ffn_depth_query")?,
+        w.get("ffn_norm.weight")?,
+        &stats,
+        &s.input,
+    )?;
+    s.status.as_mut_slice::<u32>()?[0] = 0;
+    let workspace = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
+    workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status)?;
+    std::mem::swap(&mut workspace.accumulated, raw);
+    Ok(())
+}
+
+pub(super) fn check_depth(scratch: &Scratch, blocks: usize) -> Result<()> {
+    let s = scratch.0.as_ref().context("missing native MoE scratch")?;
+    let work = s.depth.as_ref().context("missing serial depth workspace")?;
+    // A zero inverse RMS or nonfinite score can be hidden by a finite blend.
+    for pair in work.stats.as_logical_slice::<f32>()?[..2 * (blocks + 1)].chunks_exact(2) {
+        ensure!(
+            pair[0] > 0. && pair[0].is_finite() && pair[1].is_finite(),
+            "invalid Inkling depth statistics"
+        );
+    }
+    ensure!(
+        s.input
+            .as_logical_slice::<bf16>()?
+            .iter()
+            .all(|x| x.is_finite()),
+        "nonfinite Inkling depth output"
+    );
+    Ok(())
 }
 
 fn check_status(status: &MlxBuffer, w: &Weights) -> Result<()> {

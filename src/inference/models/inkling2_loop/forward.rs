@@ -52,6 +52,8 @@ struct Bank<'a> {
     identity: String,
     shared: Weights,
     layers: Vec<Weights>,
+    // Shared immutable exponential map; absent only for the reduced B2 fixture.
+    depth: Option<state::ordered::Depth>,
     draft: Option<draft::Model>,
     // At most one in-flight expert batch on this worker, independent of lane order.
     joint: RefCell<moe::Scratch>,
@@ -198,6 +200,7 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
+                depth: Some(state::ordered::Depth::new(d)?),
                 shared,
                 layers,
                 draft,
@@ -410,36 +413,56 @@ impl<'a> Target<'a> {
                     trace,
                 )
                 .with_context(|| format!("position {} visit {logical} {v:?} FFN", self.cursor))?;
-                p.logical += 1;
-                if p.logical == plan.len() && !p.emit {
-                    return Ok(Slice {
-                        stages,
-                        result: Poll::Ready(None),
-                    });
+            } else if v.pass <= 1 && stages < budget && w.width() == WIDTH && !trace.enabled() {
+                ensure!(
+                    slot.matches(v, self.cursor) && v.physical as usize == w.physical(),
+                    "visit owner or cursor mismatch"
+                );
+                p.enter(v)?;
+                let depth = self
+                    .bank
+                    .depth
+                    .as_ref()
+                    .context("missing Inkling depth map")?;
+                slot.joined(&mut self.ops, w, depth, p, until, trace)
+                    .with_context(|| {
+                        format!("position {} visit {logical} {v:?} joined", self.cursor)
+                    })?;
+                if p.ffn.is_some() {
+                    continue;
                 }
+                stages += 1;
+            } else {
+                p.enter(v)?;
+                if trace.enabled() {
+                    trace.path = format!(
+                        "target{}/visit{logical:02}.p{}.pass{}.slot{}",
+                        self.cursor, v.physical, v.pass, v.cache_slot
+                    );
+                }
+                let incoming = if v.pass > 1 { p.bank.as_deref() } else { None };
+                let attention = attend(
+                    &mut self.ops,
+                    w,
+                    v,
+                    slot,
+                    self.cursor,
+                    std::mem::take(&mut p.live),
+                    &mut p.blocks,
+                    incoming,
+                    trace,
+                )
+                .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
+                p.ffn = Some(attention);
                 continue;
             }
-            p.enter(v)?;
-            if trace.enabled() {
-                trace.path = format!(
-                    "target{}/visit{logical:02}.p{}.pass{}.slot{}",
-                    self.cursor, v.physical, v.pass, v.cache_slot
-                );
+            p.logical += 1;
+            if p.logical == plan.len() && !p.emit {
+                return Ok(Slice {
+                    stages,
+                    result: Poll::Ready(None),
+                });
             }
-            let incoming = if v.pass > 1 { p.bank.as_deref() } else { None };
-            let attention = attend(
-                &mut self.ops,
-                w,
-                v,
-                slot,
-                self.cursor,
-                std::mem::take(&mut p.live),
-                &mut p.blocks,
-                incoming,
-                trace,
-            )
-            .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
-            p.ffn = Some(attention);
         }
         Ok(Slice {
             stages,

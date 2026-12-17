@@ -430,6 +430,123 @@ fn authenticated_cohort() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "authenticated real-weight deadline, boundary and fault replay"]
+fn joined_deadlines_and_faults() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let d = MlxDevice::new()?;
+    let worker = Worker::new(&d);
+    let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
+    let mut t = Target::load(&worker, &path, 1026)?;
+    seed(&mut t, 1024)?;
+    let original = fingerprint(&t)?;
+    let mut report = File::create_new(root()?.join("joined.jsonl"))?;
+    let end = Instant::now() + Duration::from_secs(90);
+    let finish = |t: &mut Target<'_>, budget| -> Result<Row> {
+        loop {
+            let slice = t.resume_row(budget, end)?;
+            assert!((1..=budget).contains(&slice.stages));
+            if let Poll::Ready(result) = slice.result {
+                return result.context("missing head");
+            }
+        }
+    };
+    t.begin_row(7, true)?;
+    let reference = finish(&mut t, 1)?;
+    let after = fingerprint(&t)?;
+    t.trim(1024)?;
+    assert_eq!(original, fingerprint(&t)?);
+    let plan = VisitPlan::reference().0;
+    for mode in ["joined", "expire", "alternate"] {
+        t.begin_row(7, true)?;
+        let mut expired = 0;
+        for (j, v) in plan.iter().copied().enumerate() {
+            let p = t.pending.as_ref().unwrap();
+            assert_eq!(p.logical, j);
+            if v.pass > 1 || mode == "joined" || mode == "alternate" && j % 2 == 0 {
+                let step = t.resume_row(2, end)?;
+                assert_eq!(step.stages, 2);
+                assert!(step.result.is_pending());
+            } else {
+                let mut p = t.pending.take().unwrap();
+                p.enter(v)?;
+                let w = &t.bank.layers[v.physical as usize];
+                let slot = &mut t.slots[v.cache_slot as usize];
+                slot.joined(
+                    &mut t.ops,
+                    w,
+                    t.bank.depth.as_ref().unwrap(),
+                    &mut p,
+                    Some(Instant::now()),
+                    &mut Trace::default(),
+                )?;
+                assert!(p.ffn.is_some());
+                assert_eq!(p.blocks.len(), v.physical as usize / 6 + 1);
+                t.pending = Some(p);
+                let step = t.resume_row(1, end)?;
+                assert_eq!(step.stages, 1);
+                assert!(step.result.is_pending());
+                expired += 1;
+            }
+            assert_eq!(t.position(), 1024);
+        }
+        equal(&reference, &finish(&mut t, 1)?);
+        assert_eq!(after, fingerprint(&t)?);
+        t.trim(1024)?;
+        assert_eq!(original, fingerprint(&t)?);
+        writeln!(
+            report,
+            "{}",
+            json!({"mode":mode,"expired":expired,"cache":hex::encode(after),"logits":hex::encode(Sha256::digest(bytemuck::cast_slice::<f32,u8>(&reference.logits)))})
+        )?;
+    }
+    for (physical, name, diagnostic) in [0usize, 6, 12, 18, 19]
+        .map(|layer| {
+            (
+                layer,
+                "attn_output.weight",
+                "nonfinite Inkling attn_output.weight[0]",
+            )
+        })
+        .into_iter()
+        .chain([(0, "ffn_norm.weight", "nonfinite Inkling depth output")])
+    {
+        let replace = |t: &mut Target<'_>, value: bf16| -> Result<bf16> {
+            let out = Rc::get_mut(&mut t.bank).unwrap().layers[physical]
+                .dense
+                .get_mut(name)
+                .unwrap();
+            Ok(std::mem::replace(
+                &mut out.as_logical_mut_slice::<bf16>()?[0],
+                value,
+            ))
+        };
+        let prior = replace(&mut t, bf16::NAN)?;
+        let error = format!(
+            "{:#}",
+            t.token(7)
+                .err()
+                .context("invalid attention was published")?
+        );
+        replace(&mut t, prior)?;
+        assert!(
+            error.contains("joined") && error.contains(diagnostic),
+            "{error}"
+        );
+        assert_eq!(t.position(), 1024);
+        assert_eq!(original, fingerprint(&t)?);
+        equal(&reference, &t.token(7)?);
+        assert_eq!(after, fingerprint(&t)?);
+        writeln!(
+            report,
+            "{}",
+            json!({"layer":physical,"error":error,"restored":hex::encode(original),"retried":hex::encode(after)})
+        )?;
+        t.trim(1024)?;
+    }
+    Ok(())
+}
+
 fn swap_tap(t: &mut Target<'_>, value: bf16) -> Result<bf16> {
     let taps = Rc::get_mut(&mut t.bank).unwrap().layers[19]
         .dense

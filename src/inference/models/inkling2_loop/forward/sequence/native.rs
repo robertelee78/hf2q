@@ -1,5 +1,9 @@
 use super::*;
 
+mod joined;
+
+type Uploads = (MlxBuffer, Option<MlxBuffer>, Option<MlxBuffer>);
+
 impl Slot {
     fn cache(&self) -> state::VisitCache<'_> {
         state::VisitCache {
@@ -12,36 +16,13 @@ impl Slot {
         }
     }
 
-    // The packed cohort projects the inputs and output across lanes. Serial
-    // execution also includes the residual writer in the same submission.
-    pub(super) fn attention(
+    fn encode_body(
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        trace: &mut Trace,
         serial: Option<Serial<'_>>,
-    ) -> Result<Option<Vec<f32>>> {
-        #[cfg(test)]
-        if self.shape.width == TINY.width {
-            if let Some(Serial { inputs: xs, .. }) = serial {
-                self.row.projections(|name, i, dst| {
-                    project(o, w, name, xs.get(i).unwrap_or(&xs[0]), dst)
-                })?;
-            }
-            self.tiny_attention(w, trace)?;
-            if let Some(Serial { live, .. }) = serial {
-                project(
-                    o,
-                    w,
-                    "attn_output.weight",
-                    self.row.gated.as_logical_slice()?,
-                    &mut self.row.raw[2],
-                )?;
-                return self.writer(o, w, batch, live, false, trace, None).map(Some);
-            }
-            return Ok(None);
-        }
+    ) -> Result<(mlx_native::CommandEncoder, Option<Uploads>)> {
         let d = o.device;
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
@@ -52,7 +33,7 @@ impl Slot {
             }
         }
         let mut e = d.command_encoder()?;
-        let _uploads = serial
+        let uploads = serial
             .map(|s| self.row.encode_inputs(d, r, &mut e, w, s.inputs))
             .transpose()?;
         let row = &self.row;
@@ -94,11 +75,48 @@ impl Slot {
             &self.values,
             &row.key,
             &row.value,
-            // A rewind can select unsplit attention after a long prefix.
-            // Keep the allocation for reuse, but bind it only for split work.
+            // Retain split scratch across rewinds, but never bind it for unsplit work.
             scratch_shape.and(row.scratch.as_ref()),
             &row.gated,
         )?;
+        Ok((e, uploads))
+    }
+
+    // The packed cohort projects the inputs and output across lanes. Serial
+    // execution also includes the residual writer in the same submission.
+    pub(super) fn attention(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        trace: &mut Trace,
+        serial: Option<Serial<'_>>,
+    ) -> Result<Option<Vec<f32>>> {
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            if let Some(Serial { inputs: xs, .. }) = serial {
+                self.row.projections(|name, i, dst| {
+                    project(o, w, name, xs.get(i).unwrap_or(&xs[0]), dst)
+                })?;
+            }
+            self.tiny_attention(w, trace)?;
+            if let Some(Serial { live, .. }) = serial {
+                project(
+                    o,
+                    w,
+                    "attn_output.weight",
+                    self.row.gated.as_logical_slice()?,
+                    &mut self.row.raw[2],
+                )?;
+                return self.writer(o, w, batch, live, false, trace, None).map(Some);
+            }
+            return Ok(None);
+        }
+        let d = o.device;
+        let (mut e, _uploads) = self.encode_body(o, w, batch, serial)?;
+        let mut registry = o.registry.borrow_mut();
+        let r = &mut *registry;
+        let row = &self.row;
         let residual = if let Some(Serial { live, .. }) = serial {
             let rows = row.gated.shape()[0];
             let gated = row
