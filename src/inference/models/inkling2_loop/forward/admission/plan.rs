@@ -324,9 +324,10 @@ impl Plan {
                 p(state::ordered::Depth::TABLE_BYTES as u64)?,
                 p(state::ordered::gate::Controller::GATE_TABLE_BYTES as u64)?,
             ])?,
-            // Up to three simultaneous stream uploads (or one wider output
-            // projection input), device and host padded logits, and a
-            // previous returned row while obtaining the next one.
+            // Packed attention keeps three stream uploads through the writer.
+            // Its extra gated and output planes (3072 and W floats per lane)
+            // fit in the two padded logits planes used only during the head.
+            // A previous returned row can coexist with either wave.
             scratch: times(
                 count,
                 sum(&[
