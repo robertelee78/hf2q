@@ -2,6 +2,14 @@
 //! cover all rows. Only one-token served text lanes can share the short
 //! projection kernels. Other schedules retain their individual reductions.
 mod packed;
+mod sweep;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static POISON_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
@@ -37,6 +45,23 @@ impl<'a> Encode<'a, '_> {
 impl Flash1017 {
     pub(crate) fn slot_count(&self) -> usize {
         self.extra_slots.len() + 1
+    }
+
+    pub(in super::super) fn encode_group(
+        &self,
+        available: usize,
+        remaining: usize,
+    ) -> Option<usize> {
+        let rows = ced::encode_group(available, remaining)?;
+        (self.max_rows == 2048
+            && self.slot_count() == MAX_SLOTS
+            && self.served.is_some()
+            && self.flash
+            && self.glp.is_none()
+            && !self.identity.has_draft()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && self.ctx.device().name() == "Apple M5 Ultra")
+            .then_some(rows)
     }
 
     pub(crate) fn provision_slots(&mut self, count: usize) -> Result<()> {
@@ -259,8 +284,46 @@ impl Flash1017 {
                     &mut prefix,
                 );
             }
+            let sweep = count == MAX_SLOTS
+                && lane_budget == 512
+                && graph.served.is_some()
+                && self.flash
+                && self.glp.is_none()
+                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && device.name() == "Apple M5 Ultra"
+                && lanes.iter().all(|lane| {
+                    lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
+                });
+            #[cfg(test)]
+            let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
+            let mut mids = [const { None }; MAX_SLOTS];
+            let sweep_layers = if sweep {
+                for lane in &lanes {
+                    mids[lane.order] =
+                        Some(graph.hc_output(states[lane.order].as_ref().expect("embedding"))?);
+                }
+                graph.served.expect("served profile").split
+            } else {
+                0
+            };
             let mut scratch = MlxBufferPool::new();
             for layer in 0..cfg.layer_plans.len() {
+                if layer < sweep_layers {
+                    graph.sweep_layer(
+                        layer,
+                        &mut lanes,
+                        &phases,
+                        &selected,
+                        width,
+                        &states,
+                        &mut mids,
+                        self.flash,
+                        &mut scratch,
+                    )?;
+                    #[cfg(test)]
+                    SWEPT.set(SWEPT.get() + 1);
+                    continue;
+                }
                 for lane in &mut lanes {
                     graph.select_lane(lane, &phases);
                     let state = &mut states[lane.order];
@@ -311,7 +374,7 @@ impl Flash1017 {
                     );
                 }
                 if decode && layer + 1 == DECODE_PREFIX_LAYERS {
-                    prefix = Some(graph.submit_layer_prefix()?);
+                    prefix = graph.submit_layer_prefix()?;
                 }
             }
             for lane in &mut lanes {

@@ -281,6 +281,12 @@ impl Worker {
                     prompts += 1;
                 }
             }
+            let group = self.cohort.encode_group(
+                self.slots
+                    .iter()
+                    .flatten()
+                    .map(|s| s.token.is_none().then_some(&s.pending)),
+            );
             let operation = match (prompts, self.slots.iter().flatten().count()) {
                 (0, _) => "joint_decode",
                 (p, n) if p == n => "cooperative_prefill",
@@ -294,7 +300,7 @@ impl Worker {
                         // Reserve a decode row for every active generator and
                         // divide the remainder across prompts. Never cross the
                         // exact boundary at which E5 needs a recovery snapshot.
-                        let chunk = &slot.prompt[slot.pending.next(rows / prompts)];
+                        let chunk = &slot.prompt[slot.pending.next(rows / prompts, group)];
                         rows -= chunk.len();
                         prompts -= 1;
                         chunk
