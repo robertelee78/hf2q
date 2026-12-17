@@ -107,7 +107,7 @@ impl Slot {
         finite("residual", residual.as_logical_slice()?)?;
         if let Some(result) = result {
             moe::check_depth(&o.scratch, p.blocks.len(), messages.is_some())?;
-            moe::check_visit(&o.scratch, w, trace, &self.row.raw[3])?;
+            moe::check_visit(&o.scratch, None, w, trace, &self.row.raw[3])?;
             p.live = self.finish_output(floats(&result)?, trace)?;
         } else {
             p.ffn = Some(Attention {

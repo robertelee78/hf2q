@@ -146,7 +146,7 @@ impl Tile {
                 )?;
                 std::mem::swap(&mut self.scratch, &mut t.ops.scratch);
                 let result = slot.with_tile(plane, |slot| {
-                    slot.experts(&mut t.ops, w, &residual, &x, &mut trace)
+                    slot.experts(&mut t.ops, w, &residual, x, &mut trace)
                 });
                 std::mem::swap(&mut self.scratch, &mut t.ops.scratch);
                 let result = result.with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;

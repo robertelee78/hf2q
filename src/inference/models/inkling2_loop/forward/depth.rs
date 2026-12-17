@@ -299,18 +299,38 @@ pub(super) fn prepare(
 #[derive(Default)]
 pub(super) struct Gates(Vec<Gate>);
 
-struct Gate {
+pub(super) struct Gate {
     x: MlxBuffer,
     message: MlxBuffer,
     pair: MlxBuffer,
     mid: MlxBuffer,
     forget: MlxBuffer,
     gain: MlxBuffer,
-    result: MlxBuffer,
+    pub(super) result: MlxBuffer,
+}
+
+impl Gate {
+    pub(super) fn check(&self) -> Result<()> {
+        for buf in [
+            &self.x,
+            &self.message,
+            &self.pair,
+            &self.mid,
+            &self.forget,
+            &self.gain,
+        ] {
+            sequence::finite("prompt controller", buf.as_logical_slice()?)?;
+        }
+        ensure!(
+            sequence::finite_bf16(self.result.as_logical_slice()?),
+            "nonfinite prompt blend"
+        );
+        Ok(())
+    }
 }
 
 impl Gates {
-    fn run<const N: usize>(
+    fn encode<const N: usize>(
         &mut self,
         o: &Ops<'_>,
         w: &Weights,
@@ -319,7 +339,7 @@ impl Gates {
         gamma: [&str; N],
         messages: &[Vec<f32>],
         start: usize,
-    ) -> Result<[Vec<f32>; N]> {
+    ) -> Result<mlx_native::CommandEncoder> {
         let d = o.device;
         let rows = xs[0].len() / WIDTH;
         let shape = [rows, WIDTH];
@@ -360,25 +380,14 @@ impl Gates {
                 &gate.result,
             )?;
         }
-        drop(registry);
-        e.commit_and_wait()?;
-        let mut values = std::array::from_fn(|_| Vec::new());
-        for (gate, dst) in self.0.iter().zip(&mut values) {
-            for buf in [
-                &gate.x,
-                &gate.message,
-                &gate.pair,
-                &gate.mid,
-                &gate.forget,
-                &gate.gain,
-            ] {
-                sequence::finite("prompt controller", buf.as_logical_slice()?)?;
-            }
-            *dst = floats(&gate.result)?;
-            sequence::finite("prompt blend", dst)?;
-        }
-        Ok(values)
+        Ok(e)
     }
+}
+
+// Keep the producer and its buffers alive until the expert writer drains.
+pub(super) enum Ffn<'a> {
+    Host(Vec<f32>),
+    Gated(&'a Gate, mlx_native::CommandEncoder),
 }
 
 // Keep one token-major matrix per source stream. A local controller
@@ -446,22 +455,32 @@ pub(super) fn tile_attention(
         } else {
             ["attn_norm.weight"; 3]
         };
-        Vec::from(gates.run(o, w, ctl, xs, gamma, messages, 0)?)
+        gates
+            .encode(o, w, ctl, xs, gamma, messages, 0)?
+            .commit_and_wait()?;
+        gates
+            .0
+            .iter()
+            .map(|gate| {
+                gate.check()?;
+                floats(&gate.result)
+            })
+            .collect::<Result<Vec<_>>>()?
     } else {
         attention_inputs(o, w, &live, depth.as_deref(), None)?
     };
     Ok((live, inputs, messages))
 }
 
-pub(super) fn tile_ffn(
+pub(super) fn tile_ffn<'a>(
     o: &mut Ops<'_>,
-    gates: &mut Gates,
+    gates: &'a mut Gates,
     ctl: &state::ordered::gate::Controller,
     w: &Weights,
     residual: &[f32],
     rows: &[Pending],
     messages: Option<&[Vec<f32>]>,
-) -> Result<Vec<f32>> {
+) -> Result<Ffn<'a>> {
     let width = w.width();
     let query = w.get("ffn_depth_query")?.as_logical_slice::<f32>()?;
     let [x] = mix_tile::<1>(query, rows.len(), width, |i| {
@@ -470,12 +489,13 @@ pub(super) fn tile_ffn(
             &residual[i * width..(i + 1) * width],
         ))
     })?;
-    let [out] = if let Some(messages) = messages {
-        gates.run(o, w, ctl, [&x], ["ffn_norm.weight"], messages, 3)?
+    if let Some(messages) = messages {
+        let cmd = gates.encode(o, w, ctl, [&x], ["ffn_norm.weight"], messages, 3)?;
+        Ok(Ffn::Gated(&gates.0[0], cmd))
     } else {
-        normalized(o, w, [&x], ["ffn_norm.weight"], None, 3)?
-    };
-    Ok(out)
+        let [out] = normalized(o, w, [&x], ["ffn_norm.weight"], None, 3)?;
+        Ok(Ffn::Host(out))
+    }
 }
 
 pub(super) fn ffn(

@@ -126,7 +126,8 @@ fn dispatch<'a>(
         input,
         status,
         layer,
-    } = prepare(scratch, w, rows)?;
+    } = prepare(scratch, w)?;
+    pack(input, rows)?;
     let output = workspace.encode(
         &mut command,
         &mut registry.borrow_mut(),
@@ -148,16 +149,12 @@ fn dispatch<'a>(
 
 struct Prepared<'s> {
     workspace: &'s mut experts::Workspace,
-    input: &'s MlxBuffer,
+    input: &'s mut MlxBuffer,
     status: &'s MlxBuffer,
     layer: &'s experts::Layer,
 }
 
-fn prepare<'a, 's>(
-    scratch: &'s mut Scratch,
-    w: &'s Weights,
-    rows: impl ExactSizeIterator<Item = &'a [f32]>,
-) -> Result<Prepared<'s>> {
+fn prepare<'s>(scratch: &'s mut Scratch, w: &'s Weights) -> Result<Prepared<'s>> {
     let layer = w
         .expert
         .as_ref()
@@ -169,13 +166,6 @@ fn prepare<'a, 's>(
         &mut scratch.mx
     };
     let input = &mut scratch.input;
-    ensure!(rows.len() == input.shape()[0], "incorrect routed row count");
-    for (dest, x) in input.as_mut_slice::<bf16>()?.chunks_exact_mut(K).zip(rows) {
-        ensure!(x.len() == K, "wrong packed expert width");
-        for (dst, &v) in dest.iter_mut().zip(x) {
-            *dst = bf16::from_f32(v);
-        }
-    }
     scratch.status.as_mut_slice::<u32>()?[0] = 0;
     Ok(Prepared {
         workspace,
@@ -185,23 +175,43 @@ fn prepare<'a, 's>(
     })
 }
 
+fn pack<'a>(input: &mut MlxBuffer, rows: impl ExactSizeIterator<Item = &'a [f32]>) -> Result<()> {
+    ensure!(rows.len() == input.shape()[0], "incorrect routed row count");
+    for (dest, x) in input.as_mut_slice::<bf16>()?.chunks_exact_mut(K).zip(rows) {
+        ensure!(x.len() == K, "wrong packed expert width");
+        for (dst, &v) in dest.iter_mut().zip(x) {
+            *dst = bf16::from_f32(v);
+        }
+    }
+    Ok(())
+}
+
 // The convolution and commit both round F32 on first read. Transfer the
 // producer buffer itself to the slot, leaving its previous raw plane in
 // scratch. Both buffers have identical shape and live through completion.
-pub(super) fn encode_visit(
+pub(super) fn encode_visit<'a>(
     o: &mut Ops<'_>,
     w: &Weights,
-    x: &[f32],
+    x: depth::Ffn<'a>,
     raw: &mut MlxBuffer,
-) -> Result<mlx_native::CommandEncoder> {
+) -> Result<(mlx_native::CommandEncoder, Option<&'a depth::Gate>)> {
     let Prepared {
         workspace,
         input,
         status,
         layer,
-    } = prepare(&mut o.scratch, w, x.chunks_exact(K))?;
-    ensure!(x.len() == raw.element_count(), "wrong packed input extent");
-    let mut command = o.device.command_encoder()?;
+    } = prepare(&mut o.scratch, w)?;
+    let (mut command, gate, input) = match x {
+        depth::Ffn::Host(values) => {
+            ensure!(
+                values.len() == raw.element_count(),
+                "wrong packed input extent"
+            );
+            pack(input, values.chunks_exact(K))?;
+            (o.device.command_encoder()?, None, &*input)
+        }
+        depth::Ffn::Gated(gate, cmd) => (cmd, Some(gate), &gate.result),
+    };
     workspace.encode(
         &mut command,
         &mut o.registry.borrow_mut(),
@@ -213,7 +223,7 @@ pub(super) fn encode_visit(
         status,
     )?;
     std::mem::swap(&mut workspace.accumulated, raw);
-    Ok(command)
+    Ok((command, gate))
 }
 
 // One serial workspace per lane. The map belongs to the shared weight bank;
@@ -331,11 +341,15 @@ pub(super) fn check_status(status: &MlxBuffer, w: &Weights) -> Result<()> {
 
 pub(super) fn check_visit(
     scratch: &Scratch,
+    gate: Option<&depth::Gate>,
     w: &Weights,
     trace: &mut Trace,
     raw: &MlxBuffer,
 ) -> Result<()> {
     let scratch = scratch.0.as_ref().context("missing native MoE scratch")?;
+    if let Some(gate) = gate {
+        gate.check()?;
+    }
     check_status(&scratch.status, w)?;
     if trace.enabled() {
         let layer = w
@@ -347,7 +361,13 @@ pub(super) fn check_visit(
         } else {
             &scratch.mx
         };
-        capture(trace, workspace, layer, &scratch.input, raw)?;
+        capture(
+            trace,
+            workspace,
+            layer,
+            gate.map_or(&scratch.input, |g| &g.result),
+            raw,
+        )?;
     }
     Ok(())
 }

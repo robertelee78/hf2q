@@ -80,7 +80,7 @@ pub(super) fn finite(site: &str, values: &[f32]) -> Result<()> {
     check_magnitude(site, values, 0x7f80_0000)
 }
 
-fn finite_bf16(values: &[bf16]) -> bool {
+pub(super) fn finite_bf16(values: &[bf16]) -> bool {
     values
         .iter()
         .map(|v| v.to_bits() & 0x7fff)
@@ -418,18 +418,21 @@ impl Slot {
         o: &mut Ops<'_>,
         w: &Weights,
         residual: &[f32],
-        x: &[f32],
+        x: depth::Ffn<'_>,
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
         #[cfg(test)]
         if self.shape.width == TINY.width {
-            let out = moe::apply(o, w, x, trace)?;
+            let depth::Ffn::Host(values) = x else {
+                anyhow::bail!("tiny fixture has no message controller")
+            };
+            let out = moe::apply(o, w, &values, trace)?;
             return self.finish(o, w, residual, &out, trace);
         }
         let batch = self.pending_batch(w, residual)?;
-        let command = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
+        let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
         let result = self.writer(o, w, batch, residual, true, trace, Some(command))?;
-        moe::check_visit(&o.scratch, w, trace, &self.row.raw[3])?;
+        moe::check_visit(&o.scratch, gate, w, trace, &self.row.raw[3])?;
         self.finish_output(result, trace)
     }
 
