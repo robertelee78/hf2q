@@ -114,12 +114,19 @@ impl Slot {
             )?;
             drop(registry);
             let result = self.writer(o, w, batch, live, false, trace, Some(e))?;
-            // Both the attention kernels and the convolution round their raw
-            // inputs to BF16. Retain the same capture and history planes;
-            // validate before making the visit eligible for FFN or commit.
-            self.row
-                .projections(|name, _, dst| round_projection(name, dst))?;
-            round_projection("attn_output.weight", &mut self.row.raw[2])?;
+            // Attention, the writer, history snapshots and commit already
+            // round on read. Only the diagnostic trace reads host F32 values.
+            let validate = |name: &str, dst: &mut MlxBuffer| -> Result<()> {
+                check_projection(name, dst.as_logical_slice()?)?;
+                if trace.enabled() {
+                    for v in dst.as_logical_mut_slice::<f32>()? {
+                        *v = bf(*v);
+                    }
+                }
+                Ok(())
+            };
+            self.row.projections(|name, _, dst| validate(name, dst))?;
+            validate("attn_output.weight", &mut self.row.raw[2])?;
             Some(result)
         } else {
             e.commit_and_wait()?;

@@ -193,12 +193,31 @@ impl Row {
     }
 }
 
-fn round_projection(name: &str, dst: &mut MlxBuffer) -> Result<()> {
-    let values = dst.as_logical_mut_slice::<f32>()?;
-    for v in values.iter_mut() {
-        *v = bf(*v);
+// The exact midpoint between max finite BF16 and overflow ties to infinity.
+// Compare unsigned magnitudes so infinities and every NaN fail as well.
+fn check_projection(name: &str, values: &[f32]) -> Result<()> {
+    const LIMIT: u32 = 0x7f7f_8000;
+    let magnitude = |x: &f32| x.to_bits() & 0x7fff_ffff;
+    if values.iter().map(magnitude).fold(0, u32::max) >= LIMIT {
+        let i = values.iter().position(|x| magnitude(x) >= LIMIT).unwrap();
+        anyhow::bail!("nonfinite Inkling {name}[{i}]");
     }
-    finite(name, values)
+    Ok(())
+}
+
+#[test]
+fn projection_rejects_bf16_overflow_before_history_publication() {
+    for sign in [0u32, 1 << 31] {
+        let value = |bits: u32| f32::from_bits(sign | bits);
+        let last = value(0x7f7f_7fff);
+        assert!(bf(last).is_finite());
+        for bits in [0x7f7f_8000, 0x7f80_0000, 0x7f80_0001, 0x7fc0_0000] {
+            let x = value(bits);
+            assert!(!bf(x).is_finite());
+            let err = check_projection("raw", &[last, x, f32::INFINITY]).unwrap_err();
+            assert_eq!(err.to_string(), "nonfinite Inkling raw[1]");
+        }
+    }
 }
 
 impl Slot {
