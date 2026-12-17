@@ -4,7 +4,7 @@ use super::super::layer_plan::Compressor1017;
 use super::*;
 
 pub(super) const WINDOW: usize = 128;
-const MIN_SPAN: usize = WINDOW + 256;
+pub(super) const MIN_SPAN: usize = WINDOW + 256;
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {

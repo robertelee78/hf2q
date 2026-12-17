@@ -67,6 +67,9 @@ pub(crate) struct PromptScratch<'a> {
     pub(crate) next: &'a [u32],
     primed: bool,
     primed_seed: bool,
+    wide_lead: bool,
+    #[cfg(test)]
+    disable_wide_lead: bool,
     rows: usize,
     embedding: Option<EmbeddingArena>,
     compact_ids: Option<MlxBuffer>,
@@ -404,7 +407,16 @@ impl Flash1017 {
             taps = Some(MainTaps::for_suffix(self, tokens.len(), rows)?);
         }
         if scratch.rows != tokens.len() {
-            if step == Step::Replay
+            // Only carry a settled, primed lead into its exact planned growth.
+            // A supervisor split or a different route starts with an empty pool.
+            let grow = scratch.wide_lead
+                && scratch.primed
+                && scratch.rows == 4096
+                && tokens.len() == 8192
+                && tokens.len() == scratch.scheduled_rows
+                && step == Step::Encode
+                && images.is_empty();
+            let replay = step == Step::Replay
                 && remaining == 0
                 && tokens.len() >= 2048
                 && tokens.len() < scratch.rows
@@ -412,8 +424,8 @@ impl Flash1017 {
                 && images.is_empty()
                 && draft.is_none()
                 && self.glp.is_none()
-                && matches!(self.shape, DeepSeek41Shape::Main)
-            {
+                && matches!(self.shape, DeepSeek41Shape::Main);
+            if grow || replay {
                 scratch.pool.carry_over()?;
             } else {
                 scratch.pool.clear();
@@ -432,6 +444,16 @@ impl Flash1017 {
         // decoder window. Only the producer needs to be an Encode step.
         if step != Step::Encode {
             scratch.next = &[];
+        }
+        // Only reserve for a full-width Encode successor, never a terminal Replay.
+        scratch.wide_lead = tokens.len() == 4096
+            && scratch.next.len() == 8192
+            && remaining >= scratch.next.len() + ced::MIN_SPAN
+            && self.cache.position() == 0
+            && draft.is_none();
+        #[cfg(test)]
+        if scratch.disable_wide_lead {
+            scratch.wide_lead = false;
         }
         let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None, scratch)?;
         if let (Some(draft), Some(taps)) = (draft, taps) {
@@ -610,6 +632,12 @@ impl Flash1017 {
                 graph.embed_target(tokens, image.as_ref())?
             };
             let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
+            scratch.wide_lead = scratch.wide_lead
+                && matches!(&prefetch, Gather::Staged(..))
+                && device.name() == "Apple M5 Ultra";
+            let _lead = scratch
+                .wide_lead
+                .then(super::forward_support::WideLead::enter);
             // Join the reader at the first layer that depends on its rows.
             graph.layers(
                 storage,
