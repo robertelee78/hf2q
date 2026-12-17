@@ -194,12 +194,24 @@ impl Row {
         let k = (inputs.len() == 3).then(|| pack(1)).transpose()?;
         let v = (inputs.len() == 3).then(|| pack(2)).transpose()?;
         let streams = [&q, k.as_ref().unwrap_or(&q), v.as_ref().unwrap_or(&q)];
+        self.project_inputs(d, r, cmd, w, streams)?;
+        Ok((q, k, v))
+    }
+
+    fn project_inputs(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        cmd: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        streams: [&MlxBuffer; 3],
+    ) -> Result<()> {
+        let rows = self.q.shape()[0];
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
             state::dispatch_ordered_projection(cmd, r, d, streams[i], w.get(name)?, &flat)?;
             Ok(())
-        })?;
-        Ok((q, k, v))
+        })
     }
 }
 
@@ -312,7 +324,7 @@ impl Slot {
         })
     }
 
-    fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
+    fn visit_batch(&self, w: &Weights, live: &[f32]) -> Result<state::Batch> {
         ensure!(self.pending.is_none(), "attention row already pending");
         let rows = self.row.q.shape()[0];
         ensure!(
@@ -325,12 +337,25 @@ impl Slot {
             "incorrect attention mode for physical layer {}",
             w.physical()
         );
+        finite("live", live)?;
+        Ok(state::Batch::new(
+            self.mode,
+            rows as u32,
+            &[state::Lane {
+                start: self.cursor as u32,
+                valid: rows as u32,
+            }],
+        )?)
+    }
+
+    fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
+        let batch = self.visit_batch(w, live)?;
+        let rows = self.row.q.shape()[0];
         ensure!(
             inputs.len() == 3
                 || (inputs.len() == 1 && matches!(self.mode, state::Attention::Local)),
             "expected shared local input or three separate attention streams"
         );
-        finite("live", live)?;
         for input in inputs {
             ensure!(
                 input.len() == rows * w.width(),
@@ -338,14 +363,6 @@ impl Slot {
             );
             finite("attention input", input)?;
         }
-        let batch = state::Batch::new(
-            self.mode,
-            rows as u32,
-            &[state::Lane {
-                start: self.cursor as u32,
-                valid: rows as u32,
-            }],
-        )?;
         Ok(batch)
     }
 
@@ -353,11 +370,14 @@ impl Slot {
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
-        inputs: &[Vec<f32>],
+        inputs: depth::Streams<'_>,
         live: &[f32],
         trace: &mut Trace,
     ) -> Result<Vec<f32>> {
-        let batch = self.validate(w, inputs, live)?;
+        let batch = match &inputs {
+            depth::Streams::Host(xs) => self.validate(w, xs, live)?,
+            depth::Streams::Gated(..) => self.visit_batch(w, live)?,
+        };
         let residual = self.attention(o, w, batch, trace, inputs, live)?;
         self.check_gate(trace)?;
         self.residual(w, batch, residual, trace)

@@ -177,7 +177,7 @@ impl Tile {
                 self.messages = messages;
                 self.residual = Some(
                     slot.with_tile(plane, |slot| {
-                        slot.attend(&mut t.ops, w, &inputs, &live, &mut trace)
+                        slot.attend(&mut t.ops, w, inputs, &live, &mut trace)
                     })
                     .with_context(|| format!("prompt visit {logical} {v:?}"))?,
                 );

@@ -101,11 +101,14 @@ impl Slot {
         w: &Weights,
         batch: state::Batch,
         trace: &mut Trace,
-        inputs: &[Vec<f32>],
+        inputs: depth::Streams<'_>,
         live: &[f32],
     ) -> Result<Vec<f32>> {
         #[cfg(test)]
         if self.shape.width == TINY.width {
+            let depth::Streams::Host(inputs) = inputs else {
+                anyhow::bail!("tiny fixture has no message controller")
+            };
             self.row.projections(|name, i, dst| {
                 project(o, w, name, inputs.get(i).unwrap_or(&inputs[0]), dst)
             })?;
@@ -120,7 +123,20 @@ impl Slot {
             return self.writer(o, w, batch, live, false, trace, None);
         }
         let d = o.device;
-        let (mut e, _uploads) = self.encode_body(o, w, batch, inputs)?;
+        let (mut e, _uploads, gates) = match inputs {
+            depth::Streams::Host(xs) => {
+                let (cmd, uploads) = self.encode_body(o, w, batch, &xs)?;
+                (cmd, Some(uploads), &[][..])
+            }
+            depth::Streams::Gated(gates, mut cmd) => {
+                let mut registry = o.registry.borrow_mut();
+                let streams = gates.each_ref().map(|gate| &gate.result);
+                self.row
+                    .project_inputs(d, &mut registry, &mut cmd, w, streams)?;
+                self.encode_attention(d, &mut registry, &mut cmd, w, batch)?;
+                (cmd, None, gates.as_slice())
+            }
+        };
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
         let row = &self.row;
@@ -138,6 +154,10 @@ impl Slot {
         )?;
         drop(registry);
         let result = self.writer(o, w, batch, live, false, trace, Some(e))?;
+        // No CPU reads of controller scratch until the writer has drained.
+        for gate in gates {
+            gate.check()?;
+        }
         // Attention, the writer, history snapshots and commit already
         // round on read. Only the diagnostic trace reads host F32 values.
         let validate = |name: &str, dst: &mut MlxBuffer| -> Result<()> {

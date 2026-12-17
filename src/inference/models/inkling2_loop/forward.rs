@@ -548,7 +548,7 @@ fn attend(
     trace.record("live", &live);
     trace.ints("blocks", &[blocks.len() as i64]);
     let (inputs, messages) = depth::prepare(o, w, &live, blocks, bank, trace)?;
-    let residual = slot.attend(o, w, &inputs, &live, trace)?;
+    let residual = slot.attend(o, w, depth::Streams::Host(inputs), &live, trace)?;
     if v.physical % 6 == 0 {
         blocks.push(live);
     }

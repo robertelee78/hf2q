@@ -4,7 +4,7 @@
 use super::*;
 use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
 use mlx_native::CommandEncoder;
-use state::ordered::gate::Controller;
+use state::ordered::gate::{Controller, Messages};
 
 pub(in super::super::super) const VISITS: usize = 12;
 // Depth mixes (QKV, four messages, FFN), four gates (pair, bottleneck,
@@ -91,6 +91,16 @@ impl Pool {
     }
 }
 
+fn planes(out: &MlxBuffer) -> Result<Vec<MlxBuffer>> {
+    (0..out.shape()[0])
+        .map(|j| {
+            Ok(out
+                .slice_view((j * WIDTH * 4) as u64, WIDTH)
+                .with_shape(vec![1, WIDTH])?)
+        })
+        .collect()
+}
+
 struct Flow<'a> {
     d: &'a MlxDevice,
     ctl: &'a Controller,
@@ -108,13 +118,7 @@ impl Flow<'_> {
         let st = self.pool.stats(n, 2 * x.len())?;
         let out = self.pool.plane(n, WIDTH)?;
         self.ctl.chain_mix(e, self.r, self.d, x, q, &st, &out)?;
-        (0..n)
-            .map(|j| {
-                Ok(out
-                    .slice_view((j * WIDTH * 4) as u64, WIDTH)
-                    .with_shape(vec![1, WIDTH])?)
-            })
-            .collect()
+        planes(&out)
     }
     fn norm(
         &mut self,
@@ -245,6 +249,10 @@ pub(in super::super::super) fn run(
     }
     let plan = VisitPlan::reference().0;
     let mut prefix = Prefix::default();
+    let mut messages = Vec::new().into_iter();
+    for pool in &mut t.ops.chain[..count] {
+        pool.reset()?;
+    }
     for (logical, v) in plan.iter().copied().enumerate().skip(p.logical).take(count) {
         if n > 0 && until.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
@@ -255,14 +263,6 @@ pub(in super::super::super) fn run(
             prefix.0 = Some(std::mem::replace(&mut e, tail));
         }
         (|| -> Result<()> {
-            let pool = &mut t.ops.chain[n];
-            pool.reset()?;
-            let mut pipe = Flow {
-                d,
-                r: &mut r,
-                ctl,
-                pool,
-            };
             let w = &t.bank.layers[v.physical as usize];
             let slot = &mut t.slots[v.cache_slot as usize];
             ensure!(
@@ -274,6 +274,31 @@ pub(in super::super::super) fn run(
             if v.physical == 6 && v.pass > 1 {
                 prev = Some(restart(&mut blocks, &mut live)?);
             }
+            // A restart freezes the two sources for the entire pass. Only
+            // prepare this window's mixes; a deadline can still discard any
+            // unused scratch without writing a future visit's KV or history.
+            if v.pass > 1 && messages.len() == 0 {
+                let pair = prev.as_ref().context("missing prior")?;
+                let visits = plan[logical..p.logical + count]
+                    .iter()
+                    .take_while(|next| next.pass == v.pass);
+                let mut jobs = Vec::with_capacity(count - n);
+                for (next, pool) in visits.zip(&mut t.ops.chain[n..count]) {
+                    jobs.push(Messages {
+                        query: t.bank.layers[next.physical as usize].get("message_query")?,
+                        stats: pool.stats(4, 4)?,
+                        output: pool.plane(4, WIDTH)?,
+                    });
+                }
+                ctl.chain_messages(&mut e, &mut r, d, [&pair[0], &pair[1]], &jobs)?;
+                messages = jobs.into_iter();
+            }
+            let mut pipe = Flow {
+                d,
+                r: &mut r,
+                ctl,
+                pool: &mut t.ops.chain[n],
+            };
             if p.emit && TAPS.contains(&(logical as u32)) {
                 taps.push(live.with_shape(vec![1, WIDTH])?);
             }
@@ -283,12 +308,7 @@ pub(in super::super::super) fn run(
                 let x: Vec<_> = blocks.iter().chain([&live]).collect();
                 pipe.mix(&mut e, &x, w.get("attn_depth_query")?)?
             };
-            let msg = if v.pass > 1 {
-                let pair = prev.as_ref().context("missing prior")?;
-                Some(pipe.mix(&mut e, &[&pair[0], &pair[1]], w.get("message_query")?)?)
-            } else {
-                None
-            };
+            let msg = messages.next().map(|job| planes(&job.output)).transpose()?;
             let streams = if v.global || msg.is_some() { 3 } else { 1 };
             let mut inputs = Vec::with_capacity(streams);
             if let Some(m) = msg.as_ref() {

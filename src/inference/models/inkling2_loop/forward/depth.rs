@@ -390,17 +390,23 @@ pub(super) enum Ffn<'a> {
     Gated(&'a Gate, mlx_native::CommandEncoder),
 }
 
+// The writer drains the gate producer and the projections together.
+pub(super) enum Streams<'a> {
+    Host(Vec<Vec<f32>>),
+    Gated(&'a [Gate; 3], mlx_native::CommandEncoder),
+}
+
 // Keep one token-major matrix per source stream. A local controller
 // broadcasts the same depth plane to Q, K and V, not three copies.
-pub(super) fn tile_attention(
+pub(super) fn tile_attention<'a>(
     o: &mut Ops<'_>,
-    gates: &mut Gates,
+    gates: &'a mut Gates,
     ctl: &state::ordered::gate::Controller,
     w: &Weights,
     v: Visit,
     rows: &mut [Pending],
     trace: &mut Trace,
-) -> Result<(Vec<f32>, Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
+) -> Result<(Vec<f32>, Streams<'a>, Option<Vec<Vec<f32>>>)> {
     let width = w.width();
     let mut live = Vec::with_capacity(rows.len() * width);
     for p in rows.iter_mut() {
@@ -455,19 +461,10 @@ pub(super) fn tile_attention(
         } else {
             ["attn_norm.weight"; 3]
         };
-        gates
-            .encode(o, w, ctl, xs, gamma, messages, 0)?
-            .commit_and_wait()?;
-        gates
-            .0
-            .iter()
-            .map(|gate| {
-                gate.check()?;
-                floats(&gate.result)
-            })
-            .collect::<Result<Vec<_>>>()?
+        let cmd = gates.encode(o, w, ctl, xs, gamma, messages, 0)?;
+        Streams::Gated(gates.0.first_chunk().unwrap(), cmd)
     } else {
-        attention_inputs(o, w, &live, depth.as_deref(), None)?
+        Streams::Host(attention_inputs(o, w, &live, depth.as_deref(), None)?)
     };
     Ok((live, inputs, messages))
 }
