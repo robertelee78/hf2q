@@ -343,17 +343,15 @@ fn authenticated_cohort() -> Result<()> {
     let mut t = lanes.swap_remove(2);
     drop(lanes);
     let original = fingerprint(&t)?;
-    let weight = Rc::get_mut(&mut t.bank).unwrap().layers[19]
-        .dense
-        .remove("attn_q.weight")
+    let inputs = Rc::get_mut(&mut t.bank).unwrap().layers[19]
+        .inputs
+        .take()
         .unwrap();
     let failure = format!("{:#}", t.token(2).err().context("missing late failure")?);
     assert!(failure.contains("visit 43"), "{failure}");
     assert_eq!(t.position(), 8192);
     assert_eq!(fingerprint(&t)?, original);
-    Rc::get_mut(&mut t.bank).unwrap().layers[19]
-        .dense
-        .insert("attn_q.weight".into(), weight);
+    Rc::get_mut(&mut t.bank).unwrap().layers[19].inputs = Some(inputs);
     // A nonfinite FFN writer is detected only after the same submission
     // has already overwritten this visit's KV and raw history rings.
 

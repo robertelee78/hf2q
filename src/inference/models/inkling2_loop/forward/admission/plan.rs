@@ -80,14 +80,16 @@ impl Bank {
                 *owner = sum(&[*owner, times(roots, round(root, page)?)?])?;
             }
         }
+        // All-literal banks fit the original extents. Charge one index
+        // root per Q and gate matrix, even on the bundled route. All loads
+        // are serial and share a single strip's worth of temporary storage.
+        bank.weights = sum(&[bank.weights, times(24 * 2, round(4 * 3072, page)?)?])?;
+        bank.staging = sum(&[
+            bank.staging,
+            round(state::PackedHead::STAGING_BYTES as u64, page)?,
+        ])?;
         if !bundled {
-            // The all-literal bank is bounded by the original head extent.
-            // Its scatter indices and bounded read strip are separate roots.
             bank.head = sum(&[bank.head, round(4 * PADDED, page)?])?;
-            bank.staging = sum(&[
-                bank.staging,
-                round(state::PackedHead::STAGING_BYTES as u64, page)?,
-            ])?;
         }
         Ok(bank)
     }

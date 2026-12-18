@@ -209,8 +209,7 @@ impl Row {
         let rows = self.q.shape()[0];
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
-            state::dispatch_ordered_projection(cmd, r, d, streams[i], w.get(name)?, &flat)?;
-            Ok(())
+            w.project_input(cmd, r, d, name, streams[i], &flat)
         })
     }
 }
