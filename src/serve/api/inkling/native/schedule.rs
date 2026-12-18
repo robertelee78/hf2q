@@ -40,6 +40,7 @@ impl<'a, 'd> Execution<'a, 'd> {
 struct Lane<'a, 'd, 'v> {
     idle: Option<Idle<'a, 'd>>,
     active: Option<(Active<'v>, Execution<'a, 'd>)>,
+    masks: decode::MaskWorker,
 }
 
 struct Active<'v> {
@@ -103,6 +104,10 @@ impl Active<'_> {
         let header = (trace.is_some()
             && decoder.generated.last() == Some(&crate::core::inkling_encoding::ASSISTANT))
         .then(|| (decoder.generated.len(), row.greedy()));
+        decoder.wait_mask()?;
+        if job.delivery.cancelled() {
+            return Ok(Sample::Cancelled);
+        }
         let step = decoder.step(&mut job.req, &mut row.logits, |event| {
             self.first
                 .get_or_insert_with(|| job.delivery.start.elapsed().as_secs_f64() * 1000.);
@@ -222,6 +227,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .map(|(target, recovery)| Lane {
                 idle: Some((target, recovery)),
                 active: None,
+                masks: Default::default(),
             })
             .collect();
         Ok(Self {
@@ -419,7 +425,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 }
                 if let Some(row) = row {
                     match a.sample(&mut execution, row, self.trace)? {
-                        Sample::Continue => self.scheduler.advance_after_decode(handle),
+                        Sample::Continue => {
+                            a.decoder.prepare_mask(
+                                &a.job.req,
+                                &mut lane.masks,
+                                self.schedule.is_some(),
+                            )?;
+                            self.scheduler.advance_after_decode(handle)
+                        }
                         Sample::Finished => finished = true,
                         Sample::Cancelled => cancelled = true,
                     }
@@ -439,7 +452,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 "{}",
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
                 "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
-                "image":is_image,"joint":joint,
+                "image":is_image,"joint":joint,"mask_start_end_applied_s":a.decoder.take_mask_interval(),
                 "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.delivery.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;

@@ -2,9 +2,9 @@
 //! chosen from the declared names, then only that author's JSON is legal.
 //! The ordinary response compiler applies to TEXT, never THINK or a tool.
 use super::request::invalid;
-use crate::core::inkling_encoding::{InklingTokenizer, ORDINARY};
+use super::Vocabulary;
 use crate::serve::api::{
-    grammar::{self, json_schema, request, Grammar, GrammarRuntime, GretType},
+    grammar::{self, json_schema, request, Grammar, GrammarRuntime},
     schema::{ApiError, ChatCompletionRequest, ToolChoiceValue},
 };
 use serde_json::{json, Value};
@@ -19,6 +19,7 @@ pub(super) struct Constraints {
     pub required: bool,
     pub parallel: bool,
     pub output: Option<GrammarRuntime>,
+    pub replay_preamble: bool,
 }
 
 fn grammar_error(e: request::RequestGrammarError) -> ApiError {
@@ -26,18 +27,6 @@ fn grammar_error(e: request::RequestGrammarError) -> ApiError {
 }
 
 fn bind(grammar: Grammar, start: &str, param: &str) -> Result<GrammarRuntime, ApiError> {
-    for element in grammar.rules.iter().flatten() {
-        if matches!(
-            element.ty,
-            GretType::Token | GretType::TokenNot | GretType::TokenSetMember
-        ) && element.value >= ORDINARY
-        {
-            return Err(ApiError::grammar_error_for(
-                param,
-                "not an ordinary Inkling token",
-            ));
-        }
-    }
     let root = grammar
         .rule_id(start)
         .ok_or_else(|| ApiError::grammar_error_for(param, "missing grammar start"))?;
@@ -67,22 +56,25 @@ fn invocation(name: &str, parameters: Option<&Value>) -> Result<GrammarRuntime, 
 }
 
 impl Constraints {
-    pub fn compile(req: &ChatCompletionRequest, tok: &InklingTokenizer) -> Result<Self, ApiError> {
+    pub fn compile(req: &ChatCompletionRequest, vocab: &Vocabulary) -> Result<Self, ApiError> {
         let choice = request::validate_tool_request(req).map_err(grammar_error)?;
         let required = matches!(
             choice,
             ToolChoiceValue::Function(_) | ToolChoiceValue::Required
         );
-        let output = request::compile_request_constraint(req)
-            .map_err(grammar_error)?
-            .map(|grammar| bind(grammar, "root", "grammar"))
+        let compiled = request::compile_bound_output(req, &choice, vocab).map_err(grammar_error)?;
+        let output = compiled
+            .grammar
+            .map(|grammar| {
+                let mut runtime = bind(grammar, "root", "grammar")?;
+                if let Some(lazy) = &compiled.lazy {
+                    runtime
+                        .configure_public_lazy(lazy)
+                        .map_err(|e| invalid("grammar_triggers", e))?;
+                }
+                Ok::<_, ApiError>(runtime)
+            })
             .transpose()?;
-        if required && output.is_some() {
-            return Err(invalid(
-                "tool_choice",
-                "cannot require both a tool and a constrained text response",
-            ));
-        }
         let mut tools = Vec::new();
         // Automatic choice is made at the native header. TEXT binds the
         // response grammar; CALL binds only the selected author's schema.
@@ -93,7 +85,10 @@ impl Constraints {
                     continue;
                 }
                 tools.push(Function {
-                    author: tok.ordinary(&f.name).map_err(|e| invalid("tools", e))?,
+                    author: vocab
+                        .tokenizer
+                        .ordinary(&f.name)
+                        .map_err(|e| invalid("tools", e))?,
                     initial: invocation(&f.name, f.parameters.as_ref())?,
                 });
             }
@@ -105,6 +100,9 @@ impl Constraints {
             required,
             parallel: req.parallel_tool_calls.unwrap_or(true),
             output,
+            replay_preamble: compiled
+                .lazy
+                .is_some_and(|lazy| !lazy.trigger_patterns.is_empty()),
         })
     }
 }

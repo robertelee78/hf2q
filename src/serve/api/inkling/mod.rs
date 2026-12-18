@@ -181,10 +181,6 @@ fn activate(
         "invalid Inkling activation"
     );
     ensure!(app.config.queue_capacity > 0, "a bounded queue is required");
-    ensure!(
-        !app.config.gcd && app.config.gcd_schema_grammar.is_none() && !app.config.gcd_schema_locked,
-        "trusted GCD requires a grammar-policy activation"
-    );
     let (queue, jobs) = mpsc::channel(app.config.queue_capacity);
     let endpoint = Arc::new(Endpoint {
         app: app.clone(),
@@ -285,6 +281,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
         "outstanding_requests":e.outstanding.load(Relaxed),"request_timeout_seconds":e.app.config.request_timeout_seconds,
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
+        "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":false,"kv_persist":e.persistent,"model_activation":false},
     }))
@@ -317,7 +314,13 @@ async fn chat(
     })?;
     let source = e.clone();
     let req = tokio::task::spawn_blocking(move || {
-        request::prepare(&body, source.context, &source.defaults, &source.vocab)
+        request::prepare(
+            &body,
+            source.context,
+            &source.defaults,
+            &source.vocab,
+            &source.app.config,
+        )
     })
     .await
     .map_err(|_| ApiError::internal_error())?
