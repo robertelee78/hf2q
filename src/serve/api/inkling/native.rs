@@ -104,6 +104,13 @@ fn serve_once(
         port,
         queue_capacity: 8,
         request_timeout_seconds: args.request_timeout_seconds,
+        gcd: args.gcd,
+        gcd_schema_grammar: args
+            .gcd_schema
+            .as_deref()
+            .map(crate::serve::load_gcd_schema)
+            .transpose()?,
+        gcd_schema_locked: args.gcd_schema_locked,
         ..Default::default()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;

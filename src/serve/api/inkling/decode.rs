@@ -5,17 +5,23 @@ use crate::core::inkling_encoding::{
 };
 use crate::serve::{
     api::{
-        grammar::{mask, GrammarRuntime},
+        grammar::{
+            mask, parse_with_token_resolver,
+            request::{RequestVocabulary, Resolution},
+            Grammar, GrammarRuntime, GretType, ParseError,
+        },
         sse::{DeltaKind, GenerationEvent},
     },
     sampler_pure::{sample_token, SAMPLING_EPS},
 };
 use anyhow::{bail, ensure, Context, Result};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+mod overlap;
+pub(super) use overlap::Worker as MaskWorker;
 
 pub(super) struct Vocabulary {
     pub tokenizer: InklingTokenizer,
-    bytes: Vec<Vec<u8>>,
+    bytes: Arc<Vec<Vec<u8>>>,
     invalid_lead: Vec<usize>,
     incomplete: Vec<(usize, usize)>,
     nul: Vec<usize>,
@@ -47,14 +53,66 @@ impl Vocabulary {
             }
             bytes.push(piece);
         }
-        bytes.resize_with(TOKENS as usize, Vec::new);
+        for id in ORDINARY..TOKENS {
+            bytes.push(tokenizer.decode_bytes(&[id])?);
+        }
         Ok(Self {
             tokenizer,
-            bytes,
+            bytes: Arc::new(bytes),
             invalid_lead,
             incomplete,
             nul,
         })
+    }
+}
+
+impl RequestVocabulary for Vocabulary {
+    fn resolve(&self, text: &str) -> Result<Resolution, String> {
+        // Generation controls can never be requested as output data, even
+        // by a textual grammar terminal or a lazy token trigger.
+        if text.as_bytes().contains(&0)
+            || self.bytes[ORDINARY as usize..]
+                .iter()
+                .any(|b| b == text.as_bytes())
+        {
+            return Err("Inkling protocol or NUL token is not ordinary output".into());
+        }
+        let ids = self.tokenizer.ordinary(text).map_err(|e| e.to_string())?;
+        Ok(match ids.as_slice() {
+            [id] => Resolution::Single(*id),
+            _ => Resolution::Other(ids.len()),
+        })
+    }
+
+    fn contains_id(&self, id: u32) -> bool {
+        id < ORDINARY && !self.bytes[id as usize].contains(&0)
+    }
+
+    fn validate_ids(&self, grammar: &Grammar) -> Result<(), ParseError> {
+        for element in grammar.rules.iter().flatten() {
+            let valid = match element.ty {
+                GretType::Token | GretType::TokenNot | GretType::TokenSetMember => {
+                    self.contains_id(element.value)
+                }
+                _ => true,
+            };
+            if !valid {
+                return Err(ParseError {
+                    offset: 0,
+                    message: format!("invalid Inkling output token {}", element.value),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_grammar(&self, source: &str) -> Result<Grammar, ParseError> {
+        let grammar = parse_with_token_resolver(source, |text| match self.resolve(text)? {
+            Resolution::Single(id) => Ok(id),
+            Resolution::Other(n) => Err(format!("expected one Inkling token, resolved {n}")),
+        })?;
+        self.validate_ids(&grammar)?;
+        Ok(grammar)
     }
 }
 
@@ -110,6 +168,7 @@ pub(super) struct Decode<'a> {
     thought: bool,
     answered: bool,
     active: Option<GrammarRuntime>,
+    lookahead: overlap::Lookahead,
     text: Text,
     pending_utf8: Vec<u8>,
     calls: Vec<GenerationEvent>,
@@ -129,6 +188,7 @@ impl<'a> Decode<'a> {
             thought: false,
             answered: false,
             active: None,
+            lookahead: Default::default(),
             text: Text::default(),
             pending_utf8: Vec::new(),
             calls: Vec::new(),
@@ -227,6 +287,9 @@ impl<'a> Decode<'a> {
             for &id in &self.vocab.nul {
                 logits[id] = f32::NEG_INFINITY;
             }
+            if grammar.is_awaiting_trigger() {
+                self.mask_plain(logits, usize::MAX);
+            }
             if p.temperature < SAMPLING_EPS {
                 let id = mask::sample_greedy_valid_token(
                     logits,
@@ -242,7 +305,9 @@ impl<'a> Decode<'a> {
                 );
                 return Ok(id);
             }
-            mask::mask_invalid_tokens_with_eog(grammar, &self.vocab.bytes, &[END], logits);
+            if !self.lookahead.apply(logits) {
+                mask::mask_invalid_tokens_with_eog(grammar, &self.vocab.bytes, &[END], logits);
+            }
         } else if ordinary {
             let remaining = if self.phase == Phase::Thinking {
                 req.budget - self.reasoning
@@ -267,6 +332,20 @@ impl<'a> Decode<'a> {
         mut emit: impl FnMut(GenerationEvent) -> Result<()>,
     ) -> Result<(u32, Option<&'static str>)> {
         let id = self.select(req, logits)?;
+        // Validate a lazy trigger and its replay before publishing the token.
+        if let Some(g) = &mut self.active {
+            if id == END {
+                ensure!(g.accept_eog(), "incomplete Inkling body");
+            } else {
+                ensure!(
+                    g.accept_token(id, &self.vocab.bytes[id as usize]),
+                    "invalid Inkling grammar transition"
+                );
+                if !g.is_awaiting_trigger() {
+                    self.pending_utf8.clear();
+                }
+            }
+        }
         if id != EOS {
             self.generated.push(id);
             if req.frequency != 0. || req.presence != 0. {
@@ -333,9 +412,7 @@ impl<'a> Decode<'a> {
                 self.phase = Phase::Call;
             }
             END => {
-                if let Some(mut g) = self.active.take() {
-                    ensure!(g.accept_eog(), "incomplete Inkling body");
-                }
+                self.active = None;
                 self.thought |= self.phase == Phase::Thinking;
                 self.answered |= self.phase == Phase::Text;
                 self.phase = Phase::Start;
@@ -343,13 +420,12 @@ impl<'a> Decode<'a> {
             EOS => (),
             _ if self.phase == Phase::Header => self.author.push(id),
             _ if id < ORDINARY => {
-                let piece = &self.vocab.bytes[id as usize];
-                if let Some(g) = &mut self.active {
-                    ensure!(
-                        g.accept_token(id, piece),
-                        "invalid Inkling grammar transition"
-                    );
-                } else {
+                if self
+                    .active
+                    .as_ref()
+                    .is_none_or(GrammarRuntime::is_awaiting_trigger)
+                {
+                    let piece = &self.vocab.bytes[id as usize];
                     self.pending_utf8.extend_from_slice(piece);
                     let valid = std::str::from_utf8(&self.pending_utf8)
                         .map_or_else(|e| e.valid_up_to(), str::len);

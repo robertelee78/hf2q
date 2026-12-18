@@ -228,6 +228,15 @@ pub struct InklingControlArgs {
     /// JSON sampling defaults, read again on SIGHUP.
     #[arg(long)]
     pub profile: Option<PathBuf>,
+    /// Default to the shared prose grammar in the assistant text channel.
+    #[arg(long)]
+    pub gcd: bool,
+    /// Default assistant text to this JSON schema (reloaded on SIGHUP).
+    #[arg(long, value_name = "SCHEMA_JSON", conflicts_with = "gcd")]
+    pub gcd_schema: Option<PathBuf>,
+    /// Require the server schema; reject output overrides and tool selection.
+    #[arg(long, requires = "gcd_schema")]
+    pub gcd_schema_locked: bool,
     /// New private JSONL file containing raw prompt and generated token IDs.
     #[arg(long)]
     pub trace: Option<PathBuf>,

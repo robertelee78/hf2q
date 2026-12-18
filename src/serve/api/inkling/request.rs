@@ -285,8 +285,9 @@ pub(super) fn prepare(
     context: usize,
     defaults: &Defaults,
     vocab: &Vocabulary,
+    config: &crate::serve::api::state::ServerConfig,
 ) -> Result<Request, ApiError> {
-    let (req, controls) = options(body)?;
+    let (mut req, mut controls) = options(body)?;
     if !super::known_model(&req.model) {
         return Err(ApiError::model_not_found(&req.model));
     }
@@ -316,7 +317,11 @@ pub(super) fn prepare(
     if !chat.text_only() {
         return Err(unsupported("messages"));
     }
-    let constraints = Constraints::compile(&req, &vocab.tokenizer)?;
+    crate::serve::api::gcd_policy::apply_gcd_policy(config, &mut req)?;
+    if let Some(enabled) = req.hf2q_enable_thinking {
+        merge(&mut controls.enabled, enabled, "hf2q_enable_thinking")?;
+    }
+    let constraints = Constraints::compile(&req, vocab)?;
     chat.prepare_completion(controls.level(), !constraints.tools.is_empty())
         .map_err(|e| invalid("messages", e))?;
     let prompt = vocab

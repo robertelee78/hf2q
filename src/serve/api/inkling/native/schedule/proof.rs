@@ -69,6 +69,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
             256,
             &Defaults::default(),
             &vocab,
+            &Default::default(),
         )
         .unwrap();
         let image = pair.take().map(|(span, ids)| {
@@ -238,6 +239,7 @@ fn converted_cohort() -> Result<()> {
                 128,
                 &Defaults::default(),
                 &vocab,
+                &Default::default(),
             )
             .unwrap();
             let (delivery, rx) = Delivery::new(Instant::now(), 0, Arc::default());
@@ -380,5 +382,132 @@ fn expired_sample_cannot_record_a_successful_terminal() -> Result<()> {
         rx.try_recv(),
         Err(mpsc::error::TryRecvError::Disconnected)
     ));
+    Ok(())
+}
+
+/// Compare the actual sampler inputs, not just the final text. Each head is
+/// evaluated once, then replayed inline with an independent request and RNG.
+#[test]
+#[ignore = "exclusive Metal worker, converted C2 target, authenticated H assets"]
+fn sampled_mask_overlaps_metal() -> Result<()> {
+    use mlx_native::command_timeline as clock;
+    let _lock = crate::inference::hf2q_gpu_test_lock();
+    let dir = PathBuf::from(env::var("HF2Q_INKLING_GRAPH")?);
+    let path = PathBuf::from(env::var("HF2Q_INKLING_C2")?);
+    let source = PathBuf::from(env::var("HF2Q_INKLING_SOURCE")?);
+    let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
+    let device = MlxDevice::new()?;
+    let worker = Worker::new(&device);
+    let mut target = Target::load_lanes(&worker, &path, 128, 1)?.pop().unwrap();
+    let body = serde_json::to_vec(
+        &json!({"model":ALIAS,"messages":[{"role":"user","content":"Return a six digit code."}],
+        "grammar":"root ::= [0-9] [0-9] [0-9] [0-9] [0-9] [0-9]\n", "reasoning_effort":"none",
+        "max_tokens":32,"seed":643,"temperature":0.83,"top_p":0.93,"top_k":37,"min_p":0.01,
+        "frequency_penalty":0.2,"presence_penalty":0.1,"repetition_penalty":1.05}),
+    )?;
+    let prepare = || {
+        request::prepare(
+            &body,
+            128,
+            &Defaults::default(),
+            &vocab,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let (mut req, mut reference) = (prepare(), prepare());
+    let mut decoder = decode::Decode::new(&req, &vocab);
+    let mut inline = decode::Decode::new(&reference, &vocab);
+    let mut masks = decode::MaskWorker::default();
+    let mut file = File::create_new(dir.join("mask-commands.jsonl"))?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut output = String::new();
+    let mut consumed = 0;
+    let mut overlap = 0.;
+    let mut cpu = 0.;
+    // Keep collection scoped even if a comparison panics.
+    struct Timeline;
+    impl Drop for Timeline {
+        fn drop(&mut self) {
+            clock::set_enabled(false);
+            drop(clock::drain());
+            drop(clock::drain_marks());
+        }
+    }
+    let _timeline = Timeline;
+    clock::set_enabled(true);
+    target.begin_prefill(&req.prompt, true)?;
+    loop {
+        let mut row = loop {
+            ensure!(Instant::now() < deadline, "head timeout");
+            if let Poll::Ready(row) = target.resume_row(STAGES, deadline)?.result {
+                break row.context("missing head")?;
+            }
+        };
+        decoder.wait_mask()?;
+        let mut scores = row.logits.clone();
+        let actual = decoder.step(&mut req, &mut row.logits, |event| {
+            if let GenerationEvent::Delta {
+                kind: DeltaKind::Content,
+                text,
+            } = event
+            {
+                output.push_str(&text);
+            }
+            Ok(())
+        })?;
+        let expected = inline.step(&mut reference, &mut scores, |_| Ok(()))?;
+        ensure!(
+            scores
+                .iter()
+                .zip(&row.logits)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "masked logits differ at {:?}",
+            decoder.generated
+        );
+        assert_eq!(actual, expected);
+        let mask = decoder.take_mask_interval();
+        let mut gpu = Vec::new();
+        for c in clock::drain() {
+            ensure!(
+                c.completed
+                    && !c.waited_in_drain
+                    && c.gpu_end_s > c.gpu_start_s
+                    && c.gpu_start_s > 0.
+            );
+            gpu.push([c.gpu_start_s, c.gpu_end_s]);
+        }
+        drop(clock::drain_marks());
+        if let Some([a, b, t]) = mask {
+            ensure!(a < b && b <= t);
+            consumed += 1;
+            cpu += b - a;
+            overlap += gpu
+                .iter()
+                .map(|[s, e]| (e.min(b) - s.max(a)).max(0.))
+                .sum::<f64>();
+        }
+        writeln!(
+            file,
+            "{}",
+            json!({"token":actual.0,"finish":actual.1,"mask_start_end_applied_s":mask,"gpu_s":gpu,
+            "masked_logits_sha256":hex::encode(Sha256::digest(bytemuck::cast_slice(&scores)))})
+        )?;
+        if let Some(reason) = actual.1 {
+            assert_eq!(reason, "stop");
+            break;
+        }
+        decoder.prepare_mask(&req, &mut masks, true)?;
+        target.begin_row(actual.0, true)?;
+    }
+    assert_eq!(clock::dropped(), 0);
+    assert_eq!(clock::dropped_marks(), 0);
+    assert_eq!(output.len(), 6);
+    assert!(output.bytes().all(|b| b.is_ascii_digit()));
+    assert!(consumed >= 3 && overlap > 0.);
+    eprintln!(
+        "{}",
+        json!({"consumer":"sampled-mask","ids":decoder.generated,"answer":output,"consumed":consumed,"mask_ms":cpu*1000.,"metal_overlap_ms":overlap*1000.})
+    );
     Ok(())
 }

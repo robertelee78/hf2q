@@ -21,8 +21,14 @@ impl GreedyControl {
         context: usize,
         prompt: &[u32],
     ) -> Result<impl FnMut(&mut [f32]) -> Result<u32> + '_> {
-        let mut req = request::prepare(body, context, &Defaults::default(), &self.0)
-            .map_err(|e| anyhow::anyhow!("invalid recovery request: {e:?}"))?;
+        let mut req = request::prepare(
+            body,
+            context,
+            &Defaults::default(),
+            &self.0,
+            &Default::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("invalid recovery request: {e:?}"))?;
         ensure!(req.prompt == prompt && req.budget == 0 && req.sampling.temperature == 0.);
         let mut decoder = decode::Decode::new(&req, &self.0);
         Ok(move |logits: &mut [f32]| {
@@ -79,6 +85,7 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
             8192,
             &Defaults::default(),
             &vocab,
+            &Default::default(),
         )
     };
     let ids = |key: &Value| serde_json::from_value::<Vec<u32>>(key.clone()).unwrap();
@@ -363,4 +370,90 @@ async fn timeout_includes_queue_wait_and_preserves_terminal_capacity() {
         matches!(rx.recv().await,Some(GenerationEvent::Error(reason)) if reason.contains("stopping"))
     );
     assert!(rx.recv().await.is_none());
+}
+
+#[test]
+#[ignore = "requires authenticated H tokenizer assets, no Metal"]
+fn inkling_bound_triggers_and_retired_masks() -> Result<()> {
+    use crate::core::inkling_encoding::{ASSISTANT, TEXT};
+    let source = PathBuf::from(std::env::var("HF2Q_INKLING_SOURCE")?);
+    let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
+    let token = |s: &str| vocab.tokenizer.ordinary(s).unwrap()[0];
+    let (x, y, z) = (token("X"), token("Y"), token("Z"));
+    let prepare = |fields: Value| {
+        let mut body = json!({"model":ALIAS,"messages":[{"role":"user","content":"Letters"}],"seed":75,"temperature":0.7,"reasoning_effort":"none"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        request::prepare(
+            &serde_json::to_vec(&body).unwrap(),
+            128,
+            &Defaults::default(),
+            &vocab,
+            &Default::default(),
+        )
+    };
+    for id in [token("\0"), END, EOS, TOKENS, u32::MAX] {
+        for raw in [
+            format!("root ::= <[{id}]>"),
+            format!("root ::= !<[{x},{id}]>"),
+        ] {
+            assert_eq!(prepare(json!({"grammar":raw})).err().unwrap().status, 400);
+        }
+        assert_eq!(prepare(json!({"grammar":"root ::= \"X\"","grammar_lazy":true,"grammar_triggers":[{"type":0,"token":id,"value":""}]})).err().unwrap().status,400);
+    }
+    let mut worker = decode::MaskWorker::default();
+    let mut logits = vec![0.; TOKENS as usize];
+    // Drop a request after sending its next mask, then take the opposite
+    // branch on the same lane. No receiver, prefix or draw may cross jobs.
+    for cancel in [true, false] {
+        let tail = if cancel { z } else { y };
+        let mut req = prepare(
+            json!({"grammar":format!("root ::= <[{x}]> <[{tail}]>"),"grammar_lazy":true,
+            "preserved_tokens":["X"],"grammar_triggers":[{"type":1,"value":"X"}]}),
+        )
+        .unwrap();
+        let mut decoder = decode::Decode::new(&req, &vocab);
+        let mut text = String::new();
+        for id in [ASSISTANT, TEXT, z, x, tail, END, EOS] {
+            logits.fill(-100.);
+            logits[id as usize] = 100.;
+            if id == tail && !cancel {
+                logits[z as usize] = 200.;
+            }
+            decoder.wait_mask()?;
+            let (selected, finish) = decoder.step(&mut req, &mut logits, |event| {
+                if let GenerationEvent::Delta {
+                    kind: DeltaKind::Content,
+                    text: piece,
+                } = event
+                {
+                    text.push_str(&piece);
+                }
+                Ok(())
+            })?;
+            assert_eq!(selected, id);
+            assert_eq!(finish, (id == EOS).then_some("stop"));
+            if finish.is_none() {
+                decoder.prepare_mask(&req, &mut worker, true)?;
+            }
+            if cancel && id == x {
+                break;
+            }
+        }
+        assert_eq!(text, if cancel { "ZX" } else { "ZXY" });
+    }
+    // Failed trigger replay must not emit even a single offending byte.
+    let mut req=prepare(json!({"grammar":"root ::= \"Y\"","grammar_lazy":true,"grammar_triggers":[{"type":0,"value":"ignored","token":x}]})).unwrap();
+    let mut decoder = decode::Decode::new(&req, &vocab);
+    for id in [ASSISTANT, TEXT, x] {
+        logits.fill(-100.);
+        logits[id as usize] = 100.;
+        let result = decoder.step(&mut req, &mut logits, |_| {
+            panic!("rejected trigger escaped")
+        });
+        assert_eq!(result.is_err(), id == x);
+    }
+    assert_eq!(decoder.generated, [ASSISTANT, TEXT]);
+    Ok(())
 }

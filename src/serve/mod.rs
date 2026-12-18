@@ -4541,6 +4541,26 @@ fn automatic_pair_guard_authority_paths(
     Ok((text.parent() == projector.parent()).then_some((text, projector)))
 }
 
+/// Compile the trusted response default before admitting requests (ADR-057).
+pub(crate) fn load_gcd_schema(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("--gcd-schema: cannot read {}", path.display()))?;
+    let schema: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("--gcd-schema: {} is not valid JSON", path.display()))?;
+    let gbnf = api::grammar::json_schema::schema_to_gbnf(&schema).map_err(|e| {
+        anyhow::anyhow!(
+            "--gcd-schema: {} failed GBNF compilation: {e}",
+            path.display()
+        )
+    })?;
+    eprintln!(
+        "[GCD] schema constraint compiled from {} ({} bytes GBNF)",
+        path.display(),
+        gbnf.len()
+    );
+    Ok(gbnf)
+}
+
 pub fn cmd_serve(
     args: cli::ServeArgs,
     log_format: cli::LogFormat,
@@ -4729,29 +4749,7 @@ pub fn cmd_serve(
         scheduler_origin: scheduler_origins.scheduler,
         max_slots_origin: scheduler_origins.max_slots,
         gcd: args.gcd,
-        // ADR-057: schema-constrained GCD. Compile the operator's JSON schema
-        // to GBNF at startup; any load/parse/compile error aborts startup
-        // (fail-closed, same posture as the GLP reader).
-        gcd_schema_grammar: match &args.gcd_schema {
-            Some(path) => {
-                let raw = std::fs::read_to_string(path).with_context(|| {
-                    format!("--gcd-schema: cannot read {}", path.display())
-                })?;
-                let schema: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-                    format!("--gcd-schema: {} is not valid JSON", path.display())
-                })?;
-                let gbnf = api::grammar::json_schema::schema_to_gbnf(&schema).map_err(|e| {
-                    anyhow::anyhow!("--gcd-schema: {} failed GBNF compilation: {e}", path.display())
-                })?;
-                eprintln!(
-                    "[GCD] schema constraint compiled from {} ({} bytes GBNF)",
-                    path.display(),
-                    gbnf.len()
-                );
-                Some(gbnf)
-            }
-            None => None,
-        },
+        gcd_schema_grammar: args.gcd_schema.as_deref().map(load_gcd_schema).transpose()?,
         // ADR-057 lockdown mode: clap guarantees the flag is only set when
         // --gcd-schema is (requires attribute); the grammar above is Some.
         gcd_schema_locked: args.gcd_schema_locked,
