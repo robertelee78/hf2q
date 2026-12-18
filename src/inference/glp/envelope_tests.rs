@@ -9,6 +9,9 @@ use super::*;
 use crate::backends::gguf::{types::MetaValue, writer::GgufWriter};
 use crate::quantize::ggml_quants::GgmlType;
 
+#[path = "envelope_inkling_tests.rs"]
+mod inkling_tests;
+
 const RESIDUAL: &str = "residual_stream_post_layer";
 const WRITER: &str = "ffn_out_pre_residual";
 
