@@ -26,6 +26,7 @@ pub(in crate::serve::api) struct JointSpec {
     copied: usize,
     copy_hits: usize,
     plain: usize,
+    incremental: usize,
 }
 
 impl JointSpec {
@@ -49,6 +50,14 @@ impl JointSpec {
         let k = draft.block_size().min(5);
         let depth = proposal_depth(k, remaining, available, limit)?;
         if depth == 0 {
+            return Ok(block);
+        }
+        // This worker buffers each verified block until settlement. On the
+        // served Ultra text path prefer a single visible delta to a burst.
+        // Copy guesses also widen verification; defer both until this
+        // request's own splitter has entered a tool body. Unary is unchanged.
+        if lookup && decode.output.incremental() {
+            self.incremental += 1;
             return Ok(block);
         }
         if lookup && depth == 5 {
@@ -137,6 +146,7 @@ impl JointSpec {
             copied = self.copied,
             copy_hits = self.copy_hits,
             plain = self.plain,
+            incremental_stream = self.incremental,
             "Flash-1017 joint DSpark target-draw matching"
         );
     }

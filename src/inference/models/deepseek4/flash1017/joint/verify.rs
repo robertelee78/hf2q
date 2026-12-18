@@ -1,7 +1,7 @@
 //! Decoder rows are provisional. Prompt rows in the same command follow
 //! the normal CED rules. A cancelled decoder rewinds independently, without
 //! resubmitting a narrower target graph or advancing a neighbour's sampler.
-use super::super::super::cache::flash1017::Snapshot;
+use super::super::super::cache::flash1017::VerifyAnchor;
 use super::*;
 
 impl Encode<'_, '_> {
@@ -24,7 +24,7 @@ impl Encode<'_, '_> {
 }
 
 pub(super) struct Round<'a> {
-    pub(super) anchors: [Option<(usize, usize, Snapshot)>; MAX_SLOTS],
+    anchors: [Option<(usize, usize, VerifyAnchor)>; MAX_SLOTS],
     pub(super) pools: [VerifiedPools; MAX_SLOTS],
     draw: &'a mut dyn FnMut(usize, MlxBuffer) -> Option<usize>,
 }
@@ -49,7 +49,7 @@ impl Flash1017 {
                 );
                 let cache = self.cache_at(slot)?;
                 ensure!(anchors[slot].is_none(), "duplicate DSpark verifier");
-                anchors[slot] = Some((index, ids.len(), cache.snapshot()?));
+                anchors[slot] = Some((index, ids.len(), cache.verify_anchor(ids.len())?));
             }
         }
         let round = Round {
@@ -89,13 +89,9 @@ impl Round<'_> {
                 continue;
             };
             let cache = model.cache_at(slot)?;
-            let Some(keep) = decisions[slot].filter(|_| !invalid) else {
-                cache.restore(&anchor)?;
-                continue;
-            };
-            if keep < rows {
-                cache.retain_verified(&anchor, keep, pools)?;
-            }
+            let keep = decisions[slot].filter(|_| !invalid);
+            anchor.settle(cache, keep, rows, pools)?;
+            let Some(keep) = keep else { continue };
             let taps = seeds[slot]
                 .as_ref()
                 .context("missing DSpark verification taps")?

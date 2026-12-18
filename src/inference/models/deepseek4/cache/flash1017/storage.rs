@@ -33,6 +33,20 @@ pub enum Section {
 }
 
 impl Section {
+    // A single tentative target token replaces one row per layer. Save
+    // both small parity pools; no draft ring is written before settlement.
+    pub(super) fn singleton(self, position: usize, bytes: usize) -> Range<usize> {
+        match self {
+            Self::Window(_) => {
+                let offset = (position % WINDOW) * ROW_BYTES;
+                offset..offset + ROW_BYTES
+            }
+            Self::PendingKv(_) | Self::PendingScore(_) => 0..bytes,
+            Self::DraftWindow(_) => 0..0,
+            Self::Compressed(_) | Self::Index(_) => unreachable!("append-only section"),
+        }
+    }
+
     pub fn append_only(self) -> bool {
         matches!(self, Self::Compressed(_) | Self::Index(_))
     }

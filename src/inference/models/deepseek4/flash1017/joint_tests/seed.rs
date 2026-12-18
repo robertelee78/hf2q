@@ -253,6 +253,7 @@ fn trained_joint_dspark_verify() -> Result<()> {
         ],
         [decoder(3, 1), prompt(384, 0), decoder(6, 6), decoder(2, 1)],
         [decoder(2, 2), decoder(5, 2), decoder(1, 1), decoder(6, 4)],
+        [decoder(1, 1), (1, None, None), decoder(1, 1), decoder(1, 1)],
         [decoder(1, 1); 4],
     ]);
     let mut expected = vec![[[0u8; 32]; 4]; schedule.len()];
@@ -301,6 +302,7 @@ fn trained_joint_dspark_verify() -> Result<()> {
             // Force the private projection fault on a nonzero slot with a
             // rejected suffix. Only the surviving rows may be recomputed.
             joint::REJECT_PROJECTION.set((index == 1 && order[0] == 3).then_some(2));
+            joint::PACKED_VERIFY.set(0);
             let outputs = model.verify_cohort(&requests, &draft, |slot, logits| {
                 assert!(!seen[slot] && lanes[slot].1.is_none());
                 seen[slot] = true;
@@ -310,6 +312,10 @@ fn trained_joint_dspark_verify() -> Result<()> {
             });
             joint::REJECT_PROJECTION.set(None);
             let outputs = outputs?;
+            let singleton = lanes
+                .iter()
+                .all(|&(n, remaining, _)| n == 1 && remaining.is_none());
+            assert_eq!(joint::PACKED_VERIFY.get(), usize::from(singleton));
             for (slot, out) in order.into_iter().zip(&outputs) {
                 assert_eq!(seen[slot], lanes[slot].1.is_none());
                 assert_eq!(model.cache_at(slot)?.position(), positions[slot]);
@@ -343,6 +349,34 @@ fn trained_joint_dspark_verify() -> Result<()> {
                 .contains("invalid DSpark consumption")
         );
         assert_eq!(images(&mut model)?, before);
+    }
+    // Both parity phases, both sides of the ring wrap, sparse slots.
+    // A bad width rejects the entire transaction; cancellation can restore
+    // one slot without revoking its neighbour's state.
+    for pos in [127, 128] {
+        for (i, a) in anchors.iter().enumerate() {
+            model.cache_at(i)?.restore(a)?;
+        }
+        let prompt = [3, 1].map(|i| (i, tokens(i, 0, pos), &[] as &[ImageSpan], Some(0)));
+        model.serve_cohort(&prompt, Some(&draft))?;
+        let before = images(&mut model)?;
+        let single = [3, 1].map(|i| (i, tokens(i, pos, 1), &[] as &[ImageSpan], None));
+        for invalid in [0, 2] {
+            let result = model.verify_cohort(&single, &draft, |i, _| {
+                Some(if i == 1 { invalid } else { 1 })
+            });
+            assert!(format!(
+                "{:#}",
+                result.err().context("accepted invalid singleton width")?
+            )
+            .contains("invalid DSpark consumption"));
+            assert_eq!(images(&mut model)?, before);
+        }
+        model.verify_cohort(&single, &draft, |i, _| (i == 3).then_some(1))?;
+        let after = images(&mut model)?;
+        assert_eq!(after[1], before[1]);
+        assert_eq!(model.cache_at(3)?.position(), pos + 1);
+        assert_eq!(model.cache_at(1)?.position(), pos);
     }
     let oversized = [(3, tokens(3, 0, 7), &[] as &[ImageSpan], None)];
     assert!(model

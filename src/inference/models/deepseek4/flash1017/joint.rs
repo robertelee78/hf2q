@@ -12,6 +12,7 @@ thread_local! {
     pub(super) static REJECT_PROJECTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 use super::super::cache::flash1017::PendingAppend;
 use super::*;
@@ -204,6 +205,18 @@ impl Flash1017 {
         let head = extra.engram_head_dim as usize;
         let (executor, registry) = self.ctx.split();
         let device = executor.device();
+        let group = project
+            && count > 1
+            && total == count
+            && device.name() == "Apple M5 Ultra"
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && order
+                .iter()
+                .flatten()
+                .all(|(_, _, images, intent)| images.is_empty() && matches!(intent, Intent::All));
+        let mut bank = group
+            .then(|| draft::PackedTaps::new(device, cfg, count))
+            .transpose()?;
         let mut offset = 0;
         let mut phases = [const { None }; MAX_SLOTS];
         let mut tails = [const { None }; MAX_SLOTS];
@@ -261,6 +274,7 @@ impl Flash1017 {
                         rows,
                         self.served.is_some(),
                         tentative,
+                        bank.as_ref().map(|b| (b, lanes.len())),
                     )?);
                     if !tentative {
                         draft_end = start + rows;
@@ -332,7 +346,7 @@ impl Flash1017 {
                 });
             #[cfg(test)]
             let decode = decode && !trace::capturing();
-            let packed = count > 1 && decode && draft.is_none();
+            let packed = count > 1 && decode && (draft.is_none() || bank.is_some());
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
                 graph.prepare_phases(graph.rotary, lane.start)?;
@@ -346,14 +360,25 @@ impl Flash1017 {
                 (prefetch.wait()?, None)
             };
             if packed {
-                return graph.packed_decode(
+                graph.packed_decode(
                     &mut lanes,
                     &phases,
                     &selected,
                     width,
                     &mut states,
                     &mut prefix,
-                );
+                    bank.as_ref(),
+                )?;
+                if let (Some(draft), Some(seeds), Some(bank)) = (draft, &mut seeds, &mut bank) {
+                    for (i, lane) in lanes.iter().enumerate() {
+                        graph.select_lane(lane, &phases);
+                        let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
+                        bank.project(i, draft, lane.slot, seed, &mut graph)?;
+                    }
+                    #[cfg(test)]
+                    PACKED_VERIFY.set(PACKED_VERIFY.get() + 1);
+                }
+                return Ok(());
             }
             let sweep = count == MAX_SLOTS
                 && lane_budget == 512

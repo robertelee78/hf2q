@@ -99,6 +99,29 @@ impl PendingAppend<'_> {
 /// Unpooled projections owned until acceptance, in producer order.
 pub(crate) type VerifiedPools = Vec<(usize, [MlxBuffer; 2])>;
 
+/// A single-use undo record for one verification call. Never expose its
+/// reduced image as a reusable prefix, recovery point or encoder cut.
+pub(crate) struct VerifyAnchor {
+    saved: Snapshot,
+    singleton: bool,
+}
+
+impl VerifyAnchor {
+    pub(crate) fn settle(
+        self,
+        cache: &mut Cache,
+        keep: Option<usize>,
+        rows: usize,
+        pools: VerifiedPools,
+    ) -> Result<()> {
+        match keep {
+            None => cache.rewind(&self.saved, self.singleton),
+            Some(n) if n < rows => cache.retain_verified(&self.saved, n, pools),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub struct Snapshot {
     key: Arc<()>,
     overwrite: Vec<u8>,
@@ -260,18 +283,41 @@ impl Cache {
         })
     }
 
+    pub(crate) fn verify_anchor(&mut self, rows: usize) -> Result<VerifyAnchor> {
+        let singleton = rows == 1
+            && self.progress.decoder == self.position()
+            && self.progress.draft == self.position()
+            && self.identity.has_draft();
+        Ok(VerifyAnchor {
+            saved: self.save(singleton)?,
+            singleton,
+        })
+    }
+
     pub fn snapshot(&mut self) -> Result<Snapshot> {
+        self.save(false)
+    }
+
+    fn save(&mut self, singleton: bool) -> Result<Snapshot> {
         ensure!(!self.poisoned, "cannot snapshot a poisoned V4.1 cache");
         let position = self.position();
         let mut total = 0usize;
-        self.plan().sections(position, false, |_, size| {
+        let range = |kind: storage::Section, len| {
+            if singleton {
+                kind.singleton(position, len)
+            } else {
+                0..len
+            }
+        };
+        self.plan().sections(position, false, |kind, size| {
+            let size = range(kind, size).len();
             total = total.checked_add(size).context("snapshot overflow")?;
             Ok(())
         })?;
         let mut overwrite = Vec::new();
         overwrite.try_reserve_exact(total)?;
-        self.storage.sections(position, false, |_, data| {
-            overwrite.extend_from_slice(data);
+        self.storage.sections(position, false, |kind, data| {
+            overwrite.extend_from_slice(&data[range(kind, data.len())]);
             Ok(())
         })?;
         let key = Arc::new(());
@@ -383,11 +429,27 @@ impl Cache {
     }
 
     pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
+        self.rewind(anchor, false)
+    }
+
+    fn rewind(&mut self, anchor: &Snapshot, singleton: bool) -> Result<()> {
+        if singleton {
+            ensure!(
+                self.position() == anchor.position + 1 && self.progress.draft == anchor.position,
+                "invalid singleton rollback"
+            );
+        }
         let index = self.anchor_index(anchor)?;
         self.poisoned = true;
         let mut bytes = anchor.overwrite.as_slice();
         self.storage
-            .sections_mut(anchor.position, false, |_, dst| {
+            .sections_mut(anchor.position, false, |kind, dst| {
+                let dst = if singleton {
+                    let range = kind.singleton(anchor.position, dst.len());
+                    &mut dst[range]
+                } else {
+                    dst
+                };
                 let (src, tail) = bytes.split_at(dst.len());
                 dst.copy_from_slice(src);
                 bytes = tail;
