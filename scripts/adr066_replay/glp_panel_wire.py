@@ -1,5 +1,6 @@
-"""F2 wire evidence. Capture with the existing hf2q clients; score only on replay."""
+"""ADR-066 wire evidence. Capture with the existing hf2q clients; score only on replay."""
 from hashlib import sha256
+import re
 
 from adr066_reference_task_fixture import safe_bytes
 from adr066_reference_task_proxy import _headers, _length
@@ -89,6 +90,10 @@ def _calls(fragments):
 
 
 def decode(raw, body):
+    return _decode(raw, body)[0]
+
+
+def _decode(raw, body):
     stream = body['stream']
     identity = finish = None
     content, fragments = [], []
@@ -138,14 +143,42 @@ def decode(raw, body):
             and type(details['reasoning_tokens']) is int and details['reasoning_tokens'] == 0,
             'invalid token counts or thinking enabled')
     return dict(response_id=identity[0], fingerprint=identity[2], prompt_tokens=p, cached_tokens=cached,
-                completion_tokens=n, finish=finish, content=''.join(content), calls=_calls(fragments))
+                completion_tokens=n, finish=finish, content=''.join(content), calls=_calls(fragments)), usage
+
+
+def _read(directory):
+    require(not directory.is_symlink() and {f.name for f in directory.iterdir()} == set(FILES),
+            'unexpected wire inventory')
+    files = {name: safe_bytes(directory, name, MAX_BYTES) for name in FILES}
+    return files, {name: sha256(data).hexdigest() for name, data in files.items()}
 
 
 def replay(directory, port, body, hashes):
-    require(not directory.is_symlink() and {f.name for f in directory.iterdir()} == set(FILES)
-            and set(hashes) == set(FILES), 'unexpected wire inventory')
-    files = {name: safe_bytes(directory, name, MAX_BYTES) for name in FILES}
-    require(all(sha256(data).hexdigest() == hashes[name] for name, data in files.items()), 'changed wire evidence')
+    files, actual = _read(directory)
+    require(actual == hashes, 'changed wire evidence')
+    reply, _, record = _transaction(files, port, body, actual)
+    return reply, record['started_ns'], record['finished_ns']
+
+
+def read_unary_text(directory, body, port=None):
+    """Replay G6 text with the same request, framing, usage and clock checks as F2."""
+    require(body['stream'] is False, 'expected unary request')
+    files, hashes = _read(directory)
+    if port is None:
+        match = re.search(rb'\r\nHost: 127\.0\.0\.1:([0-9]{4,5})\r\n', files['request.http'])
+        require(match and 1024 <= int(match[1]) <= 65535, 'invalid loopback port')
+        port = int(match[1])
+    parsed, usage, record = _transaction(files, port, body, hashes)
+    require(not parsed['calls'] and parsed['finish'] == 'stop', 'expected completed text')
+    # _decode rejects reasoning and validates the response model against the request.
+    reply = dict(response_id=parsed['response_id'], model=body['model'], usage=usage, wire='unary',
+                 content=parsed['content'], finish_reason=parsed['finish'], calls=parsed['calls'],
+                 reasoning='', tool_fragments=[])
+    record.update(request_sha256=hashes['request.http'], response_sha256=hashes['response.http'])
+    return body, reply, record
+
+
+def _transaction(files, port, body, hashes):
     payload = encode(body)
     request = (f'POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n'
                f'Content-Length: {len(payload)}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n').encode()
@@ -166,4 +199,5 @@ def replay(directory, port, body, hashes):
         total += size
         previous = ns
     require(total == len(files['response.http']), 'unaccounted response bytes')
-    return decode(files['response.http'], body), start, end
+    reply, usage = _decode(files['response.http'], body)
+    return reply, usage, record

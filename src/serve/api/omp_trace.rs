@@ -12,6 +12,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 
 static OUTPUT: LazyLock<Result<Option<Mutex<File>>>> = LazyLock::new(open);
+// E6 deliberately replays unary requests outside its stream ledger.
+static UNARY: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE_UNARY").as_deref() == Some("1".as_ref()));
 
 fn open() -> Result<Option<Mutex<File>>> {
     let Some(path) = std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE") else {
@@ -51,7 +54,7 @@ pub(crate) struct Witness {
     output: &'static Mutex<File>,
     response_id: String,
     fingerprint: String,
-    events: mpsc::Sender<GenerationEvent>,
+    events: Option<mpsc::Sender<GenerationEvent>>,
     restore: Mutex<Restore>,
 }
 
@@ -72,13 +75,12 @@ pub(super) fn start(
     params: &SamplingParams,
     effort: impl std::fmt::Debug,
     id: &str,
-    events: &mpsc::Sender<GenerationEvent>,
+    events: Option<&mpsc::Sender<GenerationEvent>>,
 ) -> Result<Option<Arc<Witness>>> {
-    if !matches!(
-        engine.arch(),
-        LoadedArch::Deepseek4 | LoadedArch::Deepseek41
-    ) {
-        return Ok(None);
+    match engine.arch() {
+        LoadedArch::Deepseek4 | LoadedArch::Deepseek41 if events.is_some() => {}
+        LoadedArch::Deepseek41 if *UNARY => {}
+        _ => return Ok(None),
     }
     let Some(output) = OUTPUT
         .as_ref()
@@ -108,7 +110,7 @@ pub(super) fn start(
         output,
         response_id: id.to_owned(),
         fingerprint: hex::encode(Sha256::digest(identity)),
-        events: events.clone(),
+        events: events.cloned(),
         restore: Mutex::default(),
     })))
 }
@@ -188,7 +190,9 @@ impl Witness {
 
 impl Drop for Witness {
     fn drop(&mut self) {
-        if self.events.is_closed() && !self.restore.get_mut().expect("E6 restore lock").complete {
+        if self.events.as_ref().is_some_and(mpsc::Sender::is_closed)
+            && !self.restore.get_mut().expect("E6 restore lock").complete
+        {
             if let Err(error) =
                 self.emit(serde_json::json!({"event":"cancelled", "response_id":self.response_id}))
             {

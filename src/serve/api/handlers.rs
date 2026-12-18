@@ -638,6 +638,17 @@ async fn chat_completions_with_prepared(
         frontend_timing,
     } = prepared;
     let engine: &Engine = &loaded_engine.engine;
+    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let mut params = params;
+    params.omp_trace = match super::omp_trace::start(
+        engine, &params, &req.reasoning_effort, &request_id, None,
+    ) {
+        Ok(trace) => trace,
+        Err(error) => {
+            tracing::error!(%error, "private unary witness unavailable");
+            return ApiError::generation_error("E6 witness unavailable".to_owned()).into_response();
+        }
+    };
     // Wave-2.5 A4: save policy before params is moved into the engine call.
     let tool_call_policy = params.tool_call_policy;
     let tool_argument_wire_kinds = params.tool_argument_wire_kinds.clone();
@@ -744,7 +755,6 @@ async fn chat_completions_with_prepared(
         .record_chat_completion_success(result.prompt_tokens, result.completion_tokens);
 
     // --- Wrap in OpenAI response envelope ---
-    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = chrono_seconds();
     let system_fingerprint = state.config.system_fingerprint.clone();
 
@@ -3026,7 +3036,7 @@ async fn chat_completions_stream(
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let mut params = prepared.params;
     params.omp_trace = match super::omp_trace::start(
-        &engine, &params, &req.reasoning_effort, &request_id, &events_tx,
+        &engine, &params, &req.reasoning_effort, &request_id, Some(&events_tx),
     ) {
         Ok(trace) => trace,
         Err(error) => {

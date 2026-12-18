@@ -1,7 +1,12 @@
 """Tiny CPU-only construction and refusal cases, not served retrieval evidence."""
 import gzip
 import json
+from pathlib import Path
+import tempfile
 import unittest
+
+from adr066_reference_wire import encode
+from adr066_replay.glp_panel_wire import read_unary_text
 
 from adr066_replay.long_retrieval import (ATOM, CONTEXTS, FOLLOW_UP, OUTPUT, TOKENIZER, atoms,
                                           plan, prompt, replay_group, verify, vocabulary)
@@ -63,6 +68,40 @@ class RetrievalEdges(unittest.TestCase):
 
     def check(self):
         return verify(self.reply, self.ids, self.witness, self.prefill, self.answer, self.vocab)
+
+    def test_unary_replays_the_same_prompt_and_rejects_stream_or_ledger_drift(self):
+        args = ('small', 'test', None, self.vocab, self.controls, None)
+        body, *expected = plan(*args, unary=True)
+        stream, *control = plan(*args)
+        self.assertEqual(expected, control)
+        self.assertNotIn('stream_options', body)
+        self.assertEqual(stream, dict(body, stream=True, stream_options={'include_usage': True}))
+        payload = encode(body)
+        request = (b'POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8123\r\nContent-Type: application/json\r\n'
+                   b'Content-Length: %d\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n' % len(payload)) + payload
+        choice = dict(index=0, finish_reason='stop', message=dict(role='assistant', content=self.answer))
+        data = encode(dict(id='r', model='test', object='chat.completion', created=1, choices=[choice],
+                           usage=self.reply['usage']))
+        response = (b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n' % len(data)) + data
+        record = dict(route='/v1/chat/completions', complete=True, http_status=200, started_ns=1,
+                      send_finished_ns=2, finished_ns=4, reads=[[len(response), 3]])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'request.http').write_bytes(request)
+            (root / 'response.http').write_bytes(response)
+            (root / 'transport.json').write_bytes(encode(record))
+            _, reply, _ = read_unary_text(root, body)
+            self.assertEqual(verify(reply, self.ids, self.witness, self.prefill, self.answer,
+                                    self.vocab)['committed_tokens'], len(self.witness['committed_token_ids']))
+            for changed in [stream, dict(body, seed=1), dict(body, max_tokens=1)]:
+                with self.assertRaises(ValueError):
+                    read_unary_text(root, changed)
+            with self.assertRaisesRegex(ValueError, 'settings drift'):
+                read_unary_text(root, body, 8124)
+            record['reads'][0][0] -= 1
+            (root / 'transport.json').write_bytes(encode(record))
+            with self.assertRaisesRegex(ValueError, 'unaccounted response'):
+                read_unary_text(root, body)
 
     def test_only_visible_exact_output_counts(self):
         self.assertEqual(self.check()['cached_tokens'], 0)
