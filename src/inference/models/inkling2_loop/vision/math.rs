@@ -44,8 +44,18 @@ pub(super) fn bf(x: f32) -> f32 {
 }
 
 pub(super) fn gelu(x: &mut MlxBuffer) -> Result<()> {
-    for v in x.as_mut_slice::<f32>()? {
-        *v = gelu_erf_bf16(bf16::from_f32(*v)).to_f32();
+    use rayon::prelude::*;
+    const GRAIN: usize = 16 * 1024;
+    let values = x.as_mut_slice::<f32>()?;
+    let activate = |block: &mut [f32]| {
+        for v in block {
+            *v = gelu_erf_bf16(bf16::from_f32(*v)).to_f32();
+        }
+    };
+    if values.len() <= GRAIN {
+        activate(values);
+    } else {
+        values.par_chunks_mut(GRAIN).for_each(activate);
     }
     Ok(())
 }
