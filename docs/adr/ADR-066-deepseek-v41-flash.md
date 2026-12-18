@@ -1068,6 +1068,17 @@ Acceptance:
 - Long-context retrieval tests at 512K and 1M pass.
 - Cold 1M time to first semantic token, cached-suffix time to first token and decode rate meet the B6 bounds.
 
+`scripts/adr066_replay/long_retrieval.py` defaults to streaming. For a
+separate block-verification control, set `HF2Q_DEEPSEEK_OMP_TRACE_UNARY=1`
+alongside the private `HF2Q_DEEPSEEK_OMP_TRACE` path on the Flash-1214
+server and use `--unary` on both capture and replay. This records prompt
+and committed token IDs for unary chat too; keep the file private and
+leave the flag unset for E6's stream-only ledger. Compare answers,
+committed IDs and restored prefixes with the
+plain arm. Neither a loaded draft nor a passing retrieval test establishes
+speculative execution: check nonzero proposals and multi-row verification
+in the corresponding server trace. Neither transport qualifies B6 speed.
+
 Four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
 execution, 2,048 aggregate prefill rows, context 524,288–1,048,576,

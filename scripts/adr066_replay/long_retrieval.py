@@ -11,6 +11,9 @@ and launch settings separately. Keep wire bytes and token ledgers private.
 Default: four simultaneous distinct prompts and four follow-ups in a different
 answer order. --clients 1 is a separate single cold control. small and 64K are
 short diagnostics only. The size includes the answer reserve.
+For non-streamed block verification, also set HF2Q_DEEPSEEK_OMP_TRACE_UNARY=1
+on the server and use --unary on both capture and replay. Check server
+proposal counts separately. Leave unary tracing off for the E6 stream ledger.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -25,9 +28,10 @@ import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adr066_reference_task_validate import loads
-from adr066_reference_wire import digest, encode, usage_counts
+from adr066_reference_wire import digest, encode, exchange, usage_counts
+from adr066_replay.glp_panel_wire import read_unary_text
 from deepseek_omp_cache import Trace, direct_stream, record_witness, token_hash
-from deepseek_omp_wire import read_stream
+from deepseek_omp_wire import MAX_BYTES, ROUTE, read_stream
 from verify_adr066_reference_lock import require
 
 CONTEXTS = {'small': 4096, '64K': 65536, '512K': 524288, '1M': 1048576}
@@ -105,7 +109,7 @@ def prompt(size, vocab, controls, lane=None):
     return text, ids, needles, answer
 
 
-def plan(size, model, lane, vocab, controls, previous):
+def plan(size, model, lane, vocab, controls, previous, *, unary=False):
     text, ids, needles, answer = prompt(size, vocab, controls, lane)
     messages = [{'role': 'user', 'content': text}]
     if previous is not None:
@@ -119,9 +123,10 @@ def plan(size, model, lane, vocab, controls, previous):
         answer = ' '.join(reversed(answer.split()))
     budget = CONTEXTS[size] - len(ids)
     require(len(atoms(answer, vocab)) < budget <= OUTPUT, 'invalid answer reserve')
-    body = {'model': model, 'messages': messages, 'stream': True, 'stream_options': {'include_usage': True},
-            'temperature': 0, 'seed': 0, 'hf2q_enable_thinking': False, 'hf2q_overflow_policy': 'reject',
-            'max_tokens': budget}
+    body = {'model': model, 'messages': messages, 'stream': not unary}
+    if not unary:
+        body['stream_options'] = {'include_usage': True}
+    body.update(temperature=0, seed=0, hf2q_enable_thinking=False, hf2q_overflow_policy='reject', max_tokens=budget)
     require(len(encode(body)) <= 8 * 1024 * 1024, 'exceeds hf2q request body limit')
     return body, ids, needles, answer
 
@@ -170,7 +175,7 @@ def group(args, root, vocab, controls, previous, trace, lines):
     warm = bool(previous)
     lanes = range(args.clients)
     cases = [plan(args.size, args.model, i if args.clients == 4 else None, vocab, controls,
-                  previous[i] if warm else None) for i in lanes]
+                  previous[i] if warm else None, unary=args.unary) for i in lanes]
     require(len({code for _, _, _, text in cases for code in text.split()}) == 3 * args.clients,
             'codes not unique across lanes')
     paths = [root / (f'wire-{int(warm)}-{i}' if args.clients == 4 else 'wire') for i in lanes]
@@ -178,12 +183,16 @@ def group(args, root, vocab, controls, previous, trace, lines):
         barrier = threading.Barrier(args.clients)
 
         def send(i):
-            barrier.wait(timeout=30)
-            direct_stream(args.port, cases[i][0], paths[i], timeout=args.timeout)
+            if args.unary:
+                exchange(args.port, ROUTE, cases[i][0], paths[i], args.timeout, MAX_BYTES, barrier=barrier)
+            else:
+                barrier.wait(timeout=30)
+                direct_stream(args.port, cases[i][0], paths[i], timeout=args.timeout)
 
         with ThreadPoolExecutor(max_workers=args.clients) as workers:
             list(workers.map(send, lanes))
-    captures = [read_stream(path) for path in paths]
+    captures = [read_unary_text(paths[i], cases[i][0], args.port) if args.unary else read_stream(paths[i])
+                for i in lanes]
     ids = {reply['response_id'] for _, reply, _ in captures}
     require(len(ids) == args.clients and ids.isdisjoint(v['response']['response_id'] for v in previous),
             'duplicate response ID')
@@ -210,6 +219,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--size', choices=CONTEXTS, required=True)
     parser.add_argument('--clients', choices=(1, 4), type=int, default=4)
+    parser.add_argument('--unary', action='store_true', help='capture or replay non-streamed text')
     parser.add_argument('--model', required=True)
     parser.add_argument('--port', type=int)
     parser.add_argument('--trace', type=Path)
