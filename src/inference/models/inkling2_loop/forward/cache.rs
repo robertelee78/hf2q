@@ -27,6 +27,15 @@ fn extend_image(prefix: [u8; 32], digest: [u8; 32]) -> [u8; 32] {
         .into()
 }
 
+impl InputKey {
+    fn append(self, prefix: [u8; 32]) -> [u8; 32] {
+        match self {
+            Self::Text(id) => extend(prefix, id),
+            Self::Image(hash) => extend_image(prefix, hash),
+        }
+    }
+}
+
 pub(super) struct Pool {
     available: Cell<usize>,
     lease: Option<admission::Lease>,
@@ -192,10 +201,7 @@ impl State {
 
     pub(super) fn publish(&mut self, slots: &mut [Slot], position: &mut usize, input: InputKey) {
         self.previous = Some(self.prefix);
-        self.prefix = match input {
-            InputKey::Text(token) => extend(self.prefix, token),
-            InputKey::Image(digest) => extend_image(self.prefix, digest),
-        };
+        self.prefix = input.append(self.prefix);
         std::mem::swap(&mut self.staging, &mut self.undo);
         *position += 1;
         for slot in slots {

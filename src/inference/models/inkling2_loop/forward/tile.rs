@@ -1,4 +1,4 @@
-//! Layer-major text prompt quanta. All rows of one visit share a causal
+//! Layer-major prompt quanta. All rows of one visit share a causal
 //! attention dispatch, but retain their own depth stack and loop messages.
 //! The scheduler can yield or cancel after either half of every visit.
 use super::*;
@@ -64,6 +64,46 @@ impl Target<'_> {
         {
             row.copy_from_slice(&self.embedding(id as usize)?);
         }
+        self.begin_tile(live, ids.iter().copied().map(InputKey::Text), emit)
+    }
+
+    // The projection replaces embedding lookup only. Keep the causal grid,
+    // journal and stage boundaries identical to text, and leave the head to END.
+    pub(crate) fn begin_image_prefill(&mut self, remaining: &[f32]) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let rows = remaining.len() / WIDTH;
+        ensure!(
+            rows > 0 && rows * WIDTH == remaining.len() && rows <= self.capacity - self.cursor,
+            "invalid Inkling projected span"
+        );
+        let n = self.tile_width(rows);
+        let values = &remaining[..n * WIDTH];
+        if n == 1 {
+            return self.begin_image_row(values, false);
+        }
+        self.state.check(&self.slots, self.cursor)?;
+        ensure!(
+            values
+                .iter()
+                .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0),
+            "expected projected Inkling BF16 rows"
+        );
+        let mut live = alloc(self.ops.device, DType::F32, &[n, WIDTH])?;
+        live.as_mut_slice::<f32>()?.copy_from_slice(values);
+        let keys = values
+            .chunks_exact(WIDTH)
+            .map(|row| InputKey::Image(Sha256::digest(bytemuck::cast_slice(row)).into()));
+        self.begin_tile(live, keys, false)
+    }
+
+    fn begin_tile(
+        &mut self,
+        live: MlxBuffer,
+        keys: impl ExactSizeIterator<Item = InputKey> + DoubleEndedIterator,
+        emit: bool,
+    ) -> Result<()> {
+        let d = self.ops.device;
+        let n = keys.len();
         let write = sequence::native::Writeback::new(d, live)?;
         let gates = depth::Gates::new(d, n)?;
 
@@ -72,7 +112,7 @@ impl Target<'_> {
             sequence::Row::tile(d, n, true)?,
         ];
         let scratch = moe::Scratch::allocate(d, n)?;
-        let span = cache::span::Span::begin(self, ids)?;
+        let span = cache::span::Span::begin(self, keys)?;
         self.tile = Some(Box::new(Tile {
             span,
             write,
