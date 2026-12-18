@@ -252,6 +252,11 @@ pub struct PrefixSession {
 }
 
 impl PrefixSession {
+    /// E5 identity of the retained shards, not a second lookup by path.
+    pub(crate) fn text_digest(&mut self) -> [u8; 32] {
+        self.model.cache().identity.model_sha256
+    }
+
     pub(crate) fn reserve_slots(&mut self, count: usize) -> Result<()> {
         self.model.provision_slots(count)
     }

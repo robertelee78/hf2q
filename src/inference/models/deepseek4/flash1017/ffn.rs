@@ -172,6 +172,7 @@ impl Encode<'_, '_> {
             &queued.prefix,
             true,
             expansion,
+            None,
         )
     }
 
@@ -255,6 +256,7 @@ impl Encode<'_, '_> {
         x: &MlxBuffer,
         text_mask: Option<&MlxBuffer>,
         expansion: &mut Option<hc::Expansion<'_>>,
+        hook: Option<steering::Hook<'_>>,
     ) -> Result<MlxBuffer> {
         let prefix = format!("blk.{layer}");
         let moe = Moe {
@@ -305,12 +307,16 @@ impl Encode<'_, '_> {
             && matches!(self.weights, GraphWeights::Target(_));
         let mut operand = linear::ProjectionInput::new(input);
         if lossless_target && self.rows <= 6 && self.floor.is_none() && text_mask.is_none() {
-            return self.served_experts(&mut operand, &routes, &prefix, true, expansion);
+            return self.served_experts(&mut operand, &routes, &prefix, true, expansion, None);
         }
         let routed = if lossless_target
             || (moe.served && matches!(self.shape, DeepSeek41Shape::Dspark) && self.rows <= 16)
         {
-            self.served_experts(&mut operand, &routes, &prefix, false, &mut None)?
+            let tap = match hook {
+                Some(steering::Hook::Imatrix(tap)) => Some((layer, tap)),
+                _ => None,
+            };
+            self.served_experts(&mut operand, &routes, &prefix, false, &mut None, tap)?
         } else {
             let gate = self.routed_linear(
                 input,

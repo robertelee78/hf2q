@@ -33,6 +33,7 @@ impl<'a> Encode<'a, '_> {
         prefix: &str,
         decode: bool,
         expansion: &mut Option<hc::Expansion<'_>>,
+        tap: Option<(usize, &imatrix::Tap)>,
     ) -> Result<MlxBuffer> {
         let hidden = self.shape.hidden_dim();
         let inter = self.shape.intermediate_dim();
@@ -132,7 +133,7 @@ impl<'a> Encode<'a, '_> {
         // selected experts; down consumes the weighted result in place.
         let compact = served_expert_input_dtype(self.rows) == DType::BF16;
         let input = operand.view(self, compact)?;
-        self.routed_products(input, routes, [gate, up, down])
+        self.routed_products(input, routes, [gate, up, down], tap)
     }
 
     pub(super) fn routed_products(
@@ -140,6 +141,7 @@ impl<'a> Encode<'a, '_> {
         input: &MlxBuffer,
         routes: &Routes,
         [gate, up, down]: [&MlxBuffer; 3],
+        tap: Option<(usize, &imatrix::Tap)>,
     ) -> Result<MlxBuffer> {
         let hidden = self.shape.hidden_dim();
         let inter = self.shape.intermediate_dim();
@@ -181,6 +183,9 @@ impl<'a> Encode<'a, '_> {
             &routed,
             self.shape,
         )?;
+        if let Some((layer, tap)) = tap {
+            tap.snapshot(self, layer, input, &routes.safe_ids, &activated)?;
+        }
         Ok(routed)
     }
 }

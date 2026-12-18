@@ -10,8 +10,9 @@ mod draft_heads;
 pub(crate) mod draft_tests;
 mod ffn;
 mod hc;
-mod image;
-mod index;
+ mod image;
+pub(crate) mod imatrix;
+ mod index;
 mod joint;
 #[cfg(test)]
 mod joint_tests;
@@ -1161,7 +1162,7 @@ impl<'a> Encode<'a, '_> {
         });
         let y = match queued {
             Some(ready) => self.finish_shared_first(&x, ready, &mut expansion),
-            None => self.ffn(layer, &x, text_mask, &mut expansion),
+            None => self.ffn(layer, &x, text_mask, &mut expansion, glp),
         }
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
