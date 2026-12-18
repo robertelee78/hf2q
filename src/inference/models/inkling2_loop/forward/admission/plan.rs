@@ -324,7 +324,7 @@ impl Plan {
                 p(state::ordered::Depth::TABLE_BYTES as u64)?,
                 p(state::ordered::gate::Controller::GATE_TABLE_BYTES as u64)?,
             ])?,
-            // Packed attention keeps three stream uploads through the writer.
+            // Packed attention retains a depth workspace across waves.
             // Its extra gated and output planes (3072 and W floats per lane)
             // fit in the two padded logits planes used only during the head.
             // A previous returned row can coexist with either wave.
@@ -358,6 +358,17 @@ impl Plan {
                     // Initial live row, four saved blocks and two previous-pass rows.
                     times(7, p(4 * W)?)?,
                     lane.prompt_scratch,
+                    // Joint depth producer: seven source planes, two mixes
+                    // (values and stats each), three independent gate paths.
+                    times(7, p(4 * W)?)?,
+                    p(4 * 3 * W)?,
+                    p(4 * 3 * 2 * 5)?,
+                    p(4 * 4 * W)?,
+                    p(4 * 4 * 2 * 2)?,
+                    times(
+                        3,
+                        sum(&[p(4 * 2 * W)?, p(4 * 64)?, times(2, p(4 * W)?)?, p(2 * W)?])?,
+                    )?,
                     times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),
                     times(3, p(4 * PADDED)?)?,
                 ])?,

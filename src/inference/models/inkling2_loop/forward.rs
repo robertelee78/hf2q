@@ -55,8 +55,8 @@ struct Bank<'a> {
     // Shared immutable exponential and tanh maps; absent only for the reduced B2 fixture.
     depth: Option<state::ordered::gate::Controller>,
     draft: Option<draft::Model>,
-    // At most one in-flight expert batch on this worker, independent of lane order.
-    joint: RefCell<moe::Scratch>,
+    // At most one in-flight joint batch on this worker, independent of lane order.
+    joint: RefCell<joint::Scratch>,
     // Field drop order: settle after all weights and all lane buffers.
     _queue: admission::Queue<'a>,
 }

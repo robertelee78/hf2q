@@ -5,9 +5,7 @@ use super::*;
 pub(in super::super) struct Branch<'a, 'd> {
     pub(in super::super) ops: &'a mut Ops<'d>,
     pub(in super::super) slot: &'a mut Slot,
-    pub(in super::super) inputs: Vec<Vec<f32>>,
     pub(in super::super) live: &'a [f32],
-    pub(in super::super) messages: Option<Vec<Vec<f32>>>,
 }
 
 type Field = fn(&mut Row) -> &mut MlxBuffer;
@@ -48,33 +46,20 @@ impl Plane {
 pub(in super::super) fn attend(
     w: &Weights,
     branches: &mut [Branch<'_, '_>],
+    paths: &[depth::Gate],
+    mut e: mlx_native::CommandEncoder,
 ) -> Result<Vec<Attention>> {
     let batches = branches
         .iter()
-        .map(|b| b.slot.validate(w, &b.inputs, b.live))
+        .map(|b| b.slot.visit_batch(w, b.live))
         .collect::<Result<Vec<_>>>()?;
     let d = branches[0].ops.device;
     let n = branches.len();
-    let pack = |i: usize| -> Result<_> {
-        let mut plane = alloc(d, DType::F32, &[n, WIDTH])?;
-        for (dst, b) in plane
-            .as_logical_mut_slice::<f32>()?
-            .chunks_exact_mut(WIDTH)
-            .zip(branches.iter())
-        {
-            dst.copy_from_slice(&b.inputs[i]);
-        }
-        Ok(plane)
+    let (q, k, v) = match paths {
+        [q] => (&q.result, &q.result, &q.result),
+        [q, k, v] => (&q.result, &k.result, &v.result),
+        _ => anyhow::bail!("unexpected joint gate count"),
     };
-    let q = pack(0)?;
-    let kv = if branches[0].inputs.len() == 3 {
-        Some([pack(1)?, pack(2)?])
-    } else {
-        None
-    };
-    let (k, v) = kv.as_ref().map_or((&q, &q), |[k, v]| (k, v));
-
-    let mut e = d.command_encoder()?;
     let registry = branches[0].ops.registry;
     let mut registry = registry.borrow_mut();
     let global = branches[0].slot.owner.global;
@@ -88,8 +73,8 @@ pub(in super::super) fn attend(
             planes.push(Plane::new(&out, template, history, field)?);
             Ok(())
         };
-    project("attn_q.weight", &q, false, |r| &mut r.q)?;
-    project("attn_rel.weight", &q, false, |r| &mut r.rel)?;
+    project("attn_q.weight", q, false, |r| &mut r.q)?;
+    project("attn_rel.weight", q, false, |r| &mut r.rel)?;
     project("attn_k.weight", k, true, |r| &mut r.raw[0])?;
     project("attn_v.weight", v, true, |r| &mut r.raw[1])?;
     if global {
@@ -100,8 +85,8 @@ pub(in super::super) fn attend(
             &mut r.dynamic.as_mut().unwrap()[1]
         })?;
     }
-    project("attn_sink.weight", &q, false, |r| &mut r.sink)?;
-    project("attn_gate.weight", &q, false, |r| &mut r.gate)?;
+    project("attn_sink.weight", q, false, |r| &mut r.sink)?;
+    project("attn_gate.weight", q, false, |r| &mut r.gate)?;
 
     drop(registry);
     let weight = w.get("attn_output.weight")?;
@@ -137,6 +122,9 @@ pub(in super::super) fn attend(
             })
             .collect::<Result<Vec<_>>>()?;
         e.commit_and_wait()?;
+        for path in paths {
+            path.check()?;
+        }
 
         for b in branches.iter_mut() {
             b.slot
@@ -169,7 +157,7 @@ pub(in super::super) fn attend(
             b.slot.residual(w, batch, &residual, &mut trace)?;
             Ok(Attention {
                 residual,
-                messages: b.messages.take(),
+                messages: None,
             })
         })
         .collect()

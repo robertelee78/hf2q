@@ -377,6 +377,16 @@ impl Gates {
         })
     }
 
+    // A joint wave may yield to a different cohort or a serial continuation.
+    // Detach this row's messages before the shared scratch can be reused.
+    pub(super) fn lane_messages(&self, row: usize) -> Result<Vec<Vec<f32>>> {
+        let values = self.messages.values.as_logical_slice::<f32>()?;
+        Ok(values[..self.messages.used * WIDTH]
+            .chunks_exact(self.messages.rows * WIDTH)
+            .map(|plane| plane[row * WIDTH..(row + 1) * WIDTH].to_vec())
+            .collect())
+    }
+
     // Message four is consumed by FFN, potentially after a scheduler yield.
     // Do not reuse its plane when overwriting the attention depth mix.
     #[allow(clippy::too_many_arguments)]
