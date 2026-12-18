@@ -228,6 +228,7 @@ fn converted_cohort() -> Result<()> {
         ("solo", &[3]),
         ("group", &[2, 0, 3, 1]),
         ("reuse", &[2]),
+        ("stagger", &[0, 1, 2, 3]),
     ] {
         let mut consumers = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -287,7 +288,15 @@ fn converted_cohort() -> Result<()> {
             };
             // Force a one-credit split after the first head, then disconnect
             // before its FFN. Count service, not scheduler iterations.
-            let budget = if name == "group" && served == 97 * 4 {
+            let budget = if name == "stagger" && served == 0 {
+                // Two non-adjacent clients arrive a visit ahead. Give both
+                // pairs a tight round before any spare credits are available.
+                handles.retain(|h| h.slot_id.0 % 2 == 0);
+                assert_eq!(handles.len(), 2);
+                4
+            } else if name == "stagger" && served == 4 {
+                8
+            } else if name == "group" && served == 97 * 4 {
                 4
             } else {
                 STAGES
@@ -323,9 +332,18 @@ fn converted_cohort() -> Result<()> {
         assert_eq!(expected.len(), 2);
         let actual = if i == 2 { "reuse" } else { "group" };
         assert_eq!(pair(format!("{actual}-{i}")), expected);
+        assert_eq!(pair(format!("stagger-{i}")), expected);
     }
     assert_eq!(pair("group-2".into()).len(), 1);
-    let rows = records(log)?;
+    let mut rows = records(log)?;
+    let stagger = |r: &Value| r["id"].as_str().unwrap().starts_with("stagger-");
+    let first_head = rows
+        .iter()
+        .filter(|r| stagger(r) && r["phase"] == "decode")
+        .find(|r| r["after"] != r["before"])
+        .context("no staggered token committed")?;
+    assert_eq!(first_head["joint"][0]["head_rows"], 4);
+    rows.retain(|r| !stagger(r));
     let count = |name: &str, n: usize| {
         rows.iter()
             .filter(|r| {

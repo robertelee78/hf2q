@@ -16,6 +16,7 @@ impl Owner<'_, '_, '_, '_> {
         decoders.sort_unstable_by_key(|h| (h.slot_id.0 as usize + slots - *next) % slots);
         let cap = if decoders.len() == 1 { budget } else { 1 };
         let mut spent = 0;
+        let mut first_pair = None;
         while !decoders.is_empty() && Instant::now() < until {
             let first = decoders.remove(0);
             let mut group = [first; 4];
@@ -43,7 +44,21 @@ impl Owner<'_, '_, '_, '_> {
                 } else {
                     1
                 };
-                self.joint(&group[..n], until, cap)?
+                let mut used = self.joint(&group[..n], until, cap)?;
+                // Two pairs a visit apart otherwise stay apart even across
+                // token boundaries. Only after both got their regular turn,
+                // spend spare credit on one more visit of the trailing pair.
+                if n == 2 && used == 4 {
+                    let pair = [group[0], group[1]];
+                    if let Some(first) = first_pair {
+                        if spent + used + 4 <= budget && Instant::now() < until {
+                            used += self.rejoin([first, pair], until)?;
+                        }
+                    } else {
+                        first_pair = Some(pair);
+                    }
+                }
+                used
             };
             // Rotate past served peers, including non-adjacent ones, if the
             // last indivisible submission ran beyond its time slice.
@@ -54,6 +69,26 @@ impl Owner<'_, '_, '_, '_> {
                 });
         }
         Ok(spent)
+    }
+
+    fn rejoin(&mut self, pairs: [[SlotHandle; 2]; 2], until: Instant) -> Result<usize> {
+        // Full body visits cannot have emitted a token. Cancellation can
+        // nevertheless retire either member while the other pair runs.
+        if self.stopping.load(Relaxed) {
+            return Ok(0);
+        }
+        let stages = pairs.map(|pair| {
+            pair.map(|h| {
+                let (a, execution) = self.lanes[h.slot_id.0 as usize].active.as_mut()?;
+                (!a.job.delivery.cancelled()).then(|| joint::stage(execution.target()))
+            })
+        });
+        let [[Some(a), Some(_)], [Some(b), Some(_)]] = stages else {
+            return Ok(0);
+        };
+        // Equal stages would already have formed one four-wide group.
+        let trailing = if a < b { &pairs[0] } else { &pairs[1] };
+        self.joint(trailing, until, 2)
     }
 
     fn ready(&mut self, h: SlotHandle) -> Result<Option<usize>> {
