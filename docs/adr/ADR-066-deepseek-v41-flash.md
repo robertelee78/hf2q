@@ -1708,6 +1708,15 @@ Acceptance:
 - Conversion/resource receipts and the B5 peer-compatibility result bind the exact artifact and companion identities.
 - Q2c qualifies its quality; this artifact does not satisfy Q2a's full-quality milestone.
 
+The [1214 conversion receipt](../research/ADR-066-c9d-1214-results.json)
+records the owned split set and the pinned B5 CPU load of the target,
+projector and drafter. Against C9a, the 472 Q8_0 tensors have a combined
+relative L2 error of 0.54849% (norm of all errors divided by the reference
+norm). Routed experts, remaining text controls, projector and drafter tensor
+payloads matched byte for byte. This measures storage error, not inference
+quality. Reproduce with the receipt's `conversion.command` and `audit_command`
+using the official 1214 source, audited C9a descriptor and B5 source archive.
+
 Repository ownership: hf2q.
 
 Validation: Conversion closure.

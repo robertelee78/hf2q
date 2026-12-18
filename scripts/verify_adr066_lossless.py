@@ -22,6 +22,7 @@ import adr066_lossless_packed as packed
 
 INVENTORY = Path(__file__).resolve().parents[1] / 'docs/research/adr066-reference-inventory.json'
 PROFILE = 'deepseek41-mxfp4-lossless'
+REDUCED = 'deepseek41-mxfp4'
 MANIFEST = 'manifest.hf2q.json'
 MIB = 1 << 20
 TYPES = {0: ('F32', 1, 4), 1: ('F16', 1, 2), 30: ('BF16', 1, 2),
@@ -187,7 +188,7 @@ def aligned(size, alignment):
     return (size + alignment - 1) // alignment * alignment
 
 
-def gguf(f, scope, outputs):
+def gguf(f, scope, outputs, *, profile=PROFILE):
     h = Header(f)
     require(h.take(8) == b'GGUF\x03\0\0\0', 'expected GGUF v3')
     n, kv = h.number(), h.number()
@@ -202,7 +203,12 @@ def gguf(f, scope, outputs):
         name, rank = h.string(), h.number('I')
         require(1 <= rank <= 4, 'invalid tensor rank')
         dims = tuple(h.number() for _ in range(rank))
-        dtype, width, size = TYPES[h.number('I')]
+        tag = h.number('I')
+        if tag == 8 and profile == REDUCED and scope == 'text':
+            dtype, width, size = 'Q8_0', 32, 34
+        else:
+            require(tag in TYPES, f'unexpected GGUF type {tag}: {scope}/{name}')
+            dtype, width, size = TYPES[tag]
         require(all(dims) and dims[0] % width == 0, f'invalid dimensions: {name}')
         rows.append((h.number(), (scope, name), math.prod(dims) // width * size, dtype, dims[::-1]))
     base, end = aligned(f.tell(), alignment), 0
@@ -223,7 +229,16 @@ def text_identity(shards):
     return h.hexdigest()
 
 
-def publication(files, path):
+def check_reduced_receipt(conversion, manifest):
+    # The conversion receipt is v3; the split manifest and tensor evidence are v1.
+    require(conversion['schema_version'] == 3 and conversion['quant_selector'] == REDUCED
+            and conversion['output']['sha256'] == manifest['sha256']
+            and conversion['output']['size'] == manifest['bytes'],
+            'wrong reduced conversion receipt')
+
+
+def publication(files, path, *, profile=PROFILE):
+    require(profile in (PROFILE, REDUCED), 'unsupported publication profile')
     descriptor = files.member(path.parent, path.name)
     descriptor_hash = digest(descriptor)
     pub = document(descriptor, 65536)
@@ -246,7 +261,7 @@ def publication(files, path):
     verify_hash(manifest)
     doc = document(manifest[0])
     require(doc['schema_version'] == 1 and doc['kind'] == 'hf2q.split-gguf.manifest'
-            and doc['generation'] == gen and doc['profile'] == PROFILE, 'wrong generation/profile')
+            and doc['generation'] == gen and doc['profile'] == profile, 'wrong generation/profile')
     text = doc['text']
     shards = text['shards']
     target = text_identity(shards)
@@ -267,12 +282,17 @@ def publication(files, path):
     require(evidence.keys() == {'conversion.tensor-receipt.json', 'dspark.source-receipt.json',
                                 'dspark.gguf.tensor-conversion.json'}, 'tensor evidence inventory')
     if pub['conversion_receipt'] is not None:
-        verify_hash(member(pub['conversion_receipt'], MANIFEST + '.receipt.json'))
+        receipt = member(pub['conversion_receipt'], MANIFEST + '.receipt.json')
+        verify_hash(receipt)
+    if profile == REDUCED:
+        require(pub['conversion_receipt'] is not None, 'missing reduced conversion receipt')
+        conversion = document(receipt[0])
+        check_reduced_receipt(conversion, pub['manifest'])
     for job in evidence.values():
         verify_hash(job)
     stored = document(evidence['conversion.tensor-receipt.json'][0], 256 * MIB)
     require(stored['schema_version'] == 1 and stored['kind'] == 'hf2q.split-gguf.stored-evidence'
-            and stored['quant_selector'] == PROFILE and stored['shards'] == shards
+            and stored['quant_selector'] == profile and stored['shards'] == shards
             and len(stored['experts']) == 40 * 384 * 3 and len(stored['engram']) == 2,
             'text tensor receipt does not cover this publication')
     del stored
@@ -293,7 +313,7 @@ def publication(files, path):
     expected_counts = set()
     outputs = {}
     for i, (scope, (f, _, _)) in enumerate(payloads):
-        meta = gguf(f, scope, outputs)
+        meta = gguf(f, scope, outputs, profile=profile)
         if scope == 'text':
             require(meta['split.no'] == i and meta['split.count'] == len(shards), 'shard order')
             expected_counts.add(meta['split.tensors.count'])
@@ -303,8 +323,9 @@ def publication(files, path):
         require(meta['general.architecture'] == expected, f'wrong architecture: {scope}')
         require(meta['hf2q.pair_generation'] == gen, f'wrong pair generation: {scope}')
         if scope == 'text':
-            require(meta['hf2q.quantization.profile'] == PROFILE
-                    and meta['deepseek41.engram.encoding'] == 'mxfp8_e4m3_e8m0_32'
+            encoding = 'mxfp8_e4m3_e8m0_32' if profile == PROFILE else 'q8_0'
+            require(meta['hf2q.quantization.profile'] == profile
+                    and meta['deepseek41.engram.encoding'] == encoding
                     and meta['hf2q.mmproj_sha256'] == records['mmproj.gguf']['sha256'],
                     'wrong text profile, Engram encoding or projector binding')
         elif scope == 'projector':
@@ -314,11 +335,17 @@ def publication(files, path):
             require(meta['hf2q.quantization.profile'] == lineage['profile'] == 'dspark-bf16-mxfp4-lossless',
                     'wrong DSpark profile')
     require(expected_counts == {sum(scope == 'text' for scope, _ in outputs)}, 'split tensor count')
-    return outputs, dict(descriptor_sha256=descriptor_hash, generation=gen, profile=PROFILE,
-                         text_identity_sha256=target, members=list(records.values()),
-                         conversion_receipt_present=pub['conversion_receipt'] is not None,
-                         source_verification='offline B2 inventory: LFS SHA-256 and Git blob SHA-1',
-                         bytes=sum(r['bytes'] for r in records.values()) + path.stat().st_size)
+    result = dict(descriptor_sha256=descriptor_hash, generation=gen, profile=profile,
+                  text_identity_sha256=target, members=list(records.values()),
+                  conversion_receipt_present=pub['conversion_receipt'] is not None,
+                  bytes=sum(r['bytes'] for r in records.values()) + path.stat().st_size)
+    if profile == REDUCED:
+        require(conversion['source']['kind'] == 'local_directory', 'expected local reduced conversion')
+        result.update(snapshot_sha256=conversion['source']['snapshot_sha256'],
+                      converter=conversion['converter'])
+    else:
+        result['source_verification'] = 'offline B2 inventory: LFS SHA-256 and Git blob SHA-1'
+    return outputs, result
 
 
 def compare(source, outputs):

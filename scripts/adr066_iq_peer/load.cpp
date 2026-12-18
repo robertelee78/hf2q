@@ -1,4 +1,4 @@
-// ADR-066 C8b: developer-only CPU loader. Never create a decoding context,
+// ADR-066 C8b/C9d: developer-only CPU loader. Never create a decoding context,
 // warm the vision encoder, or evaluate a graph.
 #include <gguf.h>
 #include <llama.h>
@@ -30,7 +30,7 @@ static int64_t key(const gguf_context * ctx, const char * name, gguf_type type) 
     return i;
 }
 
-static json load_pair(const char * projector, std::vector<const char *> shards) {
+static json load_pair(const char * projector, std::vector<const char *> shards, const char * draft) {
     if (llama_supports_gpu_offload()) {
         throw std::runtime_error("expected a CPU-only build");
     }
@@ -50,7 +50,15 @@ static json load_pair(const char * projector, std::vector<const char *> shards) 
 
     auto params = llama_model_default_params();
     params.n_gpu_layers = 0;
-    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    params.load_mode = draft ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    if (draft) {
+        // The real C9d publication is close to the size of physical memory.
+        // Map clean pages, without locking or repacking a second weight copy.
+        if (!llama_supports_mmap()) {
+            throw std::runtime_error("C9d requires CPU mmap");
+        }
+        params.use_extra_bufts = false;
+    }
     params.lazy_mode = LLAMA_LAZY_MODE_OFF;
     params.vocab_only = false;
     params.no_alloc = false;
@@ -64,6 +72,9 @@ static json load_pair(const char * projector, std::vector<const char *> shards) 
     for (auto name : {"general.architecture", "hf2q.quantization.profile", "deepseek41.engram.encoding",
                       "hf2q.imatrix.sha256", "hf2q.imatrix.origin_url", "hf2q.imatrix.bindings",
                       "hf2q.pair_generation", "hf2q.mmproj_sha256"}) {
+        if (draft && std::string(name).find("hf2q.imatrix.") == 0) {
+            continue; // C9d passes through the original MXFP4 experts.
+        }
         const auto n = llama_model_meta_val_str(model.get(), name, nullptr, 0);
         if (n <= 0) {
             throw std::runtime_error(std::string("missing loaded metadata: ") + name);
@@ -82,7 +93,7 @@ static json load_pair(const char * projector, std::vector<const char *> shards) 
     if (!ctx || !mtmd_support_vision(ctx.get())) {
         throw std::runtime_error("peer paired vision projector load failed");
     }
-    return {
+    json result = {
         {"peer_version", llama_version()},
         {"layers", llama_model_n_layer(model.get())},
         {"embedding_length", llama_model_n_embd_inp(model.get())},
@@ -93,16 +104,33 @@ static json load_pair(const char * projector, std::vector<const char *> shards) 
         {"projector_generation", gguf_get_val_str(clip.get(), key(clip.get(), "hf2q.pair_generation", GGUF_TYPE_STRING))},
         {"projector_tensors", gguf_get_n_tensors(clip.get())},
     };
+    if (draft) {
+        auto meta = header(draft);
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> drafter(
+            llama_model_load_from_file(draft, params), llama_model_free);
+        if (!drafter || !llama_model_size(drafter.get())) {
+            throw std::runtime_error("peer DSpark weight load failed");
+        }
+        result["drafter"] = {
+            {"generation", gguf_get_val_str(meta.get(), key(meta.get(), "hf2q.pair_generation", GGUF_TYPE_STRING))},
+            {"layers", llama_model_n_layer(drafter.get())},
+            {"model_bytes", llama_model_size(drafter.get())},
+            {"tensors", gguf_get_n_tensors(meta.get())},
+        };
+    }
+    return result;
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 4) {
-        std::cerr << "usage: iq-peer-load MMPROJ SHARD1 SHARD2 ...\n";
+    const bool reduced = argc > 1 && std::string(argv[1]) == "--reduced";
+    const int first = reduced ? 3 : 1;
+    if (argc < first + 3) {
+        std::cerr << "usage: iq-peer-load [--reduced DSPARK] MMPROJ SHARD1 SHARD2 ...\n";
         return 2;
     }
     llama_backend_init();
     try {
-        auto result = load_pair(argv[1], {argv + 2, argv + argc});
+        auto result = load_pair(argv[first], {argv + first + 1, argv + argc}, reduced ? argv[2] : nullptr);
         std::cout << result.dump() << '\n';
     } catch (const std::exception & e) {
         std::cerr << e.what() << '\n';
