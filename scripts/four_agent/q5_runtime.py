@@ -117,8 +117,8 @@ class Ownership(dict):
         self.term_sent, self.kill_sent = set(), set()
         self.closed = False
 
-    def observe(self):
-        rows, live = self.tree.observe()
+    def observe(self, *, sample_deadline_ns=None):
+        rows, live = self.tree.observe(sample_deadline_ns=sample_deadline_ns)
         # Match the proven single-root primitive's conservative root-group
         # collision refusal for EVERY registered root. A PGID can deny safety,
         # but can never confer ownership or permission to signal a PID.
@@ -223,7 +223,8 @@ def _server_members(owner, live, pgid):
 
 
 
-def _footprint_stats(members, pgid, footprint, *, owner, footprint_source='footprint'):
+def _footprint_stats(members, pgid, footprint, *, owner, footprint_source='footprint',
+                     sample_deadline_ns=None):
     """Commit only a fully measured, freshly reobserved owned cohort.
 
     Exec may refresh metadata only within an already proved lifetime. An exit
@@ -249,7 +250,7 @@ def _footprint_stats(members, pgid, footprint, *, owner, footprint_source='footp
 
     def observe():
         with owner.lock:
-            _, live = owner.observe()
+            _, live = owner.observe(sample_deadline_ns=sample_deadline_ns)
             native_owned.require(not owner.tree.refused_pgids, 'native ownership contains mixed groups')
             return _server_members(owner, live, pgid)
 
@@ -365,7 +366,7 @@ def _footprint_stats(members, pgid, footprint, *, owner, footprint_source='footp
             'aggregation': 'registered server root and native-lifetime descendants, including escaped groups'}
 
 
-def take_sample(index, pgid=None, roots=(), known=None):
+def take_sample(index, pgid=None, roots=(), known=None, sample_deadline_ns=None):
     sample = {'index': index, 'start_ns': time.monotonic_ns(), 'host': None, 'group': None, 'errors': []}
     try:
         sample['host'] = q5_host.host_memory()
@@ -376,12 +377,13 @@ def take_sample(index, pgid=None, roots=(), known=None):
             native_owned.require(isinstance(known, Ownership), 'sampling roots requires native Ownership')
             with known.lock:
                 native_owned.require(set(roots) <= set(known.root_identities), 'unregistered sample root')
-                _, live = known.observe()
+                _, live = known.observe(sample_deadline_ns=sample_deadline_ns)
                 native_owned.require(not known.tree.refused_pgids, 'native ownership contains mixed groups')
                 members = _server_members(known, live, pgid) if pgid is not None else []
             if pgid is not None:
                 sample['group'] = _footprint_stats(members, pgid, _native_footprint, owner=known,
-                                                   footprint_source=FOOTPRINT_SOURCE)
+                                                   footprint_source=FOOTPRINT_SOURCE,
+                                                   sample_deadline_ns=sample_deadline_ns)
                 sample['errors'].extend(sample['group']['errors'])
         except (q5_host.ObservationError, OSError, native_owned.OwnershipError) as error:
             sample['errors'].append(repr(error))
@@ -445,7 +447,8 @@ class Sampler(threading.Thread):
                 while not self.halt.is_set():
                     if self.deadline is not None:
                         self.deadline.trip(self.latch)
-                    sample = take_sample(index, self.pgid, tuple(self.roots), self.known)
+                    sample = take_sample(index, self.pgid, tuple(self.roots), self.known,
+                                         int((target + self.interval) * 1_000_000_000))
                     with self.latch.lock:
                         ready_ns = self.monitor.ready_ns
                         decision = self.monitor.feed(sample)
