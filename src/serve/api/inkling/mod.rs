@@ -20,6 +20,10 @@ use super::{
     state::{AppState, ServerMetrics},
 };
 use crate::arch::entries::inkling2_loop::{ENTRY, REPO, REVISION};
+use crate::inference::glp::{
+    envelope::{Envelope, Index},
+    GlpMode,
+};
 use crate::inference::models::inkling2_loop::{
     forward::recovery::ProjectedSpan, MAX_IMAGES, MAX_IMAGE_PIXELS, MAX_IMAGE_TOKENS,
 };
@@ -51,11 +55,40 @@ fn known_model(name: &str) -> bool {
     matches!(name, REPO | ALIAS)
 }
 
+/// Keep only the applied policy in HTTP state, never the vector or its path.
+#[derive(serde::Serialize)]
+struct GlpReport {
+    identity: String,
+    alpha: f32,
+    hook: &'static str,
+    mode: &'static str,
+    index: Index,
+    version: u32,
+}
+
+impl From<&Envelope> for GlpReport {
+    fn from(glp: &Envelope) -> Self {
+        let coords = glp.coordinates().expect("Inkling requires a site envelope");
+        Self {
+            identity: hex::encode(glp.cache_identity()),
+            alpha: glp.alpha(),
+            hook: glp.vector().hook_point.as_str(),
+            mode: match glp.vector().mode {
+                GlpMode::Add => "add",
+                GlpMode::Project => "project",
+            },
+            index: coords.index,
+            version: coords.version,
+        }
+    }
+}
+
 struct Endpoint {
     app: AppState,
     context: usize,
     slots: usize,
     persistent: bool,
+    glp: Option<GlpReport>,
     defaults: Defaults,
     identity: String,
     arithmetic: &'static str,
@@ -151,6 +184,7 @@ fn activate(
     context: usize,
     slots: usize,
     persistent: bool,
+    glp: Option<GlpReport>,
     mut defaults: Defaults,
     vocab: Arc<Vocabulary>,
     identity: String,
@@ -182,6 +216,7 @@ fn activate(
         context,
         slots,
         persistent,
+        glp,
         defaults,
         vocab,
         identity,
@@ -276,6 +311,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
         "outstanding_requests":e.outstanding.load(Relaxed),"request_timeout_seconds":e.app.config.request_timeout_seconds,
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
+        "glp":e.glp,
         "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":true,"kv_persist":e.persistent,"model_activation":false},

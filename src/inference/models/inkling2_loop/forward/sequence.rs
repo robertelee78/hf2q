@@ -38,6 +38,7 @@ const TINY: Shape = Shape {
 
 pub(super) struct Slot {
     owner: Visit,
+    pub(super) steering: Option<steering::Site>,
     shape: Shape,
     mode: state::Attention,
     cursor: usize,
@@ -286,6 +287,7 @@ impl Slot {
         let b = |s: &[usize]| alloc(d, DType::BF16, s);
         Ok(Self {
             owner,
+            steering: None,
             shape,
             mode,
             cursor: 0,
@@ -454,7 +456,23 @@ impl Slot {
         let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
         self.writer(o, w, batch, write, true, trace, Some(command))?;
         moe::check_visit(&o.scratch, gate, w, trace, &self.row.raw[3])?;
-        self.finish_output(write.result.as_logical_slice()?, trace)
+        self.finish_planes(&mut write.result, &write.live, trace)
+    }
+
+    fn finish_planes(
+        &mut self,
+        result: &mut MlxBuffer,
+        residual: &MlxBuffer,
+        trace: &mut Trace,
+    ) -> Result<()> {
+        if let Some(site) = &self.steering {
+            site.apply(
+                result.as_logical_mut_slice()?,
+                residual.as_logical_slice()?,
+                trace,
+            )?;
+        }
+        self.finish_output(result.as_logical_slice()?, trace)
     }
 
     #[cfg(test)]

@@ -228,6 +228,19 @@ pub struct InklingControlArgs {
     /// JSON sampling defaults, read again on SIGHUP.
     #[arg(long)]
     pub profile: Option<PathBuf>,
+    /// Inkling GLP envelope: local file, Hub repository or file URL.
+    /// Bare --glp selects auto-discovery. Resolved again on SIGHUP.
+    #[arg(
+        long,
+        value_name = "GLP_GGUF",
+        value_hint = clap::ValueHint::FilePath,
+        num_args = 0..=1,
+        default_missing_value = "auto",
+    )]
+    pub glp: Option<PathBuf>,
+    /// Override the vector's glp.alpha_default. Zero still validates and binds it.
+    #[arg(long, requires = "glp")]
+    pub glp_alpha: Option<f32>,
     /// Default to the shared prose grammar in the assistant text channel.
     #[arg(long)]
     pub gcd: bool,

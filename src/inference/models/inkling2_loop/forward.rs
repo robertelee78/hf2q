@@ -25,6 +25,7 @@ mod ops;
 #[cfg(test)]
 mod proof;
 mod sequence;
+mod steering;
 mod tile;
 use load::Weights;
 use ops::*;
@@ -51,6 +52,7 @@ impl<'a> Worker<'a> {
 
 struct Bank<'a> {
     identity: String,
+    glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
     // Shared immutable exponential and tanh maps; absent only for the reduced B2 fixture.
@@ -186,9 +188,11 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
         queue: usize,
+        glp: Option<crate::inference::glp::envelope::Envelope>,
     ) -> Result<(Vec<Self>, Tower)> {
+        let glp = glp.map(steering::Plan::new).transpose()?;
         let (targets, tower) =
-            Self::place(worker, path, capacity, lanes, Route::Serving { queue })?;
+            Self::place(worker, path, capacity, lanes, Route::Serving { queue, glp })?;
         Ok((targets, tower.context("missing Inkling serving projector")?))
     }
 
@@ -204,21 +208,21 @@ impl<'a> Target<'a> {
         ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
         let d = worker.device;
         let set = VerifiedSet::open(path)?;
-        let lease = admission::reserve(d, path, &set, capacity, lanes, route)?;
+        let lease = admission::reserve(d, path, &set, capacity, lanes, &route)?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
         let (targets, tower) = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<_> {
             // Read both from one immutable generation. physical_weights
             // validates the full retained set again after placement.
-            let tower = if matches!(route, Route::Serving { .. }) {
+            let (tower, glp) = if let Route::Serving { glp, .. } = route {
                 let tower = Tower::from_set(&set)?;
                 ensure!(
                     tower.device().registry_id() == d.registry_id(),
                     "Inkling projector device mismatch"
                 );
-                Some(tower)
+                (Some(tower), glp)
             } else {
-                None
+                (None, None)
             };
             let (shared, layers) = load::physical_weights(d, &set, bundled)?;
             let draft = bundled
@@ -226,6 +230,7 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
+                glp,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
                 layers,
@@ -263,8 +268,11 @@ impl<'a> Target<'a> {
             );
             slots.push(Slot::new(worker.device, width, visit, capacity)?);
         }
+        if let Some(plan) = &bank.glp {
+            plan.attach(&mut slots);
+        }
         Ok(Self {
-            state: cache::State::new(pool, &bank.identity, capacity, valid, &slots)?,
+            state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,
             slots,
             ops: Ops::new(worker, width)?,
@@ -413,9 +421,12 @@ impl<'a> Target<'a> {
         let mut stages = 0;
         while stages < budget && until.is_none_or(|end| Instant::now() < end) {
             let logical = p.logical;
-            let count = ((budget - stages) / 2)
+            let mut count = ((budget - stages) / 2)
                 .min(plan.len() - logical)
                 .min(sequence::native::chain::VISITS);
+            if let Some(glp) = &self.bank.glp {
+                count = count.min(glp.unmodified_span(logical));
+            }
             if count >= 2 && p.ffn.is_none() && !trace.enabled() && self.bank.depth.is_some() {
                 stages +=
                     sequence::native::chain::run(self, p, count, until).with_context(|| {
@@ -456,7 +467,11 @@ impl<'a> Target<'a> {
                     trace,
                 )
                 .with_context(|| format!("position {} visit {logical} {v:?} FFN", self.cursor))?;
-            } else if stages < budget && w.width() == WIDTH && !trace.enabled() {
+            } else if stages < budget
+                && w.width() == WIDTH
+                && !trace.enabled()
+                && slot.steering.is_none()
+            {
                 ensure!(
                     slot.matches(v, self.cursor) && v.physical as usize == w.physical(),
                     "visit owner or cursor mismatch"
