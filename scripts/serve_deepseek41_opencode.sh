@@ -13,6 +13,8 @@
 # GLP or --glp PATH binds a local steering vector. GLP_ALPHA or --glp-alpha
 # overrides its dose. CHECK_ONLY validates the same binding without activation.
 # KV_GRAFT or --kv-graft PATH requires served execution and matching --ctx.
+# KV_PERSIST or --kv-persist DIR enables private text prompt checkpoints.
+# KV_PERSIST_BUDGET or --kv-persist-budget SIZE limits retained disk bytes.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -72,9 +74,17 @@ while (( $# )); do
             KV_GRAFT=$2
             shift 2 ;;
         --kv-graft=*) KV_GRAFT=${1#*=}; shift ;;
-        --kv-persist|--kv-persist=*)
-            fail 3 "capability_unsupported: deepseek41 does not support ${1%%=*}" ;;
-        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]] [--kv-graft PATH]" ;;
+        --kv-persist)
+            (( $# >= 2 )) && [[ $2 != --* ]] || fail 3 '--kv-persist requires a directory'
+            KV_PERSIST=$2
+            shift 2 ;;
+        --kv-persist=*) KV_PERSIST=${1#*=}; shift ;;
+        --kv-persist-budget)
+            (( $# >= 2 )) && [[ $2 != --* ]] || fail 3 '--kv-persist-budget requires a size'
+            KV_PERSIST_BUDGET=$2
+            shift 2 ;;
+        --kv-persist-budget=*) KV_PERSIST_BUDGET=${1#*=}; shift ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]] [--kv-graft PATH] [--kv-persist DIR [--kv-persist-budget SIZE]]" ;;
     esac
 done
 case "${HF2Q_DEEPSEEK41_EXECUTION-diagnostic}" in
@@ -97,7 +107,6 @@ case "$SCHEDULER" in
             fail 3 'capability_unsupported: --scheduler fifo-serial requires --max-slots 1' ;;
     *) fail 3 '--scheduler must be inflight-batched or fifo-serial' ;;
 esac
-[[ -z ${KV_PERSIST:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support KV_PERSIST"
 VISION_MODE=${VISION_MODE-${HF2Q_DEEPSEEK41_VISION-off}}
 case "$VISION_MODE" in
     on|off) ;;
@@ -137,6 +146,16 @@ if [[ ${KV_GRAFT+x} ]]; then
     [[ -n $KV_GRAFT && $KV_GRAFT != auto ]] || fail 3 'KV_GRAFT requires an explicit local path'
     [[ -f $KV_GRAFT && -r $KV_GRAFT ]] || fail 3 'KV graft GGUF not readable'
     PLAN+=("--kv-graft=$KV_GRAFT")
+fi
+if [[ ${KV_PERSIST+x} ]]; then
+    [[ -n $KV_PERSIST && $KV_PERSIST != auto ]] || fail 3 'KV_PERSIST requires an explicit directory'
+    [[ ! -e $KV_PERSIST || -d $KV_PERSIST ]] || fail 3 'KV_PERSIST is not a directory'
+    PLAN+=("--kv-persist=$KV_PERSIST")
+fi
+if [[ ${KV_PERSIST_BUDGET+x} ]]; then
+    [[ -n ${KV_PERSIST:-} ]] || fail 3 'KV_PERSIST_BUDGET requires KV_PERSIST'
+    [[ -n $KV_PERSIST_BUDGET ]] || fail 3 '--kv-persist-budget requires a size'
+    PLAN+=("--kv-persist-budget=$KV_PERSIST_BUDGET")
 fi
 INSPECT=(info "${PLAN[@]}")
 if [[ -n ${DSPARK:-} ]]; then

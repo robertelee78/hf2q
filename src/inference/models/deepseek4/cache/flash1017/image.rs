@@ -192,6 +192,8 @@ impl<'a> Decoded<'a> {
         // Reject a foreign conversation before touching the potentially
         // multi-GiB KV payload. A prompt hit must leave a suffix for logits.
         if let Some(prompt) = text_prompt {
+            // Disk checkpoints contain published prompts, never an encoder cut.
+            ensure!(progress.decoder == position, "stale V4.1 prompt decoder");
             ensure!(
                 position != 0
                     && position < prompt.len()

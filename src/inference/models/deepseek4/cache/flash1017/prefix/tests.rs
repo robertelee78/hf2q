@@ -19,6 +19,7 @@ mod converted;
 mod grafted;
 mod parity;
 mod steering;
+mod store;
 
 fn official_tokenizer() -> Result<V41PromptTokenizer> {
     let path =
@@ -168,7 +169,8 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
         recovery: Some(recovery),
     };
     append(&mut cache, &input[9..10])?;
-    disk::persist(&cache, &path, &turn)?;
+    let schedule = disk::Schedule::Serial { rows: 8 };
+    disk::persist(&cache, &path, &turn, schedule, 0)?;
     let live = image(&cache)?;
     let mut other = allocate(b)?;
     let foreign = Key::new(&other, &options);
@@ -194,7 +196,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
         } else {
             allocate(a)?
         };
-        assert_eq!(disk::resume(&mut target, &path, &input, wrong)?, None);
+        assert_eq!(disk::resume(&mut target, &path, &input, wrong, schedule)?, None);
         assert_eq!(target.position(), 0);
     }
     assert_eq!(image(&cache)?, live);
@@ -215,14 +217,21 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     );
     assert_eq!(cache.mapped_history(), &[5, 3, 3]);
     assert_eq!(image(&cache)?, recovery_image);
-    assert!(disk::persist(&cache, &path, &turn).is_err()); // superseded snapshot
-    assert_eq!(disk::resume(&mut other, &path, &input, foreign)?, None);
+    assert!(disk::persist(&cache, &path, &turn, schedule, 0).is_err()); // superseded snapshot
+    assert_eq!(disk::resume(&mut other, &path, &input, foreign, schedule)?, None);
     let mut restart = allocate(a)?;
     let mut edited = input;
     edited[2] += 1;
-    assert_eq!(disk::resume(&mut restart, &path, &edited, key)?, None);
+    assert_eq!(disk::resume(&mut restart, &path, &edited, key, schedule)?, None);
+    for wrong in [
+        disk::Schedule::Serial { rows: 4 },
+        disk::Schedule::Inflight { rows: 8, slots: 1 },
+    ] {
+        assert_eq!(disk::resume(&mut restart, &path, &input, key, wrong)?, None);
+        assert_eq!(restart.position(), 0);
+    }
     assert_eq!(
-        disk::resume(&mut restart, &path, &input, key)?,
+        disk::resume(&mut restart, &path, &input, key, schedule)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(restart.mapped_history(), &[11, 9, 8]);
@@ -231,7 +240,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     std::fs::write(&path, bytes)?;
-    assert_eq!(disk::resume(&mut restart, &path, &input, key)?, None);
+    assert_eq!(disk::resume(&mut restart, &path, &input, key, schedule)?, None);
     assert_eq!(image(&restart)?, prompt_image);
     Ok(())
 }

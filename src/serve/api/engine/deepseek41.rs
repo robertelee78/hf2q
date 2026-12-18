@@ -8,7 +8,7 @@ use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending};
 use crate::serve::api::{
-    engine_deepseek41::{Block, Decode, Deepseek41LoadedModel, JointSpec},
+    engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, PROMPT_IO_TIMEOUT},
     registry::ModelRegistration,
     sse::GenerationEvent,
 };
@@ -136,7 +136,14 @@ impl Worker {
             }
         };
         let idx = handle.slot_id.0 as usize;
-        let pending = match self.cohort.begin(idx, &prompt, options, params.vision_fingerprint) {
+        let persistent = self.cohort.persistent() && params.vision_fingerprint.is_none();
+        let mut begin = || self.cohort.begin(idx, &prompt, options, params.vision_fingerprint);
+        let resumed = if persistent {
+            self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, begin)
+        } else {
+            begin()
+        };
+        let pending = match resumed {
             Ok(pending) => pending,
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
         };
@@ -374,6 +381,10 @@ impl Worker {
                     .finish(&slot.params, events(&slot.reply), &self.tokenizer)
             });
             self.scheduler.release(slot.handle);
+            if result.is_ok() && self.cohort.persistent() && slot.params.vision_fingerprint.is_none() {
+                save_prompt(&self.supervisor, || self.cohort.save_prompt(idx))
+                    .map_err(SlotAwareGpuFatal::invariant)?;
+            }
             // Decode::finish owns the terminal SSE frame, including logprobs.
             if slot.reply.client_closed() && result.is_err() {
                 slot.reply.record_client_cancellation();

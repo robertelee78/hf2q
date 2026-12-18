@@ -465,10 +465,6 @@ fn inspect(
                     prepared.check_draft_path(path)?;
                 }
                 let slots = super::deepseek41_slots(engine_mode)?;
-                anyhow::ensure!(
-                    args.planning.kv_persist_path.is_none(),
-                    "capability_unsupported: deepseek41 does not support --kv-persist"
-                );
                 let (kv_bytes, insufficient) = v41_admission
                     .context("resource_admission_failed: deepseek41 host plan unavailable")?;
                 anyhow::ensure!(
