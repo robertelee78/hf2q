@@ -35,6 +35,12 @@ impl ResourcePlan {
             product(&[slots, per_slot], "DSpark slot scratch")?,
             "DSpark scratch",
         )?;
+        // The serial proposal is already in the target working set. A joint
+        // submission holds one additional fixed-width arena per extra lane.
+        // 1214 uses 23,092,832 logical pool bytes each; allow for Metal root
+        // rounding, private command state and non-pooled validation outputs.
+        let proposals = product(&[slots - 1, 48 << 20], "DSpark concurrent proposals")?;
+        let extras = add(extras, proposals, "DSpark joint scratch")?;
         let scratch = self
             .prefill_scratch_bytes
             .context("missing DSpark target scratch plan")?;

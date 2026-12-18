@@ -15,6 +15,10 @@ impl Block {
     pub(in crate::serve::api) fn inputs(&self) -> &[u32] {
         &self.ids[..=self.depth]
     }
+
+    pub(in crate::serve::api) fn seed(&self) -> Option<u32> {
+        self.predicted.then_some(self.ids[0])
+    }
 }
 
 #[derive(Default)]
@@ -38,7 +42,6 @@ impl JointSpec {
         token: u32,
         decode: &Decode,
         context: usize,
-        adaptive: bool,
         lookup: bool,
     ) -> Result<Block> {
         let mut block = Block::default();
@@ -67,24 +70,34 @@ impl JointSpec {
                 return Ok(block);
             }
         }
-        let (ids, confidence) = cohort.predict(draft, slot, token)?;
+        block.predicted = true;
+        block.depth = depth;
+        Ok(block)
+    }
+
+    pub(in crate::serve::api) fn apply_prediction(
+        &mut self,
+        block: &mut Block,
+        draft: &Draft,
+        ids: MlxBuffer,
+        confidence: MlxBuffer,
+        adaptive: bool,
+    ) -> Result<()> {
+        let k = draft.block_size().min(5);
         let ids = ids.as_logical_slice::<i32>()?;
         ensure!(
-            ids.len() == k + 1 && ids[0] == token as i32,
+            block.predicted && ids.len() == k + 1 && ids[0] == block.ids[0] as i32,
             "DSpark proposal block changed"
         );
-        block.predicted = true;
-        block.depth = if adaptive {
+        if adaptive {
             let confidence = confidence.as_logical_slice::<f32>()?;
             ensure!(confidence.len() == k, "DSpark confidence block changed");
-            self.policy.choose(&confidence[..depth])
-        } else {
-            depth
-        };
+            block.depth = self.policy.choose(&confidence[..block.depth]);
+        }
         for (dst, &id) in block.ids[1..][..block.depth].iter_mut().zip(&ids[1..]) {
             *dst = id.try_into()?;
         }
-        Ok(block)
+        Ok(())
     }
 
     pub(in crate::serve::api) fn stage(

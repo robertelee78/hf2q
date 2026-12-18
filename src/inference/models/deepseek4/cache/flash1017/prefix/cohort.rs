@@ -147,10 +147,9 @@ impl Cohort {
     pub(crate) fn predict(
         &mut self,
         draft: &Draft,
-        slot: usize,
-        first: u32,
-    ) -> Result<(MlxBuffer, MlxBuffer)> {
-        draft.predict_at(&mut self.model, slot, first)
+        seeds: [Option<u32>; 4],
+    ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
+        draft.predict_cohort(&mut self.model, seeds)
     }
 
     pub(crate) fn verify(

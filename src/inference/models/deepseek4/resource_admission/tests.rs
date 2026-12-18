@@ -469,7 +469,11 @@ fn draft_reserves_each_slots_kv_and_restore_state_but_shares_weights_and_taps() 
         let count = u64::from(slots);
         let rows = plan.envelope.prefill_rows.min(129 * count);
         let checkpoint = target.window_bytes + target.compressor_state_bytes + 3 * rings;
-        let expected = base + 37 + (rings + checkpoint) * count + rows * (3 * 5120 + 4) * 4;
+        let expected = base
+            + 37
+            + (rings + checkpoint) * count
+            + rows * (3 * 5120 + 4) * 4
+            + (count - 1) * (48 << 20);
         plan.include_dspark(per_slot, 37, 5120).unwrap();
         assert_eq!(plan.kv_commitment_bytes().unwrap(), per_slot * count);
         assert_eq!(plan.known_required_bytes().unwrap(), expected);
