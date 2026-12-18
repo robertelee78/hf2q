@@ -464,9 +464,8 @@ impl HfModelSource {
             ))
         })?;
         let config: serde_json::Value = serde_json::from_str(&config_raw)?;
-        let deepseek_v41 = config.get("model_type").and_then(|value| value.as_str()) == Some("deepseek_v41")
-            || config.get("architectures").and_then(|value| value.as_array())
-                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("DeepseekV41ForCausalLM")));
+        let deepseek_v41 = crate::core::model_arch::deepseek41_target(&config)
+            .map_err(|(_, reason)| SourceError::InvalidDeepseek41(reason.into()))?;
         if deepseek_v41 && !unsafe_experiments {
             return Err(SourceError::UnsafeExperimentsRequired { architecture: "deepseek_v41" });
         }
@@ -476,9 +475,6 @@ impl HfModelSource {
             ));
         }
         if deepseek_v41 {
-            if config.get("model_type").and_then(|value| value.as_str()).is_some_and(|model_type| model_type != "deepseek_v41") {
-                return Err(SourceError::InvalidDeepseek41("DeepseekV41ForCausalLM conflicts with model_type".into()));
-            }
             super::arch::deepseek41::metadata::text_config(&config).map_err(SourceError::InvalidDeepseek41)?;
             if !projector_only && config["quantization_config"].get("scale_fmt").and_then(|value| value.as_str()).unwrap_or("ue8m0") != "ue8m0" {
                 return Err(SourceError::InvalidDeepseek41("unsupported FP8 scale_fmt (expected ue8m0)".into()));

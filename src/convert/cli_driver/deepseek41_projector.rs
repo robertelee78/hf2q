@@ -27,11 +27,8 @@ fn validate_config(config: &serde_json::Value) -> Result<(), ConvertError> {
     if config["model_type"].as_str() != Some("deepseek_v41")
         || config["text_config"]["model_type"].as_str() != Some("deepseek_v41_text")
         || config["text_config"]["hidden_size"].as_u64() != Some(5120)
-        || config.get("architectures").is_some_and(|value| {
-            value.as_array().is_none_or(|values| {
-                values.len() != 1 || values[0].as_str() != Some("DeepseekV41ForCausalLM")
-            })
-        })
+        || !crate::core::model_arch::deepseek41_target(config)
+            .map_err(|(_, reason)| invalid(reason))?
     {
         return Err(invalid(
             "requires exact deepseek_v41/text family and text hidden_size 5120",
