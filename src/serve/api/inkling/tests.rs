@@ -290,7 +290,7 @@ async fn fatal_fanout_retires_admission_without_waiting_for_a_saturated_stream()
     assert!(stream.delta(delta()).is_err());
     queue.try_send(stream).unwrap();
     queue.try_send(unary_job).unwrap();
-    assert!(probe(&queue, 8192, true).is_ok());
+    assert!(probe(&queue, 8192, true, true).is_ok());
     let reload = AtomicBool::new(true);
     let (stop, wait) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -317,10 +317,10 @@ async fn fatal_fanout_retires_admission_without_waiting_for_a_saturated_stream()
             queue.try_reserve(),
             Err(mpsc::error::TrySendError::Closed(_))
         ));
-        let err = probe(&queue, 8192, true).unwrap_err();
+        let err = probe(&queue, 8192, true, true).unwrap_err();
         assert_eq!(err.status, 503);
         assert_eq!(err.error.code.as_deref(), Some("engine_failed"));
-        let health = probe(&queue, 8192, false).unwrap();
+        let health = probe(&queue, 8192, true, false).unwrap();
         assert_eq!(health.0["ready"], false);
         assert!(health.0["model"].is_null());
         assert_eq!(health.into_response().status(), 200);
