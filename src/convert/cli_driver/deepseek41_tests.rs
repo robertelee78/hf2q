@@ -481,6 +481,50 @@ fn deepseek41_owned_synthetic_conversion_matches_upstream_directory_metadata_and
 }
 
 #[test]
+fn deepseek41_rejects_draft_and_mixed_architectures_before_opening_shards() {
+    use crate::core::model_arch::detect_model_arch;
+    use crate::input::config_parser::{parse_config, ConfigParseError};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let target = "DeepseekV41ForCausalLM";
+    let draft = "DFlyDeepseekV41DraftModel";
+    let mut config = fixture_config();
+    for labels in [
+        json!([draft]),
+        json!([draft, target]),
+        json!([target, draft]),
+        json!([target, 1]),
+        json!([target, target]),
+        json!([]),
+        json!(target),
+    ] {
+        config["architectures"] = labels;
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(detect_model_arch(&config).is_err());
+        assert!(matches!(
+            parse_config(&path),
+            Err(ConfigParseError::InvalidFieldValue { .. })
+        ));
+        assert!(
+            matches!(HfModelSource::open_with_experiments(dir.path(), true),
+                Err(SourceError::InvalidDeepseek41(message)) if message.contains("DeepseekV41ForCausalLM"))
+        );
+    }
+    config["architectures"] = json!([target]);
+    config["text_config"]["model_type"] = json!("deepseek_v41_vision");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(detect_model_arch(&config).is_err());
+    assert!(matches!(
+        parse_config(&path),
+        Err(ConfigParseError::InvalidFieldValue { .. })
+    ));
+    assert!(
+        matches!(HfModelSource::open_with_experiments(dir.path(), true),
+            Err(SourceError::InvalidDeepseek41(message)) if message.contains("text_config.model_type"))
+    );
+}
+
+#[test]
 fn deepseek41_gate_refusal_and_v4_only_names_fail_before_output() {
     let dir = tempfile::tempdir().unwrap();
     let config = fixture_config();

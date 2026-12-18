@@ -68,6 +68,15 @@ fn parse_config_value(
     config: &Value,
     config_path: &Path,
 ) -> Result<ModelMetadata, ConfigParseError> {
+    let deepseek41 =
+        crate::core::model_arch::deepseek41_target(config).map_err(|(field, reason)| {
+            let value = field.split('.').fold(config, |object, key| &object[key]);
+            ConfigParseError::InvalidFieldValue {
+                field: field.to_owned(),
+                value: value.to_string(),
+                reason: reason.to_owned(),
+            }
+        })?;
     // Architecture name — required
     let architecture =
         extract_architecture(config).ok_or_else(|| ConfigParseError::MissingField {
@@ -78,7 +87,7 @@ fn parse_config_value(
 
     // For multimodal models (like Gemma4), the text config is nested
     let text_config = config.get("text_config");
-    let primary = if model_type == "deepseek_v41" {
+    let primary = if deepseek41 {
         text_config.filter(|value| value.is_object()).ok_or_else(|| ConfigParseError::MissingField {
             field: "text_config".to_string(),
         })?
