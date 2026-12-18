@@ -188,7 +188,24 @@ fn inkling_vision_capture() -> Result<()> {
         let second = capture.image(&mut tiny, images[1], "image1")?;
         let reverse = [images[1], images[0]];
         let replay = tiny.forward(&Batch::admit(&reverse, 7, 2 << 30)?)?;
-        for (actual, expected) in replay.iter().zip([second, first]) {
+        // Cancel after one layer, then resume an unrelated one-row image
+        // one layer at a time. Neither the class nor the grid may leak.
+        let mut cancelled = tiny.begin(images[0])?;
+        assert!(tiny.advance(&mut cancelled)?.is_pending());
+        drop(cancelled);
+        let mut progress = tiny.begin(images[1])?;
+        for _ in 0..dims.depth {
+            assert!(tiny.advance(&mut progress)?.is_pending());
+        }
+        let Poll::Ready(stepped) = tiny.advance(&mut progress)? else {
+            anyhow::bail!("missing final image projection");
+        };
+        assert!(tiny.advance(&mut progress).is_err());
+        for (actual, expected) in replay
+            .iter()
+            .zip([&second, &first])
+            .chain([(&stepped, &second)])
+        {
             assert_eq!(actual.shape(), expected.shape());
             assert!(actual
                 .as_slice::<f32>()?

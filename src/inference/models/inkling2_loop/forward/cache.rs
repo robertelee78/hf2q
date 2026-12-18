@@ -1,4 +1,4 @@
-//! In-memory text target state, not a persistence format. Native work completes
+//! In-memory target state, not a persistence format. Native work completes
 //! synchronously under &mut Target. A row is invisible until all 48 visits and
 //! the head succeed; any earlier return restores only overwritten ring cells.
 use super::*;
@@ -14,6 +14,15 @@ fn extend(prefix: [u8; 32], token: u32) -> [u8; 32] {
     Sha256::new()
         .chain_update(prefix)
         .chain_update(token.to_le_bytes())
+        .finalize()
+        .into()
+}
+
+fn extend_image(prefix: [u8; 32], digest: [u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(prefix)
+        .chain_update(b"image-row/v1\0")
+        .chain_update(digest)
         .finalize()
         .into()
 }
@@ -185,12 +194,7 @@ impl State {
         self.previous = Some(self.prefix);
         self.prefix = match input {
             InputKey::Text(token) => extend(self.prefix, token),
-            InputKey::Image(digest) => Sha256::new()
-                .chain_update(self.prefix)
-                .chain_update(b"image-row/v1\0")
-                .chain_update(digest)
-                .finalize()
-                .into(),
+            InputKey::Image(digest) => extend_image(self.prefix, digest),
         };
         std::mem::swap(&mut self.staging, &mut self.undo);
         *position += 1;

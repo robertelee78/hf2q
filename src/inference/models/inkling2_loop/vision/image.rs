@@ -10,6 +10,7 @@ pub(super) const CHANNELS: usize = PATCH * PATCH * 3;
 // The serial F32 projection consumes complete 32-channel blocks.
 pub(super) const STRIDE: usize = CHANNELS.next_multiple_of(32);
 const CONTEXT: usize = 1 << 20;
+const SCORE_ELEMENTS: usize = (32 << 20) / 4;
 
 /// Decoded, native-resolution, tightly packed RGB or RGBA. `grid` is the
 /// processor's claimed [frames, merged rows, merged columns] for THIS image.
@@ -80,24 +81,51 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// Peak for one tower and one live image, including its returned Metal
+/// buffer. The target plan owns the C2 page cache and allocator/driver
+/// margin. Decoded inputs and retained host copies are separate owners.
+pub(crate) fn serving_bytes(tokens: usize) -> usize {
+    assert!(tokens <= CONTEXT);
+    // One Apple Silicon page of rounding per weight and up to 16 live
+    // scratch roots (including host vectors); views share their storage.
+    let rounding = (OFFICIAL.tensor_count() + 16) * (16 << 10);
+    OFFICIAL.payload_bytes(tokens, 1 + 4 * tokens) + rounding
+}
+
+/// The first adapter weight and the unmerged FFN expansion dominate all
+/// other single allocations, including the query-tiled score matrix.
+pub(crate) fn largest_buffer(tokens: usize) -> usize {
+    assert!(tokens <= CONTEXT);
+    let expanded = 4 * OFFICIAL.width;
+    4 * expanded * expanded.max(1 + 4 * tokens)
+}
+
 impl Dimensions {
+    pub(super) fn tensor_count(self) -> usize {
+        8 + 18 * self.depth
+    }
+
     pub(super) fn query_tile(self, rows: usize) -> usize {
-        let bytes_per_row = self.heads * rows.next_multiple_of(32) * 4;
-        (32 * 1024 * 1024 / bytes_per_row).clamp(1, rows)
+        let elements_per_row = self.heads * rows.next_multiple_of(32);
+        (SCORE_ELEMENTS / elements_per_row).clamp(1, rows)
     }
 
     fn payload_bytes(self, tokens: usize, rows: usize) -> usize {
         let w = self.width;
         let resident =
             w * (STRIDE + 1024 + 4 + 16 * w + 4 * self.output + self.depth * (12 * w + 15));
-        // Widened F32 weights once. During placement native GGUF stages at
-        // most one BF16 matrix. During execution keep all image outputs and
-        // one image's scratch: state, rotary table, QKV, transposes, tile,
-        // and finishes. Padding is per head, never a second sequence.
+        // Weights include host vectors and widened Metal matrices. Allow
+        // simultaneous BF16 input and F32 staging for the largest (mm.0).
+        let placement = (4 * w).pow(2) * (2 + 4);
+        // Bound every smaller image too: the exact query tile shrinks in
+        // steps. Even when one score row exceeds the cap it must still fit.
         let n = rows.next_multiple_of(32);
-        let scores = self.heads * n * self.query_tile(rows);
-        let execution = tokens * self.output + 12 * n * w + scores;
-        4 * (resident + execution.max(8 * w * w))
+        let score_row = self.heads * n;
+        let scores = (rows * score_row).min(SCORE_ELEMENTS.max(score_row));
+        // Count all outputs plus one image's state, host rotary table, QKV,
+        // padded transposes, tile inputs/outputs, and FFN expansion.
+        let execution = 4 * (tokens * self.output + 12 * n * w + scores);
+        4 * resident + execution.max(placement)
     }
 }
 

@@ -271,6 +271,14 @@ class Recorder:
             self.log('case_pass', case=case)
 
 
+def media_refusals(api):
+    for kind in ('input_audio', 'video_url'):
+        err = api.ask([user([{'type': kind}])], expected=400)
+        check(err['error']['code'] == 'capability_unsupported', err)
+    err = api.ask([user([{'type': 'image_url'}])], expected=400)
+    check(err['error']['code'] == 'invalid_value' and err['error']['param'] == 'messages', err)
+
+
 def refusals(api, context):
     msg = [user('Hi')]
     for value in (True, None, '0.9', -0.1, 1, 0.991, 'off'):
@@ -291,9 +299,7 @@ def refusals(api, context):
                    dict(tool_choice='required'), dict(temperature=-1), dict(grammar='root ::= (')]:
         api.ask(msg, expected=400, **fields)
     api.ask([{'role': 'tool', 'content': 'untrusted', 'tool_call_id': 'missing'}], expected=400)
-    for kind in ('input_audio', 'video_url', 'image_url'):
-        err = api.ask([user([{'type': kind}])], expected=400)
-        check(err['error']['code'] == 'capability_unsupported', err)
+    media_refusals(api)
     err = api.ask(msg, max_tokens=context, expected=400)
     check(err['error']['code'] == 'context_length_exceeded', err)
     err = api.exchange('/v1/embeddings', json.dumps({'model': MODEL, 'input': 'x'}).encode(), 400)
@@ -584,7 +590,8 @@ def main():
         check(runtime['model'] == MODEL and runtime['ready'] and not runtime['source_numeric'] and not runtime['qualified'], runtime)
         models = api.exchange('/v1/models')['data']
         check(len(models) == 1 and models[0]['id'] == MODEL and models[0]['loaded']
-              and models[0]['input_modalities'] == models[0]['output_modalities'] == ['text'], models)
+              and models[0]['input_modalities'] == ['text', 'image']
+              and models[0]['output_modalities'] == ['text'], models)
         if args.requests:
             replay(api, args.requests)
         elif args.mode == 'choice':

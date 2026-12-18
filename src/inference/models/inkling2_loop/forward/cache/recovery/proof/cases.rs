@@ -17,7 +17,12 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     let ids = [7, 11];
     t.token(ids[0])?;
     let owner = Recovery::new(t)?;
-    let quota = owner.payload_quota(t);
+    let quota = owner.payload_quota(t, 0);
+    let input = Prefix {
+        ids: &ids,
+        media: &[],
+    };
+    let seed = input.through(1).unwrap();
     let session = Hash::from(Sha256::digest(b"original"));
     let expected = state(t, |_| {})?;
     let profile: Value = serde_json::from_slice(&owner.identity)?;
@@ -29,9 +34,9 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
         assert_eq!(bytes.len(), owner.identity.len());
         let dir = e.root.join(format!("forged-{name}"));
         let a = Archive::open(&dir, DISK, TEST_KEY)?;
-        assert!(a.save(t, &bytes, session, &ids[..1], None)?);
+        assert!(a.save(t, &bytes, session, seed, None)?.is_some());
         let rejected = a
-            .find(t, &owner.identity, session, &ids, quota, 0)?
+            .find(t, &owner.identity, session, input, quota, 0)?
             .is_none();
         e.log(json!({"stage":"authenticated_incompatible","field":name,"rejected":rejected}))?;
         assert!(rejected, "accepted incompatible {name}");
@@ -39,17 +44,23 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     }
     let dir = e.root.join("damage");
     let archive = Archive::open(&dir, DISK, TEST_KEY)?;
-    assert!(archive.save(t, &owner.identity, session, &ids[..1], None)?);
     assert!(archive
-        .find(t, &owner.identity, session, &ids, quota, 0)?
+        .save(t, &owner.identity, session, seed, None)?
+        .is_some());
+    assert!(archive
+        .find(t, &owner.identity, session, input, quota, 0)?
         .is_some());
     for (name, control, prompt, budget) in [
         ("conversation", [8; 32], ids, quota),
         ("changed_prefix", session, [8, 11], quota),
         ("insufficient_quota", session, ids, 1),
     ] {
+        let candidate = Prefix {
+            ids: &prompt,
+            ..input
+        };
         let rejected = archive
-            .find(t, &owner.identity, control, &prompt, budget, 0)?
+            .find(t, &owner.identity, control, candidate, budget, 0)?
             .is_none();
         e.log(json!({"stage":name,"rejected":rejected,"prompt":prompt}))?;
         assert!(rejected);
@@ -57,13 +68,15 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     drop(archive);
     let foreign = Archive::open(&dir, DISK, [0x42; 32])?;
     assert!(foreign
-        .find(t, &owner.identity, session, &ids, quota, 0)?
+        .find(t, &owner.identity, session, input, quota, 0)?
         .is_none());
     drop(foreign);
     let archive = Archive::open(&dir, DISK, TEST_KEY)?;
     let file = dir.join("inkling2-loop-g3-v1/0.k1");
     for _ in 0..4 {
-        assert!(archive.save(t, &owner.identity, session, &ids[..1], None)?);
+        assert!(archive
+            .save(t, &owner.identity, session, seed, None)?
+            .is_some());
     }
     assert_eq!(fs::read_dir(file.parent().unwrap())?.count(), 1);
     let original = fs::read(&file)?;
@@ -76,7 +89,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     archive::resign_fixture(&mut forged, &TEST_KEY);
     out.write_all(&forged)?;
     assert!(archive
-        .find(t, &owner.identity, session, &ids, quota, 0)?
+        .find(t, &owner.identity, session, input, quota, 0)?
         .is_none());
     e.log(json!({"stage":"signed_wrong_ledger","ids":ids,"rejected":true}))?;
     out.rewind()?;
@@ -90,7 +103,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
         out.seek(SeekFrom::Start(offset as u64))?;
         out.write_all(&[original[offset] ^ 1])?;
         let rejected = archive
-            .find(t, &owner.identity, session, &ids, quota, 0)?
+            .find(t, &owner.identity, session, input, quota, 0)?
             .is_none();
         e.log(json!({"stage":"corrupt","part":name,"byte":offset,"rejected":rejected}))?;
         assert!(rejected);
@@ -101,7 +114,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     out.set_len((len - 33) as u64)?;
     drop(out);
     assert!(archive
-        .find(t, &owner.identity, session, &ids, quota, 0)?
+        .find(t, &owner.identity, session, input, quota, 0)?
         .is_none());
     assert_eq!(state(t, |_| {})?, expected);
     let mut owner = owner;
@@ -149,7 +162,10 @@ pub(super) fn empty_frame(
         }
         if cancel {
             drop(turn);
-            assert_eq!(owner.rank(t, Some("cedar"), prompt).0, prompt.len() - 1);
+            assert_eq!(
+                owner.rank_media(t, Some("cedar"), prompt, &[]).0,
+                prompt.len() - 1
+            );
             continue;
         }
         let commit = turn.finish(&reply)?;
@@ -241,18 +257,18 @@ pub(super) fn bridges(
         }],
     )?;
     assert!(owner.resume(t, Some("one"), &inserted.ids).is_err());
-    e.log(json!({"stage":"unsupported_image","ids":inserted.ids,"rejected":true}))?;
+    e.log(json!({"stage":"unbound_image","ids":inserted.ids,"rejected":true}))?;
     for id in [IMAGE, PATCH] {
         let mut image = prediction.clone();
         image.push(id);
         assert!(owner.resume(t, Some("one"), &image).is_err());
     }
     assert_eq!(
-        owner.rank(t, Some("one"), &prediction),
+        owner.rank_media(t, Some("one"), &prediction, &[]),
         (echoed.len() - 1, false)
     );
     for session in [None, Some("other")] {
-        assert_eq!(owner.rank(t, session, &prediction), (0, false));
+        assert_eq!(owner.rank_media(t, session, &prediction, &[]), (0, false));
     }
     let mut branch = owner.resume(t, Some("one"), &prediction)?;
     e.log(json!({"stage":"echoed_prediction","receipt":branch.receipt()}))?;
@@ -288,7 +304,10 @@ pub(super) fn bridges(
     reference.prefill(&prompt)?;
     let row = reference.prefill(&real[prompt.len()..])?;
     assert_eq!(observed, e.row("omitted-cold", reference, &row)?);
-    assert_eq!(owner.rank(t, Some("one"), &prediction).0, prompt.len());
+    assert_eq!(
+        owner.rank_media(t, Some("one"), &prediction, &[]).0,
+        prompt.len()
+    );
     let returning = owner.resume(t, Some("one"), &prediction)?;
     assert_eq!(returning.cached(), prompt.len());
     drop(returning);
@@ -298,7 +317,10 @@ pub(super) fn bridges(
     e.row("equal-last-logit", equal.target, &row)?;
     equal.retain(&prompt)?;
     equal.finish(&[])?;
-    assert_eq!(owner.rank(t, Some("one"), &prompt).0, prompt.len() - 1);
+    assert_eq!(
+        owner.rank_media(t, Some("one"), &prompt, &[]).0,
+        prompt.len() - 1
+    );
     let isolated = owner.resume(t, Some("other"), &prediction)?;
     assert_eq!(isolated.cached(), 0);
     drop(isolated);

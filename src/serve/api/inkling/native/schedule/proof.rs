@@ -2,7 +2,7 @@
 //! and require a real semantic SSE delta before the soft span has committed.
 use super::*;
 use crate::core::inkling_encoding::{Chat, ImageSize};
-use crate::inference::models::inkling2_loop::vision::{Batch, Binding, Image};
+use crate::inference::models::inkling2_loop::vision::{Batch, Image};
 use futures::StreamExt;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -25,6 +25,9 @@ fn image_suffix_and_short_sse() -> Result<()> {
     )?;
     let prompt = vocab.tokenizer.render(&chat, &[image])?;
     let span = &prompt.images[0];
+    let device = MlxDevice::new()?;
+    let worker = Worker::new(&device);
+    let (targets, mut tower) = Target::load_serving(&worker, &path, 256, 2, 2)?;
     let soft = {
         let bytes = [213u8, 9, 72].repeat(319 * 319);
         let images = [Image {
@@ -35,9 +38,6 @@ fn image_suffix_and_short_sse() -> Result<()> {
             grid: [1, 8, 8],
         }];
         let batch = Batch::admit(&images, 128, 2 << 30)?;
-        let Binding::Ready(mut tower) = batch.bind(&path, None)? else {
-            anyhow::bail!("missing V1 projector")
-        };
         let mut rows = tower.forward(&batch)?;
         let output = rows.pop().context("no projected image")?;
         let values = output.as_slice::<f32>()?;
@@ -45,13 +45,11 @@ fn image_suffix_and_short_sse() -> Result<()> {
         File::create_new(dir.join("image.f32le"))?.write_all(bytemuck::cast_slice(values))?;
         ProjectedSpan {
             start: span.start,
-            rows: values.to_vec(),
+            rows: Arc::from(values),
+            digest: Sha256::digest(&bytes).into(),
             identity: tower.identity().to_owned(),
         }
     };
-    let device = MlxDevice::new()?;
-    let worker = Worker::new(&device);
-    let targets = Target::load_lanes(&worker, &path, 256, 2)?;
     let (submit, mut jobs) = mpsc::channel(2);
     let rt = Runtime::new()?;
     let metrics = AppState::new(ServerConfig::default()).metrics;
@@ -83,7 +81,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
                 req,
                 session: None,
                 delivery,
-                image,
+                projected: image.into_iter().collect(),
             })
             .map_err(|_| anyhow::anyhow!("cannot queue graph job"))?;
         let metrics = metrics.clone();
@@ -144,15 +142,41 @@ fn image_suffix_and_short_sse() -> Result<()> {
     }
     drop(submit);
     let file = dir.join("image-schedule.jsonl");
-    run(
-        targets,
-        None,
-        &mut jobs,
+    // Admit the short stream *inside* the projected suffix. If both
+    // arrive together, tiled text can finish before the first soft row.
+    let mut owners = targets
+        .into_iter()
+        .map(|t| {
+            let recovery = Recovery::new(&t)?;
+            Ok((t, recovery))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut trace = Some(File::create_new(dir.join("image-ids.jsonl"))?);
+    let mut log = Some(File::create_new(&file)?);
+    let stopping = AtomicBool::new(false);
+    let mut owner = Owner::new(
+        &mut owners,
+        jobs.max_capacity(),
         &vocab,
-        &AtomicBool::new(false),
-        &mut Some(File::create_new(dir.join("image-ids.jsonl"))?),
-        &mut Some(File::create_new(&file)?),
+        &stopping,
+        &mut trace,
+        &mut log,
     )?;
+    owner.admit(jobs.try_recv()?)?;
+    loop {
+        let (active, turn) = owner
+            .lanes
+            .iter_mut()
+            .find_map(|lane| lane.active.as_mut())
+            .context("image job finished early")?;
+        if turn.target().position() > span.start {
+            break;
+        }
+        let handle = active.handle;
+        owner.round += 1;
+        owner.service(handle, true, STAGES, Instant::now() + QUANTUM)?;
+    }
+    drive(owner, tower, &mut jobs)?;
     let mut semantic = Vec::new();
     for r in receivers {
         semantic = rt.block_on(r)??;
@@ -251,7 +275,7 @@ fn converted_cohort() -> Result<()> {
                 req,
                 session: None,
                 delivery,
-                image: None,
+                projected: Vec::new(),
             })?;
             let (slot, handle) = owner
                 .lanes

@@ -267,6 +267,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # — PNG + JPEG cover OpenAI's `image_url` data-URI cases and the fixture
 # shapes we use in tests.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Inkling needs strict scan decoding, which image's JPEG wrapper disables.
+zune-core = "=0.5.1"
+zune-jpeg = "=0.5.15"
 base64 = "0.22"
 
 # iter-20+ audit binaries (ADR-007): pattern matching for tok/s parsing

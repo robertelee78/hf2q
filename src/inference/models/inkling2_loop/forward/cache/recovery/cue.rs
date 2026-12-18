@@ -18,10 +18,10 @@ impl Turn<'_, '_> {
         // A fresh archived prompt needs the divergent-return path to spill
         // the live branch and persist the next prompt for reload. If spill
         // fails, retain() keeps the original parent and we need the cue again.
-        if pending.anchor.is_some() && self.owner.archive.is_some() {
+        if self.anchor.is_some() && self.owner.archive.is_some() && self.media.is_empty() {
             return Ok(());
         }
-        let parent = pending.anchor.as_ref().or_else(|| {
+        let parent = self.anchor.as_ref().or_else(|| {
             self.owner
                 .committed
                 .as_ref()
@@ -34,7 +34,10 @@ impl Turn<'_, '_> {
                 && t.prefix_key() == extend(self.expected, ASSISTANT),
             "wrong Inkling assistant cue"
         );
-        let free = self.owner.payload_quota(t).saturating_sub(parent.bytes());
+        let free = self
+            .owner
+            .payload_quota(t, self.media.capacity())
+            .saturating_sub(parent.bytes());
         pending.cue = Cue::capture(t, self.receipt.prompt + max_tokens, free)?;
         Ok(())
     }

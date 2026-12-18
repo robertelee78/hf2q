@@ -1,9 +1,10 @@
 //! B2 arithmetic control for serial and joint lanes. Immutable physical weights are shared across
 //! lanes; each lane publishes all visit histories at one token boundary.
 //! Resource admission does not establish H activation or product qualification.
-use super::experts;
+use super::{experts, vision::Tower};
 use crate::arch::entries::inkling2_loop::{Visit, VisitPlan, TAPS};
 use crate::convert::arch::inkling2_loop::VerifiedSet;
+use admission::Route;
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use mlx_native::{ops::inkling_state as state, DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -176,7 +177,19 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
     ) -> Result<Vec<Self>> {
-        Self::place(worker, path, capacity, lanes, false)
+        Ok(Self::place(worker, path, capacity, lanes, Route::Serial)?.0)
+    }
+
+    pub(crate) fn load_serving(
+        worker: &'a Worker<'_>,
+        path: &std::path::Path,
+        capacity: usize,
+        lanes: usize,
+        queue: usize,
+    ) -> Result<(Vec<Self>, Tower)> {
+        let (targets, tower) =
+            Self::place(worker, path, capacity, lanes, Route::Serving { queue })?;
+        Ok((targets, tower.context("missing Inkling serving projector")?))
     }
 
     fn place(
@@ -184,16 +197,29 @@ impl<'a> Target<'a> {
         path: &std::path::Path,
         capacity: usize,
         lanes: usize,
-        bundled: bool,
-    ) -> Result<Vec<Self>> {
+        route: Route,
+    ) -> Result<(Vec<Self>, Option<Tower>)> {
+        let bundled = matches!(route, Route::Bundled);
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
         ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
         let d = worker.device;
         let set = VerifiedSet::open(path)?;
-        let lease = admission::reserve(d, path, &set, capacity, lanes, bundled)?;
+        let lease = admission::reserve(d, path, &set, capacity, lanes, route)?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
-        let targets = mlx_native::metal::objc::rc::autoreleasepool(|| {
+        let (targets, tower) = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<_> {
+            // Read both from one immutable generation. physical_weights
+            // validates the full retained set again after placement.
+            let tower = if matches!(route, Route::Serving { .. }) {
+                let tower = Tower::from_set(&set)?;
+                ensure!(
+                    tower.device().registry_id() == d.registry_id(),
+                    "Inkling projector device mismatch"
+                );
+                Some(tower)
+            } else {
+                None
+            };
             let (shared, layers) = load::physical_weights(d, &set, bundled)?;
             let draft = bundled
                 .then(|| draft::Model::load(d, &set, &shared))
@@ -207,14 +233,15 @@ impl<'a> Target<'a> {
                 joint: RefCell::default(),
                 _queue: queue,
             });
-            (0..lanes)
+            let targets = (0..lanes)
                 .map(|_| Self::new(worker, Rc::clone(&bank), Rc::clone(&pool), capacity, VOCAB))
-                .collect::<Result<Vec<_>>>()
+                .collect::<Result<Vec<_>>>()?;
+            Ok((targets, tower))
         })?;
         // All lanes share one reservation. Check actual growth once after
         // placing the entire cohort and before publishing any lane.
         targets[0].observe()?;
-        Ok(targets)
+        Ok((targets, tower))
     }
 
     fn new(

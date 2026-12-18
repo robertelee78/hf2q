@@ -116,7 +116,8 @@ fn serve_once(
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
     let archive = archive(args)?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&args.source)?)?);
-    let targets = Target::load_lanes(worker, &args.model, context, slots)?;
+    let (targets, tower) =
+        Target::load_serving(worker, &args.model, context, slots, config.queue_capacity)?;
     let target = &targets[0];
     let (router, mut jobs) = activate(
         AppState::new(config),
@@ -158,7 +159,7 @@ fn serve_once(
     );
     let result = admission::serve(targets, |targets| {
         schedule::run(
-            targets, archive, &mut jobs, &vocab, &stopping, trace, schedule,
+            targets, tower, archive, &mut jobs, &vocab, &stopping, trace, schedule,
         )
     })
     .and_then(|()| {
