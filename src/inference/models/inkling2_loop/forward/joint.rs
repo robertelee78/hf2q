@@ -46,6 +46,7 @@ pub(super) struct Scratch {
 
 struct Wave {
     gates: depth::Gates,
+    follow: depth::Follow,
     live: MlxBuffer,
     blocks: [MlxBuffer; 4],
     bank: [MlxBuffer; 2],
@@ -58,6 +59,7 @@ impl Scratch {
             let plane = || alloc(d, DType::F32, &[n, WIDTH]);
             self.wave = Some(Wave {
                 gates: depth::Gates::new(d, n)?,
+                follow: depth::Follow::new(d, n)?,
                 live: plane()?,
                 blocks: [plane()?, plane()?, plane()?, plane()?],
                 bank: [plane()?, plane()?],
@@ -102,10 +104,18 @@ impl Wave {
     }
 }
 
-fn attention(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit) -> Result<()> {
+// True only if we also completed the FFN before returning service.
+fn attention(
+    lanes: &mut [&mut Target<'_>],
+    bank: &Bank<'_>,
+    w: &Weights,
+    v: Visit,
+    pair: bool,
+    until: Option<Instant>,
+) -> Result<bool> {
     let ctl = bank.depth.as_ref().context("missing joint controller")?;
     let mut scratch = bank.joint.borrow_mut();
-    let (wave, _) = scratch.wave(lanes[0].ops.device, lanes.len())?;
+    let (wave, experts) = scratch.wave(lanes[0].ops.device, lanes.len())?;
     let blocks = (v.physical as usize).div_ceil(6);
     let mut branches = Vec::with_capacity(lanes.len());
     for (i, lane) in lanes.iter_mut().enumerate() {
@@ -123,6 +133,19 @@ fn attention(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Vis
             live: &p.live,
         });
     }
+    let follow = if pair {
+        Some(packed::Follow {
+            ctl,
+            live: &wave.live,
+            depth: &mut wave.follow,
+            experts,
+            blocks: &wave.blocks[..blocks],
+            message: (v.pass > 1).then(|| wave.gates.ffn_message()).transpose()?,
+            until,
+        })
+    } else {
+        None
+    };
     let (paths, cmd) = wave.gates.encode(
         branches[0].ops,
         ctl,
@@ -133,8 +156,26 @@ fn attention(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Vis
         &wave.bank,
         false,
     )?;
-    let output = packed::attend(w, &mut branches, paths, cmd)?;
+    let output = packed::attend(w, &mut branches, paths, cmd, follow)?;
     wave.gates.check(v, false)?;
+    let output = match output {
+        packed::Output::Split(rows) => rows,
+        packed::Output::Joined(rows) => {
+            for (lane, result) in lanes.iter_mut().zip(rows) {
+                let p = lane.pending.as_mut().unwrap();
+                if v.physical % 6 == 0 {
+                    p.blocks.push(std::mem::take(&mut p.live));
+                }
+                p.live = result;
+                ensure!(
+                    lane.slots[v.cache_slot as usize].cursor() == lane.cursor,
+                    "wrong joint FFN position"
+                );
+                p.logical += 1;
+            }
+            return Ok(true);
+        }
+    };
     for (i, (lane, mut result)) in lanes.iter_mut().zip(output).enumerate() {
         let p = lane.pending.as_mut().unwrap();
         if v.physical % 6 == 0 {
@@ -145,7 +186,7 @@ fn attention(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Vis
         }
         p.ffn = Some(result);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn experts(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit) -> Result<()> {
@@ -230,7 +271,10 @@ fn evaluate(lanes: &mut [&mut Target<'_>], stages: usize, until: Option<Instant>
         let visit = plan[at / 2];
         let weights = &bank.layers[visit.physical as usize];
         if at % 2 == 0 {
-            attention(lanes, &bank, weights, visit)?;
+            let pair = lanes.len() > 1 && stages - width.stages() >= 2;
+            if attention(lanes, &bank, weights, visit, pair, until)? {
+                width.experts += 1;
+            }
             width.attention += 1;
         } else {
             experts(lanes, &bank, weights, visit)?;

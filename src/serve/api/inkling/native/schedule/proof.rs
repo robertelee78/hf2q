@@ -276,7 +276,7 @@ fn converted_cohort() -> Result<()> {
                 );
             }
         }
-        let mut ticks = 0;
+        let mut served = 0;
         while owner.lanes.iter().any(|l| l.active.is_some()) {
             let SchedulerStep::Decode { mut handles } = owner
                 .scheduler
@@ -285,16 +285,23 @@ fn converted_cohort() -> Result<()> {
             else {
                 anyhow::bail!("missing ready decoders");
             };
-            if name == "group" && ticks == 98 {
+            // Force a one-credit split after the first head, then disconnect
+            // before its FFN. Count service, not scheduler iterations.
+            let budget = if name == "group" && served == 97 * 4 {
+                4
+            } else {
+                STAGES
+            };
+            if name == "group" && served == 98 * 4 {
                 consumers[0].close();
             }
             owner.round += 1;
-            let used = owner.decode(&mut handles, &mut next, STAGES, deadline)?;
+            let used = owner.decode(&mut handles, &mut next, budget, deadline)?;
             ensure!(
-                (1..=STAGES).contains(&used),
+                (1..=budget).contains(&used),
                 "decoder timed out or overspent"
             );
-            ticks += 1;
+            served += used;
         }
     }
     drop(owner);

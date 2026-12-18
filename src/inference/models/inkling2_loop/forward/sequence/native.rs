@@ -330,12 +330,15 @@ pub(in super::super) struct Writeback {
 impl Writeback {
     pub(in super::super) fn new(d: &MlxDevice, live: MlxBuffer) -> Result<Self> {
         let result = alloc(d, DType::F32, live.shape())?;
-        Ok(Self {
+        Ok(Self::into_plane(live, result))
+    }
+    pub(super) fn into_plane(live: MlxBuffer, result: MlxBuffer) -> Self {
+        Self {
             live,
             result,
             writer: None,
             save: None,
-        })
+        }
     }
 
     pub(in super::super) fn row(d: &MlxDevice, live: &[f32]) -> Result<Self> {

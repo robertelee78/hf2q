@@ -43,12 +43,49 @@ impl Plane {
     }
 }
 
+pub(in super::super) struct Follow<'a> {
+    pub(in super::super) ctl: &'a state::ordered::gate::Controller,
+    pub(in super::super) depth: &'a mut depth::Follow,
+    pub(in super::super) experts: &'a mut moe::Scratch,
+    pub(in super::super) blocks: &'a [MlxBuffer],
+    pub(in super::super) live: &'a MlxBuffer,
+    pub(in super::super) message: Option<MlxBuffer>,
+    pub(in super::super) until: Option<Instant>,
+}
+pub(in super::super) enum Output {
+    Split(Vec<Attention>),
+    Joined(Vec<Vec<f32>>),
+}
+fn row(plane: &MlxBuffer, i: usize) -> Result<MlxBuffer> {
+    Ok(plane
+        .slice_view((4 * i * WIDTH) as u64, WIDTH)
+        .with_shape(vec![1, WIDTH])?)
+}
+
+// The FFN projection is packed, but its writer owns one history per slot.
+// Restore that slot's raw plane even when encoding the writer fails.
+fn write_expert(
+    slot: &mut Slot,
+    ops: &Ops<'_>,
+    w: &Weights,
+    batch: state::Batch,
+    write: &mut native::Writeback,
+    mut view: MlxBuffer,
+    e: &mut mlx_native::CommandEncoder,
+) -> Result<()> {
+    std::mem::swap(&mut slot.row.raw[3], &mut view);
+    let result = slot.encode_writer(ops, w, batch, write, true, false, e);
+    std::mem::swap(&mut slot.row.raw[3], &mut view);
+    result
+}
+
 pub(in super::super) fn attend(
     w: &Weights,
     branches: &mut [Branch<'_, '_>],
     paths: &[depth::Gate],
     mut e: mlx_native::CommandEncoder,
-) -> Result<Vec<Attention>> {
+    follow: Option<Follow<'_>>,
+) -> Result<Output> {
     let batches = branches
         .iter()
         .map(|b| b.slot.visit_batch(w, b.live))
@@ -114,14 +151,43 @@ pub(in super::super) fn attend(
         let writes = branches
             .iter()
             .zip(&batches)
-            .map(|(b, &batch)| {
-                let mut write = native::Writeback::row(b.ops.device, b.live)?;
+            .enumerate()
+            .map(|(i, (b, &batch))| {
+                let mut write = if let Some(f) = &follow {
+                    native::Writeback::into_plane(row(f.live, i)?, row(&f.depth.residual, i)?)
+                } else {
+                    native::Writeback::row(b.ops.device, b.live)?
+                };
                 b.slot
                     .encode_writer(b.ops, w, batch, &mut write, false, false, &mut e)?;
                 Ok(write)
             })
             .collect::<Result<Vec<_>>>()?;
-        e.commit_and_wait()?;
+        let mut finished = Vec::new();
+        if let Some(f) = follow.filter(|f| f.until.is_none_or(|end| Instant::now() < end)) {
+            let input = f.depth.encode(
+                &mut e,
+                branches[0].ops,
+                f.ctl,
+                w,
+                f.blocks,
+                f.live,
+                f.message.as_ref(),
+            )?;
+            let (raw, status) = f.experts.packed(branches[0].ops, w, input, &mut e)?;
+            finished.reserve_exact(n);
+            for (i, (b, &batch)) in branches.iter_mut().zip(&batches).enumerate() {
+                let mut write = native::Writeback::new(d, row(&f.depth.residual, i)?)?;
+                write_expert(b.slot, b.ops, w, batch, &mut write, row(raw, i)?, &mut e)?;
+                finished.push(write);
+            }
+            e.commit_and_wait()?;
+            finite("residual", f.depth.residual.as_logical_slice()?)?;
+            f.depth.check()?;
+            moe::check_status(status, w)?;
+        } else {
+            e.commit_and_wait()?;
+        }
         for path in paths {
             path.check()?;
         }
@@ -133,12 +199,23 @@ pub(in super::super) fn attend(
             check_projection("attn_output.weight", b.slot.row.raw[2].as_logical_slice()?)?;
             b.slot.check_gate(&mut trace)?;
         }
-        Ok(writes)
+        Ok((writes, finished))
     })();
     for plane in &mut planes {
         plane.swap(branches);
     }
-    let writes = result?;
+    let (writes, finished) = result?;
+    // Joined writers have already committed the packed K, V and raw rings
+    // behind the row journal. Only a split visit needs per-slot history.
+    if !finished.is_empty() {
+        let mut rows = Vec::with_capacity(n);
+        for (b, write) in branches.iter_mut().zip(finished) {
+            b.slot
+                .finish_output(write.result.as_logical_slice()?, &mut trace)?;
+            rows.push(floats(&write.result)?);
+        }
+        return Ok(Output::Joined(rows));
+    }
     // Only K, V and the projected attention output survive to FFN commit.
     // Both the convolution and the history writer round raw F32 to BF16.
     for plane in planes.iter().filter(|p| p.history) {
@@ -160,7 +237,8 @@ pub(in super::super) fn attend(
                 messages: None,
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .map(Output::Split)
 }
 
 pub(in super::super) fn finish(
@@ -175,11 +253,6 @@ pub(in super::super) fn finish(
     let index = v.cache_slot as usize;
     let mut trace = Trace::default();
     let mut writes = Vec::with_capacity(lanes.len());
-    let row = |plane: &MlxBuffer, i: usize| -> Result<MlxBuffer> {
-        Ok(plane
-            .slice_view((4 * i * WIDTH) as u64, WIDTH)
-            .with_shape(vec![1, WIDTH])?)
-    };
     // A single-lane reservation owns only the lane's own expert workspace.
     if let [lane] = lanes {
         let mut write = native::Writeback::new(lane.ops.device, row(live, 0)?)?;
@@ -205,13 +278,7 @@ pub(in super::super) fn finish(
             let slot = &mut lane.slots[index];
             let batch = slot.pending_batch(w, residual)?;
             let mut write = native::Writeback::new(lane.ops.device, row(live, i)?)?;
-            // Both consumers round F32 on read. Keep the root alive through
-            // the fence; restore slot ownership even on an encoding error.
-            let mut view = row(raw, i)?;
-            std::mem::swap(&mut slot.row.raw[3], &mut view);
-            let result = slot.encode_writer(&lane.ops, w, batch, &mut write, true, false, &mut e);
-            std::mem::swap(&mut slot.row.raw[3], &mut view);
-            result?;
+            write_expert(slot, &lane.ops, w, batch, &mut write, row(raw, i)?, &mut e)?;
             writes.push(write);
         }
         e.commit_and_wait()?;

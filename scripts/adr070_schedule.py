@@ -97,10 +97,10 @@ def cancel(api):
 
 
 def joint_widths(turns):
-    """Count actual body and head submissions, not concurrent requests.
+    """Count actual body stages and heads, not concurrent requests.
 
-    Members are logged consecutively in packed row order. Only a completed
-    stage is a submission; an expired time slice may have packed no work.
+    Members are logged consecutively in packed row order. A submission can
+    join attention and experts. An expired slice may have packed no work.
     """
     submissions = {name: defaultdict(int) for name in ('attention','experts','head_rows')}
     for rows in turns.values():
@@ -116,9 +116,11 @@ def joint_widths(turns):
             group = rows[i:i+n]
             check(len({r['slot'] for r in group}) == n, group)
             stages = width['attention'] + width['experts'] + int(width['head_rows'] != 0)
-            check(stages in (0, 1) and width['head_rows'] in (0,n), group)
+            check(width['attention'] in (0, 1) and width['experts'] in (0, 1), group)
+            check(width['head_rows'] in (0, n) and (not width['head_rows'] or stages == 1), group)
             for j, r in enumerate(group):
                 check(r['joint'] == [width,j] and r['phase']=='decode' and r['stages']==stages, r)
+                check(stages <= r['cap'] <= 2, r)
                 check(r['after'] - r['before'] == int(width['head_rows'] == n), r)
             for name, counts in submissions.items():
                 if width[name]:
@@ -143,7 +145,7 @@ def report(api):
     for rows in turns.values():
         phases = [r['phase'] for r in rows]
         check(phases == sorted(phases), rows)  # decode before prefill
-        check(all(0 <= r['stages'] <= r['cap'] and 0 <= r['after']-r['before'] <= 1 for r in rows), rows)
+        check(all(0 <= r['stages'] <= r['cap'] and r['before'] <= r['after'] for r in rows), rows)
         check(sum(r['stages'] for r in rows) <= 24, rows)
         mixed += int(len(set(phases)) == 2)
         widths[len({r['slot'] for r in rows if r['stages']})] += 1
@@ -164,13 +166,17 @@ def report(api):
         cursor = prompt['cached']
         stages = 0
         for r in rows:
-            check(r['before'] == cursor, r)
+            remaining = len(prompt['ids']) - cursor
+            check(r['before'] == cursor and r['phase'] == ('prefill' if remaining > 0 else 'decode'), r)
             stages += r['stages']
             if r['after'] != cursor:
-                cursor += 1
+                block, offset = divmod(cursor, 1024)
+                limit = 128 if not block else max(1, 64 // (block + 1))
+                cursor += min(remaining, limit, 1024 - offset) if remaining > 0 else 1
+                check(cursor == r['after'], r)
                 check(stages == (96 if cursor < len(prompt['ids']) else 97), r)
                 stages = 0
-        check(not stages and cursor >= len(prompt['ids']), key)
+        check(not stages and cursor == len(prompt['ids']) + len(output['ids']), key)
         api.log('service', name=label, id=key, slot=rows[0]['slot'], generation=rows[0]['generation'],
                 slices=len(rows), committed=cursor, max_slice_ns=max(r['elapsed_ns'] for r in rows),
                 max_service_gap_ns=max((b['job_ns']-a['job_ns'] for a,b in zip(rows,rows[1:])), default=0))
@@ -206,7 +212,9 @@ def main():
     history = []
     with ThreadPoolExecutor(4) as pool:
         for case in ('cold', 'warm'):
-            history.append(user(' red' * 128 + '\nReturn exactly BLUE'))
+            # Multiple full tiles and a ragged suffix keep the long lane
+            # in prefill until the three complete short streams finish.
+            history.append(user(' red' * 3072 + '\nReturn exactly BLUE'))
             # Submit shorts only once the long suffix is actually in flight.
             with api.args.schedule.open() as events:
                 events.seek(0, 2)

@@ -359,14 +359,17 @@ impl Plan {
                     times(7, p(4 * W)?)?,
                     lane.prompt_scratch,
                     // Joint depth producer: seven source planes, two mixes
-                    // (values and stats each), three independent gate paths.
+                    // (values and stats each), plus the joined FFN residual,
+                    // mix and fourth gate kept through the same fence.
+                    times(2, p(4 * W)?)?,
+                    p(4 * 2 * 5)?,
                     times(7, p(4 * W)?)?,
                     p(4 * 3 * W)?,
                     p(4 * 3 * 2 * 5)?,
                     p(4 * 4 * W)?,
                     p(4 * 4 * 2 * 2)?,
                     times(
-                        3,
+                        4,
                         sum(&[p(4 * 2 * W)?, p(4 * 64)?, times(2, p(4 * W)?)?, p(2 * W)?])?,
                     )?,
                     times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),

@@ -334,6 +334,54 @@ pub(super) struct Gate {
     gated: bool,
 }
 impl Gate {
+    fn new(d: &MlxDevice, rows: usize) -> Result<Gate> {
+        Ok(Gate {
+            pair: alloc(d, DType::F32, &[rows, 2 * WIDTH])?,
+            mid: alloc(d, DType::F32, &[rows, 64])?,
+            forget: alloc(d, DType::F32, &[rows, WIDTH])?,
+            gain: alloc(d, DType::F32, &[rows, WIDTH])?,
+            result: alloc(d, DType::BF16, &[rows, WIDTH])?,
+            gated: false,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        ctl: &state::ordered::gate::Controller,
+        w: &Weights,
+        x: &MlxBuffer,
+        gamma: &MlxBuffer,
+        i: usize,
+        msg: Option<&MlxBuffer>,
+    ) -> Result<()> {
+        self.gated = msg.is_some();
+        if let Some(message) = msg {
+            ctl.tile(
+                e,
+                r,
+                d,
+                x,
+                message,
+                &self.pair,
+                &self.mid,
+                &self.forget,
+                &self.gain,
+                gamma,
+                w.get(DOWN[i])?,
+                w.get(FORGET_GAIN[2 * i])?,
+                w.get(FORGET_GAIN[2 * i + 1])?,
+                &self.result,
+            )?;
+        } else {
+            ctl.chain_norm(e, r, d, x, gamma, &self.result)?;
+        }
+
+        Ok(())
+    }
+
     // A separate GPU scan loses to the vectorized host check on short tiles.
     // The existing half-visit fence also drains this check on longer prompts.
     pub(super) fn device_check(&self) -> bool {
@@ -383,18 +431,73 @@ pub(super) enum Streams<'a> {
     Gated(&'a [Gate], mlx_native::CommandEncoder),
 }
 
+// The FFN can consume the fourth message before the attention fence.
+// Keep both mixes and all checked gate intermediates distinct until then.
+pub(super) struct Follow {
+    mix: Mix,
+    gate: Gate,
+    pub(super) residual: MlxBuffer,
+}
+impl Follow {
+    pub(super) fn new(d: &MlxDevice, n: usize) -> Result<Self> {
+        Ok(Self {
+            mix: Mix::new(d, n, 1, 5)?,
+            gate: Gate::new(d, n)?,
+            residual: alloc(d, DType::F32, &[n, WIDTH])?,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode(
+        &mut self,
+        e: &mut mlx_native::CommandEncoder,
+        o: &Ops<'_>,
+        ctl: &state::ordered::gate::Controller,
+        w: &Weights,
+        blocks: &[MlxBuffer],
+        live: &MlxBuffer,
+        message: Option<&MlxBuffer>,
+    ) -> Result<&MlxBuffer> {
+        let d = o.device;
+        let r = &mut *o.registry.borrow_mut();
+        let mut planes = [&self.residual; 5];
+        for (dst, src) in planes.iter_mut().zip(blocks) {
+            *dst = src;
+        }
+        // At a boundary the incoming live plane is also the next saved
+        // block. Bind it directly; every lane still owns its host copy.
+        let mut n = blocks.len();
+        if w.physical() % 6 == 0 {
+            planes[n] = live;
+            n += 1;
+        }
+        self.mix
+            .encode(e, r, d, ctl, &planes[..=n], w.get("ffn_depth_query")?)?;
+        self.gate.encode(
+            e,
+            r,
+            d,
+            ctl,
+            w,
+            &self.mix.plane(0)?,
+            w.get("ffn_norm.weight")?,
+            3,
+            message,
+        )?;
+        Ok(&self.gate.result)
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        self.mix.check()?;
+        self.gate.check()
+    }
+}
+
 impl Gates {
+    pub(super) fn ffn_message(&self) -> Result<MlxBuffer> {
+        self.messages.plane(3)
+    }
+
     pub(super) fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
-        let gate = || -> Result<Gate> {
-            Ok(Gate {
-                pair: alloc(d, DType::F32, &[rows, 2 * WIDTH])?,
-                mid: alloc(d, DType::F32, &[rows, 64])?,
-                forget: alloc(d, DType::F32, &[rows, WIDTH])?,
-                gain: alloc(d, DType::F32, &[rows, WIDTH])?,
-                result: alloc(d, DType::BF16, &[rows, WIDTH])?,
-                gated: false,
-            })
-        };
+        let gate = || Gate::new(d, rows);
         Ok(Self {
             depth: Mix::new(d, rows, 3, 5)?,
             messages: Mix::new(d, rows, 4, 2)?,
@@ -476,28 +579,9 @@ impl Gates {
             } else {
                 "attn_norm.weight"
             })?;
-            path.gated = gated;
-            if gated {
-                let i = if ffn { 3 } else { j };
-                ctl.tile(
-                    &mut e,
-                    r,
-                    d,
-                    x,
-                    &self.messages.plane(i)?,
-                    &path.pair,
-                    &path.mid,
-                    &path.forget,
-                    &path.gain,
-                    gamma,
-                    w.get(DOWN[i])?,
-                    w.get(FORGET_GAIN[2 * i])?,
-                    w.get(FORGET_GAIN[2 * i + 1])?,
-                    &path.result,
-                )?;
-            } else {
-                ctl.chain_norm(&mut e, r, d, x, gamma, &path.result)?;
-            }
+            let i = if ffn { 3 } else { j };
+            let message = gated.then(|| self.messages.plane(i)).transpose()?;
+            path.encode(&mut e, r, d, ctl, w, x, gamma, i, message.as_ref())?;
         }
         Ok((paths, e))
     }
