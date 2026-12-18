@@ -12,12 +12,16 @@ pub(in super::super) struct Span {
 }
 
 impl Span {
-    pub(in super::super) fn begin(t: &mut Target<'_>, ids: &[u32]) -> Result<Self> {
+    pub(in super::super) fn begin(
+        t: &mut Target<'_>,
+        mut inputs: impl ExactSizeIterator<Item = InputKey> + DoubleEndedIterator,
+    ) -> Result<Self> {
         let start = t.cursor;
-        let end = start + ids.len();
-        let (&last, rest) = ids.split_last().context("empty Inkling span")?;
-        let previous = rest.iter().copied().fold(t.state.prefix, extend);
-        let prefix = extend(previous, last);
+        let n = inputs.len();
+        let end = start + n;
+        let last = inputs.next_back().context("empty Inkling span")?;
+        let previous = inputs.fold(t.state.prefix, |key, input| input.append(key));
+        let prefix = last.append(previous);
         let cells = t
             .slots
             .iter()
@@ -46,7 +50,7 @@ impl Span {
                 if i == 2 {
                     history.push(trim.len());
                 }
-                if i >= 2 && ids.len() > 4 {
+                if i >= 2 && n > 4 {
                     trim.resize(trim.len() + r.len(), 0);
                 } else if !r.is_empty() {
                     trim.extend_from_slice(&plane[r]);

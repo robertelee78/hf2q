@@ -15,9 +15,10 @@ fn image_suffix_and_short_sse() -> Result<()> {
     let path = PathBuf::from(env::var("HF2Q_INKLING_C2")?);
     let source = PathBuf::from(env::var("HF2Q_INKLING_SOURCE")?);
     let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
+    // One native image spanning three full tiles and a ragged tail.
     let image = ImageSize {
-        width: 319,
-        height: 319,
+        width: 879,
+        height: 879,
     };
     let chat: Chat = serde_json::from_value(
         json!({"reasoning_effort":"none","messages":[{"role":"user","content":[
@@ -27,17 +28,19 @@ fn image_suffix_and_short_sse() -> Result<()> {
     let span = &prompt.images[0];
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
-    let (targets, mut tower) = Target::load_serving(&worker, &path, 256, 2, 2)?;
+    let (targets, mut tower) = Target::load_serving(&worker, &path, 512, 2, 2)?;
     let soft = {
-        let bytes = [213u8, 9, 72].repeat(319 * 319);
+        let width = image.width as usize;
+        let height = image.height as usize;
+        let bytes = [213u8, 9, 72].repeat(width * height);
         let images = [Image {
             bytes: &bytes,
-            width: 319,
-            height: 319,
+            width,
+            height,
             channels: 3,
-            grid: [1, 8, 8],
+            grid: image.grid(),
         }];
-        let batch = Batch::admit(&images, 128, 2 << 30)?;
+        let batch = Batch::admit(&images, 512, vision::serving_bytes(512))?;
         let mut rows = tower.forward(&batch)?;
         let output = rows.pop().context("no projected image")?;
         let values = output.as_slice::<f32>()?;
@@ -183,6 +186,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
     }
     let first = *semantic.first().context("no semantic SSE progress")?;
     let mut committed = Vec::new();
+    let mut next_patch = span.start;
     let mut round = 0;
     let mut spent = 0;
     for line in BufReader::new(File::open(file)?).lines() {
@@ -195,11 +199,21 @@ fn image_suffix_and_short_sse() -> Result<()> {
         spent += r["stages"].as_u64().unwrap() as usize;
         ensure!(spent <= STAGES, "aggregate stage overrun");
         if r["image"] == true && r["after"] != r["before"] {
+            let before = r["before"].as_u64().unwrap() as usize;
+            let after = r["after"].as_u64().unwrap() as usize;
+            ensure!(
+                before == next_patch
+                    && after > before
+                    && after <= span.end
+                    && after - before <= Target::PREFILL_ROWS,
+                "noncontiguous projected tile"
+            );
+            next_patch = after;
             committed.push(r["job_ns"].as_u64().unwrap() as u128);
         }
     }
     ensure!(
-        committed.len() == span.len() && committed[0] < first && first < *committed.last().unwrap(),
+        next_patch == span.end && committed[0] < first && first < *committed.last().unwrap(),
         "SSE did not progress inside projected suffix"
     );
     let gaps: Vec<_> = semantic.windows(2).map(|w| w[1] - w[0]).collect();

@@ -329,9 +329,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                         execution.before_image()?;
                     }
                     let offset = (before - s.start) * 2304;
-                    execution
-                        .target()
-                        .begin_image_row(&s.rows[offset..offset + 2304], false)?;
+                    execution.target().begin_image_prefill(&s.rows[offset..])?;
                 } else if prefill {
                     // Tile text up to the next soft span; the renderer's END
                     // and subsequent text, never a patch, own the final head.

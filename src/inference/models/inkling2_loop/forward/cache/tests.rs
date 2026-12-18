@@ -39,6 +39,79 @@ fn record(case: &str, row: Row) -> Result<Row> {
     Ok(row)
 }
 
+#[test]
+#[ignore = "exclusive Metal, paired C2 projection and converted target"]
+fn projected_tiles() -> Result<()> {
+    use crate::inference::models::inkling2_loop::vision::{self, Batch, Image};
+    let _guard = crate::inference::hf2q_gpu_test_lock();
+    let d = MlxDevice::new()?;
+    let worker = Worker::new(&d);
+    let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
+    let (mut targets, mut tower) = Target::load_serving(&worker, &path, 2048, 1, 1)?;
+    let mut t = targets.pop().unwrap();
+    let pixels: Vec<_> = (0..641 * 319 * 4).map(|i| i as u8).collect();
+    let images = [Image {
+        bytes: &pixels,
+        width: 641,
+        height: 319,
+        channels: 4,
+        grid: [1, 8, 17],
+    }];
+    let batch = Batch::admit(&images, 136, vision::serving_bytes(136))?;
+    let projected = tower.forward(&batch)?.pop().unwrap();
+    let rows = projected.as_slice::<f32>()?;
+    let deadline = || Instant::now() + std::time::Duration::from_secs(120);
+    for (start, n) in [(0, 128), (1021, 136), (1023, 8)] {
+        let values = &rows[..n * WIDTH];
+        seed(&mut t, start)?;
+        for row in values.chunks_exact(WIDTH) {
+            t.begin_image_row(row, false)?;
+            assert!(matches!(
+                t.resume_row(96, deadline())?.result,
+                Poll::Ready(None)
+            ));
+        }
+        let state = fingerprint(&t)?;
+        let expected = t.token(crate::core::inkling_encoding::END)?;
+        let after = fingerprint(&t)?;
+        seed(&mut t, start)?;
+        let before = fingerprint(&t)?;
+        t.begin_image_prefill(values)?;
+        assert!(t.resume_row(37, deadline())?.result.is_pending());
+        t.cancel_row()?;
+        assert_eq!(fingerprint(&t)?, before);
+        let mut widths = Vec::new();
+        while t.position() < start + n {
+            let at = t.position();
+            t.begin_image_prefill(&values[(at - start) * WIDTH..])?;
+            loop {
+                match t.resume_row(7, deadline())?.result {
+                    Poll::Ready(None) => break,
+                    Poll::Ready(Some(_)) => anyhow::bail!("head on image"),
+                    Poll::Pending => assert_eq!(t.position(), at),
+                }
+            }
+            widths.push(t.position() - at);
+        }
+        assert_eq!(fingerprint(&t)?, state);
+        t.trim(start + n - 1)?;
+        t.begin_image_prefill(&values[(n - 1) * WIDTH..])?;
+        assert!(matches!(
+            t.resume_row(96, deadline())?.result,
+            Poll::Ready(None)
+        ));
+        assert_eq!(fingerprint(&t)?, state);
+        let row = t.token(crate::core::inkling_encoding::END)?;
+        equal(&expected, &row);
+        assert_eq!(fingerprint(&t)?, after);
+        eprintln!(
+            "{}",
+            json!({"start":start,"tiles":widths,"state":hex::encode(state),"logits":hex::encode(Sha256::digest(bytemuck::cast_slice::<f32,u8>(&row.logits)))})
+        );
+    }
+    drop(projected);
+    tower.settle()
+}
 fn schedules(t: &mut Target<'_>) -> Result<Row> {
     let ids = [1, 7, 2, 11, 3];
     let mode = if t.valid == VOCAB { "official" } else { "tiny" };
