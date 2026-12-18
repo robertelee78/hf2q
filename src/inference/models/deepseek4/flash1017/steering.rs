@@ -9,6 +9,7 @@ use crate::inference::glp::{apply_layer_gpu_in_session, apply_layer_gpu_mhc_in_s
 pub(crate) enum Hook<'a> {
     Apply(&'a BoundGlp),
     Capture(&'a Capture),
+    Imatrix(&'a imatrix::Tap),
 }
 
 pub(crate) struct Capture {

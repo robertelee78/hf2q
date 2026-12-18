@@ -41,7 +41,11 @@ fn site(cfg: &CalibrateConfig) -> Result<GlpHookPoint> {
 
 /// A calibration observation never supplies a prefix for another prompt or
 /// another dose. Discard even the last committed checkpoint on a failed arm.
-fn cold(session: &mut PrefixSession, ids: &[u32], hook: Option<Hook<'_>>) -> Result<MlxBuffer> {
+pub(super) fn cold(
+    session: &mut PrefixSession,
+    ids: &[u32],
+    hook: Option<Hook<'_>>,
+) -> Result<MlxBuffer> {
     session.reset()?;
     let result = session.prefill_with(
         ids,

@@ -1,0 +1,1128 @@
+{
+  "audit": {
+    "assignments_per_bank": 382740,
+    "layers": [
+      {
+        "layer": 0,
+        "max": 5482,
+        "min": 16,
+        "sum2": {
+          "down": 271222.05027853895,
+          "gate": 28415356.83210468,
+          "up": 28415356.83210468
+        },
+        "zero": []
+      },
+      {
+        "layer": 1,
+        "max": 7639,
+        "min": 4,
+        "sum2": {
+          "down": 178365.01163638083,
+          "gate": 30502710.29717578,
+          "up": 30502710.29717578
+        },
+        "zero": []
+      },
+      {
+        "layer": 2,
+        "max": 7779,
+        "min": 0,
+        "sum2": {
+          "down": 278039.00264915184,
+          "gate": 37801328.3984627,
+          "up": 37801328.3984627
+        },
+        "zero": [
+          371
+        ]
+      },
+      {
+        "layer": 3,
+        "max": 9609,
+        "min": 0,
+        "sum2": {
+          "down": 367970.83868626977,
+          "gate": 48401105.411458075,
+          "up": 48401105.411458075
+        },
+        "zero": [
+          41
+        ]
+      },
+      {
+        "layer": 4,
+        "max": 11595,
+        "min": 0,
+        "sum2": {
+          "down": 438681.99984960974,
+          "gate": 54715725.63813709,
+          "up": 54715725.63813709
+        },
+        "zero": [
+          283
+        ]
+      },
+      {
+        "layer": 5,
+        "max": 22306,
+        "min": 4,
+        "sum2": {
+          "down": 481308.7533467514,
+          "gate": 60191747.418563165,
+          "up": 60191747.418563165
+        },
+        "zero": []
+      },
+      {
+        "layer": 6,
+        "max": 9949,
+        "min": 0,
+        "sum2": {
+          "down": 660933.22772498,
+          "gate": 76267645.40442398,
+          "up": 76267645.40442398
+        },
+        "zero": [
+          334
+        ]
+      },
+      {
+        "layer": 7,
+        "max": 12514,
+        "min": 6,
+        "sum2": {
+          "down": 977458.2957778157,
+          "gate": 102548152.12068823,
+          "up": 102548152.12068823
+        },
+        "zero": []
+      },
+      {
+        "layer": 8,
+        "max": 17275,
+        "min": 6,
+        "sum2": {
+          "down": 681124.5564547083,
+          "gate": 89109349.58763926,
+          "up": 89109349.58763926
+        },
+        "zero": []
+      },
+      {
+        "layer": 9,
+        "max": 8452,
+        "min": 18,
+        "sum2": {
+          "down": 775342.3382132442,
+          "gate": 99534123.41154918,
+          "up": 99534123.41154918
+        },
+        "zero": []
+      },
+      {
+        "layer": 10,
+        "max": 29840,
+        "min": 1,
+        "sum2": {
+          "down": 692142.421460519,
+          "gate": 95856451.24155527,
+          "up": 95856451.24155527
+        },
+        "zero": []
+      },
+      {
+        "layer": 11,
+        "max": 18671,
+        "min": 17,
+        "sum2": {
+          "down": 899052.0148476667,
+          "gate": 111787399.01408793,
+          "up": 111787399.01408793
+        },
+        "zero": []
+      },
+      {
+        "layer": 12,
+        "max": 23336,
+        "min": 4,
+        "sum2": {
+          "down": 688183.214940121,
+          "gate": 103154441.26925404,
+          "up": 103154441.26925404
+        },
+        "zero": []
+      },
+      {
+        "layer": 13,
+        "max": 12090,
+        "min": 0,
+        "sum2": {
+          "down": 790472.5065148503,
+          "gate": 98121933.9014219,
+          "up": 98121933.9014219
+        },
+        "zero": [
+          230
+        ]
+      },
+      {
+        "layer": 14,
+        "max": 24510,
+        "min": 0,
+        "sum2": {
+          "down": 1493713.9673218555,
+          "gate": 133940837.34506883,
+          "up": 133940837.34506883
+        },
+        "zero": [
+          358
+        ]
+      },
+      {
+        "layer": 15,
+        "max": 6492,
+        "min": 0,
+        "sum2": {
+          "down": 87624969.11136478,
+          "gate": 690706430.6940846,
+          "up": 690706430.6940846
+        },
+        "zero": [
+          253
+        ]
+      },
+      {
+        "layer": 16,
+        "max": 11620,
+        "min": 1,
+        "sum2": {
+          "down": 2842414.252028808,
+          "gate": 198354324.9090675,
+          "up": 198354324.9090675
+        },
+        "zero": []
+      },
+      {
+        "layer": 17,
+        "max": 7620,
+        "min": 3,
+        "sum2": {
+          "down": 4721516.550925748,
+          "gate": 256859979.00867212,
+          "up": 256859979.00867212
+        },
+        "zero": []
+      },
+      {
+        "layer": 18,
+        "max": 23863,
+        "min": 0,
+        "sum2": {
+          "down": 8588768.10802651,
+          "gate": 300656538.6672943,
+          "up": 300656538.6672943
+        },
+        "zero": [
+          72,
+          197
+        ]
+      },
+      {
+        "layer": 19,
+        "max": 5987,
+        "min": 0,
+        "sum2": {
+          "down": 11012731.452427652,
+          "gate": 203645095.1501145,
+          "up": 203645095.1501145
+        },
+        "zero": [
+          44,
+          97,
+          132
+        ]
+      },
+      {
+        "layer": 20,
+        "max": 6903,
+        "min": 1,
+        "sum2": {
+          "down": 3456105.248636521,
+          "gate": 185875513.61715004,
+          "up": 185875513.61715004
+        },
+        "zero": []
+      },
+      {
+        "layer": 21,
+        "max": 6821,
+        "min": 0,
+        "sum2": {
+          "down": 4081103.534494381,
+          "gate": 220749970.0316668,
+          "up": 220749970.0316668
+        },
+        "zero": [
+          94,
+          207,
+          303
+        ]
+      },
+      {
+        "layer": 22,
+        "max": 7561,
+        "min": 0,
+        "sum2": {
+          "down": 6180051.616682146,
+          "gate": 274139514.0563666,
+          "up": 274139514.0563666
+        },
+        "zero": [
+          310
+        ]
+      },
+      {
+        "layer": 23,
+        "max": 6033,
+        "min": 0,
+        "sum2": {
+          "down": 11212363.198332906,
+          "gate": 318639513.02209795,
+          "up": 318639513.02209795
+        },
+        "zero": [
+          31,
+          40
+        ]
+      },
+      {
+        "layer": 24,
+        "max": 7244,
+        "min": 0,
+        "sum2": {
+          "down": 10115772.334216056,
+          "gate": 323909280.52028555,
+          "up": 323909280.52028555
+        },
+        "zero": [
+          350
+        ]
+      },
+      {
+        "layer": 25,
+        "max": 9185,
+        "min": 0,
+        "sum2": {
+          "down": 21464952.141091406,
+          "gate": 436181328.23044074,
+          "up": 436181328.23044074
+        },
+        "zero": [
+          85
+        ]
+      },
+      {
+        "layer": 26,
+        "max": 7273,
+        "min": 2,
+        "sum2": {
+          "down": 14721482.733382406,
+          "gate": 470555602.1277824,
+          "up": 470555602.1277824
+        },
+        "zero": []
+      },
+      {
+        "layer": 27,
+        "max": 7094,
+        "min": 0,
+        "sum2": {
+          "down": 12097739.299418176,
+          "gate": 416451873.4178316,
+          "up": 416451873.4178316
+        },
+        "zero": [
+          206,
+          260
+        ]
+      },
+      {
+        "layer": 28,
+        "max": 8727,
+        "min": 0,
+        "sum2": {
+          "down": 18286385.935624897,
+          "gate": 472691967.9252975,
+          "up": 472691967.9252975
+        },
+        "zero": [
+          306
+        ]
+      },
+      {
+        "layer": 29,
+        "max": 9191,
+        "min": 4,
+        "sum2": {
+          "down": 15119243.557212777,
+          "gate": 465357150.693259,
+          "up": 465357150.693259
+        },
+        "zero": []
+      },
+      {
+        "layer": 30,
+        "max": 6620,
+        "min": 0,
+        "sum2": {
+          "down": 13112146.845843898,
+          "gate": 453867290.1929363,
+          "up": 453867290.1929363
+        },
+        "zero": [
+          343
+        ]
+      },
+      {
+        "layer": 31,
+        "max": 7710,
+        "min": 0,
+        "sum2": {
+          "down": 11844926.92766238,
+          "gate": 471781377.74609,
+          "up": 471781377.74609
+        },
+        "zero": [
+          179,
+          292
+        ]
+      },
+      {
+        "layer": 32,
+        "max": 8660,
+        "min": 0,
+        "sum2": {
+          "down": 11603047.066290213,
+          "gate": 436160724.857965,
+          "up": 436160724.857965
+        },
+        "zero": [
+          104
+        ]
+      },
+      {
+        "layer": 33,
+        "max": 8662,
+        "min": 0,
+        "sum2": {
+          "down": 29102907.858379096,
+          "gate": 459817309.31589,
+          "up": 459817309.31589
+        },
+        "zero": [
+          132,
+          195,
+          336,
+          377
+        ]
+      },
+      {
+        "layer": 34,
+        "max": 9181,
+        "min": 0,
+        "sum2": {
+          "down": 15316265.367962247,
+          "gate": 457518299.9990628,
+          "up": 457518299.9990628
+        },
+        "zero": [
+          303,
+          320
+        ]
+      },
+      {
+        "layer": 35,
+        "max": 8394,
+        "min": 0,
+        "sum2": {
+          "down": 24206015.99854884,
+          "gate": 637585969.0851729,
+          "up": 637585969.0851729
+        },
+        "zero": [
+          32,
+          143,
+          148,
+          257,
+          375
+        ]
+      },
+      {
+        "layer": 36,
+        "max": 11774,
+        "min": 0,
+        "sum2": {
+          "down": 83144326.04034737,
+          "gate": 600586671.6634756,
+          "up": 600586671.6634756
+        },
+        "zero": [
+          49,
+          68,
+          75,
+          86,
+          131,
+          206
+        ]
+      },
+      {
+        "layer": 37,
+        "max": 9054,
+        "min": 0,
+        "sum2": {
+          "down": 85356926.60305227,
+          "gate": 620304935.4636787,
+          "up": 620304935.4636787
+        },
+        "zero": [
+          133,
+          193,
+          200,
+          342,
+          376
+        ]
+      },
+      {
+        "layer": 38,
+        "max": 8802,
+        "min": 0,
+        "sum2": {
+          "down": 385695118.44892585,
+          "gate": 583674745.5959059,
+          "up": 583674745.5959059
+        },
+        "zero": [
+          5,
+          72,
+          77,
+          143,
+          180,
+          223,
+          266,
+          275,
+          297,
+          330,
+          341,
+          358
+        ]
+      },
+      {
+        "layer": 39,
+        "max": 8040,
+        "min": 0,
+        "sum2": {
+          "down": 3476204732.6143794,
+          "gate": 488202697.592626,
+          "up": 488202697.592626
+        },
+        "zero": [
+          16,
+          43,
+          46,
+          57,
+          77,
+          143,
+          270,
+          280,
+          340
+        ]
+      }
+    ],
+    "meta": {
+      "general.type": "imatrix",
+      "imatrix.chunk_count": 250,
+      "imatrix.chunk_size": 256,
+      "imatrix.datasets": null
+    },
+    "rows": 63790,
+    "sha256": "0473a99bc87e915ab37f06636f53f5675adeafcb9a8c8f4d0106a6a565e48df0"
+  },
+  "audit_command": "uv run --offline --no-project --python 3.13 --with numpy==2.5.5 python -B scripts/verify_adr066_imatrix.py \"$NEW_GGUF\" --rows 63790 --chunks 250 --width 256",
+  "audit_sha256": "86c1620557d64daf8438eb053438d777ac660d2ea6f365a9662e4994f2b8a9a2",
+  "audit_source_sha256": "7ab5d57dc5c9c0c741f0b1b2c8e7a522e7f55e38e4f614809ebeb4c959e0e0cb",
+  "command": "HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served HF2Q_DEEPSEEK41_VISION=off HF2Q_DEEPSEEK41_SPECULATION=off HF2Q_DEEPSEEK_PREFILL_WINDOWS=16 hf2q imatrix \"$C9A\" --out \"$NEW_GGUF\"",
+  "descriptor_sha256": "bfdb4edace277538f1f9772aa6b08ffcb51a94d4dfe9e1b03497c30b63e5f483",
+  "elapsed_seconds": 297.55,
+  "host": {
+    "chip": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "os": "macOS 27.2.1 (26B131)"
+  },
+  "imatrix_bytes": 770905536,
+  "maximum_rss_bytes": 28017344512,
+  "native": "0.29.24",
+  "peak_footprint_bytes": 23234729584,
+  "report": {
+    "added_special_tokens": false,
+    "assignments_per_bank": 382740,
+    "banks": 120,
+    "chunk_count": 250,
+    "chunk_size": 256,
+    "cold_windows": [
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      174,
+      128
+    ],
+    "corpus_sha256": "200e109bcd2b599fabcceaada7f52bbd1e7c8f9ae030b8dc59c011de039a8026",
+    "dataset": "cdv3",
+    "excluded_recovery_id": 1,
+    "excluded_rows": 250,
+    "executable_sha256": "b83c5275312cc3deb39a8eb53ec5128379bafcb07969cd32b066c8a1120d4774",
+    "execution": "served",
+    "hf2q": "0.1.36",
+    "imatrix_sha256": "0473a99bc87e915ab37f06636f53f5675adeafcb9a8c8f4d0106a6a565e48df0",
+    "profile": "deepseek41-mxfp4-lossless",
+    "rows": 63790,
+    "schema": "hf2q.flash1214.imatrix.v1",
+    "speculation": false,
+    "text_identity_sha256": "5371cf1051b889895dcae2ef1abea55d74336289daee7ac4daf7b90dfb574dbd",
+    "token_ids_le_u32_sha256": "144646de8c60fbcc57c7b88013d35e2f1de800b6f8ee2d52aed602bcaad51996",
+    "vision": false,
+    "zero_count_gate_experts": [
+      [
+        "blk.13.ffn_gate_exps.weight",
+        230
+      ],
+      [
+        "blk.14.ffn_gate_exps.weight",
+        358
+      ],
+      [
+        "blk.15.ffn_gate_exps.weight",
+        253
+      ],
+      [
+        "blk.18.ffn_gate_exps.weight",
+        72
+      ],
+      [
+        "blk.18.ffn_gate_exps.weight",
+        197
+      ],
+      [
+        "blk.19.ffn_gate_exps.weight",
+        44
+      ],
+      [
+        "blk.19.ffn_gate_exps.weight",
+        97
+      ],
+      [
+        "blk.19.ffn_gate_exps.weight",
+        132
+      ],
+      [
+        "blk.2.ffn_gate_exps.weight",
+        371
+      ],
+      [
+        "blk.21.ffn_gate_exps.weight",
+        94
+      ],
+      [
+        "blk.21.ffn_gate_exps.weight",
+        207
+      ],
+      [
+        "blk.21.ffn_gate_exps.weight",
+        303
+      ],
+      [
+        "blk.22.ffn_gate_exps.weight",
+        310
+      ],
+      [
+        "blk.23.ffn_gate_exps.weight",
+        31
+      ],
+      [
+        "blk.23.ffn_gate_exps.weight",
+        40
+      ],
+      [
+        "blk.24.ffn_gate_exps.weight",
+        350
+      ],
+      [
+        "blk.25.ffn_gate_exps.weight",
+        85
+      ],
+      [
+        "blk.27.ffn_gate_exps.weight",
+        206
+      ],
+      [
+        "blk.27.ffn_gate_exps.weight",
+        260
+      ],
+      [
+        "blk.28.ffn_gate_exps.weight",
+        306
+      ],
+      [
+        "blk.3.ffn_gate_exps.weight",
+        41
+      ],
+      [
+        "blk.30.ffn_gate_exps.weight",
+        343
+      ],
+      [
+        "blk.31.ffn_gate_exps.weight",
+        179
+      ],
+      [
+        "blk.31.ffn_gate_exps.weight",
+        292
+      ],
+      [
+        "blk.32.ffn_gate_exps.weight",
+        104
+      ],
+      [
+        "blk.33.ffn_gate_exps.weight",
+        132
+      ],
+      [
+        "blk.33.ffn_gate_exps.weight",
+        195
+      ],
+      [
+        "blk.33.ffn_gate_exps.weight",
+        336
+      ],
+      [
+        "blk.33.ffn_gate_exps.weight",
+        377
+      ],
+      [
+        "blk.34.ffn_gate_exps.weight",
+        303
+      ],
+      [
+        "blk.34.ffn_gate_exps.weight",
+        320
+      ],
+      [
+        "blk.35.ffn_gate_exps.weight",
+        32
+      ],
+      [
+        "blk.35.ffn_gate_exps.weight",
+        143
+      ],
+      [
+        "blk.35.ffn_gate_exps.weight",
+        148
+      ],
+      [
+        "blk.35.ffn_gate_exps.weight",
+        257
+      ],
+      [
+        "blk.35.ffn_gate_exps.weight",
+        375
+      ],
+      [
+        "blk.36.ffn_gate_exps.weight",
+        49
+      ],
+      [
+        "blk.36.ffn_gate_exps.weight",
+        68
+      ],
+      [
+        "blk.36.ffn_gate_exps.weight",
+        75
+      ],
+      [
+        "blk.36.ffn_gate_exps.weight",
+        86
+      ],
+      [
+        "blk.36.ffn_gate_exps.weight",
+        131
+      ],
+      [
+        "blk.36.ffn_gate_exps.weight",
+        206
+      ],
+      [
+        "blk.37.ffn_gate_exps.weight",
+        133
+      ],
+      [
+        "blk.37.ffn_gate_exps.weight",
+        193
+      ],
+      [
+        "blk.37.ffn_gate_exps.weight",
+        200
+      ],
+      [
+        "blk.37.ffn_gate_exps.weight",
+        342
+      ],
+      [
+        "blk.37.ffn_gate_exps.weight",
+        376
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        5
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        72
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        77
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        143
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        180
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        223
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        266
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        275
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        297
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        330
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        341
+      ],
+      [
+        "blk.38.ffn_gate_exps.weight",
+        358
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        16
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        43
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        46
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        57
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        77
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        143
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        270
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        280
+      ],
+      [
+        "blk.39.ffn_gate_exps.weight",
+        340
+      ],
+      [
+        "blk.4.ffn_gate_exps.weight",
+        283
+      ],
+      [
+        "blk.6.ffn_gate_exps.weight",
+        334
+      ]
+    ]
+  },
+  "report_sha256": "b9a02383c0bb22dba33d2fbf1c7a9c68bf7b98b9de7ec086425c6d596605172d",
+  "rust": "1.89.0",
+  "schema": "hf2q.adr066.c7b.1214.v1",
+  "scope": "Native per-expert calibration only. No IQ conversion, serving or quality authorization.",
+  "source": "bab6b2e1e3ac7f74919e6c7d68474aeacc7f001b",
+  "source_snapshot_sha256": "f2e427fd5221c4111b4f543f08ab94973819be41fce9adf9e2614c8a2e1a2dbe"
+}

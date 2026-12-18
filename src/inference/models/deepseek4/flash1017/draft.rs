@@ -769,7 +769,7 @@ impl Encode<'_, '_> {
                 let y = self.draft_attention(layer, &x, ring, &block.base, committed)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
                 let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &next, &previous)?;
-                let y = self.ffn(layer, &x, None, &mut None)?;
+                let y = self.ffn(layer, &x, None, &mut None, None)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
             } else {
                 #[cfg(test)]

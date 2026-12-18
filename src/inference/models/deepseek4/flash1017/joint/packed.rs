@@ -59,7 +59,7 @@ impl<'a> Encode<'a, '_> {
             let state = self.hc_post(state, &y, &post, &comb)?;
             let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &attn, &ffn)?;
             let y = self
-                .ffn(layer, &x, None, &mut None)
+                .ffn(layer, &x, None, &mut None, None)
                 .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
             self.hc_post_into(&state, &y, &post, &comb, &input)?;
             self.session.barrier();
