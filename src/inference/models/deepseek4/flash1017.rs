@@ -9,6 +9,7 @@ mod draft_heads;
 #[cfg(test)]
 pub(crate) mod draft_tests;
 mod ffn;
+mod gather;
 pub(crate) mod graft;
 mod hc;
  mod image;
@@ -46,6 +47,7 @@ use attention::Rotary;
 use ced::{Intent, Step};
 use draft::GraphWeights;
 pub use draft::{Draft, DraftBlock, MainTaps};
+use gather::LayerRows;
 use half::slice::HalfFloatSliceExt;
 use image::ImageRows;
 pub(crate) use image::ImageSpan;
@@ -953,7 +955,7 @@ impl<'a> Encode<'a, '_> {
                 storage,
                 pass,
                 state,
-                &[],
+                LayerRows::Ready(&[]),
                 width,
                 flash,
                 None,
@@ -978,8 +980,18 @@ impl<'a> Encode<'a, '_> {
             Gather::Staged(job, ids, later) => {
                 let (next, read) = job.wait_then(ids, |rows| {
                     self.layer(
-                        1, &mut scratch.pool, storage, pass, state, rows, width, flash, None,
-                        taps, None, false,
+                        1,
+                        &mut scratch.pool,
+                        storage,
+                        pass,
+                        state,
+                        LayerRows::Ready(rows),
+                        width,
+                        flash,
+                        None,
+                        taps,
+                        None,
+                        false,
                     )
                 })?;
                 state = next;
@@ -1020,7 +1032,7 @@ impl<'a> Encode<'a, '_> {
                 storage,
                 pass,
                 state,
-                selected,
+                LayerRows::Ready(selected),
                 width,
                 flash,
                 glp,
@@ -1039,40 +1051,6 @@ impl<'a> Encode<'a, '_> {
         self.logits(&state, pass, step).map(Some)
     }
 
-    fn layer_engram(
-        &mut self,
-        layer: usize,
-        input: &MlxBuffer,
-        selected: &[half::bf16],
-        width: usize,
-        text_mask: Option<&MlxBuffer>,
-    ) -> Result<Option<MlxBuffer>> {
-        let plan = &self.cfg.layer_plans[layer];
-        if let LayerPlan::Flash1017 {
-            engram_slot: Some(slot),
-            ..
-        } = *plan
-        {
-            let mut gathered = alloc_persistent(
-                self.device,
-                DType::BF16,
-                vec![self.rows, width],
-                "Engram layer rows",
-            )?;
-            let dest = gathered.as_mut_slice::<u16>()?;
-            if selected.len() == dest.len() {
-                dest.copy_from_slice(selected.reinterpret_cast());
-            } else {
-                let per_token = selected.len() / self.rows;
-                for (out, token) in dest.chunks_exact_mut(width).zip(selected.chunks_exact(per_token)) {
-                    out.copy_from_slice(token[slot * width..(slot + 1) * width].reinterpret_cast());
-                }
-            }
-            return self.inject_engram(layer, input, &gathered, text_mask).map(Some);
-        }
-        Ok(None)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn attention_residual(
         &mut self,
@@ -1080,7 +1058,7 @@ impl<'a> Encode<'a, '_> {
         storage: &Storage,
         pass: &mut Forward<'_>,
         input: &MlxBuffer,
-        selected: &[half::bf16],
+        selected: LayerRows<'_>,
         width: usize,
         flash: bool,
         taps: Option<&MainTaps>,
@@ -1138,7 +1116,7 @@ impl<'a> Encode<'a, '_> {
         storage: &Storage,
         pass: &mut Forward<'_>,
         input: MlxBuffer,
-        selected: &[half::bf16],
+        selected: LayerRows<'_>,
         width: usize,
         flash: bool,
         glp: Option<steering::Hook<'_>>,
