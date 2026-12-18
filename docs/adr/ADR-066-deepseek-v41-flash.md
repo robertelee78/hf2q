@@ -2540,6 +2540,48 @@ Priority: High.
 
 Delivery boundary: Descriptor, actual reproducible developer-only producer/export tool and qualification receipts merged to main; large artifacts stay local.
 
+#### Flash-1214 bank v1
+
+Use GGUF v3 `graft.spec_version=2`, `splice_regions`, `prefill_kv`, family
+`deepseek41_flash1214`, version 1. Bind the official B2 Flash-1214 revision,
+B2 inventory and B3 oracle digests, the `deepseek41-mxfp4-lossless` lane and
+`bf16_kvfp4_post_rope_served_f16_ced_v1`. The position/config digest is
+SHA-256 of compact recursively key-sorted JSON of B2's official `files`
+entries for `chat_template.jinja`, `config.json`, `inference/config.json`,
+`tokenizer.json` and `tokenizer_config.json`, keyed by path.
+
+| Physical owner | Consumers (inclusive, visit 0) | Compression ratio r |
+|---|---|---:|
+| 2 | 2–7 | 2 |
+| 8 | 8–13 | 2 |
+| 14 | 14–19 | 2 |
+| 20 | 20–39 | 1 |
+
+For real context capacity C and even donor length D in 2–128, each owner
+publishes one `shared_compressed_kv` region. Real history starts at position
+and row zero. Real capacity is floor(C/r); the bank starts there and adds D/r
+rows. Donor row j retains coordinate j in `compressed_ratio_r`, with donor
+RoPE phase r×j. Store identical K and V, one head of 512 exactly widened BF16
+values per row after the donor's RoPE and fake quantization. The F16 served
+conversion must stay finite. Read aliases never plant another copy. Rows
+are always visible **in addition** to selected real rows. There are no donor
+index keys, scores or candidates; index-only layers 24/28/32/36 still read
+owner 20. Bank identity must cover metadata as well as tensor bytes.
+
+Only real tokens advance Engram lookback, pending compressor groups, CED
+progress or client counts. Draft windows capture the modified target's real
+rows, never donor rows. Recovery must rebind the authenticated immutable bank;
+a real-history image cannot supply one.
+
+From `scripts/`, `python -B -m adr066_oracle.graft fixture --output NEW_DIR`
+exports the C=5, D=4 synthetic boundary. `trained --checkpoint HF_ROOT
+--receipt B2_RECEIPT --metadata C9A_FIRST_SHARD --context 4096 --ids 671
+2775 2329 344 49306 16 --threads 1 --output NEW_DIR` instead runs the official
+1214 donor through the last KV owner. Use a new directory outside the tree.
+Set `FLASH1214_DONOR` to it and run `cargo test --locked --bin hf2q --
+independently_produced_bank --ignored` from the repository root. A format or
+provenance match proves neither runtime participation nor behavioral quality.
+
 ### F4. Implement V4.1 graft loading, execution and recovery
 
 Outcome: `--kv-graft` executes the F3 contract without leaking bank state into real history or another conversation.
