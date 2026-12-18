@@ -2,6 +2,7 @@
 //! Explicit execution profile, optional generation-bound vision and slot-local DSpark.
 
 mod artifact;
+mod g6;
 mod generate;
 mod policy;
 #[cfg(test)]
@@ -155,7 +156,7 @@ impl Deepseek41LoadedModel {
                 CapacitySnapshot::for_info().physical_memory_bytes()?,
             )?,
         };
-        prepared.plan_companions(&mut plan)?;
+        prepared.plan_companions(&mut plan, glp.is_some())?;
         if let Some(envelope) = &glp {
             crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
         }
@@ -187,6 +188,7 @@ impl Deepseek41LoadedModel {
         let model_path = prepared.bundle.first_shard_path().to_owned();
         let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
         let device = ctx.device().clone();
+        g6::validate_device(plan.scratch_basis, device.metal_device().name())?;
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
         if let Some((load, _)) = admission {

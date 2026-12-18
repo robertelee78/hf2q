@@ -338,7 +338,7 @@ fn inspect(
                 capacity.physical_memory_bytes()?,
             )?;
             if let Some(Ok((prepared, glp))) = &v41 {
-                prepared.plan_companions(&mut plan)?;
+                prepared.plan_companions(&mut plan, glp.is_some())?;
                 if let Some(envelope) = glp {
                     crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
                 }

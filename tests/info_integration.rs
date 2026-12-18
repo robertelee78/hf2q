@@ -481,6 +481,61 @@ fn info_glp_binds_dose_and_identity_without_metal() {
 }
 
 #[test]
+#[ignore = "requires MODEL (audited C9a Flash-1214) and 512 GiB M5 Ultra"]
+fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
+    let state = tempfile::tempdir().unwrap();
+    let model = std::env::var_os("MODEL").unwrap();
+    let inspect = |context: &str| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env("HF2Q_DEEPSEEK41_EXECUTION", "served")
+            .env("HF2Q_DEEPSEEK41_VISION", "on")
+            .env("HF2Q_DEEPSEEK41_SPECULATION", "off")
+            .env("HF2Q_DEEPSEEK_PREFILL_WINDOWS", "16")
+            .arg("--state-root")
+            .arg(state.path())
+            .args(["info", "--model"])
+            .arg(&model)
+            .args(["--ctx", context, "--scheduler", "inflight-batched", "--max-slots", "4"]);
+        cmd
+    };
+    for (context, kv, scratch, total) in [
+        ("524288", 6_731_956_224u64, 85_005_287_424u64, 414_805_030_405u64),
+        ("1048576", 13_442_842_624, 91_716_173_824, 428_226_803_205),
+    ] {
+        inspect(context)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Metal not initialized"))
+            .stdout(predicate::str::contains(format!(
+                "Planned KV for configured context and slots bytes: {kv}\n"
+            )))
+            .stdout(predicate::str::contains(format!(
+                "Prefill scratch retained-history bound bytes: {scratch} (G6 Flash-1214"
+            )))
+            .stdout(predicate::str::contains(format!("Total required load bytes: {total}\n")));
+        inspect(context)
+            .arg("--kv-cache-budget")
+            .arg((kv - 1).to_string())
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
+    }
+    for (key, value) in [
+        ("HF2Q_DEEPSEEK41_SPECULATION", "dspark"),
+        ("HF2Q_DEEPSEEK41_EXECUTION", "diagnostic"),
+        ("HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
+    ] {
+        inspect("1048576")
+            .env(key, value)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("PROVISIONAL V4.1"))
+            .stdout(predicate::str::contains("G6 Flash-1214").not());
+    }
+}
+
+#[test]
 #[ignore = "requires MODEL (C9a Flash-1214) and KV_GRAFT (F3 Atlas D=6 C=4096)"]
 fn info_charges_verified_donor_once_and_preserves_real_kv() {
     let state = tempfile::tempdir().unwrap();

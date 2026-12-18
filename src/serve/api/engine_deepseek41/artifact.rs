@@ -91,7 +91,22 @@ impl Prepared {
     }
 
     /// The host report and the actual Metal reservation use the same plan.
-    pub(crate) fn plan_companions(&self, plan: &mut super::ResourcePlan) -> Result<()> {
+    pub(crate) fn plan_companions(
+        &self,
+        plan: &mut super::ResourcePlan,
+        glp: bool,
+    ) -> Result<()> {
+        if self.execution == Execution::Served
+            && self.draft.is_none()
+            && self.graft.is_none()
+            && !glp
+        {
+            super::g6::plan(
+                plan,
+                &self.bundle.manifest().text.identity_sha256,
+                self.vision.as_ref().map(Projector::digest),
+            )?;
+        }
         if let Some(vision) = &self.vision {
             vision.plan(plan)?;
         }

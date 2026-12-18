@@ -59,6 +59,10 @@ impl Projector {
         })
     }
 
+    pub(super) fn digest(&self) -> &str {
+        self.metadata.mmproj_sha256.as_deref().expect("verified projector")
+    }
+
     pub fn plan(&self, plan: &mut ResourcePlan) -> Result<()> {
         plan.resident_body_bytes = plan.resident_body_bytes.checked_add(self.resident_bytes)
             .context("DeepSeek-V4.1 projector residency overflow")?;
