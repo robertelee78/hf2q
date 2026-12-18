@@ -3,6 +3,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod late;
 mod lead;
 
 fn loaded() -> Result<(Flash1017, Draft)> {

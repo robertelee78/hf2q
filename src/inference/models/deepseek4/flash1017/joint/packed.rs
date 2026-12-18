@@ -57,7 +57,8 @@ impl<'a> Encode<'a, '_> {
         let mut scratch = MlxBufferPool::new();
         for layer in 0..self.cfg.layer_plans.len() {
             let _layer = LayerScratch::enter(&mut scratch);
-            let injected = self.layer_engram(layer, &input, selected, width, None)?;
+            let injected =
+                self.layer_engram(layer, &input, LayerRows::Ready(selected), width, None)?;
             let state = injected.as_ref().unwrap_or(&input);
             if let Some(bank) = bank {
                 bank.record(self, layer, state)?;

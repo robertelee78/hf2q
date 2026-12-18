@@ -473,7 +473,8 @@ fn draft_reserves_each_slots_kv_and_restore_state_but_shares_weights_and_taps() 
             + 37
             + (rings + checkpoint) * count
             + rows * (3 * 5120 + 4) * 4
-            + (count - 1) * (48 << 20);
+            + (count - 1) * (48 << 20)
+            + if slots > 1 { count * (128 << 20) } else { 0 };
         plan.include_dspark(per_slot, 37, 5120).unwrap();
         assert_eq!(plan.kv_commitment_bytes().unwrap(), per_slot * count);
         assert_eq!(plan.known_required_bytes().unwrap(), expected);

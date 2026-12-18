@@ -28,7 +28,7 @@ impl<'a> Encode<'a, '_> {
                 lane.append.storage(),
                 &mut lane.pass,
                 state(lane.order),
-                &selected[lane.selected.clone()],
+                LayerRows::Ready(&selected[lane.selected.clone()]),
                 width,
                 flash,
                 None,

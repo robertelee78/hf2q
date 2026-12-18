@@ -1,8 +1,9 @@
-//! Layer-major Flash-1017 cohorts. One Engram selection and one GPU fence
-//! cover all rows. Only one-token served text lanes can share the short
-//! projection kernels. Other schedules retain their individual reductions.
+//! Flash cohorts share one Engram selection. Short verification can split
+//! the post-embedding commands by lane, but must drain every command and
+//! check all validation flags before publishing any append.
 mod packed;
 mod sweep;
+mod tails;
 mod verify;
 
 #[cfg(test)]
@@ -15,11 +16,24 @@ thread_local! {
     pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static PACKED_LEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPLIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DISABLE_TAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static EARLY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static JOIN_NS: std::cell::Cell<Option<(bool, u128)>> = const { std::cell::Cell::new(None) };
 }
 use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
+
+fn join_rows(read: EngramPrefetch<'_>, _late: bool) -> Result<&[half::bf16]> {
+    #[cfg(test)]
+    let start = std::time::Instant::now();
+    let rows = read.wait()?;
+    #[cfg(test)]
+    JOIN_NS.set(Some((_late, start.elapsed().as_nanos())));
+    Ok(rows)
+}
 
 fn requests<'a>(
     lanes: &'a [(usize, &'a [u32], &'a [ImageSpan], Option<usize>)],
@@ -219,6 +233,12 @@ impl Flash1017 {
         let head = extra.engram_head_dim as usize;
         let (executor, registry) = self.ctx.split();
         let device = executor.device();
+        let independent_tails = project
+            && self.flash
+            && self.max_rows == 2048
+            && self.cache.plan().context() <= 1_048_576
+            && device.name() == "Apple M5 Ultra"
+            && matches!(self.shape, DeepSeek41Shape::Main);
         let group = project
             && count > 1
             && total == count
@@ -335,6 +355,9 @@ impl Flash1017 {
             .map(crate::inference::native_observation::session)?;
         let mut states: [Option<MlxBuffer>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
         let mut prefix = None;
+        let mut split_tails = None;
+        // Outlive all command drains, including on a late read error.
+        let mut bindings: [gather::TailRows; MAX_SLOTS] = Default::default();
         let encoded = (|| -> Result<()> {
             let mut graph = Encode {
                 session: &mut session,
@@ -394,6 +417,12 @@ impl Flash1017 {
             } else {
                 (prefetch.wait()?, None)
             };
+            let late = pending.is_some() && count > 1 && extra.engram.layers().len() == 2;
+            #[cfg(test)]
+            let late = late && !EARLY_JOIN.get();
+            let split = late && independent_tails;
+            #[cfg(test)]
+            let split = split && !DISABLE_TAILS.get();
             let sweep = count == MAX_SLOTS
                 && lane_budget == 512
                 && graph.served.is_some()
@@ -471,10 +500,12 @@ impl Flash1017 {
                             lane.append.storage(),
                             &mut lane.pass,
                             state.take().expect("embedded lane"),
-                            if pending.is_some() {
-                                &[]
+                            if late {
+                                LayerRows::Deferred(&mut bindings[lane.order])
+                            } else if pending.is_some() {
+                                LayerRows::Ready(&[])
                             } else {
-                                &selected[lane.selected.clone()]
+                                LayerRows::Ready(&selected[lane.selected.clone()])
                             },
                             width,
                             self.flash,
@@ -490,38 +521,79 @@ impl Flash1017 {
                         )?,
                     );
                 }
-                if let Some(read) = pending.take() {
-                    // The terminal drain owns this prefix even on read failure.
+                if layer == 0 && pending.is_some() {
+                    // No Engram binding occurs in this prefix. All consumers
+                    // of deferred rows must stay in the uncommitted tail.
                     prefix = graph.submit_layer_prefix()?;
-                    selected = read.wait()?;
+                    if split {
+                        let commands = split_tails.insert(tails::Tails::new(count));
+                        let draft = draft.expect("verification draft");
+                        let seeds = seeds.as_mut().expect("verification seeds");
+                        for (i, lane) in lanes.iter_mut().enumerate() {
+                            graph.select_lane(lane, &phases);
+                            let slot = lane.slot;
+                            let index = lane.order;
+                            let state = states[index].take().expect("prefix state");
+                            states[index] = Some(commands.encode(
+                                &mut graph,
+                                lane,
+                                draft,
+                                seeds[slot].as_mut().context("missing DSpark seed")?,
+                                state,
+                                &mut bindings[index],
+                                width,
+                                self.flash,
+                                i + 1 == count,
+                            )?);
+                        }
+                        break;
+                    }
+                    if !late {
+                        selected = join_rows(pending.take().expect("lead read"), false)?;
+                    }
                 } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
+                    debug_assert!(pending.is_none());
                     prefix = graph.submit_layer_prefix()?;
                 }
             }
-            for lane in &mut lanes {
-                graph.select_lane(lane, &phases);
-                let state = &mut states[lane.order];
-                if lane.step == Step::Encode {
-                    continue;
+            if split_tails.is_none() {
+                for lane in &mut lanes {
+                    graph.select_lane(lane, &phases);
+                    let state = &mut states[lane.order];
+                    if lane.step == Step::Encode {
+                        continue;
+                    }
+                    if lane.replaying {
+                        graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+                    }
+                    if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
+                        let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
+                        lane.append.storage();
+                        seed.encode(draft, lane.slot, &mut graph, project)?;
+                    }
+                    *state = Some(graph.logits(
+                        state.as_ref().expect("last layer"),
+                        &lane.pass,
+                        lane.step,
+                    )?);
                 }
-                if lane.replaying {
-                    graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+            }
+            if let Some(read) = pending {
+                // Fresh shared roots, never layer scratch. Their first GPU
+                // read is ordered after this upload by the terminal commit.
+                let rows = join_rows(read, true)?;
+                for lane in &lanes {
+                    bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
                 }
-                if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
-                    let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
-                    lane.append.storage();
-                    seed.encode(draft, lane.slot, &mut graph, project)?;
-                }
-                *state = Some(graph.logits(
-                    state.as_ref().expect("last layer"),
-                    &lane.pass,
-                    lane.step,
-                )?);
             }
             Ok(())
         })();
-        finish_layers(session, prefix)?;
-        encoded?;
+        if let Some(tails) = split_tails {
+            tails.finish(session, prefix, encoded)?;
+        } else {
+            finish_layers(session, prefix)?;
+            encoded?;
+        }
         ensure!(
             invalid.as_slice::<u32>()?[0] == 0,
             "invalid Flash-1017 cohort activation, route or attention"
