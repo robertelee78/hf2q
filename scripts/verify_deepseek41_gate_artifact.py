@@ -3,6 +3,7 @@
 Use Python 3.13 with numpy. Requires DEEPSEEK41_MODEL_PATH and every pin
 in pins(). This checks published bytes, not source conversion or inference.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -38,7 +39,9 @@ def pins(publication):
     }
 
 
-def verify(env):
+@contextmanager
+def verified(env):
+    """Keep the audited file identities pinned across both server lifetimes."""
     result = qualified()
     expected = result['publication']
     selectors = pins(expected)
@@ -54,11 +57,22 @@ def verify(env):
         tensors, actual = audit.publication(files, path)
         audit.require(actual == expected and len(tensors) == result['output_tensors'],
                       'publication differs from the qualified Flash-1214 generation')
-        files.unchanged()
-        entry.unchanged()
-    return dict(schema='hf2q.deepseek41.gate-artifact.v1', repo=result['repo'],
-                revision=result['revision'], audit_sha256=AUDIT_SHA256, pins=selectors,
-                members=actual['members'], bytes=actual['bytes'], output_tensors=len(tensors))
+
+        def check_files():
+            files.unchanged()
+            entry.unchanged()
+
+        check_files()
+        receipt = dict(schema='hf2q.deepseek41.gate-artifact.v1', repo=result['repo'],
+                       revision=result['revision'], audit_sha256=AUDIT_SHA256, pins=selectors,
+                       members=actual['members'], bytes=actual['bytes'], output_tensors=len(tensors))
+        yield receipt, check_files
+        check_files()
+
+
+def verify(env):
+    with verified(env) as (receipt, _):
+        return receipt
 
 
 if __name__ == '__main__':
