@@ -16,6 +16,7 @@ pub(super) struct Tile {
     planes: [sequence::Row; 2],
     scratch: moe::Scratch,
     gates: depth::Gates,
+    follow: Option<depth::Follow>,
 }
 
 fn last_row(plane: &MlxBuffer) -> Result<Vec<f32>> {
@@ -65,6 +66,7 @@ impl Target<'_> {
         }
         let write = sequence::native::Writeback::new(d, live)?;
         let gates = depth::Gates::new(d, n)?;
+
         let planes = [
             sequence::Row::tile(d, n, false)?,
             sequence::Row::tile(d, n, true)?,
@@ -83,6 +85,7 @@ impl Target<'_> {
             planes,
             scratch,
             gates,
+            follow: None,
         }));
         Ok(())
     }
@@ -97,10 +100,10 @@ impl Tile {
         mut self: Box<Self>,
         t: &mut Target<'_>,
         budget: usize,
-        until: Instant,
+        has_time: impl FnMut() -> bool,
     ) -> Result<Slice> {
         let result =
-            mlx_native::metal::objc::rc::autoreleasepool(|| self.evaluate(t, budget, until));
+            mlx_native::metal::objc::rc::autoreleasepool(|| self.evaluate(t, budget, has_time));
         match result {
             Ok(slice) => {
                 if slice.result.is_ready() {
@@ -119,12 +122,17 @@ impl Tile {
         }
     }
 
-    fn evaluate(&mut self, t: &mut Target<'_>, budget: usize, until: Instant) -> Result<Slice> {
+    fn evaluate(
+        &mut self,
+        t: &mut Target<'_>,
+        budget: usize,
+        mut has_time: impl FnMut() -> bool,
+    ) -> Result<Slice> {
         let plan = VisitPlan::reference().0;
         let mut stages = 0;
         let mut trace = Trace::default();
         let ctl = t.bank.depth.as_ref().context("missing prompt controller")?;
-        while stages < budget && Instant::now() < until {
+        while stages < budget && has_time() {
             let logical = self.logical;
             stages += 1;
             if logical == plan.len() {
@@ -160,6 +168,10 @@ impl Tile {
                     self.taps.push(last_row(&self.write.live)?);
                 }
             }
+            let pair = !self.ffn && stages < budget;
+            let message = (pair && v.pass > 1)
+                .then(|| self.gates.ffn_message())
+                .transpose()?;
             let (paths, cmd) = self.gates.encode(
                 &t.ops,
                 ctl,
@@ -177,7 +189,36 @@ impl Tile {
                 .result
                 .as_logical_mut_slice::<f32>()?
                 .fill(f32::NAN);
-            if self.ffn {
+            let mut joined = false;
+            if pair {
+                // A one-credit FIFO turn needs no second controller workspace.
+                let follow = match &mut self.follow {
+                    Some(f) => f,
+                    None => self.follow.insert(depth::Follow::new(
+                        t.ops.device,
+                        self.write.live.shape()[0],
+                    )?),
+                };
+                joined = slot
+                    .with_tile(plane, |slot| {
+                        slot.paired_tile(
+                            &mut t.ops,
+                            w,
+                            ctl,
+                            &self.blocks,
+                            message.as_ref(),
+                            paths,
+                            cmd,
+                            &mut self.write,
+                            follow,
+                            &mut self.scratch,
+                            &mut has_time,
+                            &mut trace,
+                        )
+                    })
+                    .with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;
+                stages += usize::from(joined);
+            } else if self.ffn {
                 let x = depth::Ffn::Gated(&paths[0], cmd);
                 std::mem::swap(&mut self.scratch, &mut t.ops.scratch);
                 let result = slot.with_tile(plane, |slot| {
@@ -193,7 +234,11 @@ impl Tile {
                 .with_context(|| format!("prompt visit {logical} {v:?}"))?
             };
             self.gates.check(v, self.ffn)?;
-            if self.ffn {
+            if !self.ffn && v.physical % 6 == 0 {
+                self.blocks
+                    .push(self.write.save.take().context("missing prompt boundary")?);
+            }
+            if self.ffn || joined {
                 self.span
                     .record(v.cache_slot as usize, &mut t.state, plane)?;
                 self.logical += 1;
@@ -203,14 +248,11 @@ impl Tile {
                         result: Poll::Ready(None),
                     });
                 }
-            } else if v.physical % 6 == 0 {
-                self.blocks
-                    .push(self.write.save.take().context("missing prompt boundary")?);
             }
             // The span owns rollback. Advance only after the fence and every
             // check; a yield resumes on the new live plane, even mid-visit.
             std::mem::swap(&mut self.write.live, &mut self.write.result);
-            self.ffn = !self.ffn;
+            self.ffn = !self.ffn && !joined;
         }
         Ok(Slice {
             stages,

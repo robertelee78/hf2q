@@ -435,7 +435,7 @@ pub(super) enum Streams<'a> {
 // Keep both mixes and all checked gate intermediates distinct until then.
 pub(super) struct Follow {
     mix: Mix,
-    gate: Gate,
+    pub(super) gate: Gate,
     pub(super) residual: MlxBuffer,
 }
 impl Follow {
@@ -486,8 +486,11 @@ impl Follow {
         Ok(&self.gate.result)
     }
     pub(super) fn check(&self) -> Result<()> {
-        self.mix.check()?;
+        self.check_mix()?;
         self.gate.check()
+    }
+    pub(super) fn check_mix(&self) -> Result<()> {
+        self.mix.check()
     }
 }
 

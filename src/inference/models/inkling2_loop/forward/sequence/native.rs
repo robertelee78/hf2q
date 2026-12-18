@@ -117,21 +117,43 @@ impl Slot {
             )?;
             return self.writer(o, w, batch, data, false, trace, None);
         }
-        let d = o.device;
         let (mut e, _uploads, gates) = match inputs {
             depth::Streams::Host(xs) => {
                 let (cmd, uploads) = self.encode_body(o, w, batch, &xs)?;
                 (cmd, Some(uploads), &[][..])
             }
             depth::Streams::Gated(gates, mut cmd) => {
-                let mut registry = o.registry.borrow_mut();
-                let streams = std::array::from_fn(|i| &gates.get(i).unwrap_or(&gates[0]).result);
-                self.row
-                    .project_inputs(d, &mut registry, &mut cmd, w, streams)?;
-                self.encode_attention(d, &mut registry, &mut cmd, w, batch)?;
+                self.encode_gated(o, w, gates, &mut cmd, batch)?;
                 (cmd, None, gates)
             }
         };
+        self.encode_attention_output(o, w, &mut e, gates)?;
+        self.writer(o, w, batch, data, false, trace, Some(e))?;
+        self.check_attention_output(o, w, gates, trace)
+    }
+    fn encode_gated(
+        &mut self,
+        o: &Ops<'_>,
+        w: &Weights,
+        gates: &[depth::Gate],
+        cmd: &mut mlx_native::CommandEncoder,
+        batch: state::Batch,
+    ) -> Result<()> {
+        let d = o.device;
+        let mut registry = o.registry.borrow_mut();
+        let streams = std::array::from_fn(|i| &gates.get(i).unwrap_or(&gates[0]).result);
+        self.row.project_inputs(d, &mut registry, cmd, w, streams)?;
+        self.encode_attention(d, &mut registry, cmd, w, batch)?;
+        Ok(())
+    }
+    fn encode_attention_output(
+        &self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        e: &mut mlx_native::CommandEncoder,
+        gates: &[depth::Gate],
+    ) -> Result<()> {
+        let d = o.device;
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
         let row = &self.row;
@@ -140,7 +162,7 @@ impl Slot {
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
         state::dispatch_ordered_projection(
-            &mut e,
+            e,
             r,
             d,
             &gated,
@@ -154,11 +176,19 @@ impl Slot {
             let status = o.scratch.status()?;
             status.as_logical_mut_slice::<u32>()?[0] = 0;
             for gate in gates {
-                gate.encode_check(&mut e, r, d, status)?;
+                gate.encode_check(e, r, d, status)?;
             }
         }
-        drop(registry);
-        self.writer(o, w, batch, data, false, trace, Some(e))?;
+        Ok(())
+    }
+    fn check_attention_output(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        gates: &[depth::Gate],
+        trace: &mut Trace,
+    ) -> Result<()> {
+        let device_check = gates.first().is_some_and(depth::Gate::device_check);
         // No CPU reads of controller scratch until the writer has drained.
         if !device_check || o.scratch.status()?.as_logical_slice::<u32>()?[0] != 0 {
             for gate in gates {
@@ -185,6 +215,67 @@ impl Slot {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn paired_tile(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        ctl: &state::ordered::gate::Controller,
+        blocks: &[MlxBuffer],
+        message: Option<&MlxBuffer>,
+        gates: &[depth::Gate],
+        mut e: mlx_native::CommandEncoder,
+        write: &mut Writeback,
+        follow: &mut depth::Follow,
+        experts: &mut moe::Scratch,
+        has_time: &mut impl FnMut() -> bool,
+        trace: &mut Trace,
+    ) -> Result<bool> {
+        let batch = self.visit_batch(w, write.live.as_logical_slice()?)?;
+        self.encode_gated(o, w, gates, &mut e, batch)?;
+        self.encode_attention_output(o, w, &mut e, gates)?;
+        #[cfg(test)]
+        follow
+            .residual
+            .as_logical_mut_slice::<f32>()?
+            .fill(f32::NAN);
+        std::mem::swap(&mut write.result, &mut follow.residual);
+        self.encode_writer(o, w, batch, write, false, false, &mut e)?;
+        if !has_time() {
+            e.commit_and_wait()?;
+            self.check_attention_output(o, w, gates, trace)?;
+            self.check_gate(trace)?;
+            self.residual(w, batch, write.result.as_logical_slice()?, trace)?;
+            return Ok(false);
+        }
+        std::mem::swap(&mut write.result, &mut follow.residual);
+        follow.encode(&mut e, o, ctl, w, blocks, &write.live, message)?;
+        // Keep attention and expert status in independent scratch until the fence.
+        std::mem::swap(&mut o.scratch, experts);
+        let encoded = moe::encode_visit(
+            o,
+            w,
+            depth::Ffn::Gated(&follow.gate, e),
+            &mut self.row.raw[3],
+        );
+        std::mem::swap(&mut o.scratch, experts);
+        let (mut e, gate) = encoded?;
+        // Preserve the attention boundary and recycle the existing output
+        // plane. The FFN writer needs the residual as its incoming live row.
+        let save = write.save.take();
+        std::mem::swap(&mut write.live, &mut follow.residual);
+        self.encode_writer(o, w, batch, write, true, false, &mut e)?;
+        std::mem::swap(&mut write.live, &mut follow.residual);
+        write.save = save;
+        e.commit_and_wait()?;
+        self.check_attention_output(o, w, gates, trace)?;
+        self.check_gate(trace)?;
+        finite("residual", follow.residual.as_logical_slice()?)?;
+        follow.check_mix()?;
+        moe::check_visit(experts, gate, w, trace, &self.row.raw[3])?;
+        self.finish_output(write.result.as_logical_slice()?, trace)?;
+        Ok(true)
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn writer(
         &self,

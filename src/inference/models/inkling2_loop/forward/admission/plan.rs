@@ -225,10 +225,10 @@ impl Lane {
                 Some([map, pairs]) => sum(&[times(2, f(map as u64)?)?, f(pairs as u64)?])?,
                 None => 0,
             };
-            // Three persistent prompt gates: input, message, paired rows,
+            // Four persistent prompt gates: input, message, paired rows,
             // bottleneck, forget, gain and BF16 result per stream.
             let gates = times(
-                3,
+                4,
                 sum(&[
                     times(4, f(rows * W)?)?,
                     f(2 * rows * W)?,
@@ -236,7 +236,14 @@ impl Lane {
                     b(rows * W)?,
                 ])?,
             )?;
-            sum(&[tile, saved, f(64 * 24 * 130)?, grouped, gates])?
+            sum(&[
+                tile,
+                saved,
+                f(64 * 24 * 130)?,
+                grouped,
+                gates,
+                f(rows * 10)?,
+            ])?
         };
         // A full host snapshot per lane, including the four histories. Allow
         // separate rounded allocations even when the codec packs them tighter.

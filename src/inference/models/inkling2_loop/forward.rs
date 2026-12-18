@@ -312,7 +312,7 @@ impl<'a> Target<'a> {
     pub fn resume_row(&mut self, stages: usize, until: Instant) -> Result<Slice> {
         ensure!(stages > 0, "empty Inkling stage budget");
         if let Some(tile) = self.tile.take() {
-            return tile.resume(self, stages, until);
+            return tile.resume(self, stages, || Instant::now() < until);
         }
         self.run(&mut Trace::default(), stages, Some(until), Self::head)
     }

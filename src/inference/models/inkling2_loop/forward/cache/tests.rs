@@ -639,6 +639,23 @@ fn prompt_tiles() -> Result<()> {
         seed(&mut t, start)?;
         if start == 8192 {
             let before = fingerprint(&t)?;
+            // Exhaust time after encoding attention with enough stage credits
+            // for both halves. Resume the detached FFN and check every output.
+            t.begin_prefill(&ids, true)?;
+            let tile = t.tile.take().unwrap();
+            let mut checks = [true, false].into_iter();
+            let split = tile.resume(&mut t, 2, || checks.next().unwrap_or(false))?;
+            assert_eq!(split.stages, 1);
+            assert!(split.result.is_pending());
+            assert_eq!(t.position(), start);
+            let completed = t.resume_row(96, deadline())?;
+            assert_eq!(completed.stages, 96);
+            let Poll::Ready(Some(row)) = completed.result else {
+                anyhow::bail!("split prompt did not finish")
+            };
+            equal(&expected, &row);
+            assert_eq!(fingerprint(&t)?, end_hash);
+            seed(&mut t, start)?;
             t.begin_prefill(&ids, true)?;
             assert!(t.resume_row(0, deadline()).is_err());
             let pending = t.resume_row(96, deadline())?;
