@@ -150,6 +150,36 @@ mod tests {
     }
 
     #[test]
+    fn iq_c6_expert_rows_restart_importance_and_keep_output_order() {
+        use GgmlType::*;
+        let input = read_f32s("iq_c6_input.bin");
+        let weights = read_f32s("iq_c6_imatrix.bin");
+        for (ty, width) in [(IQ2_XXS, 5120), (IQ2_S, 2304), (IQ3_XXS, 5120), (IQ3_S, 2304)] {
+            let codec = quantizer_for(ty).unwrap();
+            let mut rows = Vec::new();
+            let mut importance = Vec::new();
+            let mut expected = Vec::new();
+            // Nine or twenty blocks per row, with a non-repeating final row.
+            // Encode each block independently as the ordering oracle.
+            for column in 0..width {
+                importance.push(weights[(column * 17 + column / 256) % weights.len()]);
+            }
+            for row in 0..7 {
+                for column in 0..width {
+                    rows.push(input[(column + 71 * row) % input.len()]);
+                }
+                for (block, qw) in rows[row * width..]
+                    .chunks_exact(256)
+                    .zip(importance.chunks_exact(256))
+                {
+                    expected.extend(codec.quantize(block, 256, Some(qw)).unwrap());
+                }
+            }
+            assert_eq!(codec.quantize(&rows, width, Some(&importance)).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn iq_c6_optional_imatrix_byte_parity() {
         for ty in [GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S] {
             let quantizer = quantizer_for(ty).unwrap();
