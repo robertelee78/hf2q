@@ -29,10 +29,7 @@ pub(super) fn resolve(
             receipt.interim = matches!(
                 args.selector,
                 QuantSelector::Deepseek41(profile) if profile.requires_imatrix()
-            );
-            if let Some(output) = &args.imatrix_out {
-                data.write_gguf(output, &data.loaded.datasets)?;
-            }
+            ) && !receipt.is_native_1214();
             return Ok((Some(data), Some(receipt)));
         }
     }
@@ -53,9 +50,6 @@ pub(super) fn resolve(
             args.imatrix_n_ctx.unwrap_or(512),
         )?,
     };
-    if let (Some(path), Some(data)) = (&args.imatrix_out, data.as_ref()) {
-        data.write_gguf(path, &data.loaded.datasets)?;
-    }
     Ok((data, None))
 }
 
