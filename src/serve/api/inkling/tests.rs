@@ -372,16 +372,16 @@ async fn timeout_includes_queue_wait_and_preserves_terminal_capacity() {
     assert!(rx.recv().await.is_none());
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires authenticated H tokenizer assets, no Metal"]
-fn inkling_bound_triggers_and_retired_masks() -> Result<()> {
+async fn inkling_bound_triggers_and_retired_masks() -> Result<()> {
     use crate::core::inkling_encoding::{ASSISTANT, TEXT};
     let source = PathBuf::from(std::env::var("HF2Q_INKLING_SOURCE")?);
     let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
     let token = |s: &str| vocab.tokenizer.ordinary(s).unwrap()[0];
     let (x, y, z) = (token("X"), token("Y"), token("Z"));
     let prepare = |fields: Value| {
-        let mut body = json!({"model":ALIAS,"messages":[{"role":"user","content":"Letters"}],"seed":75,"temperature":0.7,"reasoning_effort":"none"});
+        let mut body = json!({"model":ALIAS,"messages":[{"role":"user","content":"Letters"}],"temperature":0.7,"reasoning_effort":"none"});
         body.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
@@ -393,14 +393,27 @@ fn inkling_bound_triggers_and_retired_masks() -> Result<()> {
             &Default::default(),
         )
     };
-    for id in [token("\0"), END, EOS, TOKENS, u32::MAX] {
+    for id in [token("\0"), END, EOS, TOKENS, i32::MAX as u32, u32::MAX] {
         for raw in [
             format!("root ::= <[{id}]>"),
             format!("root ::= !<[{x},{id}]>"),
         ] {
             assert_eq!(prepare(json!({"grammar":raw})).err().unwrap().status, 400);
         }
-        assert_eq!(prepare(json!({"grammar":"root ::= \"X\"","grammar_lazy":true,"grammar_triggers":[{"type":0,"token":id,"value":""}]})).err().unwrap().status,400);
+        let err=prepare(json!({"grammar":"root ::= \"X\"","grammar_lazy":true,"grammar_triggers":[{"type":0,"token":id,"value":"ignored"}]})).err().unwrap();
+        assert_eq!(err.status, 400);
+        // The token-trigger wire type is signed; larger values must be
+        // rejected in the body before model-bound validation can run.
+        if id > i32::MAX as u32 {
+            assert_eq!(err.error.param.as_deref(), Some("body"));
+            assert!(err.error.message.contains("i32"), "{err:?}");
+            continue;
+        }
+        assert_eq!(err.error.param.as_deref(), Some("grammar_triggers"));
+        assert!(
+            err.error.message.contains("outside the model vocabulary"),
+            "{err:?}"
+        );
     }
     let mut worker = decode::MaskWorker::default();
     let mut logits = vec![0.; TOKENS as usize];
@@ -455,5 +468,84 @@ fn inkling_bound_triggers_and_retired_masks() -> Result<()> {
         assert_eq!(result.is_err(), id == x);
     }
     assert_eq!(decoder.generated, [ASSISTANT, TEXT]);
+
+    // A regex can reach back across token boundaries. Test the actual wire,
+    // including a successful release and END with no matching marker.
+    for (rule, suffix, expected) in [
+        ("Z", &[x, y][..], None),
+        ("XY", &[x, y, END, EOS][..], Some("XY")),
+        ("Z", &[x, END, EOS][..], Some("X")),
+    ] {
+        let mut req = prepare(
+            json!({"grammar":format!("root ::= \"{rule}\""),"grammar_lazy":true,
+            "grammar_triggers":[{"type":2,"value":"XY"}]}),
+        )
+        .unwrap();
+        let seed = req.sampling.seed.expect("request-owned draw key");
+        let mut decoder = decode::Decode::new(&req, &vocab);
+        let (delivery, rx) = Delivery::new(Instant::now(), 0, Arc::default());
+        for id in [ASSISTANT, TEXT].into_iter().chain(suffix.iter().copied()) {
+            logits.fill(f32::NEG_INFINITY);
+            logits[id as usize] = 1.;
+            let step = decoder.step(&mut req, &mut logits, |event| delivery.delta(event));
+            if id == y && expected.is_none() {
+                assert!(step.is_err());
+                assert_eq!(
+                    (req.sampling.seed, decoder.generated.as_slice()),
+                    (Some(seed), [ASSISTANT, TEXT, x].as_slice())
+                );
+                delivery
+                    .tx
+                    .try_send(GenerationEvent::Error("replay rejected".into()))
+                    .unwrap();
+            } else {
+                let (selected, finish) = step?;
+                assert_eq!(selected, id);
+                if let Some(finish_reason) = finish {
+                    delivery
+                        .tx
+                        .try_send(GenerationEvent::Done {
+                            finish_reason,
+                            prompt_tokens: req.prompt.len(),
+                            completion_tokens: decoder.generated.len(),
+                            stats: Default::default(),
+                        })
+                        .unwrap();
+                }
+            }
+        }
+        drop(delivery);
+        let response = generation_events_to_sse_with_metrics(
+            rx,
+            "lazy".into(),
+            ALIAS.into(),
+            0,
+            SseStreamOptions::default(),
+            Arc::default(),
+        )
+        .into_response();
+        let wire = axum::body::to_bytes(response.into_body(), 65536).await?;
+        let wire = std::str::from_utf8(&wire)?;
+        assert_eq!(wire.matches("[DONE]").count(), 1);
+        let mut emitted = String::new();
+        for data in wire
+            .lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]")
+        {
+            let packet: Value = serde_json::from_str(data)?;
+            if let Some(text) = packet["choices"][0]["delta"]["content"].as_str() {
+                emitted.push_str(text);
+            }
+        }
+        // The shared SSE error terminal carries its reason as delta.content.
+        // No earlier marker byte may precede it, even in a separate delta.
+        assert_eq!(emitted, expected.unwrap_or("replay rejected"));
+        assert_eq!(
+            wire.contains("\"finish_reason\":\"error\""),
+            expected.is_none()
+        );
+    }
+
     Ok(())
 }

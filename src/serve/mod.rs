@@ -4553,6 +4553,13 @@ pub(crate) fn load_gcd_schema(path: &Path) -> Result<String> {
             path.display()
         )
     })?;
+    let grammar = api::grammar::parse(&gbnf)
+        .map_err(|e| anyhow::anyhow!("--gcd-schema: invalid generated grammar: {e}"))?;
+    let root = grammar
+        .rule_id("root")
+        .context("--gcd-schema: missing grammar root")?;
+    api::grammar::GrammarRuntime::new(grammar, root)
+        .context("--gcd-schema: no legal initial state")?;
     eprintln!(
         "[GCD] schema constraint compiled from {} ({} bytes GBNF)",
         path.display(),

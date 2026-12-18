@@ -19,6 +19,7 @@ pub(super) struct Constraints {
     pub required: bool,
     pub parallel: bool,
     pub output: Option<GrammarRuntime>,
+    pub replay_preamble: bool,
 }
 
 fn grammar_error(e: request::RequestGrammarError) -> ApiError {
@@ -99,6 +100,9 @@ impl Constraints {
             required,
             parallel: req.parallel_tool_calls.unwrap_or(true),
             output,
+            replay_preamble: compiled
+                .lazy
+                .is_some_and(|lazy| !lazy.trigger_patterns.is_empty()),
         })
     }
 }

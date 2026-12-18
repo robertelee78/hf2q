@@ -244,7 +244,7 @@ fn sampling(
     d: &Defaults,
     max_tokens: usize,
 ) -> Result<SamplingParams, ApiError> {
-    let params = SamplingParams {
+    let mut params = SamplingParams {
         temperature: req.temperature.or(d.temperature).map_or(1., f64::from),
         top_p: req.top_p.or(d.top_p).map_or(1., f64::from),
         top_k: req.top_k.or(d.top_k).unwrap_or(0) as usize,
@@ -276,6 +276,11 @@ fn sampling(
         if !valid {
             return Err(invalid(field, "out of range"));
         }
+    }
+    // Draw entropy once per sampled request. The sampler then computes each
+    // draw from (effective seed, committed token count), never a shared cursor.
+    if params.temperature >= crate::serve::sampler_pure::SAMPLING_EPS {
+        params.seed.get_or_insert_with(rand::random);
     }
     Ok(params)
 }

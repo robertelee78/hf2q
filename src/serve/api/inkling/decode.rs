@@ -123,7 +123,7 @@ impl Text {
     /// S1 has already assembled complete Unicode. Retain only the longest
     /// possible stop prefix, and never leak bytes after a match in this token.
     fn push(&mut self, piece: &str, stop: &[String], flush: bool) -> (String, bool) {
-        if stop.is_empty() {
+        if stop.is_empty() && self.0.is_empty() {
             return (piece.to_owned(), false);
         }
         self.0.push_str(piece);
@@ -355,10 +355,22 @@ impl<'a> Decode<'a> {
         let limit = self.generated.len() == req.sampling.max_tokens;
         let mut stopped = false;
         let mut emitted = Ok(());
+        // A regex may replay any suffix, including an earlier token. Hold
+        // the bounded preamble until successful replay or an untriggered end.
+        // Token-only triggers cannot replay past pieces and stream normally.
+        let hold = req.constraints.replay_preamble
+            && self
+                .active
+                .as_ref()
+                .is_some_and(GrammarRuntime::is_awaiting_trigger);
         self.parser.feed(&[id], |event| match event {
             Event::Delta(channel, piece) => {
                 let (kind, text) = match channel {
                     Channel::Thinking => (DeltaKind::Reasoning, piece.to_owned()),
+                    Channel::Text if hold => {
+                        self.text.0.push_str(piece);
+                        return;
+                    }
                     Channel::Text => {
                         let (text, hit) = self.text.push(piece, &req.stop, false);
                         stopped = hit;
