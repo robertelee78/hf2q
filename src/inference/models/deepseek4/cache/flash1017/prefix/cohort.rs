@@ -8,7 +8,7 @@ use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
+    disk, next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
     PrefixSource, Snapshot, Turn,
 };
 
@@ -19,6 +19,7 @@ pub(crate) struct Cohort {
     model: Flash1017,
     max_rows: usize,
     slots: Vec<Slot>,
+    store: Option<disk::Store>,
 }
 
 #[derive(Default)]
@@ -90,6 +91,7 @@ impl Cohort {
             mut model,
             max_rows,
             turn,
+            store,
         } = session;
         let cache = model.cache();
         ensure!(
@@ -104,7 +106,30 @@ impl Cohort {
             model,
             max_rows,
             slots: (0..count).map(|_| Slot::default()).collect(),
+            store,
         })
+    }
+
+    fn schedule(&self) -> disk::Schedule {
+        disk::Schedule::Inflight {
+            rows: self.max_rows,
+            slots: self.slots.len(),
+        }
+    }
+
+    pub(crate) fn persistent(&self) -> bool {
+        self.store.is_some()
+    }
+
+    pub(crate) fn save_prompt(&mut self, slot: usize) -> Result<()> {
+        let schedule = self.schedule();
+        if let Some(store) = &mut self.store {
+            let cache = self.model.cache_at(slot)?;
+            if let Some(turn) = &self.slots[slot].turn {
+                store.save(cache, turn, schedule)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn committed_tokens(&mut self, slot: usize) -> Result<&[u32]> {
@@ -181,6 +206,7 @@ impl Cohort {
         options: &EncodeOptions,
         vision: Option<[u8; 32]>,
     ) -> Result<Pending> {
+        let schedule = self.schedule();
         let cache = self.model.cache_at(slot)?;
         ensure!(
             !input.is_empty() && input.len() <= cache.plan().context(),
@@ -197,7 +223,13 @@ impl Cohort {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
         };
-        let source = match memory {
+        let source = match (memory, &self.store) {
+            (None, Some(store)) if previous.as_ref().is_none_or(|turn| turn.key == key) => {
+                store.resume(cache, input, key, schedule)?
+            }
+            _ => memory,
+        };
+        let source = match source {
             Some(hit) => hit,
             None => {
                 cache.reset_text_slot()?;

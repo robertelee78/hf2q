@@ -38,6 +38,23 @@ use crate::serve::{
     load_resource_admission::{self, AllocationProfile, ServingAdmission},
 };
 
+// Prompt images can span several GiB. Bound each synchronous disk operation
+// separately from the per-chunk Metal leases. A failed cache write is a miss
+// on restart, not a failed completion; an expired worker lease stays fatal.
+pub(super) const PROMPT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn save_prompt(
+    supervisor: &super::engine_supervisor::EngineSupervisor,
+    save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    supervisor.run("deepseek41_prompt_save", PROMPT_IO_TIMEOUT, || {
+        if let Err(error) = save() {
+            tracing::warn!(%error, "DeepSeek-V4.1 prompt checkpoint not saved");
+        }
+        Ok(())
+    })
+}
+
 pub struct Deepseek41LoadedModel {
     pub session: PrefixSession,
     plain_cost: Option<policy::PlainCost>,
@@ -89,10 +106,6 @@ impl Deepseek41LoadedModel {
             "DeepSeek-V4.1 --glp-alpha requires --glp"
         );
         ensure!(
-            opts.kv_persist_dir.is_none(),
-            "DeepSeek-V4.1 serves in-memory prefixes only; --kv-persist is not supported"
-        );
-        ensure!(
             opts.tokenizer_path.is_none() && opts.config_path.is_none(),
             "DeepSeek-V4.1 requires its embedded GGUF tokenizer and config; remove --tokenizer and --config"
         );
@@ -111,7 +124,7 @@ impl Deepseek41LoadedModel {
             .map(|path| crate::inference::glp::flash1017::read(path, &prepared.bundle, opts.glp_alpha, &gguf))
             .transpose()
             .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
-        Self::load_prepared(
+        let mut loaded = Self::load_prepared(
             &opts.model_path,
             gguf,
             prepared,
@@ -119,7 +132,11 @@ impl Deepseek41LoadedModel {
             slots,
             admission.map(|load| (load, opts)),
             started,
-        )
+        )?;
+        if let Some(dir) = &opts.kv_persist_dir {
+            loaded.session.enable_persistence(dir, opts.kv_persist_budget_bytes)?;
+        }
+        Ok(loaded)
     }
 
     pub(crate) fn for_calibration(

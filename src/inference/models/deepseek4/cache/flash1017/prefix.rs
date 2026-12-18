@@ -248,9 +248,27 @@ pub struct PrefixSession {
     model: Flash1017,
     max_rows: usize,
     turn: Option<Turn>,
+    store: Option<disk::Store>,
 }
 
 impl PrefixSession {
+    pub(crate) fn enable_persistence(&mut self, root: &Path, budget: u64) -> Result<()> {
+        self.store = Some(disk::Store::open(root, budget)?);
+        Ok(())
+    }
+
+    pub(crate) fn persistent(&self) -> bool {
+        self.store.is_some()
+    }
+
+    pub(crate) fn save_prompt(&mut self) -> Result<()> {
+        if let (Some(store), Some(turn)) = (&mut self.store, &self.turn) {
+            let schedule = disk::Schedule::Serial { rows: self.max_rows };
+            store.save(self.model.cache(), turn, schedule)?;
+        }
+        Ok(())
+    }
+
     /// E5 identity of the retained shards, not a second lookup by path.
     pub(crate) fn text_digest(&mut self) -> [u8; 32] {
         self.model.cache().identity.model_sha256
@@ -304,6 +322,7 @@ impl PrefixSession {
                 model,
                 max_rows,
                 turn: None,
+                store: None,
             },
             draft,
         ))
@@ -367,8 +386,14 @@ impl PrefixSession {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
         };
-        let source = match (memory, disk) {
-            (None, Some(path)) if disk_allowed => disk::resume(cache, path, input, key)?,
+        let schedule = disk::Schedule::Serial { rows: self.max_rows };
+        let source = match (memory, disk, &self.store) {
+            (None, Some(path), _) if disk_allowed => {
+                disk::resume(cache, path, input, key, schedule)?
+            }
+            (None, None, Some(store)) if disk_allowed => {
+                store.resume(cache, input, key, schedule)?
+            }
             _ => memory,
         };
         let source = match source {
@@ -431,6 +456,7 @@ impl PrefixSession {
             .as_ref()
             .filter(|turn| !turn.restore_only)
             .context("no committed Flash-1017 prompt")?;
-        disk::persist(self.model.cache(), path, turn)
+        let schedule = disk::Schedule::Serial { rows: self.max_rows };
+        disk::persist(self.model.cache(), path, turn, schedule, 0)
     }
 }

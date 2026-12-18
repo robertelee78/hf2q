@@ -335,6 +335,9 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         ("GLP_ALPHA", "0", "GLP_ALPHA requires GLP"),
         ("KV_GRAFT", "auto", "KV_GRAFT requires an explicit local path"),
         ("KV_GRAFT", "/definitely/missing", "KV graft GGUF not readable"),
+        ("KV_PERSIST", "", "KV_PERSIST requires an explicit directory"),
+        ("KV_PERSIST", "auto", "KV_PERSIST requires an explicit directory"),
+        ("KV_PERSIST_BUDGET", "2GiB", "KV_PERSIST_BUDGET requires KV_PERSIST"),
         ("VISION_MODE", "auto", "VISION_MODE must be on or off"),
         ("VISION_MODE", "", "VISION_MODE must be on or off"),
         ("HF2Q_DEEPSEEK41_VISION", "1", "must be on or off"),
@@ -392,7 +395,18 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         .arg("--kv-persist")
         .assert()
         .code(3)
-        .stderr(predicate::str::contains("does not support --kv-persist"));
+        .stderr(predicate::str::contains("--kv-persist requires a directory"));
+    launcher()
+        .arg("--kv-persist-budget")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("--kv-persist-budget requires a size"));
+    launcher()
+        .arg("--kv-persist")
+        .arg(&paths[0])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("KV_PERSIST is not a directory"));
     #[cfg(target_os = "macos")]
     {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -678,12 +692,16 @@ fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
         .failure()
         .stdout(predicate::str::contains("requires --max-slots 1 through 4"));
     let disk = state.path().join("kv");
-    inspect(&[])
-        .arg("--kv-persist")
-        .arg(&disk)
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("does not support --kv-persist"));
+    for options in [serial.as_slice(), &["--max-slots", "4"]] {
+        inspect(options)
+            .arg("--kv-persist")
+            .arg(&disk)
+            .args(["--kv-persist-budget", "2GiB"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("Persistent KV store: {}", disk.display())))
+            .stdout(predicate::str::contains("Metal not initialized"));
+    }
     assert!(!disk.exists());
 }
 

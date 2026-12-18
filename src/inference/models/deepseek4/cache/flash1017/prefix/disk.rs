@@ -1,4 +1,7 @@
-use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path};
+mod store;
+pub(super) use store::Store;
+
+use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use memmap2::Mmap;
@@ -90,15 +93,60 @@ pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIde
     })
 }
 
-// The scope precedes the ordinary G3 magic and fingerprint, inside the same
-// checksum. An unscoped cache image is not a prompt checkpoint or vice versa.
-fn scope(key: Key) -> [u8; 11] {
-    let mut bytes = *b"D41PFX01\0\0\0";
-    bytes[8..].copy_from_slice(&key.controls);
-    bytes
+// Projection width and CED boundaries are numerical inputs. Bind the
+// scheduler configuration, not a physical slot or transient occupancy.
+#[derive(Clone, Copy)]
+pub(super) enum Schedule {
+    Serial { rows: usize },
+    Inflight { rows: usize, slots: usize },
 }
 
-pub(super) fn persist(cache: &Cache, path: &Path, turn: &Turn) -> Result<()> {
+impl Schedule {
+    // Inside the G3 checksum. Earlier prompt images omitted geometry and
+    // are cold misses; the unscoped G3 image format does not change.
+    fn scope(self, key: Key) -> [u8; 28] {
+        let (mode, rows, slots) = match self {
+            Self::Serial { rows } => (0, rows, 1),
+            Self::Inflight { rows, slots } => (1, rows, slots),
+        };
+        let mut bytes = [0; 28];
+        bytes[..8].copy_from_slice(b"D41PFX02");
+        bytes[8..11].copy_from_slice(&key.controls);
+        bytes[11] = mode;
+        bytes[12..20].copy_from_slice(&(rows as u64).to_le_bytes());
+        bytes[20..].copy_from_slice(&(slots as u64).to_le_bytes());
+        bytes
+    }
+}
+
+struct Bounded<'a> {
+    file: &'a mut std::fs::File,
+    left: u64,
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            return Err(std::io::Error::other("Flash prompt exceeds the disk budget"));
+        }
+        let n = self.file.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(super) fn persist(
+    cache: &Cache,
+    path: &Path,
+    turn: &Turn,
+    schedule: Schedule,
+    budget: u64,
+) -> Result<()> {
+    ensure!(!turn.restore_only, "cannot persist a suspended prompt");
     ensure!(turn.key.vision.is_none(), "image prompts are memory-only");
     ensure!(
         cache.fingerprint == turn.key.fingerprint,
@@ -106,7 +154,11 @@ pub(super) fn persist(cache: &Cache, path: &Path, turn: &Turn) -> Result<()> {
     );
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing anchor directory")?)?;
-    cache.write_scoped_image(temp.as_file_mut(), &scope(turn.key), Some(&turn.prompt))?;
+    let writer = Bounded {
+        file: temp.as_file_mut(),
+        left: if budget == 0 { u64::MAX } else { budget },
+    };
+    cache.write_scoped_image(writer, &schedule.scope(turn.key), Some(&turn.prompt))?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
@@ -131,6 +183,7 @@ pub(super) fn resume(
     path: &Path,
     input: &[u32],
     key: Key,
+    schedule: Schedule,
 ) -> Result<Option<PrefixSource>> {
     // The on-disk text scope cannot authenticate image content.
     if key.vision.is_some() {
@@ -145,7 +198,7 @@ pub(super) fn resume(
     };
     let image = match Decoded::parse(
         &mapped,
-        &scope(key),
+        &schedule.scope(key),
         Some(input),
         &cache.config,
         cache.plan(),

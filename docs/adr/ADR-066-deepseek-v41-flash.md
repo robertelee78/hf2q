@@ -2709,6 +2709,17 @@ Repository ownership: hf2q; mlx-native for missing splice/read primitives.
 
 Validation: Actual `info --kv-graft`, `serve --kv-graft` unary/SSE and cold/cached/cancel/restart flows, checked against F3's independent oracle and the same-bank non-speculative target.
 
+`--kv-persist DIR` opts into private text prompt checkpoints in `DIR/flash41`
+for both schedulers. Use a trusted local directory, one server at a time;
+the files contain prompt tokens and model state. `--kv-persist-budget SIZE`
+limits retained images. `info` and launcher `CHECK_ONLY=1` do not create the
+store. Checkpoint writes run synchronously after successful generation; a
+failed write logs a warning and does not invalidate the answer. Image prompts
+stay in memory. A restart can reuse a complete saved prompt followed by new
+tokens, not a generated suffix. Changing the graft, execution profile, scheduler
+geometry or prompt controls forces a miss. The bank is loaded from its
+verified source, never from the checkpoint.
+
 Predecessors: F3, G5, E5, E7a, D3.
 
 Priority: High.

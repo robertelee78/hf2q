@@ -5174,13 +5174,12 @@ pub fn cmd_serve(
             } else {
                 None
             };
-            if let Some(encoding) = operator_arch.as_deref()
+            if operator_arch.as_deref()
                 .and_then(deepseek_encoding::DeepseekEncoding::for_architecture)
+                .is_some()
             {
-                anyhow::ensure!(
-                    encoding == deepseek_encoding::DeepseekEncoding::V4Flash0731,
-                    "deepseek41 does not support 0731 anchor persistence; disable KV persistence"
-                );
+                // Both engines skip block spill. Flash-1214 owns a separate
+                // prompt store and never opens the 0731 anchor persistor.
                 use crate::serve::kv_persist::families::deepseek4_anchor::Deepseek4AnchorSpill;
                 let hook = Arc::new(Deepseek4AnchorSpill);
                 let hook_for_spiller: Arc<Mutex<dyn crate::serve::kv_persist::KvCacheSpill>> =

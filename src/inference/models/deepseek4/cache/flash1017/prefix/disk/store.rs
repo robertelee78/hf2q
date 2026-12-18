@@ -1,0 +1,215 @@
+//! Flash prompt images are private to one server. The file name is an
+//! index hint only: resume revalidates the complete image and token ledger.
+use super::{Cache, Key, PrefixSource, Schedule, Turn};
+use anyhow::{ensure, Context, Result};
+use rustix::fs::{flock, FlockOperation};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub(crate) struct Store {
+    root: PathBuf,
+    _lease: File,
+    budget: u64,
+    entries: Vec<Entry>,
+}
+
+struct Entry {
+    path: PathBuf,
+    namespace: [u8; 32],
+    len: usize,
+    digest: [u8; 32],
+    bytes: u64,
+    modified: SystemTime,
+}
+
+fn namespace(schedule: Schedule, key: Key) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(schedule.scope(key));
+    hash.update(key.fingerprint);
+    hash.finalize().into()
+}
+
+impl Entry {
+    fn read(path: PathBuf) -> Result<Option<Self>> {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        let mut parts = name.split('.');
+        let (Some(ns), Some(len), Some(digest), Some("d41"), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Ok(None);
+        };
+        let (mut namespace, mut sha) = ([0; 32], [0; 32]);
+        let Ok(len) = len.parse::<u32>() else {
+            return Ok(None);
+        };
+        if len == 0
+            || hex::decode_to_slice(ns, &mut namespace).is_err()
+            || hex::decode_to_slice(digest, &mut sha).is_err()
+        {
+            return Ok(None);
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.mode() & 0o077 == 0
+                && meta.uid() == rustix::process::geteuid().as_raw(),
+            "unsafe Flash prompt image"
+        );
+        Ok(Some(Self {
+            path,
+            namespace,
+            len: len as usize,
+            digest: sha,
+            bytes: meta.len(),
+            modified: meta.modified()?,
+        }))
+    }
+}
+
+impl Store {
+    pub(crate) fn open(parent: &Path, budget: u64) -> Result<Self> {
+        let root = parent.join("flash41");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&root)?;
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.mode() & 0o077 == 0 && meta.uid() == rustix::process::geteuid().as_raw(),
+            "Flash prompt directory must be private to the server user"
+        );
+        flock(&dir, FlockOperation::NonBlockingLockExclusive)
+            .context("Flash prompt directory is already in use")?;
+        let mut entries = Vec::new();
+        for file in fs::read_dir(&root)? {
+            if let Some(entry) = Entry::read(file?.path())? {
+                entries.push(entry);
+            }
+        }
+        entries.sort_unstable_by_key(|e| e.len);
+        let mut store = Self {
+            root,
+            _lease: dir,
+            budget,
+            entries,
+        };
+        store.trim()?;
+        Ok(store)
+    }
+
+    // One linear pass over the ledger, independent of the number of stored
+    // conversations. A shared prefix is not a match for a divergent suffix.
+    fn matching<'a>(&'a self, ns: [u8; 32], ids: &'a [u32]) -> impl Iterator<Item = usize> + 'a {
+        let mut cursor = 0;
+        let mut hash = Sha256::new();
+        self.entries.iter().enumerate().filter_map(move |(i, e)| {
+            if e.namespace != ns || e.len >= ids.len() {
+                return None;
+            }
+            for id in &ids[cursor..e.len] {
+                hash.update(id.to_le_bytes());
+            }
+            cursor = e.len;
+            let digest: [u8; 32] = hash.clone().finalize().into();
+            (e.digest == digest).then_some(i)
+        })
+    }
+
+    pub(in super::super) fn resume(
+        &self,
+        cache: &mut Cache,
+        input: &[u32],
+        key: Key,
+        schedule: Schedule,
+    ) -> Result<Option<PrefixSource>> {
+        if key.vision.is_some() {
+            return Ok(None);
+        }
+        let candidates: Vec<_> = self.matching(namespace(schedule, key), input).collect();
+        for i in candidates.into_iter().rev() {
+            if let Some(hit) = super::resume(cache, &self.entries[i].path, input, key, schedule)? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(in super::super) fn save(
+        &mut self,
+        cache: &Cache,
+        turn: &Turn,
+        schedule: Schedule,
+    ) -> Result<()> {
+        if turn.key.vision.is_some() {
+            return Ok(());
+        }
+        let tokens = cache
+            .committed_tokens()
+            .get(..turn.prompt.position)
+            .context("prompt was superseded")?;
+        let ns = namespace(schedule, turn.key);
+        let mut hash = Sha256::new();
+        for id in tokens {
+            hash.update(id.to_le_bytes());
+        }
+        let name = format!(
+            "{}.{}.{}.d41",
+            hex::encode(ns),
+            tokens.len(),
+            hex::encode(hash.finalize())
+        );
+        let path = self.root.join(name);
+        super::persist(cache, &path, turn, schedule, self.budget)?;
+        let entry = Entry::read(path)?.context("missing published Flash prompt")?;
+        self.entries.retain(|e| e.path != entry.path);
+        let at = self.entries.partition_point(|e| e.len < tokens.len());
+        self.entries.insert(at, entry);
+        let previous: Vec<_> = self.matching(ns, tokens).collect();
+        for i in previous.into_iter().rev() {
+            self.remove(i)?;
+        }
+        self.trim()
+    }
+
+    fn remove(&mut self, i: usize) -> Result<()> {
+        match fs::remove_file(&self.entries[i].path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        self.entries.remove(i);
+        Ok(())
+    }
+
+    fn trim(&mut self) -> Result<()> {
+        if self.budget == 0 {
+            return Ok(());
+        }
+        let mut bytes: u64 = self.entries.iter().map(|e| e.bytes).sum();
+        while bytes > self.budget {
+            let (i, oldest) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.modified)
+                .context("missing Flash eviction candidate")?;
+            bytes -= oldest.bytes;
+            self.remove(i)?;
+        }
+        Ok(())
+    }
+}

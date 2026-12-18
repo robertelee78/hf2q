@@ -60,12 +60,21 @@ impl Deepseek41LoadedModel {
         let mut first = true;
         let mut spans = Vec::new();
         let fingerprint = images.map(|images| images.fingerprint);
+        check_client(events)?;
+        let mut restore = if self.session.persistent() && images.is_none() {
+            Some(supervisor.arm("deepseek41_prompt_restore", super::PROMPT_IO_TIMEOUT)?)
+        } else {
+            None
+        };
         let result = self.session.prefill_with(
             prompt,
             options,
             None,
             fingerprint,
             |model, chunk, remaining, scratch| {
+                if let Some(lease) = restore.take() {
+                    lease.finish()?;
+                }
                 check_client(events)?;
                 if first {
                     if let Some(trace) = trace {
@@ -375,7 +384,11 @@ fn generate(
     if let Some(trace) = &params.omp_trace {
         trace.complete(prompt_tokens, loaded.session.decode_model()?.cache().committed_tokens(), cached_tokens)?;
     }
-    decode.finish(params, events, &loaded.tokenizer)
+    let result = decode.finish(params, events, &loaded.tokenizer)?;
+    if loaded.session.persistent() && params.v41_images.is_none() {
+        super::save_prompt(supervisor, || loaded.session.save_prompt())?;
+    }
+    Ok(result)
 }
 
 pub(in crate::serve::api) fn generate_once(
