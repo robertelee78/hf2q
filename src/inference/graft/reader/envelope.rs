@@ -1,7 +1,7 @@
 //! ADR-066 F3s: GGUF v3, `graft.spec_version = 2`. **Not** runtime admission.
 //!
 //! Compare the bank with a separately frozen family contract, never a plan
-//! inferred from the bank itself. No family contracts live here. A family
+//! inferred from the bank itself. Family contracts live in submodules. A family
 //! must still bind the served checkpoint through ADR-059's CheckpointIdentity
 //! and prove its own write, visibility, selection and history semantics.
 //!
@@ -297,6 +297,8 @@ pub fn read<'a>(bytes: &'a [u8], contract: &Contract<'_>) -> Result<Vec<Payload<
     }
     Ok(payloads)
 }
+
+pub mod flash1214;
 
 #[cfg(test)]
 mod tests;
