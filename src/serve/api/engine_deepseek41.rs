@@ -88,10 +88,6 @@ impl Deepseek41LoadedModel {
             "DeepSeek-V4.1 --glp-alpha requires --glp"
         );
         ensure!(
-            opts.kv_graft_path.is_none(),
-            "DeepSeek-V4.1 does not yet support KV grafts (--kv-graft)"
-        );
-        ensure!(
             opts.kv_persist_dir.is_none(),
             "DeepSeek-V4.1 serves in-memory prefixes only; --kv-persist is not supported"
         );
@@ -108,7 +104,8 @@ impl Deepseek41LoadedModel {
         )?;
 
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
-        let prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?;
+        let prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?
+            .with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
             .map(|path| crate::inference::glp::flash1017::read(path, &prepared.bundle, opts.glp_alpha, &gguf))
             .transpose()
@@ -207,7 +204,10 @@ impl Deepseek41LoadedModel {
             max_rows,
             prepared.execution,
             &prepared.bundle.manifest().text.identity_sha256,
-            glp,
+            crate::inference::models::deepseek4::flash1017::Modifiers {
+                glp,
+                graft: prepared.graft,
+            },
             prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
         )
         .context("load DeepSeek-V4.1 Flash-1017 verifier")?;

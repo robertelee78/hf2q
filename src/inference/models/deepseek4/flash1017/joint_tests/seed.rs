@@ -20,6 +20,7 @@ fn loaded() -> Result<(Flash1017, Draft)> {
         .context("missing Engram")?;
     let identity = CacheIdentity {
         glp_sha256: None,
+        graft_sha256: None,
         model_sha256: hex::decode(&text.identity_sha256)?.try_into().unwrap(),
         engram_sha256: hex::decode(&text.shards[table.shard_index].sha256)?
             .try_into()
@@ -36,7 +37,7 @@ fn loaded() -> Result<(Flash1017, Draft)> {
         },
     };
     let (mut model, draft) =
-        Flash1017::load_dspark(gguf, &draft, GpuContext::new()?, identity, 4096, 2048, None)?;
+        Flash1017::load_dspark(gguf, &draft, GpuContext::new()?, identity, 4096, 2048, Default::default())?;
     model.provision_slots(4)?;
     Ok((model, draft))
 }

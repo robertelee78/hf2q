@@ -131,7 +131,7 @@ fn chat_refuses_to_send_a_local_steering_policy_to_an_external_endpoint() {
 }
 
 #[test]
-fn info_glp_requires_an_explicit_file_and_a_1017_target() {
+fn info_modifiers_require_an_explicit_file_and_a_deepseek41_target() {
     let state = tempfile::tempdir().unwrap();
     let model = state.path().join("model.gguf");
     gguf_split::write_file(&model, None, &[("token_embd.weight", 32)]);
@@ -143,17 +143,25 @@ fn info_glp_requires_an_explicit_file_and_a_1017_target() {
     for args in [&["--glp"][..], &["--glp-alpha", "0"]] {
         inspect().args(args).assert().code(2).stderr(predicate::str::contains("--glp"));
     }
-    inspect()
-        .args(["--glp", "auto"])
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("requires an explicit local GGUF file"));
+    for option in ["--glp", "--kv-graft"] {
+        inspect()
+            .args([option, "auto"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("requires an explicit local GGUF file"));
+    }
 
     // Keep the header offsets intact while changing only the architecture.
     let mut bytes = std::fs::read(&model).unwrap();
     let start = bytes.windows(10).position(|s| s == b"deepseek41").unwrap();
     bytes[start..start + 10].copy_from_slice(b"qwen3vlmoe");
     std::fs::write(&model, bytes).unwrap();
+    inspect()
+        .arg("--kv-graft")
+        .arg(&model)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("--kv-graft inspection requires a deepseek41 target"));
     inspect()
         .arg("--glp")
         .arg(&model)
@@ -325,7 +333,8 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         ("GLP", "auto", "GLP requires an explicit local path"),
         ("GLP", "/definitely/missing", "GLP GGUF not readable"),
         ("GLP_ALPHA", "0", "GLP_ALPHA requires GLP"),
-        ("KV_GRAFT", "bank.gguf", "does not support KV_GRAFT"),
+        ("KV_GRAFT", "auto", "KV_GRAFT requires an explicit local path"),
+        ("KV_GRAFT", "/definitely/missing", "KV graft GGUF not readable"),
         ("VISION_MODE", "auto", "VISION_MODE must be on or off"),
         ("VISION_MODE", "", "VISION_MODE must be on or off"),
         ("HF2Q_DEEPSEEK41_VISION", "1", "must be on or off"),
@@ -369,13 +378,21 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         .assert()
         .code(3)
         .stderr(predicate::str::contains("--glp-alpha requires a dose"));
-    for option in ["--kv-graft", "--kv-persist"] {
-        launcher()
-            .arg(option)
-            .assert()
-            .code(3)
-            .stderr(predicate::str::contains(format!("does not support {option}")));
-    }
+    launcher()
+        .arg("--kv-graft")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("--kv-graft requires a path"));
+    launcher()
+        .arg("--kv-graft=")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("KV_GRAFT requires an explicit local path"));
+    launcher()
+        .arg("--kv-persist")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("does not support --kv-persist"));
     #[cfg(target_os = "macos")]
     {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -461,6 +478,67 @@ fn info_glp_binds_dose_and_identity_without_metal() {
             predicate::str::contains("Serve support: rejected — GLP inspection failed:")
                 .and(predicate::str::contains("finite non-negative")),
         );
+}
+
+#[test]
+#[ignore = "requires MODEL (C9a Flash-1214) and KV_GRAFT (F3 Atlas D=6 C=4096)"]
+fn info_charges_verified_donor_once_and_preserves_real_kv() {
+    let state = tempfile::tempdir().unwrap();
+    let model = std::env::var_os("MODEL").unwrap();
+    let bank = std::env::var_os("KV_GRAFT").unwrap();
+    let inspect = |slots: &str, context: &str, execution: &str| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env("HF2Q_DEEPSEEK41_EXECUTION", execution)
+            .env("HF2Q_DEEPSEEK41_VISION", "off")
+            .env("HF2Q_DEEPSEEK41_SPECULATION", "off")
+            .arg("--state-root")
+            .arg(state.path())
+            .args(["info", "--model"])
+            .arg(&model)
+            .args(["--ctx", context, "--scheduler", "inflight-batched", "--max-slots", slots]);
+        cmd
+    };
+    for slots in ["1", "4"] {
+        let baseline = inspect(slots, "4096", "served").assert().success();
+        let trained = inspect(slots, "4096", "served")
+            .arg("--kv-graft")
+            .arg(&bank)
+            .assert()
+            .success();
+        let before = std::str::from_utf8(&baseline.get_output().stdout).unwrap();
+        let after = std::str::from_utf8(&trained.get_output().stdout).unwrap();
+        assert!(after.contains("Metal not initialized"));
+        assert!(!before.contains("KV graft:"));
+        assert!(after.contains(concat!(
+            "KV graft: owners=4 rows=15 context=4096 shared_bytes=15360 sha256=",
+            "ca4c93e9d502017b5b86abe5f7081229d99537afbe86bda2f145a7da95a62b5f"
+        )));
+        let amount = |text: &str, key: &str| -> u64 {
+            text.lines().find_map(|s| s.strip_prefix(key)).unwrap().parse().unwrap()
+        };
+        for (key, added) in [
+            ("Planned KV for configured context and slots bytes: ", 0),
+            // The model's mapped file ranges stay fixed. The materialized
+            // bank is a shared runtime allocation, not another GGUF shard.
+            ("Resident body bytes: ", 0),
+            ("Resource resident body bytes: ", 15360),
+            ("Total required load bytes: ", 15360),
+        ] {
+            assert_eq!(amount(after, key), amount(before, key) + added, "{slots}: {key}");
+        }
+    }
+    for (context, mode, reason) in [
+        ("4095", "served", "incompatible graft.region."),
+        ("4096", "diagnostic", "requires HF2Q_DEEPSEEK41_EXECUTION=served"),
+    ] {
+        inspect("1", context, mode)
+            .arg("--kv-graft")
+            .arg(&bank)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(reason));
+    }
 }
 
 #[test]

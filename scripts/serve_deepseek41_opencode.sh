@@ -12,6 +12,7 @@
 # MMPROJ or --mmproj may assert its path but never enable image serving.
 # GLP or --glp PATH binds a local steering vector. GLP_ALPHA or --glp-alpha
 # overrides its dose. CHECK_ONLY validates the same binding without activation.
+# KV_GRAFT or --kv-graft PATH requires served execution and matching --ctx.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -66,9 +67,14 @@ while (( $# )); do
             GLP_ALPHA=$2
             shift 2 ;;
         --glp-alpha=*) GLP_ALPHA=${1#*=}; shift ;;
-        --kv-graft|--kv-graft=*|--kv-persist|--kv-persist=*)
+        --kv-graft)
+            (( $# >= 2 )) || fail 3 '--kv-graft requires a path'
+            KV_GRAFT=$2
+            shift 2 ;;
+        --kv-graft=*) KV_GRAFT=${1#*=}; shift ;;
+        --kv-persist|--kv-persist=*)
             fail 3 "capability_unsupported: deepseek41 does not support ${1%%=*}" ;;
-        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]]" ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]] [--kv-graft PATH]" ;;
     esac
 done
 case "${HF2Q_DEEPSEEK41_EXECUTION-diagnostic}" in
@@ -91,9 +97,7 @@ case "$SCHEDULER" in
             fail 3 'capability_unsupported: --scheduler fifo-serial requires --max-slots 1' ;;
     *) fail 3 '--scheduler must be inflight-batched or fifo-serial' ;;
 esac
-for option in KV_GRAFT KV_PERSIST; do
-    [[ -z ${!option:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support $option"
-done
+[[ -z ${KV_PERSIST:-} ]] || fail 3 "capability_unsupported: deepseek41 does not support KV_PERSIST"
 VISION_MODE=${VISION_MODE-${HF2Q_DEEPSEEK41_VISION-off}}
 case "$VISION_MODE" in
     on|off) ;;
@@ -128,6 +132,11 @@ if [[ ${GLP_ALPHA+x} ]]; then
     [[ -n ${GLP:-} ]] || fail 3 'GLP_ALPHA requires GLP'
     [[ -n $GLP_ALPHA ]] || fail 3 '--glp-alpha requires a dose'
     PLAN+=("--glp-alpha=$GLP_ALPHA")
+fi
+if [[ ${KV_GRAFT+x} ]]; then
+    [[ -n $KV_GRAFT && $KV_GRAFT != auto ]] || fail 3 'KV_GRAFT requires an explicit local path'
+    [[ -f $KV_GRAFT && -r $KV_GRAFT ]] || fail 3 'KV graft GGUF not readable'
+    PLAN+=("--kv-graft=$KV_GRAFT")
 fi
 INSPECT=(info "${PLAN[@]}")
 if [[ -n ${DSPARK:-} ]]; then

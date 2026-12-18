@@ -4138,10 +4138,6 @@ fn load_and_spawn_on_route(
         api::engine::LoadedModel::validate_architecture_for_load(&arch, path)?;
         if arch == "deepseek41" {
             deepseek41_slots(config.engine_mode)?;
-            anyhow::ensure!(
-                config.kv_graft_path.is_none(),
-                "deepseek41 does not yet support KV grafts"
-            );
         }
         let resolved = operator_settings::resolve_context_for_gguf(&gguf, config.requested_context)
             .map_err(anyhow::Error::msg)?;
@@ -4672,10 +4668,6 @@ pub fn cmd_serve(
             args.model.as_deref().expect("Flash-1017 first shard"),
             args.mmproj.take().as_deref(),
         )?;
-        anyhow::ensure!(
-            args.kv_graft.is_none(),
-            "deepseek41 does not yet support KV grafts"
-        );
         deepseek41_slots(engine_mode)?;
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,

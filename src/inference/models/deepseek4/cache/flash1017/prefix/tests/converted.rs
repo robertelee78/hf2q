@@ -93,7 +93,7 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
             1,
             Execution::Diagnostic { flash: false },
             &bundle.manifest().text.identity_sha256,
-            None,
+            Default::default(),
             None,
         )?;
         let identity = session.model.cache().identity;

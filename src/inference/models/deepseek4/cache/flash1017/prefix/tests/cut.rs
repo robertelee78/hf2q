@@ -93,7 +93,7 @@ fn served_encoder_cut() -> Result<()> {
         2048,
         Execution::Served,
         &meta.text.identity_sha256,
-        None,
+        Default::default(),
         Some((&companion, &side.file.sha256)),
     )?;
     let draft = draft.context("missing bound draft")?;

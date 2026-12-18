@@ -40,7 +40,7 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
         2048,
         super::super::Execution::Served,
         &bundle.manifest().text.identity_sha256,
-        None,
+        Default::default(),
         None,
     )?;
     session.reserve_slots(4)?;
@@ -161,7 +161,7 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
         8,
         super::super::Execution::Diagnostic { flash: false },
         &bundle.manifest().text.identity_sha256,
-        None,
+        Default::default(),
         None,
     )?;
     session.reserve_slots(2)?;

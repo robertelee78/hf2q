@@ -863,6 +863,10 @@ pub struct InfoArgs {
     #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub glp: Option<PathBuf>,
 
+    /// Inspect a local shared-source graft for the served Flash-1214 target and context.
+    #[arg(long, value_name = "KV_GRAFT_GGUF", value_hint = clap::ValueHint::FilePath)]
+    pub kv_graft: Option<PathBuf>,
+
     /// Override the inspected vector's default steering dose.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
@@ -1470,7 +1474,9 @@ pub struct ServeArgs {
     pub glp_alpha: Option<f32>,
 
     /// ADR-059: bind a KV-cache graft (GGUF `graft.*` bank) to the served
-    /// model. The bank's per-layer K/V rows are spliced into every
+    /// model. Served Flash-1214 uses a v2 shared-source bank matched to
+    /// the configured context, without shifting real positions. For
+    /// full-attention v1 banks, K/V rows are spliced into every
     /// full-attention layer's cache as fabricated history at positions
     /// 0..n_slots; base weights are never modified and unbinding restores
     /// the baseline on fresh state. Explicit file only — no Hub
@@ -1481,7 +1487,8 @@ pub struct ServeArgs {
     /// `full_attn_kv` (Qwen3.5/3.6/3.8 full-attention layers; Gemma-4
     /// Full layers) and `compressed_kv` (DeepSeek-V4 fabricated
     /// compressed rows at the reserved leading positions of every
-    /// covered layer — ADR-059 #308, gated on the canary constant);
+    /// covered layer — ADR-059 #308, gated on the canary constant),
+    /// and `shared_compressed_kv` (Flash-1214, ADR-066);
     /// other architectures refuse the bind with a named error.
     ///
     /// Graft concept credit: phantom-kv (lordx64).

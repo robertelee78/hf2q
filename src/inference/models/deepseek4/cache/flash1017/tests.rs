@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 fn mode() -> CacheIdentity {
     CacheIdentity {
         glp_sha256: None,
+        graft_sha256: None,
         model_sha256: [1; 32],
         engram_sha256: [2; 32],
         replay: ReplayPolicy::Exact,
@@ -213,6 +214,13 @@ fn corrupt_or_foreign_snapshots_are_not_admitted_even_with_valid_checksum() {
         &saved,
         CacheIdentity {
             glp_sha256: Some([7; 32]),
+            ..identity
+        },
+    );
+    rejects(
+        &saved,
+        CacheIdentity {
+            graft_sha256: Some([7; 32]),
             ..identity
         },
     );
