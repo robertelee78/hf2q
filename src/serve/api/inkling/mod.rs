@@ -34,7 +34,10 @@ use decode::Vocabulary;
 use request::{Defaults, Request};
 use serde_json::{json, Value};
 use std::{
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -57,6 +60,7 @@ struct Endpoint {
     activation: String,
     vocab: Arc<Vocabulary>,
     queue: mpsc::Sender<Job>,
+    outstanding: Arc<AtomicUsize>,
 }
 
 /// Projected graph input only. The S2 HTTP adapter remains text-only until
@@ -67,12 +71,73 @@ struct ProjectedSpan {
     identity: String,
 }
 
+// One writer per job. Leave one slot for the terminal even when the peer
+// stops reading. A dropped owner closes every stream without a blocking send:
+// unary treats EOF as engine_failed, SSE emits error and [DONE].
+struct Delivery {
+    tx: mpsc::Sender<GenerationEvent>,
+    start: Instant,
+    timeout_seconds: u64,
+    outstanding: Arc<AtomicUsize>,
+}
+
+impl Delivery {
+    fn new(
+        start: Instant,
+        timeout_seconds: u64,
+        outstanding: Arc<AtomicUsize>,
+    ) -> (Self, mpsc::Receiver<GenerationEvent>) {
+        let (tx, rx) = mpsc::channel(33);
+        outstanding.fetch_add(1, Relaxed);
+        (
+            Self {
+                tx,
+                start,
+                timeout_seconds,
+                outstanding,
+            },
+            rx,
+        )
+    }
+
+    fn expired(&self) -> bool {
+        self.timeout_seconds != 0 && self.start.elapsed().as_secs() >= self.timeout_seconds
+    }
+
+    fn cancelled(&self) -> bool {
+        self.tx.is_closed() || self.expired()
+    }
+
+    fn delta(&self, event: GenerationEvent) -> Result<()> {
+        ensure!(self.tx.capacity() > 1, "Inkling output stalled");
+        self.tx
+            .try_send(event)
+            .map_err(|_| anyhow::anyhow!("Inkling client disconnected"))
+    }
+
+    fn cancel(&self) {
+        if !self.tx.is_closed() {
+            let reason = if self.expired() {
+                "Inkling request timed out"
+            } else {
+                "Inkling server stopping"
+            };
+            let _ = self.tx.try_send(GenerationEvent::Error(reason.into()));
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.outstanding.fetch_sub(1, Relaxed);
+    }
+}
+
 struct Job {
     id: String,
     req: Request,
     session: Option<String>,
-    tx: mpsc::Sender<GenerationEvent>,
-    start: Instant,
+    delivery: Delivery,
     image: Option<ProjectedSpan>,
 }
 
@@ -133,6 +198,7 @@ fn activate(
         binary_sha256,
         activation: uuid::Uuid::new_v4().simple().to_string(),
         queue,
+        outstanding: Arc::default(),
     });
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
@@ -155,8 +221,14 @@ fn activate(
             post(|| async { request::unsupported("video") }),
         )
         .route("/hf2q/v1/runtime", get(runtime))
-        .route("/readyz", get(ready))
-        .route("/health", get(ready))
+        .route(
+            "/readyz",
+            get(|State(e): State<Arc<Endpoint>>| async move { probe(&e.queue, e.context, true) }),
+        )
+        .route(
+            "/health",
+            get(|State(e): State<Arc<Endpoint>>| async move { probe(&e.queue, e.context, false) }),
+        )
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(from_fn_with_state(app.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
@@ -165,13 +237,23 @@ fn activate(
     Ok((router, jobs))
 }
 
-async fn ready(State(e): State<Arc<Endpoint>>) -> Result<Json<Value>, ApiError> {
-    if e.queue.is_closed() {
-        return Err(ApiError::not_ready());
+fn probe<T>(
+    queue: &mpsc::Sender<T>,
+    context: usize,
+    require_ready: bool,
+) -> Result<Json<Value>, ApiError> {
+    let ready = !queue.is_closed();
+    if require_ready && !ready {
+        return Err(worker_failed());
     }
     Ok(Json(
-        json!({"status":"ok","ready":true,"model":REPO,"context_length":e.context}),
+        json!({"status":if ready {"ok"} else {"error"},"ready":ready,
+        "model":ready.then_some(REPO),"context_length":ready.then_some(context)}),
     ))
+}
+
+fn worker_failed() -> ApiError {
+    ApiError::engine_failed("Inkling worker unavailable; restart the process")
 }
 
 fn model_info(e: &Endpoint, name: &str) -> Value {
@@ -201,6 +283,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "revision":REVISION, "artifact":e.identity, "binary_sha256":e.binary_sha256,
         "activation":e.activation, "arithmetic":e.arithmetic, "source_numeric":false,
         "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
+        "outstanding_requests":e.outstanding.load(Relaxed),"request_timeout_seconds":e.app.config.request_timeout_seconds,
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":false,"kv_persist":e.persistent,"model_activation":false},
@@ -230,9 +313,7 @@ async fn chat(
             metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
             ApiError::queue_full()
         }
-        mpsc::error::TrySendError::Closed(_) => {
-            ApiError::engine_failed("Inkling worker unavailable")
-        }
+        mpsc::error::TrySendError::Closed(_) => worker_failed(),
     })?;
     let source = e.clone();
     let req = tokio::task::spawn_blocking(move || {
@@ -259,14 +340,21 @@ async fn chat(
     let effective = json!({"effort":req.effort,"budget":req.budget,"max_tokens":p.max_tokens,
         "temperature":p.temperature,"top_p":p.top_p,"top_k":p.top_k,"min_p":p.min_p,
         "seed":p.seed,"repetition_penalty":p.repetition_penalty,"frequency_penalty":req.frequency,"presence_penalty":req.presence});
-    let (tx, rx) = mpsc::channel(32);
+    // A permit acquired before tokenizer work can outlive a retired receiver.
+    if e.queue.is_closed() {
+        return Err(worker_failed());
+    }
+    let (delivery, rx) = Delivery::new(
+        start,
+        e.app.config.request_timeout_seconds,
+        e.outstanding.clone(),
+    );
     metrics.chat_completions_started.fetch_add(1, Relaxed);
     permit.send(Job {
         id: id.clone(),
         req,
         session,
-        tx,
-        start,
+        delivery,
         image: None,
     });
     let mut response = if stream {

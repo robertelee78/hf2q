@@ -62,7 +62,7 @@ impl Owner<'_, '_, '_, '_> {
             .as_mut()
             .context("missing Inkling decoder")?;
         ensure!(a.handle == h && a.decode.is_some(), "stale Inkling decoder");
-        Ok((!a.job.tx.is_closed()).then(|| joint::stage(execution.target())))
+        Ok((!a.job.delivery.cancelled()).then(|| joint::stage(execution.target())))
     }
 
     fn joint(&mut self, group: &[SlotHandle], end: Instant, cap: usize) -> Result<usize> {

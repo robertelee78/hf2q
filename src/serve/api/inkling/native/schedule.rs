@@ -76,23 +76,20 @@ impl Active<'_> {
         let header = (trace.is_some()
             && decoder.generated.last() == Some(&crate::core::inkling_encoding::ASSISTANT))
         .then(|| (decoder.generated.len(), row.greedy()));
-        // Never stall the device owner behind another client's socket. A
-        // closed or exhausted consumer loses this request, not its peers.
-        let send = |event| {
-            job.tx
-                .try_send(event)
-                .map_err(|_| anyhow::anyhow!("client disconnected or stalled"))
-        };
         let step = decoder.step(&mut job.req, &mut row.logits, |event| {
             self.first
-                .get_or_insert_with(|| job.start.elapsed().as_secs_f64() * 1000.);
-            send(event)
+                .get_or_insert_with(|| job.delivery.start.elapsed().as_secs_f64() * 1000.);
+            job.delivery.delta(event)
         });
+        if job.delivery.expired() {
+            job.delivery.cancel();
+            return Ok(true);
+        }
         let (next, finish) = match step {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("Inkling generation failed: {error:#}");
-                let _ = send(GenerationEvent::Error(
+                let _ = job.delivery.tx.try_send(GenerationEvent::Error(
                     "invalid Inkling generation or stalled receiver".into(),
                 ));
                 return Ok(true);
@@ -142,11 +139,15 @@ impl Active<'_> {
                 time_to_first_token_ms: self.first,
                 prefill_time_secs: Some((decode - self.prefill).as_secs_f64()),
                 decode_time_secs: Some(decode.elapsed().as_secs_f64()),
-                total_time_secs: Some(job.start.elapsed().as_secs_f64()),
+                total_time_secs: Some(job.delivery.start.elapsed().as_secs_f64()),
                 ..Default::default()
             },
         };
-        self.publish = send(done).is_ok() && finish_reason != "length";
+        if job.delivery.expired() {
+            job.delivery.cancel();
+        } else {
+            self.publish = job.delivery.tx.try_send(done).is_ok() && finish_reason != "length";
+        }
         Ok(true)
     }
 }
@@ -322,7 +323,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             span.rows.get(row * 2304..(row + 1) * 2304)
         });
         let is_image = image.is_some();
-        let (stages, row) = if a.job.tx.is_closed() || self.stopping.load(Relaxed) {
+        let (stages, row) = if a.job.delivery.cancelled() || self.stopping.load(Relaxed) {
             (0, Poll::Pending)
         } else {
             if !a.pending {
@@ -384,7 +385,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         } = service;
         let handle = a.handle;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
-        let cancelled = a.job.tx.is_closed() || self.stopping.load(Relaxed);
+        let cancelled = a.job.delivery.cancelled() || self.stopping.load(Relaxed);
         let mut finished = false;
         a.pending &= row.is_pending();
         if let Poll::Ready(row) = row {
@@ -403,6 +404,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             }
         }
         if cancelled {
+            a.job.delivery.cancel();
             if a.pending {
                 execution.target().cancel_row()?;
             }
@@ -415,7 +417,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
                 "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
                 "image":is_image,"joint":joint,
-                "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.start.elapsed().as_nanos(),
+                "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.delivery.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;
         }
@@ -481,7 +483,9 @@ pub(super) fn run(
                 }
                 break;
             };
-            if !job.tx.is_closed() && !stopping.load(Relaxed) {
+            if job.delivery.cancelled() || stopping.load(Relaxed) {
+                job.delivery.cancel();
+            } else {
                 owner.admit(job)?;
             }
         }

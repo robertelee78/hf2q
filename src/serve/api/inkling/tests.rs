@@ -245,3 +245,115 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
     assert_eq!(decoder.reasoning, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn fatal_fanout_retires_admission_without_waiting_for_a_saturated_stream() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::{timeout, Duration};
+    let outstanding = Arc::new(AtomicUsize::new(0));
+    let (queue, jobs) = mpsc::channel(2);
+    let (stream, rx) = Delivery::new(Instant::now(), 0, outstanding.clone());
+    let (unary_job, unary_rx) = Delivery::new(Instant::now(), 0, outstanding.clone());
+    let delta = || GenerationEvent::Delta {
+        kind: DeltaKind::Content,
+        text: "piece".to_owned(),
+    };
+    for _ in 0..32 {
+        stream.delta(delta())?;
+    }
+    assert!(stream.delta(delta()).is_err());
+    queue.try_send(stream).unwrap();
+    queue.try_send(unary_job).unwrap();
+    assert!(probe(&queue, 8192, true).is_ok());
+    let reload = AtomicBool::new(true);
+    let (stop, wait) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        wait.await.unwrap();
+        Ok(())
+    });
+    let retire = native::supervise(
+        jobs,
+        Err(anyhow::anyhow!("injected fatal queue error")),
+        server,
+        &reload,
+    );
+    let metrics = Arc::new(ServerMetrics::default());
+    let client = async {
+        queue.closed().await;
+        assert_eq!(outstanding.load(Relaxed), 0);
+        assert!(matches!(
+            queue.try_reserve(),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+        let err = probe(&queue, 8192, true).unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.error.code.as_deref(), Some("engine_failed"));
+        let health = probe(&queue, 8192, false).unwrap();
+        assert_eq!(health.0["ready"], false);
+        assert!(health.0["model"].is_null());
+        assert_eq!(health.into_response().status(), 200);
+        let error = unary(unary_rx, "unary".into(), ALIAS.into(), 0, None, &metrics)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 503);
+        // Only start draining the saturated reader after its peer has failed.
+        let response = generation_events_to_sse_with_metrics(
+            rx,
+            "stream".into(),
+            ALIAS.into(),
+            0,
+            SseStreamOptions::default(),
+            metrics.clone(),
+        )
+        .into_response();
+        let wire = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert_eq!(text.matches("\"finish_reason\":\"error\"").count(), 1);
+        assert_eq!(text.matches("[DONE]").count(), 1);
+        assert_eq!(metrics.chat_completions_completed.load(Relaxed), 0);
+        stop.send(()).unwrap();
+    };
+    let (failure, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(retire, client)
+    })
+    .await?;
+    assert_eq!(
+        failure.unwrap_err().to_string(),
+        "injected fatal queue error"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn timeout_includes_queue_wait_and_preserves_terminal_capacity() {
+    use std::time::Duration;
+    let (reply, mut rx) = Delivery::new(Instant::now() - Duration::from_secs(3), 2, Arc::default());
+    assert!(reply.cancelled());
+    reply.cancel();
+    assert!(
+        matches!(rx.recv().await,Some(GenerationEvent::Error(reason)) if reason.contains("timed out"))
+    );
+    let (reply, mut rx) = Delivery::new(Instant::now(), 0, Arc::default());
+    for _ in 0..32 {
+        reply
+            .delta(GenerationEvent::Delta {
+                kind: DeltaKind::Content,
+                text: "a".into(),
+            })
+            .unwrap();
+    }
+    reply.cancel();
+    drop(reply);
+    for _ in 0..32 {
+        assert!(matches!(
+            rx.recv().await,
+            Some(GenerationEvent::Delta { .. })
+        ));
+    }
+    assert!(
+        matches!(rx.recv().await,Some(GenerationEvent::Error(reason)) if reason.contains("stopping"))
+    );
+    assert!(rx.recv().await.is_none());
+}

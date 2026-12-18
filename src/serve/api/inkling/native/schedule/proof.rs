@@ -75,14 +75,13 @@ fn image_suffix_and_short_sse() -> Result<()> {
             req.prompt = ids;
             span
         });
-        let (tx, rx) = mpsc::channel(32);
+        let (delivery, rx) = Delivery::new(start, 0, Arc::default());
         submit
             .try_send(Job {
                 id: id.to_owned(),
                 req,
                 session: None,
-                tx,
-                start,
+                delivery,
                 image,
             })
             .map_err(|_| anyhow::anyhow!("cannot queue graph job"))?;
@@ -241,15 +240,14 @@ fn converted_cohort() -> Result<()> {
                 &vocab,
             )
             .unwrap();
-            let (tx, rx) = mpsc::channel(32);
+            let (delivery, rx) = Delivery::new(Instant::now(), 0, Arc::default());
             consumers.push(rx);
             let id = format!("{name}-{i}");
             owner.admit(Job {
                 id: id.clone(),
                 req,
                 session: None,
-                tx,
-                start: Instant::now(),
+                delivery,
                 image: None,
             })?;
             let (slot, handle) = owner

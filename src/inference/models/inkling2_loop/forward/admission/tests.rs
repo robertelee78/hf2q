@@ -323,3 +323,34 @@ fn unsettled_queue_strands_the_whole_charge() -> Result<()> {
     assert_eq!(ledger.total(), charge);
     Ok(())
 }
+
+#[test]
+#[ignore = "exclusive Metal device; private queue and reservation ledger"]
+fn failed_worker_never_submits_a_teardown_fence() -> Result<()> {
+    use crate::inference::device_settle::{fault, take_thread_unsettled};
+    let d = MlxDevice::new()?;
+    for failed in [false, true] {
+        let ledger = Ledger::new();
+        let lease = take(&ledger, Plan::build(bank(false), 1024, 1, PAGE)?, idle())?;
+        let charge = lease.report.plan.charge;
+        let queue = Queue::new(&d, Some(&lease));
+        let result = queue.supervise(|| {
+            ensure!(!failed, "injected worker failure");
+            Ok(())
+        });
+        assert_eq!(result.is_err(), failed);
+        drop(lease);
+        let calls = Rc::new(Cell::new(0));
+        let count = calls.clone();
+        fault::inject(move || {
+            count.set(count.get() + 1);
+            Ok(())
+        });
+        drop(queue);
+        fault::clear();
+        assert_eq!(calls.get(), usize::from(!failed));
+        assert_eq!(ledger.total(), if failed { charge } else { 0 });
+        assert!(take_thread_unsettled().is_none());
+    }
+    Ok(())
+}

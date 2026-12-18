@@ -9,7 +9,7 @@ use crate::serve::resident_memory::{self, Commitment, Ledger, Reservation};
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxDevice;
 use serde::Serialize;
-use std::{path::Path, sync::Arc};
+use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
 
 pub(crate) use plan::Plan;
 
@@ -176,24 +176,49 @@ pub(super) struct Lease {
 /// claim until its final staged residency removals have actually committed.
 /// A host checkpoint can outlive that queue and retains the other claim.
 pub(super) struct Queue<'a> {
-    device: &'a MlxDevice,
+    device: Cell<Option<&'a MlxDevice>>,
     claim: Option<resident_memory::LoadingClaim>,
 }
 
 impl<'a> Queue<'a> {
     pub(super) fn new(device: &'a MlxDevice, lease: Option<&Lease>) -> Self {
         Self {
-            device,
+            device: Cell::new(Some(device)),
             claim: lease.map(|l| l.reservation.loading_claim()),
         }
     }
 }
 
+// Keep the shared queue alive until the scheduler has returned. A failed
+// generation cannot even submit the normal empty residency fence. The
+// loading claim then strands the full charge until the process exits.
+pub(crate) fn serve<'a>(
+    targets: Vec<super::Target<'a>>,
+    run: impl FnOnce(Vec<super::Target<'a>>) -> Result<()>,
+) -> Result<()> {
+    let bank = Rc::clone(&targets[0].bank);
+    bank._queue.supervise(|| run(targets))
+}
+
+impl Queue<'_> {
+    fn supervise(&self, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        let device = self.device.take();
+        run()?;
+        self.device.set(device);
+        Ok(())
+    }
+}
+
 impl Drop for Queue<'_> {
     fn drop(&mut self) {
-        let settled = mlx_native::metal::objc::rc::autoreleasepool(|| {
-            crate::inference::device_settle::settle_or_record(self.device)
-        });
+        let settled = match self.device.get() {
+            Some(device) => mlx_native::metal::objc::rc::autoreleasepool(|| {
+                crate::inference::device_settle::settle_or_record(device)
+            }),
+            None => Err(anyhow::anyhow!(
+                "Inkling worker failed; device queue retired"
+            )),
+        };
         if let Some(claim) = self.claim.take() {
             claim.conclude(settled);
         }
