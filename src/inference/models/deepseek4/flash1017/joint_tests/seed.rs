@@ -6,6 +6,10 @@ use sha2::{Digest, Sha256};
 mod lead;
 
 fn loaded() -> Result<(Flash1017, Draft)> {
+    loaded_with_graft(None)
+}
+
+fn loaded_with_graft(graft: Option<graft::Bank>) -> Result<(Flash1017, Draft)> {
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
     let companion = bundle
@@ -17,12 +21,18 @@ fn loaded() -> Result<(Flash1017, Draft)> {
     let draft = GgufFile::open(&bundle.generation_dir().join(&companion.file.name))?;
     let gguf = GgufFile::open(bundle.first_shard_path())?;
     let text = &bundle.manifest().text;
+    if graft.is_some() {
+        assert_eq!(
+            text.identity_sha256,
+            "5371cf1051b889895dcae2ef1abea55d74336289daee7ac4daf7b90dfb574dbd"
+        );
+    }
     let table = gguf
         .tensor_info(ENGRAM_TABLE_NAME)
         .context("missing Engram")?;
     let identity = CacheIdentity {
         glp_sha256: None,
-        graft_sha256: None,
+        graft_sha256: graft.as_ref().map(graft::Bank::digest),
         model_sha256: hex::decode(&text.identity_sha256)?.try_into().unwrap(),
         engram_sha256: hex::decode(&text.shards[table.shard_index].sha256)?
             .try_into()
@@ -38,8 +48,15 @@ fn loaded() -> Result<(Flash1017, Draft)> {
             depth: 5,
         },
     };
-    let (mut model, draft) =
-        Flash1017::load_dspark(gguf, &draft, GpuContext::new()?, identity, 4096, 2048, Default::default())?;
+    let (mut model, draft) = Flash1017::load_dspark(
+        gguf,
+        &draft,
+        GpuContext::new()?,
+        identity,
+        4096,
+        2048,
+        Modifiers { glp: None, graft },
+    )?;
     model.provision_slots(4)?;
     Ok((model, draft))
 }
@@ -226,7 +243,24 @@ fn check_draft_encode_groups(model: &mut Flash1017, draft: &Draft) -> Result<()>
 #[ignore = "requires C9a lossless text, DSpark and exclusive M5 Ultra"]
 fn trained_joint_dspark_verify() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
-    let (mut model, draft) = loaded()?;
+    check_joint_verify(loaded()?)
+}
+
+#[test]
+#[ignore = "exclusive M5 Ultra, MODEL=C9a Flash-1214 and KV_GRAFT=trained F3 donor"]
+fn trained_graft_dspark_verify() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let donor = PathBuf::from(std::env::var_os("KV_GRAFT").context("set KV_GRAFT")?);
+    let bank = graft::Bank::read(&donor, 4096)?;
+    assert_eq!(bank.rows(), 15);
+    assert_eq!(
+        hex::encode(bank.digest()),
+        "ca4c93e9d502017b5b86abe5f7081229d99537afbe86bda2f145a7da95a62b5f"
+    );
+    check_joint_verify(loaded_with_graft(Some(bank))?)
+}
+
+fn check_joint_verify((mut model, draft): (Flash1017, Draft)) -> Result<()> {
     let anchors = (0..4)
         .map(|i| model.cache_at(i)?.snapshot())
         .collect::<Result<Vec<_>>>()?;
@@ -281,6 +315,11 @@ fn trained_joint_dspark_verify() -> Result<()> {
                 }
                 Some(logits)
             };
+            if slot == 0 && index == 0 {
+                let row = out.as_ref().context("missing first prompt logits")?;
+                let bytes = bytemuck::cast_slice::<_, u8>(row.as_logical_slice::<f32>()?);
+                eprintln!("serial prompt logits {}", hex::encode(Sha256::digest(bytes)));
+            }
             expected[index][slot] = fingerprint(&mut model, &draft, 0, out.as_ref())?;
         }
     }
