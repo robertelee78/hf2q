@@ -163,16 +163,17 @@ fn serve_once(
     rt.block_on(supervise(jobs, result, server, &reload))
 }
 
-// Dropping the receiver retires admission and releases queued senders, even
-// if another HTTP task still has a permit. The HTTP task stays live for the
-// supervisor; even HUP cannot reload a failed device in this process.
+// A handler may hold a permit across tokenization. Close admission first,
+// then drain even jobs sent on those permits after closure. No queued job
+// may reach the retired device. Even HUP requires a new process on failure.
 pub(super) async fn supervise<J>(
-    jobs: mpsc::Receiver<J>,
+    mut jobs: mpsc::Receiver<J>,
     worker: Result<()>,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     reload: &AtomicBool,
 ) -> Result<bool> {
-    drop(jobs);
+    jobs.close();
+    while jobs.recv().await.is_some() {}
     if let Err(error) = &worker {
         eprintln!("Inkling worker failed; restart required: {error:#}");
     }

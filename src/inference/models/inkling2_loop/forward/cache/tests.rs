@@ -478,7 +478,17 @@ fn joined_deadlines_and_faults() -> Result<()> {
             json!({"budget":budget,"cancelled":hex::encode(original),"replayed":hex::encode(after)})
         )?;
     }
-    for mode in ["joined", "expire", "alternate"] {
+    t.begin_row(7, true)?;
+    let mut p = t.pending.take().unwrap();
+    assert_eq!(
+        sequence::native::chain::run(&mut t, &mut p, 3, Some(Instant::now()))?,
+        1
+    );
+    assert!(p.ffn.is_some());
+    t.pending = Some(p);
+    t.cancel_row()?;
+    assert_eq!(original, fingerprint(&t)?);
+    for mode in ["joined", "expire", "alternate", "chain_expire"] {
         t.begin_row(7, true)?;
         let mut expired = 0;
         for (j, v) in plan.iter().copied().enumerate() {
@@ -490,17 +500,25 @@ fn joined_deadlines_and_faults() -> Result<()> {
                 assert!(step.result.is_pending());
             } else {
                 let mut p = t.pending.take().unwrap();
-                p.enter(v)?;
-                let w = &t.bank.layers[v.physical as usize];
-                let slot = &mut t.slots[v.cache_slot as usize];
-                slot.joined(
-                    &mut t.ops,
-                    w,
-                    t.bank.depth.as_ref().unwrap(),
-                    &mut p,
-                    Some(Instant::now()),
-                    &mut Trace::default(),
-                )?;
+                if mode == "chain_expire" {
+                    let count = (plan.len() - j).min(sequence::native::chain::VISITS);
+                    let charged =
+                        sequence::native::chain::run(&mut t, &mut p, count, Some(Instant::now()))?;
+                    assert_eq!(charged, 1);
+                    assert_eq!(p.logical, j);
+                } else {
+                    p.enter(v)?;
+                    let w = &t.bank.layers[v.physical as usize];
+                    let slot = &mut t.slots[v.cache_slot as usize];
+                    slot.joined(
+                        &mut t.ops,
+                        w,
+                        t.bank.depth.as_ref().unwrap(),
+                        &mut p,
+                        Some(Instant::now()),
+                        &mut Trace::default(),
+                    )?;
+                }
                 assert!(p.ffn.is_some());
                 assert_eq!(p.blocks.len(), v.physical as usize / 6 + 1);
                 t.pending = Some(p);

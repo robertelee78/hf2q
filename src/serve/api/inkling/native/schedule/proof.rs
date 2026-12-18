@@ -347,3 +347,38 @@ fn converted_cohort() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn expired_sample_cannot_record_a_successful_terminal() -> Result<()> {
+    let mut trace = Some(tempfile::tempfile()?);
+    let (delivery, mut rx) =
+        Delivery::new(Instant::now() - Duration::from_secs(2), 1, Arc::default());
+    let record = TokenRecord {
+        id: "expired",
+        stage: "stop",
+        ids: &[123],
+        cached: 0,
+        terminal: Some(200006),
+        headers: &[],
+        recovery: None,
+    };
+    let done = GenerationEvent::Done {
+        finish_reason: "stop",
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        stats: StreamStats::default(),
+    };
+    let outcome = delivery.finish_sample(record, &mut trace, done)?;
+    assert!(matches!(outcome, Sample::Cancelled));
+    assert_eq!(trace.unwrap().metadata()?.len(), 0);
+    delivery.cancel();
+    drop(delivery);
+    assert!(
+        matches!(rx.try_recv()?,GenerationEvent::Error(reason) if reason.contains("timed out"))
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    Ok(())
+}

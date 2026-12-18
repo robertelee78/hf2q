@@ -56,13 +56,40 @@ struct Active<'v> {
     first: Option<f64>,
 }
 
+enum Sample {
+    Continue,
+    Finished,
+    Cancelled,
+}
+
+impl Delivery {
+    fn finish_sample(
+        &self,
+        record: TokenRecord<'_>,
+        trace: &mut Option<File>,
+        done: GenerationEvent,
+    ) -> Result<Sample> {
+        // Decide once, after sampling. Never reverse a terminal decision if
+        // the deadline crosses while the trace is being written.
+        if self.cancelled() {
+            return Ok(Sample::Cancelled);
+        }
+        record.record(trace)?;
+        Ok(if self.tx.try_send(done).is_ok() {
+            Sample::Finished
+        } else {
+            Sample::Cancelled
+        })
+    }
+}
+
 impl Active<'_> {
     fn sample(
         &mut self,
         execution: &mut Execution<'_, '_>,
         mut row: Row,
         trace: &mut Option<File>,
-    ) -> Result<bool> {
+    ) -> Result<Sample> {
         let job = &mut self.job;
         let decoder = &mut self.decoder;
         let prompt_tokens = job.req.prompt.len();
@@ -81,9 +108,8 @@ impl Active<'_> {
                 .get_or_insert_with(|| job.delivery.start.elapsed().as_secs_f64() * 1000.);
             job.delivery.delta(event)
         });
-        if job.delivery.expired() {
-            job.delivery.cancel();
-            return Ok(true);
+        if job.delivery.cancelled() {
+            return Ok(Sample::Cancelled);
         }
         let (next, finish) = match step {
             Ok(result) => result,
@@ -92,7 +118,7 @@ impl Active<'_> {
                 let _ = job.delivery.tx.try_send(GenerationEvent::Error(
                     "invalid Inkling generation or stalled receiver".into(),
                 ));
-                return Ok(true);
+                return Ok(Sample::Finished);
             }
         };
         if let Some((offset, raw_top)) = header {
@@ -117,9 +143,9 @@ impl Active<'_> {
                 }
             }
             self.next = Some(next);
-            return Ok(false);
+            return Ok(Sample::Continue);
         };
-        TokenRecord {
+        let record = TokenRecord {
             id: &job.id,
             stage: finish_reason,
             ids: &decoder.generated,
@@ -127,8 +153,7 @@ impl Active<'_> {
             terminal: Some(next),
             headers: &self.headers,
             recovery: execution.receipt(),
-        }
-        .record(trace)?;
+        };
         let done = GenerationEvent::Done {
             finish_reason,
             prompt_tokens,
@@ -143,12 +168,9 @@ impl Active<'_> {
                 ..Default::default()
             },
         };
-        if job.delivery.expired() {
-            job.delivery.cancel();
-        } else {
-            self.publish = job.delivery.tx.try_send(done).is_ok() && finish_reason != "length";
-        }
-        Ok(true)
+        let outcome = job.delivery.finish_sample(record, trace, done)?;
+        self.publish = matches!(outcome, Sample::Finished) && finish_reason != "length";
+        Ok(outcome)
     }
 }
 
@@ -385,7 +407,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         } = service;
         let handle = a.handle;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
-        let cancelled = a.job.delivery.cancelled() || self.stopping.load(Relaxed);
+        let mut cancelled = a.job.delivery.cancelled() || self.stopping.load(Relaxed);
         let mut finished = false;
         a.pending &= row.is_pending();
         if let Poll::Ready(row) = row {
@@ -396,9 +418,10 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                         .advance_after_prefill(handle, committed.try_into()?);
                 }
                 if let Some(row) = row {
-                    finished = a.sample(&mut execution, row, self.trace)?;
-                    if !finished {
-                        self.scheduler.advance_after_decode(handle);
+                    match a.sample(&mut execution, row, self.trace)? {
+                        Sample::Continue => self.scheduler.advance_after_decode(handle),
+                        Sample::Finished => finished = true,
+                        Sample::Cancelled => cancelled = true,
                     }
                 }
             }

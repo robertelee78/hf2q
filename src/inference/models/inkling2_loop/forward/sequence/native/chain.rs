@@ -71,7 +71,7 @@ impl Pool {
     fn v(&mut self) -> Result<MlxBuffer> {
         self.plane(1, WIDTH)
     }
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, complete: bool) -> Result<()> {
         let values = self.full.as_logical_slice::<f32>()?;
         let stats = &values[DATA..DATA + self.scores];
         ensure!(
@@ -84,6 +84,9 @@ impl Pool {
             finite_bf16(&self.half.as_logical_slice::<bf16>()?[..self.narrow]),
             "nonfinite Inkling depth output or attention row"
         );
+        if !complete {
+            return finite("attention intermediate", &values[..self.used]);
+        }
         // The final allocation is the FFN writer's output.
         let (work, output) = values[..self.used].split_at(self.used - WIDTH);
         finite("chain intermediate", work)?;
@@ -249,6 +252,7 @@ pub(in super::super::super) fn run(
     }
     let plan = VisitPlan::reference().0;
     let mut prefix = Prefix::default();
+    let mut paused = None;
     let mut messages = Vec::new().into_iter();
     for pool in &mut t.ops.chain[..count] {
         pool.reset()?;
@@ -264,7 +268,7 @@ pub(in super::super::super) fn run(
             e.commit();
             prefix.0 = Some(std::mem::replace(&mut e, tail));
         }
-        (|| -> Result<()> {
+        let encoded = (|| -> Result<()> {
             let w = &t.bank.layers[v.physical as usize];
             let slot = &mut t.slots[v.cache_slot as usize];
             ensure!(
@@ -386,6 +390,10 @@ pub(in super::super::super) fn run(
             if let Some(b) = save {
                 blocks.push(b);
             }
+            if until.is_some_and(|end| Instant::now() >= end) {
+                paused = Some((batch, residual, msg));
+                return Ok(());
+            }
             let x: Vec<_> = blocks.iter().chain([&residual]).collect();
             let y = pipe.mix(&mut e, &x, w.get("ffn_depth_query")?)?;
             let expert_input = pipe.norm(&mut e, w, &y[0], "ffn_norm.weight", msg.as_deref(), 3)?;
@@ -427,16 +435,24 @@ pub(in super::super::super) fn run(
                 "visit {logical} physical {} slot {}",
                 v.physical, v.cache_slot
             )
-        })?;
+        });
+        if let Err(error) = encoded {
+            prefix.drain()?;
+            return Err(error);
+        }
+        if paused.is_some() {
+            break;
+        }
         n += 1;
     }
-    let tail = e.commit_and_wait();
+    // Encoding can overlap the prefix; dependent execution cannot proceed on failure.
     prefix.drain()?;
-    tail?;
+    e.commit_and_wait()?;
     drop(r);
     // The coda precedes extra passes in cache order. Validate in logical
     // order so failures always identify the first affected visit.
-    for (i, v) in plan.iter().enumerate().skip(p.logical).take(n) {
+    let partial = usize::from(paused.is_some());
+    for (i, v) in plan.iter().enumerate().skip(p.logical).take(n + partial) {
         let slot = &mut t.slots[v.cache_slot as usize];
         (|| -> Result<()> {
             slot.row
@@ -444,13 +460,29 @@ pub(in super::super::super) fn run(
             check_projection("attn_output.weight", slot.row.raw[2].as_logical_slice()?)?;
             slot.check_gate(&mut trace)?;
             let pool = &t.ops.chain[i - p.logical];
-            pool.validate()?;
-            moe::check_status(&pool.status, &t.bank.layers[slot.owner.physical as usize])?;
+            let w = &t.bank.layers[v.physical as usize];
+            let complete = i - p.logical < n;
+            pool.validate(complete)?;
+            if complete {
+                moe::check_status(&pool.status, w)?;
+            } else {
+                let (batch, residual, msg) = paused.as_ref().context("missing paused attention")?;
+                slot.residual(w, *batch, residual.as_logical_slice()?, &mut trace)?;
+                p.ffn = Some(Attention {
+                    residual: floats(residual)?,
+                    messages: msg
+                        .as_ref()
+                        .map(|rows| rows.iter().map(floats).collect::<Result<Vec<_>>>())
+                        .transpose()?,
+                });
+            }
             Ok(())
         })()
         .with_context(|| format!("visit {i} physical {} slot {}", v.physical, v.cache_slot))?;
     }
-    p.live = floats(&live)?;
+    if paused.is_none() {
+        p.live = floats(&live)?;
+    }
     p.blocks = blocks.iter().map(floats).collect::<Result<Vec<_>>>()?;
     p.bank = prev
         .map(|pair| pair.iter().map(floats).collect::<Result<Vec<_>>>())
@@ -459,5 +491,5 @@ pub(in super::super::super) fn run(
         p.taps.push(floats(tap)?);
     }
     p.logical += n;
-    Ok(2 * n)
+    Ok(2 * n + partial)
 }

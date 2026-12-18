@@ -251,7 +251,8 @@ async fn fatal_fanout_retires_admission_without_waiting_for_a_saturated_stream()
     use std::sync::atomic::AtomicBool;
     use tokio::time::{timeout, Duration};
     let outstanding = Arc::new(AtomicUsize::new(0));
-    let (queue, jobs) = mpsc::channel(2);
+    let (queue, jobs) = mpsc::channel(3);
+    let held = queue.try_reserve().unwrap();
     let (stream, rx) = Delivery::new(Instant::now(), 0, outstanding.clone());
     let (unary_job, unary_rx) = Delivery::new(Instant::now(), 0, outstanding.clone());
     let delta = || GenerationEvent::Delta {
@@ -280,6 +281,12 @@ async fn fatal_fanout_retires_admission_without_waiting_for_a_saturated_stream()
     let metrics = Arc::new(ServerMetrics::default());
     let client = async {
         queue.closed().await;
+        let (late, late_rx) = Delivery::new(Instant::now(), 0, outstanding.clone());
+        held.send(late);
+        let err = unary(late_rx, "late".into(), ALIAS.into(), 0, None, &metrics)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
         assert_eq!(outstanding.load(Relaxed), 0);
         assert!(matches!(
             queue.try_reserve(),
