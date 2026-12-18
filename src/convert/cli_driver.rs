@@ -723,11 +723,12 @@ fn run_convert_internal_with_imatrix_loader(
         });
     }
     let (imatrix_data, mut imatrix_receipt) = imatrix_input::resolve(&args, detected_arch, locked_loader)?;
-    // Full Flash conversion publishes a manifest-bound source receipt. Keep
-    // dry-run planning metadata-only and reduced conformance fixtures separate.
+    // Native calibration is checkpoint-specific even when planning. A 1017
+    // checkpoint has the same expert shapes, so geometry alone cannot admit it.
+    let native = imatrix_receipt.as_ref().is_some_and(|r| r.is_native_1214());
     let conversion_source = if detected_arch == ArchName::Deepseek41
-        && !args.dry_run
-        && config["text_config"]["num_hidden_layers"].as_u64() == Some(40)
+        && (native
+            || (!args.dry_run && config["text_config"]["num_hidden_layers"].as_u64() == Some(40)))
     {
         let source = match conversion_source {
             Some(source) => source,
@@ -740,6 +741,9 @@ fn run_convert_internal_with_imatrix_loader(
     } else {
         conversion_source
     };
+    if let (Some(path), Some(data)) = (&args.imatrix_out, imatrix_data.as_ref()) {
+        data.write_gguf(path, &data.loaded.datasets)?;
+    }
     let split_context = if detected_arch == ArchName::Deepseek41 {
         Some(split_conversion::SplitContext::prepare(&args, &src, pair_binding)?)
     } else {

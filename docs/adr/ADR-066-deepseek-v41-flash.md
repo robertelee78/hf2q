@@ -1557,8 +1557,9 @@ Outcome: Interim IQ artifacts can use the unsloth imatrix with full provenance.
 Requirement: hf2q MUST accept the unsloth imatrix only through an explicit operator flag, verified against the B2 lock, and MUST record its SHA-256, origin URL and dataset in the receipt and GGUF metadata; it MUST never be selected automatically.
 
 The operator selects the file with `--imatrix <path>` for both local-source
-and Hub-source conversions. V4.1 file inputs must match the B2-pinned Unsloth
-payload; other families retain their generic owned imatrix input. Local
+and Hub-source conversions. Third-party V4.1 inputs must match the B2-pinned
+Unsloth payload; the native alternative is defined in C10. Other families
+retain their generic owned imatrix input. Local
 receipts identify a hashed local source snapshot, never an inferred Hub
 revision. Every imported tensor is checked against the owned conversion
 plan. Concatenated Engram tables retain separate source-layer calibration
@@ -1758,6 +1759,13 @@ Delivery boundary: Receipts merged to main; artifacts stay local.
 Outcome: Release IQ2 and IQ3 artifacts are calibrated by hf2q itself.
 
 Requirement: The program MUST convert `deepseek41-iq2` and `deepseek41-iq3` with the C7b imatrix.
+
+Pass the C7b file explicitly with `--imatrix <path>`. Its size and SHA-256
+must match the [audited cdv3 collection](../research/ADR-066-c7b-1214-results.json).
+A renamed file is fine; an adjacent report cannot authorize different bytes.
+Only the pinned 1214 source shards qualify, including for dry runs. Native IQ
+receipts bind the collection rather than the Unsloth inventory and are not
+marked interim. This input check does not qualify a converted model for serving.
 
 Acceptance:
 

@@ -1,4 +1,4 @@
-//! Compile-bound B2 admission for the explicitly selected Unsloth imatrix.
+//! Compile-bound admission for explicit Flash-1214 calibration inputs.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -10,6 +10,41 @@ use crate::input::hf_download::gguf_set::{B2_REPOSITORY, B2_REVISION};
 
 const REFERENCE_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 const MEMBER: &str = "imatrix_unsloth.gguf_file";
+const C7B: &str = include_str!("../../../docs/research/ADR-066-c7b-1214-results.json");
+const C7B_ORIGIN: &str = concat!(
+    "https://github.com/robertelee78/hf2q/blob/192b4c55fba09170748ba9a59aae422431ae5520/",
+    "docs/research/ADR-066-c7b-1214-results.json"
+);
+
+#[derive(Deserialize)]
+struct NativeLock<'a> {
+    imatrix_bytes: u64,
+    #[serde(borrow)]
+    report: Collection<'a>,
+    #[serde(borrow)]
+    audit: Audit<'a>,
+}
+
+#[derive(Deserialize)]
+struct Collection<'a> {
+    imatrix_sha256: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Audit<'a> {
+    sha256: &'a str,
+}
+
+impl NativeLock<'_> {
+    fn matches(&self, bytes: u64, sha256: &str) -> bool {
+        self.imatrix_bytes == bytes && self.report.imatrix_sha256 == sha256
+    }
+}
+
+static NATIVE: std::sync::LazyLock<serde_json::Result<NativeLock<'static>>> =
+    std::sync::LazyLock::new(|| serde_json::from_str(C7B));
+static C7B_DIGEST: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hex::encode(Sha256::digest(C7B.as_bytes())));
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +59,16 @@ pub struct ImatrixInputReceipt {
     pub interim: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<ImatrixBindingReceipt>,
+}
+
+impl ImatrixInputReceipt {
+    pub(crate) fn is_native_1214(&self) -> bool {
+        NATIVE.as_ref().is_ok_and(|lock| {
+            lock.matches(self.bytes, &self.sha256)
+                && self.sha256 == lock.audit.sha256
+                && self.reference_lock_sha256 == *C7B_DIGEST
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +100,23 @@ fn invalid(detail: impl Into<String>) -> ImatrixError {
 
 pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), ImatrixError> {
     // Only checked-in, compile-bound bytes supply the production trust anchor.
+    let native = NATIVE
+        .as_ref()
+        .map_err(|e| invalid(format!("invalid compiled C7b receipt: {e}")))?;
+    if native.report.imatrix_sha256 != native.audit.sha256 {
+        return Err(invalid("C7b collection and audit disagree"));
+    }
+    let snapshot = snapshot_file(path)?;
+    if native.matches(snapshot.bytes, &snapshot.sha256) {
+        return authenticate(
+            path,
+            snapshot,
+            native.report.imatrix_sha256,
+            native.imatrix_bytes,
+            C7B_ORIGIN.into(),
+            C7B_DIGEST.clone(),
+        );
+    }
     let lock: serde_json::Value = serde_json::from_str(REFERENCE_LOCK)
         .map_err(|e| invalid(format!("invalid compiled reference lock: {e}")))?;
     let hub = &lock["hub"]["unsloth"];
@@ -73,6 +135,7 @@ pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), Im
     }
     authenticate(
         path,
+        snapshot,
         sha256,
         bytes,
         format!("https://huggingface.co/{B2_REPOSITORY}/resolve/{B2_REVISION}/{MEMBER}"),
@@ -82,16 +145,16 @@ pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), Im
 
 fn authenticate(
     path: &Path,
+    snapshot: super::ImatrixSnapshot,
     expected_sha256: &str,
     expected_bytes: u64,
     origin_url: String,
     reference_lock_sha256: String,
 ) -> Result<(ImatrixData, ImatrixInputReceipt), ImatrixError> {
-    let snapshot = snapshot_file(path)?;
     // No untrusted GGUF header parsing or payload allocation precedes this check.
     if snapshot.bytes != expected_bytes || snapshot.sha256 != expected_sha256 {
         return Err(invalid(format!(
-            "{}: B2 imatrix identity mismatch: expected {expected_bytes} bytes SHA256 {expected_sha256}, got {} bytes SHA256 {}",
+            "{}: imatrix identity mismatch: expected locked Flash-1214 calibration, got {} bytes SHA256 {}",
             path.display(), snapshot.bytes, snapshot.sha256)));
     }
     let data = ImatrixData::load_from_snapshot(path, &snapshot)?;
@@ -117,6 +180,7 @@ pub(crate) fn load_fixture(
     let fixture_lock = format!("hf2q.c7a.fixture.v1\n{sha256}\n{bytes}\n");
     authenticate(
         path,
+        snapshot_file(path)?,
         sha256,
         bytes,
         "fixture://c7a".into(),
@@ -213,6 +277,11 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let (data, receipt) = load_fixture(file.path(), &digest, bytes.len() as u64).unwrap();
         assert_eq!(receipt.datasets, ["first", "second", "third"]);
+        assert!(!receipt.is_native_1214());
+        assert!(load(file.path())
+            .unwrap_err()
+            .to_string()
+            .contains("identity mismatch"));
         assert!(
             load_fixture(file.path(), &"0".repeat(64), bytes.len() as u64)
                 .unwrap_err()
@@ -274,6 +343,7 @@ mod tests {
             return;
         };
         let (data, receipt) = load(Path::new(&path)).unwrap();
+        assert!(!receipt.is_native_1214());
         assert_eq!(
             receipt.sha256,
             "ff73254db4d352d74e3da05565c780946b1633fb4e7320a1261efecb0fda716d"
