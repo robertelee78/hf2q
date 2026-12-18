@@ -6,6 +6,7 @@ pub(super) struct Weights {
     width: usize,
     physical: Option<usize>,
     pub(super) dense: HashMap<String, MlxBuffer>,
+    pub(super) classifier: Option<Box<state::PackedHead>>,
     pub(super) expert: Option<experts::Layer>,
 }
 
@@ -34,6 +35,18 @@ impl Weights {
         width: usize,
         expert: Option<experts::Layer>,
     ) -> Result<Self> {
+        Self::read_bank(d, file, physical, width, expert, false)
+    }
+
+    fn read_bank(
+        d: &MlxDevice,
+        file: &GgufFile,
+        physical: Option<usize>,
+        width: usize,
+        expert: Option<experts::Layer>,
+        pack_head: bool,
+    ) -> Result<Self> {
+        let mut classifier = None;
         let mut dense = HashMap::new();
         let prefix = physical.map(|p| format!("blk.{p}."));
         for name in file.tensor_names() {
@@ -56,6 +69,24 @@ impl Weights {
             let src = file.tensor_source(name)?;
             let info = src.tensor_info();
             let shape = &info.shape;
+            if pack_head && suffix == "output.weight" {
+                ensure!(
+                    info.ggml_type == GgmlType::BF16 && shape.as_slice() == [201_024, WIDTH],
+                    "invalid Inkling output matrix"
+                );
+                let start = src.range().start;
+                classifier = Some(Box::new(state::PackedHead::load(
+                    d,
+                    shape[0],
+                    |row, dst| {
+                        src.read_exact_at(
+                            start + (row * WIDTH * 2) as u64,
+                            bytemuck::cast_slice_mut(dst),
+                        )
+                    },
+                )?));
+                continue;
+            }
             let x = match info.ggml_type {
                 GgmlType::F32 => {
                     let mut x = alloc(d, DType::F32, shape)?;
@@ -94,6 +125,7 @@ impl Weights {
             width,
             physical,
             dense,
+            classifier,
             expert,
         })
     }
@@ -102,8 +134,11 @@ impl Weights {
 pub(super) fn physical_weights(
     d: &MlxDevice,
     set: &VerifiedSet,
+    bundled: bool,
 ) -> Result<(Weights, Vec<Weights>)> {
-    let mut shared = Weights::read(d, &set.text, None, WIDTH, None)?;
+    // The bundled Markov head reads BF16 rows directly during preparation
+    // and prediction. Keep one dense bank there, never both representations.
+    let mut shared = Weights::read_bank(d, &set.text, None, WIDTH, None, !bundled)?;
     let q = shared
         .dense
         .remove("loop_queries")

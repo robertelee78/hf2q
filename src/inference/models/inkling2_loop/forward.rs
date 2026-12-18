@@ -194,7 +194,7 @@ impl<'a> Target<'a> {
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
         let targets = mlx_native::metal::objc::rc::autoreleasepool(|| {
-            let (shared, layers) = load::physical_weights(d, &set)?;
+            let (shared, layers) = load::physical_weights(d, &set, bundled)?;
             let draft = bundled
                 .then(|| draft::Model::load(d, &set, &shared))
                 .transpose()?;
@@ -487,9 +487,17 @@ impl<'a> Target<'a> {
     }
 
     fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
-        let projected =
+        let shared = &self.bank.shared;
+        let projected = if let Some(head) = shared.classifier.as_deref() {
+            floats(
+                &self
+                    .ops
+                    .packed_head(head, std::iter::once(Ok(captures[3].as_slice())))?,
+            )?
+        } else {
             self.ops
-                .linear(self.bank.shared.get("output.weight")?, &captures[3], false)?;
+                .linear(shared.get("output.weight")?, &captures[3], false)?
+        };
         let logits = finish_head(projected, self.valid)?;
         let row = Row { logits, captures };
         if trace.enabled() {
