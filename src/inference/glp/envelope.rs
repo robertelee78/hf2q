@@ -17,6 +17,9 @@ use super::{
 use GlpHookPoint::{FfnOutPreResidual as Writer, ResidualStreamPostLayer as Residual};
 use GlpMode::{Add, Project};
 
+#[path = "envelope_inkling.rs"]
+mod inkling;
+
 pub const METADATA_KEY: &str = "hf2q.glp.envelope";
 pub const VERSION: u32 = 1;
 
@@ -225,6 +228,9 @@ pub struct Envelope {
 
 impl Envelope {
     pub fn read(bytes: &[u8], target: &Target<'_>, dose: Option<f32>) -> Result<Self> {
+        if target.architecture == inkling::ARCH {
+            return Self::read_for(bytes, target, dose, Some(&inkling::family()));
+        }
         let family = (target.architecture == V41.architecture).then_some(&V41);
         Self::read_for(bytes, target, dose, family)
     }
