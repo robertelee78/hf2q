@@ -721,6 +721,10 @@ impl Encode<'_, '_> {
         let kv = trace::main_kv(layer, || self.window(layer, &mut input, &self.rotary.base))?;
         #[cfg(not(test))]
         let kv = self.window(layer, &mut input, &self.rotary.base)?;
+        self.write_window(&kv, ring)
+    }
+
+    fn write_window(&mut self, kv: &MlxBuffer, ring: &MlxBuffer) -> Result<()> {
         let keep = self.rows.min(WINDOW);
         let skip = self.rows - keep;
         let tail = kv.slice_view((skip * DIM * 2) as u64, keep * DIM);

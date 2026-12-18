@@ -294,6 +294,8 @@ fn check_joint_verify((mut model, draft): (Flash1017, Draft)) -> Result<()> {
         [decoder(3, 1), prompt(384, 0), decoder(6, 6), decoder(2, 1)],
         [decoder(2, 2), decoder(5, 2), decoder(1, 1), decoder(6, 4)],
         [decoder(1, 1), (1, None, None), decoder(1, 1), decoder(1, 1)],
+        [prompt(1, 0), (1, None, None), decoder(1, 1), prompt(1, 0)],
+        [prompt(1, 0); 4],
         [decoder(1, 1); 4],
     ]);
     let mut expected = vec![[[0u8; 32]; 4]; schedule.len()];
@@ -357,9 +359,7 @@ fn check_joint_verify((mut model, draft): (Flash1017, Draft)) -> Result<()> {
             });
             joint::REJECT_PROJECTION.set(None);
             let outputs = outputs?;
-            let singleton = lanes
-                .iter()
-                .all(|&(n, remaining, _)| n == 1 && remaining.is_none());
+            let singleton = lanes.iter().all(|&(n, _, _)| n == 1);
             assert_eq!(joint::PACKED_VERIFY.get(), usize::from(singleton));
             for (slot, out) in order.into_iter().zip(&outputs) {
                 assert_eq!(seen[slot], lanes[slot].1.is_none());
