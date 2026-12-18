@@ -448,7 +448,7 @@ impl Workspace {
             None => op::Packed::Mxfp8(&layer.up),
         };
         b.dispatch_router(e, r, d, input, &layer.router, &self.logits, status)?;
-        b.dispatch_top8(
+        b.dispatch_top8_and_pack(
             e,
             r,
             d,
@@ -456,6 +456,8 @@ impl Workspace {
             &layer.bias,
             &self.ids,
             &self.weights,
+            input,
+            self.first.destination(),
             status,
         )?;
         // The same workspace may be reused with new valid prefixes. Never
@@ -499,7 +501,6 @@ impl Workspace {
                 )
             }
         };
-        q.dispatch(e, r, d, input, self.first.destination(), status)?;
         // The packed control orders both projections identically across
         // row counts. A different W13 reduction can change the W2 codes.
         project(

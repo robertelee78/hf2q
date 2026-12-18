@@ -16,6 +16,14 @@ struct Native {
     status: MlxBuffer,
 }
 impl Scratch {
+    pub(super) fn status(&mut self) -> Result<&mut MlxBuffer> {
+        Ok(&mut self
+            .0
+            .as_mut()
+            .context("missing native MoE scratch")?
+            .status)
+    }
+
     pub(super) fn chain(
         &mut self,
         e: &mut mlx_native::CommandEncoder,
@@ -175,6 +183,9 @@ pub(super) fn encode_visit<'a>(
         input,
         status,
     )?;
+    if let Some(g) = gate.filter(|g| g.device_check()) {
+        g.encode_check(&mut command, &mut o.registry.borrow_mut(), o.device, status)?;
+    }
     std::mem::swap(&mut workspace.accumulated, raw);
     Ok((command, gate))
 }
@@ -301,7 +312,10 @@ pub(super) fn check_visit(
 ) -> Result<()> {
     let scratch = scratch.0.as_ref().context("missing native MoE scratch")?;
     if let Some(gate) = gate {
-        gate.check()?;
+        // On failure re-scan in host order before reporting an expert error.
+        if !gate.device_check() || scratch.status.as_logical_slice::<u32>()?[0] != 0 {
+            gate.check()?;
+        }
     }
     check_status(&scratch.status, w)?;
     if trace.enabled() {

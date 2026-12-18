@@ -334,6 +334,31 @@ pub(super) struct Gate {
     gated: bool,
 }
 impl Gate {
+    // A separate GPU scan loses to the vectorized host check on short tiles.
+    // The existing half-visit fence also drains this check on longer prompts.
+    pub(super) fn device_check(&self) -> bool {
+        self.gated && self.result.shape()[0] >= 60
+    }
+    pub(super) fn encode_check(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        state::ordered::gate::dispatch_gate_check(
+            e,
+            r,
+            d,
+            &self.pair,
+            &self.mid,
+            &self.forget,
+            &self.gain,
+            &self.result,
+            status,
+        )?;
+        Ok(())
+    }
     pub(super) fn check(&self) -> Result<()> {
         if self.gated {
             for buf in [&self.pair, &self.mid, &self.forget, &self.gain] {

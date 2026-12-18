@@ -49,7 +49,7 @@ impl Slot {
         }
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
-        batch.dispatch_queries(
+        batch.dispatch_qkv(
             e,
             r,
             d,
@@ -59,11 +59,6 @@ impl Slot {
             w.get("attn_rel_clip.scale")?,
             &row.query,
             &row.relative,
-        )?;
-        batch.dispatch_kv(
-            e,
-            r,
-            d,
             &self.cache(),
             &row.raw[0],
             &row.raw[1],
@@ -152,11 +147,24 @@ impl Slot {
             w.get("attn_output.weight")?,
             &row.raw[2],
         )?;
+        // Prompt gates share the same row count and pass. Reuse the idle
+        // expert status until this attention fence; FFN resets it separately.
+        let device_check = gates.first().is_some_and(depth::Gate::device_check);
+        if device_check {
+            let status = o.scratch.status()?;
+            status.as_logical_mut_slice::<u32>()?[0] = 0;
+            for gate in gates {
+                gate.encode_check(&mut e, r, d, status)?;
+            }
+        }
         drop(registry);
         self.writer(o, w, batch, data, false, trace, Some(e))?;
         // No CPU reads of controller scratch until the writer has drained.
-        for gate in gates {
-            gate.check()?;
+        if !device_check || o.scratch.status()?.as_logical_slice::<u32>()?[0] != 0 {
+            for gate in gates {
+                gate.check()?;
+            }
+            ensure!(!device_check, "Inkling gate validation disagrees with host");
         }
         // Attention, the writer, history snapshots and commit already
         // round on read. Only the diagnostic trace reads host F32 values.

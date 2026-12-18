@@ -166,7 +166,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// operations and all four selection shaders remain byte-identical.
 /// Re-reviewed 0.29.23 -> 0.29.25 (`bc55b7f` -> `c443956`): both witness
 /// operations and all four selection shaders remain byte-identical.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.25";
+/// Re-reviewed 0.29.25 -> 0.29.26 (`c443956` -> `7c8dfdb`): only Inkling
+/// operations, its state shader, tests and the version pair changed.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.26";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
