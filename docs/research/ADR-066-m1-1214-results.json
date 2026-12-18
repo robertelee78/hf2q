@@ -1,0 +1,286 @@
+{
+  "schema": "hf2q.adr066-m1-host.v1",
+  "status": "preflight-only",
+  "basis": "470ef101e0cf4debde0b053994abb0464ad2ceda",
+  "storage": "External exFAT. Captured during staging: file 1 complete; missing_bytes sums whole absent or wrong-size splits, not transfer progress.",
+  "reproduction": {
+    "peer_build": "git init llama.cpp && git -C llama.cpp fetch --depth=1 --no-tags https://github.com/ggml-org/llama.cpp.git 74bca3950054eed1795f525cb9cf06bfe796492d && git -C llama.cpp checkout --detach FETCH_HEAD && test \"$(git -C llama.cpp rev-parse HEAD^{tree})\" = a6f8ec3a2e2eb23e6c1cd935127651272b734495 && cmake -S llama.cpp -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_ACCELERATE=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF && cmake --build build --target llama-server llama-fit-params --parallel 6",
+    "inventory": "python3 -B scripts/adr066_max_peer.py --root \"$MODEL_ROOT\" --output \"$FRESH_OUTPUT\" --binary \"$PEER_SERVER\"",
+    "notes": "MODEL_ROOT is the parent of UD-IQ1_S; PEER_SERVER is the pinned build/bin/llama-server. No model load. An approved measurement requires separate reservation and pressure checks."
+  },
+  "build": {
+    "cache_sha256": "1ee212bb75c3b389b93889c0daf86e835f99feb2ce4b90a72e3e23b94a7d622f",
+    "fit_binary_sha256": "68656c5de82eae56f3cf8d4d32798e5c141b16afd5c41af7a44db845c7502c26",
+    "raw_preflight_sha256": "a97f320245ad6013b23993111c76e64ede52cf6782f341fe12ef826011c8ffa8",
+    "devices": [
+      "MTL0: Apple M5 Max (110100 MiB, 110100 MiB free)",
+      "BLAS: Accelerate (0 MiB, 0 MiB free)"
+    ]
+  },
+  "observation": {
+    "schema": "hf2q.adr066-m1-preflight.v1",
+    "observed_utc": "2026-12-18T14:09:53Z",
+    "host": {
+      "max_buffer_length": 86586540032,
+      "device": "Apple M5 Max",
+      "metal_build": "384.7",
+      "recommended_working_set": 115448725504,
+      "memory_bytes": 137438953472,
+      "iogpu_wired_limit_mb": 0,
+      "os": "27.3",
+      "build": "26C60",
+      "metal_compiler": [
+        "Apple metal version 32023.928 (metalfe-32023.928.1)",
+        "Target: air64-apple-darwin27.3.0",
+        "Thread model: posix"
+      ],
+      "free_disk_bytes": 2967056941056,
+      "missing_or_wrong_size": [
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf"
+      ],
+      "missing_bytes": 232973830560,
+      "payload_bytes": 232979612925
+    },
+    "state": {
+      "ac": true,
+      "mode": 2,
+      "pressure": 1,
+      "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+    },
+    "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "plan": {
+      "controls": [
+        8192,
+        32768
+      ],
+      "contexts": [
+        8192,
+        16384,
+        32768,
+        65536,
+        131072,
+        262144,
+        524288,
+        1048576
+      ],
+      "clients": [
+        1,
+        4
+      ],
+      "order": "Ascending per-slot context, 1 then 4 clients, fresh server per cell. Stop on unsafe admission.",
+      "common": "Largest tested context with complete receipts at both counts. No interpolation or Studio substitution.",
+      "scope": "M1 peer text rate baseline only, not task, vision, cache reuse or latency qualification.",
+      "corpus_sha256": "fa5c016696e8cc164a47fd70e3bb044d6686b3ba92f4892cd770ec654e87b718",
+      "thresholds_sha256": "4a35a19d9a91decd3a64fd20ad6d25ad5dd2e22dc5f051dcef0634f0132c4458",
+      "prompt": "B6 no-thinking chat, unique context_head(sentinel_for(cell, repeat, rank)); exact token cut to slot minus output minus one.",
+      "example_launch": [
+        "llama-server",
+        "--model",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8080",
+        "--ctx-size",
+        "8192",
+        "--parallel",
+        "1",
+        "--no-kv-unified",
+        "--batch-size",
+        "2048",
+        "--ubatch-size",
+        "512",
+        "--gpu-layers",
+        "999",
+        "--fit",
+        "off",
+        "--load-mode",
+        "mmap",
+        "--lazy-mode",
+        "on",
+        "--moe-cache-mib",
+        "0",
+        "--cache-type-k",
+        "f16",
+        "--cache-type-v",
+        "f16",
+        "--flash-attn",
+        "on",
+        "--cont-batching",
+        "--no-cache-idle-slots",
+        "--cache-reuse",
+        "0",
+        "--spec-type",
+        "none",
+        "--no-mmproj",
+        "--ctx-checkpoints",
+        "0",
+        "--no-context-shift",
+        "--no-cache-prompt",
+        "--cache-ram",
+        "0",
+        "--slots",
+        "--no-webui"
+      ],
+      "sampling": {
+        "frequency_penalty": 0,
+        "min_p": 0,
+        "presence_penalty": 0,
+        "repeat_penalty": 1,
+        "seed": 0,
+        "temperature": 0,
+        "top_k": 0,
+        "top_p": 1,
+        "n_predict": 256,
+        "ignore_eos": true,
+        "stream": false
+      },
+      "warmups": 1,
+      "measured": 5,
+      "cache": "cold, zero hits required",
+      "metrics": "Median by rank after warmup. Decode is 255 post-prefill steps; do not sum slot rates.",
+      "capacity": {
+        "runtime_reserve_bytes": 2147483648,
+        "os_reserve_bytes": 27487790695,
+        "physical_headroom_before_cache_bytes": -14580643204,
+        "body_file_bytes": 122384322333,
+        "largest_body_file_bytes": 49120285760,
+        "body_headroom_bytes": -6935596829,
+        "cells": [
+          {
+            "clients": 1,
+            "per_slot": 8192,
+            "kv_payload_bytes": 57700352,
+            "metal_proxy_remaining_bytes": -6993297181,
+            "physical_remaining_bytes": -14638343556
+          },
+          {
+            "clients": 4,
+            "per_slot": 8192,
+            "kv_payload_bytes": 230801408,
+            "metal_proxy_remaining_bytes": -7166398237,
+            "physical_remaining_bytes": -14811444612
+          },
+          {
+            "clients": 1,
+            "per_slot": 16384,
+            "kv_payload_bytes": 83914752,
+            "metal_proxy_remaining_bytes": -7019511581,
+            "physical_remaining_bytes": -14664557956
+          },
+          {
+            "clients": 4,
+            "per_slot": 16384,
+            "kv_payload_bytes": 335659008,
+            "metal_proxy_remaining_bytes": -7271255837,
+            "physical_remaining_bytes": -14916302212
+          },
+          {
+            "clients": 1,
+            "per_slot": 32768,
+            "kv_payload_bytes": 136343552,
+            "metal_proxy_remaining_bytes": -7071940381,
+            "physical_remaining_bytes": -14716986756
+          },
+          {
+            "clients": 4,
+            "per_slot": 32768,
+            "kv_payload_bytes": 545374208,
+            "metal_proxy_remaining_bytes": -7480971037,
+            "physical_remaining_bytes": -15126017412
+          },
+          {
+            "clients": 1,
+            "per_slot": 65536,
+            "kv_payload_bytes": 241201152,
+            "metal_proxy_remaining_bytes": -7176797981,
+            "physical_remaining_bytes": -14821844356
+          },
+          {
+            "clients": 4,
+            "per_slot": 65536,
+            "kv_payload_bytes": 964804608,
+            "metal_proxy_remaining_bytes": -7900401437,
+            "physical_remaining_bytes": -15545447812
+          },
+          {
+            "clients": 1,
+            "per_slot": 131072,
+            "kv_payload_bytes": 450916352,
+            "metal_proxy_remaining_bytes": -7386513181,
+            "physical_remaining_bytes": -15031559556
+          },
+          {
+            "clients": 4,
+            "per_slot": 131072,
+            "kv_payload_bytes": 1803665408,
+            "metal_proxy_remaining_bytes": -8739262237,
+            "physical_remaining_bytes": -16384308612
+          },
+          {
+            "clients": 1,
+            "per_slot": 262144,
+            "kv_payload_bytes": 870346752,
+            "metal_proxy_remaining_bytes": -7805943581,
+            "physical_remaining_bytes": -15450989956
+          },
+          {
+            "clients": 4,
+            "per_slot": 262144,
+            "kv_payload_bytes": 3481387008,
+            "metal_proxy_remaining_bytes": -10416983837,
+            "physical_remaining_bytes": -18062030212
+          },
+          {
+            "clients": 1,
+            "per_slot": 524288,
+            "kv_payload_bytes": 1709207552,
+            "metal_proxy_remaining_bytes": -8644804381,
+            "physical_remaining_bytes": -16289850756
+          },
+          {
+            "clients": 4,
+            "per_slot": 524288,
+            "kv_payload_bytes": 6836830208,
+            "metal_proxy_remaining_bytes": -13772427037,
+            "physical_remaining_bytes": -21417473412
+          },
+          {
+            "clients": 1,
+            "per_slot": 1048576,
+            "kv_payload_bytes": 3386929152,
+            "metal_proxy_remaining_bytes": -10322525981,
+            "physical_remaining_bytes": -17967572356
+          },
+          {
+            "clients": 4,
+            "per_slot": 1048576,
+            "kv_payload_bytes": 13547716608,
+            "metal_proxy_remaining_bytes": -20483313437,
+            "physical_remaining_bytes": -28128359812
+          }
+        ],
+        "excludes": "runtime, mapped-page rounding, graph scratch, lazy reads and host pressure; not fit evidence"
+      }
+    },
+    "model_loaded": false,
+    "speed_verdict": null,
+    "largest_common_context": null,
+    "identity": {
+      "peer_commit": "74bca3950054eed1795f525cb9cf06bfe796492d",
+      "peer_tree": "a6f8ec3a2e2eb23e6c1cd935127651272b734495",
+      "peer_version": "version: 0.7.0-dev (build 1, commit 74bca39)\nbuilt with AppleClang 21.0.0.21000503 for Darwin arm64",
+      "platform": "arm64",
+      "proposed_build_options": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_ACCELERATE=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF",
+      "binary_sha256": "67159b1b2b387dec38ee1ff84a031a72cb134bb72cafe0521f290a4c513f0204",
+      "collector_sha256": "0bd163107d3ff18c82cac9efad241bf5178745a5743b0d40c94facb64ebe1eb3",
+      "inventory_sha256": "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b"
+    },
+    "cell_digest": "904d90374ef0cdec0fdded6a33213428a256e14fae198a970f5194e2223f291a"
+  },
+  "decision": "Refuse all 16 proposed cells under the file-size and physical reserve screens. Neither the pinned peer nor hf2q was loaded. No measured throughput, demonstrated context or acceptance."
+}
