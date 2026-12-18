@@ -73,6 +73,23 @@ pub(super) fn normalize(scores: &mut [f32], rows: usize, scale: f32) {
     }
 }
 
+// Split only between complete query rows. The maximum, four accumulator
+// chains and final BF16 rounding must stay in their original lane order.
+fn normalize_rows(scores: &mut [f32], stride: usize, rows: usize, scale: f32) {
+    use rayon::prelude::*;
+    let grain = (16 * 1024usize).div_ceil(stride) * stride;
+    let run = |block: &mut [f32]| {
+        for row in block.chunks_exact_mut(stride) {
+            normalize(row, rows, scale);
+        }
+    };
+    if scores.len() <= grain {
+        run(scores);
+    } else {
+        scores.par_chunks_mut(grain).for_each(run);
+    }
+}
+
 /// One complete image, including its own class. Only queries are tiled;
 /// each softmax sees all and only the keys of this image.
 pub(super) fn attend(
@@ -124,9 +141,7 @@ pub(super) fn attend(
         }
         let mut scores = ctx.product(&queries, &keys, heads, false)?;
         drop(queries);
-        for row in scores.as_mut_slice::<f32>()?.chunks_exact_mut(n) {
-            normalize(row, rows, scale);
-        }
+        normalize_rows(scores.as_mut_slice::<f32>()?, n, rows, scale);
         let weighted = ctx.product(&scores, &values_t, heads, false)?;
         for (i, head) in weighted.as_slice::<f32>()?.chunks_exact(d).enumerate() {
             let offset = (start + i % m) * w + (i / m) * d;
@@ -136,4 +151,29 @@ pub(super) fn attend(
         }
     }
     Ok(mix)
+}
+
+#[test]
+fn ragged_score_grains_keep_head_boundaries_and_exclude_padding() {
+    for (rows, count) in [(5usize, 16), (513, 69), (16385, 3)] {
+        let stride = rows.next_multiple_of(32);
+        let mut scores = vec![f32::NAN; count * stride];
+        for (i, row) in scores.chunks_exact_mut(stride).enumerate() {
+            for (j, x) in row[..rows].iter_mut().enumerate() {
+                *x = ((i * 513 + j) % 503) as f32 - 250.;
+            }
+        }
+        let mut expected = scores.clone();
+        for row in expected.chunks_exact_mut(stride) {
+            normalize(row, rows, 0.125);
+        }
+        normalize_rows(&mut scores, stride, rows, 0.125);
+        assert_eq!(
+            scores
+                .iter()
+                .zip(&expected)
+                .position(|(a, b)| a.to_bits() != b.to_bits()),
+            None
+        );
+    }
 }
