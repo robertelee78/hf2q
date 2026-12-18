@@ -72,7 +72,8 @@ static json load_pair(const char * projector, std::vector<const char *> shards, 
     for (auto name : {"general.architecture", "hf2q.quantization.profile", "deepseek41.engram.encoding",
                       "hf2q.imatrix.sha256", "hf2q.imatrix.origin_url", "hf2q.imatrix.bindings",
                       "hf2q.pair_generation", "hf2q.mmproj_sha256"}) {
-        if (draft && std::string(name).find("hf2q.imatrix.") == 0) {
+        if (std::string(name).find("hf2q.imatrix.") == 0 &&
+            metadata.at("hf2q.quantization.profile") == "deepseek41-mxfp4") {
             continue; // C9d passes through the original MXFP4 experts.
         }
         const auto n = llama_model_meta_val_str(model.get(), name, nullptr, 0);
