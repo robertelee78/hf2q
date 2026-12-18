@@ -3,6 +3,8 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod lead;
+
 fn loaded() -> Result<(Flash1017, Draft)> {
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;

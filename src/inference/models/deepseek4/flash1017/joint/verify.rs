@@ -8,15 +8,7 @@ impl Encode<'_, '_> {
     // The first layer can run without the pending Engram rows only on a
     // target whose plan says so. Keep mixed prompt steps on the normal path.
     pub(super) fn verify_lead(&self, lanes: &[Lane<'_>]) -> bool {
-        matches!(self.shape, DeepSeek41Shape::Main)
-            && self.device.name() == "Apple M5 Ultra"
-            && matches!(
-                self.cfg.layer_plans.first(),
-                Some(LayerPlan::Flash1017 {
-                    engram_slot: None,
-                    ..
-                })
-            )
+        self.first_layer_independent()
             && lanes.iter().all(|lane| {
                 lane.step == Step::All && lane.image.is_none() && lane.tokens.len() <= 6
             })
