@@ -16,8 +16,7 @@ use mlx_native::{gguf::GgufFile, MlxBuffer};
 use super::storage::cut::{Cut, EXTRA};
 use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
-use crate::inference::glp::envelope::Envelope;
-use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, PromptScratch};
+use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, Modifiers, PromptScratch};
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
 // At most Assistant + thinking delimiter + action, plus one plain BPE
@@ -270,7 +269,7 @@ impl PrefixSession {
         max_rows: usize,
         execution: Execution,
         text_digest: &str,
-        glp: Option<Envelope>,
+        modifiers: Modifiers,
         draft: Option<(&GgufFile, &str)>,
     ) -> Result<(Self, Option<Draft>)> {
         let mut identity = disk::identity(&gguf, execution)?;
@@ -278,7 +277,8 @@ impl PrefixSession {
             hex::encode(identity.model_sha256) == text_digest,
             "Flash-1017 target identity mismatch: retained shards differ from the selected manifest"
         );
-        identity.glp_sha256 = glp.as_ref().map(|e| *e.cache_identity());
+        identity.glp_sha256 = modifiers.glp.as_ref().map(|e| *e.cache_identity());
+        identity.graft_sha256 = modifiers.graft.as_ref().map(|bank| bank.digest());
         let (model, draft) = if let Some((companion, digest)) = draft {
             let mut artifact_sha256 = [0; 32];
             hex::decode_to_slice(digest, &mut artifact_sha256)?;
@@ -289,10 +289,10 @@ impl PrefixSession {
                 depth: 5,
             };
             let (model, draft) =
-                Flash1017::load_dspark(gguf, companion, ctx, identity, context, max_rows, glp)?;
+                Flash1017::load_dspark(gguf, companion, ctx, identity, context, max_rows, modifiers)?;
             (model, Some(draft))
         } else {
-            (Flash1017::load(gguf, ctx, identity, context, max_rows, glp)?, None)
+            (Flash1017::load(gguf, ctx, identity, context, max_rows, modifiers)?, None)
         };
         Ok((
             Self {

@@ -221,7 +221,16 @@ fn validate_catalog(regions: &[Region<'_>]) -> Result<()> {
 /// Reject extra metadata, tensors and aliased payload extents. Index state
 /// must be present in the bank itself, never derived from ordinary KV.
 pub fn read<'a>(bytes: &'a [u8], contract: &Contract<'_>) -> Result<Vec<Payload<'a>>> {
-    let (metadata, tensors, data_offset) = parse_gguf(bytes, Schema::Regions)?;
+    read_parsed(bytes, contract, parse_gguf(bytes, Schema::Regions)?)
+}
+
+type Parsed = (BTreeMap<String, MetaValue>, Vec<super::TensorInfo>, u64);
+
+fn read_parsed<'a>(
+    bytes: &'a [u8],
+    contract: &Contract<'_>,
+    (metadata, tensors, data_offset): Parsed,
+) -> Result<Vec<Payload<'a>>> {
     let mut fields = Fields(metadata);
     fields.header(contract)?;
     validate_catalog(contract.regions)?;

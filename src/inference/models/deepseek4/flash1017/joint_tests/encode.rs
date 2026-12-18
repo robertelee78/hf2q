@@ -11,6 +11,7 @@ fn served_model(context: usize) -> Result<Flash1017> {
         .context("missing Engram")?;
     let identity = CacheIdentity {
         glp_sha256: None,
+        graft_sha256: None,
         model_sha256: hex::decode(&text.identity_sha256)?
             .try_into()
             .expect("SHA-256"),
@@ -23,7 +24,7 @@ fn served_model(context: usize) -> Result<Flash1017> {
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Disabled,
     };
-    let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, context, 2048, None)?;
+    let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, context, 2048, Default::default())?;
     model.provision_slots(4)?;
     Ok(model)
 }

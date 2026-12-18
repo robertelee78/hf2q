@@ -57,6 +57,7 @@ struct Companions {
 
 pub(crate) struct Prepared {
     pub(super) execution: Execution,
+    pub(crate) graft: Option<crate::inference::models::deepseek4::flash1017::graft::Bank>,
     pub(super) draft: Option<Companion>,
     pub(super) vision: Option<Projector>,
     pub cfg: Deepseek4Config,
@@ -70,10 +71,34 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn with_graft(mut self, path: Option<&Path>, gguf: &GgufFile) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(self);
+        };
+        ensure!(
+            self.execution == Execution::Served,
+            "Flash-1214 --kv-graft requires HF2Q_DEEPSEEK41_EXECUTION=served"
+        );
+        crate::inference::glp::flash1017::VerifiedTarget::new(&self.bundle, gguf)
+            .context("Flash-1214 graft checkpoint mismatch")?;
+        let bank = crate::inference::models::deepseek4::flash1017::graft::Bank::read(
+            path, self.context,
+        )?;
+        self.resident_weight_bytes = self.resident_weight_bytes.checked_add(bank.bytes())
+            .context("Flash-1214 graft resident size overflow")?;
+        self.graft = Some(bank);
+        Ok(self)
+    }
+
     /// The host report and the actual Metal reservation use the same plan.
     pub(crate) fn plan_companions(&self, plan: &mut super::ResourcePlan) -> Result<()> {
         if let Some(vision) = &self.vision {
             vision.plan(plan)?;
+        }
+        if let Some(bank) = &self.graft {
+            // The immutable owner planes are shared across all slots and snapshots.
+            plan.resident_body_bytes = plan.resident_body_bytes.checked_add(bank.bytes())
+                .context("Flash-1214 graft resident size overflow")?;
         }
         if self.execution == Execution::Served {
             use crate::inference::models::deepseek4::cache::flash1017::storage::cut;
@@ -226,6 +251,7 @@ pub(super) fn inspect(
     );
     Ok(Prepared {
         execution,
+        graft: None,
         cfg,
         context,
         cache_bytes,

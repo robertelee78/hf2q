@@ -4,11 +4,32 @@
 use super::{Contract, GraftKind, Payload, Region, Role, Visit};
 use anyhow::{ensure, Context, Result};
 
-const OWNERS: [(usize, usize, u32); 4] = [(2, 8, 2), (8, 14, 2), (14, 20, 2), (20, 40, 1)];
+pub(crate) const OWNERS: [(usize, usize, u32); 4] =
+    [(2, 8, 2), (8, 14, 2), (14, 20, 2), (20, 40, 1)];
+
+/// Only D varies with the supplied file. The final owner's ratio is one;
+/// the contract below checks every coordinate, including that owner's.
+pub(crate) fn inspect(bytes: &[u8], context: u32) -> Result<[&[u8]; 4]> {
+    let parsed = super::parse_gguf(bytes, super::Schema::Regions)?;
+    let Some(super::MetaValue::I32Array(positions)) = parsed.0.get("graft.region.3.positions") else {
+        anyhow::bail!("missing Flash-1214 donor coordinates")
+    };
+    let tokens = u32::try_from(positions.len())?;
+    validate(bytes, context, tokens, parsed)
+}
 
 /// One shared K=V byte span per owner (2,8,14,20), in that order. F4 must
 /// still authenticate the checkpoint and bind real capacity independently.
 pub fn read(bytes: &[u8], context: u32, donor_tokens: u32) -> Result<[&[u8]; 4]> {
+    validate(bytes, context, donor_tokens, super::parse_gguf(bytes, super::Schema::Regions)?)
+}
+
+fn validate(
+    bytes: &[u8],
+    context: u32,
+    donor_tokens: u32,
+    parsed: super::Parsed,
+) -> Result<[&[u8]; 4]> {
     ensure!(
         (1..=1_048_576).contains(&context),
         "invalid Flash-1214 context"
@@ -56,7 +77,7 @@ pub fn read(bytes: &[u8], context: u32, donor_tokens: u32) -> Result<[&[u8]; 4]>
         regions: &regions,
     };
     let mut banks = [&[][..]; 4];
-    for (slot, payload) in banks.iter_mut().zip(super::read(bytes, &contract)?) {
+    for (slot, payload) in banks.iter_mut().zip(super::read_parsed(bytes, &contract, parsed)?) {
         *slot = shared(payload)?;
     }
     Ok(banks)
@@ -113,6 +134,12 @@ mod tests {
         let context: u32 = serde_json::from_value(manifest["context"].clone())?;
         let tokens: u32 = serde_json::from_value(manifest["donor_length"].clone())?;
         let banks = read(&bytes, context, tokens)?;
+        assert_eq!(inspect(&bytes, context)?, banks);
+        assert!(inspect(&bytes, context + 1).is_err());
+        let mut damaged = bytes.clone();
+        let start = banks[3].as_ptr() as usize - bytes.as_ptr() as usize;
+        damaged[start + 2] ^= 1;
+        assert!(inspect(&damaged, context).is_err());
         for ((owner, _, ratio), bank) in OWNERS.into_iter().zip(banks) {
             assert_eq!(bank.len(), (tokens / ratio) as usize * 512 * 4);
             match manifest["mode"].as_str() {

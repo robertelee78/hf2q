@@ -64,6 +64,7 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
             .context("missing Engram")?;
         let identity = CacheIdentity {
             glp_sha256: None,
+            graft_sha256: None,
             model_sha256: hex::decode(&text.identity_sha256)?
                 .try_into()
                 .expect("SHA-256"),
@@ -82,7 +83,7 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
             identity,
             tokens.len(),
             tokens.len(),
-            None,
+            Default::default(),
         )?;
         let empty = model.cache().snapshot()?;
         for (name, plan) in [
@@ -146,6 +147,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
         .context("missing Engram")?;
     let identity = CacheIdentity {
         glp_sha256: None,
+        graft_sha256: None,
         model_sha256: hex::decode(&text.identity_sha256)?
             .try_into()
             .expect("SHA-256"),
@@ -182,12 +184,12 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
             identity,
             16384,
             8192,
-            None,
+            Default::default(),
         )?;
         (model, Some(draft))
     } else {
         (
-            Flash1017::load(gguf, GpuContext::new()?, identity, 16384, 8192, None)?,
+            Flash1017::load(gguf, GpuContext::new()?, identity, 16384, 8192, Default::default())?,
             None,
         )
     };
@@ -325,7 +327,7 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
         2048,
         Execution::Served,
         &bundle.manifest().text.identity_sha256,
-        None,
+        Default::default(),
         None,
     )?;
     // Advance beyond the window: a failed append overwrites a live ring row.
@@ -418,7 +420,7 @@ fn served_prompt_drains_layer_zero_on_read_error() -> Result<()> {
         8192,
         Execution::Served,
         &bundle.manifest().text.identity_sha256,
-        None,
+        Default::default(),
         None,
     )?;
     // Advance beyond the window: a failed append overwrites a live ring row.
@@ -560,6 +562,7 @@ fn trained_diagnostic_layers() -> Result<()> {
         .context("missing Engram")?;
     let identity = CacheIdentity {
         glp_sha256: None,
+        graft_sha256: None,
         model_sha256: hex::decode(&text.identity_sha256)?
             .try_into()
             .expect("SHA-256"),
@@ -578,7 +581,7 @@ fn trained_diagnostic_layers() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let companion = GgufFile::open(&bundle.generation_dir().join(&companion.file.name))?;
     let (mut model, mut draft) =
-        Flash1017::load_dspark(gguf, &companion, GpuContext::new()?, identity, 16, 8, None)?;
+        Flash1017::load_dspark(gguf, &companion, GpuContext::new()?, identity, 16, 8, Default::default())?;
     for (pos, &token) in tokens.iter().enumerate() {
         let (logits, taps) = trace::capture_main(
             &mut model,

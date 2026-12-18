@@ -9,9 +9,13 @@ use mlx_native::ops::deepseek41_attention::{
     dispatch_deepseek41_attention, dispatch_deepseek41_rotate,
     dispatch_deepseek41_rotate_tail_in_place, DeepSeek41AttentionParams,
 };
-use mlx_native::ops::deepseek41_decode::{dispatch_deepseek41_decode, DeepSeek41DecodePolicy};
+use mlx_native::ops::deepseek41_decode::{
+    dispatch_deepseek41_decode_with_bank, DeepSeek41DecodePolicy,
+};
 use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_TOP_K as TOP_K;
-use mlx_native::ops::deepseek41_prefill::{dispatch_deepseek41_prefill, DeepSeek41PrefillRoute};
+use mlx_native::ops::deepseek41_prefill::{
+    dispatch_deepseek41_prefill_with_bank, DeepSeek41PrefillRoute,
+};
 use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_grouped_bf16;
 use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_dense_bf16;
 use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
@@ -274,6 +278,10 @@ impl<'a> Encode<'a, '_> {
                 )
             })
             .transpose()?;
+        let bank = self
+            .served
+            .and_then(|served| served.graft.as_ref())
+            .and_then(|bank| bank.for_layer(layer));
         let slab = buffers.attention_kv;
         self.session.barrier_between(
             &[&q, slab, &window, sinks, top_k.unwrap_or(slab)],
@@ -331,7 +339,7 @@ impl<'a> Encode<'a, '_> {
                 ?policy,
                 "Flash-1017 decode"
             );
-            dispatch_deepseek41_decode(
+            dispatch_deepseek41_decode_with_bank(
                 self.session.encoder_mut(),
                 self.registry,
                 self.device,
@@ -347,6 +355,7 @@ impl<'a> Encode<'a, '_> {
                 &p,
                 k,
                 policy,
+                bank,
             )?;
         } else {
             // A full span can share a launch only when its logical K cannot
@@ -404,7 +413,7 @@ impl<'a> Encode<'a, '_> {
                 let out = slice(output, 1)?;
                 let picks = top_k.map(|x| slice(x, 1)).transpose()?;
                 self.session.barrier_between(&[slab], &[&out, self.invalid]);
-                dispatch_deepseek41_prefill(
+                dispatch_deepseek41_prefill_with_bank(
                     self.session.encoder_mut(),
                     self.registry,
                     self.device,
@@ -420,6 +429,7 @@ impl<'a> Encode<'a, '_> {
                     self.floor.unwrap_or(0) as u32,
                     k,
                     route,
+                    bank,
                 )?;
                 self.commit_window(&incoming, &out, slab, &p, n)?;
                 offset += n;

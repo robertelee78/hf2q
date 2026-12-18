@@ -2617,6 +2617,14 @@ Set `FLASH1214_DONOR` to it and run `cargo test --locked --bin hf2q --
 independently_produced_bank --ignored` from the repository root. A format or
 provenance match proves neither runtime participation nor behavioral quality.
 
+For the trained panel, use `HF2Q_DEEPSEEK41_EXECUTION=served` and
+`--ctx 4096 --kv-graft PATH` with `hf2q info`, `hf2q serve` or the canonical
+launcher (`KV_GRAFT` also accepts a path). The bank is explicit and local.
+`info` reports the whole-file digest, shared bytes, owner count, physical
+rows and real context. Activation verifies the retained target and binds one
+immutable BF16 plane per owner. Omit the option on a fresh launch for the
+ungrafted control. These controls do not establish a quality improvement.
+
 ### F4. Implement V4.1 graft loading, execution and recovery
 
 Outcome: `--kv-graft` executes the F3 contract without leaking bank state into real history or another conversation.

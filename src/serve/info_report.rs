@@ -178,6 +178,9 @@ pub(super) fn print_report(report: &StaticInspection) {
     if let Some(glp) = &report.glp {
         println!("GLP: {glp}");
     }
+    if let Some(graft) = &report.graft {
+        println!("KV graft: {graft}");
+    }
     if let Some(path) = report.projector.as_deref() {
         println!("Projector: {}", path.display());
     }

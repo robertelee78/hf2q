@@ -34,7 +34,7 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
         1024,
         Execution::Served,
         &meta.text.identity_sha256,
-        None,
+        Default::default(),
         Some((&companion, &side.file.sha256)),
     )?;
     let draft = draft.context("missing bound draft")?;
@@ -174,7 +174,7 @@ fn load_target() -> Result<PrefixSession> {
         1024,
         Execution::Served,
         &bundle.manifest().text.identity_sha256,
-        None,
+        Default::default(),
         None,
     )?;
     Ok(session)

@@ -57,6 +57,7 @@ pub(super) struct StaticInspection {
     pub(super) vision: String,
     pub(super) projector: Option<PathBuf>,
     pub(super) glp: Option<String>,
+    pub(super) graft: Option<String>,
     pub(super) support: Result<&'static str>,
 }
 
@@ -180,6 +181,16 @@ fn inspect(
             "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and experimental deepseek41"
         );
     }
+    if let Some(path) = &args.kv_graft {
+        anyhow::ensure!(
+            architecture == "deepseek41",
+            "capability_unsupported: --kv-graft inspection requires a deepseek41 target"
+        );
+        anyhow::ensure!(
+            path != Path::new("auto") && path.is_file(),
+            "--kv-graft inspection requires an explicit local GGUF file"
+        );
+    }
     if let Some(path) = &args.glp {
         anyhow::ensure!(
             architecture == "deepseek41",
@@ -290,6 +301,11 @@ fn inspect(
             args.mmproj.as_deref(),
         )
         .and_then(|prepared| {
+            prepared.with_graft(args.kv_graft.as_deref(), &gguf).map_err(|error| {
+                anyhow::anyhow!("KV graft inspection failed: {}", format!("{error:#}").escape_debug())
+            })
+        })
+        .and_then(|prepared| {
             let glp = args
                 .glp
                 .as_deref()
@@ -308,6 +324,7 @@ fn inspect(
     let mut v41_admission = None;
     let mut v41_vision = None;
     let mut glp = None;
+    let mut graft = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
         let report = (|| -> Result<String> {
@@ -426,6 +443,12 @@ fn inspect(
         "deepseek41" => {
             support = (|| -> Result<&'static str> {
                 let (prepared, envelope) = v41.context("missing deepseek41 preflight")??;
+                if let Some(bank) = &prepared.graft {
+                    graft = Some(format!(
+                        "owners=4 rows={} context={} shared_bytes={} sha256={} (inspection only)",
+                        bank.rows(), prepared.context, bank.bytes(), hex::encode(bank.digest())
+                    ));
+                }
                 if let Some(envelope) = envelope {
                     let vector = envelope.vector();
                     // Never interpolate free-form GGUF metadata into the launcher report.
@@ -579,6 +602,7 @@ fn inspect(
         vision,
         projector,
         glp,
+        graft,
         support,
     })
 }

@@ -9,6 +9,7 @@ mod draft_heads;
 #[cfg(test)]
 pub(crate) mod draft_tests;
 mod ffn;
+pub(crate) mod graft;
 mod hc;
 mod image;
 mod index;
@@ -99,6 +100,12 @@ enum Gather<'a> {
     AfterFirst(&'a mut EngramReader, &'a [u64]),
 }
 
+#[derive(Default)]
+pub struct Modifiers {
+    pub(crate) glp: Option<Envelope>,
+    pub(crate) graft: Option<graft::Bank>,
+}
+
 pub struct Flash1017 {
     cfg: Arc<Deepseek4Config>,
     shape: DeepSeek41Shape,
@@ -141,10 +148,10 @@ impl Flash1017 {
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
-        glp: Option<Envelope>,
+        modifiers: Modifiers,
     ) -> Result<Self> {
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        Self::load_graph(&gguf, ctx, identity, context, max_rows, glp)
+        Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)
     }
 
     pub(crate) fn load_dspark(
@@ -154,11 +161,11 @@ impl Flash1017 {
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
-        glp: Option<Envelope>,
+        modifiers: Modifiers,
     ) -> Result<(Self, Draft)> {
         use super::dspark::{DsparkTargetWeights, DsparkWeights};
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        let model = Self::load_graph(&gguf, ctx, identity, context, max_rows, glp)?;
+        let model = Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)?;
         let device = model.ctx.device().clone();
         let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
         let weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
@@ -176,8 +183,14 @@ impl Flash1017 {
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
-        glp: Option<Envelope>,
+        modifiers: Modifiers,
     ) -> Result<Self> {
+        let Modifiers { glp, graft } = modifiers;
+        ensure!(
+            identity.graft_sha256 == graft.as_ref().map(graft::Bank::digest)
+                && (graft.is_none() || identity.is_approximate()),
+            "Flash-1214 graft and served cache identity disagree"
+        );
         ensure!(
             identity.glp_sha256.as_ref() == glp.as_ref().map(Envelope::cache_identity),
             "Flash-1017 GLP and cache identity disagree"
@@ -268,7 +281,7 @@ impl Flash1017 {
             weights.compact_served(cfg.layer_plans.len())?;
         }
         let served = served
-            .then(|| Served::load(&cfg, &weights, &mut ctx))
+            .then(|| Served::load(&cfg, &weights, &mut ctx, graft, context))
             .transpose()?;
         Ok(Self {
             cfg,

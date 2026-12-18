@@ -83,6 +83,7 @@ impl Target {
             .context("missing Engram")?;
         let identity = CacheIdentity {
             glp_sha256: None,
+            graft_sha256: None,
             model_sha256: hex::decode(&text.identity_sha256)?.try_into().unwrap(),
             engram_sha256: hex::decode(&text.shards[table.shard_index].sha256)?
                 .try_into()
@@ -93,7 +94,7 @@ impl Target {
             output_head: OutputHead::AsLoaded,
             draft: DraftPolicy::Disabled,
         };
-        let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, 128, 8, None)?;
+        let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, 128, 8, Default::default())?;
         let cold = model.cache().snapshot()?;
         Ok(Self {
             model,

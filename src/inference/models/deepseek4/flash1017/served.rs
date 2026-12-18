@@ -67,6 +67,7 @@ impl Encode<'_, '_> {
 
 pub(super) struct Served {
     pub(super) split: usize,
+    pub(super) graft: Option<graft::Bound>,
     periods: Periods,
     codes: MlxBuffer,
     scales: MlxBuffer,
@@ -78,6 +79,8 @@ impl Served {
         cfg: &Deepseek4Config,
         weights: &Deepseek4Weights,
         ctx: &mut GpuContext,
+        graft: Option<graft::Bank>,
+        context: usize,
     ) -> Result<Self> {
         let layers = &cfg.layer_plans;
         let split=layers.iter().rposition(|plan| matches!(plan,LayerPlan::Flash1017 {attention:Some(a),..} if a.kv==Source::Produce)).context("missing final V4.1 KV producer")?;
@@ -135,6 +138,7 @@ impl Served {
         Ok(Self {
             split,
             periods: Periods::load(device, cfg)?,
+            graft: graft.map(|bank| bank.bind(device, context)).transpose()?,
             codes,
             scales,
             biases,
