@@ -332,9 +332,9 @@ impl PrefixSession {
     }
 
     /// Let the serving worker supervise and cancel each bounded GPU transaction.
-    pub(crate) fn prefill_with(
+    pub(crate) fn prefill_with<'a>(
         &mut self,
-        input: &[u32],
+        input: &'a [u32],
         options: &EncodeOptions,
         disk: Option<&Path>,
         vision: Option<[u8; 32]>,
@@ -342,7 +342,7 @@ impl PrefixSession {
             &mut Flash1017,
             &[u32],
             usize,
-            &mut PromptScratch<'_>,
+            &mut PromptScratch<'a>,
         ) -> Result<Option<MlxBuffer>>,
     ) -> Result<Prefill> {
         let cache = self.model.cache();

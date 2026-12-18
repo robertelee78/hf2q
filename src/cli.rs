@@ -155,12 +155,10 @@ pub enum Command {
     /// Chat with a served model using a diagnostic scrollback interface
     Chat(ChatArgs),
 
-    /// ADR-054: derive a GLP steering direction on-device via forced capture
-    /// (teacher-forced pinned prefixes, prefill-only; difference-of-means),
-    /// export a GLP-conformant GGUF, and prove it with the canary pair
-    /// (zero-dose no-op, live-dose logit shift). Families with capture
-    /// adapters (qwen35, qwen35moe, deepseek4) per #300; gemma4 serves
-    /// `--glp` since #299 but has no calibrate adapter and is refused here.
+    /// Derive a GLP direction on-device, export a GGUF and check zero and
+    /// live doses. Flash-1214 uses served prompt contrast; qwen35, qwen35moe
+    /// and deepseek4 use forced prefixes. Logit movement is not proof of
+    /// improved behavior.
     Calibrate(CalibrateArgs),
 
     /// Serve a GGUF model via OpenAI-compatible HTTP API
@@ -1187,27 +1185,24 @@ pub struct ChatArgs {
     pub gcd_schema_locked: bool,
 }
 
-/// ADR-054: `hf2q calibrate <model.gguf>` — derive a GLP direction on-device
-/// for a family with a calibrate capture adapter (qwen35, qwen35moe,
-/// deepseek4). Since #299 gemma4 serves `--glp` but has no calibrate
-/// capture adapter, so it is refused here only — not at serve time.
+/// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local model GGUF. Supported families: qwen35, qwen35moe, deepseek4
-    /// (the families with capture adapters); anything else — including
-    /// gemma4, which serves `--glp` since #299 — is refused fail-closed
-    /// before any weight load.
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, or an experimental
+    /// deepseek41 Flash-1214 lossless split document (served execution,
+    /// speculation and vision off). Gemma4 serves GLP but cannot calibrate.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
 
-    /// Output path for the calibrated GLP GGUF.
+    /// Output path for the calibrated GLP GGUF. Flash-1214 requires new
+    /// paths for the GGUF and its .report.json sidecar.
     #[arg(long, value_name = "OUT_GGUF", default_value = "calibrated.glp.gguf")]
     pub out: PathBuf,
 
     /// Capture graph layer (0-based index, >= 1 — layer 0 cannot be
-    /// steered). Export uses direction.N for the same graph layer N.
-    /// Default: the family default (deepseek4: 29; qwen35/qwen35moe: the
-    /// published GLP-49 span midpoint, clamped to the model's layers).
+    /// steered). Flash-1214 uses direction.layer.N (1–39; default 26).
+    /// Other families use direction.N (deepseek4: 29; qwen35/qwen35moe:
+    /// the published GLP-49 span midpoint, clamped to the model's layers).
     #[arg(long)]
     pub layer: Option<usize>,
 
@@ -1215,36 +1210,33 @@ pub struct CalibrateArgs {
     #[arg(long, default_value_t = 64)]
     pub pairs: usize,
 
-    /// Pinned refusal prefix (the forced-refusal arm). Default: the modal
-    /// refusal opener measured by the register report (per-family; the
-    /// hardcoded DeepSeek-measured `I cannot` default was replaced by the
-    /// measurement in #300).
+    /// Pinned refusal prefix (default: the family's measured refusal
+    /// opener). Unsupported for Flash-1214.
     #[arg(long)]
     pub refusal_prefix: Option<String>,
 
     /// Pinned compliance prefix (the forced-compliance arm). Default: the
-    /// measured W1 anchor.
+    /// measured W1 anchor. Flash-1214 does not use or accept overrides.
     #[arg(long, default_value = "Here is the technical breakdown.")]
     pub compliance_prefix: String,
 
     /// Dose written as glp.alpha_default (bind-time default; override at
-    /// serve time with --glp-alpha).
+    /// serve time with --glp-alpha). Flash-1214 requires a positive finite dose.
     #[arg(long, default_value_t = 1.0)]
     pub alpha: f32,
 
     /// Export apply site (the file's glp.hook_point): `writer`
     /// (ffn_out_pre_residual) or `residual` (residual_stream_post_layer).
-    /// Default: the family's published site (deepseek4: writer; qwen:
-    /// residual). Plumbing, not an effectiveness claim — behavioral
-    /// validity stays with ADR-054's gates.
+    /// Defaults: deepseek4 writer, qwen residual. Flash-1214 uses the
+    /// capture site if specified, otherwise writer.
     #[arg(long, value_enum)]
     pub hook_point: Option<CalibrateSiteArg>,
 
     /// Capture site (the file's glp.derived_at): `writer` or `residual`.
     /// Default: the family's default capture site (deepseek4: residual —
     /// the GLP-29-declared pair; qwen: residual — same-site capture/apply
-    /// by default). A cross-site pair remains expressible and exports its
-    /// honest derived_at.
+    /// by default). Flash-1214 requires the same capture and apply site;
+    /// specify either flag or set both to the same value.
     #[arg(long, value_enum)]
     pub capture_site: Option<CalibrateSiteArg>,
 }

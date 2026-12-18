@@ -17,7 +17,7 @@ mod joint;
 mod joint_tests;
 mod linear;
 mod served;
-mod steering;
+pub(crate) mod steering;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -63,6 +63,7 @@ const DECODE_PREFIX_LAYERS: usize = 3;
 /// can reuse exact buckets from the settled text encoder.
 #[derive(Default)]
 pub(crate) struct PromptScratch<'a> {
+    calibration: Option<steering::Hook<'a>>,
     pub(crate) scheduled_rows: usize,
     pub(crate) next: &'a [u32],
     primed: bool,
@@ -429,6 +430,7 @@ impl Flash1017 {
                 && images.is_empty()
                 && (draft.is_none() || self.ctx.device().name() == "Apple M5 Ultra")
                 && self.glp.is_none()
+                && scratch.calibration.is_none()
                 && matches!(self.shape, DeepSeek41Shape::Main);
             if grow || replay {
                 scratch.pool.carry_over()?;
@@ -515,6 +517,7 @@ impl Flash1017 {
         let overlap_first = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && self.glp.is_none()
+            && scratch.calibration.is_none()
             && text_mask.is_none()
             && super::submission::retained_reference_pipeline_enabled()
             && matches!(
@@ -656,7 +659,10 @@ impl Flash1017 {
                 &mut first,
                 width,
                 self.flash,
-                self.glp.as_ref(),
+                self.glp
+                    .as_ref()
+                    .map(steering::Hook::Apply)
+                    .or(scratch.calibration),
                 taps,
                 text_mask,
                 step,
@@ -855,7 +861,7 @@ impl<'a> Encode<'a, '_> {
         first: &mut Option<mlx_native::CommandEncoder>,
         width: usize,
         flash: bool,
-        glp: Option<&BoundGlp>,
+        glp: Option<steering::Hook<'_>>,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
         step: Step,
@@ -1121,7 +1127,7 @@ impl<'a> Encode<'a, '_> {
         selected: &[half::bf16],
         width: usize,
         flash: bool,
-        glp: Option<&BoundGlp>,
+        glp: Option<steering::Hook<'_>>,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
         fuse: bool,

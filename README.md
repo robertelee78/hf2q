@@ -1154,7 +1154,8 @@ measurements must still hold the actual grammar, model, prompts, sampling
 settings, and budget fixed while varying steering.
 
 **Calibration.** `hf2q calibrate <model.gguf>` works for the families with
-calibrate capture adapters — qwen35, qwen35moe, and deepseek4. Since the
+calibrate capture adapters — qwen35, qwen35moe, deepseek4 and experimental
+deepseek41 (same-site procedure below). Since the
 gemma4 GLP reopen (#299), gemma4 *serves* `--glp` (post-layer residual) but
 has no calibrate capture adapter, so it is refused at calibrate only, not at
 serve time. It exports a normalized
@@ -1173,6 +1174,23 @@ behavioral validation. The tested dose ladders showed no refusal reduction
 under their recorded conditions; the site options are plumbing, not
 effectiveness claims, and the same-site measurement ladder
 (ADR-054's deferred follow-up 4) owns that question.
+
+For DeepSeek V4.1 Flash-1214, use an owned lossless split document, a new
+output path, and the served graph. Both sites must match. Use `writer` for
+one 5,120-component projection, or `residual` for four independently
+normalized streams. The exported layer is zero-based (1 through 39).
+
+```bash
+HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
+HF2Q_DEEPSEEK41_SPECULATION=off HF2Q_DEEPSEEK41_VISION=off \
+  hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
+  --hook-point writer --capture-site writer
+```
+
+This route uses the final native chat prompt row, not the older family's
+forced-prefix arms or refusal register. The report binds the selected pairs,
+site, normalizations and logit checks. A passing canary shows participation,
+not a quality improvement. No vector is enabled automatically.
 
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.

@@ -108,14 +108,48 @@ impl Deepseek41LoadedModel {
         )?;
 
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
-        let mut prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?;
+        let prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?;
         let glp = opts.glp_path.as_deref()
             .map(|path| crate::inference::glp::flash1017::read(path, &prepared.bundle, opts.glp_alpha, &gguf))
             .transpose()
             .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
+        Self::load_prepared(
+            &opts.model_path,
+            gguf,
+            prepared,
+            glp,
+            slots,
+            admission.map(|load| (load, opts)),
+            started,
+        )
+    }
+
+    pub(crate) fn for_calibration(
+        path: &Path,
+        gguf: GgufFile,
+    ) -> Result<(Self, crate::inference::glp::flash1017::VerifiedTarget)> {
+        let started = Instant::now();
+        let prepared = preflight(&gguf, path, 4096, None)?;
+        ensure!(prepared.execution == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
+            "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
+        let target =
+            crate::inference::glp::flash1017::VerifiedTarget::new(&prepared.bundle, &gguf)?;
+        let model = Self::load_prepared(path, gguf, prepared, None, 1, None, started)?;
+        Ok((model, target))
+    }
+
+    fn load_prepared(
+        path: &Path,
+        gguf: GgufFile,
+        mut prepared: artifact::Prepared,
+        glp: Option<crate::inference::glp::envelope::Envelope>,
+        slots: u32,
+        admission: Option<(ServingAdmission<'_>, &LoadOptions)>,
+        started: Instant,
+    ) -> Result<Self> {
         let context = prepared.context;
         let mut plan = match &admission {
-            Some(load) => load.plan(&gguf, context, opts)?,
+            Some((load, opts)) => load.plan(&gguf, context, opts)?,
             None => load_resource_admission::plan(
                 &gguf,
                 context,
@@ -133,7 +167,10 @@ impl Deepseek41LoadedModel {
             kv.resident_bytes_per_slot == prepared.cache_bytes,
             "DeepSeek-V4.1 admission and target cache layouts disagree"
         );
-        if let Some(limit) = admission.as_ref().and_then(|a| a.config.kv_cache_budget_bytes) {
+        if let Some(limit) = admission
+            .as_ref()
+            .and_then(|(a, _)| a.config.kv_cache_budget_bytes)
+        {
             ensure!(
                 limit == 0 || limit >= plan.planned_kv_bytes,
                 "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold all {slots} slots ({} bytes at context {context})",
@@ -146,7 +183,7 @@ impl Deepseek41LoadedModel {
             .metadata_string("general.name")
             .filter(|name| name.to_ascii_lowercase().contains("deepseek"))
             .map(|name| gguf_storage::model_name(name).to_owned())
-            .or_else(|| gguf_storage::path_model_id(&opts.model_path))
+            .or_else(|| gguf_storage::path_model_id(path))
             .context("missing DeepSeek-V4.1 model identity")?;
         let provenance = provenance::detect(&gguf);
         let on_disk_bytes = gguf_storage::file_bytes(&gguf)?;
@@ -155,7 +192,7 @@ impl Deepseek41LoadedModel {
         let device = ctx.device().clone();
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
-        if let Some(load) = admission {
+        if let Some((load, _)) = admission {
             load.reserve(&plan, &device)?;
         } else {
             plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
