@@ -1064,6 +1064,32 @@ Acceptance:
 - Long-context retrieval tests at 512K and 1M pass.
 - Cold 1M time to first semantic token, cached-suffix time to first token and decode rate meet the B6 bounds.
 
+Four-slot capacity policy: `hf2q info` and the loader use the same measured
+reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
+execution, 2,048 aggregate prefill rows, context 524,288–1,048,576,
+speculation off, no GLP or graft. Vision is off or uses the audited C9a
+projector. The larger measurement covers intermediate contexts as a
+policy, not an assertion that they were independently benchmarked.
+A different device, graph, modifier or artifact cannot borrow these results.
+Actual Metal and host capacity, other commitments, the KV limit and the
+experimental acknowledgement remain independent requirements.
+
+[512K measurement](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7821642104)
+and [1M measurement](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7822757348):
+four distinct cold text requests, projector resident, then four reordered
+continuations. Instrumented native 0.29.24, #1217 allocation graph, binary
+`24706022a2212cd7f182539c646d8df5e443113cee27025ebe9864ec41073ab0`.
+All 16 answers and replays matched. Tracked Metal load excess above
+weights, expanded norms, KV and prior allocations was 20,777,745,728 B.
+Fresh transaction roots peaked at 3,190,947,840 B with at most
+2,703,032,320 B carried in. Retain the measured runs' conservative allowances:
+24 GiB load, 24 GiB each for current and overlapping previous transaction,
+plus a KV-sized margin (not a second allocation of the real KV). Charge
+recovery cuts and active projector scratch separately. This is a reservation,
+not a measurement of all histories, CPU memory, vision at depth or B6 speed.
+The 0.29.27 no-bank kernels reuse existing buffers; these are not new .27
+measurements. Requalify changes to allocation geometry before reuse.
+
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.
