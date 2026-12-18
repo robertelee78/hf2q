@@ -340,7 +340,11 @@ impl Flash1017 {
                     states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
                 }
             }
-            let selected = prefetch.wait()?;
+            let (mut selected, mut pending) = if project && !decode && graph.verify_lead(&lanes) {
+                (&[][..], Some(prefetch))
+            } else {
+                (prefetch.wait()?, None)
+            };
             if packed {
                 return graph.packed_decode(
                     &mut lanes,
@@ -428,7 +432,11 @@ impl Flash1017 {
                             lane.append.storage(),
                             &mut lane.pass,
                             state.take().expect("embedded lane"),
-                            &selected[lane.selected.clone()],
+                            if pending.is_some() {
+                                &[]
+                            } else {
+                                &selected[lane.selected.clone()]
+                            },
                             width,
                             self.flash,
                             self.glp.as_ref(),
@@ -443,7 +451,11 @@ impl Flash1017 {
                         )?,
                     );
                 }
-                if decode && layer + 1 == DECODE_PREFIX_LAYERS {
+                if let Some(read) = pending.take() {
+                    // The terminal drain owns this prefix even on read failure.
+                    prefix = graph.submit_layer_prefix()?;
+                    selected = read.wait()?;
+                } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
                     prefix = graph.submit_layer_prefix()?;
                 }
             }
