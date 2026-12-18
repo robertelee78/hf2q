@@ -216,15 +216,41 @@ class OwnedTree:
             os.close(writer)
         return self.child
 
-    def observe(self):
-        for _ in range(MAX_COHERENT_OWNER_ATTEMPTS):
+    def observe(self, *, sample_deadline_ns=None):
+        start = len(self.metadata_transitions)
+        for attempt in range(MAX_COHERENT_OWNER_ATTEMPTS + 1):
+            confirm = attempt == MAX_COHERENT_OWNER_ATTEMPTS
+            if confirm:
+                # Concurrent tool launches can each invalidate one full census.
+                # Only a sampler may confirm a burst of distinct one-time execs.
+                if (sample_deadline_ns is None or time.monotonic_ns() >= sample_deadline_ns
+                        or not self._distinct_execs(start)):
+                    break
             try:
-                return self._observe_once()
+                result = self._observe_once()
             except RefreshRequired as error:
                 self.metadata_transitions.append({
                     'reason': str(error), 'before': error.before, 'after': error.after,
                     'observed_ns': time.monotonic_ns()})
+                continue
+            if confirm:
+                require(time.monotonic_ns() < sample_deadline_ns,
+                        'owned process confirmation exceeded sample deadline')
+                self.metadata_transitions[-1]['confirmed_by_fresh_census'] = True
+            return result
         raise OwnershipError('owned process metadata did not stabilize during collection')
+
+    def _distinct_execs(self, start):
+        seen = set()
+        for transition in self.metadata_transitions[start:]:
+            before, after = transition['before'], transition['after']
+            if (after is None or before['lifetime_id'] in seen
+                    or before['pid_version'] == after['pid_version']
+                    or any(before[key] != after[key] for key in
+                           ('pid', 'lifetime_id', 'ppid', 'pgid', 'parent_lifetime_id'))):
+                return False
+            seen.add(before['lifetime_id'])
+        return len(seen) == MAX_COHERENT_OWNER_ATTEMPTS
 
     def _observe_once(self):
         rows = self.native.collect(self.known)
