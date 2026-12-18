@@ -1105,6 +1105,23 @@ not a measurement of all histories, CPU memory, vision at depth or B6 speed.
 The 0.29.27 no-bank kernels reuse existing buffers; these are not new .27
 measurements. Requalify changes to allocation geometry before reuse.
 
+For explicit DSpark, the same policy applies **only** at
+[524,288](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7842821810)
+and [1,048,576](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7844676904)
+with the C9a projector on, audited C9a drafter, retained references and
+residency sets. No interpolation. Both endpoints matched all eight plain
+retrieval answers, restored prefixes and committed IDs under instrumented
+0.29.27. The 1M run also restored 1,048,561 tokens per slot for four
+streamed follow-ups. Peak load excess was 20,772,500,928 B, with up to
+2,702,147,584 B carried in. The [supplemental short requests at 1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7845495731)
+included vision, asymmetric prefill and concurrent six-row copies; fresh
+charges reached 4,372,430,848 B. One original copy request returned a
+distractor in both modes, not a correct answer. The separate explicit
+copy case passed in all slots. Draft weights, windows, verification,
+proposal pools and recovery remain additional charges. Total required
+bytes: 424,152,399,237 and 437,574,172,037 respectively. This does not
+select a default or establish B6 speed.
+
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.

@@ -96,15 +96,12 @@ impl Prepared {
         plan: &mut super::ResourcePlan,
         glp: bool,
     ) -> Result<()> {
-        if self.execution == Execution::Served
-            && self.draft.is_none()
-            && self.graft.is_none()
-            && !glp
-        {
+        if self.execution == Execution::Served && self.graft.is_none() && !glp {
             super::g6::plan(
                 plan,
                 &self.bundle.manifest().text.identity_sha256,
                 self.vision.as_ref().map(Projector::digest),
+                self.draft.as_ref().map(|draft| draft.digest.as_str()),
             )?;
         }
         if let Some(vision) = &self.vision {

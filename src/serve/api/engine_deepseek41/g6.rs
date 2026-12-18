@@ -12,6 +12,9 @@ const RAM: u64 = 512 << 30;
 const PROJECTOR: &str = "cd0e6132162d4a06c3b843d729b0f924c8aa8137b44775a062f48c5ae7b31e6d";
 const HALF: &str = "e2aff065091df99b5b99c824d1b4dcac3526f1c8fe577f72a2fe9ce3201b525a";
 const FULL: &str = "191e63dc02898eaa35cc3c235fca60411bf7ef23b43e8c58a880d568371291ca";
+const DSPARK: &str = "ae6dbbff6df18ceebb67d8cdabc64fe47fc3774ea66e5a6327f2cd884cdbe019";
+const DRAFT_HALF: &str = "58c8dec200e15c9a35f45fd5d9cc12cb45fa9057917b6ab333741f789432b047";
+const DRAFT_FULL: &str = "6acd26fb9c775e39d1eaeddbd19087473a0c77bdd4b844429f56c321ade1bcdf";
 
 // Never probe Metal from info, or infer the GPU from memory size alone.
 fn host_matches() -> bool {
@@ -29,7 +32,12 @@ fn host_matches() -> bool {
     false
 }
 
-fn reference(e: ScratchEnvelope, text: &str, projector: Option<&str>) -> Option<&'static str> {
+fn reference(
+    e: ScratchEnvelope,
+    text: &str,
+    projector: Option<&str>,
+    draft: Option<&str>,
+) -> Option<&'static str> {
     if e.slots != 4
         || e.prefill_rows != 2048
         || text != AUDITED_TEXT
@@ -37,24 +45,36 @@ fn reference(e: ScratchEnvelope, text: &str, projector: Option<&str>) -> Option<
     {
         return None;
     }
-    match e.context_tokens {
-        524_288 => Some(HALF),
-        524_289..=1_048_576 => Some(FULL),
+    match (draft, projector, e.context_tokens) {
+        (None, _, 524_288) => Some(HALF),
+        (None, _, 524_289..=1_048_576) => Some(FULL),
+        (Some(DSPARK), Some(PROJECTOR), 524_288) => Some(DRAFT_HALF),
+        (Some(DSPARK), Some(PROJECTOR), 1_048_576) => Some(DRAFT_FULL),
         _ => None,
     }
 }
 
-pub(super) fn plan(plan: &mut ResourcePlan, text: &str, projector: Option<&str>) -> Result<()> {
-    let Some(reference) = reference(plan.envelope, text, projector) else {
+pub(super) fn plan(
+    plan: &mut ResourcePlan,
+    text: &str,
+    projector: Option<&str>,
+    draft: Option<&str>,
+) -> Result<()> {
+    let Some(reference) = reference(plan.envelope, text, projector, draft) else {
         return Ok(());
     };
+    let dspark = draft.is_some();
+    if dspark
+        && (std::env::var_os("MLX_UNRETAINED_REFS").is_some()
+            || std::env::var_os("MLX_NO_RESIDENCY_SET").is_some())
+    {
+        return Ok(());
+    }
     if !host_matches() {
         return Ok(());
     }
-    // The tracked load excess was 20,777,745,728 bytes. Fresh transaction
-    // roots peaked at 3,190,947,840 bytes, with up to 2,703,032,320 carried
-    // in. Preserve the instrumented run's full allowances, not just the peak
-    // of one equal-depth trace. The extra KV-sized margin is not a KV copy.
+    // Preserve the full allowances, not just the measured peaks (ADR-066 G6).
+    // The KV margin is not a KV copy. Charge the draft separately afterwards.
     let load = 24_u64 << 30;
     let transaction = 24_u64 << 30;
     plan.prefill_scratch_bytes = Some(add(
@@ -62,7 +82,7 @@ pub(super) fn plan(plan: &mut ResourcePlan, text: &str, projector: Option<&str>)
         plan.planned_kv_bytes,
         "G6 scratch and state margin",
     )?);
-    plan.scratch_basis = ScratchBasis::Flash1214FourSlot { reference };
+    plan.scratch_basis = ScratchBasis::Flash1214FourSlot { reference, dspark };
     Ok(())
 }
 
@@ -80,9 +100,11 @@ mod tests {
 
     #[test]
     fn g6_actual_device_must_match_static_host() {
-        let covered = ScratchBasis::Flash1214FourSlot { reference: FULL };
-        assert!(validate_device(covered, "Apple M5 Max").is_err());
-        validate_device(covered, CHIP).unwrap();
+        for (reference, dspark) in [(FULL, false), (DRAFT_FULL, true)] {
+            let covered = ScratchBasis::Flash1214FourSlot { reference, dspark };
+            assert!(validate_device(covered, "Apple M5 Max").is_err());
+            validate_device(covered, CHIP).unwrap();
+        }
         validate_device(
             ScratchBasis::ProvisionalV41SyntheticCachePlan,
             "Apple M5 Max",
@@ -97,6 +119,7 @@ mod tests {
             context_tokens: 524_288,
             prefill_rows: 2048,
         };
+        let reference = |e, text, projector| reference(e, text, projector, None);
         assert_eq!(reference(e, AUDITED_TEXT, Some(PROJECTOR)), Some(HALF));
         for limit in [524_289, 1_048_576] {
             e.context_tokens = limit;
