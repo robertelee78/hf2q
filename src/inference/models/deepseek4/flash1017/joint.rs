@@ -69,13 +69,14 @@ impl Flash1017 {
         available: usize,
         remaining: usize,
     ) -> Option<usize> {
+        // Whole Encode groups leave both the decoder and draft stale.
+        // Replay retains its fixed width and rebuilds both windows.
         let rows = ced::encode_group(available, remaining)?;
         (self.max_rows == 2048
             && self.slot_count() == MAX_SLOTS
             && self.served.is_some()
             && self.flash
             && self.glp.is_none()
-            && !self.identity.has_draft()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && self.ctx.device().name() == "Apple M5 Ultra")
             .then_some(rows)
