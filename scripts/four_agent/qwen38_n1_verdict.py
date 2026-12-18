@@ -364,20 +364,24 @@ class Workflow:
                 self.pending = [("write_file", None), ("run_tests", {"target": expected[1]["target"]})]
 
 
-def qualify(turns, tools, cleanup, source_hash, final_hash, repair_turns=0):
+def streamed(family, turn):
+    # Flash tools can arrive atomically with thinking off. The final prose
+    # must be streamed too, so Q2 can measure co-progress and semantic gaps.
+    return turn % 2 == 1 or (family == "deepseek41" and turn == 6)
+
+
+def qualify(turns, tools, cleanup, source_hash, final_hash, repair_turns=0, *, family="qwen"):
     if validate_repair_turns(repair_turns) == 0:
         require(len(turns) == 7 and [t["turn"] for t in turns] == list(range(7)), "seven turns")
-        require([t["stream"] for t in turns] == [False, True, False, True, False, True, False],
-                "transport matrix")
         require(len(tools) == 6 and [t["name"] for t in tools] == [e[0] for e in EXPECTED], "six tools")
     else:
         require(len(tools) <= max_tools(repair_turns) and len(turns) == len(tools) + 1
                 and [t["turn"] for t in turns] == list(range(len(turns))), "workflow turns")
-        require([t["stream"] for t in turns] == [i % 2 == 1 for i in range(len(turns))], "transport matrix")
         workflow = Workflow(repair_turns)
         for tool in tools:
             workflow.advance(tool["name"], tool.get("passed") if tool["name"] == "run_tests" else None)
         workflow.advance(None)
+    require(all(t.get("stream") is streamed(family, i) for i, t in enumerate(turns)), "transport matrix")
     require(all(t.get("cleanup") is True for t in tools) and cleanup is True, "cleanup unknown")
     require(source_hash == final_hash and tools[-1].get("passed") is True, "final tests/source")
     require(tools[-1].get("source_sha256") == final_hash, "stale test artifact")

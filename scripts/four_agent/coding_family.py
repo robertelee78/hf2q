@@ -137,12 +137,6 @@ def validate_binding(packet, family, slots):
             'DeepSeek actual selected controls/cache provenance unknown')
 
 
-def streamed(family, turn):
-    # Flash tools can arrive atomically with thinking off. The final prose
-    # must be streamed too, so Q2 can measure co-progress and semantic gaps.
-    return turn % 2 == 1 or (family == 'deepseek41' and turn == 6)
-
-
 def request_controls(request, family):
     require(family in FAMILIES, 'unsupported diagnostic family')
     if family == 'deepseek4':

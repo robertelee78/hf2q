@@ -33,7 +33,7 @@ import coding_long_context
 
 from f2_semantic import semantic_timing_v3
 from q2_certify import checked_cleanup, replay_response, request_wire, require_clock
-from qwen38_n1_verdict import RAW_LIMIT, Workflow, loads, max_tools, require
+from qwen38_n1_verdict import RAW_LIMIT, Workflow, loads, max_tools, require, streamed
 import qwen_n4_live_smoke as coordinator
 
 SUCCESS = "FourAgentProtocolCompleteAwaitingIndependentReview"
@@ -232,7 +232,7 @@ def audit_agent(directory, name, result, family, engine, response_ids, cache_con
                                 "response")
         request = loads(request_raw)
         require(receipt.get("turn") == turn and receipt.get("stream") is request.get("stream")
-                is coordinator.family_contract.streamed(family, turn),
+                is streamed(family, turn),
                 "turn/transport receipt")
         request_wire(request, request_raw, family, engine, result.get("request_setup"))
         model = request["model"] if model is None else model

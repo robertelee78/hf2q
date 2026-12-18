@@ -232,6 +232,21 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(Invalid):
             qualify(turns, tools, True, "hash", "hash")
 
+    def test_streamed_summary_only_for_flash1214(self):
+        for family in ("deepseek41", "deepseek4", "gemma4", "qwen"):
+            turns, tools = transcript()
+            turns[-1]["stream"] = family == "deepseek41"
+            with self.subTest(family=family):
+                self.assertEqual(qualify(turns, tools, True, "hash", "hash", family=family),
+                                 "ProtocolCompleteAwaitingIndependentPatchReview")
+                for turn in turns:
+                    flag = turn["stream"]
+                    for invalid in (not flag, int(flag), None):
+                        turn["stream"] = invalid
+                        with self.assertRaisesRegex(Invalid, "transport matrix"):
+                            qualify(turns, tools, True, "hash", "hash", family=family)
+                    turn["stream"] = flag
+
     def test_protocol_success_still_requires_independent_patch_review(self):
         turns, tools = transcript()
         self.assertEqual(qualify(turns, tools, True, "hash", "hash"),
