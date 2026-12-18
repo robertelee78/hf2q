@@ -257,7 +257,9 @@ pub(in super::super::super) fn run(
         if n > 0 && until.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
-        if n == 2 {
+        // Overlap the first visit with encoding the rest. Keep a two-visit
+        // window intact rather than paying for two single-visit submissions.
+        if n == 1 && count > 2 {
             let tail = d.command_encoder()?;
             e.commit();
             prefix.0 = Some(std::mem::replace(&mut e, tail));

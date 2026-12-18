@@ -457,7 +457,7 @@ fn joined_deadlines_and_faults() -> Result<()> {
     t.trim(1024)?;
     assert_eq!(original, fingerprint(&t)?);
     let plan = VisitPlan::reference().0;
-    for budget in [4, 5, 11, 12, 23, 24, 29, 47, 96] {
+    for budget in [4, 5, 6, 7, 11, 12, 23, 24, 29, 47, 96] {
         t.begin_row(7, true)?;
         let expired = t.resume_row(budget, Instant::now())?;
         assert!(expired.result.is_pending() && expired.stages == 0);
