@@ -210,6 +210,22 @@ impl AccumulatorRegistry {
             .expect("entry was just registered or shape-checked"))
     }
 
+    /// Move completed banks into the writer without allocating zeroed
+    /// replacements for each multi-megabyte operand.
+    pub(crate) fn insert_completed(&mut self, bank: Accumulator) -> Result<(), ImatrixError> {
+        if bank.counts.len() != bank.n_mat
+            || bank.n_mat.checked_mul(bank.n_per_row) != Some(bank.values.len())
+            || self.inner.contains_key(&bank.name)
+        {
+            return Err(ImatrixError::CorpusRead {
+                path: bank.name,
+                detail: "duplicate or malformed imatrix bank".into(),
+            });
+        }
+        self.inner.insert(bank.name.clone(), bank);
+        Ok(())
+    }
+
     /// Lookup an accumulator by name. Returns `None` if not registered.
     pub fn get(&self, name: &str) -> Option<&Accumulator> {
         self.inner.get(name)

@@ -410,6 +410,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
             capture_site: args.capture_site.map(|site| site.as_capture_site()),
         })
         .map_err(AppError::Conversion),
+        Command::Imatrix { model, out } => {
+            calibrate::imatrix::collect(&model, &out).map_err(AppError::Conversion)
+        }
         Command::Serve(args) => {
             if args.target.as_deref().is_some_and(|target| {
                 matches!(

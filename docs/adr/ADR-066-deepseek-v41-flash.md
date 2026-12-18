@@ -1589,7 +1589,26 @@ Requirement: hf2q MUST add a DeepSeek V4.1 imatrix collector over the hf2q forwa
 
 Acceptance:
 
-- Collected from `deepseek41-mxfp4` after Q2a qualified it; per-expert statistics; receipt with corpus identity.
+- Collected from `deepseek41-mxfp4-lossless` after Q2a qualified it; per-expert statistics; receipt with corpus identity. Q2a qualifies C9a, not the reduced C9d profile.
+
+Run `hf2q imatrix <1214-lossless.hf2q.json> --out <new.imatrix.gguf>`
+with `HF2Q_UNSAFE_EXPERIMENTS=1`, `HF2Q_DEEPSEEK41_EXECUTION=served`,
+`HF2Q_DEEPSEEK41_SPECULATION=off` and `HF2Q_DEEPSEEK41_VISION=off`.
+The collector uses the audited 1214 text shards and the pinned, baked `cdv3`
+corpus, without chat framing or added BOS. Each cold window contains
+128–256 corpus tokens plus one uncounted recovery EOS. Rebalance a short
+tail to use the same compact BF16 operands throughout. The GGUF records raw
+sums of squares and counts for every main routed gate, up and down bank.
+Down statistics use the already route-weighted input. The sibling
+`.report.json` binds the corpus, token stream, windows, unobserved experts
+and output digest. Keep zero-count experts at zero; collection alone does
+not authorize a new IQ conversion or serving profile.
+
+The [1214 collection receipt](../research/ADR-066-c7b-1214-results.json)
+records 63,790 corpus tokens in 250 windows. Each bank has 382,740 routed
+observations. Of 15,360 layer/expert pairs, 70 received none. Use the
+receipt's `audit_command` to check the raw GGUF independently, including
+those zero counts, and compare its SHA-256 with `report.imatrix_sha256`.
 
 Repository ownership: hf2q.
 

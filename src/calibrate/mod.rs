@@ -27,6 +27,7 @@
 mod deepseek4;
 mod deepseek41;
 mod family;
+pub(crate) mod imatrix;
 mod qwen35;
 mod register;
 

@@ -83,7 +83,7 @@ impl Encode<'_, '_> {
         self.session.barrier();
         routes.weights = routes.weights.with_shape(vec![total * k])?;
         let banks = self.expert_banks(&prefix)?;
-        let products = self.routed_products(&input, &routes, banks)?;
+        let products = self.routed_products(&input, &routes, banks, None)?;
         self.session.barrier();
         for (i, shared) in shared.iter().enumerate() {
             let routed = lane(&products, i, rows * k, hidden)?.with_shape(vec![rows, k, hidden])?;

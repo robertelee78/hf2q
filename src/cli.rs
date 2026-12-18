@@ -161,6 +161,15 @@ pub enum Command {
     /// improved behavior.
     Calibrate(CalibrateArgs),
 
+    /// Collect Flash-1214 routed-expert importance from the baked cdv3 corpus.
+    Imatrix {
+        /// deepseek41-mxfp4-lossless split descriptor.
+        model: PathBuf,
+        /// New imatrix GGUF path. A sibling .report.json records the run.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
     /// Serve a GGUF model via OpenAI-compatible HTTP API
     Serve(ServeArgs),
 
