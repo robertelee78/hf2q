@@ -14,6 +14,7 @@ thread_local! {
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DISABLE_PACKED_PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static PACKED_LEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SPLIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -247,7 +248,16 @@ impl Flash1017 {
             && order
                 .iter()
                 .flatten()
-                .all(|(_, _, images, intent)| images.is_empty() && matches!(intent, Intent::All));
+                .all(|(_, _, images, _)| images.is_empty());
+        // With one row each, a served prompt must be Last (or fail the
+        // stale-window check). It shares the target pass, not the draw.
+        #[cfg(test)]
+        let group = group
+            && (!DISABLE_PACKED_PROMPT.get()
+                || order
+                    .iter()
+                    .flatten()
+                    .all(|(_, _, _, intent)| matches!(intent, Intent::All)));
         let mut bank = group
             .then(|| draft::PackedTaps::new(device, cfg, count))
             .transpose()?;

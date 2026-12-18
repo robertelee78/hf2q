@@ -51,10 +51,16 @@ impl PackedTaps {
     ) -> Result<()> {
         seed.check(draft, slot, target)?;
         ensure!(
-            matches!(draft.shape, DeepSeek41Shape::Dspark) && seed.capture.is_none(),
+            matches!(draft.shape, DeepSeek41Shape::Dspark),
             "unexpected packed verification"
         );
-        let invalid = target.device.alloc_buffer(4, DType::U32, vec![1])?;
+        // A rejected row's fault stays private. A bad prompt projection
+        // must fail the entire target command before any append commits.
+        let private = match &seed.capture {
+            Capture::Tentative => Some(target.device.alloc_buffer(4, DType::U32, vec![1])?),
+            Capture::PackedPrompt(_) => None,
+            Capture::Prompt(..) => anyhow::bail!("unpacked prompt in packed DSpark projection"),
+        };
         let mut graph = Encode {
             session: target.session,
             registry: target.registry,
@@ -66,7 +72,7 @@ impl PackedTaps {
             shape: draft.shape,
             start: target.start,
             rows: 1,
-            invalid: &invalid,
+            invalid: private.as_ref().unwrap_or(target.invalid),
             rotary: target.rotary,
         };
         // Served QMV and norm have no phase or activation-fault outputs.
@@ -86,18 +92,31 @@ impl PackedTaps {
         let mut finish =
             |layer: usize| graph.rotate_window(layer, &row(&kv[layer], i)?, &target.rotary.base);
         let windows = [finish(0)?, finish(1)?, finish(2)?];
-        seed.taps.projected = Some(Projected {
-            weights: draft.weights.clone(),
-            invalid,
-            windows,
-        });
+        if let Some(invalid) = private {
+            seed.taps.projected = Some(Projected {
+                weights: draft.weights.clone(),
+                invalid,
+                windows,
+            });
+        } else if let Capture::PackedPrompt(rings) = &seed.capture {
+            for (window, ring) in windows.iter().zip(rings) {
+                graph.write_window(window, ring)?;
+            }
+        }
         Ok(())
     }
 }
 
+enum Capture {
+    Tentative,
+    // Singletons share the target's prepared rotary phases.
+    PackedPrompt([MlxBuffer; STAGES]),
+    Prompt([MlxBuffer; STAGES], Rotary),
+}
+
 pub(in super::super) struct Seed {
     taps: MainTaps,
-    capture: Option<([MlxBuffer; STAGES], Rotary)>,
+    capture: Capture,
 }
 
 impl Seed {
@@ -127,16 +146,18 @@ impl Seed {
             "DSpark context exhausted"
         );
         let capture = if tentative {
-            None
+            Capture::Tentative
+        } else if packed.is_some() {
+            Capture::PackedPrompt(cache.draft_views()?)
         } else {
             let keep = count.min(WINDOW);
             let rotary = Rotary::for_forward(device, &draft.slot, end - keep, keep, served)?;
-            Some((cache.draft_views()?, rotary))
+            Capture::Prompt(cache.draft_views()?, rotary)
         };
         Ok(Self {
             taps: if let Some((batch, i)) = packed {
                 ensure!(
-                    tentative && count == 1 && step == Step::All,
+                    count == 1 && step == if tentative { Step::All } else { Step::Last },
                     "invalid packed DSpark seed"
                 );
                 MainTaps {
@@ -183,11 +204,17 @@ impl Seed {
     ) -> Result<()> {
         let end = target.start + target.rows;
         self.check(draft, slot, target)?;
-        let Some((rings, rotary)) = &self.capture else {
-            if project {
-                self.taps.projected = draft.project_verified(target, &self.taps)?;
+        let (rings, rotary) = match &self.capture {
+            Capture::Tentative => {
+                if project {
+                    self.taps.projected = draft.project_verified(target, &self.taps)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            Capture::Prompt(rings, rotary) => (rings, rotary),
+            Capture::PackedPrompt(_) => {
+                anyhow::bail!("packed DSpark prompt outside packed projection")
+            }
         };
         // As in serial capture, keep the exact final window. Project each
         // lane separately: the FC reduction depends on its input row count.
