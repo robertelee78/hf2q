@@ -180,6 +180,10 @@ same-input and full-forward tests and the served limits for matched runtime
 comparisons. Reference observations are not candidate results. The freeze
 does not require a separate timing campaign: paired reference runs supply
 the noise estimate, never a discount on the throughput target.
+For new served comparisons, use the [1214 reference bindings and context
+fixture](../research/adr066-reference-lock.md#reproducing-the-1214-comparison)
+instead of the historical primary identities and observations in the freeze.
+No numerical limit changes.
 
 ### Measurement and acceptance rules
 

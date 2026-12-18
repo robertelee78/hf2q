@@ -30,6 +30,71 @@ Bounded reads of the 192-byte standalone table headers and split-set directories
 
 The primary peer is [mlx-serve v26.12.4](https://github.com/ddalcu/mlx-serve/tree/83e69b6f65749c5e677364985e0c1334648226ad), binary SHA-256 `87e239c015ae950b10e302e6c868f7c437cfcd4c8dde87ad154fbcbd09b9c5f3`. The tag identifies comparison source, not a build attestation. Reproduce with `python3 scripts/verify_adr066_reference_lock.py --hub --sources --geometry --goldens`; verify each local pack separately with `--pack official` or `--pack lossless`, `--local PATH --allow-large-payload` in a reserved window. Metadata is not a payload, runtime or performance receipt.
 
+## Reproducing the 1214 comparison
+
+Use the 1214 identities above for **both** sides of a new comparison. The
+candidate is hf2q's unpruned `deepseek41-mxfp4-lossless` conversion of the
+official 1214 revision, with its own paired vision and DSpark. The reference
+is the 1214 Lossless pack on the official v26.12.4 executable. The [B6
+freeze](adr066-thresholds.json) still supplies the numerical limits, workload
+and noise rules. Its 1017 primary identities, input and plan hashes and old
+observations are historical, not 1214 runtime evidence. For 1214, the
+reference settings are unchanged except for `version` (`26.12.4`); the
+collector must verify the complete live `/props` against the plan.
+
+The [context fixture](../../scripts/fixtures/adr066-reference-context.txt)
+is the exact B6 corpus, including the final newline. From the repo root,
+choose a new private output directory and prepare the plan without a model
+load:
+
+```sh
+RUN=$(mktemp -d)
+capture=scripts/capture_adr066_reference_baseline.py
+python3 "$capture" sources --output "$RUN/source"
+python3 "$capture" plan --corpus scripts/fixtures/adr066-reference-context.txt \
+  --output "$RUN/plan.json" --output-tokens 256 --suffix-tokens 512 \
+  --repeats 5 --warmups 1 --port 18091 --ready-timeout 600 \
+  --request-timeout 72060 --stall-timeout 72000 --wire-bytes 134217728
+shasum -a 256 "$RUN/plan.json" docs/research/adr066-reference-inventory.json
+```
+
+Expected SHA-256:
+
+- Plan `3a504226bcd903c7c0a1c97a460d6ed1b59b5ef7d7ba5869480de7c193651eb4`
+- Inventory `cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b`
+
+Stop on a mismatch. The plan covers 8K, 128K and near-1M, one and four
+clients, automatic, DSpark and speculation off. Safety deadlines are not
+performance thresholds. In a reserved Q1 window the integration owner can
+inspect a single reference-only cell as follows. Set `REFERENCE_BINARY`
+and `MODEL_DIR` to the installed peer executable and its 1214 pack. Generate
+the two local receipts once for unchanged files; retain them with the
+observations. Never load the candidate at the same time.
+
+```sh
+python3 scripts/verify_adr066_release_binary.py --binary "$REFERENCE_BINARY" \
+  --receipt "$RUN/release.json"
+python3 scripts/verify_adr066_reference_lock.py --pack lossless \
+  --local "$MODEL_DIR" --allow-large-payload --receipt "$RUN/payload.json"
+cell=near1M-4-automatic
+python3 "$capture" run-cell --cell "$cell" --plan "$RUN/plan.json" \
+  --binary "$REFERENCE_BINARY" --model "$MODEL_DIR" \
+  --payload-receipt "$RUN/payload.json" --release-receipt "$RUN/release.json" \
+  --host-receipt docs/research/ADR-066-q1-m5ultra-results.json \
+  --sources "$RUN/source" --output "$RUN/$cell" --reserved-host
+python3 "$capture" validate --input "$RUN/$cell"
+```
+
+Keep each cell's raw wire evidence and failures. `run-cell` collects all
+repeats in one process. It cannot establish B6 paired timing: alternate
+engines by pair (reference first on odd pairs), retain the five warmed
+reference observations and calculate their noise allowance before
+unblinding the candidate. Do not schedule a separate reference campaign.
+Context filler is not a retrieval result.
+For agentic tasks use the actual 1214 `/v1/models` ID on a separately
+reserved, already-ready owner endpoint; the cell collector stops its own
+process.
+
 ## Historical 1017 lock and measurements
 
 All material below describes the earlier checkpoint and tool versions only. Use the [historical inventory](https://github.com/robertelee78/hf2q/blob/17a777ed350d9edc45b319fb7bf1ea5ba676d606/docs/research/adr066-reference-inventory.json) with the corresponding scripts when interpreting older receipts. Do not use it to qualify 1214.
