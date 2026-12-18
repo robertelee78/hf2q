@@ -13,6 +13,8 @@ thread_local! {
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PACKED_LEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 use super::super::cache::flash1017::PendingAppend;
 use super::*;
@@ -52,6 +54,18 @@ struct Lane<'a> {
 }
 
 impl<'a> Encode<'a, '_> {
+    fn first_layer_independent(&self) -> bool {
+        matches!(self.shape, DeepSeek41Shape::Main)
+            && self.device.name() == "Apple M5 Ultra"
+            && matches!(
+                self.cfg.layer_plans.first(),
+                Some(LayerPlan::Flash1017 {
+                    engram_slot: None,
+                    ..
+                })
+            )
+    }
+
     fn select_lane(&mut self, lane: &Lane<'_>, phases: &'a [Option<Rotary>; MAX_SLOTS]) {
         self.floor = None;
         self.start = lane.start;
@@ -354,16 +368,11 @@ impl Flash1017 {
                     states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
                 }
             }
-            let (mut selected, mut pending) = if project && !decode && graph.verify_lead(&lanes) {
-                (&[][..], Some(prefetch))
-            } else {
-                (prefetch.wait()?, None)
-            };
             if packed {
                 graph.packed_decode(
                     &mut lanes,
                     &phases,
-                    &selected,
+                    prefetch,
                     width,
                     &mut states,
                     &mut prefix,
@@ -380,6 +389,11 @@ impl Flash1017 {
                 }
                 return Ok(());
             }
+            let (mut selected, mut pending) = if project && !decode && graph.verify_lead(&lanes) {
+                (&[][..], Some(prefetch))
+            } else {
+                (prefetch.wait()?, None)
+            };
             let sweep = count == MAX_SLOTS
                 && lane_budget == 512
                 && graph.served.is_some()

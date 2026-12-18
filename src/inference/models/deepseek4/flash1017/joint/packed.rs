@@ -18,12 +18,22 @@ impl<'a> Encode<'a, '_> {
         &mut self,
         lanes: &mut [Lane<'_>],
         phases: &'a [Option<Rotary>; MAX_SLOTS],
-        selected: &[half::bf16],
+        prefetch: EngramPrefetch<'_>,
         width: usize,
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
         prefix: &mut Option<mlx_native::CommandEncoder>,
         bank: Option<&draft::PackedTaps>,
     ) -> Result<()> {
+        // Encode layer zero while the reader gathers later layers. Join
+        // before any Engram consumer or submission, including during verify.
+        let lead = self.first_layer_independent();
+        #[cfg(test)]
+        let lead = lead && !DISABLE_PACKED_LEAD.get();
+        let (mut selected, mut pending) = if lead {
+            (&[][..], Some(prefetch))
+        } else {
+            (prefetch.wait()?, None)
+        };
         // Physical slot order is also the Engram gather order. Undo the
         // permutation only when publishing the logits to the caller.
         let mut tokens = [0; MAX_SLOTS];
@@ -63,6 +73,11 @@ impl<'a> Encode<'a, '_> {
                 .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
             self.hc_post_into(&state, &y, &post, &comb, &input)?;
             self.session.barrier();
+            if let Some(read) = pending.take() {
+                selected = read.wait()?;
+                #[cfg(test)]
+                PACKED_LEADS.set(PACKED_LEADS.get() + 1);
+            }
             if layer + 1 == DECODE_PREFIX_LAYERS {
                 *prefix = self.submit_layer_prefix()?;
             }
