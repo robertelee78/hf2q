@@ -115,7 +115,8 @@ impl Slot {
                 self.row.gated.as_logical_slice()?,
                 &mut self.row.raw[2],
             )?;
-            return self.writer(o, w, batch, data, false, trace, None);
+            self.writer(o, w, batch, data, false, trace, None)?;
+            return self.check_gate(trace);
         }
         let (mut e, _uploads, gates) = match inputs {
             depth::Streams::Host(xs) => {
@@ -127,7 +128,7 @@ impl Slot {
                 (cmd, None, gates)
             }
         };
-        self.encode_attention_output(o, w, &mut e, gates)?;
+        self.encode_attention_output(batch, o, w, &mut e, gates)?;
         self.writer(o, w, batch, data, false, trace, Some(e))?;
         self.check_attention_output(o, w, gates, trace)
     }
@@ -146,8 +147,13 @@ impl Slot {
         self.encode_attention(d, &mut registry, cmd, w, batch)?;
         Ok(())
     }
+    // A single shared scan pays for the dispatch only on longer prompts.
+    fn device_attention_check(&self) -> bool {
+        self.row.q.shape()[0] >= 28
+    }
     fn encode_attention_output(
         &self,
+        batch: state::Batch,
         o: &mut Ops<'_>,
         w: &Weights,
         e: &mut mlx_native::CommandEncoder,
@@ -169,14 +175,40 @@ impl Slot {
             w.get("attn_output.weight")?,
             &row.raw[2],
         )?;
-        // Prompt gates share the same row count and pass. Reuse the idle
-        // expert status until this attention fence; FFN resets it separately.
-        let device_check = gates.first().is_some_and(depth::Gate::device_check);
-        if device_check {
+        // Each check ORs into one idle expert flag. Reset once, before the
+        // submission, and never reuse the flag until the attention fence.
+        let gate_check = gates.first().is_some_and(depth::Gate::device_check);
+        let planes = self.device_attention_check();
+        if gate_check || planes {
             let status = o.scratch.status()?;
             status.as_logical_mut_slice::<u32>()?[0] = 0;
-            for gate in gates {
-                gate.encode_check(e, r, d, status)?;
+            if gate_check {
+                for gate in gates {
+                    gate.encode_check(e, r, d, status)?;
+                }
+            }
+            if planes {
+                batch.dispatch_attention_check(
+                    e,
+                    r,
+                    d,
+                    state::AttentionPlanes {
+                        q: &row.q,
+                        gate: &row.gate,
+                        rel: &row.rel,
+                        sink: &row.sink,
+                        k: &row.raw[0],
+                        v: &row.raw[1],
+                        dynamic: row.dynamic.as_ref().map(|[k, v]| (k, v)),
+                        output: &row.raw[2],
+                        gated: &row.gated,
+                        query: &row.query,
+                        key: &row.key,
+                        value: &row.value,
+                        relative: &row.relative,
+                    },
+                    status,
+                )?;
             }
         }
         Ok(())
@@ -188,13 +220,18 @@ impl Slot {
         gates: &[depth::Gate],
         trace: &mut Trace,
     ) -> Result<()> {
-        let device_check = gates.first().is_some_and(depth::Gate::device_check);
-        // No CPU reads of controller scratch until the writer has drained.
-        if !device_check || o.scratch.status()?.as_logical_slice::<u32>()?[0] != 0 {
+        // Diagnose faults in host order only after all writers have drained.
+        let gate_check = gates.first().is_some_and(depth::Gate::device_check);
+        let planes = self.device_attention_check();
+        let failed =
+            (planes || gate_check) && o.scratch.status()?.as_logical_slice::<u32>()?[0] != 0;
+        if !gate_check || failed {
             for gate in gates {
                 gate.check()?;
             }
-            ensure!(!device_check, "Inkling gate validation disagrees with host");
+        }
+        if planes && !failed && !trace.enabled() {
+            return Ok(());
         }
         // Attention, the writer, history snapshots and commit already
         // round on read. Only the diagnostic trace reads host F32 values.
@@ -212,6 +249,8 @@ impl Slot {
         if trace.enabled() {
             self.probabilities(w, trace)?;
         }
+        self.check_gate(trace)?;
+        ensure!(!failed, "Inkling attention validation disagrees with host");
         Ok(())
     }
 
@@ -233,7 +272,7 @@ impl Slot {
     ) -> Result<bool> {
         let batch = self.visit_batch(w, write.live.as_logical_slice()?)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
-        self.encode_attention_output(o, w, &mut e, gates)?;
+        self.encode_attention_output(batch, o, w, &mut e, gates)?;
         #[cfg(test)]
         follow
             .residual
@@ -244,7 +283,6 @@ impl Slot {
         if !has_time() {
             e.commit_and_wait()?;
             self.check_attention_output(o, w, gates, trace)?;
-            self.check_gate(trace)?;
             self.residual(w, batch, write.result.as_logical_slice()?, trace)?;
             return Ok(false);
         }
@@ -269,7 +307,6 @@ impl Slot {
         write.save = save;
         e.commit_and_wait()?;
         self.check_attention_output(o, w, gates, trace)?;
-        self.check_gate(trace)?;
         finite("residual", follow.residual.as_logical_slice()?)?;
         follow.check_mix()?;
         moe::check_visit(experts, gate, w, trace, &self.row.raw[3])?;
