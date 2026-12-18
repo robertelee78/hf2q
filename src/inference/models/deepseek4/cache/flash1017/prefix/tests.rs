@@ -16,6 +16,7 @@ use crate::quantize::ggml_quants::GgmlType;
 
 mod cut;
 mod converted;
+mod grafted;
 mod parity;
 mod steering;
 
