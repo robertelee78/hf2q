@@ -404,6 +404,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
         }
         Command::Calibrate(args) => calibrate::cmd_calibrate(calibrate::CalibrateConfig {
             model: args.model,
+            source: args.source,
             out: args.out,
             layer: args.layer,
             pairs: args.pairs,

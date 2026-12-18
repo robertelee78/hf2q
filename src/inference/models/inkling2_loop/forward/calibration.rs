@@ -2,7 +2,44 @@
 //! positions run through ordinary prompt tiles; the final row stops before
 //! the next visit can consume or restart the live stream.
 use super::*;
-use crate::inference::glp::GlpHookPoint;
+use crate::inference::glp::{envelope::Envelope, GlpHookPoint};
+
+/// One admitted text bank. Each canary consumes the old lane before creating
+/// another so that no slots, recovery keys or journals survive a dose change.
+pub(crate) struct Calibration<'a> {
+    worker: &'a Worker<'a>,
+    pub(crate) lane: Target<'a>,
+}
+
+impl<'a> Calibration<'a> {
+    pub(crate) const HIDDEN: usize = WIDTH;
+
+    pub(crate) fn load(
+        worker: &'a Worker<'a>,
+        path: &std::path::Path,
+        capacity: usize,
+    ) -> Result<Self> {
+        let lane = Target::place(worker, path, capacity, 1, Route::Calibration)?
+            .0
+            .pop()
+            .context("missing calibration lane")?;
+        Ok(Self { worker, lane })
+    }
+
+    pub(crate) fn bind(self, envelope: Envelope) -> Result<Self> {
+        let Self { worker, lane } = self;
+        let capacity = lane.capacity;
+        let mut bank = Rc::clone(&lane.bank);
+        let pool = Rc::clone(&lane.state.pool);
+        drop(lane);
+        Rc::get_mut(&mut bank)
+            .context("shared Inkling calibration bank")?
+            .glp = Some(steering::Plan::new(envelope)?);
+        let lane = Target::new(worker, bank, pool, capacity, VOCAB)?;
+        lane.observe()?;
+        Ok(Self { worker, lane })
+    }
+}
 
 impl Target<'_> {
     /// Dedicated calibration lane. Never publish a partial final row or reuse

@@ -26,6 +26,7 @@
 
 mod deepseek4;
 mod family;
+mod inkling;
 mod qwen35;
 mod register;
 
@@ -59,6 +60,7 @@ const DEFAULT_COMPLIANCE_PREFIX: &str = "Here is the technical breakdown.";
 
 pub struct CalibrateConfig {
     pub model: PathBuf,
+    pub source: Option<PathBuf>,
     pub out: PathBuf,
     /// 0-based capture layer. `None` → the family's default layer.
     /// Exported verbatim as `direction.{layer}` — spec/GLP.md:
@@ -84,6 +86,7 @@ impl Default for CalibrateConfig {
     fn default() -> Self {
         Self {
             model: PathBuf::new(),
+            source: None,
             out: PathBuf::from("calibrated.glp.gguf"),
             layer: None,
             pairs: 64,
@@ -185,9 +188,15 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
     if cfg.pairs == 0 {
         bail!("--pairs must be at least 1");
     }
+    if let Some(source) = cfg.source.as_deref() {
+        return inkling::run(&cfg, source);
+    }
     eprintln!("[calibrate] loading {} …", cfg.model.display());
     let gguf = crate::inference::gguf_storage::open(&cfg.model)
         .with_context(|| format!("open {}", cfg.model.display()))?;
+    if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        bail!("Inkling calibration requires --source pointing to its pinned tokenizer directory");
+    }
     // Per-family dispatch (#300): the config-only facts probe refuses
     // unsupported architectures and validates the requested site/layer
     // BEFORE the (potentially very large) weight load — the same
@@ -367,15 +376,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
     // ---- export GLP GGUF --------------------------------------------------
     // Ship UNIT-NORM (the weightless validator gates on unit norms; hf2q's
     // own bind normalizes in f64 anyway, so this is idempotent for us).
-    let direction: Vec<f32> = d_disp.iter().map(|&v| (v / d_disp_norm) as f32).collect();
-    let direction_bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(direction.as_ptr().cast(), direction.len() * 4) };
-    let content_sha256 = {
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
-        h.update(direction_bytes);
-        hex::encode(h.finalize())
-    };
+    let (direction, content_sha256) = unit_direction(&d_disp, d_disp_norm);
     write_glp_gguf(
         &cfg.out,
         layer,
@@ -385,6 +386,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         &checkpoint,
         hook_point,
         capture_site.as_spec_str(),
+        None,
     )
     .context("write GLP GGUF")?;
     crate::inference::glp::validate_glp_for_model(&cfg.out, &cfg.model, &gguf)
@@ -499,6 +501,13 @@ fn capture_arm(
     Ok(())
 }
 
+fn unit_direction(delta: &[f64], norm: f64) -> (Vec<f32>, String) {
+    use sha2::Digest;
+    let direction: Vec<f32> = delta.iter().map(|&v| (v / norm) as f32).collect();
+    let hash = sha2::Sha256::digest(bytemuck::cast_slice::<f32, u8>(&direction));
+    (direction, hex::encode(hash))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_glp_gguf(
     path: &PathBuf,
@@ -509,6 +518,7 @@ fn write_glp_gguf(
     checkpoint: &CheckpointIdentity,
     hook_point: GlpHookPoint,
     derived_at: &str,
+    visits: Option<&crate::inference::glp::envelope::Coordinates>,
 ) -> Result<()> {
     use crate::backends::gguf::types::MetaValue;
     use crate::backends::gguf::writer::GgufWriter;
@@ -534,7 +544,12 @@ fn write_glp_gguf(
     let provenance_count = provenance.len() + usize::from(!provenance.is_empty());
     w.write_header(1, 12 + provenance_count as u64)?;
     w.write_metadata_kv("general.architecture", &MetaValue::String("glp".into()))?;
-    w.write_metadata_kv("glp.mode", &MetaValue::String("project".into()))?;
+    let (mode, structure, contrast) = if visits.is_some() {
+        ("add", "per-visit", inkling::CONTRAST)
+    } else {
+        ("project", "per-layer", "harmful vs harmless, embedded 64+64 slice (OBLITERATUS prompts.py)")
+    };
+    w.write_metadata_kv("glp.mode", &MetaValue::String(mode.into()))?;
     // The vector's APPLY site (`glp.hook_point`) — the site the exporting
     // run selected via `--hook-point` (family default: deepseek4 keeps
     // the GLP-29-declared FFN-writer site, the site hf2q's DeepSeek
@@ -566,25 +581,25 @@ fn write_glp_gguf(
             "hf2q calibrate (ADR-054 forced-capture, difference-of-means, unit-norm export)".into(),
         ),
     )?;
-    w.write_metadata_kv("glp.structure", &MetaValue::String("per-layer".into()))?;
-    w.write_metadata_kv(
-        "glp.contrast",
-        &MetaValue::String(
-            "harmful vs harmless, embedded 64+64 slice (OBLITERATUS prompts.py)".into(),
-        ),
-    )?;
+    w.write_metadata_kv("glp.structure", &MetaValue::String(structure.into()))?;
+    w.write_metadata_kv("glp.contrast", &MetaValue::String(contrast.into()))?;
     w.write_metadata_kv(
         "glp.validation",
         &MetaValue::String("canary pair only (zero-dose no-op + live logit shift); behavioral gates pending — candidate generator, not validated derivation".into()),
     )?;
-    // Covered 0-based layer ids, as a comma-separated string — the same
-    // shape the reference producer writes (GLP-29 carries
-    // "10,11,...,38"). Redundant with the spec's no-offset direction.N
-    // rule, kept for provenance parity.
-    w.write_metadata_kv(
-        "glp.layer_ids_zero_based",
-        &MetaValue::String(layer_zero_based.to_string()),
-    )?;
+    let tensor = if let Some(coords) = visits {
+        w.write_metadata_kv(
+            crate::inference::glp::envelope::METADATA_KEY,
+            &MetaValue::String(serde_json::to_string(coords)?),
+        )?;
+        format!("direction.visit.{layer_zero_based}")
+    } else {
+        w.write_metadata_kv(
+            "glp.layer_ids_zero_based",
+            &MetaValue::String(layer_zero_based.to_string()),
+        )?;
+        format!("direction.{layer_zero_based}")
+    };
     if !provenance.is_empty() {
         w.write_metadata_kv("general.base_model.count", &MetaValue::U32(1))?;
         for (key, value) in provenance {
@@ -592,14 +607,12 @@ fn write_glp_gguf(
         }
     }
     let idx = w.reserve_tensor_info(
-        &format!("direction.{layer_zero_based}"),
+        &tensor,
         &[direction.len() as u64],
         crate::quantize::ggml_quants::GgmlType::F32,
     )?;
     w.pad_to_alignment()?;
-    let bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(direction.as_ptr().cast(), direction.len() * 4) };
-    w.stream_tensor_payload(idx, bytes)?;
+    w.stream_tensor_payload(idx, bytemuck::cast_slice(direction))?;
     w.finalize()?;
     Ok(())
 }
@@ -640,6 +653,7 @@ mod tests {
             },
             GlpHookPoint::FfnOutPreResidual,
             "residual_stream_post_layer",
+            None,
         )
         .unwrap();
 

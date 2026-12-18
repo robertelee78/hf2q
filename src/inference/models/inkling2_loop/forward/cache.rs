@@ -94,7 +94,7 @@ pub(super) struct State {
     undo: Vec<u16>,
     staging: Vec<u16>,
     dirty: bool,
-    pool: Rc<Pool>,
+    pub(super) pool: Rc<Pool>,
 }
 
 fn allocate(elements: usize) -> Result<Vec<u16>> {

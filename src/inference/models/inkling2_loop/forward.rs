@@ -14,6 +14,7 @@ pub mod admission;
 mod cache;
 mod calibration;
 pub use cache::{recovery, Checkpoint};
+pub(crate) use calibration::Calibration;
 
 mod depth;
 pub mod draft;
