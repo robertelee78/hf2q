@@ -1,0 +1,579 @@
+{
+  "consumer": {
+    "admission_delta_bytes": 15360,
+    "binary_sha256": "d27aa022d02bab72f5d0d25545ebe8e63825b382e62e905ffdf49671398cbc0c",
+    "client_sha256": "cf4195b0dfe93d9e660bb331139201b6e72af4bb1e4cbd8b2337fcbbe00d1db0",
+    "commit": "b442375ee19980669c1a95fb4579328fa299df64",
+    "context": 4096,
+    "descriptor_sha256": "bfdb4edace277538f1f9772aa6b08ffcb51a94d4dfe9e1b03497c30b63e5f483",
+    "donor_rows": 15,
+    "flags": {
+      "HF2Q_DEEPSEEK41_EXECUTION": "served",
+      "HF2Q_DEEPSEEK41_SPECULATION": "off",
+      "HF2Q_DEEPSEEK_PREFILL_WINDOWS": "16",
+      "HF2Q_FRONTEND_TIMING": "1",
+      "HF2Q_UNSAFE_EXPERIMENTS": "1",
+      "MAX_SLOTS": "1",
+      "VISION_MODE": "on"
+    },
+    "host": {
+      "chip": "Apple M5 Ultra",
+      "memory_bytes": 549755813888,
+      "os": "macOS 27.2.1 (26B131)"
+    },
+    "launcher_sha256": "26d2bbced988129802ff256a746c3934b508dcebb9aa46890718e0ecfabde81e",
+    "native": "0.29.27",
+    "native_sha256": "2026cf827222b68b83f223c8debd1ef72a1c339d32d0e2bddc2c1a71a09e8043",
+    "owner_count": 4,
+    "proof": "https://github.com/robertelee78/hf2q/issues/995#issuecomment-7833899735",
+    "real_kv_bytes": 18374656,
+    "scheduler": "fifo-serial"
+  },
+  "producer": {
+    "authority": "official trained Flash-1214 text prefill through layer 20, B3 CPU kernels",
+    "b2_receipt_sha256": "c423f0846c0aea53aaf489579bb901e5c3464631211e1a6bfe3e994474b6a526",
+    "bank_bytes": 65792,
+    "bank_sha256": "ca4c93e9d502017b5b86abe5f7081229d99537afbe86bda2f145a7da95a62b5f",
+    "blocks": 21,
+    "calibration_sha256": "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
+    "donor_ids": [
+      671,
+      2775,
+      2329,
+      344,
+      49306,
+      16
+    ],
+    "engram_source": {
+      "audit_sha256": "0fe207be0539c596c8aa83b203682096733ad082eb8f7d45023c37b8fe923e16",
+      "generation": "f438706b-f957-48d0-a9d4-5a66af0e505a",
+      "metadata": {
+        "bytes": 5779424,
+        "name": "model-00001-of-00009.gguf",
+        "sha256": "508a7dcf5fcd97cd66b9c4038a559a0573cd7dfd21bdf94d285244eae825196b"
+      },
+      "text_identity_sha256": "5371cf1051b889895dcae2ef1abea55d74336289daee7ac4daf7b90dfb574dbd"
+    },
+    "environment": {
+      "dependencies": {
+        "Pillow": "13.0.0",
+        "numpy": "2.5.5",
+        "safetensors": "0.8.0",
+        "sympy": "1.14.0",
+        "torch": "2.15.0"
+      },
+      "deterministic_algorithms": true,
+      "device": "cpu",
+      "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+      "python": "3.13.18",
+      "threads": 1
+    },
+    "fixture_c5_d4_sha256": "919e0b316f6b5864d74c3981e842927c741b4403f9c4b977ddefad28f7fcc8b9",
+    "implementation": {
+      "adr066_oracle/checkpoint.py": "fdda4acec6e69bc118a8b6915d12e4c70a20dd0e7e5906ed5d61966f4c94710b",
+      "adr066_oracle/evidence.py": "695349671fada388751fcf917ec6bb9996dc69b441425c93245e9afd9972e666",
+      "adr066_oracle/graft.py": "cef7af3596668479890f288121ae70ec283148ac178e71049fd7eaa57a781c3c",
+      "adr066_oracle/graft_donor.py": "77d51e1de2454a93b6d7f00a120fbe3aedcc37882d4ca23fa1849986d4a98447",
+      "adr066_oracle/kernels.py": "46e52cec20a566d2f312475c81eccf44758e2eb6ad0e98d41923060bb2d78df3",
+      "adr066_oracle/reference.py": "3ed8f7244ed87012d99833d43a8fc5c31a803a5a45ff9e5198dc50141d75d377",
+      "adr066_oracle/runner.py": "0f2a1c1706efb4e1a02c37743467dbade008d9edf9523400a5fce528eb5b7e80",
+      "adr066_replay/trained.py": "ed00c2ba9bbcfd2438cdc8e488ad8acd36e3956ef659ba6f2649b0c6d7990b69",
+      "adr066_synthetic_oracle.py": "edce0c89db7687e8d5c72af6e7d77ad55b19cdb797834969f86d6fe3ff7b4e70",
+      "verify_adr066_lossless.py": "c412c328cdb09eb1bf7b1f83c46ccacb2b50f0e3e35d96f26a78ec727570d25c",
+      "verify_adr066_reference_lock.py": "f02a32bd0e0f3d1a045a2de58a68d7b096e6c73986101f3ba66ae3b516303fba"
+    },
+    "inventory_sha256": "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
+    "manifest_sha256": "65edc6833ea7865f70a174b5d505918ad0e9bd8693dc66aa5ec7ae31a95b7afb",
+    "owners": [
+      {
+        "kv_bf16_sha256": "dfa294e8488a2ec68d0640bdd2ad5453e08fd1df22a342e14255005b973cd1cd",
+        "layer": 2,
+        "rope_positions": [
+          0,
+          2,
+          4
+        ]
+      },
+      {
+        "kv_bf16_sha256": "b49bdc2b7de052ee91fabb56ca2a8c3d2b1cb170bfbf5dd30009994dd1b6a806",
+        "layer": 8,
+        "rope_positions": [
+          0,
+          2,
+          4
+        ]
+      },
+      {
+        "kv_bf16_sha256": "1a5fb3868e7a2724e97a1755fa7c8be687f374c492a0b047b4e91f5fa58f495a",
+        "layer": 14,
+        "rope_positions": [
+          0,
+          2,
+          4
+        ]
+      },
+      {
+        "kv_bf16_sha256": "634447d37f759621621d1c33b3621af469db39abdc87c546bfee0f8a7e8eea90",
+        "layer": 20,
+        "rope_positions": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ],
+    "parameters": 49057,
+    "position_config_sha256": "89d4b9dc42eda2480c8553fb9c1416400ba804562536cedb4b065a87b299cd36",
+    "proof": "https://github.com/robertelee78/hf2q/issues/995#issuecomment-7828363211",
+    "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "source_merge": "39b4e253484f4877ffb45837aaea70f8ccd2daca"
+  },
+  "protocol": {
+    "arms": {
+      "fresh-no-bank": {
+        "capture_sha256": "c51272a000ccd71f946e284854d1a0c8d389f123440131f5393bca51a232f385",
+        "continuation": [
+          "read tool_calls (310, 0, 39) None",
+          "read-sse (310, 309, 39) 1 ''",
+          "result-sse (376, 348, 5) 0 'LIME-7294'"
+        ],
+        "continuation_sha256": "780a01b48291424578036fe132fd2d60488ecdaa4c72bdd6245802f31d7932b4",
+        "launch_sha256": "f1c3865f5615d55bf25603f3dd851e3f346b751a389529c835249ab437454b6f",
+        "total_admission_bytes": 327824688645
+      },
+      "no-bank": {
+        "capture_sha256": "bba924ae0ecea9ea04d87cae785a5a1be791a61dd8de59338150ec828bfaf5bb",
+        "continuation": [
+          "read tool_calls (310, 0, 39) None",
+          "read-sse (310, 309, 39) 1 ''",
+          "result-sse (376, 348, 5) 0 'LIME-7294'"
+        ],
+        "continuation_sha256": "780a01b48291424578036fe132fd2d60488ecdaa4c72bdd6245802f31d7932b4",
+        "launch_sha256": "2e3028f9a97d750d13faa30209e54307e935e5b16bf16a2a5d9c5db89c16421b",
+        "total_admission_bytes": 327824688645
+      },
+      "trained": {
+        "capture_sha256": "c01be9f38d48fbccb756d6d31853a120afcc136dcceee66b2ff76e4fd4b99313",
+        "continuation": [
+          "read tool_calls (310, 0, 39) None",
+          "read-sse (310, 309, 39) 1 ''",
+          "result-sse (376, 348, 5) 0 'LIME-7294'"
+        ],
+        "continuation_sha256": "780a01b48291424578036fe132fd2d60488ecdaa4c72bdd6245802f31d7932b4",
+        "launch_sha256": "f25e065b19c0f5d0d5a5ea8808d827811bfc718c20bdf3173c1181293237bd55",
+        "total_admission_bytes": 327824704005
+      }
+    },
+    "frozen_plan": "https://github.com/robertelee78/hf2q/issues/995#issuecomment-7829850848",
+    "order": [
+      "no-bank",
+      "trained",
+      "fresh-no-bank"
+    ],
+    "plan_sha256": "8a758eae2173c4036c8b72025d48b5a2433f78ad3607f7e1dfb6780dac31b4c7",
+    "supplemental": "Unary read_file and SSE replay, then tool-result SSE after each sealed panel; triples are prompt, cached and completion token counts."
+  },
+  "result_sha256": "9e3dc10080b672f95ad73219c4f29646a59f65febedfd1a1ae41ad73841e55cc",
+  "rows": {
+    "lookup-D-174": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [
+          {
+            "arguments": {
+              "code": "D-174"
+            },
+            "name": "shelf_lookup"
+          }
+        ],
+        "completion_tokens": 41,
+        "content": "",
+        "finish": "tool_calls",
+        "prompt_tokens": 290
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "lookup-K-820": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [
+          {
+            "arguments": {
+              "code": "K-820"
+            },
+            "name": "shelf_lookup"
+          }
+        ],
+        "completion_tokens": 41,
+        "content": "",
+        "finish": "tool_calls",
+        "prompt_tokens": 290
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-0": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 29
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-1": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 28
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-10": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 3,
+        "content": "Saffron",
+        "finish": "stop",
+        "prompt_tokens": 35
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-11": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "Orion",
+        "finish": "stop",
+        "prompt_tokens": 36
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-12": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 30
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-13": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 31
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-14": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 30
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-15": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 28
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-2": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 31
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-3": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 28
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-4": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 31
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-5": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 27
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-6": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 29
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-7": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "UNKNOWN",
+        "finish": "stop",
+        "prompt_tokens": 29
+      },
+      "correct": [
+        false,
+        false,
+        false
+      ]
+    },
+    "project-8": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 3,
+        "content": "Juniper",
+        "finish": "stop",
+        "prompt_tokens": 34
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "project-9": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "Quartz",
+        "finish": "stop",
+        "prompt_tokens": 36
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "record-B-402": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 3,
+        "content": "Tidepool",
+        "finish": "stop",
+        "prompt_tokens": 362
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "record-R-619": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 1,
+        "content": "west",
+        "finish": "stop",
+        "prompt_tokens": 360
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "rgb-sse": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "green yellow",
+        "finish": "stop",
+        "prompt_tokens": 230
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "rgb-unary": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 2,
+        "content": "red blue",
+        "finish": "stop",
+        "prompt_tokens": 244
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    },
+    "slice": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 5,
+        "content": "`[::-1]`",
+        "finish": "stop",
+        "prompt_tokens": 38
+      },
+      "correct": [
+        false,
+        true,
+        false
+      ],
+      "trained": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 3,
+        "content": "[::-1]",
+        "finish": "stop",
+        "prompt_tokens": 38
+      }
+    },
+    "sql": {
+      "control": {
+        "cached_tokens": 0,
+        "calls": [],
+        "completion_tokens": 3,
+        "content": "HAVING",
+        "finish": "stop",
+        "prompt_tokens": 35
+      },
+      "correct": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  "rows_description": "Correct in arm order. Trained omitted for unchanged outputs. Fresh disabled matched control on all listed fields. Omit generated response and call IDs.",
+  "schema": "hf2q.adr066.f3.1214.v1",
+  "scope": "Independent donor, explicit in-memory participation and held-out results only. Not a useful recall, persistence, speculation or release claim.",
+  "score": {
+    "added_intrusions": [],
+    "changed": [
+      "slice"
+    ],
+    "degeneration_delta": 0,
+    "gains": [],
+    "losses": [],
+    "lost_controls": [],
+    "net": 0,
+    "verdict": "no_demonstrated_benefit"
+  }
+}
