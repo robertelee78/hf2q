@@ -34,7 +34,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
         assert_eq!(bytes.len(), owner.identity.len());
         let dir = e.root.join(format!("forged-{name}"));
         let a = Archive::open(&dir, DISK, TEST_KEY)?;
-        assert!(a.save(t, &bytes, session, seed, None)?.is_some());
+        assert!(a.save(t, &bytes, session, seed, Snapshot::Live)?.is_some());
         let rejected = a
             .find(t, &owner.identity, session, input, quota, 0)?
             .is_none();
@@ -45,7 +45,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     let dir = e.root.join("damage");
     let archive = Archive::open(&dir, DISK, TEST_KEY)?;
     assert!(archive
-        .save(t, &owner.identity, session, seed, None)?
+        .save(t, &owner.identity, session, seed, Snapshot::Live)?
         .is_some());
     assert!(archive
         .find(t, &owner.identity, session, input, quota, 0)?
@@ -75,7 +75,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
     let file = dir.join("inkling2-loop-g3-v1/0.k1");
     for _ in 0..4 {
         assert!(archive
-            .save(t, &owner.identity, session, seed, None)?
+            .save(t, &owner.identity, session, seed, Snapshot::Live)?
             .is_some());
     }
     assert_eq!(fs::read_dir(file.parent().unwrap())?.count(), 1);

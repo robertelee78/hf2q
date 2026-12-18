@@ -181,5 +181,81 @@ pub(super) fn exercise(e: &mut Evidence, t: &mut Target<'_>) -> Result<()> {
     let retry = owner.resume_media(t, session, &ids, spans)?;
     assert_eq!(retry.cached(), 4);
     assert_eq!(state(retry.target, |_| {})?, prefix);
+    drop(retry);
+    drop(owner);
+    durable_cue(e, t, spans)
+}
+
+/// The prompt ends on the first row after a local KV wrap. Saving the live
+/// cue instead would make the original request too short for a disk hit.
+fn durable_cue(e: &mut Evidence, t: &mut Target<'_>, spans: &[ProjectedSpan]) -> Result<()> {
+    use crate::core::inkling_encoding::{ASSISTANT, TEXT, THINK};
+    let root = e.root.join("media-cue");
+    let session = Some("media-cue");
+    let mut ids = vec![7, 11, 13, 17, IMAGE, PATCH, CLOSE];
+    let reply = [ASSISTANT, THINK, CLOSE, ASSISTANT, TEXT, 11, CLOSE];
+    let mut owner = Recovery::new(t)?;
+    owner.attach(Archive::open(&root, DISK, TEST_KEY)?);
+    // Leave room for the established cue but not both journals. The new
+    // optional capture must yield first, and a cancelled turn writes nothing.
+    let quota = owner.quota;
+    let mut short = owner.resume_media(t, session, &ids, spans)?;
+    fill(&mut short, &ids, spans)?;
+    let free = short
+        .owner
+        .payload_quota(short.target, short.media.capacity())
+        - short.anchor.as_ref().unwrap().bytes();
+    // At seven rows only conv cells wrap. The cue needs four such rows
+    // and one last-logit undo, the prompt journal one more.
+    let row = size_of_val(short.target.state.undo.as_slice());
+    let both = image::charge(short.target, 5 * row)? + image::charge(short.target, row)?;
+    short.owner.quota -= free - (both - 1);
+    short.retain_image_undo()?;
+    assert!(short.pending.as_ref().unwrap().prompt_undo.is_some());
+    short.token(ASSISTANT)?;
+    short.retain_cue(12)?;
+    let pending = short.pending.as_ref().unwrap();
+    assert!(pending.cue.is_some() && pending.prompt_undo.is_none());
+    drop(short);
+    assert_eq!(fs::read_dir(root.join("inkling2-loop-g3-v1"))?.count(), 0);
+    owner.quota = quota;
+    ids.resize(1025, 19);
+    let mut turn = owner.resume_media(t, session, &ids, spans)?;
+    fill(&mut turn, &ids, spans)?;
+    let prompt = state(turn.target, |_| {})?;
+    let undo = turn.target.state.undo.clone();
+    turn.retain_image_undo()?;
+    turn.token(ASSISTANT)?;
+    let cue = state(turn.target, |_| {})?;
+    turn.retain_cue(12)?;
+    for &id in &reply[1..] {
+        turn.token(id)?;
+    }
+    let commit = turn.finish(&reply)?;
+    assert!(commit.persisted && commit.retained_bytes <= owner.quota);
+    assert_eq!(state(t, |_| {})?, cue);
+    let mut append = ids.clone();
+    append.extend([ASSISTANT, TEXT, 11, CLOSE]);
+    assert_eq!(
+        owner.rank_media(t, session, &append, spans).0,
+        ids.len() + 1
+    );
+    drop(owner);
+
+    let mut reopened = Recovery::new(t)?;
+    reopened.attach(Archive::open(&root, DISK, TEST_KEY)?);
+    let mut repeat = reopened.resume_media(t, session, &ids, spans)?;
+    assert_eq!(
+        (repeat.receipt.source, repeat.cached()),
+        (Source::Disk, ids.len() - 1)
+    );
+    repeat.prefill(&ids[repeat.cached()..])?;
+    assert_eq!(state(repeat.target, |_| {})?, prompt);
+    assert_eq!(repeat.target.state.undo, undo);
+    repeat.retain(&ids)?;
+    e.log(
+        json!({"stage":"image_cue_repeat","receipt":repeat.receipt(),"commit":commit,
+        "prompt":hex::encode(prompt),"live":hex::encode(cue)}),
+    )?;
     Ok(())
 }

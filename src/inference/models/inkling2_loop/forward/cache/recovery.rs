@@ -25,6 +25,7 @@ mod media;
 mod proof;
 
 pub use archive::Archive;
+use archive::Snapshot;
 use image::{Anchor, Layout};
 use media::{Prefix, Stamp};
 
@@ -177,7 +178,9 @@ impl Recovery {
                 return Ok(true);
             }
         }
-        Ok(self.save(t, l.session, l.input(), None)?.is_some())
+        Ok(self
+            .save(t, l.session, l.input(), Snapshot::Live)?
+            .is_some())
     }
 
     fn save(
@@ -185,12 +188,12 @@ impl Recovery {
         t: &Target<'_>,
         session: Hash,
         input: Prefix<'_>,
-        anchor: Option<&Anchor>,
+        snapshot: Snapshot<'_>,
     ) -> Result<Option<archive::Publication>> {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
-        match archive.save(t, &self.identity, session, input, anchor) {
+        match archive.save(t, &self.identity, session, input, snapshot) {
             Err(err) if err.is::<std::io::Error>() || err.is::<rustix::io::Errno>() => {
                 tracing::warn!(%err, "Inkling archive unavailable; retaining in memory only");
                 Ok(None)
@@ -360,6 +363,7 @@ impl Recovery {
 struct Pending {
     ids: Vec<u32>,
     cue: Option<cue::Cue>,
+    prompt_undo: Option<MmapMut>,
 }
 
 #[must_use = "dropping the turn cancels its capture"]
@@ -447,7 +451,11 @@ impl<'a, 'd> Turn<'a, 'd> {
                     Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
             }
         }
-        self.pending = Some(Pending { ids, cue: None });
+        self.pending = Some(Pending {
+            ids,
+            cue: None,
+            prompt_undo: None,
+        });
         Ok(())
     }
 
@@ -486,6 +494,8 @@ impl<'a, 'd> Turn<'a, 'd> {
         // Validate the entire executed tail before discarding any of it.
         if let Some(cue) = pending.cue.take() {
             cue.restore(t, self.expected, generated)?;
+        } else {
+            pending.prompt_undo = None;
         }
         let mut commit = Commit {
             cursor: t.cursor,
@@ -502,7 +512,9 @@ impl<'a, 'd> Turn<'a, 'd> {
                 }
                 .through(anchor.layout.position)
                 .context("partial Inkling anchor")?;
-                let saved = self.owner.save(t, session, prefix, Some(anchor))?;
+                let saved = self
+                    .owner
+                    .save(t, session, prefix, Snapshot::Anchor(anchor))?;
                 commit.persisted = saved.is_some();
                 if anchor.layout.position == t.cursor {
                     publication = saved;
@@ -511,20 +523,37 @@ impl<'a, 'd> Turn<'a, 'd> {
             pending
                 .ids
                 .extend_from_slice(&generated[..t.cursor - self.receipt.prompt]);
-            // A preserved text ancestor is not a durable image checkpoint.
-            // Persist the completed live boundary, never a pending soft span.
+            // An empty thought leaves the live cursor one ASSISTANT beyond
+            // the request. Persist the replayable prompt, not that longer
+            // prefix. Only an exact live publication may suppress a later spill.
             if !self.media.is_empty()
                 && self
                     .anchor
                     .as_ref()
                     .is_none_or(|a| a.layout.position < self.receipt.prompt)
             {
-                let input = Prefix {
+                let live = Prefix {
                     ids: &pending.ids,
                     media: &self.media,
                 };
-                publication = self.owner.save(t, session, input, None)?;
-                commit.persisted = publication.is_some();
+                if let Some(undo) = pending.prompt_undo {
+                    let prompt = Prefix {
+                        ids: &pending.ids[..self.receipt.prompt],
+                        ..live
+                    };
+                    commit.persisted = self
+                        .owner
+                        .save(
+                            t,
+                            session,
+                            prompt,
+                            Snapshot::BeforeCue(bytemuck::cast_slice(&undo[..])),
+                        )?
+                        .is_some();
+                } else {
+                    publication = self.owner.save(t, session, live, Snapshot::Live)?;
+                    commit.persisted = publication.is_some();
+                }
             }
             if self.receipt.preserved {
                 self.anchor = self.owner.committed.take().and_then(|l| l.anchor);
