@@ -28,16 +28,16 @@ impl Target<'_> {
     // Largest full tile supported by both grouped expert projections.
     pub(crate) const PREFILL_ROWS: usize = 128;
 
-    // A global native split owns 1024 keys. Keep every row on exactly
-    // its one-row reduction tree, including the first split at key 1025.
+    // Bound both split scratch and causal work per visit. Count all 1024-key
+    // blocks even when the one-row reduction wraps them onto 64 partitions.
+    pub(super) const PREFILL_PARTITIONS: usize = 1024;
+
     fn tile_width(&self, available: usize) -> usize {
-        let block = self.cursor / 1024;
-        let limit = if block == 0 {
-            Self::PREFILL_ROWS
-        } else {
-            (64 / (block + 1)).max(1)
-        };
-        available.min(limit).min(1024 - self.cursor % 1024)
+        let blocks = self.cursor / 1024 + 1;
+        available
+            .min(Self::PREFILL_ROWS)
+            .min(Self::PREFILL_PARTITIONS / blocks)
+            .min(1024 - self.cursor % 1024)
     }
 
     pub(crate) fn begin_prefill(&mut self, remaining: &[u32], final_span: bool) -> Result<()> {

@@ -338,13 +338,12 @@ impl Slot {
             w.physical()
         );
         finite("live", live)?;
-        Ok(state::Batch::new(
+        Ok(state::Batch::serial_tile(
             self.mode,
-            rows as u32,
-            &[state::Lane {
+            state::Lane {
                 start: self.cursor as u32,
                 valid: rows as u32,
-            }],
+            },
         )?)
     }
 

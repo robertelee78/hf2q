@@ -145,13 +145,23 @@ def report(api):
                 if not outstanding:
                     break
     mixed = 0
+    decoders = set()
     widths = defaultdict(int)
     for rows in turns.values():
         phases = [r['phase'] for r in rows]
         check(phases == sorted(phases), rows)  # decode before prefill
         check(all(0 <= r['stages'] <= r['cap'] and r['before'] <= r['after'] for r in rows), rows)
         check(sum(r['stages'] for r in rows) <= 24, rows)
+        # A missed deadline can defer prefill to a round with no decode
+        # records. The streams are still active at the start of that round.
+        if decoders or 'decode' in phases:
+            check(all(r['cap'] <= 2 for r in rows if r['phase'] == 'prefill'), rows)
         mixed += int(len(set(phases)) == 2)
+        for r in rows:
+            if r['finished']:
+                decoders.discard(r['id'])
+            elif r['generated']:
+                decoders.add(r['id'])
         widths[len({r['slot'] for r in rows if r['stages']})] += 1
     api.log('rounds', count=len(turns), mixed=mixed, widths=widths, joint=joint_widths(turns))
     check(mixed and widths[4], 'no actual Mixed or four-lane service')
@@ -175,7 +185,7 @@ def report(api):
             stages += r['stages']
             if r['after'] != cursor:
                 block, offset = divmod(cursor, 1024)
-                limit = 128 if not block else max(1, 64 // (block + 1))
+                limit = min(128, 1024 // (block + 1))
                 cursor += min(remaining, limit, 1024 - offset) if remaining > 0 else 1
                 check(cursor == r['after'], r)
                 check(stages == (96 if cursor < len(prompt['ids']) else 97), r)
