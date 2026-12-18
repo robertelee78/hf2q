@@ -231,7 +231,8 @@ def audit_agent(directory, name, result, family, engine, response_ids, cache_con
         response_raw = archived(base / "response.bin", receipt.get("response_sha256"), receipt.get("response_bytes"),
                                 "response")
         request = loads(request_raw)
-        require(receipt.get("turn") == turn and receipt.get("stream") is request.get("stream") is (turn % 2 == 1),
+        require(receipt.get("turn") == turn and receipt.get("stream") is request.get("stream")
+                is coordinator.family_contract.streamed(family, turn),
                 "turn/transport receipt")
         request_wire(request, request_raw, family, engine, result.get("request_setup"))
         model = request["model"] if model is None else model

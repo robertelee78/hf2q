@@ -127,6 +127,10 @@ def build_plan(args, campaign, source):
     case_path, case = read_case(REPO / fam["q5_case"]["path"], fam["q5_case"]["sha256"])
     qc.require(case["family"] == family and qc.engine_kind(case) == "hf2q" and q3.CLIENT in case["client"]["argv"],
                f"{case_path} must be the canonical four-agent hf2q case of {family}")
+    if family == "deepseek41":
+        qc.require(case["serve"]["env"].get("HF2Q_DEEPSEEK41_SPECULATION") == "off",
+                   "D4 baseline requires speculation off")
+        qc.require(args.mode == "baseline" or args.a_case is None, "D4 cannot replace the frozen A case")
     if args.mode == "baseline":
         binary = args.baseline_bin or expand(campaign["baseline"]["binary"]["path"], roots)
     else:
@@ -177,6 +181,9 @@ def build_plan(args, campaign, source):
     else:
         b_path, b_case = read_case(args.b_case)
         switch = kill_switch(a_case, b_case)
+        if family == "deepseek41":
+            qc.require(switch == {"HF2Q_DEEPSEEK41_SPECULATION": ["off", "dspark"]},
+                       "D4 compares off against dspark, with no other changes")
         arms["B"] = {"case": str(b_path), "case_sha256": q5_artifacts.sha256(b_path), "engine_kind": "hf2q",
                      "role": ROLES["B"], "overrides": qc.overrides(b_case, [f"{k}={v}" for k, v in values.items()], {}),
                      "kill_switch": switch}
@@ -197,6 +204,10 @@ def build_plan(args, campaign, source):
         plan["n1_control"] = "reported" if args.n1_engages else "required"
         stage_runs = {key: fixed for key in workloads}
     stage_runs = {key: stage_runs[key] for key in workloads}
+    if family == "deepseek41" and args.mode != "baseline":
+        expected = campaign["baseline"]["binary"]
+        qc.require(args.commit == expected["source_commit"], "D4 A/B source differs from the baseline")
+        plan["declared"]["binary_sha256"] = expected["sha256"]
     plan["measured_arms"] = list(arms)
     plan["arms"] = arms
     plan["design"] = {"metric": "client summary own_output_four_task_makespan_seconds", "blocks": fixed,
@@ -289,6 +300,13 @@ def launch_problems(plan, ids, scanned, lock=q2_traced_run.git_lock):
     artifact = plan["artifact"]
     for name, identity in ids["arms"].items():
         found = identity["artifact"] or {}
+        if plan.get("family") == "deepseek41":
+            try:
+                q5_artifacts.require_deepseek41_identity(found)
+                if found["split"] != artifact.get("split"):
+                    problems.append(f"{name}: split generation differs from D4 campaign")
+            except q5_artifacts.ArtifactError as error:
+                problems.append(f"{name}: {error}")
         if (found.get("sha256"), found.get("bytes")) != (artifact["sha256"], artifact["bytes"]):
             problems.append(f"{name}: artifact {found.get('path')} is not the official {artifact['sha256']} "
                             f"({artifact['bytes']} bytes)")
@@ -300,6 +318,9 @@ def launch_problems(plan, ids, scanned, lock=q2_traced_run.git_lock):
     shas = {identity["binary"]["sha256"] for identity in ids["arms"].values()}
     if len(shas) != 1:
         problems.append("every arm must run the same binary (arms differ only in a kill switch)")
+    if plan.get("family") == "deepseek41" and plan["mode"] != "baseline":
+        if shas != {plan["declared"]["binary_sha256"]}:
+            problems.append("D4 binary differs from the baseline")
     if plan["mode"] == "baseline":
         bytes_ = {identity["binary"].get("bytes") for identity in ids["arms"].values()}
         problems += baseline_problems(plan["baseline"], shas, bytes_, scanned, lock)
@@ -398,7 +419,7 @@ def parse_args(argv):
     sub = parser.add_subparsers(dest="mode", required=True)
     for mode in ("baseline", "ab", "pilot"):
         p = sub.add_parser(mode)
-        p.add_argument("--family", required=True, choices=q5_case.FAMILIES)
+        p.add_argument("--family", required=True, choices=q5_case.CALIBRATION_FAMILIES)
         p.add_argument("--qe-identity", help="named session/host executing the campaign")
         p.add_argument("--output", type=Path, help="new campaign directory outside Git (existing with --resume)")
         p.add_argument("--resume", action="store_true", help="continue a Halted campaign with an identical plan")

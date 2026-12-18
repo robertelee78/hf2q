@@ -137,6 +137,7 @@ def run_metrics(run_dir, receipt, summary, agents_expected, post_thermal):
     q5 = ((receipt or {}).get("verdict") or {}).get("verdict")
     preflight = ((receipt or {}).get("preflight") or {}).get("thermal_state")
     observed = [x for x in (preflight, post_thermal) if x is not None]
+    artifact = (receipt or {}).get("artifact") or {}
     return {
         "makespan_s": makespan, "client_elapsed_s": elapsed,
         "tasks_passed": passed, "tasks_expected": agents_expected,
@@ -156,7 +157,7 @@ def run_metrics(run_dir, receipt, summary, agents_expected, post_thermal):
         "thermal": {"preflight_state": preflight, "post_run_state": post_thermal, "in_run": "unrecorded",
                     "valid": None if not observed else all(x < THERMAL_INVALID for x in observed)},
         "binary_sha256": ((receipt or {}).get("binary") or {}).get("sha256"),
-        "artifact": {k: ((receipt or {}).get("artifact") or {}).get(k) for k in ("path", "bytes", "sha256")},
+        "artifact": artifact if "split" in artifact else {k: artifact.get(k) for k in ("path", "bytes", "sha256")},
         "peer_build_info": None if receipt is None else peer_build_info(run_dir, receipt, summary),
         "tokens": token_volume(agents),
     }

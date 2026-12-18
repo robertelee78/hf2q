@@ -54,7 +54,9 @@ def host_charge(receipt):
 
 
 def same_artifact(calibrated, current):
-    """Same bytes: equal sha256 when both are bound, else equal size and mtime."""
+    """Split publications must match in full. Single files use sha256 or size and mtime."""
+    if 'split' in calibrated or 'split' in current:
+        return calibrated == current
     if calibrated.get('sha256') and current.get('sha256'):
         return calibrated['sha256'] == current['sha256']
     return (calibrated.get('bytes'), calibrated.get('mtime_ns')) == (current.get('bytes'), current.get('mtime_ns'))

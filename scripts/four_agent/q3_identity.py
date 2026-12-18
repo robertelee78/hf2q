@@ -1,7 +1,7 @@
 """ADR-063 Q3 frozen campaign identities: arm binaries, model, peer build, harness, Python and host.
 
 Recorded once at campaign start and recomputed before every run; any difference halts the campaign.
-Models are never hashed inline (q5_artifacts: conversion-receipt digest or size + mtime).
+Weights are never hashed inline (q5_artifacts: receipt digest, size + mtime or sealed split inventory).
 """
 import os
 from pathlib import Path
@@ -91,15 +91,18 @@ def native_arms(plan):
 
 
 def same_model(ids, native=()):
-    keys = set()
+    first = None
     for name, identity in ids["arms"].items():
         if name in native:
             continue
         artifact = identity["artifact"]
         if artifact is None:
             return False
-        keys.add(artifact["sha256"] or (artifact["path"], artifact["bytes"]))
-    return len(keys) == 1
+        key = artifact if "split" in artifact else artifact["sha256"] or (artifact["path"], artifact["bytes"])
+        if first is not None and key != first:
+            return False
+        first = key
+    return first is not None
 
 
 # Arm overrides outside the controls identity: the client approval template must be regenerated whenever
@@ -135,7 +138,8 @@ def controls_identity(plan, ids):
         artifact = identity["artifact"] or {}
         arms[name] = {"engine_kind": spec["engine_kind"], "case_sha256": spec["case_sha256"],
                       "binary_sha256": identity["binary"]["sha256"],
-                      "model": {"sha256": artifact.get("sha256"), "bytes": artifact.get("bytes")},
+                      "model": artifact if "split" in artifact else
+                               {"sha256": artifact.get("sha256"), "bytes": artifact.get("bytes")},
                       "overrides": override_identity(spec, identity)}
         if name in ("stock", "experiment"):
             arms[name]["commit"] = plan["declared"][name]["commit"]
