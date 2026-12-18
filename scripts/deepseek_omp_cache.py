@@ -144,7 +144,7 @@ def cancellations(port):
     return int(count)
 
 
-def direct_stream(port, body, directory, trace=None, *, timeout=TIMEOUT):
+def direct_stream(port, body, directory, trace=None, *, timeout=TIMEOUT, barrier=None):
     """A cancellation must drop the *upstream* connection; no draining intermediary."""
     directory.mkdir()
     payload = encode(body)
@@ -158,6 +158,9 @@ def direct_stream(port, body, directory, trace=None, *, timeout=TIMEOUT):
     total = 0
     try:
         with (directory / 'response.http').open('xb') as out, socket.create_connection(('127.0.0.1', port), 10) as sock:
+            if barrier is not None:
+                barrier.wait(timeout=timeout)
+                sock.settimeout(timeout)
             deadline = time.monotonic() + timeout
             record['started_ns'] = time.monotonic_ns()
             sock.sendall(wire)
@@ -189,6 +192,13 @@ def direct_stream(port, body, directory, trace=None, *, timeout=TIMEOUT):
                 framing.feed(block, now)
             require(trace is None, 'cancel stream completed before disconnect')
             framing.finish()
+            if barrier is not None:
+                # The B6 reference includes connection-close EOF, not just
+                # the final SSE event. Use the same endpoint here.
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, 'stream deadline before EOF')
+                sock.settimeout(remaining)
+                require(not sock.recv(1), 'unexpected bytes after final chunk')
             record['complete'] = True
     finally:
         record.update(finished_ns=time.monotonic_ns(), response_sha256=response_hash.hexdigest())
