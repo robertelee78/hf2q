@@ -1,5 +1,6 @@
 //! ADR-070 S2. This route belongs only to an activated Inkling control.
 //! No model registry, GGUF resolver or ordinary serve path selects it.
+mod activation;
 mod constraints;
 mod decode;
 pub(crate) mod native;
@@ -88,9 +89,8 @@ struct Endpoint {
     context: usize,
     slots: usize,
     persistent: bool,
-    glp: Option<GlpReport>,
+    gate: Arc<activation::Gate>,
     defaults: Defaults,
-    identity: String,
     arithmetic: &'static str,
     binary_sha256: String,
     activation: String,
@@ -184,10 +184,9 @@ fn activate(
     context: usize,
     slots: usize,
     persistent: bool,
-    glp: Option<GlpReport>,
+    gate: Arc<activation::Gate>,
     mut defaults: Defaults,
     vocab: Arc<Vocabulary>,
-    identity: String,
     arithmetic: &'static str,
     binary_sha256: String,
 ) -> Result<(Router, mpsc::Receiver<Job>)> {
@@ -206,7 +205,7 @@ fn activate(
         .or(defaults.tool_thinking_token_budget);
     defaults.validate()?;
     ensure!(
-        !identity.is_empty() && (1..=1_048_576).contains(&context),
+        !gate.identity.is_empty() && (1..=1_048_576).contains(&context),
         "invalid Inkling activation"
     );
     ensure!(app.config.queue_capacity > 0, "a bounded queue is required");
@@ -216,17 +215,20 @@ fn activate(
         context,
         slots,
         persistent,
-        glp,
+        gate,
         defaults,
         vocab,
-        identity,
         arithmetic,
         binary_sha256,
         activation: uuid::Uuid::new_v4().simple().to_string(),
         queue,
         outstanding: Arc::default(),
     });
-    let router = Router::new()
+    let mut router = Router::new();
+    if endpoint.gate.deferred {
+        router = router.route("/hf2q/v1/models/activate", post(activation::select));
+    }
+    let router = router
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", get(models))
         .route("/v1/models/*name", get(model))
@@ -249,11 +251,15 @@ fn activate(
         .route("/hf2q/v1/runtime", get(runtime))
         .route(
             "/readyz",
-            get(|State(e): State<Arc<Endpoint>>| async move { probe(&e.queue, e.context, true) }),
+            get(|State(e): State<Arc<Endpoint>>| async move {
+                probe(&e.queue, e.context, e.gate.loaded(), true)
+            }),
         )
         .route(
             "/health",
-            get(|State(e): State<Arc<Endpoint>>| async move { probe(&e.queue, e.context, false) }),
+            get(|State(e): State<Arc<Endpoint>>| async move {
+                probe(&e.queue, e.context, e.gate.loaded(), false)
+            }),
         )
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(from_fn_with_state(app.clone(), bearer_auth))
@@ -263,14 +269,23 @@ fn activate(
     Ok((router, jobs))
 }
 
+fn unavailable(closed: bool) -> ApiError {
+    if closed {
+        worker_failed()
+    } else {
+        ApiError::engine_failed("Inkling is not active; use /hf2q/v1/models/activate")
+    }
+}
+
 fn probe<T>(
     queue: &mpsc::Sender<T>,
     context: usize,
+    loaded: bool,
     require_ready: bool,
 ) -> Result<Json<Value>, ApiError> {
-    let ready = !queue.is_closed();
+    let ready = loaded && !queue.is_closed();
     if require_ready && !ready {
-        return Err(worker_failed());
+        return Err(unavailable(queue.is_closed()));
     }
     Ok(Json(
         json!({"status":if ready {"ok"} else {"error"},"ready":ready,
@@ -282,14 +297,14 @@ fn worker_failed() -> ApiError {
     ApiError::engine_failed("Inkling worker unavailable; restart the process")
 }
 
-fn model_info(e: &Endpoint, name: &str) -> Value {
+fn model_info(e: &Endpoint, name: &str, loaded: bool) -> Value {
     json!({"id":name,"object":"model","created":0,"owned_by":"thinkingmachines",
-           "arch":ENTRY.arch,"loaded":!e.queue.is_closed(),"context_length":e.context,
+           "arch":ENTRY.arch,"loaded":loaded,"context_length":e.context,"candidate_id":e.gate.identity,
            "input_modalities":["text","image"],"output_modalities":["text"],"experimental":true})
 }
 
 async fn models(State(e): State<Arc<Endpoint>>) -> Json<Value> {
-    Json(json!({"object":"list","data":[model_info(&e, REPO)]}))
+    Json(json!({"object":"list","data":[model_info(&e, REPO, e.ready())]}))
 }
 
 async fn model(
@@ -299,22 +314,24 @@ async fn model(
     if !known_model(&name) {
         return Err(ApiError::model_not_found(&name));
     }
-    Ok(Json(model_info(&e, &name)))
+    Ok(Json(model_info(&e, &name, e.ready())))
 }
 
 async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
-    // Do not advertise the ordinary hf2q model pool or its activation API.
+    // The optional one-model gate is not the ordinary multi-model pool.
+    let (revision, policy) = e.gate.snapshot();
+    let ready = policy.is_some() && !e.queue.is_closed();
     Json(json!({
         "schema_version":"hf2q.inkling.control.v1", "model":REPO, "alias":ALIAS,
-        "revision":REVISION, "artifact":e.identity, "binary_sha256":e.binary_sha256,
-        "activation":e.activation, "arithmetic":e.arithmetic, "source_numeric":false,
-        "qualified":false, "ready":!e.queue.is_closed(), "context_length":e.context,
+        "revision":REVISION, "artifact":e.gate.identity, "binary_sha256":e.binary_sha256,
+        "activation":ready.then_some(&e.activation), "arithmetic":e.arithmetic, "source_numeric":false,
+        "qualified":false, "ready":ready, "context_length":e.context,"pool_revision":revision,
         "outstanding_requests":e.outstanding.load(Relaxed),"request_timeout_seconds":e.app.config.request_timeout_seconds,
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
-        "glp":e.glp,
+        "glp":policy,
         "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
-            "video":false,"image":true,"kv_persist":e.persistent,"model_activation":false},
+            "video":false,"image":true,"kv_persist":e.persistent,"model_activation":e.gate.deferred},
         "image_limits":{"count":MAX_IMAGES,"pixels":MAX_IMAGE_PIXELS,"tokens":MAX_IMAGE_TOKENS.min(e.context)},
     }))
 }
@@ -324,6 +341,9 @@ async fn chat(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    if !e.gate.loaded() {
+        return Err(unavailable(e.queue.is_closed()));
+    }
     let start = Instant::now();
     let metrics = &e.app.metrics;
     metrics.requests_total.fetch_add(1, Relaxed);

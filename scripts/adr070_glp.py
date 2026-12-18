@@ -26,7 +26,7 @@ import tempfile
 import time
 import uuid
 
-from adr070_protocol import MODEL, RUNTIME, check, user
+from adr070_protocol import ACTIVATE, CHAT, MODEL, RUNTIME, check, user
 from adr070_recovery import signature, traces
 from adr070_schedule import Service, schedule_rows
 
@@ -208,7 +208,7 @@ class Control:
         self.record('replace', fixture=name, sha256=info['sha256'], path=str(self.active))
 
     @contextmanager
-    def server(self, label, vector=None, zero=False):
+    def server(self, label, vector=None, zero=False, deferred=False):
         args = self.args
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
@@ -225,6 +225,8 @@ class Control:
             cmd.extend(['--glp', self.active])
         if zero:
             cmd.extend(['--glp-alpha', '0'])
+        if deferred:
+            cmd.append('--defer-load')
         cmd = list(map(str, cmd))
         self.record('launch', label=label, argv=cmd, log=str(self.log), HF2Q_UNSAFE_EXPERIMENTS='1')
         with self.log.open('xb') as log:
@@ -278,17 +280,19 @@ class Control:
         raise TimeoutError(f'{label}: {self.log}')
 
     @contextmanager
-    def activation(self, label, expected, vector=None, *, zero=False, hup=False):
+    def activation(self, label, expected, vector=None, *, zero=False, hup=False, deferred=False):
         self.load(label, hup=hup)
         client = Service(argparse.Namespace(port=self.port, timeout=self.args.timeout, mode='glp'))
         path = self.args.out / f'{label}.wire.jsonl'
         with path.open('x') as wire, redirect_stdout(wire):
+            if deferred:
+                late_load(self, client, expected, vector)
             cfg = client.exchange(RUNTIME)
             client.activation = cfg['activation']
             check(client.activation and client.activation not in self.activations, cfg)
             self.activations.add(client.activation)
             check(cfg['ready'] and not cfg['qualified'] and not cfg['source_numeric'] and cfg['slots'] == 2
-                  and cfg['capabilities']['kv_persist'] and not cfg['capabilities']['model_activation']
+                  and cfg['capabilities']['kv_persist'] and cfg['capabilities']['model_activation'] == deferred
                   and cfg['scheduler'] == 'cooperative-control' and cfg['context_length'] == 1024, cfg)
             for key in ('binary_sha256', 'artifact', 'revision', 'model', 'arithmetic', 'sampling_defaults'):
                 check(cfg[key] == expected.setdefault(key, cfg[key]), (key, cfg[key]))
@@ -376,7 +380,68 @@ def mixed(control, api, reference):
     control.record('mixed', cold=a[0], warm=b[0], rounds=sorted(prefill & decode))
 
 
+def late_load(control, client, expected, vector):
+    """A probe must never cause placement or pin the current operator file."""
+    cfg = client.exchange(RUNTIME)
+    check(cfg['capabilities']['model_activation'] and not cfg['ready'] and
+          cfg['activation'] is None and cfg['glp'] is None and cfg['artifact'] == expected['artifact'], cfg)
+    revision = cfg['pool_revision']
+    check(not client.exchange('/health')['ready'], cfg)
+    client.exchange('/readyz', expected=503)
+    client.exchange(CHAT, json.dumps(dict(model=MODEL, messages=SHORT)).encode(), expected=503)
+
+    def select(status=200, **params):
+        body = dict(model=MODEL, candidate_id=expected['artifact'])
+        body.update(params)
+        return client.exchange(ACTIVATE, json.dumps(body).encode(), expected=status)
+
+    select(404, model='not-the-pinned-model')
+    select(400, action='switch')
+    select(400, candidate_id='0' * 64)
+    select(400, expected_revision=revision + 1)
+    probe = select(action='probe', expected_revision=revision)
+    check(not probe['candidate']['loaded'] and probe['pool']['revision'] == revision, probe)
+    control.replace(vector)
+    if vector in REFUSALS:
+        select(503)
+        check(not client.exchange('/health')['ready'] and not client.exchange(RUNTIME)['ready'], cfg)
+        control.replace('writer')
+        select(503)  # a retired generation cannot be revived by replacement
+        control.rejected = True
+        return
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(select, expected_revision=revision)
+        second = pool.submit(select)
+        a, b = first.result(), second.result()
+    check(a == b and a['candidate']['loaded'] and a['pool']['revision'] == revision + 1, (a, b))
+    select(400, expected_revision=revision)
+    check(client.exchange('/readyz')['ready'], a)
+    control.record('late_load', candidate=a['candidate']['candidate_id'], revision=revision + 1, vector=vector)
+
+
+def deferred(control, expected):
+    control.session = uuid.uuid4().hex
+    # First leave without loading anything: no activation waiter may keep TERM open.
+    with control.server('dormant', 'bad-pass', deferred=True):
+        control.load('dormant')
+    with control.server('deferred', 'bad-pass', deferred=True):
+        for i, name in enumerate(('writer', 'residual')):
+            with control.activation('late-' + name, expected, name, hup=bool(i), deferred=True) as api:
+                current = observed(control, send(api, name, control.session))
+                if i:
+                    check(current[2][0] != previous[2][0], 'late replacement did not affect native scores')
+                previous = current
+        control.load('failed-late', hup=True)
+        api = Service(argparse.Namespace(port=control.port, timeout=control.args.timeout, mode='glp'))
+        with (control.args.out / 'failed-late.wire.jsonl').open('x') as wire, redirect_stdout(wire):
+            late_load(control, api, expected, 'bad-pass')
+    check(control.proc.returncode > 0 and REFUSALS['bad-pass'] in control.log.read_text(), control.log)
+    control.record('refused', label='failed-late', error=REFUSALS['bad-pass'], status=control.proc.returncode)
+
+
 def exercise(control, expected):
+    if control.args.mode == 'late':
+        return deferred(control, expected)
     for name in REFUSALS:
         with control.server(name, name, zero=True):
             control.load(name, reject=name)
@@ -412,11 +477,12 @@ def exercise(control, expected):
                     check(other == current, 'cross-session or pre-HUP activation drift')
         control.replace('bad-pass')
         control.load('invalid-reload', hup=True, reject='bad-pass')
+    deferred(control, expected)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--mode', choices=('fixtures', 'negative', 'run'), default='run')
+    parser.add_argument('--mode', choices=('fixtures', 'negative', 'late', 'run'), default='run')
     for name in ('binary', 'model', 'source'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--out', type=Path, required=True)

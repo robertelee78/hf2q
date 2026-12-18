@@ -41,6 +41,7 @@ import uuid
 
 CHAT = '/v1/chat/completions'
 RUNTIME = '/hf2q/v1/runtime'
+ACTIVATE = '/hf2q/v1/models/activate'
 MODEL = 'thinkingmachines/Inkling-2-Mini'
 TOOLS = [{'type': 'function', 'function': {
     'name': name, 'description': description,
@@ -137,7 +138,7 @@ class Recorder:
                              allow_nan=False), flush=True)
 
     def exchange(self, path, body=None, expected=200, session=None, proxy=None):
-        check(path in (CHAT, RUNTIME, '/v1/models', '/v1/embeddings', '/readyz'), path)
+        check(path in (CHAT, RUNTIME, ACTIVATE, '/v1/models', '/v1/embeddings', '/readyz', '/health'), path)
         number = next(self.sequence)
         start = time.monotonic_ns()
 
@@ -185,7 +186,9 @@ class Recorder:
                 value = json.loads(raw)
                 emit('decoded', body=value)
                 check(response.status == expected, value)
-                if expected != 200:
+                if expected == 503:
+                    check(value['error']['type'] == 'server_error' and value['error']['code'] == 'engine_failed', value)
+                elif expected != 200:
                     check(value['error']['type'] == 'invalid_request_error' and value['error']['param']
                           and value['error']['code'], value)
                 return value

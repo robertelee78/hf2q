@@ -213,6 +213,10 @@ pub struct InklingControlArgs {
     /// Verified source-preserved .hf2q.json descriptor.
     #[arg(long)]
     pub model: PathBuf,
+    /// Wait for POST /hf2q/v1/models/activate before loading the pinned model.
+    /// SIGHUP retires the generation and returns to this waiting state.
+    #[arg(long)]
+    pub defer_load: bool,
     /// Pinned local Inkling-2-Mini tokenizer assets.
     #[arg(long)]
     pub source: PathBuf,

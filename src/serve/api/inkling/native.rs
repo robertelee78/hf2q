@@ -91,6 +91,7 @@ fn serve_once(
     worker: &Worker<'_>,
     rt: &Runtime,
     binary: &str,
+    revision: u64,
     trace: &mut Option<File>,
     schedule: &mut Option<File>,
 ) -> Result<bool> {
@@ -115,26 +116,56 @@ fn serve_once(
         ..Default::default()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
-    let glp = args
-        .glp
-        .as_deref()
-        .map(|reference| load_inkling_glp(reference, args.glp_alpha))
-        .transpose()?;
-    let glp_report = glp.as_ref().map(GlpReport::from);
+    let mut app = AppState::new(config);
+    app.engine_config_template.glp_reference = args.glp.clone();
+    app.engine_config_template.glp_alpha = args.glp_alpha;
+    let load = || -> Result<_> {
+        check_gate()?;
+        let policy = app.engine_config_for_path(&args.model)?;
+        let glp = policy
+            .glp_reference
+            .as_deref()
+            .map(|reference| load_inkling_glp(reference, policy.glp_alpha))
+            .transpose()?;
+        let report = glp.as_ref().map(GlpReport::from);
+        let (targets, tower) = Target::load_serving(
+            worker,
+            &args.model,
+            context,
+            slots,
+            app.config.queue_capacity,
+            glp,
+        )?;
+        Ok((targets, tower, report))
+    };
+    let mut placed = (!args.defer_load).then(&load).transpose()?;
+    let identity = if let Some((targets, _, _)) = &placed {
+        targets[0].identity().to_owned()
+    } else {
+        // Probe only the bounded declaration; actual activation authenticates
+        // all three members and compares the result before publication.
+        let bundle = crate::core::split_artifact::resolve_split_bundle(&args.model)?
+            .context("expected Inkling descriptor")?;
+        ensure!(
+            bundle.manifest().profile == crate::core::split_artifact::INKLING_PROFILE,
+            "wrong Inkling profile"
+        );
+        bundle.manifest().text.identity_sha256.clone()
+    };
+    let gate = Arc::new(activation::Gate::new(identity, args.defer_load, revision));
+    if let Some((_, _, report)) = &mut placed {
+        gate.publish(report.take());
+    }
     let archive = archive(args)?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&args.source)?)?);
-    let (targets, tower) =
-        Target::load_serving(worker, &args.model, context, slots, config.queue_capacity, glp)?;
-    let target = &targets[0];
     let (router, mut jobs) = activate(
-        AppState::new(config),
+        app.clone(),
         context,
         slots,
         archive.is_some(),
-        glp_report,
+        gate.clone(),
         defaults,
         vocab.clone(),
-        target.identity().to_owned(),
         Target::ARITHMETIC,
         binary.to_owned(),
     )?;
@@ -149,7 +180,7 @@ fn serve_once(
             signal(SignalKind::interrupt())?,
         ))
     })?;
-    let server = rt.spawn(async move {
+    let mut server = rt.spawn(async move {
         axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 tokio::select! {
@@ -163,8 +194,46 @@ fn serve_once(
     });
     eprintln!(
         "{}",
-        json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":target.identity(), "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false})
+        json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":gate.identity, "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false,"ready":gate.loaded()})
     );
+    let (targets, tower) = if let Some((targets, tower, _)) = placed {
+        (targets, tower)
+    } else {
+        // Never retain a queue sender here: idle shutdown must release the
+        // receiver even if no client ever requests placement.
+        let ended = rt.block_on(async {
+            tokio::select! {
+                stopped = &mut server => Some(stopped),
+                _ = gate.demand.notified() => None,
+            }
+        });
+        if let Some(stopped) = ended {
+            stopped??;
+            return Ok(reload.load(Relaxed));
+        }
+        let result = load().and_then(|(targets, tower, report)| {
+            ensure!(
+                targets[0].identity() == gate.identity,
+                "Inkling candidate changed before activation"
+            );
+            Ok((targets, tower, report))
+        });
+        match result {
+            Ok((targets, tower, report)) => {
+                if stopping.load(Relaxed) {
+                    drop((tower, targets));
+                    let settled = crate::inference::device_settle::take_thread_unsettled()
+                        .map_or(Ok(()), |e| {
+                            Err(anyhow::anyhow!("Inkling activation teardown failed: {e}"))
+                        });
+                    return rt.block_on(supervise(jobs, settled, server, &reload));
+                }
+                gate.publish(report);
+                (targets, tower)
+            }
+            Err(error) => return rt.block_on(supervise(jobs, Err(error), server, &reload)),
+        }
+    };
     let result = admission::serve(targets, |targets| {
         schedule::run(
             targets, tower, archive, &mut jobs, &vocab, &stopping, trace, schedule,
@@ -209,6 +278,17 @@ pub(crate) fn run(args: &InklingControlArgs) -> Result<()> {
     let mut schedule = args.schedule.as_deref().map(evidence).transpose()?;
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
-    while serve_once(args, &worker, &rt, &binary, &mut trace, &mut schedule)? {}
+    let mut revision = 0;
+    while serve_once(
+        args,
+        &worker,
+        &rt,
+        &binary,
+        revision,
+        &mut trace,
+        &mut schedule,
+    )? {
+        revision += 2;
+    }
     Ok(())
 }
