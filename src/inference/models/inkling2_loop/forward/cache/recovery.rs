@@ -52,24 +52,26 @@ fn text(ids: &[u32]) -> Result<()> {
 
 // A closed producer profile, not request-supplied assertions of compatibility.
 // The canonical bytes (including every disabled site) must agree exactly.
-fn identity(model: &str, origin: Hash, capacity: usize) -> Result<Vec<u8>> {
+fn identity(t: &Target<'_>) -> Result<Vec<u8>> {
+    let glp = t.bank.glp.as_ref().map(|p| &p.envelope);
     let visits = VisitPlan::reference()
         .0
         .map(|v| [v.physical, v.pass, v.cache_slot, u32::from(v.global)]);
     Ok(serde_json::to_vec(&serde_json::json!({
-        "schema":"hf2q.inkling2_loop.recovery.v1", "model":model,
+        "schema":"hf2q.inkling2_loop.recovery.v1", "model":t.identity(),
         "source":REPO, "revision":REVISION, "value_mode":INKLING_PROFILE,
-        "arithmetic":Target::ARITHMETIC, "origin":hex::encode(origin),
+        "arithmetic":Target::ARITHMETIC, "origin":hex::encode(t.state.origin),
         "tokenizer":[asset_lock("tokenizer.json")["sha256"],
             asset_lock("tokenizer_config.json")["sha256"], asset_lock("tiktoken/tokenizer.model")["sha256"]],
         "renderer":"inkling2-native-s1-v1", "template":asset_lock("chat_template.jinja")["sha256"],
-        "capacity":capacity, "visits":visits.as_slice(),
+        "capacity":t.capacity, "visits":visits.as_slice(),
         "kv":"bf16-le/physical/8x128/global-full/local-1024",
         "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
         "head":"T-eager-bf16-projection/f32-softcap30/200058",
         "decoder":"serial-target", "draft":null, "draft_state":null, "capture_state":null,
         "projector":null, "image_digest":null, "image_positions":null,
-        "glp_bytes":null, "glp_sites":null, "glp_dose":null,
+        "glp_bytes":glp.map(|g| hex::encode(g.cache_identity())),
+        "glp_sites":glp.map(|g| g.vector().hook_point.as_str()), "glp_dose":glp.map(|g| g.alpha()),
         "graft_digest":null, "graft_sites":null, "graft_positions":null,
     }))?)
 }
@@ -137,7 +139,7 @@ impl Recovery {
         );
         Ok(Self {
             origin: t.state.origin,
-            identity: identity(t.identity(), t.state.origin, t.capacity)?,
+            identity: identity(t)?,
             quota: usize::try_from(plan.checkpoint_bytes())?,
             committed: None,
             archive: None,

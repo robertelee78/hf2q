@@ -293,6 +293,20 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn add_glp(&mut self) -> Result<()> {
+        // One bounded GGUF, 48 shared F32 vectors, one boundary save per lane.
+        let rows = self.capacity.min(super::super::Target::PREFILL_ROWS) as u64;
+        let plane = round(4 * W * rows, self.page)?;
+        self.owners.modifiers = sum(&[
+            round(1 << 20, self.page)?,
+            times(48, round(4 * W, self.page)?)?,
+            times(self.slots as u64, plane)?,
+        ])?;
+        self.charge = sum(&[self.charge, self.owners.modifiers])?;
+        self.largest_buffer = self.largest_buffer.max(plane);
+        Ok(())
+    }
+
     pub(super) fn add_vision(&mut self, queue: usize) -> Result<()> {
         use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_PIXELS, MAX_IMAGE_TOKENS};
         let tokens = self.capacity.min(MAX_IMAGE_TOKENS);

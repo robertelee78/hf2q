@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     cli::InklingControlArgs,
     core::inkling_encoding::InklingTokenizer,
+    inference::glp::discovery::load_inkling_glp,
     inference::models::inkling2_loop::forward::{
         admission,
         recovery::{Archive, Receipt, Recovery, Turn},
@@ -114,16 +115,23 @@ fn serve_once(
         ..Default::default()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
+    let glp = args
+        .glp
+        .as_deref()
+        .map(|reference| load_inkling_glp(reference, args.glp_alpha))
+        .transpose()?;
+    let glp_report = glp.as_ref().map(GlpReport::from);
     let archive = archive(args)?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&args.source)?)?);
     let (targets, tower) =
-        Target::load_serving(worker, &args.model, context, slots, config.queue_capacity)?;
+        Target::load_serving(worker, &args.model, context, slots, config.queue_capacity, glp)?;
     let target = &targets[0];
     let (router, mut jobs) = activate(
         AppState::new(config),
         context,
         slots,
         archive.is_some(),
+        glp_report,
         defaults,
         vocab.clone(),
         target.identity().to_owned(),

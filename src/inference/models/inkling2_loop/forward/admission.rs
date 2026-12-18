@@ -225,11 +225,13 @@ impl Drop for Queue<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Route {
     Serial,
     Bundled,
-    Serving { queue: usize },
+    Serving {
+        queue: usize,
+        glp: Option<super::steering::Plan>,
+    },
 }
 
 pub(super) fn reserve(
@@ -238,7 +240,7 @@ pub(super) fn reserve(
     set: &VerifiedSet,
     capacity: usize,
     slots: usize,
-    route: Route,
+    route: &Route,
 ) -> Result<Lease> {
     let mut plan = Plan::for_set(
         set,
@@ -247,8 +249,11 @@ pub(super) fn reserve(
         page_size()?,
         matches!(route, Route::Bundled),
     )?;
-    if let Route::Serving { queue } = route {
-        plan.add_vision(queue)?;
+    if let Route::Serving { queue, glp } = route {
+        plan.add_vision(*queue)?;
+        if glp.is_some() {
+            plan.add_glp()?;
+        }
     }
     acquire(
         resident_memory::process(),

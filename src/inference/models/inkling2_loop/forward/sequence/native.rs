@@ -302,15 +302,18 @@ impl Slot {
         // plane. The FFN writer needs the residual as its incoming live row.
         let save = write.save.take();
         std::mem::swap(&mut write.live, &mut follow.residual);
-        self.encode_writer(o, w, batch, write, true, false, &mut e)?;
+        let encoded = self.encode_writer(o, w, batch, write, true, false, &mut e);
         std::mem::swap(&mut write.live, &mut follow.residual);
-        write.save = save;
+        // Keep both saves alive through the fence. Only the attention save
+        // becomes a depth block; the FFN boundary copy is never a new block.
+        let _ffn_save = std::mem::replace(&mut write.save, save);
+        encoded?;
         e.commit_and_wait()?;
         self.check_attention_output(o, w, gates, trace)?;
         finite("residual", follow.residual.as_logical_slice()?)?;
         follow.check_mix()?;
         moe::check_visit(experts, gate, w, trace, &self.row.raw[3])?;
-        self.finish_output(write.result.as_logical_slice()?, trace)?;
+        self.finish_planes(&mut write.result, &follow.residual, trace)?;
         Ok(true)
     }
     #[allow(clippy::too_many_arguments)]
@@ -382,7 +385,8 @@ impl Slot {
         } else {
             (w.taps("attn_sconv.weight")?, 2)
         };
-        let boundary = !ffn && w.physical() % 6 == 0;
+        let expose_ffn = ffn && self.steering.as_ref().is_some_and(steering::Site::writer);
+        let boundary = expose_ffn || (!ffn && w.physical() % 6 == 0);
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], self.shape.width];
@@ -392,6 +396,11 @@ impl Slot {
             .transpose()?;
         let raw = &self.row.raw[index];
         let mut cache = self.cache();
+        if expose_ffn {
+            // Boundary emits the convolved BF16 writer without adding live.
+            // Select the FFN ring for that read only; commit uses original order.
+            std::mem::swap(&mut cache.attention_history, &mut cache.ffn_history);
+        }
         let finish = if boundary {
             state::Finish::Boundary {
                 save: data.save.as_ref().context("missing boundary block")?,

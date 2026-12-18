@@ -138,16 +138,22 @@ fn install(slots: &mut [Slot], position: usize, undo: bool, mut data: &[u16]) ->
 impl State {
     pub(super) fn new(
         pool: Rc<Pool>,
-        identity: &str,
+        bank: &Bank<'_>,
         capacity: usize,
         valid: usize,
         slots: &[Slot],
     ) -> Result<Self> {
-        let mut key = Sha256::new()
-            .chain_update(b"inkling2_loop/text/bf16-kv/f32-head/no-draft/no-modifiers/v1\0")
+        let mut key = Sha256::new().chain_update(b"inkling2_loop/text/bf16-kv/f32-head/no-draft/");
+        if let Some(plan) = &bank.glp {
+            key.update(b"glp/v1\0");
+            key.update(plan.envelope.cache_identity());
+        } else {
+            key.update(b"no-modifiers/v1\0");
+        }
+        let mut key = key
             .chain_update(Target::ARITHMETIC)
             .chain_update([0])
-            .chain_update(identity)
+            .chain_update(&bank.identity)
             .chain_update(capacity.to_le_bytes())
             .chain_update(valid.to_le_bytes());
         for v in VisitPlan::reference().0 {

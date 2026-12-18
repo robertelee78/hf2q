@@ -208,9 +208,9 @@ pub(in super::super) fn attend(
     // behind the row journal. Only a split visit needs per-slot history.
     if !finished.is_empty() {
         let mut rows = Vec::with_capacity(n);
-        for (b, write) in branches.iter_mut().zip(finished) {
+        for (b, mut write) in branches.iter_mut().zip(finished) {
             b.slot
-                .finish_output(write.result.as_logical_slice()?, &mut trace)?;
+                .finish_planes(&mut write.result, &write.live, &mut trace)?;
             rows.push(floats(&write.result)?);
         }
         return Ok(Output::Joined(rows));
@@ -283,8 +283,8 @@ pub(in super::super) fn finish(
         e.commit_and_wait()?;
         gate.check()?;
         moe::check_status(status, w)?;
-        for (lane, write) in lanes.iter_mut().zip(&writes) {
-            lane.slots[index].finish_output(write.result.as_logical_slice()?, &mut trace)?;
+        for (lane, write) in lanes.iter_mut().zip(&mut writes) {
+            lane.slots[index].finish_planes(&mut write.result, &write.live, &mut trace)?;
         }
     }
     for (lane, write) in lanes.iter_mut().zip(writes) {

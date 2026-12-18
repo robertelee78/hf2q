@@ -44,6 +44,24 @@ impl GreedyControl {
 }
 
 #[test]
+fn inkling_dose_without_a_vector_is_not_silently_ignored() {
+    use clap::Parser;
+    let err = crate::cli::Cli::try_parse_from([
+        "hf2q",
+        "inkling-control",
+        "--model",
+        "bundle.hf2q.json",
+        "--source",
+        "tokenizer",
+        "--glp-alpha",
+        "0",
+    ])
+    .unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(err.to_string().contains("--glp "));
+}
+
+#[test]
 fn reject_dangling_results_and_unsupported_media_even_alongside_text() {
     let call = json!({"role":"assistant", "tool_calls":[{
         "type":"function", "id":"a", "function":{"name":"read", "arguments":"{}"}
