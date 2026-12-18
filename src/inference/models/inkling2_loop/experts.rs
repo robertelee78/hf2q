@@ -327,11 +327,11 @@ impl Planes {
     }
 }
 
-// Reuse the map and, for NV only, one decoded plane across both projections.
+// Reuse the map and one decoded activation plane across both projections.
 // No expanded weight bank or per-expert activation padding.
 struct Grouped {
     map: MlxBuffer,
-    pairs: Option<MlxBuffer>,
+    pairs: MlxBuffer,
 }
 
 pub(super) fn grouped_words(rows: usize) -> Option<[usize; 2]> {
@@ -340,12 +340,11 @@ pub(super) fn grouped_words(rows: usize) -> Option<[usize; 2]> {
         .then_some([op::GroupedScratch::MAP_WORDS, rows * S * H])
 }
 
-fn group_shape(f: Format, stride: u32, valid: &[u32]) -> Option<[usize; 2]> {
+fn group_shape(stride: u32, valid: &[u32]) -> Option<[usize; 2]> {
     if valid.iter().any(|&v| v != stride) {
         return None;
     }
-    let [map, pairs] = grouped_words(stride as usize * valid.len())?;
-    Some([map, if f == Format::Nv { pairs } else { 0 }])
+    grouped_words(stride as usize * valid.len())
 }
 
 pub struct Workspace {
@@ -374,7 +373,7 @@ impl Workspace {
             let (c, s) = f.activation(k);
             c + s + f.factor()
         };
-        let extra = group_shape(f, stride, valid).map_or(0, |[map, pairs]| 4 * (map + pairs));
+        let extra = group_shape(stride, valid).map_or(0, |[map, pairs]| 4 * (map + pairs));
         Ok(extra
             + stride as usize
                 * valid.len()
@@ -393,12 +392,10 @@ impl Workspace {
         );
         let format = Format::layer(physical)?;
         let rows = stride as usize * valid.len();
-        let grouped = match group_shape(format, stride, valid) {
-            Some([words, pairs]) => Some(Grouped {
+        let grouped = match group_shape(stride, valid) {
+            Some([words, _]) => Some(Grouped {
                 map: alloc(d, DType::U32, &[words])?,
-                pairs: (pairs != 0)
-                    .then(|| alloc(d, DType::F32, &[rows * S, H]))
-                    .transpose()?,
+                pairs: alloc(d, DType::F32, &[rows * S, H])?,
             }),
             None => None,
         };
@@ -484,7 +481,7 @@ impl Workspace {
                     status,
                     op::GroupedScratch {
                         map: &g.map,
-                        pairs: g.pairs.as_ref(),
+                        pairs: Some(&g.pairs),
                     },
                 )
             } else {

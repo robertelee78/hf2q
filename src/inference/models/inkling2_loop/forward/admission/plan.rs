@@ -221,8 +221,8 @@ impl Lane {
             )?;
             let saved = b(2 * locals * K * rows + 8 * n * (K + W))?;
             let grouped = match experts::grouped_words(rows as usize) {
-                // NV and MX each retain a map; only NV expands activation pairs.
-                Some([map, pairs]) => sum(&[times(2, f(map as u64)?)?, f(pairs as u64)?])?,
+                // NV and MX each retain one map and one reusable activation plane.
+                Some([map, pairs]) => times(2, sum(&[f(map as u64)?, f(pairs as u64)?])?)?,
                 None => 0,
             };
             // Four persistent prompt gates: input, message, paired rows,

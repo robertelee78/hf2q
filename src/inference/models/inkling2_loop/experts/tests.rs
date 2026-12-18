@@ -22,12 +22,8 @@ fn physical_bank_and_lane_admission() -> Result<()> {
         let token = Workspace::bytes(p, 1, &[1])?;
         assert_eq!(Workspace::bytes(p, 17, &[17, 1, 0, 3])?, 68 * token);
         // Grouped scratch is paid once for both projections, not for a
-        // masked cohort or one-row decode. Only NV needs a decoded plane.
-        let extra = if p < 20 {
-            4 * (op::GroupedScratch::MAP_WORDS + 96 * S * H)
-        } else {
-            4 * op::GroupedScratch::MAP_WORDS
-        };
+        // masked cohort or one-row decode. Both formats stage activations.
+        let extra = 4 * (op::GroupedScratch::MAP_WORDS + 96 * S * H);
         assert_eq!(Workspace::bytes(p, 96, &[96])?, 96 * token + extra);
         assert_eq!(Workspace::bytes(p, 96, &[95])?, 96 * token);
     }
@@ -260,7 +256,10 @@ fn checkpoint_packed_route() -> Result<()> {
     let oracle = Command::new("python3")
         .args([
             "-B",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/adr070_expert_probe.py"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/adr070_expert_probe.py"
+            ),
         ])
         .env("VECLIB_MAXIMUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1")

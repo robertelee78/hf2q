@@ -170,7 +170,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// operations, its state shader, tests and the version pair changed.
 /// Re-reviewed 0.29.26 -> 0.29.28 (`7c8dfdb` -> `5231943`): the DeepSeek
 /// attention bank and Inkling changes leave Gemma routing and selection unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.28";
+/// Re-reviewed 0.29.28 -> 0.29.29 (`5231943` -> `36647aa`): only Inkling
+/// expert staging, its tests and the version pair changed.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.29";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
