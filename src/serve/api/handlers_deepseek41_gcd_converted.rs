@@ -409,6 +409,19 @@ fn schema_and_tools(target: &mut Target) -> Result<()> {
         )?;
         assert_eq!(answer.content, object);
         assert_eq!(answer.finish, "stop");
+        // With no client controls, keep trying to reason until the server
+        // closes the span. The answer must still satisfy the original schema.
+        let answer = target.run(
+            "schema_default_effort",
+            &config,
+            json!({
+                "stream": stream, "response_format": response, "max_tokens": 32,
+                "logit_bias": target.bias(&[("inspect",100.)])
+            }),
+        )?;
+        expected.reasoning = "inspect".repeat(24);
+        assert_eq!(answer, expected);
+        expected.reasoning.clear();
         let answer = target.run(
             "schema_thinking_auto",
             &config,

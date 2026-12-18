@@ -522,7 +522,7 @@ fn deepseek41_efforts_drive_native_prompt_budget_and_request_limits() {
     let reg = Some(&registry::DEEPSEEK41);
     let encoding = engine::ChatEncoding::for_model(reg, "not a Jinja path");
     for (wire, native, ceiling, limit) in [
-        (json!(null), 75, None, 65_536),
+        (json!(null), 75, Some(8192), 65_536),
         (json!("none"), 0, None, 8_192),
         (json!("minimal"), 0, None, 8_192),
         (json!("low"), 50, Some(512), 65_536),
@@ -562,6 +562,50 @@ fn deepseek41_efforts_drive_native_prompt_budget_and_request_limits() {
             |_| Ok(Arc::new(vec![7])),
         ).unwrap();
         assert_eq!(result.thinking_budget, ceiling, "{wire}");
+    }
+}
+
+#[test]
+fn deepseek41_effort_omitted_uses_native_ceiling_only_for_open_thinking() {
+    let resolve = |reg, thinking, choice, limit, client: Option<usize>, slot_aware| {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "loaded-alias",
+            "messages": [{"role": "user", "content": "fix ports"}],
+            "max_tokens": limit,
+            "thinking_token_budget": client
+        })).unwrap();
+        let controls = reasoning_controls_from_request(&req, reg).unwrap();
+        resolve_thinking_budget_policy(
+            reg, ReasoningChannel::DeepSeekTier, &controls, thinking, &choice,
+            limit, qwen_tool_chain_state(&req.messages), None, Some(512), false, slot_aware,
+            |_| Ok(Arc::new(vec![7])),
+        )
+    };
+    let v41 = Some(&registry::DEEPSEEK41);
+    let auto = ToolChoiceValue::Auto;
+    let short = resolve(v41, true, auto.clone(), 2048, None, true).unwrap();
+    assert_eq!(short.thinking_budget, Some(1536));
+    assert_eq!(short.reasoning_close_tokens.as_deref().unwrap().as_slice(), &[7]);
+    for (reg, thinking) in [(v41, false), (Some(&registry::DEEPSEEK4), true)] {
+        let result = resolve(reg, thinking, auto.clone(), 2048, None, true).unwrap();
+        assert_eq!(result.thinking_budget, None);
+        assert_eq!(result.dropped_budget, None);
+    }
+    for choice in [ToolChoiceValue::Required, ToolChoiceValue::Function("read_file".into())] {
+        let tool = resolve(v41, true, choice, 2048, None, true).unwrap();
+        assert_eq!(tool.thinking_budget, Some(512));
+        assert!(tool.deepseek_required_tool_mode);
+    }
+    for (client, expected) in [(300, 300), (10_000, 8192)] {
+        let result = resolve(v41, true, auto.clone(), 16_384, Some(client), true).unwrap();
+        assert_eq!(result.thinking_budget, Some(expected));
+    }
+    assert!(resolve(v41, true, auto.clone(), 2048, Some(2048), true).is_err());
+    assert!(resolve(v41, true, auto.clone(), 2048, Some(300), false).is_err());
+    for (limit, slot_aware) in [(2048, false), (2, true)] {
+        let result = resolve(v41, true, auto.clone(), limit, None, slot_aware).unwrap();
+        assert_eq!(result.thinking_budget, None);
+        assert_eq!(result.dropped_budget.unwrap().0, 8192);
     }
 }
 
