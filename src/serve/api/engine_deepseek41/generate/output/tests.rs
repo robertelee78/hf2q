@@ -78,6 +78,52 @@ fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
 }
 
 #[test]
+fn incremental_policy_follows_only_settled_stream_boundaries() -> Result<()> {
+    let params = SamplingParams {
+        reasoning_forced_open: true,
+        tool_call_policy: ToolCallPolicy::Constrained,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
+    let unary = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
+    assert!(!unary.incremental());
+    assert!(stream.incremental());
+    for (fragment, visible) in [
+        ("inspect</think>\n\n<｜DSML｜ ca", true),
+        ("lls>\n<｜DSML｜ invoke name=\"read\">\n", false),
+        (
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">lib.rs</｜DSML｜ parameter>\n",
+            false,
+        ),
+        ("</｜DSML｜ invoke>\n</｜DSML｜ calls>", true),
+    ] {
+        let before = stream.incremental();
+        stream.push(fragment, &[], None)?;
+        assert_eq!(stream.incremental(), before);
+        stream.publish(Some(&tx))?;
+        assert_eq!(stream.incremental(), visible);
+    }
+    stream.finish("tool_calls", Some(&tx))?;
+    let mut calls = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let GenerationEvent::ToolCallDelta {
+            name: Some(name),
+            arguments: Some(args),
+            ..
+        } = event
+        {
+            calls.push((name, serde_json::from_str::<serde_json::Value>(&args)?));
+        }
+    }
+    assert_eq!(
+        calls,
+        [("read".to_string(), serde_json::json!({"path":"lib.rs"}))]
+    );
+    Ok(())
+}
+
+#[test]
 fn prose_and_calls_round_trip_across_verified_block_boundaries() -> Result<()> {
     use crate::core::deepseek_v41_encoding::{encode_json, EncodeOptions, ThinkingMode, EOS};
 

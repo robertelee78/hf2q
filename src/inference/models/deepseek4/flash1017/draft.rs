@@ -11,7 +11,7 @@ use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use std::ops::Range;
 
 mod seed;
-pub(super) use seed::Seed;
+pub(super) use seed::{PackedTaps, Seed};
 
 const WINDOW: usize = 128;
 const DIM: usize = 512;
@@ -88,6 +88,18 @@ pub struct MainTaps {
     pub(super) projected: Option<Projected>,
 }
 
+fn allocate_rows(
+    device: &MlxDevice,
+    cfg: &Deepseek4Config,
+    rows: usize,
+) -> Result<(MlxBuffer, MlxBuffer)> {
+    let width = cfg.hidden_size as usize * STAGES;
+    let mut mean = alloc_host_input(device, DType::F32, vec![rows, 4], "HC mean")?;
+    mean.as_mut_slice::<f32>()?.fill(0.25);
+    let values = alloc_persistent(device, DType::F32, vec![rows, width], "DSpark main inputs")?;
+    Ok((values, mean))
+}
+
 impl MainTaps {
     #[cfg(test)]
     pub(crate) fn verify_private(&mut self, eligible: bool, reject: bool) -> Result<()> {
@@ -133,14 +145,12 @@ impl MainTaps {
             (1..=MAX_ENGRAM_CHUNK_TOKENS).contains(&rows),
             "invalid tap length"
         );
-        let width = cfg.hidden_size as usize * STAGES;
-        let mut mean = alloc_host_input(device, DType::F32, vec![rows, 4], "HC mean")?;
-        mean.as_mut_slice::<f32>()?.fill(0.25);
+        let (values, mean) = allocate_rows(device, cfg, rows)?;
         Ok(Self {
             slot: cfg.clone(),
             lane,
             start,
-            values: alloc_persistent(device, DType::F32, vec![rows, width], "DSpark main inputs")?,
+            values,
             mean,
             projected: None,
         })
@@ -182,25 +192,35 @@ impl MainTaps {
         layer: usize,
         state: &MlxBuffer,
     ) -> Result<()> {
-        let Some(index) = layer.checked_sub(self.slot.layer_plans.len() - STAGES) else {
-            return Ok(());
-        };
-        let mean = graph.collapse(state, &self.mean)?;
-        let hidden = graph.shape.hidden_dim();
-        graph.session.barrier_between(&[&mean], &[&self.values]);
-        dispatch_feature_concat_f32(
-            graph.session.encoder_mut(),
-            graph.registry,
-            graph.device.metal_device(),
-            &mean,
-            &self.values,
-            graph.rows.try_into()?,
-            hidden as u32,
-            (index * hidden) as u32,
-            (STAGES * hidden) as u32,
-        )?;
-        Ok(())
+        record(graph, layer, state, &self.mean, &self.values)
     }
+}
+
+fn record(
+    graph: &mut Encode<'_, '_>,
+    layer: usize,
+    state: &MlxBuffer,
+    weights: &MlxBuffer,
+    values: &MlxBuffer,
+) -> Result<()> {
+    let Some(index) = layer.checked_sub(graph.cfg.layer_plans.len() - STAGES) else {
+        return Ok(());
+    };
+    let mean = graph.collapse(state, weights)?;
+    let hidden = graph.shape.hidden_dim();
+    graph.session.barrier_between(&[&mean], &[values]);
+    dispatch_feature_concat_f32(
+        graph.session.encoder_mut(),
+        graph.registry,
+        graph.device.metal_device(),
+        &mean,
+        values,
+        graph.rows.try_into()?,
+        hidden as u32,
+        (index * hidden) as u32,
+        (STAGES * hidden) as u32,
+    )?;
+    Ok(())
 }
 
 pub struct DraftBlock {

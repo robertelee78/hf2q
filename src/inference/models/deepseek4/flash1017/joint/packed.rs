@@ -22,6 +22,7 @@ impl<'a> Encode<'a, '_> {
         width: usize,
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
         prefix: &mut Option<mlx_native::CommandEncoder>,
+        bank: Option<&draft::PackedTaps>,
     ) -> Result<()> {
         // Physical slot order is also the Engram gather order. Undo the
         // permutation only when publishing the logits to the caller.
@@ -48,6 +49,9 @@ impl<'a> Encode<'a, '_> {
             let _layer = LayerScratch::enter(&mut scratch);
             let injected = self.layer_engram(layer, &input, selected, width, None)?;
             let state = injected.as_ref().unwrap_or(&input);
+            if let Some(bank) = bank {
+                bank.record(self, layer, state)?;
+            }
             let (x, post, comb) = self.hc_pre(layer, "attn", state, &ffn, &attn)?;
             let y = self
                 .packed_attention(layer, &x, lanes, phases)
