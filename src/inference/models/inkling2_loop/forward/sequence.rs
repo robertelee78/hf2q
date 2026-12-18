@@ -448,7 +448,7 @@ impl Slot {
             let depth::Ffn::Host(values) = x else {
                 anyhow::bail!("tiny fixture has no message controller")
             };
-            let out = moe::apply(o, w, &values, trace)?;
+            let out = moe::tiny(o, w, &values, trace)?;
             let batch = self.stage_output(w, residual, &out)?;
             self.writer(o, w, batch, write, true, trace, None)?;
             return self.finish_output(write.result.as_logical_slice()?, trace);
@@ -460,6 +460,7 @@ impl Slot {
         self.finish_output(write.result.as_logical_slice()?, trace)
     }
 
+    #[cfg(test)]
     fn stage_output(&mut self, w: &Weights, residual: &[f32], out: &[f32]) -> Result<state::Batch> {
         let batch = self.pending_batch(w, residual)?;
         ensure!(out.len() == w.width(), "incorrect FFN width");

@@ -167,29 +167,67 @@ pub(in super::super) fn finish(
     lanes: &mut [&mut Target<'_>],
     w: &Weights,
     v: Visit,
-    out: &[f32],
-    trace: &mut Trace,
+    experts: &mut moe::Scratch,
+    live: &MlxBuffer,
+    gate: &depth::Gate,
+    mut e: mlx_native::CommandEncoder,
 ) -> Result<()> {
-    let mut e = lanes[0].ops.device.command_encoder()?;
-    let mut writes = Vec::with_capacity(lanes.len());
     let index = v.cache_slot as usize;
-    for (lane, y) in lanes.iter_mut().zip(out.chunks_exact(WIDTH)) {
-        let p = lane.pending.as_ref().unwrap();
-        let residual = &p.ffn.as_ref().unwrap().residual;
-        let slot = &mut lane.slots[index];
-        let batch = slot.stage_output(w, residual, y)?;
-        let mut write = native::Writeback::row(lane.ops.device, residual)?;
-        slot.encode_writer(&lane.ops, w, batch, &mut write, true, false, &mut e)?;
+    let mut trace = Trace::default();
+    let mut writes = Vec::with_capacity(lanes.len());
+    let row = |plane: &MlxBuffer, i: usize| -> Result<MlxBuffer> {
+        Ok(plane
+            .slice_view((4 * i * WIDTH) as u64, WIDTH)
+            .with_shape(vec![1, WIDTH])?)
+    };
+    // A single-lane reservation owns only the lane's own expert workspace.
+    if let [lane] = lanes {
+        let mut write = native::Writeback::new(lane.ops.device, row(live, 0)?)?;
+        lane.slots[index].experts(
+            &mut lane.ops,
+            w,
+            &mut write,
+            depth::Ffn::Gated(gate, e),
+            &mut trace,
+        )?;
         writes.push(write);
+    } else {
+        let (raw, status) = experts.packed(&lanes[0].ops, w, &gate.result, &mut e)?;
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let residual = &lane
+                .pending
+                .as_ref()
+                .unwrap()
+                .ffn
+                .as_ref()
+                .unwrap()
+                .residual;
+            let slot = &mut lane.slots[index];
+            let batch = slot.pending_batch(w, residual)?;
+            let mut write = native::Writeback::new(lane.ops.device, row(live, i)?)?;
+            // Both consumers round F32 on read. Keep the root alive through
+            // the fence; restore slot ownership even on an encoding error.
+            let mut view = row(raw, i)?;
+            std::mem::swap(&mut slot.row.raw[3], &mut view);
+            let result = slot.encode_writer(&lane.ops, w, batch, &mut write, true, false, &mut e);
+            std::mem::swap(&mut slot.row.raw[3], &mut view);
+            result?;
+            writes.push(write);
+        }
+        e.commit_and_wait()?;
+        gate.check()?;
+        moe::check_status(status, w)?;
+        for (lane, write) in lanes.iter_mut().zip(&writes) {
+            lane.slots[index].finish_output(write.result.as_logical_slice()?, &mut trace)?;
+        }
     }
-    e.commit_and_wait()?;
     for (lane, write) in lanes.iter_mut().zip(writes) {
         let p = lane.pending.as_mut().unwrap();
-        let slot = &mut lane.slots[index];
-        let result = floats(&write.result)?;
-        slot.finish_output(&result, trace)?;
-        p.live = result;
-        ensure!(slot.cursor() == lane.cursor, "wrong joint FFN position");
+        p.live = floats(&write.result)?;
+        ensure!(
+            lane.slots[index].cursor() == lane.cursor,
+            "wrong joint FFN position"
+        );
         p.ffn = None;
         p.logical += 1;
     }

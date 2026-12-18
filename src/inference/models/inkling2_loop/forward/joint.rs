@@ -52,7 +52,7 @@ struct Wave {
 }
 
 impl Scratch {
-    fn wave(&mut self, d: &MlxDevice, n: usize) -> Result<&mut Wave> {
+    fn wave(&mut self, d: &MlxDevice, n: usize) -> Result<(&mut Wave, &mut moe::Scratch)> {
         if self.wave.as_ref().is_none_or(|x| x.live.shape()[0] != n) {
             self.wave = None;
             let plane = || alloc(d, DType::F32, &[n, WIDTH]);
@@ -63,7 +63,7 @@ impl Scratch {
                 bank: [plane()?, plane()?],
             });
         }
-        Ok(self.wave.as_mut().unwrap())
+        Ok((self.wave.as_mut().unwrap(), &mut self.experts))
     }
 }
 
@@ -74,16 +74,28 @@ impl Wave {
             dst.as_logical_mut_slice::<f32>()?[row * WIDTH..(row + 1) * WIDTH].copy_from_slice(src);
             Ok(())
         };
-        copy(&mut self.live, &p.live)?;
         ensure!(p.blocks.len() == blocks, "wrong joint depth stack");
         for (dst, src) in self.blocks.iter_mut().zip(&p.blocks) {
             copy(dst, src)?;
         }
-        if v.pass > 1 {
-            let prior = p.bank.as_deref().context("missing message bank")?;
-            ensure!(prior.len() == 2, "wrong joint message bank");
-            for (dst, src) in self.bank.iter_mut().zip(prior) {
-                copy(dst, src)?;
+        if let Some(a) = &p.ffn {
+            copy(&mut self.live, &a.residual)?;
+            if v.pass > 1 {
+                let message = a
+                    .messages
+                    .as_deref()
+                    .and_then(|x| x.get(3))
+                    .context("missing joint FFN message")?;
+                self.gates.restore_ffn(row, message)?;
+            }
+        } else {
+            copy(&mut self.live, &p.live)?;
+            if v.pass > 1 {
+                let prior = p.bank.as_deref().context("missing message bank")?;
+                ensure!(prior.len() == 2, "wrong joint message bank");
+                for (dst, src) in self.bank.iter_mut().zip(prior) {
+                    copy(dst, src)?;
+                }
             }
         }
         Ok(())
@@ -93,7 +105,7 @@ impl Wave {
 fn attention(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit) -> Result<()> {
     let ctl = bank.depth.as_ref().context("missing joint controller")?;
     let mut scratch = bank.joint.borrow_mut();
-    let wave = scratch.wave(lanes[0].ops.device, lanes.len())?;
+    let (wave, _) = scratch.wave(lanes[0].ops.device, lanes.len())?;
     let blocks = (v.physical as usize).div_ceil(6);
     let mut branches = Vec::with_capacity(lanes.len());
     for (i, lane) in lanes.iter_mut().enumerate() {
@@ -137,33 +149,25 @@ fn attention(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Vis
 }
 
 fn experts(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit) -> Result<()> {
-    let mut trace = Trace::default();
-    let mut inputs = Vec::with_capacity(lanes.len());
-    for lane in lanes.iter_mut() {
-        let p = lane.pending.as_ref().unwrap();
-        let a = p.ffn.as_ref().unwrap();
-        inputs.push(depth::ffn(
-            &mut lane.ops,
-            w,
-            &a.residual,
-            &p.blocks,
-            a.messages.as_deref(),
-            &mut trace,
-        )?);
+    let ctl = bank.depth.as_ref().context("missing joint controller")?;
+    let mut scratch = bank.joint.borrow_mut();
+    let (wave, experts) = scratch.wave(lanes[0].ops.device, lanes.len())?;
+    let blocks = v.physical as usize / 6 + 1;
+    for (i, lane) in lanes.iter().enumerate() {
+        wave.stage(i, lane.pending.as_ref().unwrap(), blocks, v)?;
     }
-    let out = if lanes.len() == 1 {
-        moe::apply(&mut lanes[0].ops, w, &inputs[0], &mut trace)?
-    } else {
-        bank.joint
-            .borrow_mut()
-            .experts
-            .packed(&lanes[0].ops, w, &inputs)?
-    };
-    ensure!(
-        out.len() == lanes.len() * WIDTH,
-        "truncated joint expert result"
-    );
-    packed::finish(lanes, w, v, &out, &mut trace)
+    let (paths, cmd) = wave.gates.encode(
+        &lanes[0].ops,
+        ctl,
+        w,
+        v,
+        &wave.blocks[..blocks],
+        &wave.live,
+        &[],
+        true,
+    )?;
+    packed::finish(lanes, w, v, experts, &wave.live, &paths[0], cmd)?;
+    wave.gates.check(v, true)
 }
 
 fn head(lanes: &mut [&mut Target<'_>], w: &Weights) -> Result<Vec<Row>> {

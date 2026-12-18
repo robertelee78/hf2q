@@ -387,6 +387,15 @@ impl Gates {
             .collect())
     }
 
+    // The FFN can resume with a different packed width or lane order.
+    pub(super) fn restore_ffn(&mut self, row: usize, message: &[f32]) -> Result<()> {
+        ensure!(message.len() == WIDTH, "invalid joint FFN message");
+        let offset = (3 * self.messages.rows + row) * WIDTH;
+        self.messages.values.as_logical_mut_slice::<f32>()?[offset..offset + WIDTH]
+            .copy_from_slice(message);
+        Ok(())
+    }
+
     // Message four is consumed by FFN, potentially after a scheduler yield.
     // Do not reuse its plane when overwriting the attention depth mix.
     #[allow(clippy::too_many_arguments)]

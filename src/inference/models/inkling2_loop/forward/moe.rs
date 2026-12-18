@@ -68,83 +68,36 @@ impl Scratch {
         })))
     }
 
-    pub(super) fn packed(
-        &mut self,
+    pub(super) fn packed<'a>(
+        &'a mut self,
         o: &Ops<'_>,
-        w: &Weights,
-        rows: &[Vec<f32>],
-    ) -> Result<Vec<f32>> {
-        let n = rows.len();
+        w: &'a Weights,
+        input: &MlxBuffer,
+        command: &mut mlx_native::CommandEncoder,
+    ) -> Result<(&'a MlxBuffer, &'a MlxBuffer)> {
+        let n = input.shape()[0];
         if self.0.as_ref().is_none_or(|s| s.input.shape()[0] != n) {
             self.0 = None;
             *self = Self::allocate(o.device, n)?;
         }
-        dispatch(
-            self,
+        let Prepared {
+            workspace,
+            status,
+            layer,
+            ..
+        } = prepare(self, w)?;
+        workspace.encode(
+            command,
+            &mut o.registry.borrow_mut(),
             o.device,
-            o.registry,
-            w,
-            rows.iter().map(Vec::as_slice),
-            &mut Trace::default(),
-        )
+            layer,
+            1,
+            &[1; 4][..n],
+            input,
+            status,
+        )?;
+        Ok((&workspace.accumulated, status))
     }
-}
-
-pub(super) fn apply(
-    o: &mut Ops<'_>,
-    w: &Weights,
-    x: &[f32],
-    trace: &mut Trace,
-) -> Result<Vec<f32>> {
-    ensure!(x.len() == w.width(), "wrong Inkling MoE input width");
-    #[cfg(test)]
-    if w.width() == 32 {
-        return tiny(o, w, x, trace);
-    }
-    dispatch(
-        &mut o.scratch,
-        o.device,
-        o.registry,
-        w,
-        std::iter::once(x),
-        trace,
-    )
-}
-
-fn dispatch<'a>(
-    scratch: &mut Scratch,
-    device: &MlxDevice,
-    registry: &RefCell<KernelRegistry>,
-    w: &Weights,
-    rows: impl ExactSizeIterator<Item = &'a [f32]>,
-    trace: &mut Trace,
-) -> Result<Vec<f32>> {
-    let mut command = device.command_encoder()?;
-    let valid = &[1; 4][..rows.len()];
-    let Prepared {
-        workspace,
-        input,
-        status,
-        layer,
-    } = prepare(scratch, w)?;
-    pack(input, rows)?;
-    let output = workspace.encode(
-        &mut command,
-        &mut registry.borrow_mut(),
-        device,
-        layer,
-        1,
-        valid,
-        input,
-        status,
-    )?;
-    command.commit_and_wait()?;
-    check_status(status, w)?;
-    let result = floats(output)?;
-    if trace.enabled() {
-        capture(trace, workspace, layer, input, &workspace.accumulated)?;
-    }
-    Ok(result)
 }
 
 struct Prepared<'s> {
@@ -619,7 +572,7 @@ fn activation(
 }
 
 #[cfg(test)]
-fn tiny(o: &mut Ops<'_>, w: &Weights, x: &[f32], trace: &mut Trace) -> Result<Vec<f32>> {
+pub(super) fn tiny(o: &mut Ops<'_>, w: &Weights, x: &[f32], trace: &mut Trace) -> Result<Vec<f32>> {
     const N: usize = 32;
     const E: usize = 12;
     let logits = o.linear(w.get("ffn_gate_inp.weight")?, x, false)?;
