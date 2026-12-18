@@ -202,8 +202,8 @@ impl Lane {
         // A suspended prompt tile retains two row sets (local/global), one
         // expert workspace pair, loop state, stream uploads and a compact
         // undo. Round rows separately to upper-bound every ragged tail.
-        // Only local KV can wrap. The split path has <=64 row-partitions
-        // total and is never used on the full-width first block.
+        // Only local KV can wrap. One global prompt plane is shared across
+        // visits; a split tile needs at least two rows after the first block.
         let rows = u64::from(capacity).min(super::super::Target::PREFILL_ROWS as u64);
         let prompt_scratch = if rows == 1 {
             0
@@ -236,10 +236,16 @@ impl Lane {
                     b(rows * W)?,
                 ])?,
             )?;
+            let partitions = if u64::from(capacity) > WINDOW + 1 {
+                (rows * u64::from(capacity).div_ceil(WINDOW))
+                    .min(super::super::Target::PREFILL_PARTITIONS as u64)
+            } else {
+                0
+            };
             sum(&[
                 tile,
                 saved,
-                f(64 * 24 * 130)?,
+                f(partitions * 24 * 130)?,
                 grouped,
                 gates,
                 f(rows * 10)?,

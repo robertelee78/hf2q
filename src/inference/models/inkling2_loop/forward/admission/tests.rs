@@ -51,6 +51,13 @@ fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()
     let short = Plan::build(bank(false), 1024, 1, PAGE)?;
     let split = Plan::build(bank(false), 1025, 1, PAGE)?;
     assert_eq!(split.owners.scratch - short.owners.scratch, 9 * 2 * PAGE);
+    let tiled = Plan::build(bank(false), 8192, 1, PAGE)?;
+    let prompt = (128_u64 * 8 * 24 * 130 * 4).next_multiple_of(PAGE);
+    let decoder = (8_u64 * 24 * 130 * 4).next_multiple_of(PAGE);
+    assert_eq!(
+        tiled.owners.scratch - short.owners.scratch,
+        9 * decoder + prompt
+    );
     Ok(())
 }
 

@@ -174,7 +174,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// expert staging, its tests and the version pair changed.
 /// Re-reviewed 0.29.29 -> 0.29.30 (`36647aa` -> `12c96d2`): only Inkling
 /// state validation, its shader and tests, and the version pair changed.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.30";
+/// Re-reviewed 0.29.30 -> 0.29.31 (`12c96d2` -> `4b64297`): only the Inkling
+/// serial tile constructor, its tests and the version pair changed.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.31";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

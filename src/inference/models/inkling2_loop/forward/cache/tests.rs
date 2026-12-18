@@ -637,8 +637,10 @@ fn prompt_tiles() -> Result<()> {
         (0, 5),
         (1021, 6),
         (1024, 5),
+        (1024, 128),
         (2046, 6),
         (8192, 7),
+        (8192, 17),
         (0, 127),
         (896, 129),
         (0, 133),
@@ -740,6 +742,9 @@ fn prompt_tiles() -> Result<()> {
             }
             assert!(t.position() < start + n);
         };
+        if start == 1024 && n == 128 || start == 8192 {
+            assert_eq!(spans, [n]);
+        }
         let row = record(&format!("prompt-{start}-{n}"), row)?;
         equal(&expected, &row);
         assert_eq!(t.position(), start + n);

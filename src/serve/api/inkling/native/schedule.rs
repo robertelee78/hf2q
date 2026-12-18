@@ -543,9 +543,10 @@ pub(super) fn run(
         let start = Instant::now();
         let end = start + QUANTUM;
         let mut left = STAGES;
+        let has_decoders = !decoders.is_empty();
         // Finish a deferred prefill slice before starting another Mixed step
         // if one indivisible decode submission exhausted the last deadline.
-        if !(owed_prefill && prefill.is_some()) && !decoders.is_empty() {
+        if has_decoders && !(owed_prefill && prefill.is_some()) {
             let (reserve, until) = if prefill.is_some() {
                 (STAGES / 2, start + QUANTUM / 2)
             } else {
@@ -563,7 +564,16 @@ pub(super) fn run(
                 if Instant::now() >= end {
                     break;
                 }
-                let cap = if width == 1 { left } else { 1 };
+                // A joined decode cohort can use only one visit per turn.
+                // Don't spend its unused credit on a wide prompt before
+                // returning to the streams that are already generating.
+                let cap = if width > 1 {
+                    1
+                } else if has_decoders {
+                    left.min(2)
+                } else {
+                    left
+                };
                 let used = owner.service(h, true, cap, end)?;
                 left -= used;
                 if used > 0 {
