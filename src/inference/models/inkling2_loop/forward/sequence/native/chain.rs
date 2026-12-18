@@ -175,22 +175,27 @@ impl Slot {
         let k = xs.get(1).unwrap_or(q);
         let v = xs.get(2).unwrap_or(q);
         let row = &self.row;
-        let mut group = Vec::with_capacity(8);
-        group.extend([
-            (q, w.get("attn_q.weight")?, &row.q),
-            (q, w.get("attn_rel.weight")?, &row.rel),
-            (k, w.get("attn_k.weight")?, &row.raw[0]),
-            (v, w.get("attn_v.weight")?, &row.raw[1]),
-            (q, w.get("attn_sink.weight")?, &row.sink),
-            (q, w.get("attn_gate.weight")?, &row.gate),
-        ]);
-        if let Some([dk, dv]) = &row.dynamic {
-            group.extend([
-                (k, w.get("attn_k_sconv.weight_proj")?, dk),
-                (v, w.get("attn_v_sconv.weight_proj")?, dv),
-            ]);
-        }
-        state::dispatch_row_group(e, r, d, &group)?;
+        let [query, gate] = w.attention_inputs()?;
+        let rel = (q, w.get("attn_rel.weight")?, &row.rel);
+        let mut group = [rel; 6];
+        group[1] = (k, w.get("attn_k.weight")?, &row.raw[0]);
+        group[2] = (v, w.get("attn_v.weight")?, &row.raw[1]);
+        group[3] = (q, w.get("attn_sink.weight")?, &row.sink);
+        let dense = if let Some([dk, dv]) = &row.dynamic {
+            group[4] = (k, w.get("attn_k_sconv.weight_proj")?, dk);
+            group[5] = (v, w.get("attn_v_sconv.weight_proj")?, dv);
+            &group[..]
+        } else {
+            &group[..4]
+        };
+        state::PackedInput::dispatch_group(
+            e,
+            r,
+            d,
+            q,
+            [(query, &row.q), (gate, &row.gate)],
+            dense,
+        )?;
         self.encode_attention(d, r, e, w, batch)?;
         let row = &self.row;
         state::dispatch_ordered_projection(

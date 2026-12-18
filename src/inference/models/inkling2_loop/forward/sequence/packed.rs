@@ -104,9 +104,8 @@ pub(in super::super) fn attend(
     let mut planes = Vec::with_capacity(if global { 10 } else { 8 });
     let mut project =
         |name: &'static str, src: &MlxBuffer, history: bool, field: Field| -> Result<()> {
-            let weight = w.get(name)?;
-            let out = alloc(d, DType::F32, &[n, weight.shape()[0]])?;
-            state::dispatch_ordered_projection(&mut e, &mut registry, d, src, weight, &out)?;
+            let out = alloc(d, DType::F32, &[n, field(template).element_count()])?;
+            w.project_input(&mut e, &mut registry, d, name, src, &out)?;
             planes.push(Plane::new(&out, template, history, field)?);
             Ok(())
         };

@@ -7,6 +7,7 @@ pub(super) struct Weights {
     physical: Option<usize>,
     pub(super) dense: HashMap<String, MlxBuffer>,
     pub(super) classifier: Option<Box<state::PackedHead>>,
+    pub(super) inputs: Option<Box<[state::PackedInput; 2]>>,
     pub(super) expert: Option<experts::Layer>,
 }
 
@@ -21,6 +22,27 @@ impl Weights {
         self.dense
             .get(suffix)
             .with_context(|| format!("missing {suffix} on {:?}", self.physical))
+    }
+    pub(super) fn attention_inputs(&self) -> Result<&[state::PackedInput; 2]> {
+        self.inputs
+            .as_deref()
+            .context("missing Q and gate projections")
+    }
+    pub(super) fn project_input(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        name: &str,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+    ) -> Result<()> {
+        match name {
+            "attn_q.weight" => self.attention_inputs()?[0].dispatch(e, r, d, x, y)?,
+            "attn_gate.weight" => self.attention_inputs()?[1].dispatch(e, r, d, x, y)?,
+            _ => state::dispatch_ordered_projection(e, r, d, x, self.get(name)?, y)?,
+        }
+        Ok(())
     }
     pub(super) fn taps(&self, suffix: &str) -> Result<&MlxBuffer> {
         let t = self.get(suffix)?;
@@ -47,6 +69,7 @@ impl Weights {
         pack_head: bool,
     ) -> Result<Self> {
         let mut classifier = None;
+        let (mut query, mut gate) = (None, None);
         let mut dense = HashMap::new();
         let prefix = physical.map(|p| format!("blk.{p}."));
         for name in file.tensor_names() {
@@ -69,6 +92,26 @@ impl Weights {
             let src = file.tensor_source(name)?;
             let info = src.tensor_info();
             let shape = &info.shape;
+            if expert.is_some() && matches!(suffix, "attn_q.weight" | "attn_gate.weight") {
+                ensure!(
+                    info.ggml_type == GgmlType::BF16 && shape.as_slice() == [3072, WIDTH],
+                    "invalid Inkling attention matrix {name}"
+                );
+                let slot = if suffix == "attn_q.weight" {
+                    &mut query
+                } else {
+                    &mut gate
+                };
+                ensure!(slot.is_none(), "duplicate {name}");
+                let start = src.range().start;
+                *slot = Some(state::PackedInput::load(d, |row, dst| {
+                    src.read_exact_at(
+                        start + (row * WIDTH * 2) as u64,
+                        bytemuck::cast_slice_mut(dst),
+                    )
+                })?);
+                continue;
+            }
             if pack_head && suffix == "output.weight" {
                 ensure!(
                     info.ggml_type == GgmlType::BF16 && shape.as_slice() == [201_024, WIDTH],
@@ -125,6 +168,14 @@ impl Weights {
             width,
             physical,
             dense,
+            inputs: if expert.is_some() {
+                Some(Box::new([
+                    query.context("missing Q projection")?,
+                    gate.context("missing gate projection")?,
+                ]))
+            } else {
+                None
+            },
             classifier,
             expert,
         })
