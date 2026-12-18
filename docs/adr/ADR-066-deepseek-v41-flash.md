@@ -2483,6 +2483,30 @@ Acceptance:
 
 - A passing release-gate run on the Q1-qualified runner for the exact supported artifacts and numerical modes.
 
+Dispatch `cache-lifecycle.yml` with `flash1214_only=true` for each signed
+candidate on the Q1 host. This records a separate `flash1214-<commit>`
+artifact, not a four-family lifecycle result. The default dispatch still
+runs the existing lifecycle; neither receipt substitutes for the other.
+The Flash-1214 check runs
+`scripts/deepseek41_release_gate.py --output NEW_PRIVATE_DIRECTORY` from the
+packed candidate against the same sealed binary. Prepare `uv` with Python
+3.13 and `numpy==2.5.5` in its offline cache. Set `DEEPSEEK41_MODEL_PATH`
+to the absolute C9a publication descriptor and copy the seven `DEEPSEEK41_*`
+identities from `verify_deepseek41_gate_artifact.pins(qualified()['publication'])`
+into repository Actions variables. Do not substitute the 0731 model variables.
+The driver requires the workflow's `EXPECTED_SHA`, `EXPECTED_VERSION`,
+`STANDALONE_CANDIDATE_CRATE`, `CRATE_SHA256`, `HF2Q_BIN` and
+`EXPECTED_BINARY_SHA256`; signing and source binding belong to the caller.
+
+Run independent served DSpark and off lifetimes at four slots × 81,920
+tokens with the generation-bound projector. Each checks the frozen SSE
+tool → unary answer and cold image golden, effective KV reuse, actual
+draft use or absence, and all eight unchanged structured-output cases.
+Only the summary is copied to the hardware artifact. Keep wire, token
+ledgers and raw model output private. The experimental acknowledgement
+for qualification does not enable a customer route, replace B6 performance
+evidence or add a dependency to the publication workflow.
+
 Repository ownership: hf2q; integration owner.
 
 Validation: Hardware qualification closure.

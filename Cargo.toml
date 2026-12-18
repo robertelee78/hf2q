@@ -70,7 +70,10 @@ exclude = [
     "docs/research/**",
     # Runtime authority for pinned ADR-066 Hub split-set catalog membership.
     "!docs/research/adr066-reference-inventory.json",
-    # Gate-time identity of the qualified Flash-1214 split publication.
+    # Compile-time authority for the native Flash-1214 importance matrix.
+    "!docs/research/ADR-066-c7b-1214-results.json",
+    # Gate-time identity of the Flash-1214 reference host and split publication.
+    "!docs/research/ADR-066-q1-m5ultra-results.json",
     "!docs/research/ADR-066-c9a-1214-lossless-results.json",
     "archive/",
     "docs/reference-lock.md",
@@ -79,7 +82,10 @@ exclude = [
     # Release history and the large four-agent operator runbook remain at the
     # repository URL; neither is a runtime or crate-test input.
     "CHANGELOG.md",
-    "scripts/four_agent/README.md",
+    # Four-agent research campaigns run from the repository. The packed
+    # deepseek_omp_compare.py still uses their paired effect estimator.
+    "scripts/four_agent/**",
+    "!scripts/four_agent/q3_stats.py",
     # The GCD write-up ships at the repository URL; its rebuilt PDF and the
     # stack diagram are multi-MB binaries that pushed the package past the
     # crates.io 10 MiB upload cap (0.1.21 measured 12.28 MiB and was rejected
