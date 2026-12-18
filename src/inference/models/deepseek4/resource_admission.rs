@@ -120,7 +120,7 @@ pub(crate) enum ScratchBasis {
     Measured0731 { receipt: &'static str },
     Missing0731Measurement,
     Unbound0731Profile { reason: &'static str },
-    Flash1214FourSlot { reference: &'static str },
+    Flash1214FourSlot { reference: &'static str, dspark: bool },
     ProvisionalV41SyntheticCachePlan,
 }
 
@@ -130,7 +130,11 @@ impl fmt::Display for ScratchBasis {
             Self::Measured0731 { receipt } => write!(f, "0731 source-closed bound with measured reference; receipt={receipt}"),
             Self::Missing0731Measurement => f.write_str("unavailable: exact source/artifact/envelope-bound 0731 pool measurement required; RSS is not scratch"),
             Self::Unbound0731Profile { reason } => write!(f, "unavailable: {reason}; existing 0731 admission is not a measured fit claim"),
-            Self::Flash1214FourSlot { reference } => write!(f, "G6 Flash-1214 M5 Ultra four-slot policy; measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, cut and active vision extra"),
+            Self::Flash1214FourSlot { reference, dspark } => {
+                let mode = if *dspark { " DSpark" } else { "" };
+                let extra = if *dspark { ", draft extra" } else { "" };
+                write!(f, "G6 Flash-1214 M5 Ultra four-slot{mode} policy; measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, cut and active vision extra{extra}")
+            }
             Self::ProvisionalV41SyntheticCachePlan => f.write_str("PROVISIONAL V4.1 materialized synthetic/cache-plan bound; not measured; replace at M2/G6"),
         }
     }

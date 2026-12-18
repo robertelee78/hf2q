@@ -499,12 +499,14 @@ fn info_glp_binds_dose_and_identity_without_metal() {
 fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
     let state = tempfile::tempdir().unwrap();
     let model = std::env::var_os("MODEL").unwrap();
-    let inspect = |context: &str| {
+    let inspect = |context: &str, mode: &str| {
         let mut cmd = Command::cargo_bin("hf2q").unwrap();
         cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
             .env("HF2Q_DEEPSEEK41_EXECUTION", "served")
             .env("HF2Q_DEEPSEEK41_VISION", "on")
-            .env("HF2Q_DEEPSEEK41_SPECULATION", "off")
+            .env("HF2Q_DEEPSEEK41_SPECULATION", mode)
+            .env_remove("MLX_UNRETAINED_REFS")
+            .env_remove("MLX_NO_RESIDENCY_SET")
             .env("HF2Q_DEEPSEEK_PREFILL_WINDOWS", "16")
             .arg("--state-root")
             .arg(state.path())
@@ -513,11 +515,14 @@ fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
             .args(["--ctx", context, "--scheduler", "inflight-batched", "--max-slots", "4"]);
         cmd
     };
-    for (context, kv, scratch, total) in [
-        ("524288", 6_731_956_224u64, 85_005_287_424u64, 414_805_030_405u64),
-        ("1048576", 13_442_842_624, 91_716_173_824, 428_226_803_205),
+    for (context, mode, kv, scratch, total) in [
+        ("524288", "off", 6_731_956_224u64, 85_005_287_424u64, 414_805_030_405u64),
+        ("1048576", "off", 13_442_842_624, 91_716_173_824, 428_226_803_205),
+        ("524288", "dspark", 6_733_529_088, 85_844_803_584, 424_152_399_237),
+        ("1048576", "dspark", 13_444_415_488, 92_555_689_984, 437_574_172_037),
     ] {
-        inspect(context)
+        let policy = if mode == "dspark" { "four-slot DSpark policy" } else { "four-slot policy" };
+        inspect(context, mode)
             .assert()
             .success()
             .stdout(predicate::str::contains("Metal not initialized"))
@@ -525,22 +530,25 @@ fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
                 "Planned KV for configured context and slots bytes: {kv}\n"
             )))
             .stdout(predicate::str::contains(format!(
-                "Prefill scratch retained-history bound bytes: {scratch} (G6 Flash-1214"
+                "Prefill scratch retained-history bound bytes: {scratch} (G6 Flash-1214 M5 Ultra {policy}"
             )))
             .stdout(predicate::str::contains(format!("Total required load bytes: {total}\n")));
-        inspect(context)
+        inspect(context, mode)
             .arg("--kv-cache-budget")
             .arg((kv - 1).to_string())
             .assert()
             .failure()
             .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
     }
-    for (key, value) in [
-        ("HF2Q_DEEPSEEK41_SPECULATION", "dspark"),
-        ("HF2Q_DEEPSEEK41_EXECUTION", "diagnostic"),
-        ("HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
+    for (mode, key, value) in [
+        ("off", "HF2Q_DEEPSEEK41_EXECUTION", "diagnostic"),
+        ("off", "HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
+        ("dspark", "HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
+        ("dspark", "HF2Q_DEEPSEEK41_VISION", "off"),
+        ("dspark", "MLX_UNRETAINED_REFS", "1"),
+        ("dspark", "MLX_NO_RESIDENCY_SET", "1"),
     ] {
-        inspect("1048576")
+        inspect("1048576", mode)
             .env(key, value)
             .assert()
             .failure()
