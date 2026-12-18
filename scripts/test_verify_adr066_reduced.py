@@ -1,9 +1,12 @@
 """Small independent C9d witnesses, including byte and numerical corruption."""
+import hashlib
+import json
 import math
 import struct
 import tempfile
 import unittest
 
+from adr066_iq_values import summarize
 from test_verify_adr066_lossless import string
 from verify_adr066_lossless import REDUCED, Tensor, check_reduced_receipt, gguf
 from verify_adr066_reduced import check_peer, compare
@@ -86,6 +89,40 @@ class ReducedAudit(unittest.TestCase):
                        dict(metadata={**report['metadata'], 'hf2q.pair_generation': 'old'})]:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check_peer({**report, **change}, tensors, publication)
+
+    def test_peer_must_load_the_same_iq_bindings(self):
+        generation = 'new'
+        tensors = {('text', 'per_layer_token_embd.weight'): self.tensor('Q5_K', bytes(176), (1, 256))}
+        publication = dict(generation=generation, members=[dict(name='mmproj.gguf', sha256='projector')],
+                           imatrix=dict(sha256='native', origin_url='origin',
+                                        bindings_sha256=hashlib.sha256(b'[1]').hexdigest()))
+        meta = {'general.architecture': 'deepseek41', 'hf2q.quantization.profile': 'deepseek41-iq2',
+                'hf2q.pair_generation': generation, 'hf2q.mmproj_sha256': 'projector',
+                'deepseek41.engram.encoding': 'q5_k', 'hf2q.imatrix.sha256': 'native',
+                'hf2q.imatrix.origin_url': 'origin', 'hf2q.imatrix.bindings': '[1]'}
+        report = dict(layers=40, embedding_length=5120, projector_type='deepseek41v',
+                      projector_generation=generation, projector_tensors=298,
+                      types={'per_layer_token_embd.weight': 'q5_k'},
+                      drafter=dict(generation=generation, layers=3, tensors=0), metadata=meta)
+        check_peer(report, tensors, publication, 'deepseek41-iq2')
+        for field in ['hf2q.imatrix.bindings', 'hf2q.imatrix.sha256', 'hf2q.imatrix.origin_url']:
+            changed = dict(report, metadata={**meta, field: 'other'})
+            with self.assertRaisesRegex(ValueError, 'calibration'):
+                check_peer(changed, tensors, publication, 'deepseek41-iq2')
+
+    def test_iq_error_summary_requires_exact_coverage_and_finite_values(self):
+        src = self.tensor('MXFP4', bytes(136), (1, 256))
+        dst = self.tensor('IQ2_XXS', bytes(66), (1, 256))
+        pairs = [('gate', src, dst), ('up', src, dst)]
+        row = dict(index=0, values=256, changed=4, max_abs=1., squared_error=4., squared_reference=16.)
+        second = dict(row, index=1)
+        stats = summarize(map(json.dumps, [row, second]), pairs)['IQ2_XXS']
+        self.assertEqual(stats['relative_l2'], .5)
+        self.assertAlmostEqual(stats['rmse'], math.sqrt(8/512))
+        for rows in [[row], [row, row], [row, second, second], [row, dict(second, values=128)],
+                     [row, dict(second, max_abs=math.inf)], [row, dict(second, squared_error=-1)]]:
+            with self.assertRaises(ValueError):
+                summarize(map(json.dumps, rows), pairs)
 
     def test_passthrough_payload_and_topology_are_not_approximate(self):
         for key, ty, size in [(('text', 'blk.0.ffn_gate_exps.weight'), 'MXFP4', 17),

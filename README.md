@@ -300,12 +300,13 @@ hf2q's native reader and the Unsloth fork understand this layout; the
 upstream peer instead interprets type 43 as unscaled F8_E4M3 and silently
 misreads it. Do not load these artifacts with the upstream peer.
 
-Experimental `deepseek41-iq3` and `deepseek41-iq2` require explicit
-`--imatrix <path>` pointing to the [pinned Unsloth calibration](docs/research/adr066-reference-inventory.json).
-Both use Q8_0 for other matrices and F32 for controls. These outputs are
-**interim, local comparisons only**, not release artifacts or quality-qualified
-serving modes. Look for `hf2q.quantization.interim = true` in the text GGUF
-and `imatrix.interim = true` in the conversion receipt.
+Experimental `deepseek41-iq3` and `deepseek41-iq2` require an explicit
+`--imatrix <path>`. Use the [audited native Flash-1214 calibration](docs/research/ADR-066-c7b-1214-results.json)
+with the pinned 1214 source weights. The [Unsloth calibration](docs/research/adr066-reference-inventory.json)
+is for interim local comparisons only: its text GGUF sets
+`hf2q.quantization.interim = true` and its receipt sets `imatrix.interim = true`.
+Both profiles use Q8_0 for other matrices and F32 for controls.
+Conversion alone does not qualify a profile for serving.
 
 | `--quant` | Routed gate/up | Routed down | Engram |
 |---|---|---|---|

@@ -38,7 +38,7 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def build_peer(archive, work, jobs):
+def build_peer(archive, work, jobs, *, values=False):
     receipt = json.loads(B5.read_bytes())
     peer = receipt["peer"]
     pin = (ROOT / "data/llama_cpp_pin.txt").read_text().strip()
@@ -60,15 +60,22 @@ def build_peer(archive, work, jobs):
     ]
     subprocess.run(["cmake", "-G", "Ninja", "-S", HARNESS, "-B", build,
                     f"-DPEER_SOURCE={source}", *flags], check=True, stdout=sys.stderr)
-    subprocess.run(["cmake", "--build", build, "--target", "iq-peer-load", "-j", str(jobs)],
+    targets = ["iq-peer-load"]
+    sources = [HARNESS / "CMakeLists.txt", HARNESS / "load.cpp", Path(__file__)]
+    if values:
+        targets.append("iq-peer-values")
+        sources.append(HARNESS / "values.cpp")
+    subprocess.run(["cmake", "--build", build, "--target", *targets, "-j", str(jobs)],
                    check=True, stdout=sys.stderr)
     binary = build / "iq-peer-load"
-    return binary, {
+    observed = {
         "repository": peer["repository"], "commit": pin, "tree": peer["tree"],
         "archive_sha256": digest, "configuration": flags, "binary_sha256": sha256(binary),
-        "harness_sha256": {p.name: sha256(p) for p in (
-            HARNESS / "CMakeLists.txt", HARNESS / "load.cpp", Path(__file__))},
+        "harness_sha256": {p.name: sha256(p) for p in sources},
     }
+    if values:
+        observed["values_binary_sha256"] = sha256(build / "iq-peer-values")
+    return binary, observed
 
 
 def member(directory, record, name):

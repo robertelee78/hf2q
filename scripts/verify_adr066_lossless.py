@@ -16,6 +16,7 @@ import stat
 import struct
 import uuid
 
+import adr066_iq_publication as iq
 import adr066_lossless_dense as dense
 import adr066_lossless_packed as packed
 
@@ -168,8 +169,13 @@ class Header:
     def string(self):
         return self.take(self.number()).decode('utf-8')
 
-    def value(self):
+    def value(self, array=None):
         tag = self.number('I')
+        if array is not None:
+            element, count = array
+            require(tag == 9 and self.number('I') == element and self.number() == count,
+                    'wrong IQ metadata array type or size')
+            return [self.string() if element == 8 else self.number(self.codes[element]) for _ in range(count)]
         if tag == 8:
             return self.string()
         if tag != 9:
@@ -193,11 +199,14 @@ def gguf(f, scope, outputs, *, profile=PROFILE):
     require(h.take(8) == b'GGUF\x03\0\0\0', 'expected GGUF v3')
     n, kv = h.number(), h.number()
     require(n <= 100_000 and kv <= 100_000, 'unexpected GGUF inventory')
-    meta = unique((h.string(), h.value()) for _ in range(kv))
+    iq_text = scope == 'text' and profile in iq.PROFILES
+    keys = (h.string() for _ in range(kv))
+    meta = unique((key, h.value(iq.ARRAYS.get(key) if iq_text else None)) for key in keys)
     require((n == 0) == (scope == 'text' and meta.get('split.no') == 0),
             'only the first text member must be metadata-only')
     alignment = meta.get('general.alignment', 32)
     require(alignment in (32, 64, 128, 256, 4096), 'invalid GGUF alignment')
+    types = iq.TYPES if iq_text else TYPES
     rows = []
     for _ in range(n):
         name, rank = h.string(), h.number('I')
@@ -207,8 +216,8 @@ def gguf(f, scope, outputs, *, profile=PROFILE):
         if tag == 8 and profile == REDUCED and scope == 'text':
             dtype, width, size = 'Q8_0', 32, 34
         else:
-            require(tag in TYPES, f'unexpected GGUF type {tag}: {scope}/{name}')
-            dtype, width, size = TYPES[tag]
+            require(tag in types, f'unexpected GGUF type {tag}: {scope}/{name}')
+            dtype, width, size = types[tag]
         require(all(dims) and dims[0] % width == 0, f'invalid dimensions: {name}')
         rows.append((h.number(), (scope, name), math.prod(dims) // width * size, dtype, dims[::-1]))
     base, end = aligned(f.tell(), alignment), 0
@@ -238,8 +247,12 @@ def check_reduced_receipt(conversion, manifest):
 
 
 def publication(files, path, *, profile=PROFILE):
-    require(profile in (PROFILE, REDUCED), 'unsupported publication profile')
+    is_iq = profile in iq.PROFILES
+    require(is_iq or profile in (PROFILE, REDUCED), 'unsupported publication profile')
     descriptor = files.member(path.parent, path.name)
+    if is_iq:
+        require(path.name.endswith('.hf2q.json') and os.fstat(descriptor.fileno()).st_nlink == 1,
+                'noncanonical IQ descriptor')
     descriptor_hash = digest(descriptor)
     pub = document(descriptor, 65536)
     gen = pub['generation']
@@ -254,6 +267,8 @@ def publication(files, path, *, profile=PROFILE):
     def member(row, name=None):
         require(name is None or row['name'] == name, f'expected {name}')
         f = files.member(root, row['name'], row['bytes'])
+        if is_iq:
+            require(os.fstat(f.fileno()).st_nlink == 1, f'aliased IQ member: {row["name"]}')
         records[row['name']] = row
         return f, row['sha256'], False
 
@@ -288,6 +303,12 @@ def publication(files, path, *, profile=PROFILE):
         require(pub['conversion_receipt'] is not None, 'missing reduced conversion receipt')
         conversion = document(receipt[0])
         check_reduced_receipt(conversion, pub['manifest'])
+        require(conversion['source']['kind'] == 'local_directory', 'expected local reduced conversion')
+    elif is_iq:
+        require(pub['conversion_receipt'] is not None, 'missing IQ conversion receipt')
+        conversion = document(receipt[0])
+        official = load(INVENTORY.read_bytes())['hub']['official']['files']
+        imatrix = iq.check_receipt(conversion, pub['manifest'], root / MANIFEST, profile, official)
     for job in evidence.values():
         verify_hash(job)
     stored = document(evidence['conversion.tensor-receipt.json'][0], 256 * MIB)
@@ -314,16 +335,27 @@ def publication(files, path, *, profile=PROFILE):
     outputs = {}
     for i, (scope, (f, _, _)) in enumerate(payloads):
         meta = gguf(f, scope, outputs, profile=profile)
+        if is_iq and scope != 'text':
+            require('hf2q.quantization.interim' not in meta and
+                    not any(key.startswith('hf2q.imatrix.') for key in meta),
+                    f'unexpected IQ calibration on {scope}')
         if scope == 'text':
             require(meta['split.no'] == i and meta['split.count'] == len(shards), 'shard order')
             expected_counts.add(meta['split.tensors.count'])
             if i:
+                if is_iq:
+                    require(meta.keys() == {'split.no', 'split.count', 'split.tensors.count'},
+                            'unexpected metadata outside IQ shard zero')
                 continue
         expected = {'text': 'deepseek41', 'projector': 'clip', 'drafter': 'dflash'}[scope]
         require(meta['general.architecture'] == expected, f'wrong architecture: {scope}')
         require(meta['hf2q.pair_generation'] == gen, f'wrong pair generation: {scope}')
         if scope == 'text':
-            encoding = 'mxfp8_e4m3_e8m0_32' if profile == PROFILE else 'q8_0'
+            if is_iq:
+                encoding = iq.PROFILES[profile][2]
+                imatrix['bindings_sha256'] = iq.check_metadata(meta, conversion['imatrix'])
+            else:
+                encoding = 'mxfp8_e4m3_e8m0_32' if profile == PROFILE else 'q8_0'
             require(meta['hf2q.quantization.profile'] == profile
                     and meta['deepseek41.engram.encoding'] == encoding
                     and meta['hf2q.mmproj_sha256'] == records['mmproj.gguf']['sha256'],
@@ -339,10 +371,12 @@ def publication(files, path, *, profile=PROFILE):
                   text_identity_sha256=target, members=list(records.values()),
                   conversion_receipt_present=pub['conversion_receipt'] is not None,
                   bytes=sum(r['bytes'] for r in records.values()) + path.stat().st_size)
-    if profile == REDUCED:
-        require(conversion['source']['kind'] == 'local_directory', 'expected local reduced conversion')
+    if profile == REDUCED or is_iq:
         result.update(snapshot_sha256=conversion['source']['snapshot_sha256'],
                       converter=conversion['converter'])
+        if is_iq:
+            iq.check_tensors(outputs, profile)
+            result['imatrix'] = imatrix
     else:
         result['source_verification'] = 'offline B2 inventory: LFS SHA-256 and Git blob SHA-1'
     return outputs, result
