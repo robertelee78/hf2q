@@ -75,14 +75,13 @@ fn image_suffix_and_short_sse() -> Result<()> {
             req.prompt = ids;
             span
         });
-        let (tx, rx) = mpsc::channel(32);
+        let (delivery, rx) = Delivery::new(start, 0, Arc::default());
         submit
             .try_send(Job {
                 id: id.to_owned(),
                 req,
                 session: None,
-                tx,
-                start,
+                delivery,
                 image,
             })
             .map_err(|_| anyhow::anyhow!("cannot queue graph job"))?;
@@ -241,15 +240,14 @@ fn converted_cohort() -> Result<()> {
                 &vocab,
             )
             .unwrap();
-            let (tx, rx) = mpsc::channel(32);
+            let (delivery, rx) = Delivery::new(Instant::now(), 0, Arc::default());
             consumers.push(rx);
             let id = format!("{name}-{i}");
             owner.admit(Job {
                 id: id.clone(),
                 req,
                 session: None,
-                tx,
-                start: Instant::now(),
+                delivery,
                 image: None,
             })?;
             let (slot, handle) = owner
@@ -276,7 +274,7 @@ fn converted_cohort() -> Result<()> {
                 );
             }
         }
-        let mut ticks = 0;
+        let mut served = 0;
         while owner.lanes.iter().any(|l| l.active.is_some()) {
             let SchedulerStep::Decode { mut handles } = owner
                 .scheduler
@@ -285,16 +283,23 @@ fn converted_cohort() -> Result<()> {
             else {
                 anyhow::bail!("missing ready decoders");
             };
-            if name == "group" && ticks == 98 {
+            // Force a one-credit split after the first head, then disconnect
+            // before its FFN. Count service, not scheduler iterations.
+            let budget = if name == "group" && served == 97 * 4 {
+                4
+            } else {
+                STAGES
+            };
+            if name == "group" && served == 98 * 4 {
                 consumers[0].close();
             }
             owner.round += 1;
-            let used = owner.decode(&mut handles, &mut next, STAGES, deadline)?;
+            let used = owner.decode(&mut handles, &mut next, budget, deadline)?;
             ensure!(
-                (1..=STAGES).contains(&used),
+                (1..=budget).contains(&used),
                 "decoder timed out or overspent"
             );
-            ticks += 1;
+            served += used;
         }
     }
     drop(owner);
@@ -340,5 +345,40 @@ fn converted_cohort() -> Result<()> {
         "{}",
         json!({"consumer":"cohort","headers_and_ids_equal":true,"joint4_heads":count("head_rows",4),"joint3_heads":count("head_rows",3),"cancelled":aborted})
     );
+    Ok(())
+}
+
+#[test]
+fn expired_sample_cannot_record_a_successful_terminal() -> Result<()> {
+    let mut trace = Some(tempfile::tempfile()?);
+    let (delivery, mut rx) =
+        Delivery::new(Instant::now() - Duration::from_secs(2), 1, Arc::default());
+    let record = TokenRecord {
+        id: "expired",
+        stage: "stop",
+        ids: &[123],
+        cached: 0,
+        terminal: Some(200006),
+        headers: &[],
+        recovery: None,
+    };
+    let done = GenerationEvent::Done {
+        finish_reason: "stop",
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        stats: StreamStats::default(),
+    };
+    let outcome = delivery.finish_sample(record, &mut trace, done)?;
+    assert!(matches!(outcome, Sample::Cancelled));
+    assert_eq!(trace.unwrap().metadata()?.len(), 0);
+    delivery.cancel();
+    drop(delivery);
+    assert!(
+        matches!(rx.try_recv()?,GenerationEvent::Error(reason) if reason.contains("timed out"))
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
     Ok(())
 }

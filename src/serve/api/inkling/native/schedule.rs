@@ -9,8 +9,8 @@ use std::{io::Write, task::Poll};
 
 mod cohort;
 
-// A stage is one attention, FFN or head submission. A submitted stage is
-// indivisible: the clock limits new submissions, not GPU completion time.
+// Attention, FFN and head count as separate stages even when submitted
+// together. The clock limits new work, not GPU completion time.
 const STAGES: usize = 24;
 const QUANTUM: Duration = Duration::from_millis(20);
 
@@ -56,13 +56,40 @@ struct Active<'v> {
     first: Option<f64>,
 }
 
+enum Sample {
+    Continue,
+    Finished,
+    Cancelled,
+}
+
+impl Delivery {
+    fn finish_sample(
+        &self,
+        record: TokenRecord<'_>,
+        trace: &mut Option<File>,
+        done: GenerationEvent,
+    ) -> Result<Sample> {
+        // Decide once, after sampling. Never reverse a terminal decision if
+        // the deadline crosses while the trace is being written.
+        if self.cancelled() {
+            return Ok(Sample::Cancelled);
+        }
+        record.record(trace)?;
+        Ok(if self.tx.try_send(done).is_ok() {
+            Sample::Finished
+        } else {
+            Sample::Cancelled
+        })
+    }
+}
+
 impl Active<'_> {
     fn sample(
         &mut self,
         execution: &mut Execution<'_, '_>,
         mut row: Row,
         trace: &mut Option<File>,
-    ) -> Result<bool> {
+    ) -> Result<Sample> {
         let job = &mut self.job;
         let decoder = &mut self.decoder;
         let prompt_tokens = job.req.prompt.len();
@@ -76,26 +103,22 @@ impl Active<'_> {
         let header = (trace.is_some()
             && decoder.generated.last() == Some(&crate::core::inkling_encoding::ASSISTANT))
         .then(|| (decoder.generated.len(), row.greedy()));
-        // Never stall the device owner behind another client's socket. A
-        // closed or exhausted consumer loses this request, not its peers.
-        let send = |event| {
-            job.tx
-                .try_send(event)
-                .map_err(|_| anyhow::anyhow!("client disconnected or stalled"))
-        };
         let step = decoder.step(&mut job.req, &mut row.logits, |event| {
             self.first
-                .get_or_insert_with(|| job.start.elapsed().as_secs_f64() * 1000.);
-            send(event)
+                .get_or_insert_with(|| job.delivery.start.elapsed().as_secs_f64() * 1000.);
+            job.delivery.delta(event)
         });
+        if job.delivery.cancelled() {
+            return Ok(Sample::Cancelled);
+        }
         let (next, finish) = match step {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("Inkling generation failed: {error:#}");
-                let _ = send(GenerationEvent::Error(
+                let _ = job.delivery.tx.try_send(GenerationEvent::Error(
                     "invalid Inkling generation or stalled receiver".into(),
                 ));
-                return Ok(true);
+                return Ok(Sample::Finished);
             }
         };
         if let Some((offset, raw_top)) = header {
@@ -120,9 +143,9 @@ impl Active<'_> {
                 }
             }
             self.next = Some(next);
-            return Ok(false);
+            return Ok(Sample::Continue);
         };
-        TokenRecord {
+        let record = TokenRecord {
             id: &job.id,
             stage: finish_reason,
             ids: &decoder.generated,
@@ -130,8 +153,7 @@ impl Active<'_> {
             terminal: Some(next),
             headers: &self.headers,
             recovery: execution.receipt(),
-        }
-        .record(trace)?;
+        };
         let done = GenerationEvent::Done {
             finish_reason,
             prompt_tokens,
@@ -142,12 +164,13 @@ impl Active<'_> {
                 time_to_first_token_ms: self.first,
                 prefill_time_secs: Some((decode - self.prefill).as_secs_f64()),
                 decode_time_secs: Some(decode.elapsed().as_secs_f64()),
-                total_time_secs: Some(job.start.elapsed().as_secs_f64()),
+                total_time_secs: Some(job.delivery.start.elapsed().as_secs_f64()),
                 ..Default::default()
             },
         };
-        self.publish = send(done).is_ok() && finish_reason != "length";
-        Ok(true)
+        let outcome = job.delivery.finish_sample(record, trace, done)?;
+        self.publish = matches!(outcome, Sample::Finished) && finish_reason != "length";
+        Ok(outcome)
     }
 }
 
@@ -193,7 +216,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             budget,
             budget / slots as u64,
         );
-        scheduler.set_prefill_chunk_tokens(1);
+        scheduler.set_prefill_chunk_tokens(Target::PREFILL_ROWS as u32);
         let lanes = owners
             .iter_mut()
             .map(|(target, recovery)| Lane {
@@ -322,20 +345,27 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             span.rows.get(row * 2304..(row + 1) * 2304)
         });
         let is_image = image.is_some();
-        let (stages, row) = if a.job.tx.is_closed() || self.stopping.load(Relaxed) {
+        let (stages, row) = if a.job.delivery.cancelled() || self.stopping.load(Relaxed) {
             (0, Poll::Pending)
         } else {
             if !a.pending {
-                let token = if prefill {
-                    a.job.req.prompt[before]
-                } else {
-                    a.next.take().context("missing feedback token")?
-                };
-                let emit = !prefill || before + 1 == a.job.req.prompt.len();
                 if let Some(row) = image {
-                    target.begin_image_row(row, emit)?;
+                    // Admission guarantees a text suffix after the image.
+                    target.begin_image_row(row, false)?;
+                } else if prefill {
+                    // Tile text on either side of the image, but never embed a
+                    // projected placeholder or sample at the prefix boundary.
+                    let prompt = &a.job.req.prompt;
+                    let end = a
+                        .job
+                        .image
+                        .as_ref()
+                        .filter(|s| before < s.start)
+                        .map_or(prompt.len(), |s| s.start);
+                    target.begin_prefill(&prompt[before..end], end == prompt.len())?;
                 } else {
-                    target.begin_row(token, emit)?;
+                    let token = a.next.take().context("missing feedback token")?;
+                    target.begin_row(token, true)?;
                 }
                 a.pending = true;
             }
@@ -377,23 +407,27 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         } = service;
         let handle = a.handle;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
-        let cancelled = a.job.tx.is_closed() || self.stopping.load(Relaxed);
+        let mut cancelled = a.job.delivery.cancelled() || self.stopping.load(Relaxed);
         let mut finished = false;
         a.pending &= row.is_pending();
         if let Poll::Ready(row) = row {
             if !cancelled {
                 if prefill {
-                    self.scheduler.advance_after_prefill(handle, 1);
+                    let committed = execution.target().position() - before;
+                    self.scheduler
+                        .advance_after_prefill(handle, committed.try_into()?);
                 }
                 if let Some(row) = row {
-                    finished = a.sample(&mut execution, row, self.trace)?;
-                    if !finished {
-                        self.scheduler.advance_after_decode(handle);
+                    match a.sample(&mut execution, row, self.trace)? {
+                        Sample::Continue => self.scheduler.advance_after_decode(handle),
+                        Sample::Finished => finished = true,
+                        Sample::Cancelled => cancelled = true,
                     }
                 }
             }
         }
         if cancelled {
+            a.job.delivery.cancel();
             if a.pending {
                 execution.target().cancel_row()?;
             }
@@ -406,7 +440,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
                 "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
                 "image":is_image,"joint":joint,
-                "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.start.elapsed().as_nanos(),
+                "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.delivery.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;
         }
@@ -472,7 +506,9 @@ pub(super) fn run(
                 }
                 break;
             };
-            if !job.tx.is_closed() && !stopping.load(Relaxed) {
+            if job.delivery.cancelled() || stopping.load(Relaxed) {
+                job.delivery.cancel();
+            } else {
                 owner.admit(job)?;
             }
         }
@@ -482,17 +518,13 @@ pub(super) fn run(
             .map_err(|e| anyhow::anyhow!("Inkling schedule failed: {e:?}"))?;
         let (mut decoders, prefill) = match step {
             SchedulerStep::Idle => continue,
-            SchedulerStep::Prefill {
-                handle,
-                n_tokens: 1,
-            } => (Vec::new(), Some(handle)),
+            SchedulerStep::Prefill { handle, n_tokens } => (Vec::new(), Some((handle, n_tokens))),
             SchedulerStep::Decode { handles } => (handles, None),
             SchedulerStep::Mixed {
                 prefill,
-                n_prefill_tokens: 1,
+                n_prefill_tokens,
                 decode_handles,
-            } => (decode_handles, Some(prefill)),
-            _ => anyhow::bail!("unexpected Inkling prefill quantum"),
+            } => (decode_handles, Some((prefill, n_prefill_tokens))),
         };
         owner.round += 1;
         let start = Instant::now();
@@ -511,10 +543,7 @@ pub(super) fn run(
         owed_prefill = false;
         if let Some(first) = prefill {
             let fifo = owner.scheduler.prefill_quanta_fifo();
-            ensure!(
-                fifo.first() == Some(&(first, 1)),
-                "Inkling prefill order drift"
-            );
+            ensure!(fifo.first() == Some(&first), "Inkling prefill order drift");
             let width = fifo.len();
             owed_prefill = true;
             for (h, _) in fifo {

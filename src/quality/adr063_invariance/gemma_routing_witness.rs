@@ -157,7 +157,20 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.29.6 -> 0.29.7 (`b4b2f94` -> `48dfe69`): only Inkling
 /// expert operations, their shader, tests and the version pair changed.
 /// Neither Gemma witness operation nor its selection shaders changed.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.7";
+/// Re-reviewed 0.29.7 -> 0.29.18 (`48dfe69` -> `938ba32`): both witness
+/// operations and all four selection shaders remain byte-identical. Shared
+/// graph fencing and buffer reuse changed; this preserves only the protocol.
+/// Re-reviewed 0.29.18 -> 0.29.20 (`938ba32` -> `c280924`): both witness
+/// operations and all four selection shaders remain byte-identical.
+/// Re-reviewed 0.29.20 -> 0.29.23 (`c280924` -> `bc55b7f`): both witness
+/// operations and all four selection shaders remain byte-identical.
+/// Re-reviewed 0.29.23 -> 0.29.25 (`bc55b7f` -> `c443956`): both witness
+/// operations and all four selection shaders remain byte-identical.
+/// Re-reviewed 0.29.25 -> 0.29.26 (`c443956` -> `7c8dfdb`): only Inkling
+/// operations, its state shader, tests and the version pair changed.
+/// Re-reviewed 0.29.26 -> 0.29.28 (`7c8dfdb` -> `5231943`): the DeepSeek
+/// attention bank and Inkling changes leave Gemma routing and selection unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.28";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

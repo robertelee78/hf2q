@@ -1,5 +1,10 @@
 use super::*;
 
+pub(in super::super) mod chain;
+mod joined;
+
+type Uploads = (MlxBuffer, Option<MlxBuffer>, Option<MlxBuffer>);
+
 impl Slot {
     fn cache(&self) -> state::VisitCache<'_> {
         state::VisitCache {
@@ -12,19 +17,30 @@ impl Slot {
         }
     }
 
-    pub(super) fn attention(
+    fn encode_body(
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        trace: &mut Trace,
-    ) -> Result<()> {
-        #[cfg(test)]
-        if self.shape.width == TINY.width {
-            return self.tiny_attention(w, trace);
-        }
+        inputs: &[Vec<f32>],
+    ) -> Result<(mlx_native::CommandEncoder, Uploads)> {
         let d = o.device;
-        let r = &mut *o.registry.borrow_mut();
+        let mut registry = o.registry.borrow_mut();
+        let r = &mut *registry;
+        let mut e = d.command_encoder()?;
+        let uploads = self.row.encode_inputs(d, r, &mut e, w, inputs)?;
+        self.encode_attention(d, r, &mut e, w, batch)?;
+        Ok((e, uploads))
+    }
+
+    pub(super) fn encode_attention(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        e: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        batch: state::Batch,
+    ) -> Result<()> {
         let scratch_shape = batch.attention_scratch_shape();
         if let Some(shape) = scratch_shape {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
@@ -33,9 +49,8 @@ impl Slot {
         }
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
-        let mut e = d.command_encoder()?;
-        batch.dispatch_queries(
-            &mut e,
+        batch.dispatch_qkv(
+            e,
             r,
             d,
             &row.q,
@@ -44,11 +59,6 @@ impl Slot {
             w.get("attn_rel_clip.scale")?,
             &row.query,
             &row.relative,
-        )?;
-        batch.dispatch_kv(
-            &mut e,
-            r,
-            d,
             &self.cache(),
             &row.raw[0],
             &row.raw[1],
@@ -59,7 +69,7 @@ impl Slot {
             &row.value,
         )?;
         batch.dispatch_attention(
-            &mut e,
+            e,
             r,
             d,
             &row.query,
@@ -71,85 +81,306 @@ impl Slot {
             &self.values,
             &row.key,
             &row.value,
-            // A rewind can select unsplit attention after a long prefix.
-            // Keep the allocation for reuse, but bind it only for split work.
+            // Retain split scratch across rewinds, but never bind it for unsplit work.
             scratch_shape.and(row.scratch.as_ref()),
             &row.gated,
         )?;
-        e.commit_and_wait()?;
+        Ok(())
+    }
+
+    // The packed cohort projects the inputs and output across lanes. Serial
+    // execution also includes the residual writer in the same submission.
+    pub(super) fn attention(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        trace: &mut Trace,
+        inputs: depth::Streams<'_>,
+        data: &mut Writeback,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            let depth::Streams::Host(inputs) = inputs else {
+                anyhow::bail!("tiny fixture has no message controller")
+            };
+            self.row.projections(|name, i, dst| {
+                project(o, w, name, inputs.get(i).unwrap_or(&inputs[0]), dst)
+            })?;
+            self.tiny_attention(w, trace)?;
+            project(
+                o,
+                w,
+                "attn_output.weight",
+                self.row.gated.as_logical_slice()?,
+                &mut self.row.raw[2],
+            )?;
+            return self.writer(o, w, batch, data, false, trace, None);
+        }
+        let (mut e, _uploads, gates) = match inputs {
+            depth::Streams::Host(xs) => {
+                let (cmd, uploads) = self.encode_body(o, w, batch, &xs)?;
+                (cmd, Some(uploads), &[][..])
+            }
+            depth::Streams::Gated(gates, mut cmd) => {
+                self.encode_gated(o, w, gates, &mut cmd, batch)?;
+                (cmd, None, gates)
+            }
+        };
+        self.encode_attention_output(o, w, &mut e, gates)?;
+        self.writer(o, w, batch, data, false, trace, Some(e))?;
+        self.check_attention_output(o, w, gates, trace)
+    }
+    fn encode_gated(
+        &mut self,
+        o: &Ops<'_>,
+        w: &Weights,
+        gates: &[depth::Gate],
+        cmd: &mut mlx_native::CommandEncoder,
+        batch: state::Batch,
+    ) -> Result<()> {
+        let d = o.device;
+        let mut registry = o.registry.borrow_mut();
+        let streams = std::array::from_fn(|i| &gates.get(i).unwrap_or(&gates[0]).result);
+        self.row.project_inputs(d, &mut registry, cmd, w, streams)?;
+        self.encode_attention(d, &mut registry, cmd, w, batch)?;
+        Ok(())
+    }
+    fn encode_attention_output(
+        &self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        e: &mut mlx_native::CommandEncoder,
+        gates: &[depth::Gate],
+    ) -> Result<()> {
+        let d = o.device;
+        let mut registry = o.registry.borrow_mut();
+        let r = &mut *registry;
+        let row = &self.row;
+        let rows = row.gated.shape()[0];
+        let gated = row
+            .gated
+            .with_shape(vec![rows, row.gated.element_count() / rows])?;
+        state::dispatch_ordered_projection(
+            e,
+            r,
+            d,
+            &gated,
+            w.get("attn_output.weight")?,
+            &row.raw[2],
+        )?;
+        // Prompt gates share the same row count and pass. Reuse the idle
+        // expert status until this attention fence; FFN resets it separately.
+        let device_check = gates.first().is_some_and(depth::Gate::device_check);
+        if device_check {
+            let status = o.scratch.status()?;
+            status.as_logical_mut_slice::<u32>()?[0] = 0;
+            for gate in gates {
+                gate.encode_check(e, r, d, status)?;
+            }
+        }
+        Ok(())
+    }
+    fn check_attention_output(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        gates: &[depth::Gate],
+        trace: &mut Trace,
+    ) -> Result<()> {
+        let device_check = gates.first().is_some_and(depth::Gate::device_check);
+        // No CPU reads of controller scratch until the writer has drained.
+        if !device_check || o.scratch.status()?.as_logical_slice::<u32>()?[0] != 0 {
+            for gate in gates {
+                gate.check()?;
+            }
+            ensure!(!device_check, "Inkling gate validation disagrees with host");
+        }
+        // Attention, the writer, history snapshots and commit already
+        // round on read. Only the diagnostic trace reads host F32 values.
+        let validate = |name: &str, dst: &mut MlxBuffer| -> Result<()> {
+            check_projection(name, dst.as_logical_slice()?)?;
+            if trace.enabled() {
+                for v in dst.as_logical_mut_slice::<f32>()? {
+                    *v = bf(*v);
+                }
+            }
+            Ok(())
+        };
+        self.row.projections(|name, _, dst| validate(name, dst))?;
+        validate("attn_output.weight", &mut self.row.raw[2])?;
         if trace.enabled() {
             self.probabilities(w, trace)?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn paired_tile(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        ctl: &state::ordered::gate::Controller,
+        blocks: &[MlxBuffer],
+        message: Option<&MlxBuffer>,
+        gates: &[depth::Gate],
+        mut e: mlx_native::CommandEncoder,
+        write: &mut Writeback,
+        follow: &mut depth::Follow,
+        experts: &mut moe::Scratch,
+        has_time: &mut impl FnMut() -> bool,
+        trace: &mut Trace,
+    ) -> Result<bool> {
+        let batch = self.visit_batch(w, write.live.as_logical_slice()?)?;
+        self.encode_gated(o, w, gates, &mut e, batch)?;
+        self.encode_attention_output(o, w, &mut e, gates)?;
+        #[cfg(test)]
+        follow
+            .residual
+            .as_logical_mut_slice::<f32>()?
+            .fill(f32::NAN);
+        std::mem::swap(&mut write.result, &mut follow.residual);
+        self.encode_writer(o, w, batch, write, false, false, &mut e)?;
+        if !has_time() {
+            e.commit_and_wait()?;
+            self.check_attention_output(o, w, gates, trace)?;
+            self.check_gate(trace)?;
+            self.residual(w, batch, write.result.as_logical_slice()?, trace)?;
+            return Ok(false);
+        }
+        std::mem::swap(&mut write.result, &mut follow.residual);
+        follow.encode(&mut e, o, ctl, w, blocks, &write.live, message)?;
+        // Keep attention and expert status in independent scratch until the fence.
+        std::mem::swap(&mut o.scratch, experts);
+        let encoded = moe::encode_visit(
+            o,
+            w,
+            depth::Ffn::Gated(&follow.gate, e),
+            &mut self.row.raw[3],
+        );
+        std::mem::swap(&mut o.scratch, experts);
+        let (mut e, gate) = encoded?;
+        // Preserve the attention boundary and recycle the existing output
+        // plane. The FFN writer needs the residual as its incoming live row.
+        let save = write.save.take();
+        std::mem::swap(&mut write.live, &mut follow.residual);
+        self.encode_writer(o, w, batch, write, true, false, &mut e)?;
+        std::mem::swap(&mut write.live, &mut follow.residual);
+        write.save = save;
+        e.commit_and_wait()?;
+        self.check_attention_output(o, w, gates, trace)?;
+        self.check_gate(trace)?;
+        finite("residual", follow.residual.as_logical_slice()?)?;
+        follow.check_mix()?;
+        moe::check_visit(experts, gate, w, trace, &self.row.raw[3])?;
+        self.finish_output(write.result.as_logical_slice()?, trace)?;
+        Ok(true)
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn writer(
         &self,
         o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        live: &[f32],
+        data: &mut Writeback,
         ffn: bool,
         trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
-        let (site, taps, index) = if ffn {
-            ("ffn", w.taps("ffn_sconv.weight")?, 3)
-        } else {
-            ("writer", w.taps("attn_sconv.weight")?, 2)
-        };
-        let boundary = !ffn && w.physical() % 6 == 0;
+        prior: Option<mlx_native::CommandEncoder>,
+    ) -> Result<()> {
+        let site = if ffn { "ffn" } else { "writer" };
         #[cfg(test)]
         if self.shape.width == TINY.width {
+            let (taps, index) = if ffn {
+                (w.taps("ffn_sconv.weight")?, 3)
+            } else {
+                (w.taps("attn_sconv.weight")?, 2)
+            };
+            let boundary = !ffn && w.physical() % 6 == 0;
             let mut writer = self.tiny_conv(index, taps, None)?;
             finite(site, &writer)?;
             trace.record(site, &writer);
             if !boundary {
-                for (x, &incoming) in writer.iter_mut().zip(live) {
+                for (x, &incoming) in writer.iter_mut().zip(data.live.as_logical_slice::<f32>()?) {
                     *x += incoming;
                     if ffn {
                         *x = bf(*x);
                     }
                 }
             }
-            return Ok(writer);
+            data.result
+                .as_logical_mut_slice::<f32>()?
+                .copy_from_slice(&writer);
+            return Ok(());
         }
+        let mut e = match prior {
+            Some(e) => e,
+            None => o.device.command_encoder()?,
+        };
+        self.encode_writer(o, w, batch, data, ffn, trace.enabled(), &mut e)?;
+        e.commit_and_wait()?;
+        if trace.enabled() {
+            let conv = data
+                .writer
+                .as_ref()
+                .unwrap_or(&data.result)
+                .as_logical_slice::<f32>()?;
+            finite(site, conv)?;
+            trace.record(site, conv);
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_writer(
+        &self,
+        o: &Ops<'_>,
+        w: &Weights,
+        batch: state::Batch,
+        data: &mut Writeback,
+        ffn: bool,
+        trace: bool,
+        e: &mut mlx_native::CommandEncoder,
+    ) -> Result<()> {
+        let (taps, index) = if ffn {
+            (w.taps("ffn_sconv.weight")?, 3)
+        } else {
+            (w.taps("attn_sconv.weight")?, 2)
+        };
+        let boundary = !ffn && w.physical() % 6 == 0;
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
-        let shape = [1, self.shape.width];
-        let live = upload(d, DType::F32, &shape, live)?;
-        let result = alloc(d, DType::F32, &shape)?;
-        let save = (boundary || trace.enabled())
+        let shape = [self.row.q.shape()[0], self.shape.width];
+        let live = &data.live;
+        data.save = (boundary || trace)
             .then(|| alloc(d, DType::F32, &shape))
             .transpose()?;
         let raw = &self.row.raw[index];
         let mut cache = self.cache();
         let finish = if boundary {
             state::Finish::Boundary {
-                save: save.as_ref().context("missing boundary block")?,
+                save: data.save.as_ref().context("missing boundary block")?,
             }
         } else if ffn {
             state::Finish::Ffn
         } else {
             state::Finish::Attention
         };
-        let mut e = d.command_encoder()?;
-        batch.dispatch_writer(&mut e, r, d, &cache, raw, taps, &live, finish, &result)?;
+        batch.dispatch_writer(e, r, d, &cache, raw, taps, live, finish, &data.result)?;
         // The ordinary finishes fuse the addition. Expose the unadded writer
         // via the same native boundary kernel and the same pre-commit history;
         // never subtract rounded outputs or feed the diagnostic back in.
-        let writer = if let Some(save) = save.as_ref().filter(|_| !boundary) {
+        data.writer = if let Some(save) = data.save.as_ref().filter(|_| !boundary) {
             let writer = alloc(d, DType::F32, &shape)?;
             if ffn {
                 std::mem::swap(&mut cache.attention_history, &mut cache.ffn_history);
             }
             batch.dispatch_writer(
-                &mut e,
+                e,
                 r,
                 d,
                 &cache,
                 raw,
                 taps,
-                &live,
+                live,
                 state::Finish::Boundary { save },
                 &writer,
             )?;
@@ -157,35 +388,51 @@ impl Slot {
         } else {
             None
         };
-        e.commit_and_wait()?;
-        if trace.enabled() {
-            let conv = writer
-                .as_ref()
-                .unwrap_or(&result)
-                .as_logical_slice::<f32>()?;
-            finite(site, conv)?;
-            trace.record(site, conv);
+        if ffn {
+            // Both writers must read the old rings. Commit only after the
+            // writer barriers; the diagnostic cache above may have swapped
+            // histories, so bind the original order here. This is still
+            // provisional: serial and joint callers roll back the whole row
+            // on any error, including a failed output check after this wait.
+            batch.dispatch_commit(
+                e,
+                r,
+                d,
+                &self.cache(),
+                &self.row.key,
+                &self.row.value,
+                self.row.raw.each_ref(),
+                &[shape[0] as u32],
+            )?;
         }
-        floats(&result)
+
+        Ok(())
+    }
+}
+
+// Own both planes through the fence. A prompt reuses them across halves;
+// serial and packed rows materialize a host result only at their boundary.
+pub(in super::super) struct Writeback {
+    pub(in super::super) live: MlxBuffer,
+    pub(in super::super) result: MlxBuffer,
+    writer: Option<MlxBuffer>,
+    pub(in super::super) save: Option<MlxBuffer>,
+}
+impl Writeback {
+    pub(in super::super) fn new(d: &MlxDevice, live: MlxBuffer) -> Result<Self> {
+        let result = alloc(d, DType::F32, live.shape())?;
+        Ok(Self::into_plane(live, result))
+    }
+    pub(super) fn into_plane(live: MlxBuffer, result: MlxBuffer) -> Self {
+        Self {
+            live,
+            result,
+            writer: None,
+            save: None,
+        }
     }
 
-    pub(super) fn commit(&mut self, o: &mut Ops<'_>, batch: state::Batch) -> Result<()> {
-        #[cfg(test)]
-        if self.shape.width == TINY.width {
-            return self.tiny_commit();
-        }
-        let mut e = o.device.command_encoder()?;
-        batch.dispatch_commit(
-            &mut e,
-            &mut o.registry.borrow_mut(),
-            o.device,
-            &self.cache(),
-            &self.row.key,
-            &self.row.value,
-            self.row.raw.each_ref(),
-            &[1],
-        )?;
-        e.commit_and_wait()?;
-        Ok(())
+    pub(in super::super) fn row(d: &MlxDevice, live: &[f32]) -> Result<Self> {
+        Self::new(d, upload(d, DType::F32, &[1, live.len()], live)?)
     }
 }

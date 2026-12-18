@@ -143,6 +143,27 @@ pub(super) struct Anchor {
     image: Storage,
 }
 
+// This checksum never leaves the in-memory anchor. The archive authenticates
+// the original byte stream separately. Keep chunk order independent of the
+// Rayon pool size and cover the undo suffix, including a short final chunk.
+fn anchor_digest(bytes: &[u8]) -> Hash {
+    use rayon::prelude::*;
+    const STRIPES: usize = 16;
+    const MIN: usize = 1 << 20;
+    if bytes.len() <= MIN {
+        return Sha256::digest(bytes).into();
+    }
+    let stride = bytes.len().div_ceil(STRIPES).max(MIN);
+    let mut hashes = [[0u8; 32]; STRIPES];
+    let used = &mut hashes[..bytes.len().div_ceil(stride)];
+    used.par_iter_mut()
+        .zip_eq(bytes.par_chunks(stride))
+        .for_each(|(hash, part)| {
+            *hash = Sha256::digest(part).into();
+        });
+    Sha256::digest(used.as_flattened()).into()
+}
+
 impl Anchor {
     pub(super) fn capture(t: &Target<'_>, quota: usize) -> Result<Option<Self>> {
         let layout = Layout::at(t, t.cursor)?;
@@ -167,7 +188,7 @@ impl Anchor {
         }
         ensure!(offset == layout.rings, "wrong recovery ring extent");
         image.data[offset..].copy_from_slice(bytemuck::cast_slice(&t.state.undo));
-        let digest = Sha256::digest(&image.data[..]).into();
+        let digest = anchor_digest(&image.data);
         Ok(Some(Self {
             layout,
             prefix: t.prefix_key(),
@@ -187,12 +208,11 @@ impl Anchor {
         );
         ensure!(
             self.image.data.len() == self.layout.rings + self.layout.journal
-                && Hash::from(Sha256::digest(&self.image.data[..])) == self.digest,
+                && anchor_digest(&self.image.data) == self.digest,
             "corrupt Inkling anchor"
         );
         Ok(())
     }
-
     // Called only by the ledger with the matching live lineage. Other ledgers
     // borrowing a longer prefix must become ineligible before divergent writes.
     pub(super) fn rewind(&self, t: &mut Target<'_>, ids: &[u32]) -> Result<()> {

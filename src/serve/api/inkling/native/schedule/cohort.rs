@@ -36,7 +36,14 @@ impl Owner<'_, '_, '_, '_> {
             spent += if n == 1 {
                 self.service(first, false, cap, until)?
             } else {
-                self.joint(&group[..n], until)?
+                // Reserve a stage for every unserved decoder. Other lanes need
+                // not be aligned for this group to finish a whole visit.
+                let cap = if spent + 2 * n + decoders.len() <= budget {
+                    2
+                } else {
+                    1
+                };
+                self.joint(&group[..n], until, cap)?
             };
             // Rotate past served peers, including non-adjacent ones, if the
             // last indivisible submission ran beyond its time slice.
@@ -55,10 +62,10 @@ impl Owner<'_, '_, '_, '_> {
             .as_mut()
             .context("missing Inkling decoder")?;
         ensure!(a.handle == h && a.decode.is_some(), "stale Inkling decoder");
-        Ok((!a.job.tx.is_closed()).then(|| joint::stage(execution.target())))
+        Ok((!a.job.delivery.cancelled()).then(|| joint::stage(execution.target())))
     }
 
-    fn joint(&mut self, group: &[SlotHandle], end: Instant) -> Result<usize> {
+    fn joint(&mut self, group: &[SlotHandle], end: Instant, cap: usize) -> Result<usize> {
         let start = Instant::now();
         let mut jobs = Vec::with_capacity(group.len());
         for handle in group {
@@ -78,7 +85,12 @@ impl Owner<'_, '_, '_, '_> {
             .iter_mut()
             .map(|(_, execution, _)| execution.target())
             .collect();
-        let step = joint::resume(&mut targets, 1, Some(end))?;
+        let cap = if joint::stage(targets[0]) % 2 == 0 {
+            cap
+        } else {
+            1
+        };
+        let step = joint::resume(&mut targets, cap, Some(end))?;
         let stages = step.width.stages();
         let mut rows = step.rows.map(Vec::into_iter);
         for (index, (a, execution, before)) in jobs.into_iter().enumerate() {
@@ -98,7 +110,7 @@ impl Owner<'_, '_, '_, '_> {
                     prefill: false,
                     is_image: false,
                     stages,
-                    cap: 1,
+                    cap,
                     joint: Some((&step.width, index)),
                 },
             )?;

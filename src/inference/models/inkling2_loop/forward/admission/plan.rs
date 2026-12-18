@@ -1,6 +1,6 @@
 //! Allocation bounds, not H payload estimates. Shared Metal storage counts
 //! once in unified memory. The pread page cache is distinct from those roots.
-use super::super::{state, VisitPlan, WIDTH};
+use super::super::{sequence::native::chain, state, VisitPlan, WIDTH};
 use super::{experts, Commitment, Context, VerifiedSet};
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -141,6 +141,7 @@ struct Lane {
     row_buffers: u64,
     undo_journals: u64,
     attention_scratch: u64,
+    prompt_scratch: u64,
     checkpoint: u64,
 }
 
@@ -198,6 +199,52 @@ impl Lane {
             }
             None => 0,
         };
+        // A suspended prompt tile retains two row sets (local/global), one
+        // expert workspace pair, loop state, stream uploads and a compact
+        // undo. Round rows separately to upper-bound every ragged tail.
+        // Only local KV can wrap. The split path has <=64 row-partitions
+        // total and is never used on the full-width first block.
+        let rows = u64::from(capacity).min(super::super::Target::PREFILL_ROWS as u64);
+        let prompt_scratch = if rows == 1 {
+            0
+        } else {
+            let tile = times(
+                rows,
+                sum(&[
+                    times(2, row)?,
+                    times(2, f(8 * 4)?)?,
+                    routing(page)?,
+                    // Four blocks, bank, live, taps, messages, normalized
+                    // inputs, residuals, controller work and writer scratch.
+                    times(40, f(W)?)?,
+                ])?,
+            )?;
+            let saved = b(2 * locals * K * rows + 8 * n * (K + W))?;
+            let grouped = match experts::grouped_words(rows as usize) {
+                // NV and MX each retain a map; only NV expands activation pairs.
+                Some([map, pairs]) => sum(&[times(2, f(map as u64)?)?, f(pairs as u64)?])?,
+                None => 0,
+            };
+            // Four persistent prompt gates: input, message, paired rows,
+            // bottleneck, forget, gain and BF16 result per stream.
+            let gates = times(
+                4,
+                sum(&[
+                    times(4, f(rows * W)?)?,
+                    f(2 * rows * W)?,
+                    f(rows * 64)?,
+                    b(rows * W)?,
+                ])?,
+            )?;
+            sum(&[
+                tile,
+                saved,
+                f(64 * 24 * 130)?,
+                grouped,
+                gates,
+                f(rows * 10)?,
+            ])?
+        };
         // A full host snapshot per lane, including the four histories. Allow
         // separate rounded allocations even when the codec packs them tighter.
         let checkpoint = sum(&[global_kv, local_kv, conv, round(METADATA, page)?])?;
@@ -208,6 +255,7 @@ impl Lane {
             row_buffers,
             undo_journals,
             attention_scratch,
+            prompt_scratch,
             checkpoint,
         })
     }
@@ -272,15 +320,66 @@ impl Plan {
             routing: times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
-            staging: sum(&[bank.page_cache, bank.staging, p(4 * W * 2)?])?,
-            prepared: times(12, p(4 * W * 4)?)?,
-            // Projection upload, device and host padded logits, and a
-            // previous returned row while obtaining the next one.
+            staging: sum(&[
+                bank.page_cache,
+                bank.staging,
+                p(4 * W * 2)?,
+                p(experts::PANEL_STAGING as u64)?,
+            ])?,
+            prepared: sum(&[
+                times(12, p(4 * W * 4)?)?,
+                p(state::ordered::Depth::TABLE_BYTES as u64)?,
+                p(state::ordered::gate::Controller::GATE_TABLE_BYTES as u64)?,
+            ])?,
+            // Packed attention retains a depth workspace across waves.
+            // Its extra gated and output planes (3072 and W floats per lane)
+            // fit in the two padded logits planes used only during the head.
+            // A previous returned row can coexist with either wave.
             scratch: times(
                 count,
                 sum(&[
                     lane.attention_scratch,
-                    p(4 * 24 * 128)?,
+                    // Packed input projection wave: Q, relative, K, V, sink,
+                    // gate and both global dynamic convolution projections.
+                    // Each contiguous root costs at most the per-lane sum.
+                    times(2, p(4 * 24 * 128)?)?,
+                    p(4 * 24 * 16)?,
+                    times(2, p(4 * K)?)?,
+                    p(4 * 24)?,
+                    times(2, p(4 * 8 * 4)?)?,
+                    // Four F32 depth blocks and five (inverse RMS, score) pairs.
+                    p(4 * W * 4)?,
+                    p(5 * 2 * 4)?,
+                    times(4, p(4 * W)?)?,
+                    p(4 * 2 * W)?,
+                    p(4 * 64)?,
+                    // Independent F32, BF16 and sticky status roots per in-flight visit.
+                    times(
+                        chain::VISITS as u64,
+                        sum(&[
+                            p(4 * chain::FLOATS as u64)?,
+                            p(2 * chain::HALVES as u64)?,
+                            p(4)?,
+                        ])?,
+                    )?,
+                    // Initial live row, four saved blocks and two previous-pass rows.
+                    times(7, p(4 * W)?)?,
+                    lane.prompt_scratch,
+                    // Joint depth producer: seven source planes, two mixes
+                    // (values and stats each), plus the joined FFN residual,
+                    // mix and fourth gate kept through the same fence.
+                    times(2, p(4 * W)?)?,
+                    p(4 * 2 * 5)?,
+                    times(7, p(4 * W)?)?,
+                    p(4 * 3 * W)?,
+                    p(4 * 3 * 2 * 5)?,
+                    p(4 * 4 * W)?,
+                    p(4 * 4 * 2 * 2)?,
+                    times(
+                        4,
+                        sum(&[p(4 * 2 * W)?, p(4 * 64)?, times(2, p(4 * W)?)?, p(2 * W)?])?,
+                    )?,
+                    times(3, p(4 * W)?)?.max(p(4 * 24 * 128)?),
                     times(3, p(4 * PADDED)?)?,
                 ])?,
             )?,

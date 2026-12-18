@@ -24,6 +24,7 @@ mod ops;
 #[cfg(test)]
 mod proof;
 mod sequence;
+mod tile;
 use load::Weights;
 use ops::*;
 use sequence::Slot;
@@ -51,9 +52,11 @@ struct Bank<'a> {
     identity: String,
     shared: Weights,
     layers: Vec<Weights>,
+    // Shared immutable exponential and tanh maps; absent only for the reduced B2 fixture.
+    depth: Option<state::ordered::gate::Controller>,
     draft: Option<draft::Model>,
-    // At most one in-flight expert batch on this worker, independent of lane order.
-    joint: RefCell<moe::Scratch>,
+    // At most one in-flight joint batch on this worker, independent of lane order.
+    joint: RefCell<joint::Scratch>,
     // Field drop order: settle after all weights and all lane buffers.
     _queue: admission::Queue<'a>,
 }
@@ -67,6 +70,7 @@ pub struct Target<'a> {
     valid: usize,
     state: cache::State,
     pending: Option<Pending>,
+    tile: Option<Box<tile::Tile>>,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -93,6 +97,23 @@ struct Pending {
 }
 
 impl Pending {
+    fn new(input: InputKey, live: Vec<f32>, emit: bool) -> Self {
+        Self {
+            input,
+            emit,
+            logical: 0,
+            live,
+            blocks: Vec::with_capacity(4),
+            bank: None,
+            taps: if emit {
+                Vec::with_capacity(4)
+            } else {
+                Vec::new()
+            },
+            ffn: None,
+        }
+    }
+
     fn enter(&mut self, v: Visit) -> Result<()> {
         if v.physical == 6 && v.pass > 1 {
             self.bank = Some(restart(&mut self.blocks, &mut self.live)?);
@@ -179,6 +200,7 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
+                depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
                 layers,
                 draft,
@@ -220,6 +242,7 @@ impl<'a> Target<'a> {
             slots,
             ops: Ops::new(worker, width)?,
             pending: None,
+            tile: None,
             cursor: 0,
             capacity,
             valid,
@@ -243,7 +266,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// A pending row excludes other mutations until publication or cancellation.
+    /// A pending row or prompt tile excludes mutation until publication or cancellation.
     pub fn begin_row(&mut self, token: u32, emit: bool) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
@@ -273,30 +296,24 @@ impl<'a> Target<'a> {
 
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
         self.state.begin(&self.slots, self.cursor)?;
-        self.pending = Some(Pending {
-            input,
-            emit,
-            logical: 0,
-            live,
-            blocks: Vec::with_capacity(4),
-            bank: None,
-            taps: if emit {
-                Vec::with_capacity(4)
-            } else {
-                Vec::new()
-            },
-            ffn: None,
-        });
+        self.pending = Some(Pending::new(input, live, emit));
         Ok(())
     }
 
     pub fn cancel_row(&mut self) -> Result<()> {
+        if let Some(tile) = self.tile.take() {
+            return tile.cancel(self);
+        }
         self.pending.take().context("no pending Inkling row")?;
         self.state.abort(&mut self.slots, self.cursor)
     }
 
     /// Yield only between completed native submissions.
     pub fn resume_row(&mut self, stages: usize, until: Instant) -> Result<Slice> {
+        ensure!(stages > 0, "empty Inkling stage budget");
+        if let Some(tile) = self.tile.take() {
+            return tile.resume(self, stages, || Instant::now() < until);
+        }
         self.run(&mut Trace::default(), stages, Some(until), Self::head)
     }
 
@@ -369,6 +386,22 @@ impl<'a> Target<'a> {
         let mut stages = 0;
         while stages < budget && until.is_none_or(|end| Instant::now() < end) {
             let logical = p.logical;
+            let count = ((budget - stages) / 2)
+                .min(plan.len() - logical)
+                .min(sequence::native::chain::VISITS);
+            if count >= 2 && p.ffn.is_none() && !trace.enabled() && self.bank.depth.is_some() {
+                stages +=
+                    sequence::native::chain::run(self, p, count, until).with_context(|| {
+                        format!("position {} joined span from {logical}", self.cursor)
+                    })?;
+                if p.logical == plan.len() && !p.emit {
+                    return Ok(Slice {
+                        stages,
+                        result: Poll::Ready(None),
+                    });
+                }
+                continue;
+            }
             stages += 1;
             if logical == plan.len() {
                 let terminal =
@@ -396,36 +429,56 @@ impl<'a> Target<'a> {
                     trace,
                 )
                 .with_context(|| format!("position {} visit {logical} {v:?} FFN", self.cursor))?;
-                p.logical += 1;
-                if p.logical == plan.len() && !p.emit {
-                    return Ok(Slice {
-                        stages,
-                        result: Poll::Ready(None),
-                    });
+            } else if stages < budget && w.width() == WIDTH && !trace.enabled() {
+                ensure!(
+                    slot.matches(v, self.cursor) && v.physical as usize == w.physical(),
+                    "visit owner or cursor mismatch"
+                );
+                p.enter(v)?;
+                let depth = self
+                    .bank
+                    .depth
+                    .as_ref()
+                    .context("missing Inkling depth map")?;
+                slot.joined(&mut self.ops, w, depth, p, until, trace)
+                    .with_context(|| {
+                        format!("position {} visit {logical} {v:?} joined", self.cursor)
+                    })?;
+                if p.ffn.is_some() {
+                    continue;
                 }
+                stages += 1;
+            } else {
+                p.enter(v)?;
+                if trace.enabled() {
+                    trace.path = format!(
+                        "target{}/visit{logical:02}.p{}.pass{}.slot{}",
+                        self.cursor, v.physical, v.pass, v.cache_slot
+                    );
+                }
+                let incoming = if v.pass > 1 { p.bank.as_deref() } else { None };
+                let attention = attend(
+                    &mut self.ops,
+                    w,
+                    v,
+                    slot,
+                    self.cursor,
+                    std::mem::take(&mut p.live),
+                    &mut p.blocks,
+                    incoming,
+                    trace,
+                )
+                .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
+                p.ffn = Some(attention);
                 continue;
             }
-            p.enter(v)?;
-            if trace.enabled() {
-                trace.path = format!(
-                    "target{}/visit{logical:02}.p{}.pass{}.slot{}",
-                    self.cursor, v.physical, v.pass, v.cache_slot
-                );
+            p.logical += 1;
+            if p.logical == plan.len() && !p.emit {
+                return Ok(Slice {
+                    stages,
+                    result: Poll::Ready(None),
+                });
             }
-            let incoming = if v.pass > 1 { p.bank.as_deref() } else { None };
-            let attention = attend(
-                &mut self.ops,
-                w,
-                v,
-                slot,
-                self.cursor,
-                std::mem::take(&mut p.live),
-                &mut p.blocks,
-                incoming,
-                trace,
-            )
-            .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
-            p.ffn = Some(attention);
         }
         Ok(Slice {
             stages,
@@ -450,19 +503,25 @@ impl<'a> Target<'a> {
 }
 
 fn finish_head(mut projected: Vec<f32>, valid: usize) -> Result<Vec<f32>> {
+    use rayon::prelude::*;
     ensure!(projected.len() >= valid, "truncated target head");
     projected.truncate(valid);
-    for x in &mut projected {
-        ensure!(x.is_finite(), "nonfinite target projection");
-        *x = (*x / 30.).tanh() * 30.;
-    }
+    projected
+        .par_chunks_mut(16 * 1024)
+        .try_for_each(|chunk| -> Result<()> {
+            for x in chunk {
+                ensure!(x.is_finite(), "nonfinite target projection");
+                *x = (*x / 30.).tanh() * 30.;
+            }
+            Ok(())
+        })?;
     Ok(projected)
 }
 
 // At each previous pass exit: [prelude block, saved restart, middle block].
 // Preserve only the prelude in the new depth stack. The two prior pass outputs
 // become the message bank; the restart itself is never a message.
-fn restart(blocks: &mut Vec<Vec<f32>>, live: &mut Vec<f32>) -> Result<Vec<Vec<f32>>> {
+fn restart<T>(blocks: &mut Vec<T>, live: &mut T) -> Result<Vec<T>> {
     ensure!(blocks.len() == 3, "incomplete core depth stack");
     let middle = blocks.pop().unwrap();
     let previous = std::mem::replace(live, blocks.pop().unwrap());
@@ -489,7 +548,9 @@ fn attend(
     trace.record("live", &live);
     trace.ints("blocks", &[blocks.len() as i64]);
     let (inputs, messages) = depth::prepare(o, w, &live, blocks, bank, trace)?;
-    let residual = slot.attend(o, w, &inputs, &live, trace)?;
+    let mut write = sequence::native::Writeback::row(o.device, &live)?;
+    slot.attend(o, w, depth::Streams::Host(inputs), &mut write, trace)?;
+    let residual = floats(&write.result)?;
     if v.physical % 6 == 0 {
         blocks.push(live);
     }
@@ -507,8 +568,9 @@ fn finish(
 ) -> Result<Vec<f32>> {
     let Attention { residual, messages } = attention;
     let x = depth::ffn(o, w, &residual, blocks, messages.as_deref(), trace)?;
-    let out = moe::apply(o, w, &x, trace)?;
-    let result = slot.finish(o, w, &residual, &out, trace)?;
+    let mut write = sequence::native::Writeback::row(o.device, &residual)?;
+    slot.experts(o, w, &mut write, depth::Ffn::Host(x), trace)?;
+    let result = floats(&write.result)?;
     ensure!(
         slot.cursor() == position && result.iter().all(|x| x.is_finite()),
         "invalid visit result"

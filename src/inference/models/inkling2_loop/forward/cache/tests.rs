@@ -354,6 +354,22 @@ fn authenticated_cohort() -> Result<()> {
     Rc::get_mut(&mut t.bank).unwrap().layers[19]
         .dense
         .insert("attn_q.weight".into(), weight);
+    // A nonfinite FFN writer is detected only after the same submission
+    // has already overwritten this visit's KV and raw history rings.
+
+    let tap = swap_tap(&mut t, bf16::NAN)?;
+    let writer_failure = format!(
+        "{:#}",
+        t.token(2).err().context("accepted nonfinite FFN writer")?
+    );
+    swap_tap(&mut t, tap)?;
+    assert!(
+        writer_failure.contains("visit 43")
+            && writer_failure.contains("nonfinite Inkling output[0]"),
+        "{writer_failure}"
+    );
+    assert_eq!(t.position(), 8192);
+    assert_eq!(fingerprint(&t)?, original);
     t.trim(8191)?;
     assert_eq!(before[2], fingerprint(&t)?);
     t.token(7)?;
@@ -364,7 +380,7 @@ fn authenticated_cohort() -> Result<()> {
     writeln!(
         out,
         "{}",
-        json!({"stage":"recovered_submission","failure":failure,"next":t.position(),"scaled_values":changed,"after_sha256":hex::encode(retained.digest()),"observed":observe(&t)?})
+        json!({"stage":"recovered_submission","failure":failure,"writer_failure":writer_failure,"next":t.position(),"scaled_values":changed,"after_sha256":hex::encode(retained.digest()),"observed":observe(&t)?})
     )?;
     let previous_commits = commits();
     drop(t);
@@ -410,6 +426,312 @@ fn authenticated_cohort() -> Result<()> {
             assert!(again.allocated <= bytes, "queue grew on reload: {again:?}");
         }
         warm = Some(again.allocated);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "authenticated real-weight deadline, boundary and fault replay"]
+fn joined_deadlines_and_faults() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let d = MlxDevice::new()?;
+    let worker = Worker::new(&d);
+    let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
+    let mut t = Target::load(&worker, &path, 1026)?;
+    seed(&mut t, 1024)?;
+    let original = fingerprint(&t)?;
+    let mut report = File::create_new(root()?.join("joined.jsonl"))?;
+    let end = Instant::now() + Duration::from_secs(90);
+    let finish = |t: &mut Target<'_>, budget| -> Result<Row> {
+        loop {
+            let slice = t.resume_row(budget, end)?;
+            assert!((1..=budget).contains(&slice.stages));
+            if let Poll::Ready(result) = slice.result {
+                return result.context("missing head");
+            }
+        }
+    };
+    t.begin_row(7, true)?;
+    let reference = finish(&mut t, 1)?;
+    let after = fingerprint(&t)?;
+    t.trim(1024)?;
+    assert_eq!(original, fingerprint(&t)?);
+    let plan = VisitPlan::reference().0;
+    for budget in [4, 5, 6, 7, 11, 12, 23, 24, 29, 47, 96] {
+        t.begin_row(7, true)?;
+        let expired = t.resume_row(budget, Instant::now())?;
+        assert!(expired.result.is_pending() && expired.stages == 0);
+        let slice = t.resume_row(budget, end)?;
+        assert_eq!(slice.stages, budget);
+        assert!(slice.result.is_pending());
+        assert_eq!(t.position(), 1024);
+        t.cancel_row()?;
+        assert_eq!(original, fingerprint(&t)?);
+        t.begin_row(7, true)?;
+        equal(&reference, &finish(&mut t, budget)?);
+        assert_eq!(after, fingerprint(&t)?);
+        t.trim(1024)?;
+        assert_eq!(original, fingerprint(&t)?);
+        writeln!(
+            report,
+            "{}",
+            json!({"budget":budget,"cancelled":hex::encode(original),"replayed":hex::encode(after)})
+        )?;
+    }
+    t.begin_row(7, true)?;
+    let mut p = t.pending.take().unwrap();
+    assert_eq!(
+        sequence::native::chain::run(&mut t, &mut p, 3, Some(Instant::now()))?,
+        1
+    );
+    assert!(p.ffn.is_some());
+    t.pending = Some(p);
+    t.cancel_row()?;
+    assert_eq!(original, fingerprint(&t)?);
+    for mode in ["joined", "expire", "alternate", "chain_expire"] {
+        t.begin_row(7, true)?;
+        let mut expired = 0;
+        for (j, v) in plan.iter().copied().enumerate() {
+            let p = t.pending.as_ref().unwrap();
+            assert_eq!(p.logical, j);
+            if mode == "joined" || mode == "alternate" && j % 2 == 0 {
+                let step = t.resume_row(2, end)?;
+                assert_eq!(step.stages, 2);
+                assert!(step.result.is_pending());
+            } else {
+                let mut p = t.pending.take().unwrap();
+                if mode == "chain_expire" {
+                    let count = (plan.len() - j).min(sequence::native::chain::VISITS);
+                    let charged =
+                        sequence::native::chain::run(&mut t, &mut p, count, Some(Instant::now()))?;
+                    assert_eq!(charged, 1);
+                    assert_eq!(p.logical, j);
+                } else {
+                    p.enter(v)?;
+                    let w = &t.bank.layers[v.physical as usize];
+                    let slot = &mut t.slots[v.cache_slot as usize];
+                    slot.joined(
+                        &mut t.ops,
+                        w,
+                        t.bank.depth.as_ref().unwrap(),
+                        &mut p,
+                        Some(Instant::now()),
+                        &mut Trace::default(),
+                    )?;
+                }
+                assert!(p.ffn.is_some());
+                assert_eq!(p.blocks.len(), v.physical as usize / 6 + 1);
+                t.pending = Some(p);
+                let step = t.resume_row(1, end)?;
+                assert_eq!(step.stages, 1);
+                assert!(step.result.is_pending());
+                expired += 1;
+            }
+            assert_eq!(t.position(), 1024);
+        }
+        equal(&reference, &finish(&mut t, 1)?);
+        assert_eq!(after, fingerprint(&t)?);
+        t.trim(1024)?;
+        assert_eq!(original, fingerprint(&t)?);
+        writeln!(
+            report,
+            "{}",
+            json!({"mode":mode,"expired":expired,"cache":hex::encode(after),"logits":hex::encode(Sha256::digest(bytemuck::cast_slice::<f32,u8>(&reference.logits)))})
+        )?;
+    }
+    for (physical, name, diagnostic) in [0usize, 6, 12, 18, 19]
+        .map(|layer| {
+            (
+                layer,
+                "attn_output.weight",
+                "nonfinite Inkling attn_output.weight[0]",
+            )
+        })
+        .into_iter()
+        .chain([(0, "ffn_norm.weight", "nonfinite Inkling depth output")])
+    {
+        let replace = |t: &mut Target<'_>, value: bf16| -> Result<bf16> {
+            let out = Rc::get_mut(&mut t.bank).unwrap().layers[physical]
+                .dense
+                .get_mut(name)
+                .unwrap();
+            Ok(std::mem::replace(
+                &mut out.as_logical_mut_slice::<bf16>()?[0],
+                value,
+            ))
+        };
+        if physical == 6 {
+            for logical in [18, 30] {
+                t.begin_row(7, true)?;
+                let first = t.resume_row(logical * 2, end)?;
+                assert_eq!(first.stages, logical * 2);
+                assert!(first.result.is_pending());
+                let saved = replace(&mut t, bf16::NAN)?;
+                let err = t
+                    .resume_row(4, end)
+                    .err()
+                    .context("repeated NaN was not rejected in the same slice")?;
+                replace(&mut t, saved)?;
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(diagnostic)
+                        && msg.contains(&format!(
+                            "visit {logical} physical {physical} slot {}",
+                            plan[logical].cache_slot
+                        )),
+                    "{msg}"
+                );
+                assert_eq!(original, fingerprint(&t)?);
+                writeln!(
+                    report,
+                    "{}",
+                    json!({"repeated":logical,"error":msg,"restored":hex::encode(original)})
+                )?;
+            }
+        }
+        let prior = replace(&mut t, bf16::NAN)?;
+        let error = format!(
+            "{:#}",
+            t.token(7)
+                .err()
+                .context("invalid attention was published")?
+        );
+        replace(&mut t, prior)?;
+        assert!(
+            error.contains("joined")
+                && error.contains(diagnostic)
+                && error.contains(&format!("physical {physical} slot {physical}")),
+            "{error}"
+        );
+        assert_eq!(t.position(), 1024);
+        assert_eq!(original, fingerprint(&t)?);
+        equal(&reference, &t.token(7)?);
+        assert_eq!(after, fingerprint(&t)?);
+        writeln!(
+            report,
+            "{}",
+            json!({"layer":physical,"error":error,"restored":hex::encode(original),"retried":hex::encode(after)})
+        )?;
+        t.trim(1024)?;
+    }
+    Ok(())
+}
+
+fn swap_tap(t: &mut Target<'_>, value: bf16) -> Result<bf16> {
+    let taps = Rc::get_mut(&mut t.bank).unwrap().layers[19]
+        .dense
+        .get_mut("ffn_sconv.weight")
+        .unwrap();
+    Ok(std::mem::replace(
+        &mut taps.as_logical_mut_slice::<bf16>()?[0],
+        value,
+    ))
+}
+
+#[test]
+#[ignore = "reserved Metal worker, authenticated C2 and fresh HF2Q_INKLING_GRAPH"]
+fn prompt_tiles() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let d = MlxDevice::new()?;
+    let worker = Worker::new(&d);
+    let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
+    let mut t = Target::load(&worker, &path, 16384)?;
+    let mut file = File::create_new(root()?.join("prompt-tiles.jsonl"))?;
+    let deadline = || Instant::now() + Duration::from_secs(120);
+    for (start, n) in [
+        (0, 5),
+        (1021, 6),
+        (1024, 5),
+        (2046, 6),
+        (8192, 7),
+        (0, 127),
+        (896, 129),
+        (0, 133),
+    ] {
+        let ids: Vec<_> = (0..n).map(|i| [1, 7, 2, 11, 3][i % 5]).collect();
+        seed(&mut t, start)?;
+        let expected = t.prefill(&ids)?;
+        let end_hash = fingerprint(&t)?;
+        t.trim(start + n - 1)?;
+        let trimmed = fingerprint(&t)?;
+        seed(&mut t, start)?;
+        if start == 8192 {
+            let before = fingerprint(&t)?;
+            // Exhaust time after encoding attention with enough stage credits
+            // for both halves. Resume the detached FFN and check every output.
+            t.begin_prefill(&ids, true)?;
+            let tile = t.tile.take().unwrap();
+            let mut checks = [true, false].into_iter();
+            let split = tile.resume(&mut t, 2, || checks.next().unwrap_or(false))?;
+            assert_eq!(split.stages, 1);
+            assert!(split.result.is_pending());
+            assert_eq!(t.position(), start);
+            let completed = t.resume_row(96, deadline())?;
+            assert_eq!(completed.stages, 96);
+            let Poll::Ready(Some(row)) = completed.result else {
+                anyhow::bail!("split prompt did not finish")
+            };
+            equal(&expected, &row);
+            assert_eq!(fingerprint(&t)?, end_hash);
+            seed(&mut t, start)?;
+            t.begin_prefill(&ids, true)?;
+            assert!(t.resume_row(0, deadline()).is_err());
+            let pending = t.resume_row(96, deadline())?;
+            assert_eq!(pending.stages, 96);
+            assert!(pending.result.is_pending());
+            assert_eq!(t.position(), start);
+            t.cancel_row()?;
+            assert_eq!(fingerprint(&t)?, before);
+            let tap = swap_tap(&mut t, bf16::NAN)?;
+            t.begin_prefill(&ids, true)?;
+            let failure = t
+                .resume_row(97, deadline())
+                .err()
+                .context("accepted nonfinite tile writer")?;
+            swap_tap(&mut t, tap)?;
+            let failure = format!("{failure:#}");
+            assert!(
+                failure.contains("visit 43") && failure.contains("nonfinite Inkling output[0]"),
+                "{failure}"
+            );
+            assert_eq!(fingerprint(&t)?, before);
+            writeln!(
+                file,
+                "{}",
+                json!({"start":start,"failure":failure,"restored":hex::encode(before)})
+            )?;
+        }
+        let mut spans = Vec::new();
+        let row = loop {
+            let at = t.position();
+            t.begin_prefill(&ids[at - start..], true)?;
+            let result = loop {
+                let slice = t.resume_row(7, deadline())?;
+                if let Poll::Ready(row) = slice.result {
+                    break row;
+                }
+                assert_eq!(t.position(), at);
+                assert!(slice.stages > 0);
+            };
+            spans.push(t.position() - at);
+            if let Some(row) = result {
+                break row;
+            }
+            assert!(t.position() < start + n);
+        };
+        let row = record(&format!("prompt-{start}-{n}"), row)?;
+        equal(&expected, &row);
+        assert_eq!(t.position(), start + n);
+        assert_eq!(fingerprint(&t)?, end_hash);
+        t.trim(start + n - 1)?;
+        assert_eq!(fingerprint(&t)?, trimmed);
+        equal(&row, &t.token(ids[n - 1])?);
+        assert_eq!(fingerprint(&t)?, end_hash);
+        writeln!(
+            file,
+            "{}",
+            json!({"start":start,"rows":n,"spans":spans,"logits":hex::encode(Sha256::digest(bytemuck::cast_slice::<f32,u8>(&row.logits))),"state":hex::encode(end_hash),"trim":hex::encode(trimmed)})
+        )?;
     }
     Ok(())
 }

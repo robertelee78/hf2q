@@ -36,10 +36,89 @@ pub(crate) fn stage(t: &Target<'_>) -> usize {
         .map_or(0, |p| 2 * p.logical + usize::from(p.ffn.is_some()))
 }
 
-fn attention(lanes: &mut [&mut Target<'_>], w: &Weights, v: Visit) -> Result<()> {
-    let mut trace = Trace::default();
+// A wave owns no sequence history. Repack in scheduler order, even if
+// the same width resumes after cancellation or other work on this bank.
+#[derive(Default)]
+pub(super) struct Scratch {
+    experts: moe::Scratch,
+    wave: Option<Wave>,
+}
+
+struct Wave {
+    gates: depth::Gates,
+    follow: depth::Follow,
+    live: MlxBuffer,
+    blocks: [MlxBuffer; 4],
+    bank: [MlxBuffer; 2],
+}
+
+impl Scratch {
+    fn wave(&mut self, d: &MlxDevice, n: usize) -> Result<(&mut Wave, &mut moe::Scratch)> {
+        if self.wave.as_ref().is_none_or(|x| x.live.shape()[0] != n) {
+            self.wave = None;
+            let plane = || alloc(d, DType::F32, &[n, WIDTH]);
+            self.wave = Some(Wave {
+                gates: depth::Gates::new(d, n)?,
+                follow: depth::Follow::new(d, n)?,
+                live: plane()?,
+                blocks: [plane()?, plane()?, plane()?, plane()?],
+                bank: [plane()?, plane()?],
+            });
+        }
+        Ok((self.wave.as_mut().unwrap(), &mut self.experts))
+    }
+}
+
+impl Wave {
+    fn stage(&mut self, row: usize, p: &Pending, blocks: usize, v: Visit) -> Result<()> {
+        let copy = |dst: &mut MlxBuffer, src: &[f32]| -> Result<()> {
+            ensure!(src.len() == WIDTH, "incorrect joint depth width");
+            dst.as_logical_mut_slice::<f32>()?[row * WIDTH..(row + 1) * WIDTH].copy_from_slice(src);
+            Ok(())
+        };
+        ensure!(p.blocks.len() == blocks, "wrong joint depth stack");
+        for (dst, src) in self.blocks.iter_mut().zip(&p.blocks) {
+            copy(dst, src)?;
+        }
+        if let Some(a) = &p.ffn {
+            copy(&mut self.live, &a.residual)?;
+            if v.pass > 1 {
+                let message = a
+                    .messages
+                    .as_deref()
+                    .and_then(|x| x.get(3))
+                    .context("missing joint FFN message")?;
+                self.gates.restore_ffn(row, message)?;
+            }
+        } else {
+            copy(&mut self.live, &p.live)?;
+            if v.pass > 1 {
+                let prior = p.bank.as_deref().context("missing message bank")?;
+                ensure!(prior.len() == 2, "wrong joint message bank");
+                for (dst, src) in self.bank.iter_mut().zip(prior) {
+                    copy(dst, src)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// True only if we also completed the FFN before returning service.
+fn attention(
+    lanes: &mut [&mut Target<'_>],
+    bank: &Bank<'_>,
+    w: &Weights,
+    v: Visit,
+    pair: bool,
+    until: Option<Instant>,
+) -> Result<bool> {
+    let ctl = bank.depth.as_ref().context("missing joint controller")?;
+    let mut scratch = bank.joint.borrow_mut();
+    let (wave, experts) = scratch.wave(lanes[0].ops.device, lanes.len())?;
+    let blocks = (v.physical as usize).div_ceil(6);
     let mut branches = Vec::with_capacity(lanes.len());
-    for lane in lanes.iter_mut() {
+    for (i, lane) in lanes.iter_mut().enumerate() {
         let p = lane.pending.as_mut().unwrap();
         let slot = &mut lane.slots[v.cache_slot as usize];
         ensure!(
@@ -47,68 +126,89 @@ fn attention(lanes: &mut [&mut Target<'_>], w: &Weights, v: Visit) -> Result<()>
             "wrong joint attention owner"
         );
         p.enter(v)?;
-        let bank = if v.pass > 1 {
-            Some(p.bank.as_deref().context("missing message bank")?)
-        } else {
-            None
-        };
-        let (inputs, messages) =
-            depth::prepare(&mut lane.ops, w, &p.live, &p.blocks, bank, &mut trace)?;
+        wave.stage(i, p, blocks, v)?;
         branches.push(Branch {
             slot,
             ops: &mut lane.ops,
             live: &p.live,
-            inputs,
-            messages,
         });
     }
-    let output = packed::attend(w, &mut branches)?;
-    for (lane, result) in lanes.iter_mut().zip(output) {
+    let follow = if pair {
+        Some(packed::Follow {
+            ctl,
+            live: &wave.live,
+            depth: &mut wave.follow,
+            experts,
+            blocks: &wave.blocks[..blocks],
+            message: (v.pass > 1).then(|| wave.gates.ffn_message()).transpose()?,
+            until,
+        })
+    } else {
+        None
+    };
+    let (paths, cmd) = wave.gates.encode(
+        branches[0].ops,
+        ctl,
+        w,
+        v,
+        &wave.blocks[..blocks],
+        &wave.live,
+        &wave.bank,
+        false,
+    )?;
+    let output = packed::attend(w, &mut branches, paths, cmd, follow)?;
+    wave.gates.check(v, false)?;
+    let output = match output {
+        packed::Output::Split(rows) => rows,
+        packed::Output::Joined(rows) => {
+            for (lane, result) in lanes.iter_mut().zip(rows) {
+                let p = lane.pending.as_mut().unwrap();
+                if v.physical % 6 == 0 {
+                    p.blocks.push(std::mem::take(&mut p.live));
+                }
+                p.live = result;
+                ensure!(
+                    lane.slots[v.cache_slot as usize].cursor() == lane.cursor,
+                    "wrong joint FFN position"
+                );
+                p.logical += 1;
+            }
+            return Ok(true);
+        }
+    };
+    for (i, (lane, mut result)) in lanes.iter_mut().zip(output).enumerate() {
         let p = lane.pending.as_mut().unwrap();
         if v.physical % 6 == 0 {
             p.blocks.push(std::mem::take(&mut p.live));
         }
+        if v.pass > 1 {
+            result.messages = Some(wave.gates.lane_messages(i)?);
+        }
         p.ffn = Some(result);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn experts(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit) -> Result<()> {
-    let mut trace = Trace::default();
-    let mut inputs = Vec::with_capacity(lanes.len());
-    for lane in lanes.iter_mut() {
-        let p = lane.pending.as_ref().unwrap();
-        let a = p.ffn.as_ref().unwrap();
-        inputs.push(depth::ffn(
-            &mut lane.ops,
-            w,
-            &a.residual,
-            &p.blocks,
-            a.messages.as_deref(),
-            &mut trace,
-        )?);
+    let ctl = bank.depth.as_ref().context("missing joint controller")?;
+    let mut scratch = bank.joint.borrow_mut();
+    let (wave, experts) = scratch.wave(lanes[0].ops.device, lanes.len())?;
+    let blocks = v.physical as usize / 6 + 1;
+    for (i, lane) in lanes.iter().enumerate() {
+        wave.stage(i, lane.pending.as_ref().unwrap(), blocks, v)?;
     }
-    let out = if lanes.len() == 1 {
-        moe::apply(&mut lanes[0].ops, w, &inputs[0], &mut trace)?
-    } else {
-        bank.joint.borrow_mut().packed(&lanes[0].ops, w, &inputs)?
-    };
-    ensure!(
-        out.len() == lanes.len() * WIDTH,
-        "truncated joint expert result"
-    );
-    for (lane, y) in lanes.iter_mut().zip(out.chunks_exact(WIDTH)) {
-        let p = lane.pending.as_mut().unwrap();
-        let a = p.ffn.take().unwrap();
-        let slot = &mut lane.slots[v.cache_slot as usize];
-        p.live = slot.finish(&mut lane.ops, w, &a.residual, y, &mut trace)?;
-        ensure!(
-            slot.cursor() == lane.cursor && p.live.iter().all(|x| x.is_finite()),
-            "wrong joint FFN position"
-        );
-        p.logical += 1;
-    }
-    Ok(())
+    let (paths, cmd) = wave.gates.encode(
+        &lanes[0].ops,
+        ctl,
+        w,
+        v,
+        &wave.blocks[..blocks],
+        &wave.live,
+        &[],
+        true,
+    )?;
+    packed::finish(lanes, w, v, experts, &wave.live, &paths[0], cmd)?;
+    wave.gates.check(v, true)
 }
 
 fn head(lanes: &mut [&mut Target<'_>], w: &Weights) -> Result<Vec<Row>> {
@@ -171,7 +271,10 @@ fn evaluate(lanes: &mut [&mut Target<'_>], stages: usize, until: Option<Instant>
         let visit = plan[at / 2];
         let weights = &bank.layers[visit.physical as usize];
         if at % 2 == 0 {
-            attention(lanes, weights, visit)?;
+            let pair = lanes.len() > 1 && stages - width.stages() >= 2;
+            if attention(lanes, &bank, weights, visit, pair, until)? {
+                width.experts += 1;
+            }
             width.attention += 1;
         } else {
             experts(lanes, &bank, weights, visit)?;

@@ -222,6 +222,9 @@ pub struct InklingControlArgs {
     pub context: u32,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
     pub slots: u8,
+    /// Cancel at the next scheduling boundary after this many seconds, including queue wait (0 disables).
+    #[arg(long, default_value_t = 0)]
+    pub request_timeout_seconds: u64,
     /// JSON sampling defaults, read again on SIGHUP.
     #[arg(long)]
     pub profile: Option<PathBuf>,

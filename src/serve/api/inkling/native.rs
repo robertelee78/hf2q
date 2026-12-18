@@ -6,6 +6,7 @@ use crate::{
     cli::InklingControlArgs,
     core::inkling_encoding::InklingTokenizer,
     inference::models::inkling2_loop::forward::{
+        admission,
         recovery::{Archive, Receipt, Recovery, Turn},
         Target, Worker,
     },
@@ -102,6 +103,7 @@ fn serve_once(
     let config = ServerConfig {
         port,
         queue_capacity: 8,
+        request_timeout_seconds: args.request_timeout_seconds,
         ..Default::default()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
@@ -147,19 +149,37 @@ fn serve_once(
         "{}",
         json!({"stage":"listening", "port":port, "pid":std::process::id(), "identity":target.identity(), "arithmetic":Target::ARITHMETIC,"source_numeric":false,"qualified":false})
     );
-    // A native fault retires the whole worker. Never submit a queued
-    // request to a poisoned device, or publish a partial continuation.
-    if let Err(error) = schedule::run(
-        targets, archive, &mut jobs, &vocab, &stopping, trace, schedule,
-    ) {
-        jobs.close();
-        server.abort();
-        return Err(error);
+    let result = admission::serve(targets, |targets| {
+        schedule::run(
+            targets, archive, &mut jobs, &vocab, &stopping, trace, schedule,
+        )
+    })
+    .and_then(|()| {
+        if let Some(error) = crate::inference::device_settle::take_thread_unsettled() {
+            anyhow::bail!("Inkling queue did not settle: {error}");
+        }
+        Ok(())
+    });
+    rt.block_on(supervise(jobs, result, server, &reload))
+}
+
+// A handler may hold a permit across tokenization. Close admission first,
+// then drain even jobs sent on those permits after closure. No queued job
+// may reach the retired device. Even HUP requires a new process on failure.
+pub(super) async fn supervise<J>(
+    mut jobs: mpsc::Receiver<J>,
+    worker: Result<()>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    reload: &AtomicBool,
+) -> Result<bool> {
+    jobs.close();
+    while jobs.recv().await.is_some() {}
+    if let Err(error) = &worker {
+        eprintln!("Inkling worker failed; restart required: {error:#}");
     }
-    rt.block_on(server)??;
-    if let Some(error) = crate::inference::device_settle::take_thread_unsettled() {
-        anyhow::bail!("Inkling queue did not settle: {error}");
-    }
+    let stopped = server.await;
+    worker?;
+    stopped??;
     Ok(reload.load(Relaxed))
 }
 

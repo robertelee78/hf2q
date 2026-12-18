@@ -3,7 +3,7 @@
 use super::*;
 
 mod history;
-mod native;
+pub(super) mod native;
 pub(super) mod packed;
 #[cfg(test)]
 mod tiny;
@@ -50,7 +50,7 @@ pub(super) struct Slot {
 
 // Reuse the projected and normalized row buffers, including across ring wrap.
 // Only key, value and the four *raw* streams participate in commit.
-struct Row {
+pub(super) struct Row {
     q: MlxBuffer,
     rel: MlxBuffer,
     sink: MlxBuffer,
@@ -65,13 +65,30 @@ struct Row {
     scratch: Option<MlxBuffer>,
 }
 
-fn finite(site: &str, values: &[f32]) -> Result<()> {
-    if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+// Scan finite tiles as an integer maximum so the CPU can check whole vectors.
+// Only failed tiles need a second pass to identify the first bad element.
+fn check_magnitude(site: &str, values: &[f32], limit: u32) -> Result<()> {
+    let magnitude = |x: &f32| x.to_bits() & 0x7fff_ffff;
+    if values.iter().map(magnitude).fold(0, u32::max) >= limit {
+        let i = values.iter().position(|x| magnitude(x) >= limit).unwrap();
         anyhow::bail!("nonfinite Inkling {site}[{i}]");
     }
     Ok(())
 }
 
+pub(super) fn finite(site: &str, values: &[f32]) -> Result<()> {
+    check_magnitude(site, values, 0x7f80_0000)
+}
+
+pub(super) fn finite_bf16(values: &[bf16]) -> bool {
+    values
+        .iter()
+        .map(|v| v.to_bits() & 0x7fff)
+        .fold(0, u16::max)
+        < 0x7f80
+}
+
+#[cfg(test)]
 fn project(
     o: &mut Ops<'_>,
     w: &Weights,
@@ -90,7 +107,161 @@ fn project(
     Ok(())
 }
 
+impl Row {
+    fn new(d: &MlxDevice, rows: usize, global: bool, shape: Shape) -> Result<Self> {
+        let width = shape.width;
+        let Shape {
+            heads,
+            kv,
+            dim,
+            relative,
+            ..
+        } = shape;
+        let k = kv * dim;
+        let f = |s: &[usize]| alloc(d, DType::F32, s);
+        let b = |s: &[usize]| alloc(d, DType::BF16, s);
+        Ok(Self {
+            q: f(&[rows, heads, dim])?,
+            rel: f(&[rows, heads, relative])?,
+            sink: f(&[rows, heads])?,
+            gate: f(&[rows, heads, dim])?,
+            dynamic: if global {
+                Some([f(&[rows, kv, 4])?, f(&[rows, kv, 4])?])
+            } else {
+                None
+            },
+            raw: [
+                f(&[rows, k])?,
+                f(&[rows, k])?,
+                f(&[rows, width])?,
+                f(&[rows, width])?,
+            ],
+            query: b(&[rows, heads, dim])?,
+            relative: b(&[rows, heads, relative])?,
+            key: b(&[rows, kv, dim])?,
+            value: b(&[rows, kv, dim])?,
+            gated: f(&[rows, heads, dim])?,
+            scratch: None,
+        })
+    }
+
+    pub(super) fn history_at(&self, index: usize, mut dest: &mut [u16]) -> Result<()> {
+        for raw in &self.raw {
+            let width = raw.shape()[1];
+            let values = &raw.as_logical_slice::<f32>()?[index * width..(index + 1) * width];
+            let (row, rest) = dest.split_at_mut(width);
+            for (dst, &src) in row.iter_mut().zip(values) {
+                *dst = bf16::from_f32(src).to_bits();
+            }
+            dest = rest;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool) -> Result<Self> {
+        Self::new(d, rows, global, H)
+    }
+
+    // The local, non-messaged path broadcasts one input. Global and
+    // messaged visits each have three independent normalized streams.
+    fn projections(
+        &mut self,
+        mut f: impl FnMut(&'static str, usize, &mut MlxBuffer) -> Result<()>,
+    ) -> Result<()> {
+        f("attn_q.weight", 0, &mut self.q)?;
+        f("attn_rel.weight", 0, &mut self.rel)?;
+        f("attn_k.weight", 1, &mut self.raw[0])?;
+        f("attn_v.weight", 2, &mut self.raw[1])?;
+        if let Some([dk, dv]) = &mut self.dynamic {
+            f("attn_k_sconv.weight_proj", 1, dk)?;
+            f("attn_v_sconv.weight_proj", 2, dv)?;
+        }
+        f("attn_sink.weight", 0, &mut self.sink)?;
+        f("attn_gate.weight", 0, &mut self.gate)
+    }
+
+    fn encode_inputs(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        cmd: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        inputs: &[Vec<f32>],
+    ) -> Result<(MlxBuffer, Option<MlxBuffer>, Option<MlxBuffer>)> {
+        let rows = self.q.shape()[0];
+        let pack = |i: usize| upload(d, DType::F32, &[rows, w.width()], &inputs[i]);
+        let q = pack(0)?;
+        let k = (inputs.len() == 3).then(|| pack(1)).transpose()?;
+        let v = (inputs.len() == 3).then(|| pack(2)).transpose()?;
+        let streams = [&q, k.as_ref().unwrap_or(&q), v.as_ref().unwrap_or(&q)];
+        self.project_inputs(d, r, cmd, w, streams)?;
+        Ok((q, k, v))
+    }
+
+    fn project_inputs(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        cmd: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        streams: [&MlxBuffer; 3],
+    ) -> Result<()> {
+        let rows = self.q.shape()[0];
+        self.projections(|name, i, dst| {
+            let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
+            state::dispatch_ordered_projection(cmd, r, d, streams[i], w.get(name)?, &flat)?;
+            Ok(())
+        })
+    }
+}
+
+// The exact midpoint between max finite BF16 and overflow ties to infinity.
+// Compare unsigned magnitudes so infinities and every NaN fail as well.
+fn check_projection(name: &str, values: &[f32]) -> Result<()> {
+    check_magnitude(name, values, 0x7f7f_8000)
+}
+
+#[test]
+fn projection_rejects_bf16_overflow_before_history_publication() {
+    for sign in [0u32, 1 << 31] {
+        let value = |bits: u32| f32::from_bits(sign | bits);
+        let last = value(0x7f7f_7fff);
+        let mut raw = [value(0x7f7f_ffff); 131];
+        let mut narrow = [bf16::from_bits((sign >> 16) as u16 | 0x7f7f); 131];
+        finite("raw", &raw).unwrap();
+        assert!(finite_bf16(&narrow));
+        for bits in [0x7f80u16, 0x7f81, 0x7fc0, 0x7fff] {
+            raw[129] = value(u32::from(bits) << 16);
+            raw[130] = value(0x7fff_ffff);
+            narrow[130] = bf16::from_bits((sign >> 16) as u16 | bits);
+            assert_eq!(
+                finite("raw", &raw).unwrap_err().to_string(),
+                "nonfinite Inkling raw[129]"
+            );
+            assert!(!finite_bf16(&narrow));
+        }
+        assert!(bf(last).is_finite());
+        for bits in [0x7f7f_8000, 0x7f80_0000, 0x7f80_0001, 0x7fc0_0000] {
+            let x = value(bits);
+            assert!(!bf(x).is_finite());
+            let err = check_projection("raw", &[last, x, f32::INFINITY]).unwrap_err();
+            assert_eq!(err.to_string(), "nonfinite Inkling raw[1]");
+        }
+    }
+}
+
 impl Slot {
+    pub(super) fn with_tile<T>(
+        &mut self,
+        row: &mut Row,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        std::mem::swap(&mut self.row, row);
+        let result = run(self);
+        std::mem::swap(&mut self.row, row);
+        result
+    }
+
     pub(super) fn new(d: &MlxDevice, width: usize, owner: Visit, capacity: usize) -> Result<Self> {
         let global = owner.global;
         let shape = match width {
@@ -111,15 +282,8 @@ impl Slot {
             state::Attention::Local
         };
         let slots = if global { capacity } else { WINDOW };
-        let Shape {
-            heads,
-            kv,
-            dim,
-            relative,
-            ..
-        } = shape;
+        let Shape { kv, dim, .. } = shape;
         let k = kv * dim;
-        let f = |s: &[usize]| alloc(d, DType::F32, s);
         let b = |s: &[usize]| alloc(d, DType::BF16, s);
         Ok(Self {
             owner,
@@ -134,24 +298,7 @@ impl Slot {
                 b(&[1, 4, width])?,
                 b(&[1, 4, width])?,
             ],
-            row: Row {
-                q: f(&[1, heads, dim])?,
-                rel: f(&[1, heads, relative])?,
-                sink: f(&[1, heads])?,
-                gate: f(&[1, heads, dim])?,
-                dynamic: if global {
-                    Some([f(&[1, kv, 4])?, f(&[1, kv, 4])?])
-                } else {
-                    None
-                },
-                raw: [f(&[1, k])?, f(&[1, k])?, f(&[1, width])?, f(&[1, width])?],
-                query: b(&[1, heads, dim])?,
-                relative: b(&[1, heads, relative])?,
-                key: b(&[1, kv, dim])?,
-                value: b(&[1, kv, dim])?,
-                gated: f(&[1, heads, dim])?,
-                scratch: None,
-            },
+            row: Row::new(d, 1, global, shape)?,
             pending: None,
         })
     }
@@ -177,10 +324,11 @@ impl Slot {
         })
     }
 
-    fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
+    fn visit_batch(&self, w: &Weights, live: &[f32]) -> Result<state::Batch> {
         ensure!(self.pending.is_none(), "attention row already pending");
+        let rows = self.row.q.shape()[0];
         ensure!(
-            w.width() == self.shape.width && live.len() == w.width(),
+            w.width() == self.shape.width && live.len() == rows * w.width(),
             "incorrect visit width"
         );
         ensure!(
@@ -189,24 +337,32 @@ impl Slot {
             "incorrect attention mode for physical layer {}",
             w.physical()
         );
+        finite("live", live)?;
+        Ok(state::Batch::new(
+            self.mode,
+            rows as u32,
+            &[state::Lane {
+                start: self.cursor as u32,
+                valid: rows as u32,
+            }],
+        )?)
+    }
+
+    fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
+        let batch = self.visit_batch(w, live)?;
+        let rows = self.row.q.shape()[0];
         ensure!(
             inputs.len() == 3
                 || (inputs.len() == 1 && matches!(self.mode, state::Attention::Local)),
             "expected shared local input or three separate attention streams"
         );
-        finite("live", live)?;
         for input in inputs {
-            ensure!(input.len() == w.width(), "incorrect attention input width");
+            ensure!(
+                input.len() == rows * w.width(),
+                "incorrect attention input width"
+            );
             finite("attention input", input)?;
         }
-        let batch = state::Batch::new(
-            self.mode,
-            1,
-            &[state::Lane {
-                start: self.cursor as u32,
-                valid: 1,
-            }],
-        )?;
         Ok(batch)
     }
 
@@ -214,45 +370,21 @@ impl Slot {
         &mut self,
         o: &mut Ops<'_>,
         w: &Weights,
-        inputs: &[Vec<f32>],
-        live: &[f32],
-        trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
-        let batch = self.validate(w, inputs, live)?;
-        let q = &inputs[0];
-        let k = inputs.get(1).unwrap_or(q);
-        let v = inputs.get(2).unwrap_or(q);
-        let row = &mut self.row;
-        project(o, w, "attn_q.weight", q, &mut row.q)?;
-        project(o, w, "attn_rel.weight", q, &mut row.rel)?;
-        project(o, w, "attn_k.weight", k, &mut row.raw[0])?;
-        project(o, w, "attn_v.weight", v, &mut row.raw[1])?;
-        if let Some([dk, dv]) = &mut row.dynamic {
-            project(o, w, "attn_k_sconv.weight_proj", k, dk)?;
-            project(o, w, "attn_v_sconv.weight_proj", v, dv)?;
-        }
-        project(o, w, "attn_sink.weight", q, &mut row.sink)?;
-        project(o, w, "attn_gate.weight", q, &mut row.gate)?;
-        self.gate(o, w, batch, trace)?;
-        let row = &mut self.row;
-        project(
-            o,
-            w,
-            "attn_output.weight",
-            row.gated.as_logical_slice()?,
-            &mut row.raw[2],
-        )?;
-        self.residual(o, w, batch, live, trace)
-    }
-
-    fn gate(
-        &mut self,
-        o: &mut Ops<'_>,
-        w: &Weights,
-        batch: state::Batch,
+        inputs: depth::Streams<'_>,
+        write: &mut native::Writeback,
         trace: &mut Trace,
     ) -> Result<()> {
-        self.attention(o, w, batch, trace)?;
+        let live = write.live.as_logical_slice::<f32>()?;
+        let batch = match &inputs {
+            depth::Streams::Host(xs) => self.validate(w, xs, live)?,
+            depth::Streams::Gated(..) => self.visit_batch(w, live)?,
+        };
+        self.attention(o, w, batch, trace, inputs, write)?;
+        self.check_gate(trace)?;
+        self.residual(w, batch, write.result.as_logical_slice()?, trace)
+    }
+
+    fn check_gate(&mut self, trace: &mut Trace) -> Result<()> {
         let row = &mut self.row;
         for (name, value) in [
             ("attention/query", &row.query),
@@ -261,10 +393,7 @@ impl Slot {
             ("attention/rel", &row.relative),
         ] {
             ensure!(
-                value
-                    .as_logical_slice::<bf16>()?
-                    .iter()
-                    .all(|v| v.is_finite()),
+                finite_bf16(value.as_logical_slice::<bf16>()?),
                 "nonfinite {name}"
             );
             if trace.enabled() {
@@ -280,37 +409,61 @@ impl Slot {
 
     fn residual(
         &mut self,
-        o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
-        live: &[f32],
+        residual: &[f32],
         trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
-        let residual = self.writer(o, w, batch, live, false, trace)?;
-        finite("residual", &residual)?;
-        trace.record("residual", &residual);
+    ) -> Result<()> {
+        finite("residual", residual)?;
+        trace.record("residual", residual);
         self.pending = Some((w.physical(), batch));
-        Ok(residual)
+        Ok(())
     }
 
-    pub(super) fn finish(
-        &mut self,
-        o: &mut Ops<'_>,
-        w: &Weights,
-        residual: &[f32],
-        out: &[f32],
-        trace: &mut Trace,
-    ) -> Result<Vec<f32>> {
+    fn pending_batch(&self, w: &Weights, residual: &[f32]) -> Result<state::Batch> {
         let (p, batch) = self.pending.context("no attention row pending")?;
         ensure!(
             w.physical() == p && w.width() == self.shape.width,
             "mismatched pending visit"
         );
         ensure!(
-            residual.len() == w.width() && out.len() == w.width(),
+            residual.len() == self.row.q.shape()[0] * w.width(),
             "incorrect FFN width"
         );
         finite("residual", residual)?;
+        Ok(batch)
+    }
+
+    pub(super) fn experts(
+        &mut self,
+        o: &mut Ops<'_>,
+        w: &Weights,
+        write: &mut native::Writeback,
+        x: depth::Ffn<'_>,
+        trace: &mut Trace,
+    ) -> Result<()> {
+        let residual = write.live.as_logical_slice::<f32>()?;
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            let depth::Ffn::Host(values) = x else {
+                anyhow::bail!("tiny fixture has no message controller")
+            };
+            let out = moe::tiny(o, w, &values, trace)?;
+            let batch = self.stage_output(w, residual, &out)?;
+            self.writer(o, w, batch, write, true, trace, None)?;
+            return self.finish_output(write.result.as_logical_slice()?, trace);
+        }
+        let batch = self.pending_batch(w, residual)?;
+        let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
+        self.writer(o, w, batch, write, true, trace, Some(command))?;
+        moe::check_visit(&o.scratch, gate, w, trace, &self.row.raw[3])?;
+        self.finish_output(write.result.as_logical_slice()?, trace)
+    }
+
+    #[cfg(test)]
+    fn stage_output(&mut self, w: &Weights, residual: &[f32], out: &[f32]) -> Result<state::Batch> {
+        let batch = self.pending_batch(w, residual)?;
+        ensure!(out.len() == w.width(), "incorrect FFN width");
         ensure!(
             out.iter().all(|&x| x.is_finite() && bf(x) == x),
             "expected finite BF16 MoE output"
@@ -318,12 +471,18 @@ impl Slot {
         self.row.raw[3]
             .as_logical_mut_slice::<f32>()?
             .copy_from_slice(out);
-        let result = self.writer(o, w, batch, residual, true, trace)?;
-        finite("output", &result)?;
-        self.commit(o, batch)?;
+        Ok(batch)
+    }
+
+    fn finish_output(&mut self, result: &[f32], trace: &mut Trace) -> Result<()> {
+        finite("output", result)?;
+        #[cfg(test)]
+        if self.shape.width == TINY.width {
+            self.tiny_commit()?;
+        }
         self.pending = None;
         let next = self.cursor + 1;
-        trace.record("output", &result);
+        trace.record("output", result);
         if trace.enabled() {
             trace.ints("cursor", &[next as i64]);
             trace.ints("offset", &[next.saturating_sub(self.capacity()) as i64]);
@@ -339,7 +498,7 @@ impl Slot {
                 trace.record(&format!("history/{i}"), &chronological);
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     // N3 fuses bias and probability into gated PV. Reconstruct these two
