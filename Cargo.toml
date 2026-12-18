@@ -70,6 +70,8 @@ exclude = [
     "docs/research/**",
     # Runtime authority for pinned ADR-066 Hub split-set catalog membership.
     "!docs/research/adr066-reference-inventory.json",
+    # Gate-time identity of the qualified Flash-1214 split publication.
+    "!docs/research/ADR-066-c9a-1214-lossless-results.json",
     "archive/",
     "docs/reference-lock.md",
     # Per-runbook docs that ship at the URL via repository link.
