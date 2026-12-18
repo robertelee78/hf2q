@@ -139,12 +139,35 @@ const V41: Family = Family {
 };
 
 /// Source identity for a model independently verified against the 1214 lock.
-pub(super) fn flash1017_checkpoint() -> CheckpointIdentity {
+pub(crate) fn flash1017_checkpoint() -> CheckpointIdentity {
     CheckpointIdentity {
         repository: Some(V41.repository.to_owned()),
         revision: Some(V41.revision.to_owned()),
         ..Default::default()
     }
+}
+
+/// Use the same site whitelist and source locks as the production reader.
+pub(crate) fn flash1214_coordinates(site: GlpHookPoint) -> Result<Coordinates> {
+    let &(_, _, layout, index) = V41
+        .permissions
+        .iter()
+        .find(|&&(s, mode, _, _)| s == site && mode == Project)
+        .context("unsupported Flash-1214 calibration site")?;
+    Ok(Coordinates {
+        version: VERSION,
+        architecture: V41.architecture.into(),
+        source_sha256: V41.source_sha256.into(),
+        oracle_sha256: V41.oracle_sha256.into(),
+        streams: if site == Residual {
+            V41.residual_streams
+        } else {
+            1
+        },
+        layout,
+        index,
+        visits: V41.visits.to_vec(),
+    })
 }
 
 impl Family {

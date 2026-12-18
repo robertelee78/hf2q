@@ -3,16 +3,108 @@
 use super::*;
 use crate::inference::glp::{apply_layer_gpu_in_session, apply_layer_gpu_mhc_in_session};
 
+/// A calibration hook is borrowed for one cold prompt, never installed on
+/// the loaded model or published as part of any reusable prefix.
+#[derive(Clone, Copy)]
+pub(crate) enum Hook<'a> {
+    Apply(&'a BoundGlp),
+    Capture(&'a Capture),
+}
+
+pub(crate) struct Capture {
+    layer: usize,
+    site: GlpHookPoint,
+    output: MlxBuffer,
+    written: std::cell::Cell<bool>,
+}
+
+impl Capture {
+    pub(crate) fn new(device: &MlxDevice, layer: usize, site: GlpHookPoint) -> Result<Self> {
+        let streams = match site {
+            GlpHookPoint::FfnOutPreResidual => 1,
+            GlpHookPoint::ResidualStreamPostLayer => 4,
+            GlpHookPoint::AttnOutPreResidual => {
+                anyhow::bail!("unsupported Flash-1214 capture site")
+            }
+        };
+        let width = streams * 5120;
+        let output = device.alloc_buffer(width * size_of::<f32>(), DType::F32, vec![width])?;
+        Ok(Self {
+            layer,
+            site,
+            output,
+            written: false.into(),
+        })
+    }
+
+    pub(crate) fn values(&self) -> Result<&[f32]> {
+        ensure!(
+            self.written.get(),
+            "Flash-1214 final activation was not captured"
+        );
+        let values = self.output.as_logical_slice::<f32>()?;
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "nonfinite Flash-1214 calibration activation"
+        );
+        Ok(values)
+    }
+}
+
+impl Flash1017 {
+    pub(crate) fn calibration_chunk<'a>(
+        &mut self,
+        tokens: &[u32],
+        remaining: usize,
+        scratch: &mut PromptScratch<'a>,
+        hook: Option<Hook<'a>>,
+    ) -> Result<Option<MlxBuffer>> {
+        ensure!(
+            self.glp.is_none() && self.served.is_some(),
+            "calibration requires unsteered served Flash-1214"
+        );
+        if let Some(Hook::Capture(capture)) = hook {
+            // The served recovery split leaves exactly one final ID. Never
+            // accept the observation of a preceding CED window as its value.
+            capture.written.set(false);
+        }
+        scratch.calibration = hook;
+        self.prompt_chunk(tokens, &[], remaining, None, scratch)
+    }
+}
+
 impl Encode<'_, '_> {
     pub(super) fn steer(
         &mut self,
         layer: usize,
-        glp: Option<&BoundGlp>,
+        glp: Option<Hook<'_>>,
         site: GlpHookPoint,
         activation: &MlxBuffer,
     ) -> Result<()> {
-        let Some(bound) = glp.filter(|g| g.vector.hook_point == site) else {
-            return Ok(());
+        let bound = match glp {
+            Some(Hook::Capture(c)) if self.rows == 1 && c.layer == layer && c.site == site => {
+                let width = c.output.element_count();
+                ensure!(
+                    activation.dtype() == DType::F32 && activation.element_count() == width,
+                    "unexpected Flash-1214 GLP calibration geometry"
+                );
+                self.session.barrier_between(&[activation], &[&c.output]);
+                mlx_native::ops::copy::dispatch_copy_f32(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device.metal_device(),
+                    activation,
+                    &c.output,
+                    0,
+                    0,
+                    width,
+                )?;
+                self.session.barrier();
+                c.written.set(true);
+                return Ok(());
+            }
+            Some(Hook::Apply(bound)) if bound.vector.hook_point == site => bound,
+            _ => return Ok(()),
         };
         let Some(direction) = bound.direction_for(layer as u32) else {
             return Ok(());

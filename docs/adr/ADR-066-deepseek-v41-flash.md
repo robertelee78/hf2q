@@ -2500,6 +2500,41 @@ Repository ownership: hf2q.
 
 Validation: `calibrate` → actual exported artifact → `serve --glp` → independent site/dose and held-out quality consumers; preserve the prior ADR-054 null findings rather than copying an unproven default.
 
+Capture the final native chat-prompt row after a cold, served CED prefill.
+Use no draft, forced prefixes, images or reusable prompt state. Observe the
+unmodified F1 writer or residual; the residual direction consists of four
+independent hidden-wide slices in HC order. Subtract the two class means in
+F64, normalize each slice separately and export F32 as `direction.layer.N`.
+Bind the locked F1 source/oracle coordinates to the actual loaded text set.
+A zero-dose canary must preserve logit bits; a live change above `1e-3`
+proves participation only.
+
+Freeze `scripts/adr066_replay/glp_panel.py plan` before derivation. Use the
+same served 1214 profile and one fresh server per arm: disabled, then each
+same-site vector at doses 0, 0.5, 1 and 2, with vision available. Keep the
+plan hash, separate launch and vector hashes and raw responses for offline
+`compare`. Grade exact answers, not absence of refusal. Report lost coding,
+tool or image outcomes and degeneration separately. A baseline ceiling is
+not proof that steering has no effect outside this panel.
+
+Flash-1214 F2 observation (not a default recommendation): M5 Ultra 512 GiB,
+C9a lossless, mlx-native 0.29.24, layer 26, 64 pairs, served F16 CED,
+no draft or thinking. One fresh vision-enabled 8192-token FIFO slot per
+arm. Frozen `plan` digest `5ad2a8a00dde0ecdc7b161a6ce415c7fd4da4cd3e77b731a756bd496e929eb1f`.
+Writer and residual zero doses preserved canary logit bits. At dose 1 the
+maximum absolute logit changes were 0.84375 and 1.375 respectively.
+
+All 216 replies (disabled and both sites at 0, 0.5, 1, 2) replayed with
+identical generated text, tool arguments, termination and completion
+length per case. Every arm scored 14/16 exact intended answers, 7/8 exact
+capabilities and no degeneration. All missed the same strict outputs:
+`mass per unit length` instead of `linear density`, `Dark` instead of
+`dark`, and a correct slice enclosed in backticks. No change was observed
+on this panel. Only two baseline errors could improve, fewer than the
+three net gains required for a useful verdict; the panel cannot establish
+benefit or global ineffectiveness. Retain explicit opt-in only. Calibration
+and launch receipts: [#993](https://github.com/robertelee78/hf2q/issues/993#issuecomment-7829534171).
+
 Predecessors: F1, B6.
 
 Priority: High.

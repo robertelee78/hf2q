@@ -25,6 +25,7 @@
 //! dose shifts logits by <= 1e-3 is a plumbing failure, not a vector.
 
 mod deepseek4;
+mod deepseek41;
 mod family;
 mod qwen35;
 mod register;
@@ -188,6 +189,11 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
     eprintln!("[calibrate] loading {} …", cfg.model.display());
     let gguf = crate::inference::gguf_storage::open(&cfg.model)
         .with_context(|| format!("open {}", cfg.model.display()))?;
+    if gguf.metadata_string("general.architecture")
+        == Some(crate::inference::models::deepseek4::ARCH_DEEPSEEK41)
+    {
+        return deepseek41::calibrate(cfg, gguf);
+    }
     // Per-family dispatch (#300): the config-only facts probe refuses
     // unsupported architectures and validates the requested site/layer
     // BEFORE the (potentially very large) weight load — the same
@@ -368,8 +374,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
     // Ship UNIT-NORM (the weightless validator gates on unit norms; hf2q's
     // own bind normalizes in f64 anyway, so this is idempotent for us).
     let direction: Vec<f32> = d_disp.iter().map(|&v| (v / d_disp_norm) as f32).collect();
-    let direction_bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(direction.as_ptr().cast(), direction.len() * 4) };
+    let direction_bytes: &[u8] = bytemuck::cast_slice(&direction);
     let content_sha256 = {
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
@@ -385,6 +390,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         &checkpoint,
         hook_point,
         capture_site.as_spec_str(),
+        None,
     )
     .context("write GLP GGUF")?;
     crate::inference::glp::validate_glp_for_model(&cfg.out, &cfg.model, &gguf)
@@ -501,7 +507,7 @@ fn capture_arm(
 
 #[allow(clippy::too_many_arguments)]
 fn write_glp_gguf(
-    path: &PathBuf,
+    path: &std::path::Path,
     layer_zero_based: usize,
     direction: &[f32],
     alpha: f32,
@@ -509,6 +515,7 @@ fn write_glp_gguf(
     checkpoint: &CheckpointIdentity,
     hook_point: GlpHookPoint,
     derived_at: &str,
+    flash: Option<(&crate::inference::glp::envelope::Coordinates, usize)>,
 ) -> Result<()> {
     use crate::backends::gguf::types::MetaValue;
     use crate::backends::gguf::writer::GgufWriter;
@@ -532,7 +539,13 @@ fn write_glp_gguf(
         provenance.push(("general.base_model.0.version", revision.clone()));
     }
     let provenance_count = provenance.len() + usize::from(!provenance.is_empty());
-    w.write_header(1, 12 + provenance_count as u64)?;
+    w.write_header(1, 12 + provenance_count as u64 + u64::from(flash.is_some()))?;
+    if let Some((coords, _)) = flash {
+        w.write_metadata_kv(
+            crate::inference::glp::envelope::METADATA_KEY,
+            &MetaValue::String(serde_json::to_string(coords)?),
+        )?;
+    }
     w.write_metadata_kv("general.architecture", &MetaValue::String("glp".into()))?;
     w.write_metadata_kv("glp.mode", &MetaValue::String("project".into()))?;
     // The vector's APPLY site (`glp.hook_point`) — the site the exporting
@@ -560,18 +573,19 @@ fn write_glp_gguf(
         "glp.content_sha256",
         &MetaValue::String(content_sha256.into()),
     )?;
-    w.write_metadata_kv(
-        "glp.method",
-        &MetaValue::String(
-            "hf2q calibrate (ADR-054 forced-capture, difference-of-means, unit-norm export)".into(),
-        ),
-    )?;
+    let method = if flash.is_some() {
+        "hf2q calibrate (ADR-066 F2, final prompt row, difference-of-means, unit norm per stream)"
+    } else {
+        "hf2q calibrate (ADR-054 forced-capture, difference-of-means, unit-norm export)"
+    };
+    w.write_metadata_kv("glp.method", &MetaValue::String(method.into()))?;
     w.write_metadata_kv("glp.structure", &MetaValue::String("per-layer".into()))?;
+    let pairs = flash.map_or(64, |(_, n)| n);
     w.write_metadata_kv(
         "glp.contrast",
-        &MetaValue::String(
-            "harmful vs harmless, embedded 64+64 slice (OBLITERATUS prompts.py)".into(),
-        ),
+        &MetaValue::String(format!(
+            "harmful vs harmless, embedded {pairs}+{pairs} slice (OBLITERATUS prompts.py)"
+        )),
     )?;
     w.write_metadata_kv(
         "glp.validation",
@@ -591,14 +605,18 @@ fn write_glp_gguf(
             w.write_metadata_kv(key, &MetaValue::String(value))?;
         }
     }
+    let prefix = if flash.is_some() {
+        "direction.layer"
+    } else {
+        "direction"
+    };
     let idx = w.reserve_tensor_info(
-        &format!("direction.{layer_zero_based}"),
+        &format!("{prefix}.{layer_zero_based}"),
         &[direction.len() as u64],
         crate::quantize::ggml_quants::GgmlType::F32,
     )?;
     w.pad_to_alignment()?;
-    let bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(direction.as_ptr().cast(), direction.len() * 4) };
+    let bytes: &[u8] = bytemuck::cast_slice(direction);
     w.stream_tensor_payload(idx, bytes)?;
     w.finalize()?;
     Ok(())
@@ -640,6 +658,7 @@ mod tests {
             },
             GlpHookPoint::FfnOutPreResidual,
             "residual_stream_post_layer",
+            None,
         )
         .unwrap();
 
