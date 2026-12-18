@@ -237,7 +237,8 @@ def audit_agent(reader, agent, expected, name):
         require(set(refs) == {"request", "response", "receipt", "assembled"}, "closed raw turn")
         request_raw = reader.raw(refs["request"])
         request = loads(request_raw)
-        require(request["model"] == expected["model"] and request.get("stream") is (turn % 2 == 1),
+        require(request["model"] == expected["model"] and
+                request.get("stream") is coordinator.family_contract.streamed(expected["family"], turn),
                 "actual model/transport")
         # Actual builder enforces family + peer-only reasoning controls; no mirrored policy.
         from qwen38_n1_smoke import build_request

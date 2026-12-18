@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 
 import coding_long_context
+import deepseek41_witness
 import native_peers
 import q2_run_audit
 import q3_identity
@@ -645,6 +646,15 @@ class Driver:
                                                    self.plan["arms"][entry["arm"]]["engine_kind"], require_width=True)
             if failure is not None:
                 outcome, kind, reason = "Invalid", None, failure
+            elif self.plan.get("family") == "deepseek41":
+                mode = case["serve"]["env"]["HF2Q_DEEPSEEK41_SPECULATION"]
+                try:
+                    if (receipt["family"] != "deepseek41" or summary["family"] != "deepseek41" or
+                            receipt["serve_env"]["HF2Q_DEEPSEEK41_SPECULATION"] != mode):
+                        raise ValueError("D4 arm differs from Q5 or client receipt")
+                    audit["speculation"] = deepseek41_witness.observe(output / "server.stderr", mode, summary["agents"])
+                except (ValueError, OSError, KeyError, TypeError) as error:
+                    outcome, kind, reason = "Invalid", None, f"D4 speculation evidence: {error}"
         metrics = q3_metrics.run_metrics(output, receipt, summary, stage["agents"], post_thermal)
         metrics["audit"] = audit
         record.update(q5_exit=code, outcome=outcome, failure_kind=kind, reason=reason,
@@ -662,8 +672,13 @@ class Driver:
         drift = []
         if metrics["binary_sha256"] is not None and metrics["binary_sha256"] != frozen["binary"]["sha256"]:
             drift.append("binary.sha256")
-        if receipt is not None and receipt.get("artifact") and frozen["artifact"] is not None:
-            drift += [f"artifact.{k}" for k in ("bytes", "sha256") if receipt["artifact"].get(k) != frozen["artifact"].get(k)]
+        artifact = (receipt or {}).get("artifact") or {}
+        expected = frozen["artifact"]
+        if "split" in (expected or {}) or "split" in artifact:
+            if artifact != expected:
+                drift.append("artifact.split")
+        elif artifact and expected is not None:
+            drift += [f"artifact.{k}" for k in ("bytes", "sha256") if artifact.get(k) != expected.get(k)]
         if entry["arm"] in PEER_LIKE and metrics["peer_build_info"] not in (None, frozen["peer_build_info"]):
             drift.append("peer_build_info")
         if drift:

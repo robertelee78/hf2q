@@ -140,6 +140,50 @@ helper or OS binary changes; do not patch an old proof's hashes. Before loading
 weights, freeze and verify those host inputs as well as the case and executable.
 A case dry run checks paths and expansion, not current confinement capability.
 
+## DeepSeek V4.1 Flash-1214: four-agent DSpark comparison (ADR-066 D4)
+
+Use `q5_cases/deepseek41.json` with the **C9a publication descriptor**, not a
+single GGUF, a relocated hard link or the 0731 case. The supervisor hashes
+three JSON seals and binds the ordered shards and companions to the C9a
+audit and file identities. It does not rescan the weight payloads. A change
+in the publication invalidates admission and the frozen comparison.
+
+From `scripts/four_agent`, use a fresh private directory `$E` outside Git.
+Use a clean checkout and one locked release binary. Before loading a model:
+
+1. `python3 -B q5_sandbox_proof.py --cargo "$CARGO" --output "$E/sandbox"`
+   measures the installed macOS coding sandbox. Use the real toolchain
+   binary, not the rustup proxy. Review the proof and the resource plan for
+   both arms. The coordinator supplies `$CHECKLIST` per
+   `deepseek41_approval.py --help`; a proof is not permission to operate.
+2. `python3 -B deepseek41_approval.py prepare --authorization "$CHECKLIST" --sandbox-proof "$E/sandbox/proof.json" --template "$E/approval.json"`.
+   Use `check` instead of `prepare` to revalidate an existing template.
+3. Record a fresh Q5 negative control and `adr065_campaign.py build-receipt`
+   for this exact build. Then freeze the local campaign:
+
+```bash
+python3 -B deepseek41_campaign.py --authorization "$CHECKLIST" \
+  --sandbox-proof "$E/sandbox/proof.json" --template "$E/approval.json" \
+  --negative-control "$E/negative/receipt.json" --build-receipt "$E/build.json" \
+  --model "$MODEL" --output "$E/frozen"
+```
+
+Use `adr065_campaign.py --campaign-file "$E/frozen/campaign.json"` for each
+stage. Run `baseline --family deepseek41` first, freeze its `ceilings` before
+any candidate, then `ab --family deepseek41 --b-case "$E/frozen/dspark.json" --n1-engages`
+with the identical `--binary` and `--commit`. Supply `--qe-identity` and a
+fresh `--output` per run; first inspect `--dry-run` and `launch_problems`.
+The six paired blocks alternate AB and BA after discarded warmups. Only
+`HF2Q_DEEPSEEK41_SPECULATION` changes, from `off` to `dspark`. Analyze with
+those frozen ceilings and independently review task quality. This measures
+four concurrent agents, not a solo, mixed-phase, or long-context result.
+Flash-1214 streams the final summary as well as odd-numbered tool turns:
+a complete tool-call frame alone provides no adjacent semantic gap. The
+ordinary streamed co-progress check still applies. The driver checks the
+DSpark proposal counters against the multiset of per-request prompt and
+completion token counts and retains the server log hash. Equal-length
+requests cannot be attributed individually by those counters.
+
 ## Q5 per-family calibration (ADR-063 Q5)
 
 `q5_calibration.py` runs one supervised four-agent workload per family and writes a receipt. It follows the measured-admission Q5 text: the host must be running only this workload. The receipt records the host baseline, the host-level and process peaks, the deltas, the effective Free+cached floor with its inputs, and the cleanup. Live stops end the run before memory runs out. The supervisor never retries, never picks a favorable sample and makes no speed claim. Every receipt says `independent_review_required: true`.

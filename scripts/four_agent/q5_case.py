@@ -12,6 +12,8 @@ import re
 
 SCHEMA = 'hf2q.q5.calibration-case.v1'
 FAMILIES = ('qwen38', 'qwen36', 'gemma4', 'deepseek4')
+# Flash-1214 has no Q3 stock/peer pair. Do not add it to the Q3 default sweep.
+CALIBRATION_FAMILIES = FAMILIES + ('deepseek41',)
 BUILTINS = ('REPO', 'OUT', 'PYTHON', 'PYTHON_SHA256', 'RUN_ID', 'NONCE32')
 RUNTIME = ('SERVER_PID', 'CLIENT_APPROVAL', 'CLIENT_APPROVAL_SHA256')
 # SERVED_MODEL: the path the server loads; the artifact itself, or its hard link in
@@ -56,7 +58,8 @@ def validate(case):
     """Structural checks independent of variable values."""
     require(isinstance(case, dict) and set(case) <= TOP_KEYS, 'unknown or missing top-level keys')
     require(case.get('schema') == SCHEMA, 'schema must be ' + SCHEMA)
-    require(case.get('family') in FAMILIES, 'family must be one of ' + ','.join(FAMILIES))
+    require(case.get('family') in CALIBRATION_FAMILIES,
+            'family must be one of ' + ','.join(CALIBRATION_FAMILIES))
     workload = case.get('workload')
     require(isinstance(workload, dict) and isinstance(workload.get('id'), str) and workload['id'], 'workload.id')
     require(workload.get('slots') == 4, 'Q5 calibrates the four-slot configuration (workload.slots == 4)')
@@ -98,6 +101,8 @@ def validate(case):
     serve = case.get('serve')
     require(isinstance(serve, dict) and set(serve) <= {'argv', 'env'}, 'serve needs argv and optional env')
     _check_section_env(serve, 'serve')
+    if case['family'] == 'deepseek41':
+        require(not artifact.get('text_only_locator'), 'Flash-1214 cannot relocate the split descriptor')
     readiness = case.get('readiness')
     require(isinstance(readiness, dict) and set(readiness) <= {'url', 'field', 'equals', 'timeout_seconds', 'record', 'checks'},
             'readiness keys')
@@ -340,6 +345,21 @@ def build_plan(case, builtins, environ):
     require(digest is None or re.fullmatch(r'[0-9a-f]{64}', digest) is not None, 'artifact.sha256 must be 64 lowercase hex')
     plan['artifact']['sha256'] = digest
     validate_argv(plan['serve']['argv'], 'serve')
+    if plan['family'] == 'deepseek41':
+        require(digest and plan['artifact']['path'].endswith('.hf2q.json'),
+                'Flash-1214 requires the C9a split descriptor and its digest')
+        require(plan['workload']['context_per_slot'] == 262144,
+                'Flash-1214 requires four 262144-token slots')
+        env = plan['serve']['env']
+        mode = env.get('HF2Q_DEEPSEEK41_SPECULATION')
+        require(mode in ('off', 'dspark'), 'Flash-1214 requires an explicit speculation arm')
+        require(plan['serve']['argv'] == ['/bin/bash', os.path.join(values['REPO'], 'scripts/serve_deepseek41_opencode.sh'),
+                                          '--ctx', '262144', '--scheduler', 'inflight-batched', '--max-slots', '4']
+                and env == {'MODEL': plan['artifact']['path'], 'HF2Q_BIN': plan['binary'], 'HOST': '127.0.0.1',
+                            'PORT': str(plan['port']), 'HF2Q_UNSAFE_EXPERIMENTS': '1', 'VISION_MODE': 'off',
+                            'HF2Q_DEEPSEEK41_EXECUTION': 'served', 'HF2Q_DEEPSEEK_PREFILL_WINDOWS': '16',
+                            'HF2Q_DEEPSEEK41_SPECULATION': mode, 'LOG_FILTER': 'hf2q=info'},
+                'Flash-1214 launcher or served controls differ from D4')
     probe = {**values, 'SERVER_PID': 1, 'CLIENT_APPROVAL': '/approval.json', 'CLIENT_APPROVAL_SHA256': '0' * 64}
     validate_argv(expand(plan['client']['argv'], probe), 'client')
     for url in [plan['readiness']['url']] + [c['url'] for c in plan['readiness'].get('checks', [])] + plan['readiness'].get('record', []):

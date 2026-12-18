@@ -168,9 +168,11 @@ def request_timeout(_signum, _frame):
 def build_request(model, messages, schemas, turn, family="qwen", engine_kind="hf2q", setup=None):
     """Actual shared request construction, before the exchange wire boundary.
     `setup` is an explicit request_setup.py name; None is the canonical request."""
+    if family == "deepseek41":
+        family_contract.validate_selection(family, engine_kind, 4)
     request = {"model": model, "messages": messages, "tools": schemas,
                "tool_choice": "auto", "max_completion_tokens": 8192,
-               "logprobs": False, "hf2q_overflow_policy": "reject", "stream": turn % 2 == 1}
+               "logprobs": False, "hf2q_overflow_policy": "reject", "stream": family_contract.streamed(family, turn)}
     family_contract.request_controls(request, family)
     if setup is not None:
         import request_setup
@@ -193,6 +195,9 @@ def exchange(base, request, output, turn, seen, deadline=900, engine_kind="hf2q"
              setup=None, assistant_policy=None, *, cache_miss_allowed=False):
     """`on_first_token(monotonic_ns)` runs once, at the first streamed reasoning or semantic token.
     `assistant_policy` replaces the canonical per-turn protocol (a repair-turn `Workflow.policy`)."""
+    if family == "deepseek41":
+        family_contract.validate_selection(family, engine_kind, 4)
+        require(not cache_miss_allowed, "Flash-1214 requires follow-up prefix reuse")
     if engine_kind != "hf2q":
         if engine_kind == "peer":
             from family_peer import canonical
@@ -303,6 +308,8 @@ def exchange(base, request, output, turn, seen, deadline=900, engine_kind="hf2q"
                 require(record["semantic_ttft_seconds"] is not None, "no semantic SSE progress")
                 message, call, stats = parser.result()
         terminal_ns = clock_ns()
+        if family == "deepseek41":
+            require(not message.get("reasoning_content"), "Flash-1214 thinking-off response drift")
         record["f2_clock_id"] = CLOCK_ID
         record["semantic_timing_v3"] = semantic_timing_v3(
             started_ns, semantic_events_ns, terminal_ns, request["stream"], True)
@@ -357,16 +364,13 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, interrupted)
     output = new_output(args.output)
-    summary = {"schema": family_contract.schema(args.family, "result", 1),
-               "profile": family_contract.profile(args.family, 1), "family": args.family,
+    n4 = args.diagnostic_slots == 4
+    summary = {"schema": family_contract.schema(args.family, "agent-result" if n4 else "result", args.diagnostic_slots),
+               "profile": family_contract.profile(args.family, args.diagnostic_slots), "family": args.family,
                "status": "Pending", "cleanup": False, "model_qualified": False,
                "turns": [], "tools": [], "independent_patch_review_required": True}
-    n4 = args.diagnostic_slots == 4
     if n4:
-        from qwen_n4_live_smoke import PROFILE as n4_profile
-        summary.update(schema=family_contract.schema(args.family, "agent-result", 4),
-                       profile=family_contract.profile(args.family, 4),
-                       agent_id=args.agent_id, run_id=args.run_id, server_pid=args.server_pid,
+        summary.update(agent_id=args.agent_id, run_id=args.run_id, server_pid=args.server_pid,
                        diagnostic_slots=4, full_prefix_reuse="PendingPostOracle", barrier={"status": "Pending"})
         if phase is not None:
             summary["phase"] = phase
@@ -386,7 +390,10 @@ def main():
         if args.repair_turns:
             summary["repair_turns"] = args.repair_turns
         summary["engine_kind"] = args.engine_kind
-        if args.family in ("deepseek4", "gemma4"): summary["family_controls"] = packet["family_controls"]
+        if args.family in ("deepseek4", "gemma4", "deepseek41"):
+            summary["family_controls"] = packet["family_controls"]
+        if args.family == "deepseek41":
+            summary["model"] = args.model
         save(output / "approval-copy.json", packet)
         require(Path(args.cargo).is_absolute() and Path(args.cargo).is_file(), "verified absolute cargo")
         require(Path(args.sandbox_exec).is_absolute(), "verified absolute sandbox executable")

@@ -23,6 +23,84 @@ SOURCE = {"path": "/campaign-b1.json", "sha256": "f" * 64}
 PLANS = {slug: q3.WORKLOADS[key] for key, slug in q3.SLUGS.items()}
 
 
+class DeepSeek41Case(unittest.TestCase):
+    def setUp(self):
+        self.path, self.case = ac.read_case(HERE / 'q5_cases/deepseek41.json')
+        self.values = q3.qc.q5_calibration.builtins(Path('/OUT'))
+        self.env = {'HF2Q_Q5_' + key: '/inputs/' + key for key, value in self.case['variables'].items() if value is None}
+        self.env['HF2Q_Q5_MODEL'] = '/models/1214.hf2q.json'
+
+    def plan(self):
+        return ac.q5_case.build_plan(self.case, self.values, self.env)
+
+    def test_split_cannot_be_substituted_relocated_or_silently_disabled(self):
+        self.assertEqual(self.plan()['served_model'], self.env['HF2Q_Q5_MODEL'])
+        self.case['artifact']['text_only_locator'] = True
+        with self.assertRaisesRegex(ac.q5_case.CaseError, 'relocate'):
+            self.plan()
+        del self.case['artifact']['text_only_locator']
+        env = self.case['serve']['env']
+        for key, value in [('MODEL', '/different.hf2q.json'), ('HF2Q_DEEPSEEK41_EXECUTION', 'diagnostic'),
+                           ('HF2Q_DEEPSEEK41_SPECULATION', 'auto'), ('GLP', '/vector.gguf'), ('VISION_MODE', 'on')]:
+            with self.subTest(key=key), self.assertRaisesRegex(ac.q5_case.CaseError, 'Flash-1214'):
+                self.case['serve']['env'] = {**env, key: value}
+                self.plan()
+        self.case['serve']['env'] = env
+        self.env['HF2Q_Q5_MODEL'] = '/models/0731.gguf'
+        with self.assertRaisesRegex(ac.q5_case.CaseError, 'descriptor'):
+            self.plan()
+
+    def test_matched_draft_arm_and_source_only(self):
+        doc, _ = ac.load_campaign()
+        fam = doc['families'].pop('deepseek4')
+        fam['q5_case'] = {'path': str(self.path), 'sha256': q5_artifacts.sha256(self.path)}
+        doc['families'] = {'deepseek41': fam}
+        doc['workloads']['order'] = ['n4']
+        with tempfile.TemporaryDirectory() as directory:
+            b = Path(directory) / 'dspark.json'
+            args = Args('ab', family='deepseek41', binary='/bin/hf2q', b_case=b, n1_engages=True,
+                        commit=doc['baseline']['binary']['source_commit'])
+            self.case['serve']['env']['HF2Q_DEEPSEEK41_SPECULATION'] = 'dspark'
+            b.write_text(json.dumps(self.case))
+            plan, _ = ac.build_plan(args, doc, SOURCE)
+            self.assertEqual(plan['arms']['B']['kill_switch'], {'HF2Q_DEEPSEEK41_SPECULATION': ['off', 'dspark']})
+            self.assertEqual(ac.schedule(plan)['n4']['blocks'], [['A', 'B'], ['B', 'A']] * 3)
+            args.commit = '0' * 40
+            with self.assertRaisesRegex(ac.qc.CampaignError, 'source differs'):
+                ac.build_plan(args, doc, SOURCE)
+            args.commit = doc['baseline']['binary']['source_commit']
+            self.case['serve']['env']['VISION_MODE'] = 'on'
+            b.write_text(json.dumps(self.case))
+            with self.assertRaisesRegex(ac.qc.CampaignError, 'no other changes'):
+                ac.build_plan(args, doc, SOURCE)
+
+
+class Flash1214Engagement(unittest.TestCase):
+    def test_matches_every_audited_request_including_duplicate_lengths(self):
+        import deepseek41_witness as witness
+        line = (b' INFO hf2q::serve: Flash-1017 joint DSpark target-draw matching slot=0 prompt=990 delivered=21 '
+                b'predicted=8 proposed=17 accepted=11 copied=0 copy_hits=0 plain=2\n')
+        turns = [{'usage': {'prompt_tokens': 990, 'completion_tokens': 21}}]
+        agents = {'A': {'turns': turns}, 'B': {'turns': turns}}
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / 'server.stderr'
+            log.write_bytes(b' INFO ready\n')
+            self.assertEqual(witness.observe(log, 'off', agents)['reported_requests'], 0)
+            for wrong in (b'', line, line * 3, line + line.replace(b'990', b'991'),
+                          line + line.replace(b'21 ', b'20 '), line.replace(b'accepted=11', b'accepted=99') * 2,
+                          line.replace(b'proposed=17 accepted=11', b'proposed=0 accepted=0') * 2):
+                log.write_bytes(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    witness.observe(log, 'dspark', agents)
+            log.write_bytes(line + line.rstrip() + b' incremental_stream=1\n')
+            with self.assertRaisesRegex(ValueError, 'unexpected DSpark'):
+                witness.observe(log, 'off', agents)
+            stats = witness.observe(log, 'dspark', agents)
+            self.assertEqual(stats['counts']['proposed'], 34)
+            self.assertEqual(stats['counts']['incremental_stream'], 1)
+            self.assertEqual(stats['server_stderr_sha256'], q5_artifacts.sha256(log))
+
+
 class CampaignFile(unittest.TestCase):
     def setUp(self):
         self.doc, _ = ac.load_campaign()

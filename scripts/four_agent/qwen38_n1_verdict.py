@@ -59,7 +59,7 @@ def loads(raw):
 
 def wire(request, family="qwen", setup=None):
     """`setup` is an explicit request_setup.py name; None keeps the canonical greedy omissions."""
-    require(family in ("qwen", "deepseek4", "gemma4"), "unsupported request family")
+    require(family in ("qwen", "deepseek4", "gemma4", "deepseek41"), "unsupported request family")
     require(request.get("max_completion_tokens") == 8192, "output allowance drift")
     require(request.get("tool_choice") == "auto", "tool choice drift")
     require(request.get("logprobs") is False and "response_format" not in request,
@@ -80,6 +80,21 @@ def wire(request, family="qwen", setup=None):
         if family == "gemma4":
             require(all(k not in request for k in ("chat_template_kwargs", "thinking_budget",
                     "thinking_token_budget", "hf2q_enable_thinking")), "Gemma default reasoning drift")
+    elif family == "deepseek41":
+        from coding_family import DEEPSEEK41_MODEL
+        require(request.get("model") == DEEPSEEK41_MODEL, "Flash-1214 model identity")
+        require(type(request.get("temperature")) is int and request["temperature"] == 0 and
+                request.get("hf2q_enable_thinking") is False, "Flash-1214 greedy thinking-off required")
+        # Close the envelope against alternate reasoning aliases, budgets and server-only controls.
+        fields = {"model", "messages", "tools", "tool_choice", "max_completion_tokens", "logprobs",
+                  "hf2q_overflow_policy", "stream", "temperature", "hf2q_enable_thinking"}
+        require(type(request.get("stream")) is bool, "Flash-1214 transport")
+        if request["stream"]:
+            fields.add("stream_options")
+            options = request.get("stream_options")
+            require(options == {"include_usage": True} and options["include_usage"] is True,
+                    "Flash-1214 streamed usage required")
+        require(request.keys() == fields, "Flash-1214 request fields")
     else:
         require(type(request.get("temperature")) in (int, float) and
                 request["temperature"] == 0, "DeepSeek greedy temperature required")

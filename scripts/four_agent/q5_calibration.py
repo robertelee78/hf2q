@@ -492,6 +492,8 @@ def identities(plan, case_path, receipt, admission_path):
     receipt['artifact'] = None
     if plan.get('artifact'):
         receipt['artifact'] = q5_artifacts.artifact_identity(plan['artifact']['path'], plan['artifact']['sha256'])
+        if plan['family'] == 'deepseek41':
+            q5_artifacts.require_deepseek41_identity(receipt['artifact'])
         receipt['projectors_beside_artifact'] = q5_artifacts.projector_candidates(plan['artifact']['path'])
     physical, floor = receipt['host']['physical_bytes'], plan['policy']['free_cached_floor_bytes']
     if admission_path is not None:
