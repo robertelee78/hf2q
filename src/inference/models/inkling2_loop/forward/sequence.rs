@@ -380,7 +380,6 @@ impl Slot {
             depth::Streams::Gated(..) => self.visit_batch(w, live)?,
         };
         self.attention(o, w, batch, trace, inputs, write)?;
-        self.check_gate(trace)?;
         self.residual(w, batch, write.result.as_logical_slice()?, trace)
     }
 

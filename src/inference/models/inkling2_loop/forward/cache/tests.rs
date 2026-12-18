@@ -550,16 +550,7 @@ fn joined_deadlines_and_faults() -> Result<()> {
         .into_iter()
         .chain([(0, "ffn_norm.weight", "nonfinite Inkling depth output")])
     {
-        let replace = |t: &mut Target<'_>, value: bf16| -> Result<bf16> {
-            let out = Rc::get_mut(&mut t.bank).unwrap().layers[physical]
-                .dense
-                .get_mut(name)
-                .unwrap();
-            Ok(std::mem::replace(
-                &mut out.as_logical_mut_slice::<bf16>()?[0],
-                value,
-            ))
-        };
+        let replace = |t: &mut Target<'_>, value: bf16| replace_dense(t, physical, name, value);
         if physical == 6 {
             for logical in [18, 30] {
                 t.begin_row(7, true)?;
@@ -617,15 +608,19 @@ fn joined_deadlines_and_faults() -> Result<()> {
     Ok(())
 }
 
-fn swap_tap(t: &mut Target<'_>, value: bf16) -> Result<bf16> {
-    let taps = Rc::get_mut(&mut t.bank).unwrap().layers[19]
+fn replace_dense(t: &mut Target<'_>, physical: usize, name: &str, value: bf16) -> Result<bf16> {
+    let out = Rc::get_mut(&mut t.bank).unwrap().layers[physical]
         .dense
-        .get_mut("ffn_sconv.weight")
+        .get_mut(name)
         .unwrap();
     Ok(std::mem::replace(
-        &mut taps.as_logical_mut_slice::<bf16>()?[0],
+        &mut out.as_logical_mut_slice::<bf16>()?[0],
         value,
     ))
+}
+
+fn swap_tap(t: &mut Target<'_>, value: bf16) -> Result<bf16> {
+    replace_dense(t, 19, "ffn_sconv.weight", value)
 }
 
 #[test]
@@ -655,6 +650,32 @@ fn prompt_tiles() -> Result<()> {
         t.trim(start + n - 1)?;
         let trimmed = fingerprint(&t)?;
         seed(&mut t, start)?;
+        if n >= 127 {
+            // A repeated physical layer now shares the validation flag with
+            // its message gates. Fault only this visit after earlier writes.
+            let before = fingerprint(&t)?;
+            for (budget, finish_ffn) in [(1, true), (2, false), (2, true)] {
+                t.begin_prefill(&ids, true)?;
+                assert_eq!(t.resume_row(36, deadline())?.stages, 36);
+                let name = "attn_output.weight";
+                let saved = replace_dense(&mut t, 6, name, bf16::NAN)?;
+                let tile = t.tile.take().unwrap();
+                let mut time = [true, finish_ffn].into_iter();
+                let result = tile.resume(&mut t, budget, || time.next().unwrap_or(false));
+                replace_dense(&mut t, 6, name, saved)?;
+                let error = result
+                    .err()
+                    .context("accepted nonfinite prompt projection")?;
+                let msg = format!("{error:#}");
+                assert!(
+                    msg.contains("visit 18")
+                        && msg.contains("nonfinite Inkling attn_output.weight[0]"),
+                    "{msg}"
+                );
+                assert_eq!(t.position(), start);
+                assert_eq!(fingerprint(&t)?, before);
+            }
+        }
         if start == 8192 {
             let before = fingerprint(&t)?;
             // Exhaust time after encoding attention with enough stage credits
