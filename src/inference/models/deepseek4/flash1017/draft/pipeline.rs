@@ -1,0 +1,112 @@
+//! Independent five-row proposal graphs, not a wider numerical schedule.
+use super::*;
+
+#[cfg(test)]
+thread_local! {
+    pub(in super::super) static FAIL_AFTER_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Draft {
+    pub(crate) fn predict_cohort(
+        &self,
+        model: &mut Flash1017,
+        seeds: [Option<u32>; 4],
+    ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
+        let mut predictions = [const { None }; 4];
+        let mut remaining = seeds.iter().flatten().count();
+        // An encode failure can drop a lane-local buffer before the partial
+        // tail drains. Match the target's retained-reference requirement.
+        let pipeline = remaining >= 2
+            && model.proposal_pool.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Dspark)
+            && model.ctx.device().name() == "Apple M5 Ultra"
+            && super::super::super::submission::retained_reference_pipeline_enabled();
+        #[cfg(test)]
+        let pipeline = pipeline && !trace::capturing();
+        if !pipeline {
+            for (slot, first) in seeds.into_iter().enumerate() {
+                if let Some(token) = first {
+                    predictions[slot] = Some(self.predict_at(model, slot, token)?);
+                }
+            }
+            return Ok(predictions);
+        }
+        self.check_target(model)?;
+        let mut inputs = [const { None }; 4];
+        for (slot, first) in seeds.into_iter().enumerate() {
+            let Some(token) = first else { continue };
+            let cache = model.cache_at(slot)?;
+            let start = self.proposal_start(cache, token)?;
+            inputs[slot] = Some((start, token, cache.draft_views()?));
+        }
+
+        // Even host-written pre-mixes must be distinct through the last
+        // completion. One pool cycle spans every command, including errors.
+        let _cycle = LayerScratch::enter(model.proposal_pool.as_mut().unwrap());
+        let (executor, registry) = model.ctx.split();
+        let device = executor.device();
+        let mut session = crate::inference::native_observation::session(executor.begin()?);
+        let mut commands = [const { None }; 3];
+        let mut outputs = [const { None }; 4];
+        let rows = self.block_size();
+        let encoded = (|| -> Result<()> {
+            for (slot, input) in inputs.iter().enumerate() {
+                let Some(&(start, first, ref rings)) = input.as_ref() else {
+                    continue;
+                };
+                let rotary = Rotary::for_forward(device, &model.cfg, start, rows, true)?;
+                let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
+                let mut graph = Encode {
+                    session: &mut session,
+                    registry,
+                    device,
+                    cfg: &model.cfg,
+                    weights: GraphWeights::Draft(&self.weights),
+                    served: model.served.as_ref(),
+                    floor: None,
+                    shape: self.shape,
+                    start,
+                    rows,
+                    invalid: &invalid,
+                    rotary: &rotary,
+                };
+                graph.prepare_phases(&rotary, start)?;
+                let block = graph
+                    .draft_stages(
+                        first,
+                        &self.weights,
+                        rings,
+                        None,
+                        Some(&rotary),
+                        HeadOutput::ProposalScratch,
+                    )?
+                    .context("missing DSpark proposal")?;
+                remaining -= 1;
+                if remaining != 0 {
+                    commands[slot] = graph.submit_layer_prefix()?;
+                    #[cfg(test)]
+                    ensure!(!FAIL_AFTER_SUBMIT.get(), "injected proposal failure");
+                }
+                outputs[slot] = Some((invalid, block));
+            }
+            Ok(())
+        })();
+        // Never short circuit a wait: queue ordering does not report the
+        // status of earlier commands. No predictions escape a failed step.
+        let tail = session.finish();
+        let mut status = Ok(());
+        for command in commands {
+            status = status.and(drain_prefix(command));
+        }
+        status?;
+        tail?;
+        encoded?;
+        for (slot, output) in outputs.into_iter().enumerate() {
+            if let Some((invalid, block)) = output {
+                validate_result(&self.weights, &invalid, Some(&block))?;
+                predictions[slot] = Some((block.ids, block.confidence));
+            }
+        }
+        Ok(predictions)
+    }
+}

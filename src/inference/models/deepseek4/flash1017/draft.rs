@@ -10,6 +10,9 @@ use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use std::ops::Range;
 
+mod pipeline;
+#[cfg(test)]
+pub(super) use pipeline::FAIL_AFTER_SUBMIT;
 mod seed;
 pub(super) use seed::{PackedTaps, Seed};
 
@@ -488,6 +491,20 @@ impl Draft {
         )
     }
 
+    fn proposal_start(&self, cache: &Cache, first: u32) -> Result<usize> {
+        let position = cache.progress().draft;
+        ensure!(
+            position != 0 && position == cache.position(),
+            "DSpark windows are not current"
+        );
+        let cfg = self.weights.config();
+        ensure!(
+            (first as usize) < cfg.vocab_size && position + cfg.block_size <= cfg.context_length,
+            "DSpark seed or context out of range"
+        );
+        Ok(position)
+    }
+
     fn proposal<T>(
         &self,
         model: &mut Flash1017,
@@ -503,16 +520,7 @@ impl Draft {
             "Engram seed prefetch requires slot zero"
         );
         let cache = model.cache_at(slot)?;
-        let position = cache.progress().draft;
-        ensure!(
-            position != 0 && position == cache.position(),
-            "DSpark windows are not current"
-        );
-        let cfg = self.weights.config();
-        ensure!(
-            (first as usize) < cfg.vocab_size && position + cfg.block_size <= cfg.context_length,
-            "DSpark seed or context out of range"
-        );
+        let position = self.proposal_start(cache, first)?;
         let rings = cache.draft_views()?;
         // One fixed-width proposal per cycle. Its host inputs and GPU scratch
         // stay unique until submit drains, even on a partial encode failure.
@@ -526,7 +534,7 @@ impl Draft {
             &self.weights,
             self.shape,
             position,
-            cfg.block_size,
+            self.block_size(),
             prefetch.then_some(first),
             |graph| {
                 graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary), output)
@@ -662,11 +670,20 @@ fn submit(
     if let Some(job) = pending {
         job.wait()?;
     }
+    validate_result(weights, &invalid, result.as_ref())?;
+    Ok(result)
+}
+
+fn validate_result(
+    weights: &DsparkWeights,
+    invalid: &MlxBuffer,
+    result: Option<&DraftBlock>,
+) -> Result<()> {
     ensure!(
         invalid.as_slice::<u32>()?[0] == 0,
         "invalid DSpark activation, route or attention"
     );
-    if let Some(output) = &result {
+    if let Some(output) = result {
         let cfg = weights.config();
         ensure!(
             output
@@ -682,7 +699,7 @@ fn submit(
             "invalid DSpark prediction"
         );
     }
-    Ok(result)
+    Ok(())
 }
 
 impl Encode<'_, '_> {

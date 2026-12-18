@@ -28,22 +28,42 @@ impl Worker {
                 let lookup = self.adaptive
                     && slot.params.vision_fingerprint.is_none()
                     && self.device.name() == "Apple M5 Ultra";
-                blocks[idx] =
+                blocks[idx] = slot.spec.prepare(
+                    &mut self.cohort,
+                    draft,
+                    idx,
+                    token,
+                    &slot.decode,
+                    self.context,
+                    lookup,
+                )?;
+            }
+            rows -= 1;
+        }
+        if let Some(draft) = &self.draft {
+            let seeds = blocks.map(|block| block.seed());
+            if seeds.iter().any(Option::is_some) {
+                let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
-                        slot.spec.prepare(
-                            &mut self.cohort,
-                            draft,
-                            idx,
-                            token,
-                            &slot.decode,
-                            self.context,
-                            self.adaptive,
-                            lookup,
-                        )
+                        self.cohort.predict(draft, seeds)
                     })?;
-                rows -= blocks[idx].inputs().len();
-            } else {
-                rows -= 1;
+                for (idx, prediction) in predictions.into_iter().enumerate() {
+                    if let Some((ids, confidence)) = prediction {
+                        let slot = self.slots[idx].as_mut().context("missing draft slot")?;
+                        slot.spec.apply_prediction(
+                            &mut blocks[idx],
+                            draft,
+                            ids,
+                            confidence,
+                            self.adaptive,
+                        )?;
+                    }
+                }
+            }
+            // Every decoder already reserved its anchor. Reserve all actual
+            // guesses (including copies) before dividing the prompt budget.
+            for block in &blocks {
+                rows -= block.inputs().len() - 1;
             }
         }
         let group = self.cohort.encode_group(

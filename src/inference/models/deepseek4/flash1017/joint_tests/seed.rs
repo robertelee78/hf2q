@@ -61,6 +61,8 @@ fn loaded_with_graft(graft: Option<graft::Bank>) -> Result<(Flash1017, Draft)> {
     Ok((model, draft))
 }
 
+mod pipeline;
+
 fn fingerprint(
     model: &mut Flash1017,
     draft: &Draft,

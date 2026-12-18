@@ -209,7 +209,8 @@ impl Worker {
                             .min(self.context - rows / count)
                             .min(6);
                         if width >= draft.block_size() {
-                            self.cohort.predict(draft, count - 1, eos)?;
+                            let seeds = std::array::from_fn(|i| (i < count).then_some(eos));
+                            self.cohort.predict(draft, seeds)?;
                         }
                         let decode: Vec<_> = (0..count)
                             .map(|idx| (idx, &prompt[..width], &[] as &[ImageSpan], None))
