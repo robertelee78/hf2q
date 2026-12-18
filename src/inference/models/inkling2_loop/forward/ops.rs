@@ -127,6 +127,33 @@ impl<'a> Ops<'a> {
         let &[n, k] = weight.shape() else {
             anyhow::bail!("expected a projection matrix")
         };
+        self.project(n, k, rows, |cmd, registry, input, dst| {
+            state::dispatch_ordered_projection(cmd, registry, self.device, input, weight, dst)
+        })
+    }
+
+    pub(super) fn packed_head<'r>(
+        &self,
+        head: &state::PackedHead,
+        rows: impl ExactSizeIterator<Item = Result<&'r [f32]>>,
+    ) -> Result<MlxBuffer> {
+        self.project(head.columns(), WIDTH, rows, |cmd, registry, input, dst| {
+            head.dispatch(cmd, registry, self.device, input, dst)
+        })
+    }
+
+    fn project<'r>(
+        &self,
+        n: usize,
+        k: usize,
+        rows: impl ExactSizeIterator<Item = Result<&'r [f32]>>,
+        dispatch: impl FnOnce(
+            &mut mlx_native::CommandEncoder,
+            &mut KernelRegistry,
+            &MlxBuffer,
+            &MlxBuffer,
+        ) -> mlx_native::Result<()>,
+    ) -> Result<MlxBuffer> {
         let count = rows.len();
         let mut input = alloc(self.device, DType::F32, &[count, k])?;
         for (dest, src) in input
@@ -140,14 +167,7 @@ impl<'a> Ops<'a> {
         }
         let dst = alloc(self.device, DType::F32, &[count, n])?;
         let mut cmd = self.device.command_encoder()?;
-        state::dispatch_ordered_projection(
-            &mut cmd,
-            &mut self.registry.borrow_mut(),
-            self.device,
-            &input,
-            weight,
-            &dst,
-        )?;
+        dispatch(&mut cmd, &mut self.registry.borrow_mut(), &input, &dst)?;
         cmd.commit_wait_with_gpu_time()?;
         Ok(dst)
     }

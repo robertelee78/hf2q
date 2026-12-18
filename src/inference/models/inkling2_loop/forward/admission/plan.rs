@@ -80,6 +80,15 @@ impl Bank {
                 *owner = sum(&[*owner, times(roots, round(root, page)?)?])?;
             }
         }
+        if !bundled {
+            // The all-literal bank is bounded by the original head extent.
+            // Its scatter indices and bounded read strip are separate roots.
+            bank.head = sum(&[bank.head, round(4 * PADDED, page)?])?;
+            bank.staging = sum(&[
+                bank.staging,
+                round(state::PackedHead::STAGING_BYTES as u64, page)?,
+            ])?;
+        }
         Ok(bank)
     }
 }
