@@ -2625,6 +2625,13 @@ rows and real context. Activation verifies the retained target and binds one
 immutable BF16 plane per owner. Omit the option on a fresh launch for the
 ungrafted control. These controls do not establish a quality improvement.
 
+The [1214 held-out results](../research/ADR-066-f3-1214-results.json)
+show participation but **no demonstrated recall benefit**. With and without
+the six-token donor, all eight project-name answers were `UNKNOWN`. The bank
+changed only the formatting of one code answer. A fresh launch without the
+bank restored the control outputs. This result neither qualifies persistence
+nor recommends enabling this donor.
+
 ### F4. Implement V4.1 graft loading, execution and recovery
 
 Outcome: `--kv-graft` executes the F3 contract without leaking bank state into real history or another conversation.
