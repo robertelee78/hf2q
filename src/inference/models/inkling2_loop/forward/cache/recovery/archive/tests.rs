@@ -24,10 +24,12 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
     let archive = Archive::open(root.path(), 11, [1; 32])?;
     assert!(archive
         .0
-        .publish(6, |_| false, |file| Ok(file.write_all(b"parent")?))?);
-    assert!(!archive
+        .publish(6, |_| false, |file| Ok(file.write_all(b"parent")?))?
+        .is_some());
+    assert!(archive
         .0
-        .publish(6, |_| false, |_| panic!("over budget before payload"))?);
+        .publish(6, |_| false, |_| panic!("over budget before payload"))?
+        .is_none());
     assert!(archive
         .0
         .publish(
@@ -46,9 +48,42 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
     let archive = Archive::open(root.path(), 11, [1; 32])?;
     assert!(archive
         .0
-        .publish(5, |_| false, |file| Ok(file.write_all(b"child")?))?);
+        .publish(5, |_| false, |file| Ok(file.write_all(b"child")?))?
+        .is_some());
     assert_eq!(fs::read(path.join(FILES[0]))?, b"parent");
     assert_eq!(fs::read(path.join(FILES[1]))?, b"child");
+    Ok(())
+}
+
+#[test]
+fn live_receipt_expires_on_replacement_damage_or_eviction() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = Archive::open(root.path(), 64, [1; 32])?;
+    let peer = archive.clone();
+    let publish = |archive: &Archive| -> Result<Publication> {
+        archive
+            .0
+            .publish(5, |_| true, |file| Ok(file.write_all(b"frame")?))?
+            .context("missing publication")
+    };
+    let first = publish(&archive)?;
+    assert!(archive.current(&first));
+    let replacement = publish(&peer)?;
+    assert!(!archive.current(&first));
+    assert!(archive.current(&replacement));
+    let path = root
+        .path()
+        .join("inkling2-loop-g3-v1")
+        .join(replacement.name);
+    fs::write(&path, b"wrong")?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(SystemTime::UNIX_EPOCH)?;
+    assert!(!archive.current(&replacement));
+    let repaired = publish(&archive)?;
+    fs::remove_file(path)?;
+    assert!(!archive.current(&repaired));
     Ok(())
 }
 

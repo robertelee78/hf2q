@@ -1800,6 +1800,8 @@ dependencies = [
  "xet-core-structures",
  "xet-data",
  "xet-runtime",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

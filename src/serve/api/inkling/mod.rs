@@ -20,6 +20,9 @@ use super::{
     state::{AppState, ServerMetrics},
 };
 use crate::arch::entries::inkling2_loop::{ENTRY, REPO, REVISION};
+use crate::inference::models::inkling2_loop::{
+    forward::recovery::ProjectedSpan, MAX_IMAGES, MAX_IMAGE_PIXELS, MAX_IMAGE_TOKENS,
+};
 use anyhow::{ensure, Result};
 use axum::{
     body::Bytes,
@@ -61,14 +64,6 @@ struct Endpoint {
     vocab: Arc<Vocabulary>,
     queue: mpsc::Sender<Job>,
     outstanding: Arc<AtomicUsize>,
-}
-
-/// Projected graph input only. The S2 HTTP adapter remains text-only until
-/// media decoding, admission and cache identity are integrated together.
-struct ProjectedSpan {
-    start: usize,
-    rows: Vec<f32>,
-    identity: String,
 }
 
 // One writer per job. Leave one slot for the terminal even when the peer
@@ -138,7 +133,7 @@ struct Job {
     req: Request,
     session: Option<String>,
     delivery: Delivery,
-    image: Option<ProjectedSpan>,
+    projected: Vec<ProjectedSpan>,
 }
 
 fn check_gate() -> Result<()> {
@@ -255,7 +250,7 @@ fn worker_failed() -> ApiError {
 fn model_info(e: &Endpoint, name: &str) -> Value {
     json!({"id":name,"object":"model","created":0,"owned_by":"thinkingmachines",
            "arch":ENTRY.arch,"loaded":!e.queue.is_closed(),"context_length":e.context,
-           "input_modalities":["text"],"output_modalities":["text"],"experimental":true})
+           "input_modalities":["text","image"],"output_modalities":["text"],"experimental":true})
 }
 
 async fn models(State(e): State<Arc<Endpoint>>) -> Json<Value> {
@@ -283,7 +278,8 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "scheduler":"cooperative-control", "slots":e.slots, "sampling_defaults":e.defaults.describe(),
         "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
-            "video":false,"image":false,"kv_persist":e.persistent,"model_activation":false},
+            "video":false,"image":true,"kv_persist":e.persistent,"model_activation":false},
+        "image_limits":{"count":MAX_IMAGES,"pixels":MAX_IMAGE_PIXELS,"tokens":MAX_IMAGE_TOKENS.min(e.context)},
     }))
 }
 
@@ -305,15 +301,21 @@ async fn chat(
                 .ok_or_else(|| request::invalid("x-hf2q-session-id", "invalid session identifier"))
         })
         .transpose()?;
-    let permit = e.queue.try_reserve().map_err(|err| match err {
-        mpsc::error::TrySendError::Full(_) => {
-            metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
-            ApiError::queue_full()
-        }
-        mpsc::error::TrySendError::Closed(_) => worker_failed(),
-    })?;
+    // Keep the decoder's grant through pixel validation even if its HTTP
+    // future is cancelled while the blocking task is still running.
+    let permit = e
+        .queue
+        .clone()
+        .try_reserve_owned()
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
+                ApiError::queue_full()
+            }
+            mpsc::error::TrySendError::Closed(_) => worker_failed(),
+        })?;
     let source = e.clone();
-    let req = tokio::task::spawn_blocking(move || {
+    let (req, permit) = tokio::task::spawn_blocking(move || {
         request::prepare(
             &body,
             source.context,
@@ -321,6 +323,7 @@ async fn chat(
             &source.vocab,
             &source.app.config,
         )
+        .map(|req| (req, permit))
     })
     .await
     .map_err(|_| ApiError::internal_error())?
@@ -358,7 +361,7 @@ async fn chat(
         req,
         session,
         delivery,
-        image: None,
+        projected: Vec::new(),
     });
     let mut response = if stream {
         generation_events_to_sse_with_metrics(rx, id, model, created, options, metrics.clone())

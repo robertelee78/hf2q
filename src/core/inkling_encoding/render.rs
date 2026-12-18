@@ -3,7 +3,7 @@ use super::{
     USER, XML,
 };
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -16,12 +16,49 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub(crate) fn text_only(&self) -> bool {
-        self.messages.iter().all(|m| {
-            m.audio.is_none()
-                && !matches!(&m.content, Some(Content::Parts(parts)) if parts.iter().any(|part|
-                    matches!(part, Part::Typed {kind, ..} if !matches!(kind.as_str(), "text" | "input_text"))))
+    /// The HTTP options parser already split the body into raw, unique fields.
+    /// Keep tool arguments and declarations on the same lossless path as S1.
+    pub(crate) fn from_history(
+        messages: &RawValue,
+        tools: Option<&RawValue>,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            messages: serde_json::from_str(messages.get())?,
+            tools: match tools {
+                Some(raw) => serde_json::from_str(raw.get())?,
+                None => None,
+            },
+            reasoning_effort: None,
         })
+    }
+
+    /// `None` denotes an unsupported modality or role. Unlike an offline
+    /// bridge, every HTTP image must include a source, not just a placeholder.
+    pub(crate) fn image_urls(&self, limit: usize) -> Result<Option<Vec<&str>>> {
+        let mut urls = Vec::new();
+        for message in &self.messages {
+            if message.unsupported_media.is_some() {
+                return Ok(None);
+            }
+            let Some(Content::Parts(parts)) = &message.content else {
+                continue;
+            };
+            for part in parts {
+                match part {
+                    Part::String(_) | Part::Typed(Typed::Text { .. }) => (),
+                    Part::Typed(Typed::Image { image_url, .. })
+                        if matches!(message.role, Role::User | Role::Tool) =>
+                    {
+                        ensure!(urls.len() < limit, "at most {limit} images per request");
+                        let source = image_url.as_ref().context("missing image data URI")?;
+                        let (ImageUrl::String(url) | ImageUrl::Object { url, .. }) = source;
+                        urls.push(url.as_str());
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(urls))
     }
 
     /// Unlike a bridge fragment, a completion must have every prior result.
@@ -79,6 +116,7 @@ enum Role {
     Tool,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Message {
     role: Role,
     name: Option<String>,
@@ -86,23 +124,85 @@ pub struct Message {
     reasoning_content: Option<String>,
     content: Option<Content>,
     tool_calls: Option<Vec<Call>>,
-    audio: Option<serde::de::IgnoredAny>,
+    #[serde(
+        rename = "audio",
+        alias = "input_audio",
+        alias = "video",
+        alias = "video_url"
+    )]
+    unsupported_media: Option<de::IgnoredAny>,
+    #[serde(rename = "refusal")]
+    _refusal: Option<de::IgnoredAny>,
+    #[serde(rename = "annotations")]
+    _annotations: Option<de::IgnoredAny>,
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
+
 enum Content {
     Text(String),
     Parts(Vec<Part>),
 }
+
+// Dispatch on the wire type without buffering a second tree of content parts.
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Body;
+        impl<'de> de::Visitor<'de> for Body {
+            type Value = Content;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("text or an array of Inkling content parts")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Content, E> {
+                Ok(Content::Text(s.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, s: String) -> Result<Content, E> {
+                Ok(Content::Text(s))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Content, A::Error> {
+                Vec::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Content::Parts)
+            }
+        }
+        d.deserialize_any(Body)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Part {
     String(String),
-    Typed {
-        #[serde(rename = "type")]
-        kind: String,
-        text: Option<String>,
+    Typed(Typed),
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum Typed {
+    #[serde(rename = "text", alias = "input_text")]
+    Text { text: String },
+    #[serde(rename = "image_url", alias = "input_image", alias = "image")]
+    Image {
+        #[serde(alias = "image")]
+        image_url: Option<ImageUrl>,
+        #[serde(rename = "detail")]
+        _detail: Option<Detail>,
     },
+    #[serde(other)]
+    Unsupported,
+}
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ImageUrl {
+    String(String),
+    Object {
+        url: String,
+        #[serde(rename = "detail")]
+        _detail: Option<Detail>,
+    },
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Detail {
+    Auto,
+    High,
+    Low,
 }
 
 /// Supplied in encounter order by the decoded-image owner, not by the request body.
@@ -112,11 +212,18 @@ pub struct ImageSize {
     pub height: u32,
 }
 impl ImageSize {
+    pub(crate) fn grid(self) -> [usize; 3] {
+        [
+            1,
+            self.height.div_ceil(40) as usize,
+            self.width.div_ceil(40) as usize,
+        ]
+    }
+
     pub fn patches(self) -> Result<usize> {
         ensure!(self.width > 0 && self.height > 0, "empty Inkling image");
-        (self.width.div_ceil(40) as usize)
-            .checked_mul(self.height.div_ceil(40) as usize)
-            .context("Inkling image overflow")
+        let [_, rows, cols] = self.grid();
+        rows.checked_mul(cols).context("Inkling image overflow")
     }
 }
 
@@ -193,6 +300,7 @@ impl Prompt {
         mut effort: Option<String>,
     ) -> Result<()> {
         let mut sizes = images.iter();
+        let mut image_rows = 0usize;
         for m in messages {
             let role = match m.role {
                 Role::User => USER,
@@ -247,36 +355,31 @@ impl Prompt {
                     ensure!(!parts.is_empty() || has_body, "empty Inkling content parts");
                     for part in parts {
                         match part {
-                            Part::String(t) => self.span(tok, role, name, TEXT, t)?,
-                            Part::Typed { kind, text } => match kind.as_str() {
-                                "text" | "input_text" => self.span(
-                                    tok,
-                                    role,
-                                    name,
-                                    TEXT,
-                                    text.as_deref().context("missing text")?,
-                                )?,
-                                "image" | "image_url" | "input_image"
-                                    if role == USER || role == TOOL =>
-                                {
-                                    let length =
-                                        sizes.next().context("missing decoded image")?.patches()?;
-                                    self.ids.push(role);
-                                    if let Some(n) = name {
-                                        self.ids.extend(tok.ordinary(n)?);
-                                    }
-                                    self.ids.push(IMAGE);
-                                    let start = self.ids.len();
-                                    let end = start
-                                        .checked_add(length)
-                                        .filter(|&n| n < 1_048_576)
-                                        .context("image exceeds Inkling context")?;
-                                    self.ids.resize(end, PATCH);
-                                    self.images.push(start..end);
-                                    self.ids.push(END);
+                            Part::String(t) | Part::Typed(Typed::Text { text: t }) => {
+                                self.span(tok, role, name, TEXT, t)?
+                            }
+                            Part::Typed(Typed::Image { .. }) if role == USER || role == TOOL => {
+                                let length =
+                                    sizes.next().context("missing decoded image")?.patches()?;
+                                // Bound external bridge sizes independently of text. The HTTP
+                                // owner checks the complete prompt plus the completion budget.
+                                image_rows = image_rows
+                                    .checked_add(length)
+                                    .filter(|&n| n < 1_048_576)
+                                    .context("image exceeds Inkling context")?;
+                                self.ids.push(role);
+                                if let Some(n) = name {
+                                    self.ids.extend(tok.ordinary(n)?);
                                 }
-                                _ => bail!("unsupported Inkling content {kind} for this role"),
-                            },
+                                self.ids.push(IMAGE);
+                                let start = self.ids.len();
+                                let end =
+                                    start.checked_add(length).context("image span overflow")?;
+                                self.ids.resize(end, PATCH);
+                                self.images.push(start..end);
+                                self.ids.push(END);
+                            }
+                            _ => bail!("unsupported Inkling content for this role"),
                         }
                     }
                 }

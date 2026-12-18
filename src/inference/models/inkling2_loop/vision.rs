@@ -1,4 +1,4 @@
-//! ADR-070 V1. The only production weight authority is the verified C2 set.
+//! ADR-070 V1/V2. The only production weight authority is the verified C2 set.
 //! Each image owns an independent class, position domain and attention call.
 //! No implicit model-family selection or text-only execution lives here.
 mod attention;
@@ -10,13 +10,15 @@ mod proof;
 mod tests;
 
 use std::path::{absolute, Path};
+use std::task::Poll;
 
 use anyhow::{ensure, Context, Result};
-use mlx_native::{GgufFile, MlxBuffer};
+use mlx_native::{GgufFile, MlxBuffer, MlxDevice};
 
 use crate::convert::arch::inkling2_loop::VerifiedSet;
 use crate::core::split_artifact::resolve_split_bundle;
 use attention::{attend, Rotary};
+pub(crate) use image::{largest_buffer, serving_bytes};
 pub use image::{Batch, Image};
 use math::{bf, gelu, vector, Compute, Linear, Norm, Trace};
 
@@ -73,9 +75,8 @@ impl Batch<'_> {
                 && set.identity == snapshot.manifest().text.identity_sha256,
             "Inkling generation changed during projector binding"
         );
-        let mut tower = Tower::load(&set.projector, OFFICIAL)?;
+        let tower = Tower::from_set(&set)?;
         set.validate()?;
-        tower.identity = set.identity;
         Ok(Binding::Ready(Box::new(tower)))
     }
 }
@@ -156,6 +157,15 @@ impl Block {
     }
 }
 
+/// Owned state for one admitted image. Resume on the same tower, or drop
+/// between steps to cancel. No pixel, trace or command encoder is retained.
+pub(crate) struct Progress {
+    state: MlxBuffer,
+    rotary: Rotary,
+    count: usize,
+    next_layer: Option<usize>,
+}
+
 pub struct Tower {
     identity: String,
     ctx: Compute,
@@ -174,9 +184,30 @@ impl Tower {
         &self.identity
     }
 
+    /// The owner validates the retained generation before and after placement.
+    pub(crate) fn from_set(set: &VerifiedSet) -> Result<Self> {
+        let mut tower = Self::load(&set.projector, OFFICIAL)?;
+        tower.identity = set.identity.clone();
+        Ok(tower)
+    }
+
+    pub(crate) fn device(&self) -> &MlxDevice {
+        &self.ctx.device
+    }
+
+    /// Drop all weights and the registry before committing their removals
+    /// on the original queue. The owner first drops progress and outputs.
+    pub(crate) fn settle(self) -> Result<()> {
+        let device = {
+            let tower = self;
+            tower.ctx.device
+        };
+        crate::inference::device_settle::settle_or_record(&device)
+    }
+
     fn load(file: &GgufFile, dims: Dimensions) -> Result<Self> {
         ensure!(
-            file.tensor_count() == 8 + 18 * dims.depth,
+            file.tensor_count() == dims.tensor_count(),
             "incomplete Inkling vision weights"
         );
         let ctx = Compute::new()?;
@@ -218,11 +249,26 @@ impl Tower {
     }
 
     fn run(&mut self, image: Image<'_>, trace: &mut Trace<'_>) -> Result<MlxBuffer> {
+        let mut progress = self.begin_traced(image, trace)?;
+        loop {
+            if let Poll::Ready(soft) = self.advance_traced(&mut progress, trace)? {
+                return Ok(soft);
+            }
+        }
+    }
+
+    /// Call only with an unchanged image from a fully admitted batch.
+    /// Patch projection, class insertion and pre-norm finish in this step.
+    pub(crate) fn begin(&mut self, image: Image<'_>) -> Result<Progress> {
+        self.begin_traced(image, &mut Trace(None))
+    }
+
+    fn begin_traced(&mut self, image: Image<'_>, trace: &mut Trace<'_>) -> Result<Progress> {
         let dims = self.dims;
         let w = dims.width;
         let count = image.count();
         let ctx = &mut self.ctx;
-        let mut state = {
+        let state = {
             let flat = image.patches(ctx, trace)?;
             let patch = self.patch.apply(ctx, &flat)?;
             drop(flat);
@@ -241,14 +287,50 @@ impl Tower {
         };
         let rotary = Rotary::new(image.grid, dims, trace)?;
         trace.f32("pre", state.shape(), state.as_slice()?)?;
-        for (i, layer) in self.layers.iter().enumerate() {
+        Ok(Progress {
+            state,
+            rotary,
+            count,
+            next_layer: Some(0),
+        })
+    }
+
+    /// Run exactly one encoder layer (Pending) or the final adapter (Ready).
+    /// Every submission is complete before yielding. Ready and errors are terminal.
+    pub(crate) fn advance(&mut self, progress: &mut Progress) -> Result<Poll<MlxBuffer>> {
+        self.advance_traced(progress, &mut Trace(None))
+    }
+
+    fn advance_traced(
+        &mut self,
+        progress: &mut Progress,
+        trace: &mut Trace<'_>,
+    ) -> Result<Poll<MlxBuffer>> {
+        let i = progress
+            .next_layer
+            .take()
+            .context("image projection ended")?;
+        let ctx = &mut self.ctx;
+        if let Some(layer) = self.layers.get(i) {
             layer
-                .apply(ctx, &mut state, &rotary, dims, i, trace)
+                .apply(
+                    ctx,
+                    &mut progress.state,
+                    &progress.rotary,
+                    self.dims,
+                    i,
+                    trace,
+                )
                 .with_context(|| format!("Inkling vision layer {i}"))?;
+            progress.next_layer = Some(i + 1);
+            return Ok(Poll::Pending);
         }
+        let w = self.dims.width;
+        let count = progress.count;
         // Drop exactly one class. Each group of four patches is contiguous
         // by construction, so merging is a checked view, not a gather.
-        let merged = state
+        let merged = progress
+            .state
             .slice_view((w * 4) as u64, count * 4 * w)
             .with_shape(vec![count, 4 * w])?;
         trace.f32("merged", merged.shape(), merged.as_slice()?)?;
@@ -261,6 +343,6 @@ impl Tower {
             "nonfinite Inkling image embeddings"
         );
         trace.f32("soft", soft.shape(), values)?;
-        Ok(soft)
+        Ok(Poll::Ready(soft))
     }
 }

@@ -225,15 +225,31 @@ impl Drop for Queue<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Serial,
+    Bundled,
+    Serving { queue: usize },
+}
+
 pub(super) fn reserve(
     d: &MlxDevice,
     path: &Path,
     set: &VerifiedSet,
     capacity: usize,
     slots: usize,
-    bundled: bool,
+    route: Route,
 ) -> Result<Lease> {
-    let plan = Plan::for_set(set, capacity, slots, page_size()?, bundled)?;
+    let mut plan = Plan::for_set(
+        set,
+        capacity,
+        slots,
+        page_size()?,
+        matches!(route, Route::Bundled),
+    )?;
+    if let Route::Serving { queue } = route {
+        plan.add_vision(queue)?;
+    }
     acquire(
         resident_memory::process(),
         path,

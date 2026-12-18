@@ -1,3 +1,7 @@
+mod media;
+
+pub(crate) use media::Media;
+
 use super::{constraints::Constraints, Vocabulary};
 use crate::core::inkling_encoding::{parse_effort, Chat, Fields, TOKENS};
 use crate::serve::{
@@ -16,7 +20,7 @@ pub(super) fn invalid(param: &str, reason: impl ToString) -> ApiError {
 }
 
 pub(super) fn unsupported(param: &str) -> ApiError {
-    ApiError::unsupported_input(param, "not admitted on the Inkling text control")
+    ApiError::unsupported_input(param, "not supported by Inkling")
 }
 
 /// Operator --default-* values, never values left over from a previous family.
@@ -163,8 +167,13 @@ impl Controls {
 
 // Keep messages on S1's raw, duplicate-checking path (including object arguments
 // and integers wider than u64). Do not round-trip history through Value.
-fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls), ApiError> {
+fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiError> {
     let Fields(fields) = serde_json::from_slice(body).map_err(|e| invalid("body", e))?;
+    let messages = fields
+        .get("messages")
+        .ok_or_else(|| invalid("messages", "missing messages"))?;
+    let chat = Chat::from_history(messages, fields.get("tools").copied())
+        .map_err(|e| invalid("messages", e))?;
     let mut params = serde_json::Map::new();
     let mut controls = Controls::default();
     for (key, raw) in fields {
@@ -220,11 +229,12 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls), ApiError> {
         }
     }
     let req = serde_json::from_value(Value::Object(params)).map_err(|e| invalid("body", e))?;
-    Ok((req, controls))
+    Ok((req, controls, chat))
 }
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
+    pub images: Vec<Media>,
     pub prior_calls: usize,
     pub model: String,
     pub stream: bool,
@@ -292,7 +302,7 @@ pub(super) fn prepare(
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
 ) -> Result<Request, ApiError> {
-    let (mut req, mut controls) = options(body)?;
+    let (mut req, mut controls, mut chat) = options(body)?;
     if !super::known_model(&req.model) {
         return Err(ApiError::model_not_found(&req.model));
     }
@@ -318,10 +328,6 @@ pub(super) fn prepare(
     if maximum == Some(0) {
         return Err(invalid("max_tokens", "expected a positive output limit"));
     }
-    let mut chat: Chat = serde_json::from_slice(body).map_err(|e| invalid("messages", e))?;
-    if !chat.text_only() {
-        return Err(unsupported("messages"));
-    }
     crate::serve::api::gcd_policy::apply_gcd_policy(config, &mut req)?;
     if let Some(enabled) = req.hf2q_enable_thinking {
         merge(&mut controls.enabled, enabled, "hf2q_enable_thinking")?;
@@ -329,10 +335,12 @@ pub(super) fn prepare(
     let constraints = Constraints::compile(&req, vocab)?;
     chat.prepare_completion(controls.level(), !constraints.tools.is_empty())
         .map_err(|e| invalid("messages", e))?;
+    let media = media::inspect(&chat)?;
     let prompt = vocab
         .tokenizer
-        .render(&chat, &[])
+        .render(&chat, &media.sizes)
         .map_err(|e| invalid("messages", e))?;
+    drop(chat);
     let remaining = context.saturating_sub(prompt.ids.len());
     let max = maximum.unwrap_or(512.min(remaining));
     if max > remaining || max == 0 {
@@ -362,6 +370,7 @@ pub(super) fn prepare(
         prior_calls: prompt
             .next_call_index()
             .map_err(|e| invalid("messages", e))?,
+        images: media.decode(prompt.images)?,
         prompt: prompt.ids,
         model: req.model,
         stream: req.stream.unwrap_or(false),
@@ -456,7 +465,7 @@ mod tests {
 
     #[test]
     fn sampling_does_not_restore_defaults_over_explicit_zeroes() {
-        let (req, _) = options(br#"{"model":"m","messages":[],"top_p":0.3,"temperature":0,"top_k":0,"min_p":0,"seed":0}"#).unwrap();
+        let (req, _, _) = options(br#"{"model":"m","messages":[],"top_p":0.3,"temperature":0,"top_k":0,"min_p":0,"seed":0}"#).unwrap();
         let d = Defaults {
             temperature: Some(0.9),
             top_p: Some(0.7),

@@ -65,6 +65,32 @@ fn admission_is_per_image_not_aggregate() -> Result<()> {
 }
 
 #[test]
+fn serving_grant_covers_smaller_tiles_and_unmerged_ffn() -> Result<()> {
+    // A smaller image can use more score storage when another query fits.
+    let mut prior = serving_bytes(0);
+    for tokens in 1..=4096 {
+        let rows = 1 + 4 * tokens;
+        let grant = serving_bytes(tokens);
+        assert!(grant >= prior);
+        prior = grant;
+        let scores = OFFICIAL.heads * rows.next_multiple_of(32) * OFFICIAL.query_tile(rows);
+        let largest = largest_buffer(tokens);
+        assert!(largest >= 4 * scores);
+        assert!(largest >= rows * 4096 * 4);
+        assert!(largest >= 4096 * 4096 * 4);
+    }
+    let bytes = vec![0; 3 * (4095 * 40 + 1)];
+    let wide = Image {
+        width: 4095 * 40 + 1,
+        grid: [1, 1, 4096],
+        bytes: &bytes,
+        ..tiny()
+    };
+    assert_eq!(Batch::admit(&[wide], 4096, prior)?.tokens, 4096);
+    Ok(())
+}
+
+#[test]
 fn class_and_block_major_patch_coordinates() -> Result<()> {
     let coords: Vec<_> = (0..=9).map(|i| image::position(i, 2)).collect();
     assert_eq!(

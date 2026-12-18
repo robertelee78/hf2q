@@ -62,6 +62,23 @@ fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()
 }
 
 #[test]
+fn image_placement_needs_room_for_each_decoder_and_the_shared_tower() -> Result<()> {
+    let mut plan = Plan::build(bank(false), 8192, 4, PAGE)?;
+    let mut host = idle();
+    host.available = RESERVE + plan.charge;
+    let limits = Limits::new(host, 0);
+    limits.check(host, &plan)?;
+    let text = plan.owners.commitment()?;
+    plan.add_vision(8)?;
+    assert!(limits.check(host, &plan).is_err());
+    let images = plan.owners.commitment()?;
+    assert_eq!(plan.charge, images.total());
+    assert!(images.scratch_bytes >= text.scratch_bytes + 8 * (128 << 20));
+    assert!(images.model_file_bytes > text.model_file_bytes);
+    Ok(())
+}
+
+#[test]
 fn b3_single_and_multi_lane_envelopes_charge_shared_bank_once() -> Result<()> {
     let limits = Limits::new(idle(), 0);
     let wide = Plan::build(bank(false), 1 << 20, 1, PAGE)?;
@@ -288,10 +305,10 @@ fn verified_memory_matrix() -> Result<()> {
             }
         }
     }
-    let lease = reserve(&device, &path, &set, 2048, 1, false)?;
+    let lease = reserve(&device, &path, &set, 2048, 1, Route::Serial)?;
     let reserved = ledger.total();
     assert_eq!(reserved, lease.report.plan.charge);
-    let rejected = reserve(&device, &path, &set, 1_048_576, 4, false).unwrap_err();
+    let rejected = reserve(&device, &path, &set, 1_048_576, 4, Route::Serial).unwrap_err();
     assert_eq!(ledger.total(), reserved);
     let receipt = serde_json::to_value(&lease.report)?;
     drop(lease);

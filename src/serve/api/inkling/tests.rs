@@ -44,7 +44,7 @@ impl GreedyControl {
 }
 
 #[test]
-fn reject_dangling_results_and_nontext_even_alongside_text() {
+fn reject_dangling_results_and_unsupported_media_even_alongside_text() {
     let call = json!({"role":"assistant", "tool_calls":[{
         "type":"function", "id":"a", "function":{"name":"read", "arguments":"{}"}
     }]});
@@ -65,7 +65,7 @@ fn reject_dangling_results_and_nontext_even_alongside_text() {
         json!({"role":"user", "content":[{"type":"text","text":"look"},{"type":"video_url"}]}),
     ] {
         let chat: Chat = serde_json::from_str(&json!({"messages":[message]}).to_string()).unwrap();
-        assert!(!chat.text_only());
+        assert!(chat.image_urls(8).unwrap().is_none());
     }
 }
 

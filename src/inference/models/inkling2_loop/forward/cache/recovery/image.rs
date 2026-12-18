@@ -114,13 +114,17 @@ impl Layout {
 
     /// The authenticated journal was read into the inactive G2 staging root.
     /// install() binds *all* destinations before it writes anything.
-    pub(super) fn apply(&self, t: &mut Target<'_>, image: &Storage, ids: &[u32]) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        t: &mut Target<'_>,
+        image: &Storage,
+        input: Prefix<'_>,
+    ) -> Result<()> {
         ensure!(
-            self.position == ids.len() && t.state.staging.len() * 2 == self.journal,
+            self.position == input.ids.len() && t.state.staging.len() * 2 == self.journal,
             "invalid Inkling restore boundary"
         );
-        let before = key(t, &ids[..ids.len() - 1]);
-        let prefix = extend(before, ids[ids.len() - 1]);
+        let (before, prefix) = input.keys(t.state.origin);
         install(
             &mut t.slots,
             self.position,
@@ -138,6 +142,9 @@ impl Layout {
 
 pub(super) struct Anchor {
     pub(super) layout: Layout,
+    // Once the marker moves, the same compact rings plus their journal
+    // encode the preceding text. Only that shorter global prefix is borrowed.
+    pub(super) pre_marker: bool,
     prefix: Hash,
     digest: Hash,
     image: Storage,
@@ -191,6 +198,7 @@ impl Anchor {
         let digest = anchor_digest(&image.data);
         Ok(Some(Self {
             layout,
+            pre_marker: false,
             prefix: t.prefix_key(),
             digest,
             image,
@@ -201,28 +209,48 @@ impl Anchor {
         self.image.charge
     }
 
-    fn check(&self, t: &Target<'_>, ids: &[u32]) -> Result<()> {
+    pub(super) fn position(&self) -> usize {
+        self.layout.position - usize::from(self.pre_marker)
+    }
+
+    pub(super) fn keep_before_marker(&mut self, t: &Target<'_>) -> Result<()> {
         ensure!(
-            self.layout.position == ids.len() && self.prefix == key(t, ids),
-            "wrong Inkling anchor prefix"
+            t.cursor + 1 == self.layout.position && extend(t.prefix_key(), IMAGE) == self.prefix,
+            "wrong Inkling marker predecessor"
         );
+        self.prefix = t.prefix_key();
+        self.pre_marker = true;
+        Ok(())
+    }
+
+    fn check(&self, t: &Target<'_>, input: Prefix<'_>) -> Result<Hash> {
+        ensure!(
+            self.position() == input.ids.len(),
+            "wrong Inkling anchor length"
+        );
+        let (before, prefix) = input.keys(t.state.origin);
+        ensure!(self.prefix == prefix, "wrong Inkling anchor prefix");
         ensure!(
             self.image.data.len() == self.layout.rings + self.layout.journal
                 && anchor_digest(&self.image.data) == self.digest,
             "corrupt Inkling anchor"
         );
-        Ok(())
+        Ok(before)
     }
     // Called only by the ledger with the matching live lineage. Other ledgers
     // borrowing a longer prefix must become ineligible before divergent writes.
-    pub(super) fn rewind(&self, t: &mut Target<'_>, ids: &[u32]) -> Result<()> {
-        self.check(t, ids)?;
-        let pos = self.layout.position;
+    pub(super) fn rewind(&self, t: &mut Target<'_>, input: Prefix<'_>) -> Result<()> {
+        let old = self.check(t, input)?;
+        let pos = self.position();
         ensure!(t.cursor >= pos, "lost Inkling global prefix");
-        let old = key(t, &ids[..pos - 1]);
         let mut dest = Vec::with_capacity(48 * 6);
+        let apply_undo = self.pre_marker && self.layout.journal != 0;
+        let mut overwritten = Vec::with_capacity(if apply_undo { 48 * 6 } else { 0 });
         for slot in &mut t.slots {
-            slot.destinations(pos, false, &mut dest)?;
+            if apply_undo {
+                overwritten.extend(slot.regions(pos, true));
+            }
+            slot.destinations(self.layout.position, false, &mut dest)?;
         }
         ensure!(
             dest.len() == 48 * 6
@@ -237,19 +265,31 @@ impl Anchor {
         );
         let (rings, undo) = self.image.data.split_at(self.layout.rings);
         let mut src: &[u16] = bytemuck::cast_slice(rings);
-        for (i, plane) in dest.into_iter().enumerate() {
+        for (i, plane) in dest.iter_mut().enumerate() {
             if !self.layout.borrowed(i) {
                 let (part, rest) = src.split_at(plane.len());
                 plane.copy_from_slice(part);
                 src = rest;
             }
         }
+        t.state.undo.clear();
+        if self.pre_marker {
+            // Apply the marker's destructive writes in reverse before publishing
+            // any cursor. There is no second undo for a last-logit replay.
+            let mut src: &[u16] = bytemuck::cast_slice(undo);
+            for (plane, range) in dest.into_iter().zip(overwritten) {
+                let (part, rest) = src.split_at(range.len());
+                plane[range].copy_from_slice(part);
+                src = rest;
+            }
+            t.state.previous = None;
+        } else {
+            t.state.undo.extend_from_slice(bytemuck::cast_slice(undo));
+            t.state.previous = Some(old);
+        }
         for slot in &mut t.slots {
             slot.settle(pos);
         }
-        t.state.undo.clear();
-        t.state.undo.extend_from_slice(bytemuck::cast_slice(undo));
-        t.state.previous = Some(old);
         t.state.prefix = self.prefix;
         t.state.lineage = Rc::new(());
         t.cursor = pos;
@@ -258,8 +298,13 @@ impl Anchor {
 
     /// Assemble a complete, portable image from the saved rings and only
     /// the unmodified global rows below this prompt. Views, not another image.
-    pub(super) fn spill<'a>(&'a self, t: &'a Target<'_>, ids: &[u32]) -> Result<Vec<&'a [u16]>> {
-        self.check(t, ids)?;
+    pub(super) fn spill<'a>(
+        &'a self,
+        t: &'a Target<'_>,
+        input: Prefix<'_>,
+    ) -> Result<Vec<&'a [u16]>> {
+        ensure!(!self.pre_marker, "missing Inkling spill journal");
+        self.check(t, input)?;
         let mut views = self.layout.planes(t)?;
         let mut src: &[u16] = bytemuck::cast_slice(&self.image.data[..]);
         for (i, view) in views.iter_mut().enumerate() {

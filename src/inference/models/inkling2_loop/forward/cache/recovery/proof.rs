@@ -20,6 +20,7 @@ use std::{
 };
 
 mod cases;
+mod projected;
 
 const PRIME: usize = 1023;
 const END: usize = PRIME + 128;
@@ -339,6 +340,7 @@ fn converted_recovery() -> Result<()> {
     let pool = Rc::downgrade(&a.state.pool);
     cases::negative_images(&mut evidence, &mut a)?;
     cases::bridges(&mut evidence, &tok, &mut a, &mut b)?;
+    projected::exercise(&mut evidence, &mut a)?;
     a.reset()?;
     b.reset()?;
     wrapped(&mut evidence, GreedyControl::new(tok)?, &mut a, &mut b)?;

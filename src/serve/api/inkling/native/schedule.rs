@@ -1,13 +1,17 @@
 //! One worker, no synthetic batch wait. The scheduler counts only committed
 //! tokens. The device may yield between the attention and FFN of any visit.
 use super::*;
-use crate::inference::models::inkling2_loop::forward::{joint, Row};
+use crate::inference::models::inkling2_loop::{
+    forward::{joint, Row},
+    vision,
+};
 use crate::serve::scheduler::{
     AdmitRequest, InflightBatchedScheduler, Scheduler, SchedulerStep, SlotHandle, SlotId,
 };
 use std::{io::Write, task::Poll};
 
 mod cohort;
+mod projection;
 
 // Attention, FFN and head count as separate stages even when submitted
 // together. The clock limits new work, not GPU completion time.
@@ -16,30 +20,10 @@ const QUANTUM: Duration = Duration::from_millis(20);
 
 type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
 
-enum Execution<'a, 'd> {
-    Text(Turn<'a, 'd>),
-    Image(Idle<'a, 'd>),
-}
-
-impl<'a, 'd> Execution<'a, 'd> {
-    fn target(&mut self) -> &mut Target<'d> {
-        match self {
-            Self::Text(turn) => turn.target(),
-            Self::Image((target, _)) => target,
-        }
-    }
-
-    fn receipt(&self) -> Option<Receipt> {
-        match self {
-            Self::Text(turn) => Some(turn.receipt()),
-            Self::Image(_) => None,
-        }
-    }
-}
-
 struct Lane<'a, 'd, 'v> {
     idle: Option<Idle<'a, 'd>>,
-    active: Option<(Active<'v>, Execution<'a, 'd>)>,
+    active: Option<(Active<'v>, Turn<'a, 'd>)>,
+    retained: Option<(String, Vec<ProjectedSpan>)>,
     masks: decode::MaskWorker,
 }
 
@@ -87,7 +71,7 @@ impl Delivery {
 impl Active<'_> {
     fn sample(
         &mut self,
-        execution: &mut Execution<'_, '_>,
+        execution: &mut Turn<'_, '_>,
         mut row: Row,
         trace: &mut Option<File>,
     ) -> Result<Sample> {
@@ -95,9 +79,7 @@ impl Active<'_> {
         let decoder = &mut self.decoder;
         let prompt_tokens = job.req.prompt.len();
         if self.decode.is_none() {
-            if let Execution::Text(turn) = execution {
-                turn.retain(&job.req.prompt)?;
-            }
+            execution.retain(&job.req.prompt)?;
             self.decode = Some(Instant::now());
         }
         let decode = self.decode.unwrap();
@@ -143,9 +125,7 @@ impl Active<'_> {
             // At zero budget the only legal next token after THINK is END.
             // Preserve the last boundary the history renderer can echo.
             if next == crate::core::inkling_encoding::THINK && job.req.budget == 0 {
-                if let Execution::Text(turn) = execution {
-                    turn.retain_cue(job.req.sampling.max_tokens)?;
-                }
+                execution.retain_cue(job.req.sampling.max_tokens)?;
             }
             self.next = Some(next);
             return Ok(Sample::Continue);
@@ -157,7 +137,7 @@ impl Active<'_> {
             cached: self.cached,
             terminal: Some(next),
             headers: &self.headers,
-            recovery: execution.receipt(),
+            recovery: Some(execution.receipt()),
         };
         let done = GenerationEvent::Done {
             finish_reason,
@@ -227,6 +207,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .map(|(target, recovery)| Lane {
                 idle: Some((target, recovery)),
                 active: None,
+                retained: None,
                 masks: Default::default(),
             })
             .collect();
@@ -241,28 +222,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         })
     }
 
-    // Only typed, already projected graph jobs may carry a soft span.
     fn admit(&mut self, job: Job) -> Result<()> {
-        if let Some(span) = &job.image {
-            let count = span.rows.len() / 2304;
-            let end = span
-                .start
-                .checked_add(count)
-                .context("image span overflow")?;
-            ensure!(
-                job.session.is_none()
-                    && count != 0
-                    && span.rows.len() % 2304 == 0
-                    && span.start > 0
-                    && end < job.req.prompt.len()
-                    && job.req.prompt[span.start - 1] == 200005
-                    && job.req.prompt[end] == 200010
-                    && job.req.prompt[span.start..end]
-                        .iter()
-                        .all(|&id| id == 200054),
-                "unbound Inkling graph image"
-            );
-        }
         let preferred_slot = self
             .lanes
             .iter()
@@ -271,7 +231,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             // Cold arrivals shouldn't evict an idle returning conversation
             // while another lane has no reusable state.
             .max_by_key(|(_, (target, recovery))| {
-                recovery.rank(target, job.session.as_deref(), &job.req.prompt)
+                recovery.rank_media(
+                    target,
+                    job.session.as_deref(),
+                    &job.req.prompt,
+                    &job.projected,
+                )
             })
             .map(|(i, _)| SlotId(i as u32));
         let slot = self
@@ -286,17 +251,13 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let handle = slot.handle.context("no free Inkling slot")?;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
         let (target, recovery) = lane.idle.take().context("Inkling occupied slot")?;
-        let execution = if let Some(span) = &job.image {
-            ensure!(
-                span.identity == target.identity(),
-                "wrong Inkling image identity"
-            );
-            recovery.displace(target)?;
-            Execution::Image((target, recovery))
-        } else {
-            Execution::Text(recovery.resume(target, job.session.as_deref(), &job.req.prompt)?)
-        };
-        let cached = execution.receipt().map_or(0, |r| r.cached);
+        let execution = recovery.resume_media(
+            target,
+            job.session.as_deref(),
+            &job.req.prompt,
+            &job.projected,
+        )?;
+        let cached = execution.cached();
         if cached != 0 {
             self.scheduler
                 .advance_after_prefill(handle, cached.try_into()?);
@@ -308,9 +269,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             cached,
             terminal: None,
             headers: &[],
-            recovery: execution.receipt(),
+            recovery: Some(execution.receipt()),
         }
         .record(self.trace)?;
+        let prefill = if job.projected.is_empty() {
+            Instant::now()
+        } else {
+            job.delivery.start
+        };
         lane.active = Some((
             Active {
                 handle,
@@ -321,7 +287,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 publish: false,
                 pending: false,
                 next: None,
-                prefill: Instant::now(),
+                prefill,
                 decode: None,
                 first: None,
             },
@@ -344,38 +310,43 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             a.handle == handle && a.decode.is_none() == prefill,
             "stale Inkling turn"
         );
-        let target = execution.target();
-        let before = target.position();
-        let image = a.job.image.as_ref().and_then(|span| {
-            let row = before.checked_sub(span.start)?;
-            span.rows.get(row * 2304..(row + 1) * 2304)
-        });
-        let is_image = image.is_some();
+        let before = execution.target().position();
+        let span = prefill
+            .then(|| {
+                a.job
+                    .projected
+                    .iter()
+                    .find(|s| before < s.start + s.rows.len() / 2304)
+            })
+            .flatten();
+        let is_image = span.is_some_and(|s| before >= s.start);
         let (stages, row) = if a.job.delivery.cancelled() || self.stopping.load(Relaxed) {
             (0, Poll::Pending)
         } else {
             if !a.pending {
-                if let Some(row) = image {
-                    // Admission guarantees a text suffix after the image.
-                    target.begin_image_row(row, false)?;
+                if let Some(s) = span.filter(|s| before >= s.start) {
+                    if before == s.start {
+                        execution.before_image()?;
+                    }
+                    let offset = (before - s.start) * 2304;
+                    execution
+                        .target()
+                        .begin_image_row(&s.rows[offset..offset + 2304], false)?;
                 } else if prefill {
-                    // Tile text on either side of the image, but never embed a
-                    // projected placeholder or sample at the prefix boundary.
+                    // Tile text up to the next soft span; the renderer's END
+                    // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
-                    let end = a
-                        .job
-                        .image
-                        .as_ref()
-                        .filter(|s| before < s.start)
-                        .map_or(prompt.len(), |s| s.start);
-                    target.begin_prefill(&prompt[before..end], end == prompt.len())?;
+                    let end = span.map_or(prompt.len(), |s| s.start);
+                    execution
+                        .target()
+                        .begin_prefill(&prompt[before..end], end == prompt.len())?;
                 } else {
                     let token = a.next.take().context("missing feedback token")?;
-                    target.begin_row(token, true)?;
+                    execution.target().begin_row(token, true)?;
                 }
                 a.pending = true;
             }
-            let slice = target.resume_row(cap, end)?;
+            let slice = execution.target().resume_row(cap, end)?;
             (slice.stages, slice.result)
         };
         self.complete(
@@ -398,7 +369,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
     fn complete(
         &mut self,
         mut a: Active<'v>,
-        mut execution: Execution<'a, 'd>,
+        mut execution: Turn<'a, 'd>,
         row: Poll<Option<Row>>,
         service: Service<'_>,
     ) -> Result<()> {
@@ -458,12 +429,15 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             )?;
         }
         if finished {
-            lane.idle = Some(match execution {
-                Execution::Text(turn) => {
-                    turn.settle(a.publish.then_some(a.decoder.generated.as_slice()))?
-                }
-                Execution::Image(idle) => idle,
-            });
+            lane.idle =
+                Some(execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?);
+            if a.publish {
+                lane.retained = a
+                    .job
+                    .session
+                    .filter(|_| !a.job.projected.is_empty())
+                    .map(|session| (session, a.job.projected));
+            }
             self.scheduler.release(handle);
         } else {
             lane.active = Some((a, execution));
@@ -477,6 +451,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
 
 pub(super) fn run(
     targets: Vec<Target<'_>>,
+    tower: vision::Tower,
     archive: Option<Archive>,
     jobs: &mut mpsc::Receiver<Job>,
     vocab: &Vocabulary,
@@ -484,7 +459,6 @@ pub(super) fn run(
     trace: &mut Option<File>,
     schedule: &mut Option<File>,
 ) -> Result<()> {
-    let slots = targets.len();
     let mut owners = targets
         .into_iter()
         .map(|target| {
@@ -495,7 +469,7 @@ pub(super) fn run(
             Ok((target, recovery))
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut owner = Owner::new(
+    let owner = Owner::new(
         &mut owners,
         jobs.max_capacity(),
         vocab,
@@ -503,11 +477,22 @@ pub(super) fn run(
         trace,
         schedule,
     )?;
+    drive(owner, tower, jobs)
+}
+
+fn drive(
+    mut owner: Owner<'_, '_, '_, '_>,
+    mut tower: vision::Tower,
+    jobs: &mut mpsc::Receiver<Job>,
+) -> Result<()> {
+    let slots = owner.lanes.len();
     let mut next_decode = 0;
     let mut owed_prefill = false;
+    let mut projection = projection::Queue::default();
     loop {
+        projection.reap_waiters(owner.stopping.load(Relaxed));
         let active = owner.lanes.iter().filter(|l| l.active.is_some()).count();
-        for n in active..slots {
+        for n in active + projection.len()..slots {
             let job = if n == 0 {
                 jobs.blocking_recv()
             } else {
@@ -515,15 +500,22 @@ pub(super) fn run(
             };
             let Some(job) = job else {
                 if n == 0 {
-                    return Ok(());
+                    return tower.settle();
                 }
                 break;
             };
-            if job.delivery.cancelled() || stopping.load(Relaxed) {
+            if job.delivery.cancelled() || owner.stopping.load(Relaxed) {
                 job.delivery.cancel();
-            } else {
+            } else if job.req.images.is_empty() {
                 owner.admit(job)?;
+            } else {
+                projection.enqueue(job)?;
             }
+        }
+        // A projection owns at most one layer before returning to ready
+        // streams. Do not block on arrivals while a projection is pending.
+        if projection.len() != 0 {
+            projection.step(&mut tower, &mut owner)?;
         }
         let step = owner
             .scheduler

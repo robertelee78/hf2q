@@ -95,8 +95,7 @@ impl Bank {
     }
 }
 
-// Exact B3 owner names. Projector, grammar, media and modifiers are not
-// executed by this graph; the verified companion files are not such a route.
+// Exact B3 owner names. Only image-capable serving places the projector.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Owners {
     pub(super) weights: u64,
@@ -294,6 +293,34 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn add_vision(&mut self, queue: usize) -> Result<()> {
+        use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_PIXELS, MAX_IMAGE_TOKENS};
+        let tokens = self.capacity.min(MAX_IMAGE_TOKENS);
+        // Only one tower and one in-flight layer across the whole cohort.
+        let tower = round(vision::serving_bytes(tokens) as u64, self.page)?;
+        // Decoding retains a queue permit, even on disconnect. Include the
+        // compressed body, decoder scratch and decoded pixels per permit.
+        // Each active lane can own both the last published soft spans and
+        // an incoming set, plus its own unprojected pixels.
+        let media = sum(&[
+            times(queue as u64, 128 << 20)?,
+            times(
+                self.slots as u64,
+                sum(&[
+                    4 * MAX_IMAGE_PIXELS as u64,
+                    2 * round(4 * W * tokens as u64, self.page)?,
+                ])?,
+            )?,
+        ])?;
+        self.charge = sum(&[self.charge, tower, media])?;
+        self.owners.projector = tower;
+        self.owners.media = media;
+        self.largest_buffer = self
+            .largest_buffer
+            .max(round(vision::largest_buffer(tokens) as u64, self.page)?);
+        Ok(())
+    }
+
     pub(crate) fn checkpoint_bytes(&self) -> u64 {
         self.target_per_lane.checkpoint
     }

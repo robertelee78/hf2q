@@ -20,7 +20,10 @@ fn inkling_native_inventory() -> anyhow::Result<()> {
             "router top8 nvfp4_mv nvfp4_mm mxfp8_mv mxfp8_mm swiglu reduce \
              nvfp4_ordered_mv nvfp4_ordered_mm mxfp8_ordered_mv mxfp8_ordered_mm",
         ),
-        ("inkling_state", "queries kv attention writer commit depth norm"),
+        (
+            "inkling_state",
+            "queries kv attention writer commit depth norm",
+        ),
     ] {
         for op in ops.split_ascii_whitespace() {
             let name = format!("{source}_{op}");
@@ -39,3 +42,8 @@ fn inkling_native_inventory() -> anyhow::Result<()> {
 }
 
 pub mod vision;
+
+// Per request, in addition to the admitted text-plus-image context.
+pub(crate) const MAX_IMAGES: usize = 8;
+pub(crate) const MAX_IMAGE_TOKENS: usize = 4096;
+pub(crate) const MAX_IMAGE_PIXELS: usize = 4_194_304;

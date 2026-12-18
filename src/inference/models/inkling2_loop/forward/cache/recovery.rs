@@ -1,7 +1,10 @@
-//! ADR-070 G3: serial, text-only B2 control. A Turn exclusively owns both
+//! ADR-070 G3/V2: serial B2 control. A Turn exclusively owns both
 //! the lane and publication rights. Dropping it abandons only its pending
 //! capture; never advertise a speculative, cancelled or unconsumed tail.
-use super::{elements, extend, install, MmapMut, Pool, Rc, Row, Target, VisitPlan, VOCAB};
+use super::{
+    elements, extend, extend_image, install, MmapMut, Pool, Rc, Row, Target, VisitPlan, VOCAB,
+    WIDTH,
+};
 use crate::{
     arch::entries::inkling2_loop::{REPO, REVISION},
     core::{
@@ -12,21 +15,29 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::mem::size_of_val;
+use std::{mem::size_of_val, sync::Arc};
 
 mod archive;
 mod cue;
 mod image;
+mod media;
 #[cfg(test)]
 mod proof;
 
 pub use archive::Archive;
 use image::{Anchor, Layout};
+use media::{Prefix, Stamp};
 
 type Hash = [u8; 32];
 
-fn key(t: &Target<'_>, ids: &[u32]) -> Hash {
-    ids.iter().copied().fold(t.state.origin, extend)
+/// `start` is the first PATCH. The media owner binds the original bytes,
+/// geometry and preprocessing policy; the target verifies the projector set.
+#[derive(Clone)]
+pub(crate) struct ProjectedSpan {
+    pub start: usize,
+    pub rows: Arc<[f32]>,
+    pub digest: [u8; 32],
+    pub identity: String,
 }
 
 fn text(ids: &[u32]) -> Result<()> {
@@ -96,20 +107,10 @@ struct Ledger {
     session: Hash,
     lineage: Rc<()>,
     ids: Vec<u32>,
+    media: Vec<Stamp>,
     live: Hash,
+    publication: Option<archive::Publication>,
     anchor: Option<Anchor>,
-}
-
-impl Ledger {
-    fn current(&self, t: &Target<'_>) -> bool {
-        Rc::ptr_eq(&self.lineage, &t.state.lineage)
-            && self.ids.len() == t.cursor
-            && self.live == t.prefix_key()
-    }
-
-    fn parent(&self) -> usize {
-        self.anchor.as_ref().map_or(0, |a| a.layout.position)
-    }
 }
 
 // The single committed parent and its live ledger share an ID allocation.
@@ -131,7 +132,7 @@ impl Recovery {
             .plan;
         ensure!(
             !plan.bundled && t.valid == VOCAB && cfg!(target_endian = "little"),
-            "only the G2 serial text target can resume"
+            "only the G2 serial target can resume"
         );
         Ok(Self {
             origin: t.state.origin,
@@ -149,13 +150,19 @@ impl Recovery {
     }
 
     pub fn attach(&mut self, archive: Archive) {
+        if let Some(ledger) = &mut self.committed {
+            ledger.publication = None;
+        }
         self.archive = Some(archive);
     }
 
-    fn payload_quota(&self, t: &Target<'_>) -> usize {
-        // Live and pending exact IDs may coexist. Both lengths are bounded by
-        // the admitted (<= 2^20) context. Storage also charges a metadata page.
-        self.quota.saturating_sub(2 * t.capacity * size_of::<u32>())
+    fn payload_quota(&self, t: &Target<'_>, pending: usize) -> usize {
+        // Live and pending exact IDs and media stamps may coexist. The
+        // projected buffers themselves belong to the admitted media job.
+        let retained = self.committed.as_ref().map_or(0, |l| l.media.capacity());
+        self.quota
+            .saturating_sub(2 * t.capacity * size_of::<u32>())
+            .saturating_sub((retained + pending) * size_of::<Stamp>())
     }
 
     /// Before moving this session off its slot, callers can also persist the
@@ -165,34 +172,45 @@ impl Recovery {
         let Some(l) = self.committed.as_ref().filter(|l| l.current(t)) else {
             return Ok(false);
         };
-        self.save(t, l.session, &l.ids, None)
+        if let (Some(archive), Some(saved)) = (&self.archive, &l.publication) {
+            if archive.current(saved) {
+                return Ok(true);
+            }
+        }
+        Ok(self.save(t, l.session, l.input(), None)?.is_some())
     }
 
     fn save(
         &self,
         t: &Target<'_>,
         session: Hash,
-        ids: &[u32],
+        input: Prefix<'_>,
         anchor: Option<&Anchor>,
-    ) -> Result<bool> {
+    ) -> Result<Option<archive::Publication>> {
         let Some(archive) = &self.archive else {
-            return Ok(false);
+            return Ok(None);
         };
-        match archive.save(t, &self.identity, session, ids, anchor) {
+        match archive.save(t, &self.identity, session, input, anchor) {
             Err(err) if err.is::<std::io::Error>() || err.is::<rustix::io::Errno>() => {
                 tracing::warn!(%err, "Inkling archive unavailable; retaining in memory only");
-                Ok(false)
+                Ok(None)
             }
             result => result,
         }
     }
 
-    fn disk(&self, t: &mut Target<'_>, session: Hash, ids: &[u32], minimum: usize) -> Result<bool> {
+    fn disk(
+        &self,
+        t: &mut Target<'_>,
+        session: Hash,
+        input: Prefix<'_>,
+        minimum: usize,
+    ) -> Result<bool> {
         let Some(archive) = &self.archive else {
             return Ok(false);
         };
-        let quota = self.payload_quota(t);
-        let found = match archive.find(t, &self.identity, session, ids, quota, minimum) {
+        let quota = self.payload_quota(t, input.media.len());
+        let found = match archive.find(t, &self.identity, session, input, quota, minimum) {
             Ok(found) => found,
             Err(err) => {
                 tracing::warn!(%err, "Inkling archive miss");
@@ -202,62 +220,11 @@ impl Recovery {
         let Some((layout, image)) = found else {
             return Ok(false);
         };
-        layout.apply(t, &image, &ids[..layout.position])?;
+        let prefix = input
+            .through(layout.position)
+            .context("partial Inkling restore")?;
+        layout.apply(t, &image, prefix)?;
         Ok(true)
-    }
-
-    /// An image job can displace text but must never publish a text ledger.
-    pub(crate) fn displace(&mut self, t: &mut Target<'_>) -> Result<()> {
-        self.spill(t)?;
-        self.committed = None;
-        t.reset()
-    }
-
-    fn session_key(&self, t: &Target<'_>, session: Option<&str>) -> Option<Hash> {
-        session
-            .filter(|_| self.payload_quota(t) > 0)
-            .map(|name| Sha256::digest(name.as_bytes()).into())
-    }
-
-    /// Rank idle slots using only state that resume can actually install.
-    pub(crate) fn rank(&self, t: &Target<'_>, session: Option<&str>, ids: &[u32]) -> (usize, bool) {
-        let (source, lcp, parent) = self.lookup(t, self.session_key(t, session), ids);
-        let matched = match source {
-            Source::Live | Source::Predecessor => lcp,
-            Source::Ancestor => parent,
-            _ => 0,
-        };
-        (
-            matched.min(ids.len().saturating_sub(1)),
-            self.committed.is_none(),
-        )
-    }
-
-    fn lookup(&self, t: &Target<'_>, session: Option<Hash>, ids: &[u32]) -> (Source, usize, usize) {
-        let old = self
-            .committed
-            .as_ref()
-            .filter(|l| Some(l.session) == session && Rc::ptr_eq(&l.lineage, &t.state.lineage));
-        let parent = old.map_or(0, Ledger::parent);
-        let live = old.filter(|l| l.current(t));
-        let lcp = live.map_or(0, |l| {
-            l.ids.iter().zip(ids).take_while(|(a, b)| a == b).count()
-        });
-        let source = if live.is_some() && lcp == t.position() {
-            Source::Live
-        } else if live.is_some()
-            && lcp > 0
-            && lcp + 1 == t.position()
-            && lcp < ids.len()
-            && t.state.previous.is_some()
-        {
-            Source::Predecessor
-        } else if parent > 0 && old.is_some_and(|l| ids.starts_with(&l.ids[..parent])) {
-            Source::Ancestor
-        } else {
-            Source::Cold
-        };
-        (source, lcp, parent)
     }
 
     pub fn resume<'a, 'd>(
@@ -265,6 +232,16 @@ impl Recovery {
         t: &'a mut Target<'d>,
         session: Option<&str>,
         ids: &[u32],
+    ) -> Result<Turn<'a, 'd>> {
+        self.resume_media(t, session, ids, &[])
+    }
+
+    pub(crate) fn resume_media<'a, 'd>(
+        &'a mut self,
+        t: &'a mut Target<'d>,
+        session: Option<&str>,
+        ids: &[u32],
+        images: &[ProjectedSpan],
     ) -> Result<Turn<'a, 'd>> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(
@@ -279,9 +256,12 @@ impl Recovery {
             session.is_none_or(|s| !s.is_empty()),
             "empty Inkling session"
         );
-        text(ids)?;
-        let session = self.session_key(t, session);
-        let (mut source, lcp, parent) = self.lookup(t, session, ids);
+        let session = self.session_key(t, session, images.len());
+        let (expected, media) =
+            media::prepare(self.origin, t.identity(), ids, images, session.is_some())?;
+        let input = Prefix { ids, media: &media };
+        let (mut source, lcp, parent) =
+            self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));
         // ADR-068 D/H: full-live appends never replace a usable common
         // parent. For a divergent rewind spill *before* the first write, or
         // preserve that parent even on successful seed-only completion.
@@ -290,19 +270,26 @@ impl Recovery {
             Source::Live => (),
             Source::Predecessor => t.trim(lcp)?,
             Source::Ancestor => {
-                let anchor = self
+                let ledger = self
                     .committed
                     .as_ref()
-                    .and_then(|l| l.anchor.as_ref())
                     .context("missing Inkling ancestor")?;
-                anchor.rewind(t, &ids[..parent])?;
+                let anchor = ledger.anchor.as_ref().context("missing Inkling anchor")?;
+                let prefix = ledger
+                    .input()
+                    .through(ledger.parent())
+                    .context("partial Inkling anchor")?;
+                anchor.rewind(t, prefix)?;
+                if t.cursor > parent {
+                    t.trim(parent)?;
+                }
                 // A previously displaced branch may match more than this
                 // ancestor. Keep the validated ancestor *installed* as the
                 // fallback, freeing its host grant before staging a candidate.
                 if spilled {
                     self.committed = None;
                     let conversation = session.context("missing Inkling fork session")?;
-                    if self.disk(t, conversation, ids, parent)? {
+                    if self.disk(t, conversation, input, parent)? {
                         source = Source::Disk;
                     }
                 }
@@ -312,7 +299,7 @@ impl Recovery {
                 // Release that grant *before* attempting a disk allocation.
                 self.committed = None;
                 if let Some(session) = session.filter(|_| self.archive.is_some()) {
-                    if self.disk(t, session, ids, 0)? {
+                    if self.disk(t, session, input, 0)? {
                         source = Source::Disk;
                     }
                 }
@@ -336,6 +323,12 @@ impl Recovery {
             );
         if preserved {
             let l = self.committed.as_mut().context("missing Inkling parent")?;
+            if parent < l.parent() {
+                l.anchor
+                    .as_mut()
+                    .context("missing Inkling marker")?
+                    .keep_before_marker(t)?;
+            }
             l.lineage = Rc::clone(&t.state.lineage);
         } else {
             self.committed = None;
@@ -350,13 +343,15 @@ impl Recovery {
             spilled,
             decoder: "serial-target",
         };
-        let expected = key(t, ids);
         Ok(Turn {
             owner: self,
             target: t,
             receipt,
             session,
             expected,
+            controls: Sha256::digest(bytemuck::cast_slice(ids)).into(),
+            media,
+            anchor: None,
             pending: None,
         })
     }
@@ -364,7 +359,6 @@ impl Recovery {
 
 struct Pending {
     ids: Vec<u32>,
-    anchor: Option<Anchor>,
     cue: Option<cue::Cue>,
 }
 
@@ -375,6 +369,9 @@ pub struct Turn<'a, 'd> {
     receipt: Receipt,
     session: Option<Hash>,
     expected: Hash,
+    controls: Hash,
+    media: Vec<Stamp>,
+    anchor: Option<Anchor>,
     pending: Option<Pending>,
 }
 
@@ -412,6 +409,22 @@ impl<'a, 'd> Turn<'a, 'd> {
         self.target.prefill(chunk)
     }
 
+    /// Capture the first available text boundary, including the IMAGE marker
+    /// but no patch. Keep this private until the entire turn commits.
+    pub(crate) fn before_image(&mut self) -> Result<()> {
+        if self.session.is_none() || self.receipt.preserved || self.anchor.is_some() {
+            return Ok(());
+        }
+        let t = &*self.target;
+        t.state.check(&t.slots, t.cursor)?;
+        ensure!(
+            self.pending.is_none() && self.media.iter().any(|s| s.start == t.cursor),
+            "wrong Inkling image boundary"
+        );
+        self.anchor = Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
+        Ok(())
+    }
+
     /// Transition from settled prefill to decode. No checkpoint is published
     /// on this path, including when the client stalls immediately afterward.
     pub fn retain(&mut self, prompt: &[u32]) -> Result<()> {
@@ -422,23 +435,19 @@ impl<'a, 'd> Turn<'a, 'd> {
                 && t.cursor == self.receipt.prompt
                 && prompt.len() == t.cursor
                 && t.prefix_key() == self.expected
-                && key(t, prompt) == self.expected,
+                && Hash::from(Sha256::digest(bytemuck::cast_slice(prompt))) == self.controls,
             "Inkling prefill does not match the requested prompt"
         );
         let mut ids = Vec::new();
-        let mut anchor = None;
         if self.session.is_some() {
             ids.try_reserve_exact(t.capacity)?;
             ids.extend_from_slice(prompt);
-            if !self.receipt.preserved {
-                anchor = Anchor::capture(t, self.owner.payload_quota(t))?;
+            if !self.receipt.preserved && self.anchor.is_none() {
+                self.anchor =
+                    Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
             }
         }
-        self.pending = Some(Pending {
-            ids,
-            anchor,
-            cue: None,
-        });
+        self.pending = Some(Pending { ids, cue: None });
         Ok(())
     }
 
@@ -468,6 +477,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             .cursor
             .checked_sub(self.receipt.prompt)
             .context("invalid Inkling cursor")?;
+        text(generated)?;
         ensure!(
             (fed..=fed + 1).contains(&generated.len())
                 && generated[..fed].iter().copied().fold(self.expected, extend) == t.prefix_key(),
@@ -484,24 +494,53 @@ impl<'a, 'd> Turn<'a, 'd> {
             persisted: false,
         };
         if let Some(session) = self.session {
-            if let Some(anchor) = &pending.anchor {
-                commit.persisted = self.owner.save(t, session, &pending.ids, Some(anchor))?;
-            }
-            if self.receipt.preserved {
-                pending.anchor = self.owner.committed.take().and_then(|l| l.anchor);
+            let mut publication = None;
+            if let Some(anchor) = &self.anchor {
+                let prefix = Prefix {
+                    ids: &pending.ids,
+                    media: &self.media,
+                }
+                .through(anchor.layout.position)
+                .context("partial Inkling anchor")?;
+                let saved = self.owner.save(t, session, prefix, Some(anchor))?;
+                commit.persisted = saved.is_some();
+                if anchor.layout.position == t.cursor {
+                    publication = saved;
+                }
             }
             pending
                 .ids
                 .extend_from_slice(&generated[..t.cursor - self.receipt.prompt]);
+            // A preserved text ancestor is not a durable image checkpoint.
+            // Persist the completed live boundary, never a pending soft span.
+            if !self.media.is_empty()
+                && self
+                    .anchor
+                    .as_ref()
+                    .is_none_or(|a| a.layout.position < self.receipt.prompt)
+            {
+                let input = Prefix {
+                    ids: &pending.ids,
+                    media: &self.media,
+                };
+                publication = self.owner.save(t, session, input, None)?;
+                commit.persisted = publication.is_some();
+            }
+            if self.receipt.preserved {
+                self.anchor = self.owner.committed.take().and_then(|l| l.anchor);
+            }
             let ledger = Ledger {
                 session,
                 ids: pending.ids,
-                anchor: pending.anchor,
+                media: std::mem::take(&mut self.media),
+                anchor: self.anchor.take(),
                 lineage: Rc::clone(&t.state.lineage),
                 live: t.prefix_key(),
+                publication,
             };
             commit.anchor = ledger.parent();
             commit.retained_bytes = ledger.ids.capacity() * size_of::<u32>()
+                + ledger.media.capacity() * size_of::<Stamp>()
                 + ledger.anchor.as_ref().map_or(0, Anchor::bytes);
             self.owner.committed = Some(ledger);
         }
