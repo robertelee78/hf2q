@@ -1255,6 +1255,12 @@ Delivery boundary: Merged to main.
 
 Outcome: Effort, thinking, roles, tools and sampling defaults follow the Defaults section.
 
+With a thinking span open, omitted effort uses the same ceiling as numeric 75
+(8,192 thinking tokens), not the uncapped `max` tier. On `inflight-batched`,
+the automatic budget also leaves room for the close marker and answer: at
+`max_tokens=2048` it allows up to 1,536 thinking tokens. A smaller tool or
+client budget still applies. Thinking off and the 0731 native tiers are unchanged.
+
 Requirement: hf2q MUST implement the Defaults request mapping for `deepseek41` and MUST amend ADR-062 D5's family table accordingly.
 
 Acceptance:

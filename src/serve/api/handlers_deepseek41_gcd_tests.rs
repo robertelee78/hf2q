@@ -164,6 +164,7 @@ fn seeded_reasoning_masks_merged_invalid_suffixes_before_greedy_or_sampled_selec
         "ght",
         "right",
         "wrong",
+        "</think>",
     ]);
     for temperature in [0.0, 0.7] {
         let (_, params) = bind(
@@ -174,7 +175,7 @@ fn seeded_reasoning_masks_merged_invalid_suffixes_before_greedy_or_sampled_selec
         let mut sampler = Flash1017Sampler::new(&params, &[0]).unwrap();
         let mut generated = vec![];
         for (preferred, expected) in [(1, 1), (2, 3), (6, 4), (6, 0)] {
-            let mut row = [-10.0; 7];
+            let mut row = [-10.0; 8];
             row[expected] = 10.0;
             row[preferred] = 100.0;
             if generated.is_empty() {
@@ -197,6 +198,7 @@ fn seeded_auto_ignores_reasoning_then_arms_on_split_spaced_marker() {
         "ML｜ calls>wrong",
         "ML｜ calls>\n",
         BODY,
+        "</think>",
     ]);
     let (_, params) = bind(
         &ServerConfig::default(),
@@ -206,7 +208,7 @@ fn seeded_auto_ignores_reasoning_then_arms_on_split_spaced_marker() {
     let mut sampler = Flash1017Sampler::new(&params, &[0]).unwrap();
     let mut generated = vec![];
     for expected in [1, 2, 4, 5] {
-        let mut row = [0.0; 6];
+        let mut row = [0.0; 7];
         row[expected] = 10.0;
         if expected == 4 {
             row[3] = 100.0;
