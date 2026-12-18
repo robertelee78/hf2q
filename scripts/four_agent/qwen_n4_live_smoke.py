@@ -342,7 +342,7 @@ def validate_agent_result(agent, result, exit_code, cleaned, pid, run, engine_ki
             and isinstance(result.get("final_source_sha256"), str), "final fixture changed")
     require(qualify(result["turns"], result["tools"], result["cleanup"],
                     result["final_source_sha256"], result["observed_final_source_sha256"],
-                    repair_turns) == result["status"],
+                    repair_turns, family=family) == result["status"],
             "child protocol receipt contradiction")
     return result.get("initial_messages_sha256")
 

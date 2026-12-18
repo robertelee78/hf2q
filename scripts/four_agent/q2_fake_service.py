@@ -529,7 +529,8 @@ def drive_agent(base, out, agent, run=RUN, model=MODEL, engine_kind="hf2q", fami
         if call is None:
             break
     summary["tools"] = tools.receipts
-    summary["status"] = qualify(summary["turns"], tools.receipts, True, tools.source_hash, tools.source_hash, repair_turns)
+    summary["status"] = qualify(summary["turns"], tools.receipts, True, tools.source_hash, tools.source_hash,
+                                repair_turns, family=family)
     summary.update(cleanup=True, final_source_sha256=tools.source_hash, task_completed_monotonic_ns=clock_ns(),
                    observed_final_source_sha256=child.digest(tools.fixture / "src" / "ports.rs"))
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

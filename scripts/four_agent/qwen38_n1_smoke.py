@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlsplit
 
 from qwen38_n1_verdict import (FIXTURE_SHA, PROFILE, RAW_LIMIT, WORKFLOW, Invalid, SSE, Workflow,
-                              loads, max_tools, qualify, require, unary, wire)
+                              loads, max_tools, qualify, require, streamed, unary, wire)
 from qwen38_n1_tools import Tools
 import qwen38_n1_process as child
 import coding_family as family_contract
@@ -172,7 +172,7 @@ def build_request(model, messages, schemas, turn, family="qwen", engine_kind="hf
         family_contract.validate_selection(family, engine_kind, 4)
     request = {"model": model, "messages": messages, "tools": schemas,
                "tool_choice": "auto", "max_completion_tokens": 8192,
-               "logprobs": False, "hf2q_overflow_policy": "reject", "stream": family_contract.streamed(family, turn)}
+               "logprobs": False, "hf2q_overflow_policy": "reject", "stream": streamed(family, turn)}
     family_contract.request_controls(request, family)
     if setup is not None:
         import request_setup
@@ -485,7 +485,7 @@ def main():
         tools.invariant()
         final_hash = child.digest(tools.fixture / "src/ports.rs")
         summary["status"] = qualify(summary["turns"], tools.receipts, True,
-                                    tools.source_hash, final_hash, args.repair_turns)
+                                    tools.source_hash, final_hash, args.repair_turns, family=args.family)
         summary["final_source_sha256"] = final_hash
         summary["f2_clock_id"] = CLOCK_ID
         summary["task_completed_monotonic_ns"] = clock_ns()

@@ -145,6 +145,7 @@ class FourAgent(unittest.TestCase):
             result.update(schema="hf2q.deepseek41-n4-agent-result.v1", profile="adr063-deepseek41-n4-live-v1",
                           family="deepseek41", engine_kind="hf2q", model=DEEPSEEK41_MODEL,
                           family_controls=DEEPSEEK41_CONTROLS)
+            result["turns"][-1]["stream"] = True
         ok = dict.fromkeys(AGENTS, 0), dict.fromkeys(AGENTS, True)
         self.assertEqual(aggregate(data, *ok, PID, RUN, family="deepseek41"),
                          "FourAgentProtocolCompleteAwaitingIndependentReview")
@@ -153,6 +154,9 @@ class FourAgent(unittest.TestCase):
             bad = {**data, "agent-3": {**data["agent-3"], **change}}
             with self.subTest(change=change), self.assertRaises(Invalid):
                 aggregate(bad, *ok, PID, RUN, family="deepseek41")
+        data["agent-3"]["turns"][-1]["stream"] = False
+        with self.assertRaisesRegex(Invalid, "transport matrix"):
+            aggregate(data, *ok, PID, RUN, family="deepseek41")
 
     def test_no_partial_success_missing_exit_or_cleanup(self):
         for category in ("result", "exit", "cleanup"):
