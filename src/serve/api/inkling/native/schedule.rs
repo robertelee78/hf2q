@@ -80,6 +80,9 @@ impl Active<'_> {
         let prompt_tokens = job.req.prompt.len();
         if self.decode.is_none() {
             execution.retain(&job.req.prompt)?;
+            if job.req.budget == 0 && job.req.sampling.max_tokens >= 8 {
+                execution.retain_image_undo()?;
+            }
             self.decode = Some(Instant::now());
         }
         let decode = self.decode.unwrap();

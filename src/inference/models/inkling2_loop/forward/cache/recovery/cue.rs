@@ -13,32 +13,80 @@ pub(super) struct Cue {
 }
 
 impl Turn<'_, '_> {
+    fn cue_quota(&self) -> Option<usize> {
+        let parent = self.anchor.as_ref().or_else(|| {
+            self.owner
+                .committed
+                .as_ref()
+                .and_then(|l| l.anchor.as_ref())
+        })?;
+        Some(
+            self.owner
+                .payload_quota(self.target, self.media.capacity())
+                .saturating_sub(parent.bytes()),
+        )
+    }
+
+    /// The next committed row replaces the prompt's destructive undo.
+    /// Save just that journal, only when a media archive might need it.
+    pub(crate) fn retain_image_undo(&mut self) -> Result<()> {
+        if self.media.is_empty()
+            || self.owner.archive.is_none()
+            || self
+                .anchor
+                .as_ref()
+                .is_some_and(|a| a.position() == self.receipt.prompt)
+        {
+            return Ok(());
+        }
+        let Some(free) = self.cue_quota() else {
+            return Ok(());
+        };
+        let t = &*self.target;
+        ensure!(
+            t.cursor == self.receipt.prompt && t.prefix_key() == self.expected,
+            "wrong Inkling prompt undo boundary"
+        );
+        let src = bytemuck::cast_slice(&t.state.undo);
+        if !src.is_empty() && image::charge(t, src.len())? <= free {
+            let mut data = MmapMut::map_anon(src.len())?;
+            data.copy_from_slice(src);
+            self.pending
+                .as_mut()
+                .context("missing Inkling prompt")?
+                .prompt_undo = Some(data);
+        }
+        Ok(())
+    }
+
     pub(crate) fn retain_cue(&mut self, max_tokens: usize) -> Result<()> {
-        let pending = self.pending.as_mut().context("missing Inkling prompt")?;
         // A fresh archived prompt needs the divergent-return path to spill
         // the live branch and persist the next prompt for reload. If spill
         // fails, retain() keeps the original parent and we need the cue again.
         if self.anchor.is_some() && self.owner.archive.is_some() && self.media.is_empty() {
             return Ok(());
         }
-        let parent = self.anchor.as_ref().or_else(|| {
-            self.owner
-                .committed
-                .as_ref()
-                .and_then(|l| l.anchor.as_ref())
-        });
-        let Some(parent) = parent else { return Ok(()) };
+        let Some(free) = self.cue_quota() else {
+            return Ok(());
+        };
+        let pending = self.pending.as_mut().context("missing Inkling prompt")?;
         let t = &*self.target;
         ensure!(
             t.cursor == self.receipt.prompt + 1
                 && t.prefix_key() == extend(self.expected, ASSISTANT),
             "wrong Inkling assistant cue"
         );
-        let free = self
-            .owner
-            .payload_quota(t, self.media.capacity())
-            .saturating_sub(parent.bytes());
-        pending.cue = Cue::capture(t, self.receipt.prompt + max_tokens, free)?;
+        let until = self.receipt.prompt + max_tokens;
+        if let Some(data) = &pending.prompt_undo {
+            let remaining = free.saturating_sub(image::charge(t, data.len())?);
+            pending.cue = Cue::capture(t, until, remaining)?;
+            if pending.cue.is_some() {
+                return Ok(());
+            }
+            // The established live continuation takes precedence over disk.
+            pending.prompt_undo = None;
+        }
+        pending.cue = Cue::capture(t, until, free)?;
         Ok(())
     }
 }

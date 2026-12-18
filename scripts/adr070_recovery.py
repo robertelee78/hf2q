@@ -3,7 +3,8 @@
 
 Use inkling-control with --trace, --archive, --archive-key-file and --archive-bytes. Redirect stdout
 into a new JSONL file. Run once without --previous, reload, then point
---previous at that file. For independent cold comparison of protocol client
+--previous at that file. Add --image to both for the archived OCR repeat,
+changed-image fork and cross-session isolation. For independent cold comparison of protocol client
 runs pass --previous client.jsonl --previous-trace its-ids.jsonl. No inference
 from generated answer text alone: compare exact native IDs and stop decisions.
 """
@@ -73,6 +74,44 @@ def compare_client(api, rows):
     check(hits, 'no actual returning client hit')
 
 
+def image_replay(api, previous, runtime):
+    from adr070_images import OCR, PATCH, panel, visual
+
+    check(runtime['capabilities']['kv_persist'] and runtime['capabilities']['image'], runtime)
+    original, changed = (panel(0, i) for i in range(2))
+    binding = {k: runtime[k] for k in ('artifact', 'arithmetic', 'binary_sha256', 'context_length', 'slots')}
+    binding['cards'] = [c['sha256'] for c in (original, changed)]
+
+    def send(card, session, source=None, stream=False):
+        answer, finish, _, _ = api.ask([visual(OCR, card)], session=session, stream=stream,
+                                       reasoning_effort='none', temperature=0, max_tokens=512)
+        key, sig = observed(api, source)
+        check(finish == 'stop' and answer['content'].strip() == card['digits'], answer)
+        return key, sig, traces(api.args.trace)[key][0]['cached']
+
+    if not previous:
+        session = uuid.uuid4().hex
+        key, sig, _ = send(original, session, 'cold')
+        check(sig[1][:3] == [200001, 200008, 200010], 'missing empty thought witness')
+        api.log('image_seed', session=session, activation=api.activation, binding=binding, id=key, signature=sig)
+        return
+
+    check(previous[-1]['stage'] == 'complete', 'incomplete image seed')
+    seed, = [r for r in previous if r['stage'] == 'image_seed']
+    check(seed['activation'] != api.activation and seed['binding'] == binding, 'unmatched image reload')
+    session = seed['session']
+    key, resumed, cached = send(original, session, 'disk', stream=True)
+    check(list(resumed) == seed['signature'] and cached == len(resumed[0]) - 1, (key, cached))
+    fork, replaced, reused = send(changed, session, stream=True)
+    check(replaced[0] == resumed[0] and replaced[1] != resumed[1] and
+          0 < reused <= resumed[0].index(PATCH), (fork, reused))
+    other, cold, _ = send(original, uuid.uuid4().hex, 'cold')
+    direct, fresh, _ = send(changed, None, 'cold')
+    check(resumed == cold and replaced == fresh, 'image replay or fork differs from cold')
+    api.log('image_pair', restored=key, cached=cached, fork=fork, fork_cached=reused,
+            cold=other, cold_fork=direct, equal=True)
+
+
 def exercise(api, previous, runtime):
     check(runtime['capabilities']['kv_persist'], 'activate persistence for the reload proof')
     root = [user('What is 2 + 2? Answer with only the digit.')]
@@ -134,6 +173,7 @@ def main():
     parser.add_argument('--trace', required=True, type=Path)
     parser.add_argument('--previous', type=Path)
     parser.add_argument('--previous-trace', type=Path)
+    parser.add_argument('--image', action='store_true')
     parser.add_argument('--timeout', type=float, default=7200)
     parser.set_defaults(mode='recovery')
     args = parser.parse_args()
@@ -146,7 +186,10 @@ def main():
         with args.previous.open() as f:
             prior = list(map(json.loads, f))
         check(prior, 'empty previous receipts')
-    if args.previous_trace:
+    if args.image:
+        check(not args.previous_trace, '--image cannot compare unrelated client traces')
+        image_replay(api, prior, runtime)
+    elif args.previous_trace:
         check(prior, '--previous required for client comparison')
         compare_client(api, prior)
     else:

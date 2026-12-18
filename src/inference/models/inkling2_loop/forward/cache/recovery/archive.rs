@@ -321,6 +321,45 @@ impl<'a> Frame<'a> {
     }
 }
 
+pub(super) enum Snapshot<'a> {
+    Live,
+    Anchor(&'a Anchor),
+    BeforeCue(&'a [u16]),
+}
+
+impl Frame<'_> {
+    /// The cue journal contains the exact physical cells displaced by
+    /// ASSISTANT. Stream those in place of the newer cells without trimming
+    /// the live lane or copying a KV plane. The last-logit journal is older.
+    fn before_cue<'a>(&self, t: &'a Target<'_>, journal: &'a [u16]) -> Result<Vec<&'a [u16]>> {
+        let at = self.layout.position;
+        ensure!(
+            t.cursor == at + 1
+                && t.state.previous == Some(self.prefix)
+                && t.prefix_key() == extend(self.prefix, crate::core::inkling_encoding::ASSISTANT)
+                && size_of_val(journal) == self.layout.journal,
+            "stale Inkling image prompt journal"
+        );
+        let mut undo = t.state.undo.as_slice();
+        let mut views = Vec::with_capacity(48 * 6 * 3 + 1);
+        let ranges = t.slots.iter().flat_map(|slot| slot.regions(at, true));
+        for (plane, range) in self.layout.planes(t)?.into_iter().zip(ranges) {
+            if range.is_empty() {
+                views.push(plane);
+            } else {
+                let (prior, rest) = undo
+                    .split_at_checked(range.len())
+                    .context("short Inkling cue undo")?;
+                undo = rest;
+                views.extend([&plane[..range.start], prior, &plane[range.end..]]);
+            }
+        }
+        ensure!(undo.is_empty(), "excess Inkling cue undo");
+        views.push(journal);
+        Ok(views)
+    }
+}
+
 impl Archive {
     /// The operator owns the cache root and supplies an independent random
     /// key from outside it. Reopen with that same key after restart.
@@ -361,22 +400,24 @@ impl Archive {
         identity: &[u8],
         session: Hash,
         input: Prefix<'_>,
-        anchor: Option<&Anchor>,
+        snapshot: Snapshot<'_>,
     ) -> Result<Option<Publication>> {
         let frame = Frame::new(t, identity, session, input)?;
-        let views = if let Some(anchor) = anchor {
-            anchor.spill(t, input)?
-        } else {
-            ensure!(
-                t.position() == input.ids.len()
-                    && t.prefix_key() == frame.prefix
-                    && t.state.previous.is_some()
-                    && t.state.undo.len() * 2 == frame.layout.journal,
-                "stale Inkling live spill"
-            );
-            let mut views = frame.layout.planes(t)?;
-            views.push(&t.state.undo);
-            views
+        let views = match snapshot {
+            Snapshot::Anchor(anchor) => anchor.spill(t, input)?,
+            Snapshot::BeforeCue(journal) => frame.before_cue(t, journal)?,
+            Snapshot::Live => {
+                ensure!(
+                    t.position() == input.ids.len()
+                        && t.prefix_key() == frame.prefix
+                        && t.state.previous.is_some()
+                        && t.state.undo.len() * 2 == frame.layout.journal,
+                    "stale Inkling live spill"
+                );
+                let mut views = frame.layout.planes(t)?;
+                views.push(&t.state.undo);
+                views
+            }
         };
         self.0.publish(
             frame.bytes()?,
