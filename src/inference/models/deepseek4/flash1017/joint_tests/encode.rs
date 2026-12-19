@@ -70,6 +70,7 @@ fn trained_joint_expert_sweep() -> Result<()> {
             restore(model)?;
             joint::DISABLE_SWEEP.set(disable);
             joint::SWEPT.set(0);
+            joint::CARRIED.set(0);
             let mut pos = starts;
             let mut ledger = Vec::new();
             let mut order = [2, 0, 3, 1];
@@ -87,6 +88,9 @@ fn trained_joint_expert_sweep() -> Result<()> {
                         Some(remaining),
                     )
                 });
+                if disable {
+                    model.release_encode_scratch();
+                }
                 let outputs = model.serve_batch(&req).with_context(|| {
                     format!("shift={permutation} disable={disable} rows={rows} remaining={remaining}")
                 })?;
@@ -106,6 +110,8 @@ fn trained_joint_expert_sweep() -> Result<()> {
                 ledger.push((digest(model)?, logits));
             }
             assert_eq!(joint::SWEPT.get(), if disable { 0 } else { 2 * split });
+            assert_eq!(joint::CARRIED.get(), usize::from(!disable));
+            assert!(model.encode_scratch.is_none());
             joint::DISABLE_SWEEP.set(false);
             Ok(ledger)
         };
@@ -154,6 +160,7 @@ fn trained_joint_expert_sweep() -> Result<()> {
             assert!(result?.iter().all(Option::is_none));
         } else {
             let fault = result.err().context("poisoned sweep was published")?;
+            assert!(model.encode_scratch.is_none());
             assert!(
                 format!("{fault:#}")
                     .contains("invalid Flash-1017 cohort activation, route or attention"),
@@ -178,5 +185,52 @@ fn trained_joint_expert_sweep() -> Result<()> {
     assert_eq!(joint::SWEPT.get(), 0);
     assert_eq!(digest(&mut model)?[3], base[3]);
     restore(&mut model)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_joint_encode_carry() -> Result<()> {
+    use super::super::super::forward_support::POISON_SCRATCH;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_model(8192)?;
+    let anchor = model.cache_at(2)?.snapshot()?;
+    let ids: Vec<u32> = (1000..1000 + 4992).collect();
+    let mut run = |fresh: bool| -> Result<_> {
+        model.cache_at(2)?.restore(&anchor)?;
+        joint::CARRIED.set(0);
+        let mut peak = 0;
+        let mut digest = Sha256::new();
+        for (i, part) in ids.chunks(1536).enumerate() {
+            if fresh {
+                model.release_encode_scratch();
+            }
+            let remaining = ids.len() - i * 1536 - part.len();
+            let mut out = model.serve_batch(&[(2, part, &[], Some(remaining))])?;
+            model.cache_at(2)?.write_image(&mut digest)?;
+            if remaining == 0 {
+                assert!(model.encode_scratch.is_none());
+                let logits = out.pop().flatten().context("missing replay logits")?;
+                digest.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+            } else {
+                assert!(out[0].is_none());
+                let pool = &model.encode_scratch.as_ref().context("missing arena")?.pool;
+                peak = peak.max(pool.free_bytes());
+            }
+        }
+        assert_eq!(joint::CARRIED.get(), if fresh { 0 } else { 2 });
+        assert!(peak > 0);
+        Ok((digest.finalize(), peak))
+    };
+    let (control, peak) = run(true)?;
+    let (reused, retained) = run(false)?;
+    let previous = POISON_SCRATCH.replace(true);
+    let poisoned = run(false);
+    POISON_SCRATCH.set(previous);
+    let (hostile, hostile_peak) = poisoned?;
+    assert_eq!(control, reused);
+    assert_eq!(control, hostile);
+    assert!(retained <= peak && hostile_peak <= peak);
+    eprintln!("joint encode bytes fresh={peak} reuse={retained} hostile={hostile_peak}");
     Ok(())
 }
