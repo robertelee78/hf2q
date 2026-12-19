@@ -544,26 +544,37 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
-# Experimental DeepSeek-V4.1-Flash-1017: lossless split set, text by default.
-# Set MAX_SLOTS=1..4 or SCHEDULER=fifo-serial for a single serial slot.
-# Add CHECK_ONLY=1 for static checks without loading the model.
-# HF2Q_DEEPSEEK41_EXECUTION defaults to diagnostic (full forward).
-# Set it to served for Flash-1017's long-prompt encoder/decoder split,
-# F16 attention paths and shared 8-bit output head. Outputs can differ
-# from diagnostic mode. Switching modes invalidates cached prefixes.
-# For single-slot speculative decoding, add MAX_SLOTS=1 and
-# HF2Q_DEEPSEEK41_SPECULATION=dspark (requires the bundled lossless drafter).
-# Speculation is off by default; DSPARK alone only inspects a file.
+# Experimental DeepSeek-V4.1-Flash-1214: lossless split set, text by default.
+# Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
+# On the qualified M5 Ultra, the launcher uses served execution and DSpark.
+# HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
+# dspark request requires a bound drafter and room for all configured slots.
+# DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
+# full forward; changing execution can change outputs and invalidates prefixes.
 # Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
 # per chat request). Requires mmproj.gguf in this exact split generation.
 # Optional: GLP=./flash-vector.gguf GLP_ALPHA=1.0 (explicit F1 envelope).
-HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1017.hf2q.json \
+HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
   ./scripts/serve_deepseek41_opencode.sh --ctx 8192
 
 curl http://127.0.0.1:8081/v1/models
 ```
 
-DeepSeek-V4.1-Flash-1017 can return multiple tool calls in one response when
+Flash-1214 automatic drafting covers the audited lossless text and DSpark
+pair on a 512 GiB M5 Ultra, with the default prefill settings. Use four
+slots at 8,192 (launcher default), 262,144, 524,288 or 1,048,576 tokens
+per slot, or a single slot at 8,192, 81,920 or 262,144. The two largest
+sizes also require the matching projector file, even for text. Vision,
+GLP, grafts and disk persistence do not automatically enable drafting.
+For inflight chat, an omitted completion limit fits the remaining context.
+An explicit limit must fit alongside the prompt, even with one drafting slot.
+`hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
+loaded routes and reason under `measurement_snapshot.active_controls.default_routes`.
+Device or memory limits can prevent activation. A four-slot server can
+stream prose one token at a time and speculate inside tool calls; check
+the server's per-request proposal and acceptance counts for actual use.
+
+DeepSeek-V4.1-Flash-1214 can return multiple tool calls in one response when
 `tool_choice` is `auto` or omitted. Set `parallel_tool_calls: false` for
 clients that handle only one call per response. Required and named tools
 still default to a single call.

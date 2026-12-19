@@ -85,6 +85,23 @@ fn split_stop_ends_block_before_tail_delivery() -> Result<()> {
 }
 
 #[test]
+fn unary_disconnect_stops_speculation_before_another_target_draw() {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let client = super::super::Client::Unary(&tx);
+    let mut drawn = Vec::new();
+    let result = verify_prefix(&[0; 5], |row| {
+        if row == 2 {
+            rx.close();
+        }
+        client.check()?;
+        drawn.push(row);
+        Ok((0, false))
+    });
+    assert!(result.unwrap_err().to_string().contains("disconnected"));
+    assert_eq!(drawn, [0, 1]);
+}
+
+#[test]
 fn cancellation_and_sampling_error_abort_before_later_rows() -> Result<()> {
     let params = SamplingParams::default();
     for cancel in [true, false] {

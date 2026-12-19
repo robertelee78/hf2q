@@ -1105,11 +1105,13 @@ not a measurement of all histories, CPU memory, vision at depth or B6 speed.
 The 0.29.27 no-bank kernels reuse existing buffers; these are not new .27
 measurements. Requalify changes to allocation geometry before reuse.
 
-For explicit DSpark, the same policy applies **only** at
+For DSpark, the same policy applies **only** at
 [524,288](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7842821810)
 and [1,048,576](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7844676904)
-with the C9a projector on, audited C9a drafter, retained references and
-residency sets. No interpolation. Both endpoints matched all eight plain
+with the audited C9a projector and drafter bound, retained references and
+residency sets. Text-only activation still validates both companions but
+does not allocate or charge the vision encoder. The reference runs had
+vision on. No interpolation. Both endpoints matched all eight plain
 retrieval answers, restored prefixes and committed IDs under instrumented
 0.29.27. The 1M run also restored 1,048,561 tokens per slot for four
 streamed follow-ups. Peak load excess was 20,772,500,928 B, with up to
@@ -1139,8 +1141,8 @@ Outcome: The full-quality model matches the working reference's served numerical
 Requirement: hf2q MUST implement and qualify the B6-served profile, including the applicable CED encoder/decoder replay path, attention precision, output-head policy and DSpark execution. The full-forward diagnostic remains available for localization; successful reference fast paths are not disabled to create an easier benchmark.
 
 `HF2Q_DEEPSEEK41_EXECUTION=served` selects the Flash-1214 profile for
-qualification. `diagnostic` (the experimental launcher's default) keeps
-full forward. The lossless files are unchanged. At load time the served
+qualification and is automatic for the audited target on the D4 host.
+`diagnostic` keeps full forward. The lossless files are unchanged. At load time the served
 target and DSpark share an affine 8-bit vocabulary head with groups of 64
 and BF16 scales and offsets. F16 attention is route-specific, not a change
 to the storage type of every KV row. Single-slot `HF2Q_DEEPSEEK41_SPECULATION=dspark`
@@ -1966,7 +1968,31 @@ state; never re-run a narrower reduction after rejection. A cancelled
 slot rewinds to its own pre-step anchor without discarding another slot's
 accepted prefix. No output is released until the step settles.
 
-With explicit DSpark enabled, two through four configured slots use the
+[Four-client qualification](https://github.com/robertelee78/hf2q/issues/630#issuecomment-7857154771)
+and [independent review](https://github.com/robertelee78/hf2q/issues/630#issuecomment-7857230451):
+six paired blocks on the 512 GiB M5 Ultra at 4 × 262,144, 2,048 aggregate
+rows, served C9a text, no modifiers. Four short coding tasks finished
+4.795% sooner (95% CI 4.059–5.525%); both fairness tests passed. This
+does not establish B6 timing, a solo speed, or a win on every request.
+
+The audited 1214 target on this host defaults to served execution. Automatic
+DSpark requires the audited companion, retained references and residency,
+2,048 aggregate rows, text only, no GLP, graft or disk persistence. Select
+one slot at 8,192, 81,920 or 262,144, or four at 8,192, 262,144, 524,288
+or 1,048,576. These are configured capacities, not prompt lengths. Preserve
+the optimized plain target outside draft coverage or if an implicit draft
+does not fit. Never fall back on integrity errors or an explicit DSpark
+request. `info` previews selection; the loaded route audit includes its
+source and reason. Joint streaming prose may stay plain until the tool
+body; distinguish proposed, accepted, copied and incremental stream steps.
+
+Inflight admission reserves the prompt plus the requested completion even
+when a one-slot draft uses the serial worker. An explicit overrun returns
+`context_length_exceeded` before SSE admission. Only an omitted chat limit
+uses the smaller of the family default and the remaining slot context.
+Explicit FIFO retains its decode-time cap.
+
+With DSpark enabled, two through four configured slots use the
 joint worker. Each decoder reserves at most its own row share (one pending
 token plus at most five guesses). Confidence and observed matches belong to
 the request; never calibrate a client's policy using a shared step's elapsed

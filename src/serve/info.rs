@@ -108,7 +108,7 @@ pub fn cmd_info(
         }
         if let Some(path) = &args.dspark {
             println!(
-                "DSpark: {} (validated for inspection only; execution disabled)",
+                "DSpark: {} (path assertion for inspection only; does not enable drafting)",
                 path.display()
             );
         }
@@ -293,7 +293,7 @@ fn inspect(
         }
     }
 
-    let v41 = (architecture == "deepseek41").then(|| {
+    let mut v41 = (architecture == "deepseek41").then(|| {
         super::api::engine_deepseek41::preflight(
             &gguf,
             &args.model,
@@ -337,14 +337,20 @@ fn inspect(
                 },
                 capacity.physical_memory_bytes()?,
             )?;
-            if let Some(Ok((prepared, glp))) = &v41 {
-                prepared.plan_companions(&mut plan, glp.is_some())?;
+            if let Some(Ok((prepared, glp))) = &mut v41 {
+                prepared.plan_companions(
+                    &mut plan, glp.is_some(), args.planning.kv_persist_path.is_some(), kv_budget.bytes,
+                )?;
                 if let Some(envelope) = glp {
                     crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
                 }
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
             }
-            let text = plan.report(&capacity, kv_budget.bytes)?;
+            let mut text = plan.report(&capacity, kv_budget.bytes)?;
+            if let Some(Ok((prepared, _))) = &v41 {
+                use std::fmt::Write;
+                writeln!(text, "DeepSeek routes: {}", prepared.route_summary())?;
+            }
             if architecture == "deepseek41" {
                 // `for_info` deliberately has no Metal sample. Reject a known
                 // host deficit now; device headroom is checked before mapping.

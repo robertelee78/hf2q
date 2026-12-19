@@ -165,7 +165,7 @@ pub(super) fn run(
     loaded: &mut Deepseek41LoadedModel,
     decode: &mut Decode,
     params: &SamplingParams,
-    events: Option<&mpsc::Sender<GenerationEvent>>,
+    client: Client<'_>,
     supervisor: &EngineSupervisor,
     mut token: u32,
     cached_tokens: usize,
@@ -181,7 +181,7 @@ pub(super) fn run(
     let mut copy_histogram = [0usize; 6];
     let mut inputs = [0; 6];
     loop {
-        check_client(events)?;
+        client.check()?;
         let remaining = decode.max_tokens - decode.generated.len();
         let available = model.cache().plan().context() - model.cache().position();
         let mut depth = proposal_depth(k, remaining, available, inputs.len())?;
@@ -220,7 +220,7 @@ pub(super) fn run(
         } else {
             depth = 0;
         }
-        check_client(events)?;
+        client.check()?;
         let start_verify = Instant::now();
         let verified = supervised_gpu_call(supervisor, "deepseek41_verify", || {
             cycle(
@@ -230,7 +230,7 @@ pub(super) fn run(
                 predicted,
                 &mut receipt,
                 |row| {
-                    check_client(events)?;
+                    client.check()?;
                     // Stage stream bytes in Output.raw until the target, compressed
                     // pools and all three draft windows agree on the new cursor.
                     decode.draw(params, None, &loaded.tokenizer, &loaded.eos_token_ids, row)
@@ -257,7 +257,7 @@ pub(super) fn run(
         } else if propose {
             copy_histogram[verified.accepted] += 1;
         }
-        decode.output.publish(events)?;
+        decode.output.publish(client.events())?;
         let Some(next) = verified.next else { break };
         token = next;
     }

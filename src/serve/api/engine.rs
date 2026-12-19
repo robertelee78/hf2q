@@ -12244,7 +12244,20 @@ fn is_worker_fatal(supervisor: &EngineSupervisor, error: &anyhow::Error) -> bool
 /// bounded transaction envelope used by the SlotAware implementations. Long
 /// agent prompts must use the canonical inflight-batched launchers, where
 /// prefill is resumable and decode-first scheduling remains observable.
-fn validate_serial_prefill_transaction(loaded: &LoadedModel, prompt_tokens: usize) -> Result<()> {
+fn validate_serial_prefill_transaction(
+    loaded: &LoadedModel,
+    mode: EngineMode,
+    prompt_tokens: usize,
+    max_tokens: usize,
+) -> Result<()> {
+    if let (EngineMode::SlotAware { .. }, LoadedModel::Deepseek41(model)) = (mode, loaded) {
+        return super::engine_deepseek41::check_inflight_context(
+            model.context_limit(),
+            prompt_tokens,
+            max_tokens,
+        )
+        .map_err(EngineRequestError::into_anyhow);
+    }
     validate_serial_prefill_family(loaded_model_family(loaded), prompt_tokens)
 }
 
@@ -22419,9 +22432,15 @@ fn worker_run(
                 params,
                 reply,
             } => {
-                if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, prompt_tokens.len())
-                {
+                if matches!(&loaded, LoadedModel::Deepseek41(_)) && reply.is_closed() {
+                    continue;
+                }
+                if let Err(error) = validate_serial_prefill_transaction(
+                    &loaded,
+                    mode,
+                    prompt_tokens.len(),
+                    params.max_tokens,
+                ) {
                     let _ = reply.send(Err(error));
                     continue;
                 }
@@ -22887,6 +22906,7 @@ fn worker_run(
                         &prompt_tokens,
                         &params,
                         registration.as_ref(),
+                        &reply,
                         &supervisor,
                     ),
                 };
@@ -22938,9 +22958,12 @@ fn worker_run(
                 deepstack,
                 positions_flat,
             } => {
-                if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, prompt_tokens.len())
-                {
+                if let Err(error) = validate_serial_prefill_transaction(
+                    &loaded,
+                    mode,
+                    prompt_tokens.len(),
+                    params.max_tokens,
+                ) {
                     reject_stream_before_sse(events, admission, error);
                     continue;
                 }
@@ -23618,7 +23641,7 @@ fn worker_run(
                 reply,
             } => {
                 if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, prompt_tokens.len())
+                    validate_serial_prefill_transaction(&loaded, mode, prompt_tokens.len(), 0)
                 {
                     let _ = reply.send(Err(error));
                     continue;
@@ -24046,9 +24069,15 @@ fn worker_run(
                 positions_flat,
                 reply,
             } => {
-                if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, prompt_tokens.len())
-                {
+                if matches!(&loaded, LoadedModel::Deepseek41(_)) && reply.is_closed() {
+                    continue;
+                }
+                if let Err(error) = validate_serial_prefill_transaction(
+                    &loaded,
+                    mode,
+                    prompt_tokens.len(),
+                    params.max_tokens,
+                ) {
                     let _ = reply.send(Err(error));
                     continue;
                 }
@@ -24640,6 +24669,7 @@ fn worker_run(
                                 &prompt_tokens,
                                 &params,
                                 registration.as_ref(),
+                                &reply,
                                 &supervisor,
                             )
                         }

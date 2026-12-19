@@ -4,10 +4,10 @@
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
 # Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
-# HF2Q_DEEPSEEK41_SPECULATION=dspark activates the selected generation's
-# drafter. Multiple slots require served execution. DSPARK alone inspects.
-# HF2Q_DEEPSEEK41_EXECUTION=served selects CED, F16 attention, Head8 and
-# adaptive verification (when DSpark is enabled). diagnostic keeps full forward.
+# Native info and serve select served execution and DSpark on qualified
+# Flash-1214 profiles. HF2Q_DEEPSEEK41_SPECULATION=off keeps target acceleration;
+# dspark requires the bound drafter and sufficient capacity. DSPARK alone inspects.
+# HF2Q_DEEPSEEK41_EXECUTION=diagnostic keeps full forward. Joint DSpark needs served.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
 # MMPROJ or --mmproj may assert its path but never enable image serving.
 # GLP or --glp PATH binds a local steering vector. GLP_ALPHA or --glp-alpha
@@ -87,8 +87,8 @@ while (( $# )); do
         *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]] [--kv-graft PATH] [--kv-persist DIR [--kv-persist-budget SIZE]]" ;;
     esac
 done
-case "${HF2Q_DEEPSEEK41_EXECUTION-diagnostic}" in
-    served|diagnostic) ;;
+case "${HF2Q_DEEPSEEK41_EXECUTION+x}:${HF2Q_DEEPSEEK41_EXECUTION-}" in
+    :|x:served|x:diagnostic) ;;
     *) fail 3 'HF2Q_DEEPSEEK41_EXECUTION must be diagnostic or served' ;;
 esac
 [[ $CHECK_ONLY == 0 || $CHECK_ONLY == 1 ]] || fail 3 'CHECK_ONLY must be 0 or 1'

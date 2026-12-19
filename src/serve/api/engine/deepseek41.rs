@@ -64,18 +64,11 @@ impl Worker {
         let chat = EncodeOptions::new(ThinkingMode::Chat);
         let options = params.v41_options.as_ref().unwrap_or(&chat);
         let prepare = || -> Result<_> {
-            let needed = prompt.len().saturating_add(params.max_tokens);
-            if needed > self.context {
-                return Err(EngineRequestError::context_overflow(
-                    self.context,
-                    needed,
-                    format!(
-                        "{FAMILY} prompt + completion exceeds per-slot context {}",
-                        self.context
-                    ),
-                )
-                .into_anyhow());
-            }
+            super::super::engine_deepseek41::check_inflight_context(
+                self.context,
+                prompt.len(),
+                params.max_tokens,
+            )?;
             if prompt.is_empty()
                 || params.max_tokens == 0
                 || prompt.iter().any(|&id| id as usize >= self.vocab)
@@ -454,6 +447,7 @@ pub(super) fn run(
 ) {
     let count = model.session.slot_count();
     let adaptive = model.adaptive_draft();
+    let context = model.context_limit();
     let cohort = match Cohort::new(model.session) {
         Ok(cohort) => cohort,
         Err(error) => {
@@ -474,9 +468,7 @@ pub(super) fn run(
         tokenizer: model.tokenizer,
         device: model.device,
         eos: model.eos_token_ids,
-        context: model
-            .context_length
-            .unwrap_or(model.cfg.max_position_embeddings as usize),
+        context,
         vocab: model.cfg.vocab_size as usize,
     };
     if let Err(fatal) = worker.drive(&mut rx, &stats) {
