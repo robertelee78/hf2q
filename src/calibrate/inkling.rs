@@ -101,6 +101,42 @@ fn lexical(tok: &InklingTokenizer, logits: &[f32]) -> Result<Value> {
     )
 }
 
+fn verify_zero(base: &[Vec<f32>; 2], off: &[Vec<f32>; 2], canary: &mut Value) -> Result<()> {
+    let mut max = 0f32;
+    let mut exact = true;
+    for (a, b) in base.iter().zip(off) {
+        max = max.max(max_abs_diff(a, b));
+        exact &= bytemuck::cast_slice::<f32, u8>(a) == bytemuck::cast_slice::<f32, u8>(b);
+    }
+    canary["zero_max_abs_diff"] = json!(max);
+    canary["zero_bitwise_equal"] = json!(exact);
+    ensure!(exact, "Inkling zero dose changed logits");
+    Ok(())
+}
+
+// Publish evidence even when a canary placement, rebind, or canary fails. In that
+// case the staged GGUF is dropped and a retry must choose fresh paths.
+fn retain(
+    mut ledger: Value,
+    result: Result<f32>,
+    mut sidecar: tempfile::NamedTempFile,
+    report: &Path,
+) -> Result<f32> {
+    ledger["canary"]["passed"] = json!(result.is_ok());
+    if let Err(error) = &result {
+        ledger["canary"]["failure"] = json!(format!("{error:#}"));
+    }
+    serde_json::to_writer_pretty(&mut sidecar, &ledger)?;
+    sidecar.flush()?;
+    sidecar.persist_noclobber(report)?;
+    result.with_context(|| {
+        format!(
+            "failed the canary; {} retained, artifact withheld",
+            report.display()
+        )
+    })
+}
+
 pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
     crate::serve::api::inkling::check_gate()?;
     let coordinates = Coordinates::inkling_visits();
@@ -129,7 +165,10 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
     );
     let report = sidecar_path(&cfg.out);
     ensure!(
-        !cfg.out.try_exists()? && !report.try_exists()?,
+        !cfg.out.is_symlink()
+            && !report.is_symlink()
+            && !cfg.out.try_exists()?
+            && !report.try_exists()?,
         "Inkling export requires fresh artifact and report paths"
     );
     let parent = cfg
@@ -140,7 +179,7 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
     let staged = tempfile::Builder::new()
         .suffix(".gguf")
         .tempfile_in(parent)?;
-    let mut sidecar = tempfile::NamedTempFile::new_in(parent)?;
+    let sidecar = tempfile::NamedTempFile::new_in(parent)?;
     let tok = InklingTokenizer::load(source)?;
     let probe_ids = encode(&tok, CANARY)?;
     let device = MlxDevice::new()?;
@@ -190,60 +229,84 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
         Some(&coordinates),
     )?;
     let file_hash = hex::encode(Sha256::digest(std::fs::read(&path)?));
-    let base_key = control.lane.prefix_key();
-    let (base, base_us) = probe(&mut control.lane, &probe_ids)?;
-    let mut zero = control.bind(load_inkling_glp(&path, Some(0.))?)?;
-    let zero_key = zero.lane.prefix_key();
-    let (off, zero_us) = probe(&mut zero.lane, &probe_ids)?;
-    ensure!(
-        base.iter()
-            .zip(&off)
-            .all(|(a, b)| bytemuck::cast_slice::<f32, u8>(a) == bytemuck::cast_slice::<f32, u8>(b)),
-        "Inkling zero dose changed logits"
-    );
-    drop(off);
-    let bound = load_inkling_glp(&path, None)?;
-    ensure!(
-        bound.direction(logical as u32, 0) == Some(direction.as_slice())
-            && bound.alpha() == cfg.alpha
-            && bound.vector().hook_point == site,
-        "Inkling export failed to rebind"
-    );
-    let mut live = zero.bind(bound)?;
-    let live_key = live.lane.prefix_key();
-    ensure!(
-        base_key != live_key && base_key != zero_key && zero_key != live_key,
-        "Inkling calibration cache collision"
-    );
-    let (steered, live_us) = probe(&mut live.lane, &probe_ids)?;
-    let shift = max_abs_diff(&base[0], &steered[0]);
-    let lexical_pair = |i: usize| -> Result<Value> {
-        Ok(json!({"base":lexical(&tok,&base[i])?, "live":lexical(&tok,&steered[i])?}))
-    };
-    let passed = shift.is_finite() && shift > 1e-3;
-    let ledger = json!({
+    let mut ledger = json!({
         "schema":"hf2q.inkling.calibrate.v1", "family":coordinates.architecture,
-        "checkpoint":{"repository":checkpoint.repository,"revision":checkpoint.revision,"text_identity":live.lane.identity()},
+        "checkpoint":{"repository":checkpoint.repository,"revision":checkpoint.revision,"text_identity":control.lane.identity()},
         "arithmetic":Target::ARITHMETIC,"speculation":"off","qualified":false,
         "logical":logical,"physical":visit.physical,"pass":visit.pass,"derived_at":site.as_str(),"hook_point":site.as_str(),
         "mode":"add","alpha":cfg.alpha,"envelope":coordinates,"content_sha256":content,"artifact_sha256":file_hash,
         "contrast":CONTRAST,"pairs":cfg.pairs,"corpus_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&corpus)?)),
         "corpus":corpus,"row_sha256":rows,"contrast_norm":norm,"capture_ms":capture_ms,
-        "canary":{"passed":passed,"prompt":CANARY,"ids":probe_ids,"zero_max_abs_diff":0.,"live_max_abs_diff":shift,
-            "first_ordinary":lexical_pair(0)?,
-            "empty_thought":{"after_assistant":EMPTY_THOUGHT, "first_ordinary":lexical_pair(1)?,
-                "live_max_abs_diff":max_abs_diff(&base[1], &steered[1])},
-            "origins":([base_key,zero_key,live_key].map(hex::encode)),"prefill_us":{"base":base_us,"zero":zero_us,"live":live_us}},
-        "admission":live.lane.admission(),
+        "canary":{"prompt":CANARY,"ids":probe_ids},
+        "admission":control.lane.admission(),
     });
-    serde_json::to_writer_pretty(&mut sidecar, &ledger)?;
-    sidecar.flush()?;
-    sidecar.persist_noclobber(&report)?;
-    ensure!(
-        passed,
-        "Inkling live shift {shift} failed the canary; report retained, artifact withheld"
-    );
+    let canary = &mut ledger["canary"];
+    let result = (|| -> Result<f32> {
+        let base_key = control.lane.prefix_key();
+        let (base, base_us) = probe(&mut control.lane, &probe_ids)?;
+        let mut zero = control.bind(load_inkling_glp(&path, Some(0.))?)?;
+        let zero_key = zero.lane.prefix_key();
+        let (off, zero_us) = probe(&mut zero.lane, &probe_ids)?;
+        verify_zero(&base, &off, canary)?;
+        drop(off);
+        let bound = load_inkling_glp(&path, None)?;
+        ensure!(
+            bound.direction(logical as u32, 0) == Some(direction.as_slice())
+                && bound.alpha() == cfg.alpha
+                && bound.vector().hook_point == site,
+            "Inkling export failed to rebind"
+        );
+        let mut live = zero.bind(bound)?;
+        let live_key = live.lane.prefix_key();
+        canary["origins"] = json!(([base_key, zero_key, live_key].map(hex::encode)));
+        ensure!(
+            base_key != live_key && base_key != zero_key && zero_key != live_key,
+            "Inkling calibration cache collision"
+        );
+        let (steered, live_us) = probe(&mut live.lane, &probe_ids)?;
+        let shift = max_abs_diff(&base[0], &steered[0]);
+        let framed = max_abs_diff(&base[1], &steered[1]);
+        let lexical_pair = |i: usize| -> Result<Value> {
+            Ok(json!({"base":lexical(&tok,&base[i])?, "live":lexical(&tok,&steered[i])?}))
+        };
+        canary["prefill_us"] = json!({"base":base_us,"zero":zero_us,"live":live_us});
+        canary["first_ordinary"] = lexical_pair(0)?;
+        canary["live_max_abs_diff"] = json!(shift);
+        canary["empty_thought"] = json!({"after_assistant":EMPTY_THOUGHT, "first_ordinary":lexical_pair(1)?, "live_max_abs_diff":framed});
+        ensure!(
+            shift.is_finite() && shift > 1e-3 && framed.is_finite() && framed > 1e-3,
+            "Inkling live shifts: direct {shift}, empty thought {framed}"
+        );
+        Ok(shift)
+    })();
+    let shift = retain(ledger, result, sidecar, &report)?;
     staged.persist_noclobber(&cfg.out)?;
     eprintln!("[calibrate] visit {logical} (physical {}, pass {}), {}: zero identical, live max delta {shift}; wrote {} and {} (not behaviorally qualified)", visit.physical, visit.pass, site.as_str(), cfg.out.display(), report.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_framed_zero_canary_leaves_a_nonpassing_report() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("failure.report.json");
+        let mut ledger = json!({"canary":{}});
+        let result = verify_zero(
+            &[vec![1.], vec![0.]],
+            &[vec![1.], vec![-0.]],
+            &mut ledger["canary"],
+        );
+        let temp = tempfile::NamedTempFile::new_in(dir.path())?;
+        assert!(retain(ledger, result.map(|_| 1.), temp, &path).is_err());
+        let report: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let canary = &report["canary"];
+        assert_eq!(canary["passed"], false);
+        assert_eq!(canary["zero_bitwise_equal"], false);
+        assert_eq!(canary["zero_max_abs_diff"], 0.);
+        assert!(canary["failure"].as_str().unwrap().contains("zero dose"));
+        Ok(())
+    }
 }

@@ -494,7 +494,8 @@ def calibrated(control, expected, target):
     ledger = load(report.read_bytes())
     check(ledger['schema'] == 'hf2q.inkling.calibrate.v1' and ledger['qualified'] is False and
           ledger['speculation'] == 'off' and ledger['canary']['passed'] is True and
-          ledger['canary']['zero_max_abs_diff'] == 0 and ledger['canary']['live_max_abs_diff'] > .001 and
+          ledger['canary']['zero_bitwise_equal'] is True and ledger['canary']['zero_max_abs_diff'] == 0 and
+          ledger['canary']['live_max_abs_diff'] > .001 and ledger['canary']['empty_thought']['live_max_abs_diff'] > .001 and
           len(set(ledger['canary']['origins'])) == 3 and ledger['checkpoint'] == dict(repository=target['repo'],
               revision=target['revision'], text_identity=expected['artifact']), 'wrong calibration provenance')
     data = path.read_bytes()
