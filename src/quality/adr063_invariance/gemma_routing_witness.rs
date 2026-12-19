@@ -184,7 +184,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// projections, expert and activation kernels, tests and version pair changed.
 /// Re-reviewed 0.29.34 -> 0.29.36 (`44a5972` -> `2225723`): DeepSeek index
 /// selection and Inkling kernels leave Gemma routing and selection unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.36";
+/// Re-reviewed 0.29.36 -> 0.29.38 (`2225723` -> `7c7492e`): DeepSeek radix
+/// selection and Inkling attention and expert checks leave Gemma routing unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.38";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

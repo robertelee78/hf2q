@@ -212,7 +212,7 @@ impl Tile {
             let message = (pair && v.pass > 1)
                 .then(|| self.gates.ffn_message())
                 .transpose()?;
-            let (paths, cmd) = self.gates.encode(
+            let (paths, cmd, mixes) = self.gates.encode(
                 &t.ops,
                 ctl,
                 w,
@@ -248,6 +248,7 @@ impl Tile {
                             &self.blocks,
                             message.as_ref(),
                             paths,
+                            mixes,
                             cmd,
                             &mut self.write,
                             follow,
@@ -273,7 +274,9 @@ impl Tile {
                 })
                 .with_context(|| format!("prompt visit {logical} {v:?}"))?
             };
-            self.gates.check(v, self.ffn)?;
+            if !joined {
+                mixes.check(false)?;
+            }
             if !self.ffn && v.physical % 6 == 0 {
                 self.blocks
                     .push(self.write.save.take().context("missing prompt boundary")?);
