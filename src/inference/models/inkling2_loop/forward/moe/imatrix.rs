@@ -47,6 +47,38 @@ fn capture_down(
     Ok(())
 }
 
+impl Target<'_> {
+    pub(in super::super) fn collect_imatrix(&mut self) -> Result<profile::Calibration> {
+        let mut trace = Trace {
+            imatrix: Some((0, profile::Calibration::new(self.identity()))),
+            ..Trace::default()
+        };
+        let visits = VisitPlan::reference().0;
+        for (pos, &token) in profile::CORPUS.iter().enumerate() {
+            self.begin_row(token, false)?;
+            for (logical, visit) in visits.iter().enumerate() {
+                // One stage forces the ordinary serial host Q/K/V producer and
+                // stops before the next visit can overwrite either set of inputs.
+                trace.imatrix.as_mut().unwrap().0 = logical;
+                let attention = self.run(&mut trace, 1, None, Target::head)?;
+                ensure!(attention.result.is_pending(), "early calibration commit");
+                let ffn = self.run(&mut trace, 1, None, Target::head)?;
+                ensure!(
+                    ffn.result.is_ready() == (logical + 1 == visits.len()),
+                    "wrong visit boundary"
+                );
+                capture_down(
+                    self,
+                    visit.physical as usize,
+                    pos == 0,
+                    &mut trace.imatrix.as_mut().unwrap().1,
+                )?;
+            }
+        }
+        Ok(trace.imatrix.unwrap().1)
+    }
+}
+
 #[test]
 #[ignore = "exclusive Metal, verified C2 and new calibration destination"]
 fn c3_freeze_imatrix() -> Result<()> {
@@ -57,34 +89,8 @@ fn c3_freeze_imatrix() -> Result<()> {
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
     let mut target = Target::load(&worker, &source, profile::CORPUS.len())?;
-    let mut trace = Trace {
-        imatrix: Some((0, profile::Calibration::new(target.identity()))),
-        ..Trace::default()
-    };
-    let visits = VisitPlan::reference().0;
-    for (pos, &token) in profile::CORPUS.iter().enumerate() {
-        target.begin_row(token, false)?;
-        for (logical, visit) in visits.iter().enumerate() {
-            // One stage forces the ordinary serial host Q/K/V producer and
-            // stops before the next visit can overwrite either set of inputs.
-            trace.imatrix.as_mut().unwrap().0 = logical;
-            let attention = target.run(&mut trace, 1, None, Target::head)?;
-            ensure!(attention.result.is_pending(), "early calibration commit");
-            let ffn = target.run(&mut trace, 1, None, Target::head)?;
-            ensure!(
-                ffn.result.is_ready() == (logical + 1 == visits.len()),
-                "wrong visit boundary"
-            );
-            capture_down(
-                &mut target,
-                visit.physical as usize,
-                pos == 0,
-                &mut trace.imatrix.as_mut().unwrap().1,
-            )?;
-        }
-    }
+    let matrix = target.collect_imatrix()?;
     let observed = target.observe()?;
-    let (_, matrix) = trace.imatrix.unwrap();
     let digest = matrix.freeze(&output)?;
     eprintln!(
         "{}",

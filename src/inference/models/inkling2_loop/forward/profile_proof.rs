@@ -217,12 +217,106 @@ fn peak_rss() -> Result<u64> {
         .context("RSS overflow")
 }
 
-fn report(d: &MlxDevice, c2: &str, name: &str, imatrix: &str, start: Instant) -> Value {
+fn report(d: &MlxDevice, c2: &str, name: &str, imatrix: &str, load_ns: u128) -> Value {
     json!({"schema":"hf2q.inkling2.c3.probe.v1", "c2":c2, "control":Target::ARITHMETIC,
         "imatrix_sha256":imatrix, "profile":name, "gates_sha256":profile::digest(GATES),
-        "probe":PROBE, "vocabulary":VOCAB, "load_and_verify_ns":start.elapsed().as_nanos(),
+        "probe":PROBE, "vocabulary":VOCAB, "load_and_verify_ns":load_ns,
         "device":d.metal_device().name(), "registry":d.registry_id(),
         "source_numeric":false, "qualified":false})
+}
+
+#[test]
+#[ignore = "exclusive Metal; verified C2, fresh HF2Q_INKLING_C3_DIR, before selecting any profile"]
+fn c3_freeze_control() -> Result<()> {
+    let _guard = crate::inference::hf2q_gpu_test_lock();
+    let dir = path("HF2Q_INKLING_C3_DIR")?;
+    let source = path("HF2Q_INKLING_C2")?;
+    std::fs::create_dir(&dir)?;
+    let d = MlxDevice::new()?;
+    let start = Instant::now();
+    let worker = Worker::new(&d);
+    let mut target = Target::load(&worker, &source, profile::CORPUS.len())?;
+    let loaded = start.elapsed().as_nanos();
+    let sha = target
+        .collect_imatrix()?
+        .freeze(&dir.join("imatrix.json"))?;
+    let mut receipt = report(
+        &d,
+        target.identity(),
+        "inkling2-source-preserved",
+        &sha,
+        loaded,
+    );
+    receipt["admission"] = json!(target.admission().context("missing control reservation")?);
+    // Reuse the authenticated weights, never the calibration history.
+    target.reset()?;
+    let logits = measure(&mut target, &mut receipt, &dir)?;
+    receipt["observed"] = json!(target.observe()?);
+    receipt["sensitivity"] = Value::Array(sensitivity(&logits)?);
+    let bytes = serde_json::to_vec(&receipt)?;
+    write(&dir.join("control.json"), &bytes)?;
+    eprintln!(
+        "imatrix_sha256={sha} control_sha256={}",
+        profile::digest(&bytes)
+    );
+    Ok(())
+}
+
+// Full vocabulary at each position. Ties keep the first token, as in greedy decode.
+fn sensitivity(logits: &[f32]) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for x in logits.chunks_exact(VOCAB) {
+        let rms = (x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / VOCAB as f64).sqrt();
+        let mut order = [f32::NEG_INFINITY; 2];
+        let mut saturation = [0usize; 4];
+        let mut margins = [0usize; 5];
+        for &v in x {
+            if v > order[0] {
+                order = [v, order[0]];
+            } else if v > order[1] {
+                order[1] = v;
+            }
+            saturation[[25., 29., 30.].partition_point(|&edge| edge <= v.abs())] += 1;
+        }
+        for &v in x {
+            margins[[0.01, 0.1, 1., 10.].partition_point(|&edge| edge <= order[0] - v)] += 1;
+        }
+        let mut perturbations = Vec::new();
+        for scale in [0., 0.005, 0.02, 0.05] {
+            let mut error = Error::default();
+            let mut peak = f64::NEG_INFINITY;
+            let mut top1 = 0;
+            let mut z = 0.;
+            let mut other = 0.;
+            let mut gap = 0.;
+            for (i, &v) in x.iter().enumerate() {
+                let a = f64::from(v);
+                let b = if scale == 0. {
+                    f64::from(bf(v))
+                } else if i % 2 == 0 {
+                    a - scale * rms
+                } else {
+                    a + scale * rms
+                };
+                error.add(a, b);
+                if b > peak {
+                    top1 = i;
+                    peak = b;
+                }
+                let weight = a.exp();
+                z += weight;
+                other += b.exp();
+                gap += weight * (a - b);
+            }
+            perturbations.push(json!({"bf16":scale == 0., "scale":scale, "top1":top1,
+                "kl":(gap / z + (other / z).ln()).max(0.), "error":error.report()?}));
+        }
+        rows.push(
+            json!({"abs_ge_25_29_30_bins":saturation, "gap_ge_001_01_1_10_bins":margins,
+            "margin":order[0]-order[1], "perturbations":perturbations}),
+        );
+    }
+    Ok(rows)
 }
 
 #[test]
@@ -265,7 +359,13 @@ fn c3_candidate() -> Result<()> {
         &sha,
         &imatrix,
     )?;
-    let mut receipt = report(&d, &set.identity, name, &imatrix, start);
+    let mut receipt = report(
+        &d,
+        &set.identity,
+        name,
+        &imatrix,
+        start.elapsed().as_nanos(),
+    );
     receipt["admission"] = json!(target
         .0
         .admission()
