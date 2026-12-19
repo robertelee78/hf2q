@@ -15,25 +15,6 @@ use crate::serve::api::{
 
 const FAMILY: &str = "DeepSeek-V4.1";
 
-/// Inflight reserves the full request, even when a single drafting slot
-/// uses the serial worker. Reject before admitting a stream.
-pub(super) fn check_inflight_context(
-    context: usize,
-    prompt: usize,
-    completion: usize,
-) -> Result<()> {
-    let needed = prompt.saturating_add(completion);
-    if needed > context {
-        return Err(EngineRequestError::context_overflow(
-            context,
-            needed,
-            format!("{FAMILY} prompt + completion exceeds per-slot context {context}"),
-        )
-        .into_anyhow());
-    }
-    Ok(())
-}
-
 struct Slot {
     handle: SlotHandle,
     reply: SlotReply,
@@ -83,7 +64,11 @@ impl Worker {
         let chat = EncodeOptions::new(ThinkingMode::Chat);
         let options = params.v41_options.as_ref().unwrap_or(&chat);
         let prepare = || -> Result<_> {
-            check_inflight_context(self.context, prompt.len(), params.max_tokens)?;
+            super::super::engine_deepseek41::check_inflight_context(
+                self.context,
+                prompt.len(),
+                params.max_tokens,
+            )?;
             if prompt.is_empty()
                 || params.max_tokens == 0
                 || prompt.iter().any(|&id| id as usize >= self.vocab)

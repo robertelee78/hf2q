@@ -12251,7 +12251,12 @@ fn validate_serial_prefill_transaction(
     max_tokens: usize,
 ) -> Result<()> {
     if let (EngineMode::SlotAware { .. }, LoadedModel::Deepseek41(model)) = (mode, loaded) {
-        return deepseek41::check_inflight_context(model.context_limit(), prompt_tokens, max_tokens);
+        return super::engine_deepseek41::check_inflight_context(
+            model.context_limit(),
+            prompt_tokens,
+            max_tokens,
+        )
+        .map_err(EngineRequestError::into_anyhow);
     }
     validate_serial_prefill_family(loaded_model_family(loaded), prompt_tokens)
 }
@@ -22427,9 +22432,15 @@ fn worker_run(
                 params,
                 reply,
             } => {
-                if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, mode, prompt_tokens.len(), params.max_tokens)
-                {
+                if matches!(&loaded, LoadedModel::Deepseek41(_)) && reply.is_closed() {
+                    continue;
+                }
+                if let Err(error) = validate_serial_prefill_transaction(
+                    &loaded,
+                    mode,
+                    prompt_tokens.len(),
+                    params.max_tokens,
+                ) {
                     let _ = reply.send(Err(error));
                     continue;
                 }
@@ -22895,6 +22906,7 @@ fn worker_run(
                         &prompt_tokens,
                         &params,
                         registration.as_ref(),
+                        &reply,
                         &supervisor,
                     ),
                 };
@@ -22946,9 +22958,12 @@ fn worker_run(
                 deepstack,
                 positions_flat,
             } => {
-                if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, mode, prompt_tokens.len(), params.max_tokens)
-                {
+                if let Err(error) = validate_serial_prefill_transaction(
+                    &loaded,
+                    mode,
+                    prompt_tokens.len(),
+                    params.max_tokens,
+                ) {
                     reject_stream_before_sse(events, admission, error);
                     continue;
                 }
@@ -24054,9 +24069,15 @@ fn worker_run(
                 positions_flat,
                 reply,
             } => {
-                if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, mode, prompt_tokens.len(), params.max_tokens)
-                {
+                if matches!(&loaded, LoadedModel::Deepseek41(_)) && reply.is_closed() {
+                    continue;
+                }
+                if let Err(error) = validate_serial_prefill_transaction(
+                    &loaded,
+                    mode,
+                    prompt_tokens.len(),
+                    params.max_tokens,
+                ) {
                     let _ = reply.send(Err(error));
                     continue;
                 }
@@ -24648,6 +24669,7 @@ fn worker_run(
                                 &prompt_tokens,
                                 &params,
                                 registration.as_ref(),
+                                &reply,
                                 &supervisor,
                             )
                         }
@@ -48099,22 +48121,6 @@ mod qwen35_bounded_prefill_watchdog_tests {
             ),
             SerialStreamDisposition::WorkerFatal(_)
         ));
-    }
-
-    #[test]
-    fn deepseek41_inflight_rejects_overflow_before_stream_admission() {
-        super::deepseek41::check_inflight_context(8192, 656, 7536).unwrap();
-        for (budget, expected) in [(7537, 8193), (8192, 8848), (usize::MAX, usize::MAX)] {
-            let error = super::deepseek41::check_inflight_context(8192, 656, budget).unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<super::EngineRequestError>(),
-                Some(super::EngineRequestError::ContextOverflow {
-                    context_limit: 8192,
-                    needed,
-                    ..
-                }) if *needed == expected
-            ));
-        }
     }
 
     #[test]

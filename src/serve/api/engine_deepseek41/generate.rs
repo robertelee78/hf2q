@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxBuffer;
 use tokenizers::Tokenizer;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::Deepseek41LoadedModel;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
@@ -40,6 +40,33 @@ fn check_client(events: Option<&mpsc::Sender<GenerationEvent>>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Client<'a> {
+    Warmup,
+    Unary(&'a oneshot::Sender<Result<GenerationResult>>),
+    Stream(&'a mpsc::Sender<GenerationEvent>),
+}
+
+impl<'a> Client<'a> {
+    fn events(self) -> Option<&'a mpsc::Sender<GenerationEvent>> {
+        match self {
+            Self::Stream(events) => Some(events),
+            _ => None,
+        }
+    }
+
+    fn check(self) -> Result<()> {
+        match self {
+            Self::Warmup => Ok(()),
+            Self::Unary(reply) => {
+                ensure!(!reply.is_closed(), "DeepSeek-V4.1 unary client disconnected");
+                Ok(())
+            }
+            Self::Stream(events) => check_client(Some(events)),
+        }
+    }
+}
+
 impl Deepseek41LoadedModel {
     pub(in crate::serve::api) fn context_limit(&self) -> usize {
         self.context_length
@@ -52,7 +79,7 @@ impl Deepseek41LoadedModel {
         options: &EncodeOptions,
         images: Option<&super::vision::PromptImages>,
         trace: Option<&super::super::omp_trace::Witness>,
-        events: Option<&mpsc::Sender<GenerationEvent>>,
+        client: Client<'_>,
         supervisor: &EngineSupervisor,
     ) -> Result<Prefill> {
         // Bound each GPU transaction, not the sum of all prompt chunks. E5
@@ -60,7 +87,7 @@ impl Deepseek41LoadedModel {
         let mut first = true;
         let mut spans = Vec::new();
         let fingerprint = images.map(|images| images.fingerprint);
-        check_client(events)?;
+        client.check()?;
         let mut restore = if self.session.persistent() && images.is_none() {
             Some(supervisor.arm("deepseek41_prompt_restore", super::PROMPT_IO_TIMEOUT)?)
         } else {
@@ -75,7 +102,7 @@ impl Deepseek41LoadedModel {
                 if let Some(lease) = restore.take() {
                     lease.finish()?;
                 }
-                check_client(events)?;
+                client.check()?;
                 if first {
                     if let Some(trace) = trace {
                         trace.restored(model.cache().committed_tokens(), "pending");
@@ -84,14 +111,14 @@ impl Deepseek41LoadedModel {
                         spans = supervised_gpu_call(supervisor, "deepseek41_vision", || {
                             images.encode(self.vision.as_mut(), model.cache().position())
                         })?;
-                        check_client(events)?;
+                        client.check()?;
                     }
                     first = false;
                 }
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
                     model.prompt_chunk(chunk, &spans, remaining, self.draft.as_ref(), scratch)
                 })?;
-                check_client(events)?;
+                client.check()?;
                 if let Some(trace) = trace {
                     trace.prefill(model.cache().position(), prompt.len());
                 }
@@ -117,7 +144,7 @@ impl Deepseek41LoadedModel {
             &EncodeOptions::new(ThinkingMode::Chat),
             None,
             None,
-            None,
+            Client::Warmup,
             supervisor,
         )
         .context("warm DeepSeek-V4.1 matrix prefill and output head")?;
@@ -322,9 +349,11 @@ fn generate(
     prompt_tokens: &[u32],
     params: &SamplingParams,
     registration: Option<&ModelRegistration>,
-    events: Option<&mpsc::Sender<GenerationEvent>>,
+    client: Client<'_>,
     supervisor: &EngineSupervisor,
 ) -> Result<GenerationResult> {
+    client.check()?;
+    let events = client.events();
     let mut decode = Decode::new(
         params,
         registration,
@@ -344,7 +373,7 @@ fn generate(
         options,
         params.v41_images.as_deref(),
         params.omp_trace.as_deref(),
-        events,
+        client,
         supervisor,
     )?;
     tracing::info!(
@@ -370,17 +399,19 @@ fn generate(
                 loaded,
                 &mut decode,
                 params,
-                events,
+                client,
                 supervisor,
                 token,
                 cached_tokens,
             )?;
             break;
         }
+        client.check()?;
         logits = supervised_gpu_call(supervisor, "deepseek41_decode", || {
             loaded.session.commit_token(token, &mut scratch)
         })?;
     }
+    client.check()?;
     if let Some(trace) = &params.omp_trace {
         trace.complete(prompt_tokens, loaded.session.decode_model()?.cache().committed_tokens(), cached_tokens)?;
     }
@@ -396,9 +427,10 @@ pub(in crate::serve::api) fn generate_once(
     prompt_tokens: &[u32],
     params: &SamplingParams,
     registration: Option<&ModelRegistration>,
+    reply: &oneshot::Sender<Result<GenerationResult>>,
     supervisor: &EngineSupervisor,
 ) -> Result<GenerationResult> {
-    generate(loaded, prompt_tokens, params, registration, None, supervisor)
+    generate(loaded, prompt_tokens, params, registration, Client::Unary(reply), supervisor)
 }
 
 pub(in crate::serve::api) fn generate_stream(
@@ -410,7 +442,7 @@ pub(in crate::serve::api) fn generate_stream(
     cancellation_counter: Option<&AtomicU64>,
     supervisor: &EngineSupervisor,
 ) -> SerialStreamResult {
-    match generate(loaded, prompt_tokens, params, registration, Some(events), supervisor) {
+    match generate(loaded, prompt_tokens, params, registration, Client::Stream(events), supervisor) {
         Ok(_) => Ok(SerialStreamEnd::TerminalSent),
         Err(error) if events.is_closed() && supervisor.is_healthy() && !is_fatal_command_buffer_error(&error) => {
             // Completed appends are exact. E5 checks the entire live prefix

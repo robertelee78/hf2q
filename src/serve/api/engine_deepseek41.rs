@@ -22,6 +22,7 @@ use mlx_native::{gguf::GgufFile, MlxDevice};
 use tokenizers::Tokenizer;
 
 use super::engine::{EngineMode, LoadOptions};
+use super::engine_error::EngineRequestError;
 use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::provenance;
 use crate::inference::gguf_storage;
@@ -38,6 +39,39 @@ use crate::serve::{
     },
     load_resource_admission::{self, AllocationProfile, ServingAdmission},
 };
+
+/// Check the reservation before HTTP stream gates and again at worker
+/// admission. A one-slot draft still uses the configured inflight policy.
+pub(super) fn check_inflight_context(
+    context: usize,
+    prompt: usize,
+    completion: usize,
+) -> Result<(), EngineRequestError> {
+    let needed = prompt.saturating_add(completion);
+    if needed > context {
+        return Err(EngineRequestError::context_overflow(
+            context,
+            needed,
+            format!("DeepSeek-V4.1 prompt + completion exceeds per-slot context {context}"),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn inflight_completion_must_fit_before_admission() {
+    check_inflight_context(8192, 656, 7536).unwrap();
+    for (budget, expected) in [(7537, 8193), (8192, 8848), (usize::MAX, usize::MAX)] {
+        assert!(matches!(
+            check_inflight_context(8192, 656, budget),
+            Err(EngineRequestError::ContextOverflow {
+                context_limit: 8192,
+                needed,
+                ..
+            }) if needed == expected
+        ));
+    }
+}
 
 // Prompt images can span several GiB. Bound each synchronous disk operation
 // separately from the per-chunk Metal leases. A failed cache write is a miss

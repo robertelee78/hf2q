@@ -2307,13 +2307,13 @@ where
     let (mut max_tokens, temperature, top_p) = reasoning_controls.sampling(req, v41, enable_thinking);
     // Family defaults are ceilings, not client reservations. V4.1 prompt
     // tokens already include expanded image spans at this point.
-    if v41
-        && matches!(engine.mode(), engine::EngineMode::SlotAware { .. })
-        && req.max_completion_tokens.is_none()
-        && req.max_tokens.is_none()
-    {
+    if v41 && matches!(engine.mode(), engine::EngineMode::SlotAware { .. }) {
         if let Some(context) = engine.context_length() {
-            max_tokens = max_tokens.min(context.saturating_sub(prompt_tokens.len()));
+            if req.max_completion_tokens.is_none() && req.max_tokens.is_none() {
+                max_tokens = max_tokens.min(context.saturating_sub(prompt_tokens.len()));
+            }
+            super::engine_deepseek41::check_inflight_context(context, prompt_tokens.len(), max_tokens)
+                .map_err(|error| engine_request_error_response(&error).into_response())?;
         }
     }
     let constrained_tool_choice = matches!(
