@@ -1990,8 +1990,10 @@ or 1,048,576. These are configured capacities, not prompt lengths. Preserve
 the optimized plain target outside draft coverage or if an implicit draft
 does not fit. Never fall back on integrity errors or an explicit DSpark
 request. `info` previews selection; the loaded route audit includes its
-source and reason. Joint streaming prose may stay plain until the tool
-body; distinguish proposed, accepted, copied and incremental stream steps.
+source and reason. On the adaptive Ultra text route, joint streams with
+an enforced tool grammar stay incremental outside tool bodies. Other
+streams can speculate from the first decode step. Publish only settled
+tokens; distinguish proposed, accepted, copied and incremental stream steps.
 
 Inflight admission reserves the prompt plus the requested completion even
 when a one-slot draft uses the serial worker. An explicit overrun returns

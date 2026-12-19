@@ -55,10 +55,9 @@ impl JointSpec {
         if depth == 0 {
             return Ok(block);
         }
-        // This worker buffers each verified block until settlement. On the
-        // served Ultra text path prefer a single visible delta to a burst.
-        // Copy guesses also widen verification; defer both until this
-        // request's own splitter has entered a tool body. Unary is unchanged.
+        // Keep visible deltas incremental on tool-grammar streams until
+        // their own splitter enters a tool body. Other streams can verify
+        // blocks immediately; publication still waits for settlement.
         if lookup && decode.output.incremental() {
             self.incremental += 1;
             return Ok(block);
