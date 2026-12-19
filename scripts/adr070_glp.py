@@ -483,8 +483,8 @@ def exercise(control, expected):
     deferred(control, expected)
 
 
-def calibrated(control, expected, target):
-    """Audit a real I2 export independently, then use it as the server sees it."""
+def audit_export(control, expected, target):
+    """Bind and independently audit one real I2 export before server launch."""
     from adr070_bundle.formats import gguf as inspect, load
     from math import fsum, isclose
 
@@ -524,6 +524,14 @@ def calibrated(control, expected, target):
     control.files['candidate'] = info
     control.record('calibrated', report=str(report), report_sha256=digest(report), binding=info, tensor=name,
                    content_sha256=sha(payload), logical=logical, **coords['visits'][logical])
+    return ledger
+
+
+def calibrated(control, expected, target):
+    ledger = audit_export(control, expected, target)
+    coords = ledger['envelope']
+    data = control.args.calibrated.read_bytes()
+    check(sha(data) == ledger['artifact_sha256'], 'changed calibration file')
     # Alter declarations on the real export without changing its raw direction.
     for key, original, error in [('ancestor', target['revision'], 'GLP base checkpoint mismatch'),
                                  ('source', coords['source_sha256'], 'GLP checkpoint or source/oracle lock mismatch')]:
