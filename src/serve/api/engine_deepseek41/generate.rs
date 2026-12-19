@@ -41,7 +41,7 @@ fn check_client(events: Option<&mpsc::Sender<GenerationEvent>>) -> Result<()> {
 }
 
 impl Deepseek41LoadedModel {
-    fn context_limit(&self) -> usize {
+    pub(in crate::serve::api) fn context_limit(&self) -> usize {
         self.context_length
             .unwrap_or(self.cfg.max_position_embeddings as usize)
     }

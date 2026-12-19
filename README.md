@@ -566,6 +566,8 @@ slots at 8,192 (launcher default), 262,144, 524,288 or 1,048,576 tokens
 per slot, or a single slot at 8,192, 81,920 or 262,144. The two largest
 sizes also require the matching projector file, even for text. Vision,
 GLP, grafts and disk persistence do not automatically enable drafting.
+For inflight chat, an omitted completion limit fits the remaining context.
+An explicit limit must fit alongside the prompt, even with one drafting slot.
 `hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
 loaded routes and reason under `measurement_snapshot.active_controls.default_routes`.
 Device or memory limits can prevent activation. A four-slot server can

@@ -2304,7 +2304,18 @@ where
         }
         None => false,
     };
-    let (max_tokens, temperature, top_p) = reasoning_controls.sampling(req, v41, enable_thinking);
+    let (mut max_tokens, temperature, top_p) = reasoning_controls.sampling(req, v41, enable_thinking);
+    // Family defaults are ceilings, not client reservations. V4.1 prompt
+    // tokens already include expanded image spans at this point.
+    if v41
+        && matches!(engine.mode(), engine::EngineMode::SlotAware { .. })
+        && req.max_completion_tokens.is_none()
+        && req.max_tokens.is_none()
+    {
+        if let Some(context) = engine.context_length() {
+            max_tokens = max_tokens.min(context.saturating_sub(prompt_tokens.len()));
+        }
+    }
     let constrained_tool_choice = matches!(
         &tool_choice,
         super::schema::ToolChoiceValue::Required | super::schema::ToolChoiceValue::Function(_)

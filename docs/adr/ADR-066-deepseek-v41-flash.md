@@ -1141,8 +1141,8 @@ Outcome: The full-quality model matches the working reference's served numerical
 Requirement: hf2q MUST implement and qualify the B6-served profile, including the applicable CED encoder/decoder replay path, attention precision, output-head policy and DSpark execution. The full-forward diagnostic remains available for localization; successful reference fast paths are not disabled to create an easier benchmark.
 
 `HF2Q_DEEPSEEK41_EXECUTION=served` selects the Flash-1214 profile for
-qualification. `diagnostic` (the experimental launcher's default) keeps
-full forward. The lossless files are unchanged. At load time the served
+qualification and is automatic for the audited target on the D4 host.
+`diagnostic` keeps full forward. The lossless files are unchanged. At load time the served
 target and DSpark share an affine 8-bit vocabulary head with groups of 64
 and BF16 scales and offsets. F16 attention is route-specific, not a change
 to the storage type of every KV row. Single-slot `HF2Q_DEEPSEEK41_SPECULATION=dspark`
@@ -1985,6 +1985,12 @@ does not fit. Never fall back on integrity errors or an explicit DSpark
 request. `info` previews selection; the loaded route audit includes its
 source and reason. Joint streaming prose may stay plain until the tool
 body; distinguish proposed, accepted, copied and incremental stream steps.
+
+Inflight admission reserves the prompt plus the requested completion even
+when a one-slot draft uses the serial worker. An explicit overrun returns
+`context_length_exceeded` before SSE admission. Only an omitted chat limit
+uses the smaller of the family default and the remaining slot context.
+Explicit FIFO retains its decode-time cap.
 
 With DSpark enabled, two through four configured slots use the
 joint worker. Each decoder reserves at most its own row share (one pending
