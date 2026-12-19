@@ -82,7 +82,7 @@ impl Scratch {
         let layer = w.expert.as_ref().context("missing expert")?;
         let s = self.0.as_mut().context("missing native MoE scratch")?;
         let space = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
-        space.encode(e, r, d, layer, 1, &[1], input, status)?;
+        space.encode(e, r, d, layer, 1, &[1], input, status, false)?;
         std::mem::swap(&mut space.accumulated, raw);
         Ok(())
     }
@@ -148,6 +148,7 @@ impl Scratch {
             &[1; 4][..n],
             input,
             status,
+            false,
         )?;
         Ok((&workspace.accumulated, status))
     }
@@ -200,6 +201,7 @@ pub(super) fn encode_visit<'a>(
     w: &Weights,
     x: depth::Ffn<'a>,
     raw: &mut MlxBuffer,
+    capture_mid: bool,
 ) -> Result<(mlx_native::CommandEncoder, Option<&'a depth::Gate>)> {
     let Prepared {
         workspace,
@@ -238,6 +240,7 @@ pub(super) fn encode_visit<'a>(
             &[raw.shape()[0] as u32],
             input,
             status,
+            capture_mid,
         )?;
     }
     if let Some(g) = gate.filter(|g| g.device_check()) {
@@ -322,7 +325,7 @@ pub(super) fn encode_depth(
     }
     s.status.as_mut_slice::<u32>()?[0] = 0;
     let workspace = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
-    workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status)?;
+    workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status, false)?;
     std::mem::swap(&mut workspace.accumulated, raw);
     Ok(())
 }

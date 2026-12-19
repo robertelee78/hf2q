@@ -453,7 +453,7 @@ impl Slot {
             return self.finish_output(write.result.as_logical_slice()?, trace);
         }
         let batch = self.pending_batch(w, residual)?;
-        let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3])?;
+        let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3], trace.enabled())?;
         self.writer(o, w, batch, write, true, trace, Some(command))?;
         moe::check_visit(&o.scratch, gate, w, trace, &self.row.raw[3])?;
         self.finish_planes(&mut write.result, &write.live, trace)

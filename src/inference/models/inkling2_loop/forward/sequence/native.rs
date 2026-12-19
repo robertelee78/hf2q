@@ -346,6 +346,7 @@ impl Slot {
             w,
             depth::Ffn::Gated(&follow.gate, e),
             &mut self.row.raw[3],
+            trace.enabled(),
         );
         std::mem::swap(&mut o.scratch, experts);
         let (mut e, gate) = encoded?;

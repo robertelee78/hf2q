@@ -78,38 +78,63 @@ fn tensor<'a>(
     Ok(src)
 }
 
-// Read at most two 64-row strips. W13 stores all gate rows then all up
-// rows within an expert. Panels interleave two gate/up pairs, split into
-// equally sized roots only to keep each Metal allocation bounded.
-const STRIP: usize = 64;
-pub(super) const PANEL_STAGING: usize = 2 * STRIP * (K / 64 * 36);
+// Two 64-row NV or 32-row MX strips. Both divide a half of the gate
+// plane, so the panel stream splits exactly at the Metal buffer boundary.
+pub(super) const PANEL_STAGING: usize = 2 * 64 * (K / 64 * 36);
+const _: () = assert!(2 * 32 * (K / 32 * 33) <= PANEL_STAGING);
 
-fn panel_bytes(out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) {
+fn panel_bytes(format: Format, out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) {
+    if format == Format::Nv {
+        transpose(out, a, b, c, d);
+        return;
+    }
+    // Keep the 32 code quads contiguous; the final quad holds their exponents.
+    for (i, block) in out.chunks_exact_mut(4 * 33).enumerate() {
+        let at = i * 33;
+        let codes = at + 1..at + 33;
+        transpose(
+            &mut block[..128],
+            &a[codes.clone()],
+            &b[codes.clone()],
+            &c[codes.clone()],
+            &d[codes],
+        );
+        block[128..].copy_from_slice(&[a[at], b[at], c[at], d[at]]);
+    }
+}
+
+fn transpose(out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) {
     for ((((dest, &a), &b), &c), &d) in out.chunks_exact_mut(4).zip(a).zip(b).zip(c).zip(d) {
         dest.copy_from_slice(&[a, b, c, d]);
     }
 }
 
 fn load_panels(
+    format: Format,
     w13: &mlx_native::gguf::GgufTensorSource<'_>,
     w2: &mlx_native::gguf::GgufTensorSource<'_>,
     first: &mut [u8],
     second: &mut [u8],
-    down: &mut [u8],
+    down: Option<&mut [u8]>,
 ) -> Result<()> {
-    let row = Format::Nv.packed_row(K);
+    let row = format.packed_row(K);
+    let strip = match format {
+        Format::Nv => 64,
+        Format::Mx => 32,
+    };
+    let staging = 2 * strip * row;
     let plane = H * row;
-    let mut buf = vec![0u8; PANEL_STAGING];
+    let mut buf = vec![0u8; staging];
     let mut start = w13.range().start;
     for (lo, hi) in first
         .chunks_exact_mut(plane)
         .zip(second.chunks_exact_mut(plane))
     {
-        let (g, u) = buf.split_at_mut(STRIP * row);
+        let (g, u) = buf.split_at_mut(strip * row);
         let mut offset = start;
         for dst in lo
-            .chunks_exact_mut(PANEL_STAGING)
-            .chain(hi.chunks_exact_mut(PANEL_STAGING))
+            .chunks_exact_mut(staging)
+            .chain(hi.chunks_exact_mut(staging))
         {
             w13.read_exact_at(offset, g)?;
             w13.read_exact_at(offset + plane as u64, u)?;
@@ -118,19 +143,30 @@ fn load_panels(
                 .zip(g.chunks_exact(2 * row))
                 .zip(u.chunks_exact(2 * row))
             {
-                panel_bytes(out, &gate[..row], &up[..row], &gate[row..], &up[row..]);
+                panel_bytes(
+                    format,
+                    out,
+                    &gate[..row],
+                    &up[..row],
+                    &gate[row..],
+                    &up[row..],
+                );
             }
             offset += g.len() as u64;
         }
         start += 2 * plane as u64;
     }
-    let r = Format::Nv.packed_row(H);
+    let Some(down) = down else {
+        return Ok(());
+    };
+    let r = format.packed_row(H);
     let mut offset = w2.range().start;
-    for dst in down.chunks_mut(PANEL_STAGING) {
+    for dst in down.chunks_mut(staging) {
         let src = &mut buf[..dst.len()];
         w2.read_exact_at(offset, src)?;
         for (out, rows) in dst.chunks_exact_mut(4 * r).zip(src.chunks_exact(4 * r)) {
             panel_bytes(
+                format,
                 out,
                 &rows[..r],
                 &rows[r..2 * r],
@@ -263,10 +299,7 @@ impl Layer {
         };
         let bias = load_f32(bias_src)?;
         let row = format.packed_row(K);
-        let matrix = |rows: usize, bytes| match format {
-            Format::Nv => alloc(d, DType::U8, &[E, rows / 4, bytes, 4]),
-            Format::Mx => alloc(d, DType::U8, &[E, rows, bytes]),
-        };
+        let matrix = |rows: usize, bytes| alloc(d, DType::U8, &[E, rows / 4, bytes, 4]);
         let mut gate = matrix(H, row)?;
         let mut up = matrix(H, row)?;
         let mut down = (!replace_down)
@@ -274,32 +307,14 @@ impl Layer {
             .transpose()?;
         let first = gate.as_mut_slice::<u8>()?;
         let second = up.as_mut_slice::<u8>()?;
-        match format {
-            Format::Nv => load_panels(
-                &w13,
-                &w2,
-                first,
-                second,
-                down.as_mut()
-                    .context("missing NV W2")?
-                    .as_mut_slice::<u8>()?,
-            )?,
-            Format::Mx => {
-                let mut offset = w13.range().start;
-                for (g, u) in first
-                    .chunks_exact_mut(H * row)
-                    .zip(second.chunks_exact_mut(H * row))
-                {
-                    for chunk in [g, u] {
-                        w13.read_exact_at(offset, chunk)?;
-                        offset += chunk.len() as u64;
-                    }
-                }
-                if let Some(dst) = &mut down {
-                    w2.read_exact_at(w2.range().start, dst.as_mut_slice::<u8>()?)?;
-                }
-            }
-        }
+        load_panels(
+            format,
+            &w13,
+            &w2,
+            first,
+            second,
+            down.as_mut().map(|x| x.as_mut_slice::<u8>()).transpose()?,
+        )?;
         Ok(Self {
             format,
             router,
@@ -447,6 +462,7 @@ impl Workspace {
     /// Encode without host reads. Order the input before this call. The caller
     /// owns an initially zero U32[1] status and retains buffers until completion;
     /// discard the submission on encode error and the result on any status bit.
+    /// Request `capture_mid` only when reading back the BF16 SwiGLU plane.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -458,13 +474,25 @@ impl Workspace {
         valid: &[u32],
         input: &MlxBuffer,
         status: &MlxBuffer,
+        capture_mid: bool,
     ) -> Result<&MlxBuffer> {
         let b = op::Batch::new(stride, valid)?;
         let down = layer
             .down
             .as_ref()
             .context("C3 expert requires overlay W2")?;
-        self.encode_steps(e, r, d, layer, stride, valid, input, status, Some(down))?;
+        self.encode_steps(
+            e,
+            r,
+            d,
+            layer,
+            stride,
+            valid,
+            input,
+            status,
+            Some(down),
+            capture_mid,
+        )?;
         self.reduce(e, r, d, b, status)?;
         Ok(&self.output)
     }
@@ -482,7 +510,7 @@ impl Workspace {
             layer.down.is_none() && !layer.is_nv(),
             "expected C3 MX expert"
         );
-        self.encode_steps(e, r, d, layer, 1, &[1], input, status, None)
+        self.encode_steps(e, r, d, layer, 1, &[1], input, status, None, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,6 +525,7 @@ impl Workspace {
         input: &MlxBuffer,
         status: &MlxBuffer,
         down: Option<&Bank>,
+        capture_mid: bool,
     ) -> Result<()> {
         let b = op::Batch::new(stride, valid)?;
         let q = aq::Batch::new(stride, valid)?;
@@ -577,8 +606,12 @@ impl Workspace {
             self.first.source(),
             &self.w13,
         )?;
-        b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
-        q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
+        if layer.is_nv() && !capture_mid {
+            q.dispatch_swiglu_nvfp4(e, r, d, &self.w13, self.second.destination(), status)?;
+        } else {
+            b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
+            q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
+        }
         if let Some(down) = down {
             project(
                 e,
