@@ -6,6 +6,8 @@ use crate::core::inkling_encoding::PATCH;
 use crate::inference::models::inkling2_loop::vision::{Batch, Binding};
 use std::collections::BTreeMap;
 
+mod prefix;
+
 const CONTROL: &str = "inkling2-source-preserved";
 
 type Features = BTreeMap<String, Vec<f32>>;
@@ -82,8 +84,8 @@ fn capture_case(
     case: &mut Case,
     decoder: &GreedyControl,
     features: &Features,
-    logits: &mut Tape,
-    states: &mut Tape,
+    (logits, states): (&mut Tape, &mut Tape),
+    shared: Option<&mut prefix::Shared>,
     offset: usize,
 ) -> Result<Value> {
     let prompt = &case.ids.prompt_ids;
@@ -95,7 +97,6 @@ fn capture_case(
         prime < prompt.len() && prompt.len() + reply.len() <= target.capacity,
         "invalid panel extent"
     );
-    target.reset()?;
     let mut soft = Vec::new();
     for (i, key) in case.keys.iter().enumerate() {
         let start = case.receipt["images"][i]["start"]
@@ -111,7 +112,15 @@ fn capture_case(
     }
     let mut soft = soft.into_iter().peekable();
     let mut greedy = Vec::with_capacity(prompt.len() + reply.len());
-    let mut compute_ns = 0u64;
+    let sharing = shared.is_some();
+    let mut compute_ns = if let Some(prefix) = shared {
+        prefix.begin(target, prompt, offset, logits, states, &mut greedy)?
+    } else {
+        target.reset()?;
+        0
+    };
+    let start_at = greedy.len();
+    let reused = if offset == 0 { 0 } else { start_at };
     let mut restored = None;
     let mut response = None;
     let budget = target
@@ -120,7 +129,7 @@ fn capture_case(
         .plan
         .checkpoint_bytes()
         .try_into()?;
-    for (pos, &id) in prompt.iter().chain(reply).enumerate() {
+    for (pos, &id) in prompt.iter().chain(reply).enumerate().skip(start_at) {
         if prime != 0 && pos == prime {
             let prefix = target.prefix_key();
             let image = target.checkpoint(budget)?;
@@ -176,19 +185,31 @@ fn capture_case(
         }
     }
     ensure!(soft.next().is_none(), "unused image rows");
-    Ok(
-        json!({"case":case.ids.row, "ids_sha256":case.receipt["ids_sha256"],
+    let mut record = json!({"case":case.ids.row, "ids_sha256":case.receipt["ids_sha256"],
         "request_sha256":case.receipt["request_sha256"],"first_row":offset,"prompt":prompt.len(),
         "continuation":reply.len(),"restored_at":prime,"restored_key":restored,
         "committed":target.position(),"greedy":greedy,"graph_ns":compute_ns,
         "free_response":response.context("no prompt decision")?,
-        "observation":target.observe()?, "process_peak_rss":peak_rss()?}),
-    )
+        "observation":target.observe()?, "process_peak_rss":peak_rss()?});
+    if sharing {
+        record["reused_text_rows"] = json!(reused);
+    }
+    Ok(record)
 }
 
 #[test]
 #[ignore = "exclusive Metal; authenticated C3 input manifest, calibration and explicit arm"]
 fn c3_panel_capture() -> Result<()> {
+    capture_panel(false)
+}
+
+#[test]
+#[ignore = "exclusive Metal; reuse one authenticated text history per C3 quality cell, not timing"]
+fn c3_shared_text_capture() -> Result<()> {
+    capture_panel(true)
+}
+
+fn capture_panel(share_text: bool) -> Result<()> {
     let _guard = crate::inference::hf2q_gpu_test_lock();
     let (manifest, mut cases, decoder) = read_panel()?;
     let panel = env::var("HF2Q_INKLING_CELL_PANEL")?;
@@ -255,6 +276,9 @@ fn c3_panel_capture() -> Result<()> {
     let load_ns = start.elapsed().as_nanos();
     let mut logits = Tape::create(&out.join("logits.f32le"))?;
     let mut states = Tape::create(&out.join("head-input.f32le"))?;
+    let mut shared = share_text
+        .then(|| prefix::Shared::seed(&mut target, &cases, &out, &mut logits, &mut states))
+        .transpose()?;
     let mut records = Vec::new();
     let mut rows = 0usize;
     for case in &mut cases {
@@ -263,8 +287,8 @@ fn c3_panel_capture() -> Result<()> {
             case,
             &decoder,
             &features,
-            &mut logits,
-            &mut states,
+            (&mut logits, &mut states),
+            shared.as_mut(),
             rows,
         )?;
         rows += target.position();
