@@ -218,6 +218,26 @@ fn cooperative_schedule() -> Result<()> {
             )?;
         }
     }
+    // Rejoin all lanes after a solo decode quantum, then split again.
+    // No lane may later submit a stale continuation over the packed visit.
+    for (i, target) in lanes.iter_mut().enumerate() {
+        target.trim(controls[i].0)?;
+        target.begin_row([1, 7, 2, 11][i], true)?;
+        assert_eq!(target.resume_row(24, limit)?.stages, 24);
+    }
+    let step = joint::resume(&mut lanes.iter_mut().collect::<Vec<_>>(), 2, Some(limit))?;
+    assert!(step.rows.is_pending());
+    assert_eq!(step.width.stages(), 2);
+    for (target, (_, expected, hash)) in lanes.iter_mut().zip(&controls) {
+        loop {
+            ensure!(Instant::now() < limit, "rejoined forward timeout");
+            if let Poll::Ready(row) = target.resume_row(24, limit)?.result {
+                equal(expected, &row.context("missing rejoined head")?);
+                assert_eq!(&fingerprint(target)?, hash);
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -551,10 +571,43 @@ fn joined_deadlines_and_faults() -> Result<()> {
             json!({"budget":budget,"cancelled":hex::encode(original),"replayed":hex::encode(after)})
         )?;
     }
+    // A pending solo window may be abandoned without cancelling the row.
+    for windows in 1..=3 {
+        t.begin_row(7, true)?;
+        for _ in 0..windows {
+            let slice = t.resume_row(24, end)?;
+            assert!(slice.result.is_pending());
+            assert_eq!(slice.stages, 24);
+        }
+        assert!(t.pending.as_ref().unwrap().prepared.is_some());
+        assert_eq!(t.resume_row(24, Instant::now())?.stages, 0);
+        let step = t.resume_row(1, end)?;
+        assert_eq!(step.stages, 1);
+        assert!(step.result.is_pending());
+        equal(&reference, &finish(&mut t, 24)?);
+        assert_eq!(after, fingerprint(&t)?);
+        t.trim(1024)?;
+        assert_eq!(original, fingerprint(&t)?);
+    }
+    // The first tail fails validation after the next command was encoded.
+    // That command must not execute or survive the rollback.
+    let restore = poison_projection(&mut t, 6, "attn_output.weight")?;
+    t.begin_row(7, true)?;
+    let failure = t
+        .resume_row(24, end)
+        .err()
+        .context("invalid window published")?;
+    restore(&mut t)?;
+    assert!(format!("{failure:#}").contains("visit 6 physical 6"));
+    assert_eq!(original, fingerprint(&t)?);
+    t.begin_row(7, true)?;
+    equal(&reference, &finish(&mut t, 24)?);
+    assert_eq!(after, fingerprint(&t)?);
+    t.trim(1024)?;
     t.begin_row(7, true)?;
     let mut p = t.pending.take().unwrap();
     assert_eq!(
-        sequence::native::chain::run(&mut t, &mut p, 3, Some(Instant::now()))?,
+        sequence::native::chain::run(&mut t, &mut p, 3, Some(Instant::now()), false)?,
         1
     );
     assert!(p.ffn.is_some());
@@ -575,8 +628,13 @@ fn joined_deadlines_and_faults() -> Result<()> {
                 let mut p = t.pending.take().unwrap();
                 if mode == "chain_expire" {
                     let count = (plan.len() - j).min(sequence::native::chain::VISITS);
-                    let charged =
-                        sequence::native::chain::run(&mut t, &mut p, count, Some(Instant::now()))?;
+                    let charged = sequence::native::chain::run(
+                        &mut t,
+                        &mut p,
+                        count,
+                        Some(Instant::now()),
+                        false,
+                    )?;
                     assert_eq!(charged, 1);
                     assert_eq!(p.logical, j);
                 } else {
@@ -706,7 +764,9 @@ fn poison_projection(
     };
     Ok(move |t: &mut Target<'_>| {
         match saved {
-            Saved::Output(bank) => Rc::get_mut(&mut t.bank).unwrap().layers[physical].output = Some(bank),
+            Saved::Output(bank) => {
+                Rc::get_mut(&mut t.bank).unwrap().layers[physical].output = Some(bank)
+            }
             Saved::Dense(value) => {
                 replace_dense(t, physical, name, value)?;
             }

@@ -103,6 +103,7 @@ struct Pending {
     bank: Option<Vec<Vec<f32>>>,
     taps: Vec<Vec<f32>>,
     ffn: Option<Attention>,
+    prepared: Option<Box<sequence::native::chain::Prepared>>,
 }
 
 impl Pending {
@@ -120,10 +121,14 @@ impl Pending {
                 Vec::new()
             },
             ffn: None,
+            prepared: None,
         }
     }
 
     fn enter(&mut self, v: Visit) -> Result<()> {
+        // Both single-stage and packed re-entry abandon a prepared solo
+        // submission before reusing any of this row's mutable scratch.
+        self.prepared = None;
         if v.physical == 6 && v.pass > 1 {
             self.bank = Some(restart(&mut self.blocks, &mut self.live)?);
         }
@@ -383,6 +388,7 @@ impl<'a> Target<'a> {
                 Ok(slice)
             }
             Err(error) => {
+                drop(pending);
                 self.state
                     .abort(&mut self.slots, self.cursor)
                     .with_context(|| format!("rollback after {error:#}"))?;
@@ -446,10 +452,10 @@ impl<'a> Target<'a> {
                     .count();
             }
             if count >= 2 && p.ffn.is_none() && !trace.enabled() && self.bank.depth.is_some() {
-                stages +=
-                    sequence::native::chain::run(self, p, count, until).with_context(|| {
-                        format!("position {} joined span from {logical}", self.cursor)
-                    })?;
+                let solo = stages == 0 && budget == 2 * sequence::native::chain::VISITS;
+                stages += sequence::native::chain::run(self, p, count, until, solo).with_context(
+                    || format!("position {} joined span from {logical}", self.cursor),
+                )?;
                 if p.logical == plan.len() && !p.emit {
                     return Ok(Slice {
                         stages,

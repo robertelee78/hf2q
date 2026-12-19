@@ -221,44 +221,164 @@ impl Drop for Prefix {
     }
 }
 
-pub(in super::super::super) fn run(
+struct Rows {
+    live: MlxBuffer,
+    blocks: Vec<MlxBuffer>,
+    prev: Option<Vec<MlxBuffer>>,
+}
+
+struct Window {
+    command: CommandEncoder,
+    base: usize,
+    n: usize,
+    rows: Rows,
+    taps: Vec<MlxBuffer>,
+    paused: Option<(state::Batch, MlxBuffer, Option<Vec<MlxBuffer>>)>,
+}
+
+// A prepared command belongs to one pending row. It has not been submitted
+// or received its input values. The next resume owns both decisions.
+pub(in super::super::super) struct Prepared {
+    window: Window,
+    input: MlxBuffer,
+    cursor: usize,
+    start: usize,
+    blocks: usize,
+    previous: Option<usize>,
+}
+
+// A prepared command is indivisible. Keep at least half a solo decode
+// quantum (10 ms; measured 12-visit windows were under 4.3 ms on Max).
+fn room(until: Instant) -> bool {
+    until.saturating_duration_since(Instant::now()) >= std::time::Duration::from_millis(10)
+}
+
+impl Prepared {
+    fn encode_after(
+        t: &mut Target<'_>,
+        start: usize,
+        current: &Rows,
+        base: usize,
+        until: Instant,
+    ) -> Result<Option<Box<Self>>> {
+        // Slot-local projection buffers must be disjoint. The MoE encoder
+        // swaps raw[3] handles but never writes their contents from the CPU.
+        let plan = VisitPlan::reference().0;
+        debug_assert!(plan[start..start + VISITS]
+            .iter()
+            .all(|next| plan[start - VISITS..start]
+                .iter()
+                .all(|current| current.cache_slot != next.cache_slot)));
+        let blocks = current.blocks.len();
+        let previous = current.prev.as_ref().map(Vec::len);
+        let input = alloc(
+            t.ops.device,
+            DType::F32,
+            &[1 + blocks + previous.unwrap_or(0), WIDTH],
+        )?;
+        let mut views = planes(&input)?.into_iter();
+        let rows = Rows {
+            live: views.next().unwrap(),
+            blocks: views.by_ref().take(blocks).collect(),
+            prev: previous.map(|_| views.collect()),
+        };
+        let window = encode(
+            t,
+            start,
+            true,
+            VISITS,
+            Some(until),
+            rows,
+            Some(VISITS - base),
+        )?;
+        if window.n != VISITS || Instant::now() >= until {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Self {
+            window,
+            input,
+            cursor: t.cursor,
+            start,
+            blocks,
+            previous,
+        })))
+    }
+
+    fn bind(
+        mut self: Box<Self>,
+        t: &Target<'_>,
+        p: &Pending,
+        until: Instant,
+    ) -> Result<Option<Window>> {
+        if self.cursor != t.cursor
+            || self.start != p.logical
+            || self.blocks != p.blocks.len()
+            || self.previous != p.bank.as_ref().map(Vec::len)
+        {
+            return Ok(None);
+        }
+        for &v in &VisitPlan::reference().0[self.start..self.start + VISITS] {
+            let slot = &t.slots[v.cache_slot as usize];
+            if !slot.matches(v, t.cursor) {
+                return Ok(None);
+            }
+        }
+        // No submission is live here. Populate only from the predecessor's
+        // checked CPU readback, never from views into a reusable pool.
+        let inputs = std::iter::once(&p.live)
+            .chain(&p.blocks)
+            .chain(p.bank.iter().flatten());
+        for (dst, src) in self
+            .input
+            .as_mut_slice::<f32>()?
+            .chunks_exact_mut(WIDTH)
+            .zip(inputs)
+        {
+            dst.copy_from_slice(src);
+        }
+        Ok(room(until).then_some(self.window))
+    }
+}
+
+fn encode(
     t: &mut Target<'_>,
-    p: &mut Pending,
+    start: usize,
+    emit: bool,
     count: usize,
     until: Option<Instant>,
-) -> Result<usize> {
+    rows: Rows,
+    ahead: Option<usize>,
+) -> Result<Window> {
+    let Rows {
+        mut live,
+        mut blocks,
+        mut prev,
+    } = rows;
+    let base = ahead.unwrap_or(0);
     let d = t.ops.device;
     let mut r = t.ops.registry.borrow_mut();
     let ctl = t.bank.depth.as_ref().context("missing chain controller")?;
-    let init = |v: &Vec<f32>| upload(d, DType::F32, &[1, WIDTH], v);
-    let mut live = init(&p.live)?;
-    let mut blocks = p.blocks.iter().map(init).collect::<Result<Vec<_>>>()?;
-    let mut prev = p
-        .bank
-        .as_ref()
-        .map(|bank| bank.iter().map(init).collect::<Result<Vec<_>>>())
-        .transpose()?;
     let mut n = 0;
     let mut taps = Vec::new();
     let mut e = d.command_encoder()?;
-    let mut trace = Trace::default();
-    while t.ops.chain.len() < count {
+    while t.ops.chain.len() < base + count {
         t.ops.chain.push(Pool::new(d)?);
     }
+    let pools = &mut t.ops.chain[base..base + count];
     let plan = VisitPlan::reference().0;
     let mut prefix = Prefix::default();
     let mut paused = None;
     let mut messages = Vec::new().into_iter();
-    for pool in &mut t.ops.chain[..count] {
+    for pool in pools.iter_mut() {
         pool.reset()?;
     }
-    for (logical, v) in plan.iter().copied().enumerate().skip(p.logical).take(count) {
+    for (logical, v) in plan.iter().copied().enumerate().skip(start).take(count) {
         if n > 0 && until.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
         // Overlap the first visit with encoding the rest. Keep a two-visit
         // window intact rather than paying for two single-visit submissions.
-        if n == 1 && count > 2 {
+        if ahead.is_none() && n == 1 && count > 2 {
             let tail = d.command_encoder()?;
             e.commit();
             prefix.0 = Some(std::mem::replace(&mut e, tail));
@@ -267,9 +387,7 @@ pub(in super::super::super) fn run(
             let w = &t.bank.layers[v.physical as usize];
             let slot = &mut t.slots[v.cache_slot as usize];
             ensure!(
-                slot.matches(v, t.cursor)
-                    && slot.pending.is_none()
-                    && w.physical() == v.physical as usize,
+                slot.matches(v, t.cursor) && w.physical() == v.physical as usize,
                 "slot mismatch"
             );
             if v.physical == 6 && v.pass > 1 {
@@ -280,11 +398,11 @@ pub(in super::super::super) fn run(
             // unused scratch without writing a future visit's KV or history.
             if v.pass > 1 && messages.len() == 0 {
                 let pair = prev.as_ref().context("missing prior")?;
-                let visits = plan[logical..p.logical + count]
+                let visits = plan[logical..start + count]
                     .iter()
                     .take_while(|next| next.pass == v.pass);
                 let mut jobs = Vec::with_capacity(count - n);
-                for (next, pool) in visits.zip(&mut t.ops.chain[n..count]) {
+                for (next, pool) in visits.zip(&mut pools[n..]) {
                     jobs.push(Messages {
                         query: t.bank.layers[next.physical as usize].get("message_query")?,
                         stats: pool.stats(4, 4)?,
@@ -298,9 +416,9 @@ pub(in super::super::super) fn run(
                 d,
                 r: &mut r,
                 ctl,
-                pool: &mut t.ops.chain[n],
+                pool: &mut pools[n],
             };
-            if p.emit && TAPS.contains(&(logical as u32)) {
+            if emit && TAPS.contains(&(logical as u32)) {
                 taps.push(live.with_shape(vec![1, WIDTH])?);
             }
             let xs = if v.physical == 0 {
@@ -458,8 +576,87 @@ pub(in super::super::super) fn run(
     }
     // Encoding can overlap the prefix; dependent execution cannot proceed on failure.
     prefix.drain()?;
-    e.commit_and_wait()?;
-    drop(r);
+    Ok(Window {
+        command: e,
+        base,
+        n,
+        rows: Rows { live, blocks, prev },
+        taps,
+        paused,
+    })
+}
+
+pub(in super::super::super) fn run(
+    t: &mut Target<'_>,
+    p: &mut Pending,
+    count: usize,
+    until: Option<Instant>,
+    solo: bool,
+) -> Result<usize> {
+    let plan = VisitPlan::reference().0;
+    let deadline = until.filter(|&end| {
+        solo && count == VISITS
+            && p.emit
+            && p.ffn.is_none()
+            && p.logical % VISITS == 0
+            && t.bank.glp.is_none()
+            && t.bank.draft.is_none()
+            && t.ops.overlay_inputs.is_none()
+            && room(end)
+            && !mlx_native::command_buffer_uses_unretained_references()
+    });
+    let ready = match (p.prepared.take(), deadline) {
+        (Some(prepared), Some(end)) => prepared.bind(t, p, end)?,
+        _ => None,
+    };
+    let mut window = if let Some(ready) = ready {
+        ready
+    } else {
+        let d = t.ops.device;
+        let init = |v: &Vec<f32>| upload(d, DType::F32, &[1, WIDTH], v);
+        let rows = Rows {
+            live: init(&p.live)?,
+            blocks: p.blocks.iter().map(init).collect::<Result<_>>()?,
+            prev: p
+                .bank
+                .as_ref()
+                .map(|bank| bank.iter().map(init).collect::<Result<_>>())
+                .transpose()?,
+        };
+        encode(t, p.logical, p.emit, count, until, rows, None)?
+    };
+    let next = p.logical + window.n;
+    let prepared = if let Some(end) =
+        deadline.filter(|&end| window.n == VISITS && next + VISITS <= plan.len() && room(end))
+    {
+        // Only encode into the other bank. The submitted window keeps its
+        // status words, projections and journal until drained and validated.
+        window.command.commit();
+        let mut running = Prefix(Some(window.command));
+        let prepared = Prepared::encode_after(t, next, &window.rows, window.base, end);
+        running.drain()?;
+        match prepared {
+            Ok(next) => next,
+            Err(error) => {
+                // Preparation is optional. The next resume re-encodes from
+                // scratch and reports any error at the responsible visit.
+                tracing::debug!(%error, "discarding unsubmitted Inkling window");
+                None
+            }
+        }
+    } else {
+        window.command.commit_and_wait()?;
+        None
+    };
+    let Window {
+        base,
+        n,
+        paused,
+        taps,
+        rows: Rows { live, blocks, prev },
+        ..
+    } = window;
+    let mut trace = Trace::default();
     // The coda precedes extra passes in cache order. Validate in logical
     // order so failures always identify the first affected visit.
     let partial = usize::from(paused.is_some());
@@ -470,7 +667,7 @@ pub(in super::super::super) fn run(
                 .projections(|name, _, dst| check_projection(name, dst.as_logical_slice()?))?;
             check_projection("attn_output.weight", slot.row.raw[2].as_logical_slice()?)?;
             slot.check_gate(&mut trace)?;
-            let pool = &t.ops.chain[i - p.logical];
+            let pool = &t.ops.chain[base + i - p.logical];
             let w = &t.bank.layers[v.physical as usize];
             let complete = i - p.logical < n;
             pool.validate(complete)?;
@@ -501,6 +698,7 @@ pub(in super::super::super) fn run(
     for tap in &taps {
         p.taps.push(floats(tap)?);
     }
+    p.prepared = prepared;
     p.logical += n;
     Ok(2 * n + partial)
 }
