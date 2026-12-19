@@ -121,6 +121,55 @@ fn trained_solo_engram_preview() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires C9a lossless text, HF2Q_GPU_BUSY=1 and exclusive M5 Ultra"]
+fn trained_primed_encode_lead() -> Result<()> {
+    use super::super::super::super::forward_support::POISON_SCRATCH;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_model(8192)?;
+    let anchor = model.cache_at(3)?.snapshot()?;
+    let ids: Vec<u32> = (1000..1512).cycle().take(3 * 2048 + 384).collect();
+    let mut expected = None;
+    for pair in 0..=8 {
+        for lead in [pair % 2 == 0, pair % 2 != 0] {
+            model.cache_at(3)?.restore(&anchor)?;
+            let mut digest = Sha256::new();
+            let mut wall = [0; 2];
+            let mut gpu = [0; 2];
+            for i in 0..3 {
+                let (tokens, suffix) = ids[i * 2048..].split_at(2048);
+                let poison = POISON_SCRATCH.replace(pair == 0);
+                // Both arms overlap the first read. Only vary submission
+                // on the two primed groups, with and without a next read.
+                joint::EARLY_JOIN.set(i != 0 && !lead);
+                let before = mlx_native::gpu_busy_ns();
+                let start = std::time::Instant::now();
+                let res = model.encode_solo(3, tokens, suffix, None);
+                let elapsed = start.elapsed().as_nanos();
+                let busy = mlx_native::gpu_busy_ns() - before;
+                joint::EARLY_JOIN.set(false);
+                POISON_SCRATCH.set(poison);
+                assert!(res?[0].is_none());
+                if i != 0 {
+                    wall[i - 1] = elapsed;
+                    gpu[i - 1] = busy;
+                    assert!(busy > 0, "set HF2Q_GPU_BUSY=1");
+                }
+                model.cache_at(3)?.write_image(&mut digest)?;
+            }
+            let bytes = model.encode_scratch.as_ref().unwrap().pool.free_bytes();
+            let mut out = model.serve_batch(&[(3, &ids[6144..], &[], Some(0))])?;
+            let logits = out.pop().flatten().context("missing replay logits")?;
+            digest.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+            model.cache_at(3)?.write_image(&mut digest)?;
+            let digest = hex::encode(digest.finalize());
+            assert_eq!(expected.get_or_insert_with(|| digest.clone()), &digest);
+            eprintln!("PRIMED_LEAD {pair} {lead} {wall:?} {gpu:?} {bytes} {digest}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
 fn trained_compact_solo_encode() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
