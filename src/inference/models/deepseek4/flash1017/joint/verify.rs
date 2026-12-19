@@ -49,7 +49,7 @@ impl Flash1017 {
             pools: [const { VerifiedPools::new() }; MAX_SLOTS],
             draw: &mut draw,
         };
-        self.forward_lanes(requests(lanes), Some(draft), Some(round))
+        self.forward_lanes(requests(lanes), Some(draft), Some(round), &[])
     }
 }
 

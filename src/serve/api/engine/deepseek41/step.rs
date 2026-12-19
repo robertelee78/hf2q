@@ -72,7 +72,8 @@ impl Worker {
                 .flatten()
                 .map(|s| s.token.is_none().then_some(&s.pending)),
         );
-        let operation = match (prompts, self.slots.iter().flatten().count()) {
+        let active = self.slots.iter().flatten().count();
+        let operation = match (prompts, active) {
             (0, _) => "joint_decode",
             (p, n) if p == n => "cooperative_prefill",
             _ => "mixed",
@@ -92,6 +93,7 @@ impl Worker {
         let mut lanes: [(usize, &[u32], &[ImageSpan], Option<usize>); 4] = [(0, &[], &[], None); 4];
         let mut decoders = [const { None }; 4];
         let mut staged = [const { None }; 4];
+        let mut solo = None;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             let Some(slot) = slot else { continue };
             lanes[count] = match slot.token {
@@ -101,15 +103,16 @@ impl Worker {
                 }
                 Some(_) => (idx, slot.token.as_slice(), &[], None),
                 None => {
-                    let chunk = &slot.prompt[slot.pending.next(rows / prompts, group)];
+                    let range = slot.pending.next(rows / prompts, group);
+                    let end = range.end;
+                    let chunk = &slot.prompt[range];
                     rows -= chunk.len();
                     prompts -= 1;
-                    (
-                        idx,
-                        chunk,
-                        &slot.images,
-                        Some(slot.pending.remaining_after(chunk.len())),
-                    )
+                    let remaining = slot.pending.remaining_after(chunk.len());
+                    if active == 1 && group == Some(chunk.len()) && slot.images.is_empty() {
+                        solo = Some((idx, chunk, &slot.prompt[end..end + remaining]));
+                    }
+                    (idx, chunk, &slot.images, Some(remaining))
                 }
             };
             sizes[idx] = lanes[count].1.len();
@@ -117,6 +120,9 @@ impl Worker {
             count += 1;
         }
         let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
+            if let Some((idx, chunk, suffix)) = solo {
+                return self.cohort.encode_solo(idx, chunk, suffix, self.draft.as_ref());
+            }
             let lanes = &lanes[..count];
             let Some(draft) = &self.draft else {
                 return self.cohort.forward_vision(lanes);

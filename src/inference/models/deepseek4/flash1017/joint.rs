@@ -59,6 +59,8 @@ pub(super) struct Slot {
 // or output. Index by physical slot, not the caller's lane order.
 pub(super) struct EncodeScratch {
     next: [Option<(usize, usize)>; MAX_SLOTS],
+    // Only a receipt. The sorted selection and rows stay in the reader.
+    pub(super) primed: bool,
     pub(super) pool: MlxBufferPool,
 }
 
@@ -164,6 +166,7 @@ impl Flash1017 {
                 .map(|&(slot, ids)| (slot, ids, &[][..], Intent::All)),
             None,
             None,
+            &[],
         )?
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -181,6 +184,7 @@ impl Flash1017 {
                 .map(|&(slot, ids, images)| (slot, ids, images, Intent::All)),
             None,
             None,
+            &[],
         )?
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -199,7 +203,30 @@ impl Flash1017 {
         lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
         draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
-        self.forward_lanes(requests(lanes), draft, None)
+        self.forward_lanes(requests(lanes), draft, None, &[])
+    }
+
+    /// A solo whole Encode group cannot draw tokens or capture draft taps.
+    /// The suffix is bounded by the current recovery anchor, not the request.
+    pub(in super::super) fn encode_solo(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        suffix: &[u32],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        let remaining = suffix.len();
+        let ahead = if self.encode_group(self.max_rows, remaining) == Some(tokens.len()) {
+            &suffix[..tokens.len()]
+        } else {
+            &[]
+        };
+        self.forward_lanes(
+            std::iter::once((slot, tokens, &[][..], Intent::Prompt { remaining })),
+            draft,
+            None,
+            ahead,
+        )
     }
 
     fn forward_lanes<'a>(
@@ -207,6 +234,7 @@ impl Flash1017 {
         requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)>,
         draft: Option<&Draft>,
         mut round: Option<verify::Round<'_>>,
+        ahead: &[u32],
     ) -> Result<Vec<Option<MlxBuffer>>> {
         let previous = self.encode_scratch.take();
         let lane_budget = self.max_rows / self.slot_count();
@@ -246,6 +274,7 @@ impl Flash1017 {
         // or verification. A matching width already passed Step::Encode's
         // row minimum; the next anchor must still leave a full replay span.
         let mut scratch = MlxBufferPool::new();
+        let mut primed = false;
         if let Some(saved) = previous {
             let mut same = true;
             for (slot, request) in order.iter().enumerate() {
@@ -267,6 +296,7 @@ impl Flash1017 {
                 }
             }
             if same {
+                primed = saved.primed;
                 scratch = saved.pool;
                 // Exact buckets only. Retire untouched roots before growing
                 // a score plane so old and new high-water marks don't add.
@@ -407,9 +437,18 @@ impl Flash1017 {
             seeds.as_mut().expect("DSpark test").swap(first, first + 1);
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
-        let prefetch = self
-            .reader
-            .prefetch_flash1017(&self.hashes[..offset], total)?;
+        let hashes = &self.hashes[..offset];
+        let (ready, prefetch) = if primed {
+            // Recompute and compare every row in selection order, including
+            // duplicates. Slot and position alone cannot authenticate a read.
+            let rows = self
+                .reader
+                .prepared_rows(hashes)
+                .context("joint Engram lookahead mismatch")?;
+            (rows, None)
+        } else {
+            (&[][..], Some(self.reader.prefetch_flash1017(hashes, total)?))
+        };
         let mut session = executor
             .begin()
             .map(crate::inference::native_observation::session)?;
@@ -455,7 +494,7 @@ impl Flash1017 {
                 graph.packed_decode(
                     &mut lanes,
                     &phases,
-                    prefetch,
+                    prefetch.expect("packed decode starts a fresh gather"),
                     width,
                     &mut states,
                     &mut prefix,
@@ -483,10 +522,10 @@ impl Flash1017 {
             #[cfg(test)]
             let encode_lead = encode_lead && !EARLY_JOIN.get();
             let verify_lead = project && !decode && graph.verify_lead(&lanes);
-            let (mut selected, mut pending) = if encode_lead || verify_lead {
-                (&[][..], Some(prefetch))
-            } else {
-                (prefetch.wait()?, None)
+            let (mut selected, mut pending) = match prefetch {
+                None => (ready, None),
+                Some(read) if encode_lead || verify_lead => (&[][..], Some(read)),
+                Some(read) => (read.wait()?, None),
             };
             let late = pending.is_some() && count > 1 && extra.engram.layers().len() == 2;
             #[cfg(test)]
@@ -658,8 +697,23 @@ impl Flash1017 {
             }
             Ok(())
         })();
+        let prime = retain && !ahead.is_empty();
         if let Some(tails) = split_tails {
             tails.finish(session, prefix, encoded)?;
+        } else if prime && encoded.is_ok() {
+            // Both Engram uploads now own their bytes. Reuse the same hash
+            // slab and reader under the GPU tail, without publishing history.
+            let submitted = session.commit();
+            let prepared = (|| -> Result<()> {
+                let ids = &mut self.hashes[..offset];
+                lanes[0].append.preview_text(ahead, ids)?;
+                self.reader.prefetch_flash1017(ids, total)?.wait()?;
+                Ok(())
+            })();
+            let tail = submitted.wait_until_completed();
+            drain_prefix(prefix)?;
+            tail?;
+            prepared?;
         } else {
             finish_layers(session, prefix)?;
             encoded?;
@@ -697,7 +751,11 @@ impl Flash1017 {
             )?;
         }
         if let Some(next) = next {
-            self.encode_scratch = Some(EncodeScratch { next, pool: scratch });
+            self.encode_scratch = Some(EncodeScratch {
+                next,
+                primed: prime,
+                pool: scratch,
+            });
         }
         Ok(states.into_iter().take(count).collect())
     }

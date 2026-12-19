@@ -58,6 +58,70 @@ fn trained_single_lane_encode_lead() -> Result<()> {
 
 #[test]
 #[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_solo_engram_preview() -> Result<()> {
+    use super::super::super::super::forward_support::POISON_SCRATCH;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_model(8192)?;
+    let anchor = model.cache_at(2)?.snapshot()?;
+    let ids: Vec<u32> = (1000..5992).collect();
+    let mut expected = None;
+    for pair in 0..=4 {
+        for ahead in [pair % 2 == 0, pair % 2 != 0] {
+            model.release_encode_scratch();
+            model.cache_at(2)?.restore(&anchor)?;
+            let mut digest = Sha256::new();
+            let mut elapsed = 0;
+            for (i, part) in ids.chunks(1536).enumerate() {
+                let suffix = &ids[i * 1536 + part.len()..];
+                let replay = suffix.is_empty();
+                joint::JOIN_NS.set(None);
+                let poison = POISON_SCRATCH.replace(pair == 0);
+                let timer = std::time::Instant::now();
+                let res = if ahead && !replay {
+                    model.encode_solo(2, part, suffix, None)
+                } else {
+                    model.serve_batch(&[(2, part, &[], Some(suffix.len()))])
+                };
+                let ns = timer.elapsed().as_nanos();
+                POISON_SCRATCH.set(poison);
+                let mut out = res?;
+                if replay {
+                    let logits = out.pop().flatten().context("missing replay logits")?;
+                    digest.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+                    assert!(model.encode_scratch.is_none());
+                } else {
+                    elapsed += ns;
+                    assert!(out[0].is_none());
+                    assert_eq!(joint::JOIN_NS.take().is_some(), !ahead || i == 0);
+                    assert_eq!(model.encode_scratch.as_ref().unwrap().primed, ahead && i < 2);
+                }
+                model.cache_at(2)?.write_image(&mut digest)?;
+            }
+            let digest = hex::encode(digest.finalize());
+            assert_eq!(expected.get_or_insert_with(|| digest.clone()), &digest);
+            eprintln!("ENCODE_PREVIEW {pair} {ahead} {elapsed} {digest}");
+        }
+    }
+
+    // Same width and cursor with different text must never consume stale rows.
+    model.cache_at(2)?.restore(&anchor)?;
+    model.encode_solo(2, &ids[..1536], &ids[1536..], None)?;
+    let wrong = model.serve_batch(&[(2, &ids[..1536], &[], Some(384))]);
+    assert!(matches!(wrong, Err(e) if e.to_string().contains("Engram lookahead mismatch")));
+    assert!(model.encode_scratch.is_none());
+    assert_eq!(model.cache_at(2)?.position(), 1536);
+    // A scheduling change may subdivide the next group without changing IDs.
+    model.cache_at(2)?.restore(&anchor)?;
+    model.encode_solo(2, &ids[..1536], &ids[1536..], None)?;
+    joint::JOIN_NS.set(None);
+    model.serve_batch(&[(2, &ids[1536..2048], &[], Some(2944))])?;
+    assert!(joint::JOIN_NS.take().is_some());
+    assert!(!model.encode_scratch.as_ref().unwrap().primed);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
 fn trained_packed_engram_lead() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut model = served_model(4096)?;

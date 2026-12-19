@@ -280,6 +280,21 @@ impl Cohort {
             .encode_group(self.max_rows.checked_div(count)?, shortest)
     }
 
+    pub(crate) fn encode_solo(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        suffix: &[u32],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        let result = self.model.encode_solo(slot, tokens, suffix, draft);
+        if draft.is_some() && result.is_err() {
+            // Same revocation as verify, even for a pre-submission failure.
+            self.model.cache_at(slot)?.poisoned = true;
+        }
+        result
+    }
+
     pub(crate) fn forward(&mut self, lanes: &[(usize, &[u32])]) -> Result<Vec<MlxBuffer>> {
         self.model.forward_batch(lanes)
     }
