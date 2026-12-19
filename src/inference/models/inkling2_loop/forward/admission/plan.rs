@@ -401,7 +401,8 @@ impl Plan {
                 ])?);
             }
         }
-        bank.staging = sum(&[bank.staging, scratch])?;
+        // The three normalized Q/K/V rows are widened once per visit for GGML.
+        bank.staging = sum(&[bank.staging, scratch, times(3, round(4 * W, page)?)?])?;
         Self::build(bank, capacity, 1, page)
     }
 

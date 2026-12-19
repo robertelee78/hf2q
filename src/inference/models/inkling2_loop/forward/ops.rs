@@ -107,6 +107,7 @@ pub(super) struct Ops<'a> {
     pub(super) registry: &'a RefCell<KernelRegistry>,
     pub(super) scratch: moe::Scratch,
     pub(super) chain: Vec<sequence::native::chain::Pool>,
+    pub(super) overlay_inputs: Option<Box<[MlxBuffer; 3]>>,
 }
 impl<'a> Ops<'a> {
     pub(super) fn new(worker: &'a Worker<'_>, width: usize) -> Result<Self> {
@@ -115,6 +116,7 @@ impl<'a> Ops<'a> {
             registry: &worker.registry,
             scratch: moe::Scratch::new(worker.device, width)?,
             chain: Vec::new(),
+            overlay_inputs: None,
         })
     }
     // Same ordered F32 dot for every active row. Pack directly into the

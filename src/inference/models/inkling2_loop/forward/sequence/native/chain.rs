@@ -162,13 +162,12 @@ impl Flow<'_> {
     }
 }
 impl Slot {
-    fn chain_body(
-        &mut self,
+    fn packed_inputs(
+        &self,
         d: &MlxDevice,
         r: &mut KernelRegistry,
         e: &mut CommandEncoder,
         w: &Weights,
-        batch: state::Batch,
         xs: &[MlxBuffer],
     ) -> Result<()> {
         let q = &xs[0];
@@ -196,15 +195,7 @@ impl Slot {
             [(query, &row.q), (gate, &row.gate)],
             dense,
         )?;
-        self.encode_attention(d, r, e, w, batch)?;
-        let row = &self.row;
-        w.attention_output()?.dispatch(
-            e,
-            r,
-            d,
-            &row.gated.with_shape(vec![1, row.gated.element_count()])?,
-            &row.raw[2],
-        )?;
+
         Ok(())
     }
 }
@@ -368,7 +359,32 @@ pub(in super::super::super) fn run(
                     valid: 1,
                 }],
             )?;
-            slot.chain_body(d, pipe.r, &mut e, w, batch, &inputs)?;
+            if let Some(wide) = t.ops.overlay_inputs.as_deref() {
+                // The ordinary GGML projections take F32. Local visits can
+                // broadcast one widened row; global and message paths need three.
+                // All readers fence their outputs before the next visit reuses it.
+                for (input, dst) in inputs.iter().zip(wide) {
+                    mlx_native::ops::elementwise::dispatch_cast_bf16_to_f32_with_encoder(
+                        &mut e,
+                        pipe.r,
+                        d.metal_device(),
+                        input,
+                        dst,
+                        WIDTH as u32,
+                    )?;
+                }
+                e.memory_barrier();
+                let rows = if streams == 1 {
+                    [&wide[0]; 3]
+                } else {
+                    wide.each_ref()
+                };
+                slot.row.project_inputs(d, pipe.r, &mut e, w, rows)?;
+            } else {
+                slot.packed_inputs(d, pipe.r, &mut e, w, &inputs)?;
+            }
+            slot.encode_attention(d, pipe.r, &mut e, w, batch)?;
+            slot.project_output(d, pipe.r, &mut e, w)?;
             let residual = pipe.pool.v()?;
             let save = if v.physical % 6 == 0 {
                 Some(pipe.pool.v()?)

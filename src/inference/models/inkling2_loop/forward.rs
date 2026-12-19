@@ -61,7 +61,7 @@ struct Bank<'a> {
     glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
-    // Single-visit C3 and the reduced B2 fixture use host depth instead.
+    // The reduced B2 fixture uses host depth instead.
     depth: Option<state::ordered::gate::Controller>,
     draft: Option<draft::Model>,
     // At most one in-flight joint batch on this worker, independent of lane order.
@@ -433,6 +433,18 @@ impl<'a> Target<'a> {
             if let Some(glp) = &self.bank.glp {
                 count = count.min(glp.unmodified_span(logical));
             }
+            // The alternate MX down product needs sorted, decoded host rows.
+            // End the command chain before its first visit.
+            if self.ops.overlay_inputs.is_some() {
+                count = plan[logical..logical + count]
+                    .iter()
+                    .take_while(|v| {
+                        self.bank.layers[v.physical as usize]
+                            .matrix(profile::DOWN)
+                            .is_none()
+                    })
+                    .count();
+            }
             if count >= 2 && p.ffn.is_none() && !trace.enabled() && self.bank.depth.is_some() {
                 stages +=
                     sequence::native::chain::run(self, p, count, until).with_context(|| {
@@ -477,6 +489,7 @@ impl<'a> Target<'a> {
                 && w.width() == WIDTH
                 && self.bank.depth.is_some()
                 && !trace.enabled()
+                && self.ops.overlay_inputs.is_none()
                 && slot.steering.is_none()
             {
                 ensure!(

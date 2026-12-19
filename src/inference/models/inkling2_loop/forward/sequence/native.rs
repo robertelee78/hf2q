@@ -192,6 +192,27 @@ impl Slot {
     fn device_attention_check(&self) -> bool {
         self.row.q.shape()[0] >= 28
     }
+    fn project_output(
+        &self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        e: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+    ) -> Result<()> {
+        let row = &self.row;
+        let rows = row.gated.shape()[0];
+        let gated = row
+            .gated
+            .with_shape(vec![rows, row.gated.element_count() / rows])?;
+        if let Some(matrix) = w.matrix("attn_output.weight") {
+            matrix.dense(e, r, d, &gated, &row.raw[2])?;
+        } else {
+            w.attention_output()?
+                .dispatch(e, r, d, &gated, &row.raw[2])?;
+        }
+        Ok(())
+    }
+
     fn encode_attention_output(
         &self,
         batch: state::Batch,
@@ -204,16 +225,7 @@ impl Slot {
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
         let row = &self.row;
-        let rows = row.gated.shape()[0];
-        let gated = row
-            .gated
-            .with_shape(vec![rows, row.gated.element_count() / rows])?;
-        if let Some(matrix) = w.matrix("attn_output.weight") {
-            matrix.dense(e, r, d, &gated, &row.raw[2])?;
-        } else {
-            w.attention_output()?
-                .dispatch(e, r, d, &gated, &row.raw[2])?;
-        }
+        self.project_output(d, r, e, w)?;
         // Each check ORs into one idle expert flag. Reset once, before the
         // submission, and never reuse the flag until the attention fence.
         let gate_check = gates.first().is_some_and(depth::Gate::device_check);

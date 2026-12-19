@@ -57,13 +57,16 @@ impl<'a> ProfileTarget<'a> {
                 identity: sha256.to_owned(),
                 shared,
                 layers,
-                depth: None,
+                depth: Some(state::ordered::gate::Controller::new(d)?),
                 glp: None,
                 draft: None,
                 joint: RefCell::default(),
                 _queue: queue,
             });
-            Target::new(worker, bank, pool, capacity, VOCAB)
+            let mut target = Target::new(worker, bank, pool, capacity, VOCAB)?;
+            let plane = || alloc(d, DType::F32, &[1, WIDTH]);
+            target.ops.overlay_inputs = Some(Box::new([plane()?, plane()?, plane()?]));
+            Ok(target)
         })?;
         target.observe()?;
         Ok(Self(target))
