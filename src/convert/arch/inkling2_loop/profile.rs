@@ -6,7 +6,7 @@ use crate::backends::gguf::{types::MetaValue, writer::GgufWriter};
 use crate::core::bounded_file::StableRegularFile;
 use crate::quantize::ggml_quants::GgmlType as Wire;
 use anyhow::{ensure, Context, Result};
-use mlx_native::{GgmlType, GgufFile};
+use mlx_native::{gguf::GgufHeaderLimits, GgmlType, GgufFile};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Seek, Write};
@@ -16,6 +16,8 @@ mod calibration;
 mod convert;
 pub(crate) use calibration::{Calibration, CORPUS};
 pub(super) use convert::convert;
+#[cfg(test)]
+pub(crate) use convert::stream_source;
 
 pub(crate) const DENSE: [&str; 4] = [
     "attn_q.weight",
@@ -148,6 +150,54 @@ fn policy() -> Value {
         "arithmetic":ARITHMETIC,
         "gates_sha256":digest(include_bytes!("../../../../scripts/fixtures/adr070-gates.json")),
     })
+}
+
+pub(crate) struct Overlay {
+    pub file: GgufFile,
+    pub profile: Profile,
+    backing: StableRegularFile,
+}
+impl Overlay {
+    pub(crate) fn open(
+        path: &Path,
+        profile: Profile,
+        c2: &str,
+        imatrix: &str,
+        sha: &str,
+    ) -> Result<Self> {
+        let binding = Binding::new(profile, c2, imatrix)?;
+        let mut backing = StableRegularFile::open_exact(path, binding.bytes()?)?
+            .context("missing or wrong-sized Inkling C3 overlay")?;
+        let file = GgufFile::from_file_with_limits(
+            backing.try_clone()?,
+            GgufHeaderLimits {
+                max_read_bytes: 1 << 20,
+                max_declared_allocation_bytes: 2 << 20,
+                max_metadata_entries: 2,
+                max_tensors: profile.plan().count() as u64,
+                max_string_bytes: 1 << 16,
+                max_total_array_elements: 1,
+                max_nesting_depth: 1,
+            },
+        )?;
+        binding.check(&file)?;
+        ensure!(
+            backing.sha256()?.as_deref() == Some(sha),
+            "C3 overlay SHA-256 mismatch"
+        );
+        Ok(Self {
+            file,
+            profile,
+            backing,
+        })
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.backing.is_stable()?,
+            "C3 overlay changed during placement"
+        );
+        Ok(())
+    }
 }
 
 struct Binding {

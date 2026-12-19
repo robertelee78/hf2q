@@ -3,7 +3,7 @@
 //! Resource admission does not establish H activation or product qualification.
 use super::{experts, vision::Tower};
 use crate::arch::entries::inkling2_loop::{Visit, VisitPlan, TAPS};
-use crate::convert::arch::inkling2_loop::VerifiedSet;
+use crate::convert::arch::inkling2_loop::{profile, VerifiedSet};
 use admission::Route;
 use anyhow::{ensure, Context, Result};
 use half::bf16;
@@ -24,6 +24,10 @@ pub mod joint;
 mod load;
 mod moe;
 mod ops;
+mod packed;
+pub use packed::ProfileTarget;
+#[cfg(test)]
+mod profile_proof;
 #[cfg(test)]
 mod proof;
 mod sequence;
@@ -57,7 +61,7 @@ struct Bank<'a> {
     glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
-    // Shared immutable exponential and tanh maps; absent only for the reduced B2 fixture.
+    // Single-visit C3 and the reduced B2 fixture use host depth instead.
     depth: Option<state::ordered::gate::Controller>,
     draft: Option<draft::Model>,
     // At most one in-flight joint batch on this worker, independent of lane order.
@@ -471,6 +475,7 @@ impl<'a> Target<'a> {
                 .with_context(|| format!("position {} visit {logical} {v:?} FFN", self.cursor))?;
             } else if stages < budget
                 && w.width() == WIDTH
+                && self.bank.depth.is_some()
                 && !trace.enabled()
                 && slot.steering.is_none()
             {
@@ -638,7 +643,10 @@ struct Trace {
     #[cfg(test)]
     tape: Option<proof::Tape>,
     #[cfg(test)]
-    imatrix: Option<(usize, crate::convert::arch::inkling2_loop::profile::Calibration)>,
+    imatrix: Option<(
+        usize,
+        crate::convert::arch::inkling2_loop::profile::Calibration,
+    )>,
 }
 impl Trace {
     fn enabled(&self) -> bool {

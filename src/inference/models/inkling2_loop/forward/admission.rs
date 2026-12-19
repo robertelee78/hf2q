@@ -268,6 +268,22 @@ pub(super) fn reserve(
     )
 }
 
+pub(super) fn reserve_overlay(
+    d: &MlxDevice,
+    path: &Path,
+    set: &VerifiedSet,
+    overlay: &super::profile::Overlay,
+    identity: &str,
+    capacity: usize,
+) -> Result<Lease> {
+    let plan = Plan::for_overlay(set, overlay, capacity, page_size()?)?;
+    let mut lease = acquire(resident_memory::process(), path, identity, plan, || {
+        Sample::read(d)
+    })?;
+    lease.report.arithmetic = super::profile::ARITHMETIC;
+    Ok(lease)
+}
+
 fn acquire(
     ledger: &Arc<Ledger>,
     path: &Path,

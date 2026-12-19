@@ -130,10 +130,37 @@ impl Slot {
         };
         self.encode_attention_output(batch, o, w, &mut e, gates)?;
         self.writer(o, w, batch, data, false, trace, Some(e))?;
+        #[cfg(test)]
+        if let Some((q, k, v)) = &_uploads {
+            let inputs = [
+                q,
+                k.as_ref().unwrap_or(q),
+                v.as_ref().unwrap_or(q),
+                &self.row.gated,
+            ];
+            let outputs = [
+                &self.row.q,
+                &self.row.raw[0],
+                &self.row.raw[1],
+                &self.row.raw[2],
+            ];
+            for (i, name) in profile::DENSE.into_iter().enumerate() {
+                if let Some(m) = w.matrix(name).filter(|m| m.audit.is_some()) {
+                    profile_proof::audit(
+                        m,
+                        inputs[i].as_logical_slice()?,
+                        &[0],
+                        outputs[i].as_logical_slice()?,
+                    )?;
+                }
+            }
+        }
         self.check_attention_output(o, w, gates, trace)?;
         #[cfg(test)]
         if let Some((logical, matrix)) = &mut trace.imatrix {
-            let (q, k, v) = _uploads.as_ref().context("missing serial calibration inputs")?;
+            let (q, k, v) = _uploads
+                .as_ref()
+                .context("missing serial calibration inputs")?;
             matrix.attention(
                 *logical,
                 [
@@ -181,7 +208,12 @@ impl Slot {
         let gated = row
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
-        w.attention_output()?.dispatch(e, r, d, &gated, &row.raw[2])?;
+        if let Some(matrix) = w.matrix("attn_output.weight") {
+            matrix.dense(e, r, d, &gated, &row.raw[2])?;
+        } else {
+            w.attention_output()?
+                .dispatch(e, r, d, &gated, &row.raw[2])?;
+        }
         // Each check ORs into one idle expert flag. Reset once, before the
         // submission, and never reuse the flag until the attention fence.
         let gate_check = gates.first().is_some_and(depth::Gate::device_check);
