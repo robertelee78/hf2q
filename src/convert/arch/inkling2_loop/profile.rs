@@ -14,7 +14,7 @@ use std::path::Path;
 
 mod calibration;
 mod convert;
-use calibration::{Calibration, CORPUS};
+pub(crate) use calibration::{Calibration, CORPUS};
 pub(super) use convert::convert;
 
 pub(crate) const DENSE: [&str; 4] = [

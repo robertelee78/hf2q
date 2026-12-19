@@ -130,7 +130,21 @@ impl Slot {
         };
         self.encode_attention_output(batch, o, w, &mut e, gates)?;
         self.writer(o, w, batch, data, false, trace, Some(e))?;
-        self.check_attention_output(o, w, gates, trace)
+        self.check_attention_output(o, w, gates, trace)?;
+        #[cfg(test)]
+        if let Some((logical, matrix)) = &mut trace.imatrix {
+            let (q, k, v) = _uploads.as_ref().context("missing serial calibration inputs")?;
+            matrix.attention(
+                *logical,
+                [
+                    q.as_logical_slice()?,
+                    k.as_ref().unwrap_or(q).as_logical_slice()?,
+                    v.as_ref().unwrap_or(q).as_logical_slice()?,
+                    self.row.gated.as_logical_slice()?,
+                ],
+            )?;
+        }
+        Ok(())
     }
     fn encode_gated(
         &mut self,
