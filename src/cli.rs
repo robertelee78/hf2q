@@ -515,11 +515,15 @@ pub struct ConvertCliArgs {
     )]
     pub experimental_catalog: Option<String>,
 
-    /// Convert a pinned local checkpoint to an immutable .hf2q.json bundle.
+    /// Convert a pinned local checkpoint or a verified Inkling bundle.
     /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
     /// requires --quant bf16 and includes vision unless --text-only. Inkling
-    /// (inkling2_loop) requires --quant inkling2-source-preserved and always
-    /// includes vision and bundled MTP. Reuse requires full verification.
+    /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
+    /// directory, including vision and MTP. Only a verified .hf2q.json can
+    /// be the input to q8_0/q6_k/q5_k_m/q4_k_m. These write a dependent
+    /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
+    /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration
+    /// file and its independently recorded digest.
     #[arg(
         long, value_parser = ["qwen4exp", "qwen4exp-b2", "inkling2_loop"],
         requires_all = ["hf_dir", "quant", "output"],
@@ -622,8 +626,9 @@ pub struct ConvertCliArgs {
     pub quant: Option<String>,
 
     /// Destination file or existing directory. DeepSeek-V4.1 text/default
-    /// and experimental family conversions require .hf2q.json and publish
-    /// an immutable GGUF set; --mmproj and other families write one GGUF.
+    /// and experimental family bundles require .hf2q.json and publish an
+    /// immutable GGUF set. Inkling overlays require a new .c3.gguf file.
+    /// --mmproj and other families write one GGUF.
     /// Remote models default to the managed model directory. No implicit overwrites.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
