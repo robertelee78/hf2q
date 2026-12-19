@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """C3 developer report. A probe can falsify a route, never qualify one.
 
+Before converting any profile, run the ignored c3_freeze_control test with
+HF2Q_INKLING_C2 set to the verified bundle and HF2Q_INKLING_C3_DIR set to a
+new ROOT path. Pin the printed control and imatrix SHA-256 values. The separate
+c3_freeze_imatrix test suffices for conversion alone, not for this comparison.
+
 Run at the trusted freeze. ROOT contains control.json, imatrix.json, logits.f32le,
 NAME.c3.gguf, NAME.conversion.json and NAME/{probe.json,logits.f32le}.
 Optional reviewer plan JSON: {seal, merge_ns, c2, overlay_sha256, cells}, where
