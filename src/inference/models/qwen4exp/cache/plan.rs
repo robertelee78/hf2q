@@ -161,11 +161,24 @@ impl Plane {
         }
     }
 
+    // Only the last, still-open pool and fixed states can be overwritten.
+    fn stable_rows(self, cursor: Cursor) -> usize {
+        match self.length {
+            Length::Physical => cursor.physical,
+            Length::Groups => cursor.complete(),
+            Length::Fixed => 0,
+        }
+    }
+
+    pub(super) fn undo(self, progress: Progress) -> std::ops::Range<usize> {
+        let cursor = progress.cursor(self.stream);
+        self.stable_rows(cursor) * self.row_bytes..self.rows(cursor) * self.row_bytes
+    }
+
     pub(super) fn change(self, from: Progress, to: Progress) -> std::ops::Range<usize> {
         let old = from.cursor(self.stream);
         let new = to.cursor(self.stream);
         let end = self.rows(new);
-        // The last pooled row is provisional while a block is still open.
         let first = if old == new {
             end
         } else {

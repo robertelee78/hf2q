@@ -332,15 +332,20 @@ fn charged_slot_holds_a_real_anchor_and_rollback_at_every_cut() -> Result<()> {
         assert_eq!(state.progress().target.physical, retain);
         assert_eq!(state.progress().mtp.physical, retain);
     }
-    let image = state.snapshot(slot.anchor as usize)?;
+    let mut prompt = cache::Prompt::default();
+    prompt.save(&state, slot.anchor as usize)?;
+    let ticket = state.ticket();
+    prompt.rewind(&mut state)?;
+    assert_ne!(ticket, state.ticket());
+    assert_eq!(state.progress().target.physical, 8);
+    assert_eq!(state.progress().mtp.physical, 8);
     assert_eq!(
-        image.bytes.len(),
-        state.owned().total()? + cache::Anchor::OVERHEAD
-    );
-    assert_eq!(
-        image.bytes.len().next_multiple_of(capacity().page) as u64,
+        cache.prompt_bytes()?.next_multiple_of(capacity().page) as u64,
         slot.anchor
     );
+    let full = state.owned().total()? + cache::Anchor::OVERHEAD;
+    assert_eq!(state.snapshot(full)?.bytes.len(), full);
+    assert!(state.snapshot(full - 1).is_err());
     Ok(())
 }
 

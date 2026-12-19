@@ -149,9 +149,8 @@ impl Slot {
     fn new(plan: &cache::Plan, context: usize, window: ple::Envelope, page: usize) -> Result<Self> {
         let mut slot = Self::default();
         let payload = plan.bytes(context, true)?.total()?;
-        // One full host image per slot. Its codec is contiguous, without
-        // the allocation padding of live device planes.
-        slot.anchor = (payload + cache::Anchor::OVERHEAD).next_multiple_of(page) as u64;
+        // One live prompt mark per slot, sharing the immutable prefix.
+        slot.anchor = plan.prompt_bytes()?.next_multiple_of(page) as u64;
         for &plane in plan.planes() {
             use cache::Component::*;
             let n = plane.capacity(context, false) * plane.row_bytes;
