@@ -650,7 +650,11 @@ impl Flash1017 {
             #[cfg(test)]
             let direct = direct && !DISABLE_DIRECT_GATHER.get();
             let state = if direct {
-                graph.embed_compact(tokens, scratch)?
+                graph.embed_compact(
+                    tokens,
+                    &mut scratch.compact_ids,
+                    scratch.compact_state.take(),
+                )?
             } else if reuse {
                 let previous = scratch.embedding.take().filter(|a| a.ids.element_count() == rows);
                 let arena = graph.embed_into(tokens, previous)?;
@@ -777,7 +781,8 @@ impl<'a> Encode<'a, '_> {
     fn embed_compact(
         &mut self,
         tokens: &[u32],
-        scratch: &mut PromptScratch<'_>,
+        ids: &mut Option<MlxBuffer>,
+        previous: Option<MlxBuffer>,
     ) -> Result<MlxBuffer> {
         use mlx_native::ops::embedding_dense::{embedding_gather_bf16_hc4, EmbeddingDenseParams};
         let table = self.weights.raw_matrix_ref("token_embd.weight")?;
@@ -787,7 +792,7 @@ impl<'a> Encode<'a, '_> {
             table.shape == [vocab, hidden],
             "V4.1 token embedding shape drift"
         );
-        let ids = match &mut scratch.compact_ids {
+        let ids = match ids {
             Some(ids) => ids,
             slot => slot.insert(alloc(
                 self.device,
@@ -797,7 +802,7 @@ impl<'a> Encode<'a, '_> {
             )?),
         };
         ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
-        let state = match scratch.compact_state.take() {
+        let state = match previous {
             Some(state) => state,
             None => alloc(
                 self.device,

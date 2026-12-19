@@ -61,6 +61,8 @@ pub(super) struct EncodeScratch {
     next: [Option<(usize, usize)>; MAX_SLOTS],
     // Only a receipt. The sorted selection and rows stay in the reader.
     pub(super) primed: bool,
+    // Solo full-width residual, completely overwritten by the next gather.
+    pub(super) residual: Option<MlxBuffer>,
     pub(super) pool: MlxBufferPool,
 }
 
@@ -274,6 +276,7 @@ impl Flash1017 {
         // or verification. A matching width already passed Step::Encode's
         // row minimum; the next anchor must still leave a full replay span.
         let mut scratch = MlxBufferPool::new();
+        let mut residual = None;
         let mut primed = false;
         if let Some(saved) = previous {
             let mut same = true;
@@ -297,6 +300,7 @@ impl Flash1017 {
             }
             if same {
                 primed = saved.primed;
+                residual = saved.residual;
                 scratch = saved.pool;
                 // Exact buckets only. Retire untouched roots before growing
                 // a score plane so old and new high-water marks don't add.
@@ -458,14 +462,17 @@ impl Flash1017 {
         let mut split_tails = None;
         // Outlive all command drains, including on a late read error.
         let mut bindings: [gather::TailRows; MAX_SLOTS] = Default::default();
+        let whole = grouped
+            && count == 1
+            && total == 2048
+            && lanes[0].step == Step::Encode
+            && lanes[0].image.is_none();
+        // Keep CPU uploads local to this submission, even across early drains.
+        let mut compact_ids = None;
         let encoded = (|| -> Result<()> {
             let mut graph = Encode {
                 session: &mut session,
-                split_router: grouped
-                    && count == 1
-                    && total == 2048
-                    && lanes[0].step == Step::Encode
-                    && lanes[0].image.is_none(),
+                split_router: whole,
                 registry,
                 device,
                 cfg,
@@ -489,10 +496,22 @@ impl Flash1017 {
             #[cfg(test)]
             let decode = decode && !trace::capturing();
             let packed = count > 1 && decode && (draft.is_none() || bank.is_some());
+            let compact = whole
+                && retain
+                && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
+                    == mlx_native::GgmlType::BF16;
+            #[cfg(test)]
+            let compact = compact && !DISABLE_DIRECT_GATHER.get();
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
                 graph.prepare_phases(graph.rotary, lane.start)?;
-                if !packed {
+                if compact {
+                    states[lane.order] = Some(graph.embed_compact(
+                        lane.tokens,
+                        &mut compact_ids,
+                        residual.take(),
+                    )?);
+                } else if !packed {
                     states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
                 }
             }
@@ -592,6 +611,9 @@ impl Flash1017 {
                                 &input,
                             )?;
                             if lane.step == Step::Encode {
+                                if compact {
+                                    residual = Some(input);
+                                }
                                 continue;
                             }
                             lane.cropped = ced::tail_mask(lane.image.map(|x| &x.mask), graph.rows)?;
@@ -760,6 +782,7 @@ impl Flash1017 {
             self.encode_scratch = Some(EncodeScratch {
                 next,
                 primed: prime,
+                residual,
                 pool: scratch,
             });
         }

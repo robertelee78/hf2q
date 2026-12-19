@@ -122,6 +122,50 @@ fn trained_solo_engram_preview() -> Result<()> {
 
 #[test]
 #[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_compact_solo_encode() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_model(8192)?;
+    let anchor = model.cache_at(3)?.snapshot()?;
+    let ids: Vec<u32> = (2000..2000 + 3 * 2048 + 384).collect();
+    let mut expected = None;
+    for pair in 0..=6 {
+        for direct in [pair % 2 == 0, pair % 2 != 0] {
+            model.cache_at(3)?.restore(&anchor)?;
+            let mut digest = Sha256::new();
+            let mut elapsed = [0; 3];
+            for (i, ns) in elapsed.iter_mut().enumerate() {
+                let (tokens, suffix) = ids[i * 2048..].split_at(2048);
+                let old = DISABLE_DIRECT_GATHER.replace(!direct);
+                let start = std::time::Instant::now();
+                let encoded = model.encode_solo(3, tokens, suffix, None);
+                *ns = start.elapsed().as_nanos();
+                DISABLE_DIRECT_GATHER.set(old);
+                assert!(encoded?[0].is_none());
+                model.cache_at(3)?.write_image(&mut digest)?;
+                let scratch = model.encode_scratch.as_mut().context("missing scratch")?;
+                assert_eq!(scratch.residual.is_some(), direct);
+                if let Some(state) = &mut scratch.residual {
+                    assert_eq!(state.dtype(), DType::BF16);
+                    if pair == 0 {
+                        state.as_mut_slice::<u16>()?.fill(0x7fc0);
+                    }
+                }
+            }
+            let mut out = model.serve_batch(&[(3, &ids[6144..], &[], Some(0))])?;
+            assert!(model.encode_scratch.is_none());
+            let logits = out.pop().flatten().context("missing Replay logits")?;
+            digest.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+            model.cache_at(3)?.write_image(&mut digest)?;
+            let digest = hex::encode(digest.finalize());
+            assert_eq!(expected.get_or_insert_with(|| digest.clone()), &digest);
+            eprintln!("COMPACT_SOLO {pair} {direct} {elapsed:?} {digest}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
 fn trained_packed_engram_lead() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut model = served_model(4096)?;
