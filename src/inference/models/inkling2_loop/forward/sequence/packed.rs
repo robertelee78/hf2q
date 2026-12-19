@@ -125,8 +125,8 @@ pub(in super::super) fn attend(
     project("attn_gate.weight", q, false, |r| &mut r.gate)?;
 
     drop(registry);
-    let weight = w.get("attn_output.weight")?;
-    let gated = alloc(d, DType::F32, &[n, weight.shape()[1]])?;
+    let weight = w.attention_output()?;
+    let gated = alloc(d, DType::F32, &[n, template.gated.element_count()])?;
     let output = alloc(d, DType::F32, &[n, WIDTH])?;
     planes.push(Plane::new(&gated, template, false, |r| &mut r.gated)?);
     planes.push(Plane::new(&output, template, true, |r| &mut r.raw[2])?);
@@ -139,12 +139,11 @@ pub(in super::super) fn attend(
             b.slot
                 .encode_attention(d, &mut b.ops.registry.borrow_mut(), &mut e, w, batch)?;
         }
-        state::dispatch_ordered_projection(
+        weight.dispatch(
             &mut e,
             &mut branches[0].ops.registry.borrow_mut(),
             d,
             &gated,
-            weight,
             &output,
         )?;
         let writes = branches

@@ -180,7 +180,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// classifier, its shader and tests, and the version pair changed.
 /// Re-reviewed 0.29.32 -> 0.29.33 (`dd63a79` -> `ea46d17`): only the Inkling
 /// attention projections, expert repair loop, tests and version pair changed.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.33";
+/// Re-reviewed 0.29.33 -> 0.29.34 (`ea46d17` -> `44a5972`): only Inkling
+/// projections, expert and activation kernels, tests and version pair changed.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.34";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

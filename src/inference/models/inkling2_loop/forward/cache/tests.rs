@@ -623,19 +623,18 @@ fn joined_deadlines_and_faults() -> Result<()> {
         .into_iter()
         .chain([(0, "ffn_norm.weight", "nonfinite Inkling depth output")])
     {
-        let replace = |t: &mut Target<'_>, value: bf16| replace_dense(t, physical, name, value);
         if physical == 6 {
             for logical in [18, 30] {
                 t.begin_row(7, true)?;
                 let first = t.resume_row(logical * 2, end)?;
                 assert_eq!(first.stages, logical * 2);
                 assert!(first.result.is_pending());
-                let saved = replace(&mut t, bf16::NAN)?;
+                let restore = poison_projection(&mut t, physical, name)?;
                 let err = t
                     .resume_row(4, end)
                     .err()
                     .context("repeated NaN was not rejected in the same slice")?;
-                replace(&mut t, saved)?;
+                restore(&mut t)?;
                 let msg = format!("{err:#}");
                 assert!(
                     msg.contains(diagnostic)
@@ -653,14 +652,14 @@ fn joined_deadlines_and_faults() -> Result<()> {
                 )?;
             }
         }
-        let prior = replace(&mut t, bf16::NAN)?;
+        let restore = poison_projection(&mut t, physical, name)?;
         let error = format!(
             "{:#}",
             t.token(7)
                 .err()
                 .context("invalid attention was published")?
         );
-        replace(&mut t, prior)?;
+        restore(&mut t)?;
         assert!(
             error.contains("joined")
                 && error.contains(diagnostic)
@@ -679,6 +678,41 @@ fn joined_deadlines_and_faults() -> Result<()> {
         t.trim(1024)?;
     }
     Ok(())
+}
+
+// The output bank is immutable and has no dense copy. Swap in a mixed
+// bank whose first literal row poisons exactly output column zero.
+fn poison_projection(
+    t: &mut Target<'_>,
+    physical: usize,
+    name: &'static str,
+) -> Result<impl FnOnce(&mut Target<'_>) -> Result<()>> {
+    enum Saved {
+        Output(Box<state::PackedOutput>),
+        Dense(bf16),
+    }
+    let saved = if name == "attn_output.weight" {
+        let bad = state::PackedOutput::load(t.ops.device, |row, words| {
+            words.fill(0x3800);
+            if row == 0 {
+                words[0] = bf16::NAN.to_bits();
+            }
+            Ok(())
+        })?;
+        let layer = &mut Rc::get_mut(&mut t.bank).unwrap().layers[physical];
+        Saved::Output(layer.output.replace(Box::new(bad)).unwrap())
+    } else {
+        Saved::Dense(replace_dense(t, physical, name, bf16::NAN)?)
+    };
+    Ok(move |t: &mut Target<'_>| {
+        match saved {
+            Saved::Output(bank) => Rc::get_mut(&mut t.bank).unwrap().layers[physical].output = Some(bank),
+            Saved::Dense(value) => {
+                replace_dense(t, physical, name, value)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn replace_dense(t: &mut Target<'_>, physical: usize, name: &str, value: bf16) -> Result<bf16> {
@@ -732,12 +766,11 @@ fn prompt_tiles() -> Result<()> {
             for (budget, finish_ffn) in [(1, true), (2, false), (2, true)] {
                 t.begin_prefill(&ids, true)?;
                 assert_eq!(t.resume_row(36, deadline())?.stages, 36);
-                let name = "attn_output.weight";
-                let saved = replace_dense(&mut t, 6, name, bf16::NAN)?;
+                let restore = poison_projection(&mut t, 6, "attn_output.weight")?;
                 let tile = t.tile.take().unwrap();
                 let mut time = [true, finish_ffn].into_iter();
                 let result = tile.resume(&mut t, budget, || time.next().unwrap_or(false));
-                replace_dense(&mut t, 6, name, saved)?;
+                restore(&mut t)?;
                 let error = result
                     .err()
                     .context("accepted nonfinite prompt projection")?;

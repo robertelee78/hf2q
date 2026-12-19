@@ -32,12 +32,11 @@ impl Slot {
         let residual = alloc(d, DType::F32, &shape)?;
         let mut r = o.registry.borrow_mut();
         let row = &self.row;
-        state::dispatch_ordered_projection(
+        w.attention_output()?.dispatch(
             &mut e,
             &mut r,
             d,
             &row.gated.with_shape(vec![1, row.gated.element_count()])?,
-            w.get("attn_output.weight")?,
             &row.raw[2],
         )?;
         let finish = match saved.as_ref() {
