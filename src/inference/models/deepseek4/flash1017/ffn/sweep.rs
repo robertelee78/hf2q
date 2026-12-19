@@ -2,7 +2,7 @@
 //! independent routed products can use a wider map without changing a fold.
 use super::*;
 
-fn lane(buf: &MlxBuffer, index: usize, rows: usize, width: usize) -> Result<MlxBuffer> {
+pub(super) fn lane(buf: &MlxBuffer, index: usize, rows: usize, width: usize) -> Result<MlxBuffer> {
     let count = rows * width;
     let offset = index * count * buf.dtype().size_of();
     ensure!(

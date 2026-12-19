@@ -331,6 +331,7 @@ impl Draft {
         let invalid = target.device.alloc_buffer(4, DType::U32, vec![1])?;
         let mut graph = Encode {
             session: target.session,
+            split_router: false,
             registry: target.registry,
             device: target.device,
             cfg: target.cfg,
@@ -649,6 +650,7 @@ fn submit(
         .map(crate::inference::native_observation::session)?;
     let mut graph = Encode {
         session: &mut session,
+        split_router: false,
         registry,
         device,
         cfg: &model.cfg,

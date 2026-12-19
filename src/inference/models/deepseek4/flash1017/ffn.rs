@@ -189,14 +189,29 @@ impl Encode<'_, '_> {
             if matches!(self.shape, DeepSeek41Shape::Main) && w.buffer.dtype() == DType::BF16
             {
                 self.session.barrier_between(&[x, w.buffer], &[&out]);
-                dispatch_deepseek41_served_router_mm(
-                    self.session.encoder_mut(),
-                    self.registry,
-                    self.device,
-                    x,
-                    w.buffer,
-                    &out,
-                )?;
+                let mut route = |input: &MlxBuffer, output: &MlxBuffer| {
+                    dispatch_deepseek41_served_router_mm(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        input,
+                        w.buffer,
+                        output,
+                    )
+                };
+                if self.split_router {
+                    // At 1707 rows native switches from 2048-wide partial
+                    // sums to a single K fold. Keep the 512-row arithmetic
+                    // on disjoint views; the routed products stay wide.
+                    for half in 0..2 {
+                        let input = sweep::lane(x, half, 1024, self.shape.hidden_dim())?;
+                        let output = sweep::lane(&out, half, 1024, n)?;
+                        route(&input, &output)?;
+                    }
+                    self.session.barrier();
+                } else {
+                    route(x, &out)?;
+                }
             } else if w.buffer.dtype() == DType::BF16 {
                 self.dense_bf16_into(x, w.buffer, &out)?;
             } else {

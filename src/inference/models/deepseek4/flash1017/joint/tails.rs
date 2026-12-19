@@ -32,6 +32,7 @@ impl Tails {
         let mut scratch = MlxBufferPool::new();
         let mut graph = Encode {
             session: &mut *target.session,
+            split_router: false,
             registry: &mut *target.registry,
             invalid: &invalid,
             ..*target

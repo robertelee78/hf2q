@@ -58,6 +58,7 @@ impl Draft {
                 let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
                 let mut graph = Encode {
                     session: &mut session,
+                    split_router: false,
                     registry,
                     device,
                     cfg: &model.cfg,
