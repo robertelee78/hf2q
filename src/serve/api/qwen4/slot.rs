@@ -89,8 +89,16 @@ impl Slot {
                 }
             }
         }
-        // Free the previous allocation *before* replacing it. This also
-        // prevents a shorter conversation observing stale physical tails.
+        // Reuse only this worker's storage. Neither conversation history nor
+        // the alternate prompt checkpoint may span an identity or LCP miss.
+        if self.current.as_mut().is_some_and(|c| c.reset_for(&plan)) {
+            if let Some(saved) = &mut self.prompt {
+                if !saved.reset_for(&plan) {
+                    self.prompt = None;
+                }
+            }
+            return Ok(0);
+        }
         self.finish(false)?;
         self.current = Some(Cache::allocate(
             plan,
@@ -156,6 +164,49 @@ mod tests {
             |r| Ok(Payload::Host(&zero[..r.rows * r.plane.row_bytes])),
         )?;
         tx.prepare(1)?.publish();
+        Ok(())
+    }
+
+    #[test]
+    fn new_prompt_never_exposes_recycled_fixed_planes_or_anchor() -> Result<()> {
+        let mut identity = tests::identity();
+        identity.native_mtp = None;
+        identity.extensions.clear();
+        let plan = tests::tiny(&identity)?;
+        let bytes = plan.bytes(8, false)?.total()?;
+        let mut slot = Slot::new(8, bytes, bytes);
+        slot.select(Backend::Host, plan.clone(), &[1, 2, 3])?;
+        append(&mut slot, 1)?;
+        append(&mut slot, 2)?;
+        slot.checkpoint()?;
+        append(&mut slot, 3)?;
+        let old = [
+            slot.current.as_ref().unwrap().ticket(),
+            slot.prompt.as_ref().unwrap().ticket(),
+        ];
+        identity.conversation[0] ^= 1;
+        let fresh = tests::tiny(&identity)?;
+        assert_eq!(slot.select(Backend::Host, fresh.clone(), &[1, 2, 3, 4])?, 0);
+        for (cache, ticket) in [
+            slot.current.as_mut().unwrap(),
+            slot.prompt.as_mut().unwrap(),
+        ]
+        .into_iter()
+        .zip(old)
+        {
+            assert!(cache.transaction(ticket, bytes).is_err());
+            assert_eq!(cache.plan().fingerprint(), fresh.fingerprint());
+            for p in cache.plan().planes() {
+                assert!(cache.read(p.component)?.is_empty());
+            }
+        }
+        append(&mut slot, 7)?;
+        slot.checkpoint()?;
+        append(&mut slot, 8)?;
+        assert_eq!(slot.select(Backend::Host, fresh.clone(), &[7, 9])?, 1);
+        assert_eq!(slot.select(Backend::Host, fresh, &[5, 6])?, 0);
+        slot.finish(false)?;
+        assert!(slot.current.is_none() && slot.prompt.is_none());
         Ok(())
     }
 

@@ -74,7 +74,7 @@ impl<'d> Lane<'d> {
         })
     }
 
-    fn step(&mut self, ids: &[u32], cancel: &dyn Fn() -> bool) -> Result<&mut [f32]> {
+    fn step(&mut self, ids: &[u32], cancel: &dyn Fn() -> bool, emit: bool) -> Result<()> {
         ensure!(
             !cancel() && !self.shutdown.load(Acquire),
             "cancelled Qwen4 window"
@@ -85,24 +85,24 @@ impl<'d> Lane<'d> {
         // A native failure can invalidate device state. Decoder/protocol
         // failures are lane-local and only invalidate the active transaction.
         self.fatal = true;
-        let output = self.graph.step(
-            cache,
-            &mut self.table,
-            forward::Window {
-                tokens: &self.tokens,
-                media: forward::Media::default(),
-                pending_limit: self.pending,
-                cancel: self.shutdown,
-            },
-        )?;
-        let width = VOCAB as usize;
-        ensure!(
-            output.logits.len() == ids.len() * width,
-            "bad Qwen4 head shape"
-        );
+        let window = forward::Window {
+            tokens: &self.tokens,
+            media: forward::Media::default(),
+            pending_limit: self.pending,
+            cancel: self.shutdown,
+        };
+        if emit {
+            let output = self.graph.step(cache, &mut self.table, window)?;
+            ensure!(
+                output.logits.len() == VOCAB as usize,
+                "bad Qwen4 head shape"
+            );
+            self.logits = output.logits;
+        } else {
+            self.graph.prefix(cache, &mut self.table, window)?;
+        }
         self.fatal = false;
-        self.logits = output.logits;
-        Ok(&mut self.logits[(ids.len() - 1) * width..])
+        Ok(())
     }
 }
 
@@ -113,15 +113,17 @@ impl Graph for Lane<'_> {
             .begin(self.device, self.descriptor, self.namespace, ids)?;
         let (last, prefix) = ids.split_last().context("empty Qwen4 prompt")?;
         for chunk in prefix[cached..].chunks(self.table.charge().envelope.tokens) {
-            self.step(chunk, cancel)?;
+            self.step(chunk, cancel, false)?;
         }
         ensure!(!cancel(), "cancelled Qwen4 prefill");
         self.slot.checkpoint()?;
-        Ok((cached, self.step(std::slice::from_ref(last), cancel)?))
+        self.step(std::slice::from_ref(last), cancel, true)?;
+        Ok((cached, &mut self.logits))
     }
 
     fn decode(&mut self, id: u32, cancel: &dyn Fn() -> bool) -> Result<&mut [f32]> {
-        self.step(&[id], cancel)
+        self.step(&[id], cancel, true)?;
+        Ok(&mut self.logits)
     }
 
     fn finish(&mut self, commit: bool) -> Result<()> {

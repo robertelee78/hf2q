@@ -131,6 +131,32 @@ mod tests {
     use crate::model_spec::parse_repository_spec;
 
     #[test]
+    fn transfer_bounds_prepared_tags_and_all_slots() -> Result<()> {
+        let mut config = EngineConfig {
+            requested_context: operator_settings::requested_context(Some(8192), None)
+                .map_err(anyhow::Error::msg)?,
+            experimental_qwen4_ple: Some(ple::Placement::SsdPrefetch),
+            engine_mode: EngineMode::SerialFifo,
+            ..Default::default()
+        };
+        let live = super::super::tests::capacity();
+        let mut limits = Limits::new(live, 0, Some(u64::MAX), None);
+        let weights = 64 << 30;
+        let peak = plan::before_transfer(weights, &config, &limits)?;
+        // Another 256 pages of BF16 require one more page of tags, even
+        // before conversion provides an exact projection inventory.
+        let page = live.page as u64;
+        let extra = 256 * page;
+        limits.effective_peak_limit = peak + extra + page - 1;
+        assert!(plan::before_transfer(weights + extra, &config, &limits).is_err());
+        limits.effective_peak_limit += 1;
+        plan::before_transfer(weights + extra, &config, &limits)?;
+        config.engine_mode = EngineMode::SlotAware { max_slots: 4 };
+        assert!(plan::before_transfer(weights, &config, &limits).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn hub_is_pinned_and_static_never_fetches() -> Result<()> {
         let root = tempfile::tempdir()?;
         let output = Some(root.path());

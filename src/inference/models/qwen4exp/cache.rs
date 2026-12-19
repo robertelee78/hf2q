@@ -97,6 +97,14 @@ pub struct Cache {
     storage: Vec<Storage>,
 }
 
+pub(super) struct ScanRow<'a> {
+    pub qkv: &'a MlxBuffer,
+    pub log_decay: &'a MlxBuffer,
+    pub beta: &'a MlxBuffer,
+    pub state: &'a MlxBuffer,
+    pub output: &'a MlxBuffer,
+}
+
 impl Cache {
     pub fn allocate(
         plan: Plan,
@@ -115,7 +123,11 @@ impl Cache {
                 plane.capacity(capacity, plan.packed),
             )?);
         }
-        Ok(Self {
+        Ok(Self::empty(plan, capacity, owned, storage))
+    }
+
+    fn empty(plan: Plan, capacity: usize, owned: Bytes, storage: Vec<Storage>) -> Self {
+        Self {
             plan,
             capacity,
             owned,
@@ -125,7 +137,21 @@ impl Cache {
                 revision: 0,
             },
             storage,
-        })
+        }
+    }
+
+    /// Same worker and backends, different prompt. Construct a new owner:
+    /// every plane, including fixed history, is empty at the zero cursor.
+    pub(crate) fn reset_for(&mut self, plan: &Plan) -> bool {
+        if self.plan.packed != plan.packed
+            || self.plan.planes != plan.planes
+            || self.plan.model_set() != plan.model_set()
+        {
+            return false;
+        }
+        let storage = std::mem::take(&mut self.storage);
+        *self = Self::empty(plan.clone(), self.capacity, self.owned, storage);
+        true
     }
 
     pub fn capacity(&self) -> usize {
@@ -167,6 +193,108 @@ impl Cache {
         self.visible(self.index(component)?)
     }
 
+    pub(super) fn scan_row(
+        &self,
+        layer: usize,
+        enc: &mut mlx_native::CommandEncoder,
+        reg: &mut mlx_native::KernelRegistry,
+        dev: &MlxDevice,
+        scratch: &mut MlxBuffer,
+        data: ScanRow<'_>,
+    ) -> Result<()> {
+        use mlx_native::ops::grouped_delta as gd;
+        let index = self.index(Component::Recurrent(layer))?;
+        let view;
+        let initial = match &self.storage[index] {
+            Storage::Metal(buffer) if self.progress.target.physical != 0 => {
+                if buffer.shape() == [32, 128, 128] {
+                    buffer
+                } else {
+                    view = buffer.with_shape(vec![32, 128, 128])?;
+                    &view
+                }
+            }
+            _ => {
+                let target = float_bytes_mut(scratch)?;
+                let committed = self.visible(index)?;
+                if committed.is_empty() {
+                    target.fill(0);
+                } else {
+                    ensure!(
+                        target.len() == committed.len(),
+                        "wrong Qwen4 recurrent extent"
+                    );
+                    target.copy_from_slice(committed);
+                }
+                &*scratch
+            }
+        };
+        let rows = data.qkv.shape()[0];
+        gd::dispatch_delta_grid(
+            enc,
+            reg,
+            dev,
+            gd::Rows::full(rows as u32),
+            gd::DeltaScan {
+                qkv: gd::Qkv::Packed(data.qkv),
+                log_decay: data.log_decay,
+                beta: data.beta,
+                initial,
+                state: data.state,
+                output: data.output,
+                capture: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Lend the native selector the committed range, never writable handles.
+    /// Host planes still require an upload; a fresh slot has no prefix.
+    pub(super) fn qsa_prefix(
+        &self,
+        layer: usize,
+        rows: usize,
+    ) -> Result<Option<mlx_native::ops::qsa::QsaPrefix<'_>>> {
+        if rows == 0 {
+            return Ok(None);
+        }
+        let k = self.index(Component::Keys(layer))?;
+        let v = self.index(Component::Values(layer))?;
+        match (&self.storage[k], &self.storage[v]) {
+            (Storage::Metal(keys), Storage::Metal(values)) => {
+                ensure!(
+                    self.visible(k)?.len() == rows * 1024 && self.visible(v)?.len() == rows * 1024,
+                    "inconsistent Qwen4 KV cursor"
+                );
+                Ok(Some(mlx_native::ops::qsa::QsaPrefix::new(
+                    keys, values, rows,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Only the complete groups of this committed single sequence can be
+    /// used directly. Packed sequences can reset the group phase mid-plane.
+    pub(super) fn qsa_pool_prefix(
+        &self,
+        layer: usize,
+        rows: usize,
+    ) -> Result<Option<mlx_native::ops::qsa::QsaPoolPrefix<'_>>> {
+        if rows < 4 || self.plan.packed {
+            return Ok(None);
+        }
+        let index = self.index(Component::Pools(layer))?;
+        let Storage::Metal(pools) = &self.storage[index] else {
+            return Ok(None);
+        };
+        ensure!(
+            self.visible(index)?.len() == rows.div_ceil(4) * 256,
+            "inconsistent Qwen4 pool cursor"
+        );
+        Ok(Some(mlx_native::ops::qsa::QsaPoolPrefix::new(pools, rows)))
+    }
+
     pub fn positions(
         &self,
         stream: Stream,
@@ -199,10 +327,48 @@ impl Cache {
 
     /// Acquire every mutable mapping *before* the first live byte changes.
     fn destinations(&mut self) -> Result<Destinations<'_>> {
+        Ok(self.destinations_exchanging(&mut [])?.0)
+    }
+
+    // The ordered exchange list comes only from the settled serial graph.
+    // Hold both roots exclusively, but don't change the owner until publish.
+    fn destinations_exchanging<'c, 's>(
+        &'c mut self,
+        rows: &'s mut [(usize, MlxBuffer)],
+    ) -> Result<(Destinations<'c>, Vec<Exchange<'c, 's>>)> {
         ensure!(self.ticket.revision < u64::MAX, "Qwen4 ticket exhausted");
         let mut slices = Vec::new();
         slices.try_reserve_exact(self.storage.len())?;
+        let mut exchanges = Vec::new();
+        exchanges.try_reserve_exact(rows.len())?;
+        let mut roots = rows.iter_mut().peekable();
         for (storage, &plane) in self.storage.iter_mut().zip(self.plan.planes()) {
+            if roots
+                .peek()
+                .is_some_and(|(layer, _)| plane.component == Component::Recurrent(*layer))
+            {
+                let (_, next) = roots.next().unwrap();
+                let Storage::Metal(old) = storage else {
+                    bail!("expected Qwen4 Metal cache")
+                };
+                ensure!(
+                    old.dtype() == DType::F32
+                        && next.dtype() == DType::F32
+                        && old.byte_offset() == 0
+                        && next.byte_offset() == 0
+                        && old.data_byte_len() == plane.row_bytes
+                        && next.data_byte_len() == plane.row_bytes
+                        && std::ptr::eq(old.metal_buffer().device(), next.metal_buffer().device())
+                        && old.contents_ptr() != next.contents_ptr()
+                        && float_bytes_mut(old)?.len() == plane.row_bytes
+                        && float_bytes_mut(next)?.len() == plane.row_bytes,
+                    "invalid Qwen4 recurrent destination"
+                );
+                exchanges.push(Exchange { old, next });
+                // No slice update for an exchanged plane, but indices must align.
+                slices.push(&mut [][..]);
+                continue;
+            }
             let dst = storage.write()?;
             ensure!(
                 dst.len() == plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
@@ -210,11 +376,18 @@ impl Cache {
             );
             slices.push(dst);
         }
-        Ok(Destinations {
-            slices,
-            progress: &mut self.progress,
-            revision: &mut self.ticket.revision,
-        })
+        ensure!(
+            roots.next().is_none(),
+            "unknown or unordered Qwen4 recurrent layer"
+        );
+        Ok((
+            Destinations {
+                slices,
+                progress: &mut self.progress,
+                revision: &mut self.ticket.revision,
+            },
+            exchanges,
+        ))
     }
 
     /// Move committed history between independently allocated physical slots
@@ -257,6 +430,11 @@ impl Cache {
         *self = self.fork(capacity, backend, peak_limit)?;
         Ok(())
     }
+}
+
+struct Exchange<'c, 's> {
+    old: &'c mut MlxBuffer,
+    next: &'s mut MlxBuffer,
 }
 
 struct Destinations<'a> {

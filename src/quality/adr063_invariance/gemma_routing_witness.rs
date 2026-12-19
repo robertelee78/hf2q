@@ -186,7 +186,9 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// selection and Inkling kernels leave Gemma routing and selection unchanged.
 /// Re-reviewed 0.29.36 -> 0.29.38 (`2225723` -> `7c7492e`): DeepSeek radix
 /// selection and Inkling attention and expert checks leave Gemma routing unchanged.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.38";
+/// Re-reviewed 0.29.38 -> 0.29.39 (`7c7492e` -> `4eed6b1`): Qwen4 grouped delta
+/// and QSA pipelines do not change Gemma routing or selection.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.39";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

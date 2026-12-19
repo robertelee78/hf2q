@@ -161,6 +161,9 @@ fn cached_file_budget_counts_straddling_rows() -> Result<()> {
         d.start = start;
         let cost = d.charge(Placement::SsdPrefetch, e)?;
         assert_eq!(cost.cached_file_pages_bytes, expected);
+        assert_eq!(cost.file_window_bytes, HEADS * 2 * e.budget.page);
+        let per_worker = admission::STACK + e.budget.page;
+        assert!(cost.worker_stack_and_guard_bytes >= HEADS * per_worker);
         assert!(d.admit(Placement::SsdPrefetch, e).is_err());
     }
     Ok(())
@@ -312,6 +315,38 @@ fn shifted_lookback_eos_padding_segment_and_rejection_are_independent() -> Resul
 }
 
 #[test]
+fn partial_parallel_table_read_does_not_poison_retry() -> Result<()> {
+    let d = tiny()?;
+    let mut e = envelope();
+    // Five table pages, so neither window splits equally among readers.
+    e.budget.page = 1024;
+    let cancel = AtomicBool::new(false);
+    let mut reader = d.load(Placement::SsdPrefetch, e, None, &cancel)?;
+    let slot = cache()?;
+    let ticket = slot.ticket();
+    let tokens = [token(0, IMAGE_ID), token(1, VIDEO_ID), token(2, 7)];
+    let end = d.file.metadata()?.len();
+    let mut tail = vec![0u8; (end - d.start) as usize / 2];
+    let at = end - tail.len() as u64;
+    d.file.read_exact_at(&mut tail, at)?;
+    d.file.set_len(at)?;
+    for n in [3, 1] {
+        assert!(reader
+            .gather(&slot, &tokens[..n], &cancel, || Ok(()))
+            .is_err());
+        assert_eq!(ticket, slot.ticket());
+    }
+    d.file.write_all_at(&tail, at)?;
+    for n in [3, 1] {
+        let batch = reader.gather(&slot, &tokens[..n], &cancel, || Ok(()))?;
+        for (&id, &bits) in batch.hashes().as_flattened().iter().zip(batch.bf16_bits()) {
+            assert_eq!(bits, 0x8000 | id as u16);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn descriptor_survives_replacement_and_cancel_retry_does_not_publish() -> Result<()> {
     let mut d = tiny()?;
     let dir = tempfile::tempdir()?;
@@ -326,16 +361,21 @@ fn descriptor_survives_replacement_and_cancel_retry_does_not_publish() -> Result
     let cancel = AtomicBool::new(false);
     let tokens = [token(0, IMAGE_ID), token(1, VIDEO_ID)];
     let mut reader = d.load(Placement::SsdPrefetch, envelope(), None, &cancel)?;
-    assert!(reader
-        .gather(&slot, &tokens, &cancel, || {
-            cancel.store(true, Ordering::Release);
-            Ok(())
-        })
-        .is_err());
-    cancel.store(false, Ordering::Release);
-    assert!(reader
-        .gather(&slot, &tokens, &cancel, || anyhow::bail!("failed layer"))
-        .is_err());
+    for n in [2, 1] {
+        assert!(reader
+            .gather(&slot, &tokens[..n], &cancel, || {
+                cancel.store(true, Ordering::Release);
+                Ok(())
+            })
+            .is_err());
+        cancel.store(false, Ordering::Release);
+        assert!(reader
+            .gather(&slot, &tokens[..n], &cancel, || anyhow::bail!(
+                "failed layer"
+            ))
+            .is_err());
+        assert_eq!(before, slot.ticket());
+    }
     let norm = [1; 256];
     for keep in [0, 1] {
         let batch = reader.gather(&slot, &tokens, &cancel, || Ok(()))?;
