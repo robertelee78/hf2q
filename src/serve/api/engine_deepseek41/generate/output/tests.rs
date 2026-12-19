@@ -89,6 +89,17 @@ fn incremental_policy_follows_only_settled_stream_boundaries() -> Result<()> {
     let unary = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
     assert!(!unary.incremental());
     assert!(stream.incremental());
+    for (policy, incremental) in [
+        (ToolCallPolicy::Auto, false),
+        (ToolCallPolicy::AutoLazyGrammar, true),
+    ] {
+        let params = SamplingParams {
+            tool_call_policy: policy,
+            ..Default::default()
+        };
+        let chat = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
+        assert_eq!(chat.incremental(), incremental);
+    }
     for (fragment, visible) in [
         ("inspect</think>\n\n<｜DSML｜ ca", true),
         ("lls>\n<｜DSML｜ invoke name=\"read\">\n", false),
