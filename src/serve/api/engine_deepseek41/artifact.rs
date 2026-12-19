@@ -12,6 +12,7 @@ use mlx_native::{
 };
 use tokenizers::Tokenizer;
 
+use super::routes::Routes;
 use super::vision_admission::{self, Projector};
 use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::{
@@ -56,7 +57,7 @@ struct Companions {
 }
 
 pub(crate) struct Prepared {
-    pub(super) execution: Execution,
+    pub(super) routes: Routes,
     pub(crate) graft: Option<crate::inference::models::deepseek4::flash1017::graft::Bank>,
     pub(super) draft: Option<Companion>,
     pub(super) vision: Option<Projector>,
@@ -76,7 +77,7 @@ impl Prepared {
             return Ok(self);
         };
         ensure!(
-            self.execution == Execution::Served,
+            self.routes.execution.value == Execution::Served,
             "Flash-1214 --kv-graft requires HF2Q_DEEPSEEK41_EXECUTION=served"
         );
         crate::inference::glp::flash1017::VerifiedTarget::new(&self.bundle, gguf)
@@ -90,18 +91,68 @@ impl Prepared {
         Ok(self)
     }
 
-    /// The host report and the actual Metal reservation use the same plan.
+    pub(crate) fn route_summary(&self) -> String {
+        crate::inference::models::route_default::audit_text(&self.routes.audit())
+    }
+
+    pub(super) fn without_draft(&mut self, reason: &'static str) -> Result<()> {
+        self.routes.fallback(reason);
+        self.draft = None;
+        self.cache_bytes = u64::try_from(Plan::new(&self.cfg, self.context as usize, false)?.bytes())?;
+        Ok(())
+    }
+
+    /// Keep a plain alternative only for automatic drafts. Both plans start
+    /// from the same uncharged base; only the selected one may be reserved.
     pub(crate) fn plan_companions(
-        &self,
+        &mut self,
         plan: &mut super::ResourcePlan,
         glp: bool,
-    ) -> Result<()> {
-        if self.execution == Execution::Served && self.graft.is_none() && !glp {
+        persistent: bool,
+        kv_budget: Option<u64>,
+    ) -> Result<Option<super::ResourcePlan>> {
+        if let Some(reason) = self.routes.exclusion(
+            plan.envelope, self.vision.is_some(), glp || self.graft.is_some(), persistent,
+        ) {
+            self.without_draft(reason)?;
+        }
+        let plain = self.routes.automatic_draft().then(|| plan.clone());
+        self.charge(plan, glp, self.draft.as_ref())?;
+        let Some(mut plain) = plain else { return Ok(None) };
+        self.charge(&mut plain, glp, None)?;
+        let reason = if kv_budget.is_some_and(|b| b != 0 && b < plan.planned_kv_bytes) {
+            Some("kv-budget")
+        } else if plan.assess(&super::CapacitySnapshot::for_info())?.violates_physical {
+            Some("physical-capacity")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.without_draft(reason)?;
+            *plan = plain;
+            return Ok(None);
+        }
+        Ok(Some(plain))
+    }
+
+    fn charge(&self, plan: &mut super::ResourcePlan, glp: bool, draft: Option<&Companion>) -> Result<()> {
+        let execution = self.routes.execution.value;
+        if execution == Execution::Served && self.graft.is_none() && !glp {
+            let manifest = self.bundle.manifest();
+            // Text-only DSpark still requires the audited projector in the
+            // same generation. Its FD is checked before mapping, even inactive.
+            let projector = match (&self.vision, draft) {
+                (Some(vision), _) => Some(vision.digest()),
+                (None, Some(_)) => manifest.companions.iter()
+                    .find(|c| c.role == SplitCompanionRole::VisionProjector)
+                    .map(|c| c.file.sha256.as_str()),
+                (None, None) => None,
+            };
             super::g6::plan(
                 plan,
-                &self.bundle.manifest().text.identity_sha256,
-                self.vision.as_ref().map(Projector::digest),
-                self.draft.as_ref().map(|draft| draft.digest.as_str()),
+                &manifest.text.identity_sha256,
+                projector,
+                draft.map(|d| d.digest.as_str()),
             )?;
         }
         if let Some(vision) = &self.vision {
@@ -112,7 +163,7 @@ impl Prepared {
             plan.resident_body_bytes = plan.resident_body_bytes.checked_add(bank.bytes())
                 .context("Flash-1214 graft resident size overflow")?;
         }
-        if self.execution == Execution::Served {
+        if execution == Execution::Served {
             use crate::inference::models::deepseek4::cache::flash1017::storage::cut;
             let kv = plan
                 .shared_kv
@@ -130,9 +181,16 @@ impl Prepared {
         }
         plan.resident_body_bytes = plan
             .resident_body_bytes
-            .checked_add(self.execution.served_bytes(&self.cfg)?)
+            .checked_add(execution.served_bytes(&self.cfg)?)
             .context("V4.1 served weights overflow")?;
-        self.plan_draft(plan)
+        if let Some(draft) = draft {
+            ensure!(
+                plan.envelope.slots == 1 || execution == Execution::Served,
+                "joint DSpark requires HF2Q_DEEPSEEK41_EXECUTION=served"
+            );
+            plan.include_dspark(self.cache_bytes, draft.bytes, self.cfg.hidden_size)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
@@ -146,18 +204,9 @@ impl Prepared {
         ))
     }
 
-    /// The target head and embedding are shared. The drafter retains its own
-    /// weights, three BF16 windows, hidden taps and an overwrite checkpoint.
-    fn plan_draft(&self, plan: &mut super::ResourcePlan) -> Result<()> {
-        let Some(draft) = &self.draft else {
-            return Ok(());
-        };
-        plan.include_dspark(self.cache_bytes, draft.bytes, self.cfg.hidden_size)?;
-        ensure!(
-            plan.envelope.slots == 1 || self.execution == Execution::Served,
-            "joint DSpark requires HF2Q_DEEPSEEK41_EXECUTION=served"
-        );
-        Ok(())
+    pub(super) fn resident_bytes(&self) -> Result<u64> {
+        self.resident_weight_bytes.checked_add(self.draft.as_ref().map_or(0, |d| d.bytes))
+            .context("DeepSeek-V4.1 resident weights overflow")
     }
 
     pub(crate) fn check_draft_path(&self, path: &Path) -> Result<()> {
@@ -194,6 +243,7 @@ pub(super) fn inspect(
     path: &Path,
     context: Option<u32>,
     mmproj: Option<&Path>,
+    serving: bool,
 ) -> Result<Prepared> {
     let enable_vision = vision_admission::validate_vision_request(path, mmproj)?;
     ensure!(
@@ -212,36 +262,21 @@ pub(super) fn inspect(
         cfg.sliding_window, cfg.max_position_embeddings
     );
     validate_geometry(&cfg)?;
-    let execution = match std::env::var_os("HF2Q_DEEPSEEK41_EXECUTION").as_deref() {
-        None => Execution::Diagnostic { flash: true },
-        Some(value) if value == "diagnostic" => Execution::Diagnostic { flash: true },
-        Some(value) if value == "served" => {
-            ensure!(
-                cfg.num_hidden_layers == 40,
-                "served CED requires the full Flash-1017 geometry"
-            );
-            Execution::Served
-        }
-        _ => bail!("HF2Q_DEEPSEEK41_EXECUTION must be diagnostic or served"),
-    };
-    let speculate = match std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").as_deref() {
-        None => false,
-        Some(value) if value == "off" => false,
-        Some(value) if value == "dspark" => true,
-        _ => bail!("HF2Q_DEEPSEEK41_SPECULATION must be off or dspark"),
-    };
-    let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
     let resident_weight_bytes = validate_weights(gguf, &cfg)?;
     let bundle = selected_bundle(gguf, path, &cfg)?;
+    let manifest = bundle.manifest();
+    let drafter = manifest.companions.iter()
+        .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
+        .map(|c| c.file.sha256.as_str());
+    let routes = Routes::resolve(
+        cfg.num_hidden_layers, &manifest.text.identity_sha256, drafter, serving,
+    )?;
+    let speculate = routes.speculation.value;
+    let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
     let Companions { draft, vision, pending } =
         inspect_companions(gguf, &bundle, speculate, enable_vision)?;
-    ensure!(
-        !speculate || draft.is_some(),
-        "DSpark requires a bound lossless companion"
-    );
     let resident_weight_bytes = resident_weight_bytes
-        .checked_add(execution.served_bytes(&cfg)?)
-        .and_then(|bytes| bytes.checked_add(draft.as_ref().map_or(0, |d| d.bytes)))
+        .checked_add(routes.execution.value.served_bytes(&cfg)?)
         .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))
         .context("DeepSeek-V4.1 resident weights overflow")?;
     let tokenizer = build_tokenizer_from_gguf(gguf).context("embedded DeepSeek-V4.1 tokenizer")?;
@@ -262,7 +297,7 @@ pub(super) fn inspect(
         "DeepSeek-V4.1 BOS/EOS IDs disagree with the embedded tokenizer"
     );
     Ok(Prepared {
-        execution,
+        routes,
         graft: None,
         cfg,
         context,

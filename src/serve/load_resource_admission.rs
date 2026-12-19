@@ -84,19 +84,40 @@ impl ServingAdmission<'_> {
     }
 
     pub fn reserve(self, plan: &ResourcePlan, device: &MlxDevice) -> Result<()> {
-        // Resolve header arithmetic outside the lock. No mapping, file scans,
-        // logging or device creation is permitted in the atomic callback.
-        let weights = plan.weight_commitment_bytes()?;
-        let kv = plan.kv_commitment_bytes()?;
-        let runtime = plan.runtime_commitment_bytes()?;
+        self.reserve_or_plain(plan, device, None).map(|_| ())
+    }
+
+    /// Return true only when an implicit draft did not fit and the plain
+    /// target was admitted instead. One device sample, one ledger update.
+    pub fn reserve_or_plain<'a>(
+        self,
+        mut plan: &'a ResourcePlan,
+        device: &MlxDevice,
+        plain: Option<&'a ResourcePlan>,
+    ) -> Result<bool> {
+        let terms = |p: &ResourcePlan| -> Result<_> {
+            Ok((p.weight_commitment_bytes()?, p.kv_commitment_bytes()?, p.runtime_commitment_bytes()?))
+        };
+        let (weights, kv, runtime) = terms(plan)?;
+        let alternative = plain.map(terms).transpose()?;
+        let mut used_plain = false;
         let mut sampled = None;
         let commitment = self
             .reservation
             .revalidate_loading_commitment(|other, current| {
-                let (updated, own_extra) = revised_commitment(current, weights, kv, runtime)?;
-                let capacity =
+                let (mut updated, own_extra) = revised_commitment(current, weights, kv, runtime)?;
+                let mut capacity =
                     CapacitySnapshot::for_device(device)?.with_promises(other, own_extra)?;
                 capacity.physical_memory_bytes()?;
+                if let Some((fallback, (w, k, r))) = plain.zip(alternative) {
+                    if plan.assess(&capacity)?.status == ResourceStatus::Insufficient {
+                        let (revised, extra) = revised_commitment(current, w, k, r)?;
+                        capacity = capacity.with_promises(other, extra)?;
+                        updated = revised;
+                        plan = fallback;
+                        used_plain = true;
+                    }
+                }
                 if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
                     // L4 adds no hosted admission contract for optional 0731 routes.
                     // Keep established generic admission, reject impossible known
@@ -118,7 +139,7 @@ impl ServingAdmission<'_> {
             self.config.kv_cache_budget_bytes,
         )?;
         tracing::info!(%report, "DeepSeek pre-mapping resource accounting");
-        Ok(())
+        Ok(used_plain)
     }
 }
 

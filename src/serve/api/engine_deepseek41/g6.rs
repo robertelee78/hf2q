@@ -7,17 +7,17 @@ use crate::inference::models::deepseek4::resource_admission::{
 };
 use anyhow::{ensure, Result};
 
-const CHIP: &str = "Apple M5 Ultra";
+pub(super) const CHIP: &str = "Apple M5 Ultra";
 const RAM: u64 = 512 << 30;
 const PROJECTOR: &str = "cd0e6132162d4a06c3b843d729b0f924c8aa8137b44775a062f48c5ae7b31e6d";
 const HALF: &str = "e2aff065091df99b5b99c824d1b4dcac3526f1c8fe577f72a2fe9ce3201b525a";
 const FULL: &str = "191e63dc02898eaa35cc3c235fca60411bf7ef23b43e8c58a880d568371291ca";
-const DSPARK: &str = "ae6dbbff6df18ceebb67d8cdabc64fe47fc3774ea66e5a6327f2cd884cdbe019";
+pub(super) const DSPARK: &str = "ae6dbbff6df18ceebb67d8cdabc64fe47fc3774ea66e5a6327f2cd884cdbe019";
 const DRAFT_HALF: &str = "58c8dec200e15c9a35f45fd5d9cc12cb45fa9057917b6ab333741f789432b047";
 const DRAFT_FULL: &str = "6acd26fb9c775e39d1eaeddbd19087473a0c77bdd4b844429f56c321ade1bcdf";
 
 // Never probe Metal from info, or infer the GPU from memory size alone.
-fn host_matches() -> bool {
+pub(super) fn host_matches() -> bool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         use sysctl::Sysctl;
@@ -30,6 +30,11 @@ fn host_matches() -> bool {
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     false
+}
+
+pub(super) fn retained() -> bool {
+    std::env::var_os("MLX_UNRETAINED_REFS").is_none()
+        && std::env::var_os("MLX_NO_RESIDENCY_SET").is_none()
 }
 
 fn reference(
@@ -64,10 +69,7 @@ pub(super) fn plan(
         return Ok(());
     };
     let dspark = draft.is_some();
-    if dspark
-        && (std::env::var_os("MLX_UNRETAINED_REFS").is_some()
-            || std::env::var_os("MLX_NO_RESIDENCY_SET").is_some())
-    {
+    if dspark && !retained() {
         return Ok(());
     }
     if !host_matches() {

@@ -544,7 +544,6 @@ fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
         ("off", "HF2Q_DEEPSEEK41_EXECUTION", "diagnostic"),
         ("off", "HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
         ("dspark", "HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
-        ("dspark", "HF2Q_DEEPSEEK41_VISION", "off"),
         ("dspark", "MLX_UNRETAINED_REFS", "1"),
         ("dspark", "MLX_NO_RESIDENCY_SET", "1"),
     ] {
@@ -554,6 +553,75 @@ fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
             .failure()
             .stdout(predicate::str::contains("PROVISIONAL V4.1"))
             .stdout(predicate::str::contains("G6 Flash-1214").not());
+    }
+}
+
+#[test]
+#[ignore = "requires MODEL (audited C9a Flash-1214) and 512 GiB M5 Ultra"]
+fn flash1214_text_defaults_preserve_plain_capacity_and_explicit_overrides() {
+    let state = tempfile::tempdir().unwrap();
+    let model = std::env::var_os("MODEL").unwrap();
+    let inspect = || {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_DEEPSEEK41_EXECUTION")
+            .env_remove("HF2Q_DEEPSEEK41_SPECULATION")
+            .env_remove("HF2Q_DEEPSEEK41_VISION")
+            .env_remove("HF2Q_DEEPSEEK_PREFILL_WINDOWS")
+            .env_remove("MLX_UNRETAINED_REFS")
+            .env_remove("MLX_NO_RESIDENCY_SET")
+            .arg("--state-root")
+            .arg(state.path())
+            .args(["info", "--model"])
+            .arg(&model);
+        cmd
+    };
+    let spec = "HF2Q_DEEPSEEK41_SPECULATION";
+    let enabled = "deepseek41_execution=served (default) deepseek41_speculation=dspark (default)";
+    inspect().assert().success().stdout(predicate::str::contains(enabled));
+    for (context, kv, plain) in [
+        ("524288", 6_733_529_088u64, 6_731_956_224u64),
+        ("1048576", 13_444_415_488, 13_442_842_624),
+    ] {
+        let bounded = |budget: u64| {
+            let mut cmd = inspect();
+            cmd.args(["--ctx", context, "--kv-cache-budget", &budget.to_string()]);
+            cmd
+        };
+        bounded(kv).assert().success()
+            .stdout(predicate::str::contains(enabled))
+            .stdout(predicate::str::contains("Metal not initialized"))
+            .stdout(predicate::str::contains("four-slot DSpark policy"))
+            .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {kv}\n")));
+        bounded(kv - 1).env(spec, "dspark").assert().failure()
+            .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
+        for bytes in [kv - 1, plain] {
+            bounded(bytes).assert().success()
+                .stdout(predicate::str::contains("deepseek41_speculation_reason=kv-budget (fallback)"))
+                .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {plain}\n")));
+        }
+        bounded(plain - 1).assert().failure()
+            .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
+        bounded(kv).env(spec, "off").assert().success()
+            .stdout(predicate::str::contains("deepseek41_execution=served (default) deepseek41_speculation=off (env)"))
+            .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {plain}\n")));
+    }
+    inspect().args(["--ctx", "524289"]).assert().success()
+        .stdout(predicate::str::contains("slots-or-context-not-qualified"))
+        .stdout(predicate::str::contains("four-slot policy"));
+    for slots in ["1", "2", "3", "4"] {
+        let route = if matches!(slots, "1" | "4") { enabled } else { "slots-or-context-not-qualified" };
+        inspect().args(["--ctx", "8192", "--max-slots", slots]).assert().success()
+            .stdout(predicate::str::contains(route));
+    }
+    inspect().args(["--ctx", "262144"]).env("HF2Q_DEEPSEEK41_VISION", "on")
+        .assert().success().stdout(predicate::str::contains("vision-not-qualified"));
+    inspect().args(["--ctx", "8192"]).env("HF2Q_DEEPSEEK41_EXECUTION", "diagnostic")
+        .assert().success().stdout(predicate::str::contains("diagnostic-target"));
+    for key in ["MLX_UNRETAINED_REFS", "MLX_NO_RESIDENCY_SET"] {
+        inspect().env(key, "1").assert().success()
+            .stdout(predicate::str::contains("requires-2048-rows-and-retained-references"))
+            .stdout(predicate::str::contains("four-slot policy"));
     }
 }
 

@@ -5,6 +5,7 @@ mod artifact;
 mod g6;
 mod generate;
 mod policy;
+mod routes;
 #[cfg(test)]
 mod teacher;
 pub(super) mod vision;
@@ -58,6 +59,7 @@ pub(super) fn save_prompt(
 pub struct Deepseek41LoadedModel {
     pub session: PrefixSession,
     plain_cost: Option<policy::PlainCost>,
+    routes: routes::Routes,
     pub(super) draft: Option<crate::inference::models::deepseek4::flash1017::Draft>,
     pub(in crate::serve::api) vision: Option<crate::inference::vision::deepseek41::VisionEncoder>,
     vision_projector: Option<load_info::VisionProjector>,
@@ -86,7 +88,7 @@ pub(crate) fn preflight(
     mmproj: Option<&Path>,
 ) -> Result<artifact::Prepared> {
     require_v41_serving()?;
-    artifact::inspect(gguf, path, Some(context), mmproj)
+    artifact::inspect(gguf, path, Some(context), mmproj, true)
 }
 
 impl Deepseek41LoadedModel {
@@ -118,8 +120,9 @@ impl Deepseek41LoadedModel {
         )?;
 
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
-        let prepared = artifact::inspect(&gguf, &opts.model_path, effective_context, None)?
-            .with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
+        let prepared = artifact::inspect(
+            &gguf, &opts.model_path, effective_context, None, admission.is_some(),
+        )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
             .map(|path| crate::inference::glp::flash1017::read(path, &prepared.bundle, opts.glp_alpha, &gguf))
             .transpose()
@@ -144,8 +147,9 @@ impl Deepseek41LoadedModel {
         gguf: GgufFile,
     ) -> Result<(Self, crate::inference::glp::flash1017::VerifiedTarget)> {
         let started = Instant::now();
-        let prepared = preflight(&gguf, path, 4096, None)?;
-        ensure!(prepared.execution == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
+        require_v41_serving()?;
+        let prepared = artifact::inspect(&gguf, path, Some(4096), None, false)?;
+        ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
         let target =
             crate::inference::glp::flash1017::VerifiedTarget::new(&prepared.bundle, &gguf)?;
@@ -173,19 +177,13 @@ impl Deepseek41LoadedModel {
                 CapacitySnapshot::for_info().physical_memory_bytes()?,
             )?,
         };
-        prepared.plan_companions(&mut plan, glp.is_some())?;
+        let limit = admission.as_ref().and_then(|(a, _)| a.config.kv_cache_budget_bytes);
+        let persistent = admission.as_ref().is_some_and(|(_, o)| o.kv_persist_dir.is_some());
+        let plain = prepared.plan_companions(&mut plan, glp.is_some(), persistent, limit)?;
         if let Some(envelope) = &glp {
             crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
         }
-        let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
-        ensure!(
-            kv.resident_bytes_per_slot == prepared.cache_bytes,
-            "DeepSeek-V4.1 admission and target cache layouts disagree"
-        );
-        if let Some(limit) = admission
-            .as_ref()
-            .and_then(|(a, _)| a.config.kv_cache_budget_bytes)
-        {
+        if let Some(limit) = limit {
             ensure!(
                 limit == 0 || limit >= plan.planned_kv_bytes,
                 "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold all {slots} slots ({} bytes at context {context})",
@@ -206,13 +204,24 @@ impl Deepseek41LoadedModel {
         let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
         let device = ctx.device().clone();
         g6::validate_device(plan.scratch_basis, device.metal_device().name())?;
+        prepared.routes.validate_device(device.metal_device().name())?;
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
         if let Some((load, _)) = admission {
-            load.reserve(&plan, &device)?;
+            if load.reserve_or_plain(&plan, &device, plain.as_ref())? {
+                prepared.without_draft("device-or-ledger-capacity")?;
+                plan = plain.expect("only automatic drafts offer a plain plan");
+            }
         } else {
             plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
         }
+        let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
+        ensure!(
+            kv.resident_bytes_per_slot == prepared.cache_bytes,
+            "DeepSeek-V4.1 admission and target cache layouts disagree"
+        );
+        let execution = prepared.routes.execution.value;
+        let resident_weight_bytes = prepared.resident_bytes()?;
         let context = context as usize;
         let max_rows = context.min(usize::try_from(plan.envelope.prefill_rows)?);
         ensure!(max_rows >= slots as usize, "DeepSeek-V4.1 requires at least one row per slot");
@@ -221,7 +230,7 @@ impl Deepseek41LoadedModel {
             ctx,
             context,
             max_rows,
-            prepared.execution,
+            execution,
             &prepared.bundle.manifest().text.identity_sha256,
             crate::inference::models::deepseek4::flash1017::Modifiers {
                 glp,
@@ -233,7 +242,7 @@ impl Deepseek41LoadedModel {
         let (vision, vision_projector) = match prepared.vision {
             Some(projector) => {
                 let (mut encoder, metadata) = projector.load()?;
-                if prepared.execution == Execution::Served {
+                if execution == Execution::Served {
                     encoder.enable_served();
                 }
                 (Some(encoder), Some(metadata))
@@ -244,7 +253,8 @@ impl Deepseek41LoadedModel {
         Ok(Self {
             session,
             draft,
-            plain_cost: (prepared.execution == Execution::Served).then(policy::PlainCost::default),
+            routes: prepared.routes,
+            plain_cost: (execution == Execution::Served).then(policy::PlainCost::default),
             vision,
             vision_projector,
             device,
@@ -260,7 +270,7 @@ impl Deepseek41LoadedModel {
             quant_type: Some(Deepseek41Profile::Lossless.name().to_owned()),
             kv,
             on_disk_bytes,
-            resident_weight_bytes: prepared.resident_weight_bytes,
+            resident_weight_bytes,
         })
     }
 }
@@ -316,7 +326,7 @@ impl LoadInfoBuilder for Deepseek41LoadedModel {
                 self.kv.window_bytes + self.kv.compressor_state_bytes,
             ),
             gemma_warm_attention_kernel: None,
-            default_routes: Vec::new(),
+            default_routes: self.routes.audit(),
         }
     }
 }
