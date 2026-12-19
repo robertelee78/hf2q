@@ -13,6 +13,77 @@ fn trained_split_verification() -> Result<()> {
     compare(true)
 }
 
+#[test]
+#[ignore = "requires Flash-1214 C9a, DSpark and exclusive M5 Ultra"]
+fn trained_solo_verify_carry() -> Result<()> {
+    use super::super::super::super::forward_support::POISON_SCRATCH;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded()?;
+    let ids: Vec<u32> = (1000..3048).collect();
+    let req = [1, 3].map(|slot| {
+        let start = (slot - 1) * 512;
+        (slot, &ids[start..start + 253], &[] as &[ImageSpan], Some(0))
+    });
+    model.serve_cohort(&req, Some(&draft))?;
+    let one = model.cache_at(1)?.snapshot()?;
+    let three = model.cache_at(3)?.snapshot()?;
+    let schedule = [
+        (3, 1, Some(1)),
+        (3, 6, Some(2)),
+        (3, 2, Some(1)),
+        (3, 4, Some(4)),
+        (3, 5, None),
+        (3, 3, Some(2)),
+        (1, 6, Some(3)),
+        (1, 5, Some(5)),
+    ];
+    let mut expected = [None; 8];
+    for fresh in [true, false] {
+        model.release_encode_scratch();
+        model.cache_at(1)?.restore(&one)?;
+        model.cache_at(3)?.restore(&three)?;
+        joint::CARRIED.set(0);
+        for (i, (slot, width, keep)) in schedule.into_iter().enumerate() {
+            if fresh {
+                model.release_encode_scratch();
+            }
+            let start = model.cache_at(slot)?.position();
+            let offset = start + (slot - 1) * 512;
+            let req = [(slot, &ids[offset..offset + width], &[] as &[ImageSpan], None)];
+            let mut draw = None;
+            POISON_SCRATCH.set(!fresh);
+            let result = model.verify_cohort(&req, &draft, |s, logits| {
+                assert_eq!(s, slot);
+                assert!(draw.replace(logits).is_none());
+                keep
+            });
+            POISON_SCRATCH.set(false);
+            result?;
+            assert_eq!(model.cache_at(slot)?.position(), start + keep.unwrap_or(0));
+            assert_eq!(model.encode_scratch.is_some(), keep.is_some());
+            let logits = draw.context("missing solo draw")?;
+            let digest = fingerprint(&mut model, &draft, slot, Some(&logits))?;
+            assert_eq!(*expected[i].get_or_insert(digest), digest, "step {i}");
+        }
+        assert_eq!(joint::CARRIED.get(), if fresh { 0 } else { 5 });
+    }
+    let start = model.cache_at(1)?.position();
+    model.reader.fail_next_read();
+    let fault = [(1, &ids[1900..1906], &[] as &[ImageSpan], None)];
+    let err = model
+        .verify_cohort(&fault, &draft, |_, _| panic!("published failed target"))
+        .err()
+        .context("accepted read failure")?;
+    assert!(matches!(
+        err.downcast_ref::<EngramReadError>(),
+        Some(EngramReadError::Native(mlx_native::MlxError::IoError(_)))
+    ));
+    assert!(model.encode_scratch.is_none());
+    assert_eq!(model.cache_at(1)?.position(), start);
+    assert!(model.cache_at(1)?.snapshot().is_err());
+    Ok(())
+}
+
 fn compare(split: bool) -> Result<()> {
     use super::super::super::super::forward_support::POISON_SCRATCH;
     let _gpu = crate::inference::hf2q_gpu_test_lock();
