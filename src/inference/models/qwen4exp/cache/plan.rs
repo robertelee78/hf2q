@@ -182,11 +182,7 @@ impl Plane {
         let first = if old == new {
             end
         } else {
-            match self.length {
-                Length::Physical => old.physical,
-                Length::Groups => old.complete(),
-                Length::Fixed => 0,
-            }
+            self.stable_rows(old)
         };
         first * self.row_bytes..end * self.row_bytes
     }
@@ -361,6 +357,17 @@ impl Plan {
 
     pub fn model_set(&self) -> Fingerprint {
         self.model_set
+    }
+
+    /// Worker-private prompt rollback. A portable G1 image has its own budget.
+    pub(crate) fn prompt_bytes(&self) -> Result<usize> {
+        self.planes()
+            .iter()
+            .filter(|p| p.length != Length::Physical)
+            .try_fold(std::mem::size_of::<super::Prompt>(), |n, p| {
+                n.checked_add(p.row_bytes)
+                    .context("Qwen4 prompt size overflow")
+            })
     }
 
     /// Exact storage payload. Device buffers are charged only for float planes;
