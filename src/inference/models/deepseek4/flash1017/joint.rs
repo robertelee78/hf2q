@@ -13,6 +13,7 @@ thread_local! {
     pub(super) static REJECT_PROJECTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DISABLE_PACKED_PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -52,6 +53,13 @@ fn requests<'a>(
 pub(super) struct Slot {
     arena: ForwardArena,
     cache: Cache,
+}
+
+// Only settled GPU layer temporaries. Never holds a host upload, cache row
+// or output. Index by physical slot, not the caller's lane order.
+pub(super) struct EncodeScratch {
+    next: [Option<(usize, usize)>; MAX_SLOTS],
+    pub(super) pool: MlxBufferPool,
 }
 
 struct Lane<'a> {
@@ -102,14 +110,21 @@ impl Flash1017 {
         // Whole Encode groups leave both the decoder and draft stale.
         // Replay retains its fixed width and rebuilds both windows.
         let rows = ced::encode_group(available, remaining)?;
-        (self.max_rows == 2048
+        self.grouped_encode_enabled().then_some(rows)
+    }
+
+    fn grouped_encode_enabled(&self) -> bool {
+        self.max_rows == 2048
             && self.slot_count() == MAX_SLOTS
             && self.served.is_some()
             && self.flash
             && self.glp.is_none()
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && self.ctx.device().name() == "Apple M5 Ultra")
-            .then_some(rows)
+            && self.ctx.device().name() == "Apple M5 Ultra"
+    }
+
+    pub(in super::super) fn release_encode_scratch(&mut self) {
+        self.encode_scratch = None;
     }
 
     pub(crate) fn provision_slots(&mut self, count: usize) -> Result<()> {
@@ -193,6 +208,7 @@ impl Flash1017 {
         draft: Option<&Draft>,
         mut round: Option<verify::Round<'_>>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
+        let previous = self.encode_scratch.take();
         let lane_budget = self.max_rows / self.slot_count();
         let count = requests.len();
         let mut order = [None; MAX_SLOTS];
@@ -226,6 +242,42 @@ impl Flash1017 {
             );
             total += tokens.len();
         }
+        // Retire a changed schedule before allocating for admission, replay
+        // or verification. A matching width already passed Step::Encode's
+        // row minimum; the next anchor must still leave a full replay span.
+        let mut scratch = MlxBufferPool::new();
+        if let Some(saved) = previous {
+            let mut same = true;
+            for (slot, request) in order.iter().enumerate() {
+                let here = match request {
+                    None => None,
+                    Some((_, ids, images, Intent::Prompt { remaining }))
+                        if images.is_empty() && *remaining >= ced::MIN_SPAN =>
+                    {
+                        Some((self.cache_at(slot)?.position(), ids.len()))
+                    }
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                };
+                if saved.next[slot] != here {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                scratch = saved.pool;
+                // Exact buckets only. Retire untouched roots before growing
+                // a score plane so old and new high-water marks don't add.
+                scratch.carry_over()?;
+                #[cfg(test)]
+                CARRIED.set(CARRIED.get() + 1);
+            }
+        }
+        let retain = total >= ced::MIN_SPAN && self.grouped_encode_enabled();
+        #[cfg(test)]
+        let retain = retain && !trace::capturing();
         let cfg = &self.cfg;
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
@@ -453,7 +505,6 @@ impl Flash1017 {
             } else {
                 0
             };
-            let mut scratch = MlxBufferPool::new();
             for layer in 0..cfg.layer_plans.len() {
                 if layer < sweep_layers {
                     graph.sweep_layer(
@@ -606,6 +657,16 @@ impl Flash1017 {
             invalid.as_slice::<u32>()?[0] == 0,
             "invalid Flash-1017 cohort activation, route or attention"
         );
+        let next = (retain
+            && lanes.iter().all(|lane| lane.step == Step::Encode && lane.image.is_none()))
+        .then(|| {
+            let mut next = [None; MAX_SLOTS];
+            for lane in &lanes {
+                let rows = lane.tokens.len();
+                next[lane.slot] = Some((lane.start + rows, rows));
+            }
+            next
+        });
         for lane in lanes {
             lane.append.commit();
         }
@@ -623,6 +684,9 @@ impl Flash1017 {
                 seeds.as_ref().expect("verification seeds"),
                 &mut states,
             )?;
+        }
+        if let Some(next) = next {
+            self.encode_scratch = Some(EncodeScratch { next, pool: scratch });
         }
         Ok(states.into_iter().take(count).collect())
     }

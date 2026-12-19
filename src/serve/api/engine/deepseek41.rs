@@ -289,6 +289,7 @@ impl Worker {
         for lane in &mut self.slots {
             if lane.as_ref().is_some_and(|s| s.reply.client_closed()) {
                 let slot = lane.take().unwrap();
+                self.cohort.release_encode_scratch();
                 self.scheduler.release(slot.handle);
                 slot.reply.record_client_cancellation();
                 // A cancelled prefill leaves only its prior compatible anchor;

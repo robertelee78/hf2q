@@ -205,6 +205,7 @@ impl Cohort {
         options: &EncodeOptions,
         vision: Option<[u8; 32]>,
     ) -> Result<Pending> {
+        self.release_encode_scratch();
         let schedule = self.schedule();
         let cache = self.model.cache_at(slot)?;
         ensure!(
@@ -314,7 +315,12 @@ impl Cohort {
         Ok(position == pending.end)
     }
 
+    pub(crate) fn release_encode_scratch(&mut self) {
+        self.model.release_encode_scratch();
+    }
+
     pub(crate) fn reset(&mut self, slot: usize) -> Result<()> {
+        self.release_encode_scratch();
         let cache = self.model.cache_at(slot)?;
         self.slots[slot].revoke();
         cache.reset_text_slot()
