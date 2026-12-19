@@ -314,6 +314,7 @@ impl Slot {
         blocks: &[MlxBuffer],
         message: Option<&MlxBuffer>,
         gates: &[depth::Gate],
+        mixes: depth::Mixes<'_>,
         mut e: mlx_native::CommandEncoder,
         write: &mut Writeback,
         follow: &mut depth::Follow,
@@ -360,12 +361,41 @@ impl Slot {
         // becomes a depth block; the FFN boundary copy is never a new block.
         let _ffn_save = std::mem::replace(&mut write.save, save);
         encoded?;
+        // Gate and attention checks own bit zero. Long paired visits also
+        // validate active mix values and the residual in the same command.
+        let scan = self.device_attention_check() && write.live.shape()[0] >= 60;
+        if scan {
+            mixes.encode_check(batch, &mut e, o, follow)?;
+        }
         e.commit_and_wait()?;
+        // Consume just bit one. Revisit failed values on the CPU in original
+        // diagnostic order, including any simultaneous attention failure.
+        let failed = if scan {
+            let flags = &mut o.scratch.status()?.as_logical_mut_slice::<u32>()?[0];
+            let mix_error = *flags & 2 != 0;
+            *flags &= !2;
+            mix_error
+        } else {
+            false
+        };
         self.check_attention_output(o, w, gates, trace)?;
-        finite("residual", follow.residual.as_logical_slice()?)?;
-        follow.check_mix()?;
+        #[cfg(test)]
+        if scan {
+            let host_error = finite("residual", follow.residual.as_logical_slice()?).is_err()
+                || mixes.nonfinite_values(follow)?;
+            assert_eq!(failed, host_error, "device and host prompt validation");
+        }
+        let verified = scan && !failed;
+        if verified {
+            follow.check_stats()?;
+        } else {
+            finite("residual", follow.residual.as_logical_slice()?)?;
+            follow.check_mix()?;
+        }
         moe::check_visit(experts, gate, w, trace, &self.row.raw[3])?;
         self.finish_planes(&mut write.result, &follow.residual, trace)?;
+        mixes.check(verified)?;
+        ensure!(!failed, "Inkling prompt validation disagrees with host");
         Ok(true)
     }
     #[allow(clippy::too_many_arguments)]

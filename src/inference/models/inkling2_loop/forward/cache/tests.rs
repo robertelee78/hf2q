@@ -808,6 +808,8 @@ fn prompt_tiles() -> Result<()> {
         (2046, 6),
         (8192, 7),
         (8192, 17),
+        (0, 59),
+        (0, 60),
         (0, 127),
         (896, 129),
         (0, 133),
@@ -819,6 +821,24 @@ fn prompt_tiles() -> Result<()> {
         t.trim(start + n - 1)?;
         let trimmed = fingerprint(&t)?;
         seed(&mut t, start)?;
+        if start == 0 && n == 127 {
+            let before = fingerprint(&t)?;
+            // Poison the residual writer, not the projection or gate.
+            let tap = replace_dense(&mut t, 19, "attn_sconv.weight", bf16::NAN)?;
+            t.begin_prefill(&ids, true)?;
+            let tile = t.tile.take().unwrap();
+            let result = tile.resume(&mut t, 96, || true);
+            replace_dense(&mut t, 19, "attn_sconv.weight", tap)?;
+            let msg = format!(
+                "{:#}",
+                result.err().context("accepted nonfinite prompt residual")?
+            );
+            // Tap zero is the oldest: at cursor zero its first sample is row three.
+            let site = format!("nonfinite Inkling residual[{}]", 3 * WIDTH);
+            assert!(msg.contains("visit 43") && msg.contains(&site), "{msg}");
+            assert_eq!(t.position(), start);
+            assert_eq!(fingerprint(&t)?, before);
+        }
         if n >= 127 {
             // A repeated physical layer now shares the validation flag with
             // its message gates. Fault only this visit after earlier writes.

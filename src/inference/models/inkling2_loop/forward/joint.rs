@@ -146,7 +146,7 @@ fn attention(
     } else {
         None
     };
-    let (paths, cmd) = wave.gates.encode(
+    let (paths, cmd, mixes) = wave.gates.encode(
         branches[0].ops,
         ctl,
         w,
@@ -157,7 +157,7 @@ fn attention(
         false,
     )?;
     let output = packed::attend(w, &mut branches, paths, cmd, follow)?;
-    wave.gates.check(v, false)?;
+    mixes.check(false)?;
     let output = match output {
         packed::Output::Split(rows) => rows,
         packed::Output::Joined(rows) => {
@@ -197,7 +197,7 @@ fn experts(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit
     for (i, lane) in lanes.iter().enumerate() {
         wave.stage(i, lane.pending.as_ref().unwrap(), blocks, v)?;
     }
-    let (paths, cmd) = wave.gates.encode(
+    let (paths, cmd, mixes) = wave.gates.encode(
         &lanes[0].ops,
         ctl,
         w,
@@ -208,7 +208,7 @@ fn experts(lanes: &mut [&mut Target<'_>], bank: &Bank<'_>, w: &Weights, v: Visit
         true,
     )?;
     packed::finish(lanes, w, v, experts, &wave.live, &paths[0], cmd)?;
-    wave.gates.check(v, true)
+    mixes.check(false)
 }
 
 fn head(lanes: &mut [&mut Target<'_>], w: &Weights) -> Result<Vec<Row>> {

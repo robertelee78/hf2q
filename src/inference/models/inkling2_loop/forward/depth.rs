@@ -305,17 +305,78 @@ impl Mix {
         ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?;
         Ok(())
     }
-    fn check(&self) -> Result<()> {
+    fn check_stats(&self) -> Result<()> {
         for pair in self.stats.as_logical_slice::<f32>()?[..2 * self.pairs].chunks_exact(2) {
             ensure!(
                 pair[0] > 0. && pair[0].is_finite() && pair[1].is_finite(),
                 "invalid prompt depth statistics"
             );
         }
+        Ok(())
+    }
+    fn check(&self) -> Result<()> {
+        self.check_stats()?;
         sequence::finite(
             "prompt mix",
             &self.values.as_logical_slice::<f32>()?[..self.used * WIDTH],
         )
+    }
+}
+
+// Exactly the mixes emitted by this half-visit. A previous pass can leave
+// arbitrary data in every other plane.
+#[derive(Clone, Copy)]
+pub(super) struct Mixes<'a> {
+    depth: Option<&'a Mix>,
+    messages: Option<&'a Mix>,
+}
+
+impl Mixes<'_> {
+    #[cfg(test)]
+    pub(super) fn nonfinite_values(self, follow: &Follow) -> Result<bool> {
+        for mix in [Some(&follow.mix), self.depth, self.messages]
+            .into_iter()
+            .flatten()
+        {
+            if mix.values.as_logical_slice::<f32>()?[..mix.used * WIDTH]
+                .iter()
+                .any(|v| !v.is_finite())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn check(self, values_checked: bool) -> Result<()> {
+        for mix in [self.depth, self.messages].into_iter().flatten() {
+            if values_checked {
+                mix.check_stats()?;
+            } else {
+                mix.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn encode_check(
+        self,
+        batch: state::Batch,
+        e: &mut mlx_native::CommandEncoder,
+        o: &mut Ops<'_>,
+        follow: &Follow,
+    ) -> Result<()> {
+        batch.dispatch_prompt_check(
+            e,
+            &mut o.registry.borrow_mut(),
+            o.device,
+            &follow.residual,
+            &follow.mix.values,
+            self.depth.map(|x| (&x.values, x.used / x.rows)),
+            self.messages.map(|x| &x.values),
+            o.scratch.status()?,
+        )?;
+        Ok(())
     }
 }
 
@@ -489,6 +550,9 @@ impl Follow {
         self.check_mix()?;
         self.gate.check()
     }
+    pub(super) fn check_stats(&self) -> Result<()> {
+        self.mix.check_stats()
+    }
     pub(super) fn check_mix(&self) -> Result<()> {
         self.mix.check()
     }
@@ -540,7 +604,7 @@ impl Gates {
         live: &MlxBuffer,
         bank: &[MlxBuffer],
         ffn: bool,
-    ) -> Result<(&[Gate], mlx_native::CommandEncoder)> {
+    ) -> Result<(&[Gate], mlx_native::CommandEncoder, Mixes<'_>)> {
         let d = o.device;
         let mut e = d.command_encoder()?;
         let r = &mut *o.registry.borrow_mut();
@@ -586,16 +650,11 @@ impl Gates {
             let message = gated.then(|| self.messages.plane(i)).transpose()?;
             path.encode(&mut e, r, d, ctl, w, x, gamma, i, message.as_ref())?;
         }
-        Ok((paths, e))
-    }
-    pub(super) fn check(&self, v: Visit, ffn: bool) -> Result<()> {
-        if ffn || v.physical != 0 {
-            self.depth.check()?;
-        }
-        if !ffn && v.pass > 1 {
-            self.messages.check()?;
-        }
-        Ok(())
+        let mixes = Mixes {
+            depth: (!blocks.is_empty()).then_some(&self.depth),
+            messages: (!ffn && gated).then_some(&self.messages),
+        };
+        Ok((paths, e, mixes))
     }
 }
 
