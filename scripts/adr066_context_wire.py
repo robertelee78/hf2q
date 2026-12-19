@@ -35,6 +35,7 @@ def reference_stream(wire, expected_prompt):
         require(previous <= timestamp <= record['finished_ns'], 'invalid reference read time')
         previous = timestamp
     reply = stream.finish_stream(expected_prompt, body['max_tokens'], body['model'])
+    require(isinstance(reply['response_id'], str) and reply['response_id'], 'missing reference stream ID')
     counters = reply['rates']
     require(counters['status'] == 'server-reported', 'missing reference slot durations')
     reply['rates'] = {'prefill_tokens_per_sec': counters['prefill_tokens_per_second'],
@@ -85,9 +86,13 @@ def replay_cohort(directory, inputs, plan, cell, n, model, peer_model, *, candid
         for i in clients:
             wire = directory / f'wire-{phase}-{i}'
             captures.append(read_stream(wire) if candidate else reference_stream(wire, cell[phase + '_prompt_tokens']))
-        ids = {reply['response_id'] for _, reply, _ in captures}
-        require(len(ids) == len(clients), 'duplicate response ID in wave')
+        # mlx-serve 83e69b6 src/host/api/chat_stream.zig:209 uses nowMs(stream.io).
+        # Concurrent sockets can share an ID. SSE checks identity within each
+        # stream; bind each peer reply to its own request and sentinel below.
         if candidate:
+            # Only hf2q joins a shared transaction ledger by response ID.
+            ids = {reply['response_id'] for _, reply, _ in captures}
+            require(len(ids) == len(clients), 'duplicate response ID in wave')
             with (directory / f'{phase}.jsonl').open('rb') as lines:
                 witnesses, steps = replay_group(lines, ids)
                 require(not lines.read(1), 'extra transaction after completed wave')
