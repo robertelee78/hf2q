@@ -2,8 +2,10 @@
 //! projector, recovery cuts and the actual-device reservation stay independent.
 use super::ResourcePlan;
 use crate::inference::glp::flash1017::AUDITED_TEXT;
-use crate::inference::models::deepseek4::resource_admission::{
-    add, CapacitySnapshot, ScratchBasis, ScratchEnvelope,
+use crate::inference::models::deepseek4::{
+    engram::{reader::EngramReaderConfig, EngramInputs},
+    resource_admission::{add, CapacitySnapshot, ScratchBasis, ScratchEnvelope},
+    Deepseek4Config, Deepseek4Variant,
 };
 use anyhow::{ensure, Result};
 
@@ -13,8 +15,8 @@ const PROJECTOR: &str = "cd0e6132162d4a06c3b843d729b0f924c8aa8137b44775a062f48c5
 const HALF: &str = "e2aff065091df99b5b99c824d1b4dcac3526f1c8fe577f72a2fe9ce3201b525a";
 const FULL: &str = "191e63dc02898eaa35cc3c235fca60411bf7ef23b43e8c58a880d568371291ca";
 pub(super) const DSPARK: &str = "ae6dbbff6df18ceebb67d8cdabc64fe47fc3774ea66e5a6327f2cd884cdbe019";
-const DRAFT_HALF: &str = "58c8dec200e15c9a35f45fd5d9cc12cb45fa9057917b6ab333741f789432b047";
-const DRAFT_FULL: &str = "6acd26fb9c775e39d1eaeddbd19087473a0c77bdd4b844429f56c321ade1bcdf";
+const DRAFT_HALF: &str = "6f5e86e756ad83e2841a11fbf3e22f9df9ebcfa5c6366c3b3d5a5da8a3e6a68f";
+const DRAFT_FULL: &str = "a98f401c90fb0b788b43de680f7bdfcd13c42c05a164f376e28bddf055da15e7";
 
 // Never probe Metal from info, or infer the GPU from memory size alone.
 pub(super) fn host_matches() -> bool {
@@ -61,6 +63,7 @@ fn reference(
 
 pub(super) fn plan(
     plan: &mut ResourcePlan,
+    cfg: &Deepseek4Config,
     text: &str,
     projector: Option<&str>,
     draft: Option<&str>,
@@ -74,6 +77,20 @@ pub(super) fn plan(
     }
     if !host_matches() {
         return Ok(());
+    }
+    // The measured DSpark graph provisions every arena for solo text Encode.
+    // Charge the shared reader and (via include_dspark) taps at that width.
+    if dspark {
+        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+            unreachable!()
+        };
+        plan.envelope.prefill_rows = 8192;
+        plan.engram_staging_bytes = u64::try_from(EngramInputs::planned_staging(
+            &extra.engram,
+            usize::try_from(plan.envelope.prefill_rows)?,
+            EngramReaderConfig::FLASH1017_WORKERS,
+            EngramReaderConfig::default().io_policy,
+        )?)?;
     }
     // Preserve the full allowances, not just the measured peaks (ADR-066 G6).
     // The KV margin is not a KV copy. Charge the draft separately afterwards.

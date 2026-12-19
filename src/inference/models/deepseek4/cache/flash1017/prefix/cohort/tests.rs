@@ -164,6 +164,109 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let path = PathBuf::from(std::env::var_os("MODEL").context("set MODEL")?);
+    let bundle = resolve_split_bundle(&path)?.context("missing C9a publication")?;
+    let (mut session, _) = PrefixSession::load(
+        GgufFile::open(bundle.first_shard_path())?,
+        GpuContext::new()?,
+        32768,
+        8192,
+        super::super::Execution::Served,
+        &bundle.manifest().text.identity_sha256,
+        Default::default(),
+        None,
+    )?;
+    session.reserve_slots(4)?;
+    session.bind_wide_solo()?;
+    let mut cohort = Cohort::new(session)?;
+    assert_eq!((cohort.max_rows(), cohort.lane_rows()), (2048, 512));
+    let chat = EncodeOptions::new(ThinkingMode::Chat);
+    let ids: Vec<u32> = (1000..1000 + 17 + 2 * 8192 + 4096 + 384 + 1).collect();
+    let mut run = |wide: bool| -> Result<_> {
+        cohort.reset(3)?;
+        let mut seed = cohort.begin(3, &ids[..17], &chat, None)?;
+        for span in [0..16, 16..17] {
+            let left = seed.remaining_after(span.len());
+            cohort.forward_vision(&[(3, &ids[span], &[], Some(left))])?;
+            cohort.advance(3, &mut seed)?;
+        }
+        let mut pending = cohort.begin(3, &ids, &chat, None)?;
+        assert_eq!(pending.cached_tokens, 17);
+        if wide {
+            let part = &ids[17..17 + 8192];
+            let remaining = pending.remaining_after(part.len());
+            let lane = (3, part, &[] as &[ImageSpan], Some(remaining));
+            assert!(cohort
+                .forward_vision(&[lane, (0, &ids[..1], &[], None)])
+                .is_err());
+            for left in [None, Some(383)] {
+                assert!(cohort.forward_vision(&[(3, part, &[], left)]).is_err());
+            }
+            cohort.encode_solo(3, part, &ids[17 + 8192..ids.len() - 1], None)?;
+            assert!(!cohort.advance(3, &mut pending)?);
+            let other = cohort.begin(1, &ids, &chat, None)?;
+            assert_eq!(
+                cohort.encode_group([Some(&pending), Some(&other)].into_iter()),
+                Some(1024)
+            );
+            assert_eq!(
+                cohort.encode_group([Some(&pending), None].into_iter()),
+                None
+            );
+            cohort.reset(1)?;
+            // Supersede the incomplete append. Its wide rows are not a turn.
+            let mut cancelled = pending;
+            pending = cohort.begin(3, &ids, &chat, None)?;
+            assert_eq!(
+                (pending.source, pending.cached_tokens),
+                (PrefixSource::Prompt, 17)
+            );
+            assert!(cohort.advance(3, &mut cancelled).is_err());
+        }
+        let mut receipt = Sha256::new();
+        let mut widths = Vec::new();
+        loop {
+            let group = if wide {
+                cohort.encode_group([Some(&pending)].into_iter())
+            } else {
+                None
+            };
+            let span = pending.next(group.unwrap_or(512), group);
+            let left = pending.remaining_after(span.len());
+            let part = &ids[span.clone()];
+            widths.push(part.len());
+            let out = if group.is_some() {
+                cohort.encode_solo(3, part, &ids[span.end..span.end + left], None)?
+            } else {
+                cohort.forward_vision(&[(3, part, &[], Some(left))])?
+            };
+            if left == 384 || left == 0 {
+                cohort.model.cache_at(3)?.write_image(&mut receipt)?;
+            }
+            if left == 0 {
+                let logits = out[0].as_ref().context("missing Replay/Last logits")?;
+                receipt.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+            } else {
+                assert!(out[0].is_none());
+            }
+            if cohort.advance(3, &mut pending)? {
+                break;
+            }
+        }
+        if wide {
+            assert_eq!(widths, [8192, 8192, 4096, 384, 1]);
+        }
+        Ok(receipt.finalize())
+    };
+    assert_eq!(run(true)?, run(false)?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Metal and converted B3 main; run scripts/adr066_replay/main.py prepare first"]
 fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("HF2Q_G4_REPLAY").context("set HF2Q_G4_REPLAY")?);

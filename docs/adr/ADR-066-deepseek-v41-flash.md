@@ -1131,6 +1131,19 @@ proposal pools and recovery remain additional charges. Total required
 bytes: 424,152,399,237 and 437,574,172,037 respectively. This does not
 select a default or establish B6 speed.
 
+[DSpark resource update](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7874824150): at these same two endpoints the
+16-window policy retains 2,048 joint rows and a 512-row Replay/Last lane.
+One active text prompt may group 4,096 or 8,192 whole Encode rows,
+leaving at least 384 before the next recovery boundary. A second request
+or cancellation waits for the current group, not the entire prompt.
+All four arenas, shared Engram staging and draft taps are provisioned at
+8,192. Plain fallback retains its own 2,048-row plan and measurements.
+The new 0.29.37 measurements include one solo cold retrieval before each
+four-slot run. Maximum load excess 21,056,402,880 B,
+carried 9,578,905,600 B and fresh 8,637,906,944 B fit the unchanged allowances.
+With vision active, total required bytes are 424,841,411,973 and
+438,263,184,773, respectively. These are capacity results, not B6 speed.
+
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.

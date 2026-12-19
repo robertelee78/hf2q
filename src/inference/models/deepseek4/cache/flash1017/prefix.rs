@@ -278,6 +278,11 @@ impl PrefixSession {
         self.model.provision_slots(count)
     }
 
+    pub(crate) fn bind_wide_solo(&mut self) -> Result<()> {
+        self.max_rows = self.model.bind_wide_solo()?;
+        Ok(())
+    }
+
     pub(crate) fn slot_count(&self) -> usize {
         self.model.slot_count()
     }

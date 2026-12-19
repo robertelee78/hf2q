@@ -118,8 +118,22 @@ impl Flash1017 {
     ) -> Option<usize> {
         // Whole Encode groups leave both the decoder and draft stale.
         // Replay retains its fixed width and rebuilds both windows.
-        let rows = ced::encode_group(available, remaining)?;
+        let offer = if available == self.max_rows {
+            self.solo_rows
+        } else {
+            available
+        };
+        let rows = ced::encode_group(offer, remaining)?;
         self.grouped_encode_enabled().then_some(rows)
+    }
+
+    // Called only after all four arenas have their measured physical capacity.
+    // Keep the normal lane budget for Replay, Last, verification and neighbours.
+    pub(in super::super) fn bind_wide_solo(&mut self) -> Result<usize> {
+        ensure!(self.max_rows == 8192, "unprovisioned wide solo arena");
+        self.max_rows = 2048;
+        ensure!(self.grouped_encode_enabled(), "ineligible wide solo profile");
+        Ok(self.max_rows)
     }
 
     fn grouped_encode_enabled(&self) -> bool {
@@ -271,8 +285,14 @@ impl Flash1017 {
                         .is_none(),
                 "unavailable or duplicate Flash-1017 slot {slot}"
             );
+            let wide = count == 1
+                && images.is_empty()
+                && self.solo_rows == 8192
+                && matches!(tokens.len(), 4096 | 8192)
+                && matches!(intent, Intent::Prompt { remaining } if remaining >= ced::MIN_SPAN)
+                && self.grouped_encode_enabled();
             ensure!(
-                !tokens.is_empty() && tokens.len() <= self.max_rows - total,
+                !tokens.is_empty() && (wide || tokens.len() <= self.max_rows - total),
                 "invalid aggregate Flash-1017 rows"
             );
             total += tokens.len();
@@ -488,7 +508,7 @@ impl Flash1017 {
         let mut bindings: [gather::TailRows; MAX_SLOTS] = Default::default();
         let whole = grouped
             && count == 1
-            && total == 2048
+            && matches!(total, 2048 | 4096 | 8192)
             && lanes[0].step == Step::Encode
             && lanes[0].image.is_none();
         // Keep CPU uploads local to this submission, even across early drains.
