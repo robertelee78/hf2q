@@ -3,6 +3,9 @@ use super::*;
 use experts::{K, S};
 
 #[cfg(test)]
+mod imatrix;
+
+#[cfg(test)]
 pub(super) use experts::fixture::synthetic;
 
 #[derive(Default)]

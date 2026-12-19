@@ -534,6 +534,48 @@ impl Workspace {
     }
 }
 
+// Calibration replays W13 from the already packed first row, with explicit
+// expert IDs. Do not dispatch W2, reduction or a model-state writer here.
+#[cfg(test)]
+impl Workspace {
+    pub(super) fn pilot(
+        &mut self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        layer: &Layer,
+        status: &MlxBuffer,
+        base: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.format == Format::Mx && layer.format == Format::Mx && self.rows == 1,
+            "C3 pilot requires a single MX row"
+        );
+        for (i, id) in self.ids.as_logical_mut_slice::<u32>()?.iter_mut().enumerate() {
+            *id = (base + i) as u32;
+        }
+        let mut e = d.command_encoder()?;
+        let batch = op::Batch::new(1, &[1])?;
+        batch.dispatch_ordered_project(
+            &mut e,
+            r,
+            d,
+            op::Projection::W13Split {
+                gate: layer.gate_up.arg(),
+                up: op::Packed::Mxfp8(&layer.up),
+            },
+            layer.expert_ids(),
+            op::Routing::Top8(&self.ids),
+            self.first.source(),
+            &self.w13,
+            status,
+        )?;
+        batch.dispatch_swiglu(&mut e, r, d, &self.w13, &self.mid, status)?;
+        aq::Batch::new(1, &[1])?.dispatch(&mut e, r, d, &self.mid, self.second.destination(), status)?;
+        e.commit_and_wait()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(super) mod fixture;
 

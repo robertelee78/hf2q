@@ -637,6 +637,8 @@ struct Trace {
     ffn_writer: Option<Vec<f32>>,
     #[cfg(test)]
     tape: Option<proof::Tape>,
+    #[cfg(test)]
+    imatrix: Option<(usize, crate::convert::arch::inkling2_loop::profile::Calibration)>,
 }
 impl Trace {
     fn enabled(&self) -> bool {
