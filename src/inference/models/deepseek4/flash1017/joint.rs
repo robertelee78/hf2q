@@ -55,10 +55,15 @@ pub(super) struct Slot {
     cache: Cache,
 }
 
+enum Next {
+    Encode([Option<(usize, usize)>; MAX_SLOTS]),
+    Verify { slot: usize, position: usize },
+}
+
 // Only settled GPU layer temporaries. Never holds a host upload, cache row
 // or output. Index by physical slot, not the caller's lane order.
 pub(super) struct EncodeScratch {
-    next: [Option<(usize, usize)>; MAX_SLOTS],
+    next: Next,
     // Only a receipt. The sorted selection and rows stay in the reader.
     pub(super) primed: bool,
     // Solo full-width residual, completely overwritten by the next gather.
@@ -272,32 +277,51 @@ impl Flash1017 {
             );
             total += tokens.len();
         }
-        // Retire a changed schedule before allocating for admission, replay
-        // or verification. A matching width already passed Step::Encode's
-        // row minimum; the next anchor must still leave a full replay span.
+        // verify_cohort checks text-only decoder widths 1..=6. The accepted
+        // prefix, not the number of guesses, determines the next cursor.
+        let mut verifier = None;
+        if project
+            && count == 1
+            && self.grouped_encode_enabled()
+            && self.cache.plan().context() <= 1_048_576
+        {
+            if let Some(slot) = order
+                .iter()
+                .position(|r| matches!(r, Some((_, _, _, Intent::All))))
+            {
+                verifier = Some((slot, self.cache_at(slot)?.position()));
+            }
+        }
         let mut scratch = MlxBufferPool::new();
         let mut residual = None;
         let mut primed = false;
         if let Some(saved) = previous {
-            let mut same = true;
-            for (slot, request) in order.iter().enumerate() {
-                let here = match request {
-                    None => None,
-                    Some((_, ids, images, Intent::Prompt { remaining }))
-                        if images.is_empty() && *remaining >= ced::MIN_SPAN =>
-                    {
-                        Some((self.cache_at(slot)?.position(), ids.len()))
+            let same = match saved.next {
+                Next::Verify { slot, position } => verifier == Some((slot, position)),
+                Next::Encode(next) => {
+                    // Same widths, with a full replay span still available.
+                    let mut same = true;
+                    for (slot, request) in order.iter().enumerate() {
+                        let here = match request {
+                            None => None,
+                            Some((_, ids, images, Intent::Prompt { remaining }))
+                                if images.is_empty() && *remaining >= ced::MIN_SPAN =>
+                            {
+                                Some((self.cache_at(slot)?.position(), ids.len()))
+                            }
+                            _ => {
+                                same = false;
+                                break;
+                            }
+                        };
+                        if next[slot] != here {
+                            same = false;
+                            break;
+                        }
                     }
-                    _ => {
-                        same = false;
-                        break;
-                    }
-                };
-                if saved.next[slot] != here {
-                    same = false;
-                    break;
+                    same
                 }
-            }
+            };
             if same {
                 primed = saved.primed;
                 residual = saved.residual;
@@ -750,7 +774,7 @@ impl Flash1017 {
             invalid.as_slice::<u32>()?[0] == 0,
             "invalid Flash-1017 cohort activation, route or attention"
         );
-        let next = (retain
+        let mut next = (retain
             && lanes.iter().all(|lane| lane.step == Step::Encode && lane.image.is_none()))
         .then(|| {
             let mut next = [None; MAX_SLOTS];
@@ -758,7 +782,7 @@ impl Flash1017 {
                 let rows = lane.tokens.len();
                 next[lane.slot] = Some((lane.start + rows, rows));
             }
-            next
+            Next::Encode(next)
         });
         for lane in lanes {
             lane.append.commit();
@@ -777,6 +801,12 @@ impl Flash1017 {
                 seeds.as_ref().expect("verification seeds"),
                 &mut states,
             )?;
+            if let Some((slot, start)) = verifier {
+                let position = self.cache_at(slot)?.position();
+                if position > start {
+                    next = Some(Next::Verify { slot, position });
+                }
+            }
         }
         if let Some(next) = next {
             self.encode_scratch = Some(EncodeScratch {
