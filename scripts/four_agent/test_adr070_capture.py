@@ -59,15 +59,42 @@ class PanelRows(unittest.TestCase):
         for i, (phase, label) in enumerate([('prefix', '8'), ('answer', '0'), ('end', '')]):
             row = dict(case='7', row=str(19 + i), position=str(i), input_id=str(item['ids'][i]),
                        next_id=label, partition=phase, greedy_id='0', next_nll='' if not label else '0.25')
-            pairs.append((row, dict(row, greedy_id='2', next_nll='' if not label else '0.75')))
+            pairs.append((row, dict(row, greedy_id='2', next_rank='3' if label else '',
+                                    next_nll='' if not label else '0.75')))
         result = forced(item, iter(pairs))
         self.assertEqual(result['changes'], {'prefix': 1, 'answer': 1, 'end': 1})
         self.assertEqual(result['first']['answer'], dict(position=1, reference=0, arm=2))
         self.assertEqual((result['reference_hits'], result['arm_hits'], result['answer_tokens'],
                           result['delta_nats']), (1, 0, 1, 0.5))
+        self.assertEqual(result['first_miss'], dict(reference=None, arm=dict(
+            position=1, kind='payload', expected=0, greedy=2, rank=3)))
         pairs[2][1]['next_id'] = '9'
         with self.assertRaisesRegex(ValueError, 'misaligned'):
             forced(item, iter(pairs))
+
+    def test_shared_frame_miss_does_not_hide_a_payload_loss(self):
+        item = dict(case=0, first_row=0, restored_at=0, prompt=1, continuation=3,
+                    ids=[render.ROLE['assistant'], render.TEXT, 0, render.END])
+        pairs = []
+        for i, (label, greedy) in enumerate([(render.TEXT, render.THINK), (0, 0), (render.END, render.END), ('', 2)]):
+            row = dict(case='0', row=str(i), position=str(i), input_id=str(item['ids'][i]),
+                       next_id=str(label), partition='end' if label == '' else 'answer',
+                       greedy_id=str(greedy), next_rank='2' if greedy != label else '1', next_nll='1')
+            pairs.append((row, dict(row, greedy_id='9', next_rank='4') if i == 1 else row))
+        result = forced(item, iter(pairs))
+        miss = dict(position=0, kind='control', expected=render.TEXT, greedy=render.THINK, rank=2)
+        self.assertEqual(result['first_miss'], dict(reference=miss, arm=miss))
+        self.assertEqual(result['first']['answer'], dict(position=1, reference=0, arm=9))
+        self.assertEqual(result['by_label'], dict(control=dict(answer_tokens=2, reference_hits=1, arm_hits=1),
+                                                  payload=dict(answer_tokens=1, reference_hits=1, arm_hits=0)))
+
+    def test_no_continuation_has_no_miss_or_loss(self):
+        item = dict(case=0, first_row=0, restored_at=0, prompt=1, continuation=0, ids=[8])
+        end = dict(case='0', row='0', position='0', input_id='8', next_id='', partition='end', greedy_id='2')
+        result = forced(item, iter([(end, end)]))
+        self.assertEqual(result['first_miss'], dict(reference=None, arm=None))
+        self.assertIsNone(result['delta_nats'])
+        self.assertEqual(sum(p['answer_tokens'] for p in result['by_label'].values()), 0)
 
     def test_kl_keeps_seed_copies_and_separates_answer_from_unlabelled_end(self):
         item = dict(case=2, first_row=6, restored_at=2, prompt=4, continuation=1, ids=[2, 8, 3, 4, 5])
@@ -78,7 +105,7 @@ class PanelRows(unittest.TestCase):
         for i, phase in enumerate(('prefix', 'prefix', 'suffix', 'answer', 'end')):
             row = dict(row=str(6+i), case='2', position=str(i), input_id=str(item['ids'][i]),
                        partition=phase, next_id=str(item['ids'][i+1]) if i < 4 else '', greedy_id='5', next_nll='1')
-            pairs.append((row, dict(row, greedy_id='4')))
+            pairs.append((row, dict(row, greedy_id='4', next_rank='2')))
             data.append(dict(row=str(6+i), reference='5', tested_top1='4', tested_kl=str(8-i)))
         totals = {}
         for _ in range(2):
