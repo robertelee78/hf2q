@@ -20,8 +20,12 @@ import tokenizers
 
 import adr070_gates as gates
 
+# Keep the sibling adr070_images ahead of the separate V2 service driver.
 sys.path.insert(0, str(gates.ROOT / 'scripts'))
-from adr070_oracle import render
+try:
+    from adr070_oracle import render
+finally:
+    sys.path.pop(0)
 
 SEAL = 'c754aa40f8d50b24e84907ca337be2ece6c7eed57c0d33902077bd948419d36a'
 PAYLOAD = 'docs/research/adr070-target-payload-receipt.json'

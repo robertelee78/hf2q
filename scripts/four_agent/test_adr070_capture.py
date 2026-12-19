@@ -1,0 +1,91 @@
+import csv
+from io import StringIO
+import math
+import unittest
+
+import numpy as np
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+
+from adr070_answers import assess, render
+from adr070_capture import CONTROL, SOURCE, VOCAB, next_token, record
+
+
+class PanelRows(unittest.TestCase):
+    def test_rank_breaks_ties_by_id_and_retains_far_tail_loss(self):
+        logits = np.array([30, -30, 30, 29], dtype='<f4')
+        scratch = np.empty(4, dtype=np.float64)
+        rank, nll = next_token(logits, 2, 0, scratch)
+        self.assertEqual(rank, 2)
+        self.assertAlmostEqual(nll, math.log(2 + math.exp(-1)))
+        rank, tail = next_token(logits, 1, 0, scratch)
+        self.assertEqual(rank, 4)
+        self.assertAlmostEqual(tail, nll + 60)
+
+    def test_next_id_at_cut_and_end_of_each_case(self):
+        before = dict(registry=7, swap_used=0, allocated=1, process_footprint=5)
+        plan = dict(bundled=False, slots=1, charge=32, capacity=2048, owners=dict(weights=10))
+        admission = dict(identity='c2', arithmetic=CONTROL, qualified=False, plan=plan, before=before)
+        sample = dict(before, allocated=21, process_footprint=25)
+        observed = dict(sample=sample, swap_growth=0, metal_growth=20, footprint_growth=20)
+        indexed, actual = [], []
+        for n, start, cut, ids in [(3, 0, 1, [6, 3, 2, 1]), (7, 4, 0, [5, 0])]:
+            item = dict(case=n, first_row=start, committed=len(ids), prompt=len(ids)-1,
+                        continuation=1, restored_at=cut)
+            indexed.append(dict(item, ids=ids))
+            actual.append(dict(item, restored_key='a'*64 if cut else None, greedy=[0]*len(ids),
+                               observation=observed, graph_ns=12, process_peak_rss=30))
+        capture = dict(admission=admission, cases=actual)
+        index = dict(context=2048, cases=indexed)
+        logits = np.zeros(VOCAB, dtype='<f4')
+        cases, rows = StringIO(), StringIO()
+        record(index, capture, SOURCE, 'c2', 7, csv.writer(cases), csv.writer(rows), iter([logits]*6))
+        scores = list(csv.DictReader(cases.getvalue().splitlines()))
+        self.assertEqual([(c['correct_answer_ids'], c['first_answer_miss']) for c in scores],
+                         [('0', '0'), ('1', '')])
+        labels = list(csv.DictReader(rows.getvalue().splitlines()))
+        self.assertEqual([(r['partition'], r['next_id'], r['next_rank']) for r in labels], [
+            ('prefix', '3', '4'), ('suffix', '2', '3'), ('answer', '1', '2'),
+            ('end', '', ''), ('answer', '0', '1'), ('end', '', '')])
+        for row in (labels[3], labels[5]):
+            self.assertEqual((row['match'], row['next_nll']), ('', ''))
+        actual[0]['greedy'][-1] = 1
+        with self.assertRaisesRegex(ValueError, 'wrong greedy ID at 3'):
+            record(index, capture, SOURCE, 'c2', 7, csv.writer(cases), csv.writer(rows), iter([logits]*6))
+
+
+class FreeResponses(unittest.TestCase):
+    def setUp(self):
+        self.tok = Tokenizer(WordLevel({'read': 0, '{"name":"read","args":{"path":"a"}}': 1, 'ok': 2}))
+        self.role = render.ROLE['assistant']
+        self.empty_think = [self.role, render.THINK, render.END]
+        self.response = dict(ids=self.empty_think + [self.role, render.TEXT, 2, render.END],
+                             terminal=render.EOS, finish='stop', error=None, text='ok', reasoning='',
+                             budget=0, reasoning_tokens=0, max_tokens=12, tool_calls=[])
+
+    def test_empty_think_can_precede_text_but_cannot_substitute_for_it(self):
+        case = dict(expected_answer='ok')
+        self.assertEqual(assess(self.tok, case, self.response), 'match')
+        self.assertEqual(assess(self.tok, case, dict(self.response, ids=self.empty_think, text='')), 'missing text')
+        with self.assertRaisesRegex(ValueError, 'native ID / S2 disagreement'):
+            assess(self.tok, case, dict(self.response, text='wrong'))
+
+    def test_tool_end_and_truncation_do_not_require_eos(self):
+        call = dict(id='call', type='function', function=dict(name='read', arguments='{"path":"a"}'))
+        case = dict(assessment='exact next tool', expected_assistant=dict(tool_calls=[call]))
+        ids = [self.role, 0, render.CALL, 1, render.END]
+        result = dict(self.response, ids=ids, text='', finish='tool_calls', terminal=render.END, tool_calls=[call])
+        self.assertEqual(assess(self.tok, case, result), 'match')
+        cut = dict(result, ids=ids[:-1], terminal=1, max_tokens=4, finish='length', tool_calls=[])
+        self.assertEqual(assess(self.tok, case, cut), 'truncated')
+        with self.assertRaisesRegex(ValueError, 'bad truncation'):
+            assess(self.tok, case, dict(cut, max_tokens=5))
+        wrong = dict(call, function=dict(name='read', arguments='{"path":"b"}'))
+        with self.assertRaisesRegex(ValueError, 'native ID / S2 disagreement'):
+            assess(self.tok, case, dict(result, tool_calls=[wrong]))
+        self.assertEqual(assess(self.tok, dict(case, expected_assistant=dict(tool_calls=[wrong])), result),
+                         'tool mismatch')
+
+
+if __name__ == '__main__':
+    unittest.main()
