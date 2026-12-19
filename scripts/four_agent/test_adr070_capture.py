@@ -7,7 +7,7 @@ import numpy as np
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
-from adr070_answers import assess, first_difference, forced, render
+from adr070_answers import assess, first_difference, forced, render, shared_text
 from adr070_capture import CONTROL, SOURCE, VOCAB, next_token, record
 
 
@@ -68,6 +68,32 @@ class PanelRows(unittest.TestCase):
         pairs[2][1]['next_id'] = '9'
         with self.assertRaisesRegex(ValueError, 'misaligned'):
             forced(item, iter(pairs))
+
+    def test_kl_keeps_seed_copies_and_separates_answer_from_unlabelled_end(self):
+        item = dict(case=2, first_row=6, restored_at=2, prompt=4, continuation=1, ids=[2, 8, 3, 4, 5])
+        arm = dict(cases=[{}, dict(reused_text_rows=1)])
+        index = dict(cases=[dict(item, case=1), item])
+        self.assertEqual(shared_text(index, arm, arm), 1)
+        pairs, data = [], []
+        for i, phase in enumerate(('prefix', 'prefix', 'suffix', 'answer', 'end')):
+            row = dict(row=str(6+i), case='2', position=str(i), input_id=str(item['ids'][i]),
+                       partition=phase, next_id=str(item['ids'][i+1]) if i < 4 else '', greedy_id='5', next_nll='1')
+            pairs.append((row, dict(row, greedy_id='4')))
+            data.append(dict(row=str(6+i), reference='5', tested_top1='4', tested_kl=str(8-i)))
+        totals = {}
+        for _ in range(2):
+            result = forced(item, iter(pairs), metrics=iter(data), shared=1, totals=totals)
+        self.assertEqual({k: v['sum_kl'] for k, v in result['drift'].items()},
+                         dict(shared_text=8, prefix=7, suffix=6, answer=5, end=4))
+        self.assertEqual(totals['shared_text']['sum_kl'], 16)
+        self.assertEqual(totals['answer']['top1_changes'], 2)
+        self.assertEqual(totals['suffix']['worst'], dict(case=2, position=2, input_id=3))
+        for bad in (dict(reference='7'), dict(tested_top1='1'), dict(row='6'), dict(tested_kl='nan')):
+            with self.assertRaisesRegex(ValueError, 'misaligned|invalid KL'):
+                forced(item, iter(pairs), metrics=iter(data[:-1] + [dict(data[-1], **bad)]), totals={})
+        index['cases'][0]['ids'] = [9, 8, 3, 4, 5]
+        with self.assertRaisesRegex(ValueError, 'wrong shared text'):
+            shared_text(index, arm, arm)
 
     def test_free_branch_prefix_is_not_a_complete_match(self):
         self.assertEqual(first_difference([4], [4, 5]), 1)
