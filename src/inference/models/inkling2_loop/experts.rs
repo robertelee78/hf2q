@@ -1,7 +1,7 @@
 //! Per-physical-layer packed MoE, candidate arithmetic only. The bundle loader
 //! owns provenance, placement admission and full payload validation. Different
 //! visits may share these immutable banks, never concurrent writable scratch.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mlx_native::ops::{inkling_activation as aq, inkling_expert as op};
 use mlx_native::{CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -166,7 +166,7 @@ pub struct Layer {
     bias: MlxBuffer,
     gate_up: Bank,
     up: MlxBuffer,
-    down: Bank,
+    down: Option<Bank>,
     #[cfg(test)]
     hit_ids: Option<[u32; S]>,
 }
@@ -197,7 +197,20 @@ impl Layer {
             Self::bytes(physical)? <= allowance,
             "Inkling expert bank exceeds admission"
         );
+        Self::place(d, file, physical, false)
+    }
+
+    pub(super) fn place(
+        d: &MlxDevice,
+        file: &GgufFile,
+        physical: usize,
+        replace_down: bool,
+    ) -> Result<Self> {
         let format = Format::layer(physical)?;
+        ensure!(
+            !replace_down || format == Format::Mx,
+            "C3 only replaces MX W2"
+        );
         let base = format!("blk.{physical}.ffn_");
         let ty = if format == Format::Nv {
             GgmlType::NVFP4
@@ -256,12 +269,21 @@ impl Layer {
         };
         let mut gate = matrix(H, row)?;
         let mut up = matrix(H, row)?;
-        let mut down = matrix(K, format.packed_row(H))?;
+        let mut down = (!replace_down)
+            .then(|| matrix(K, format.packed_row(H)))
+            .transpose()?;
         let first = gate.as_mut_slice::<u8>()?;
         let second = up.as_mut_slice::<u8>()?;
-        let dst = down.as_mut_slice::<u8>()?;
         match format {
-            Format::Nv => load_panels(&w13, &w2, first, second, dst)?,
+            Format::Nv => load_panels(
+                &w13,
+                &w2,
+                first,
+                second,
+                down.as_mut()
+                    .context("missing NV W2")?
+                    .as_mut_slice::<u8>()?,
+            )?,
             Format::Mx => {
                 let mut offset = w13.range().start;
                 for (g, u) in first
@@ -273,7 +295,9 @@ impl Layer {
                         offset += chunk.len() as u64;
                     }
                 }
-                w2.read_exact_at(w2.range().start, dst)?;
+                if let Some(dst) = &mut down {
+                    w2.read_exact_at(w2.range().start, dst.as_mut_slice::<u8>()?)?;
+                }
             }
         }
         Ok(Self {
@@ -285,10 +309,14 @@ impl Layer {
                 factors: s13.map(load_f32).transpose()?,
             },
             up,
-            down: Bank {
-                weights: down,
-                factors: s2.map(load_f32).transpose()?,
-            },
+            down: down
+                .map(|weights| -> Result<_> {
+                    Ok(Bank {
+                        weights,
+                        factors: s2.map(load_f32).transpose()?,
+                    })
+                })
+                .transpose()?,
             #[cfg(test)]
             hit_ids: None,
         })
@@ -432,6 +460,45 @@ impl Workspace {
         status: &MlxBuffer,
     ) -> Result<&MlxBuffer> {
         let b = op::Batch::new(stride, valid)?;
+        let down = layer
+            .down
+            .as_ref()
+            .context("C3 expert requires overlay W2")?;
+        self.encode_steps(e, r, d, layer, stride, valid, input, status, Some(down))?;
+        self.reduce(e, r, d, b, status)?;
+        Ok(&self.output)
+    }
+
+    pub(super) fn encode_mx_input(
+        &mut self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        layer: &Layer,
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        ensure!(
+            layer.down.is_none() && !layer.is_nv(),
+            "expected C3 MX expert"
+        );
+        self.encode_steps(e, r, d, layer, 1, &[1], input, status, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_steps(
+        &mut self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        layer: &Layer,
+        stride: u32,
+        valid: &[u32],
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+        down: Option<&Bank>,
+    ) -> Result<()> {
+        let b = op::Batch::new(stride, valid)?;
         let q = aq::Batch::new(stride, valid)?;
         ensure!(
             self.format == layer.format && self.rows == stride as usize * valid.len(),
@@ -512,13 +579,26 @@ impl Workspace {
         )?;
         b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
         q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
-        project(
-            e,
-            r,
-            op::Projection::W2(layer.down.arg()),
-            self.second.source(),
-            &self.down,
-        )?;
+        if let Some(down) = down {
+            project(
+                e,
+                r,
+                op::Projection::W2(down.arg()),
+                self.second.source(),
+                &self.down,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reduce(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        b: op::Batch,
+        status: &MlxBuffer,
+    ) -> Result<()> {
         b.dispatch_reduce(
             e,
             r,
@@ -530,7 +610,7 @@ impl Workspace {
             &self.output,
             status,
         )?;
-        Ok(&self.output)
+        Ok(())
     }
 }
 
@@ -550,7 +630,12 @@ impl Workspace {
             self.format == Format::Mx && layer.format == Format::Mx && self.rows == 1,
             "C3 pilot requires a single MX row"
         );
-        for (i, id) in self.ids.as_logical_mut_slice::<u32>()?.iter_mut().enumerate() {
+        for (i, id) in self
+            .ids
+            .as_logical_mut_slice::<u32>()?
+            .iter_mut()
+            .enumerate()
+        {
             *id = (base + i) as u32;
         }
         let mut e = d.command_encoder()?;
@@ -570,7 +655,14 @@ impl Workspace {
             status,
         )?;
         batch.dispatch_swiglu(&mut e, r, d, &self.w13, &self.mid, status)?;
-        aq::Batch::new(1, &[1])?.dispatch(&mut e, r, d, &self.mid, self.second.destination(), status)?;
+        aq::Batch::new(1, &[1])?.dispatch(
+            &mut e,
+            r,
+            d,
+            &self.mid,
+            self.second.destination(),
+            status,
+        )?;
         e.commit_and_wait()?;
         Ok(())
     }

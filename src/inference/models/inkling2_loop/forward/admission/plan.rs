@@ -40,7 +40,7 @@ pub(super) struct Bank {
 }
 
 impl Bank {
-    fn read(set: &VerifiedSet, page: u64, bundled: bool) -> Result<Self> {
+    fn read(set: &VerifiedSet, page: u64, bundled: bool, pack_attention: bool) -> Result<Self> {
         let mut bank = Self::default();
         // The C2 integrity pass reads all three members, even on the text-only
         // route. Count their entire possible file cache without reclaim credit.
@@ -80,18 +80,22 @@ impl Bank {
                 *owner = sum(&[*owner, times(roots, round(root, page)?)?])?;
             }
         }
-        // All-literal banks fit the original extents. Charge one index
-        // root per Q, gate and output matrix, even on the bundled route.
-        // The output has the widest input strip; all loads are serial.
-        bank.weights = sum(&[
-            bank.weights,
-            times(24 * 2, round(4 * 3072, page)?)?,
-            times(24, round(4 * W, page)?)?,
-        ])?;
-        bank.staging = sum(&[
-            bank.staging,
-            round(state::PackedOutput::STAGING_BYTES as u64, page)?,
-        ])?;
+        if pack_attention {
+            // All-literal banks fit the original extents. Charge one index
+            // root per Q, gate and output matrix, even on the bundled route.
+            // The output has the widest input strip; all loads are serial.
+            bank.weights = sum(&[
+                bank.weights,
+                times(24 * 2, round(4 * 3072, page)?)?,
+                times(24, round(4 * W, page)?)?,
+            ])?;
+        }
+        let staging = if pack_attention {
+            state::PackedOutput::STAGING_BYTES
+        } else {
+            state::PackedHead::STAGING_BYTES
+        };
+        bank.staging = sum(&[bank.staging, round(staging as u64, page)?])?;
         if !bundled {
             bank.head = sum(&[bank.head, round(4 * PADDED, page)?])?;
         }
@@ -356,7 +360,49 @@ impl Plan {
         bundled: bool,
     ) -> Result<Self> {
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
-        Self::build(Bank::read(set, page, bundled)?, capacity, slots, page)
+        Self::build(Bank::read(set, page, bundled, true)?, capacity, slots, page)
+    }
+
+    pub(super) fn for_overlay(
+        set: &VerifiedSet,
+        overlay: &super::super::profile::Overlay,
+        capacity: usize,
+        page: u64,
+    ) -> Result<Self> {
+        let mut bank = Bank::read(set, page, false, false)?;
+        let length = overlay
+            .file
+            .shard_info(0)
+            .context("missing C3 overlay")?
+            .file_len;
+        bank.page_cache = sum(&[bank.page_cache, round(length, page)?])?;
+        let mut scratch = 0;
+        for matrix in overlay.profile.plan() {
+            let bytes = u64::try_from(matrix.bytes())?;
+            // Each replacement drops one source allocation. The C2 page cache
+            // remains fully charged because its payload is still authenticated.
+            let original = set
+                .text
+                .tensor_info(&matrix.name())
+                .context("missing C2 root")?;
+            let retained = bank
+                .weights
+                .checked_sub(round(u64::try_from(original.byte_len)?, page)?)
+                .context("C3 replacement exceeds source bank")?;
+            bank.weights = sum(&[retained, round(bytes, page)?])?;
+            bank.largest = bank.largest.max(bytes);
+            if matrix.experts() > 1 {
+                // One serial W2 at a time: padded inputs, sorted IDs and F32 output.
+                let rows = experts::S as u64;
+                scratch = scratch.max(sum(&[
+                    round(4 * rows * matrix.stride() as u64, page)?,
+                    round(4 * rows, page)?,
+                    round(4 * rows * W, page)?,
+                ])?);
+            }
+        }
+        bank.staging = sum(&[bank.staging, scratch])?;
+        Self::build(bank, capacity, 1, page)
     }
 
     pub(super) fn build(bank: Bank, capacity: usize, slots: usize, page: u64) -> Result<Self> {

@@ -1,6 +1,48 @@
 //! Ordered target MoE for one row or an active cohort. Only the reduced test geometry uses decoded weights.
 use super::*;
 use experts::{K, S};
+use profile::{EXPERTS, MID};
+
+fn sorted_ids(ids: &[u32]) -> Result<[u32; S]> {
+    let mut sorted: [u32; S] = ids.try_into()?;
+    sorted.sort_unstable();
+    ensure!(
+        sorted[S - 1] < EXPERTS as u32 && sorted.windows(2).all(|w| w[0] != w[1]),
+        "invalid C3 expert route"
+    );
+    Ok(sorted)
+}
+
+// The router reports score order. W13 and the second activation plane
+// store rows in ascending logical expert order, not score rank.
+pub(super) fn mx_rows(
+    w: &experts::Workspace,
+    mut row: impl FnMut(usize, u32, &[u8], &[u8]) -> Result<()>,
+) -> Result<[u32; S]> {
+    let ids = sorted_ids(w.ids.as_logical_slice()?)?;
+    let codes = w.second.codes.as_logical_slice::<u8>()?;
+    let scales = w.second.scales.as_logical_slice::<u8>()?;
+    ensure!(
+        codes.len() == S * MID && scales.len() == S * MID / 32 && w.second.outer.is_none(),
+        "invalid C3 MXFP8 activation geometry"
+    );
+    for (i, &id) in ids.iter().enumerate() {
+        row(
+            i,
+            id,
+            &codes[i * MID..(i + 1) * MID],
+            &scales[i * MID / 32..(i + 1) * MID / 32],
+        )?;
+    }
+    Ok(ids)
+}
+
+pub(super) fn decode_mx(dst: &mut [f32], codes: &[u8], scales: &[u8]) {
+    for (j, x) in dst[..MID].iter_mut().enumerate() {
+        *x = e4(codes[j]) * mx_scale(scales[j / 32]);
+    }
+    dst[MID..].fill(0.0);
+}
 
 #[cfg(test)]
 mod imatrix;
@@ -176,16 +218,28 @@ pub(super) fn encode_visit<'a>(
         }
         depth::Ffn::Gated(gate, cmd) => (cmd, Some(gate), &gate.result),
     };
-    workspace.encode(
-        &mut command,
-        &mut o.registry.borrow_mut(),
-        o.device,
-        layer,
-        raw.shape()[0] as u32,
-        &[raw.shape()[0] as u32],
-        input,
-        status,
-    )?;
+    if let Some(matrix) = w.matrix(profile::DOWN) {
+        ensure!(
+            gate.is_none() && raw.shape()[0] == 1,
+            "C3 W2 requires one serial row"
+        );
+        let mut r = o.registry.borrow_mut();
+        workspace.encode_mx_input(&mut command, &mut r, o.device, layer, input, status)?;
+        command.commit_and_wait()?;
+        check_status(status, w)?;
+        command = matrix.down(o.device, &mut r, workspace, status)?;
+    } else {
+        workspace.encode(
+            &mut command,
+            &mut o.registry.borrow_mut(),
+            o.device,
+            layer,
+            raw.shape()[0] as u32,
+            &[raw.shape()[0] as u32],
+            input,
+            status,
+        )?;
+    }
     if let Some(g) = gate.filter(|g| g.device_check()) {
         g.encode_check(&mut command, &mut o.registry.borrow_mut(), o.device, status)?;
     }

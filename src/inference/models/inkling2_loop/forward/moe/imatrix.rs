@@ -5,34 +5,16 @@ use super::*;
 use crate::convert::arch::inkling2_loop::profile::{self, EXPERTS, MID};
 use std::path::PathBuf;
 
-fn sorted_ids(ids: &[u32]) -> Result<[u32; S]> {
-    let mut sorted: [u32; S] = ids.try_into()?;
-    sorted.sort_unstable();
-    ensure!(
-        sorted[S - 1] < EXPERTS as u32 && sorted.windows(2).all(|w| w[0] != w[1]),
-        "invalid C3 expert route"
-    );
-    Ok(sorted)
-}
-
-fn capture(w: &experts::Workspace, physical: usize, matrix: &mut profile::Calibration) -> Result<()> {
-    // The router reports score order; W13 and the second activation plane
-    // store rows in ascending logical expert order, not score rank.
-    let ids = sorted_ids(w.ids.as_logical_slice()?)?;
-    let codes = w.second.codes.as_logical_slice::<u8>()?;
-    let scales = w.second.scales.as_logical_slice::<u8>()?;
-    ensure!(
-        codes.len() == S * MID && scales.len() == S * MID / 32 && w.second.outer.is_none(),
-        "invalid C3 MXFP8 activation geometry"
-    );
+fn capture(
+    w: &experts::Workspace,
+    physical: usize,
+    matrix: &mut profile::Calibration,
+) -> Result<()> {
     let mut values = [0.; MID];
-    for (i, id) in ids.into_iter().enumerate() {
-        for (j, x) in values.iter_mut().enumerate() {
-            let k = i * MID + j;
-            *x = e4(codes[k]) * mx_scale(scales[k / 32]);
-        }
-        matrix.expert(physical, id as usize, &values)?;
-    }
+    mx_rows(w, |_, id, codes, scales| {
+        decode_mx(&mut values, codes, scales);
+        matrix.expert(physical, id as usize, &values)
+    })?;
     Ok(())
 }
 
@@ -55,7 +37,9 @@ fn capture_down(
         // rows consume the same first activation, never the next visit's.
         let mut registry = ops.registry.borrow_mut();
         for base in (0..EXPERTS).step_by(S) {
-            scratch.mx.pilot(ops.device, &mut registry, layer, &scratch.status, base)?;
+            scratch
+                .mx
+                .pilot(ops.device, &mut registry, layer, &scratch.status, base)?;
             check_status(&scratch.status, w)?;
             capture(&scratch.mx, physical, matrix)?;
         }
@@ -87,17 +71,28 @@ fn c3_freeze_imatrix() -> Result<()> {
             let attention = target.run(&mut trace, 1, None, Target::head)?;
             ensure!(attention.result.is_pending(), "early calibration commit");
             let ffn = target.run(&mut trace, 1, None, Target::head)?;
-            ensure!(ffn.result.is_ready() == (logical + 1 == visits.len()), "wrong visit boundary");
-            capture_down(&mut target, visit.physical as usize, pos == 0, &mut trace.imatrix.as_mut().unwrap().1)?;
+            ensure!(
+                ffn.result.is_ready() == (logical + 1 == visits.len()),
+                "wrong visit boundary"
+            );
+            capture_down(
+                &mut target,
+                visit.physical as usize,
+                pos == 0,
+                &mut trace.imatrix.as_mut().unwrap().1,
+            )?;
         }
     }
     let observed = target.observe()?;
     let (_, matrix) = trace.imatrix.unwrap();
     let digest = matrix.freeze(&output)?;
-    eprintln!("{}", serde_json::json!({
-        "imatrix_sha256":digest, "c2":target.identity(), "control":Target::ARITHMETIC,
-        "observed":observed, "admission":target.admission(), "qualified":false
-    }));
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "imatrix_sha256":digest, "c2":target.identity(), "control":Target::ARITHMETIC,
+            "observed":observed, "admission":target.admission(), "qualified":false
+        })
+    );
     Ok(())
 }
 
