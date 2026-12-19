@@ -1184,6 +1184,20 @@ under their recorded conditions; the site options are plumbing, not
 effectiveness claims, and the same-site measurement ladder
 (ADR-054's deferred follow-up 4) owns that question.
 
+For **experimental Inkling 2 Mini**, use a verified split descriptor and the
+pinned tokenizer directory instead of a single GGUF:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q calibrate inkling.hf2q.json --source "$INKLING_SOURCE" \
+  --layer 18 --capture-site residual --pairs 64 --out register.glp.gguf
+```
+
+Here `--layer` selects a logical visit (0–47), not a physical weight. Choose
+`writer` or `residual`; the apply site must match. The additive vector contrasts
+casual and formal wording in paired benign prompts. Use fresh output names.
+The report records the visit, corpus, hashes, lexical probes and zero/live
+canaries. A logit change is not evidence that the style improved.
+
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.
 The serving decisions and current validation status are recorded in

@@ -161,16 +161,20 @@ pub(crate) fn load_inkling_glp(reference: &Path, dose: Option<f32>) -> Result<en
         .with_context(|| format!("bind Inkling GLP modifier {}", reference.display()))
 }
 
+pub(crate) fn inkling_checkpoint() -> CheckpointIdentity {
+    CheckpointIdentity {
+        repository: Some(inkling2_loop::REPO.into()),
+        revision: Some(inkling2_loop::REVISION.into()),
+        ..Default::default()
+    }
+}
+
 fn load_inkling_with(
     reference: &Path,
     dose: Option<f32>,
     hub: &mut impl GlpHub,
 ) -> Result<envelope::Envelope> {
-    let checkpoint = CheckpointIdentity {
-        repository: Some(inkling2_loop::REPO.into()),
-        revision: Some(inkling2_loop::REVISION.into()),
-        ..Default::default()
-    };
+    let checkpoint = inkling_checkpoint();
     let resolved = resolve_with(reference, || discovery_search(&checkpoint), hub)?;
     // Hub snapshots can be symlinks. Retain and check both link and file
     // through the bounded read. All 48 F32 directions occupy only 432 KiB.

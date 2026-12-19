@@ -227,6 +227,7 @@ impl Drop for Queue<'_> {
 
 pub(super) enum Route {
     Serial,
+    Calibration,
     Bundled,
     Serving {
         queue: usize,
@@ -249,11 +250,14 @@ pub(super) fn reserve(
         page_size()?,
         matches!(route, Route::Bundled),
     )?;
-    if let Route::Serving { queue, glp } = route {
+    if let Route::Serving { queue, .. } = route {
         plan.add_vision(*queue)?;
-        if glp.is_some() {
-            plan.add_glp()?;
-        }
+    }
+    if matches!(
+        route,
+        Route::Calibration | Route::Serving { glp: Some(_), .. }
+    ) {
+        plan.add_glp()?;
     }
     acquire(
         resident_memory::process(),

@@ -99,6 +99,21 @@ pub struct Coordinates {
 }
 
 impl Coordinates {
+    /// Calibration declares exactly the same full visit map as the reader.
+    pub(crate) fn inkling_visits() -> Self {
+        let family = inkling::family();
+        Self {
+            version: VERSION,
+            architecture: family.architecture.into(),
+            source_sha256: family.source_sha256.into(),
+            oracle_sha256: family.oracle_sha256.into(),
+            streams: family.residual_streams,
+            layout: Layout::Dense,
+            index: Index::Visit,
+            visits: family.visits.to_vec(),
+        }
+    }
+
     pub(super) fn decode(json: &str) -> Result<Self> {
         ensure!(json.len() <= 64 * 1024 && json.trim_start().starts_with('{'), "invalid GLP envelope object");
         let coordinates: Self = serde_json::from_str(json).context("invalid GLP site coordinates")?;

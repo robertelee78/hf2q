@@ -12,7 +12,9 @@ use std::{cell::RefCell, rc::Rc, task::Poll, time::Instant};
 
 pub mod admission;
 mod cache;
+mod calibration;
 pub use cache::{recovery, Checkpoint};
+pub(crate) use calibration::Calibration;
 
 mod depth;
 pub mod draft;
@@ -631,6 +633,8 @@ fn finish(
 #[derive(Default)]
 struct Trace {
     path: String,
+    // Requested for a single split FFN only, independent of the test tape.
+    ffn_writer: Option<Vec<f32>>,
     #[cfg(test)]
     tape: Option<proof::Tape>,
 }

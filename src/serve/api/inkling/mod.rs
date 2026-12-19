@@ -169,7 +169,7 @@ struct Job {
     projected: Vec<ProjectedSpan>,
 }
 
-fn check_gate() -> Result<()> {
+pub(crate) fn check_gate() -> Result<()> {
     ensure!(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
         "Inkling requires HF2Q_UNSAFE_EXPERIMENTS=1"

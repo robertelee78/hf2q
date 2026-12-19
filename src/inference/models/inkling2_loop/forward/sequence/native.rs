@@ -356,9 +356,10 @@ impl Slot {
             Some(e) => e,
             None => o.device.command_encoder()?,
         };
-        self.encode_writer(o, w, batch, data, ffn, trace.enabled(), &mut e)?;
+        let expose = trace.enabled() || (ffn && trace.ffn_writer.is_some());
+        self.encode_writer(o, w, batch, data, ffn, expose, &mut e)?;
         e.commit_and_wait()?;
-        if trace.enabled() {
+        if expose {
             let conv = data
                 .writer
                 .as_ref()
@@ -366,6 +367,11 @@ impl Slot {
                 .as_logical_slice::<f32>()?;
             finite(site, conv)?;
             trace.record(site, conv);
+            if ffn {
+                if let Some(out) = &mut trace.ffn_writer {
+                    out.extend_from_slice(conv);
+                }
+            }
         }
         Ok(())
     }

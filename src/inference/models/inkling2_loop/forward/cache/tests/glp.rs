@@ -239,6 +239,46 @@ fn replay(
     Ok(())
 }
 
+fn capture_passes(t: &mut Target<'_>, tape: &SafeTensors<'_>) -> Result<()> {
+    use crate::inference::glp::GlpHookPoint::*;
+    let mut log = File::create_new(root()?.join("capture.jsonl"))?;
+    let plan = VisitPlan::reference().0;
+    t.reset()?;
+    let origin = t.prefix_key();
+    for (pos, logical) in [(0, 0), (1, 5), (4, 6), (4, 18), (4, 30), (4, 47)] {
+        let v = plan[logical];
+        let pass = plan[..logical]
+            .iter()
+            .filter(|s| s.physical == v.physical)
+            .count();
+        for (site, name) in [
+            (FfnOutPreResidual, "ffn"),
+            (ResidualStreamPostLayer, "output"),
+        ] {
+            let values = t.capture_visit(&IDS[..=pos], logical, site)?;
+            let bytes: &[u8] = bytemuck::cast_slice(&values);
+            ensure!(
+                bytes == bytemuck::cast_slice::<f32, u8>(field(tape, pos, logical, name)?),
+                "capture mismatch {pos}/{logical}/{name}"
+            );
+            ensure!(
+                t.position() == 0 && t.prefix_key() == origin,
+                "capture leaked history"
+            );
+            writeln!(
+                log,
+                "{}",
+                json!({"position":pos, "logical":logical, "physical":v.physical, "pass":pass, "site":site.as_str(), "sha256":hex::encode(Sha256::digest(bytes))})
+            )?;
+        }
+    }
+    assert!(t
+        .capture_visit(&IDS, plan.len(), FfnOutPreResidual)
+        .is_err());
+    assert!(t.capture_visit(&IDS, 0, AttnOutPreResidual).is_err());
+    assert!(t.capture_visit(&[], 0, ResidualStreamPostLayer).is_err());
+    Ok(())
+}
 #[test]
 #[ignore = "exclusive Metal; authenticated C2, fresh HF2Q_INKLING_GRAPH and HF2Q_INKLING_GLP fixtures"]
 fn converted_glp() -> Result<()> {
@@ -294,8 +334,8 @@ fn converted_glp() -> Result<()> {
         let origin = t.prefix_key();
         ensure!(keys.insert(origin), "{case} cache key collision");
         let mut trace = Trace {
-            path: String::new(),
             tape: Some(proof::Tape::default()),
+            ..Trace::default()
         };
         let (&last, prefix) = IDS.split_last().unwrap();
         for &id in prefix {
@@ -343,6 +383,9 @@ fn converted_glp() -> Result<()> {
             }
         }
         replay(&mut lanes, &row, state, sites(case))?;
+        if case == "off" {
+            capture_passes(&mut lanes[0], &actual)?;
+        }
         writeln!(
             log,
             "{}",

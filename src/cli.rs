@@ -163,9 +163,8 @@ pub enum Command {
     /// ADR-054: derive a GLP steering direction on-device via forced capture
     /// (teacher-forced pinned prefixes, prefill-only; difference-of-means),
     /// export a GLP-conformant GGUF, and prove it with the canary pair
-    /// (zero-dose no-op, live-dose logit shift). Families with capture
-    /// adapters (qwen35, qwen35moe, deepseek4) per #300; gemma4 serves
-    /// `--glp` since #299 but has no calibrate adapter and is refused here.
+    /// (zero-dose no-op, live-dose logit shift). Supports qwen35,
+    /// qwen35moe, deepseek4 and experimental Inkling split bundles.
     Calibrate(CalibrateArgs),
 
     /// Serve a GGUF model via OpenAI-compatible HTTP API
@@ -1305,25 +1304,29 @@ pub struct ChatArgs {
 /// capture adapter, so it is refused here only — not at serve time.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local model GGUF. Supported families: qwen35, qwen35moe, deepseek4
-    /// (the families with capture adapters); anything else — including
-    /// gemma4, which serves `--glp` since #299 — is refused fail-closed
-    /// before any weight load.
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, or an Inkling C2 descriptor.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
+
+    /// Inkling only: pinned source directory for the tokenizer. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1, explicit --layer (logical visit 0..47)
+    /// and --capture-site. Exports a casual-minus-formal additive direction
+    /// at the same site; prefix overrides are not supported.
+    #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["refusal_prefix", "compliance_prefix"])]
+    pub source: Option<PathBuf>,
 
     /// Output path for the calibrated GLP GGUF.
     #[arg(long, value_name = "OUT_GGUF", default_value = "calibrated.glp.gguf")]
     pub out: PathBuf,
 
-    /// Capture graph layer (0-based index, >= 1 — layer 0 cannot be
-    /// steered). Export uses direction.N for the same graph layer N.
+    /// Inkling: required logical visit 0..47, exported as direction.visit.N.
+    /// Single GGUF: graph layer >= 1, exported as direction.N.
     /// Default: the family default (deepseek4: 29; qwen35/qwen35moe: the
     /// published GLP-49 span midpoint, clamped to the model's layers).
     #[arg(long)]
     pub layer: Option<usize>,
 
-    /// Contrastive pairs to capture from the embedded 64+64 corpus slice.
+    /// Contrastive pairs from the embedded family corpus (Inkling: 1..64).
     #[arg(long, default_value_t = 64)]
     pub pairs: usize,
 

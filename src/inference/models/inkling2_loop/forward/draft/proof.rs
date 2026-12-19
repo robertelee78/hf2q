@@ -61,8 +61,8 @@ fn wrong_visit_companion_and_incomplete_global_catalog_fail_closed() -> Result<(
 
 fn diagnostic() -> Trace {
     Trace {
-        path: String::new(),
         tape: Some(Default::default()),
+        ..Trace::default()
     }
 }
 
