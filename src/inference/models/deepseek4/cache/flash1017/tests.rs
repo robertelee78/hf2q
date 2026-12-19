@@ -250,6 +250,37 @@ fn corrupt_or_foreign_snapshots_are_not_admitted_even_with_valid_checksum() {
 }
 
 #[test]
+#[ignore = "exclusive Metal host for paired undo capture timing"]
+fn verification_undo_across_ring_boundary() -> Result<()> {
+    let device = MlxDevice::new()?;
+    let mut cache = Cache::allocate(&device, Arc::new(test_config()), 150, mode())?;
+    fill(&mut cache, 125, 7);
+    let full = cache.snapshot()?;
+    for rows in [2, 3, 4, 5, 6] {
+        let undo = cache.verify_anchor(rows)?;
+        assert_eq!(
+            full.overwrite.len() - undo.saved.overwrite.len(),
+            (40 * (128 - rows) + 3 * 128) * 1024
+        );
+        for pair in 0..=12 {
+            for compact in [pair % 2 == 0, pair % 2 != 0] {
+                let start = std::time::Instant::now();
+                let copy = if compact {
+                    cache.verify_anchor(rows)?.saved
+                } else {
+                    cache.snapshot()?
+                };
+                let bytes = copy.overwrite.len();
+                drop(std::hint::black_box(copy));
+                let elapsed = start.elapsed().as_nanos();
+                eprintln!("VERIFY_UNDO {rows} {pair} {compact} {bytes} {elapsed}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn verified_prefix_keeps_original_rows_across_wrap_and_restores_both_pool_slots() -> Result<()> {
     let device = MlxDevice::new()?;
     let mut cache = Cache::allocate(&device, Arc::new(test_config()), 150, mode())?;
@@ -257,8 +288,24 @@ fn verified_prefix_keeps_original_rows_across_wrap_and_restores_both_pool_slots(
     fill(&mut cache, start, 7);
     let seed = image(&cache);
     let anchor = cache.snapshot()?;
-    for keep in [1, 2, 4, 14] {
-        let rows = 15;
+    let partial = (1..=6).flat_map(|rows| (0..rows).map(move |keep| (rows, keep)));
+    for (rows, keep) in partial.chain([1, 2, 4, 14].map(|keep| (15, keep))) {
+        let undo = cache.verify_anchor(rows)?;
+        if rows <= 6 {
+            // The provisional decoder can replace at most `rows` ring
+            // entries per layer. Neither draft nor append-only tables copy.
+            let mut expected = 0;
+            cache.plan().sections(start, false, |kind, size| {
+                expected += match kind {
+                    Section::Window(_) => rows * 1024,
+                    Section::PendingKv(_) | Section::PendingScore(_) => size,
+                    Section::DraftWindow(_) => 0,
+                    _ => unreachable!(),
+                };
+                Ok(())
+            })?;
+            assert_eq!(undo.saved.overwrite.len(), expected);
+        }
         let mut hashes = vec![0; hash_config(&cache.config)?.output_len(rows)?];
         let mut pools = Vec::new();
         let mut tokens = vec![17; rows];
@@ -306,7 +353,11 @@ fn verified_prefix_keeps_original_rows_across_wrap_and_restores_both_pool_slots(
                 })
             },
         )?;
-        cache.retain_verified(&anchor, keep, pools)?;
+        undo.settle(&mut cache, (keep > 0).then_some(keep), rows, pools)?;
+        if keep == 0 {
+            ensure!(image(&cache) == seed, "cancellation changed cache at {rows}");
+            continue;
+        }
         assert_eq!(
             cache.progress(),
             Progress {

@@ -33,17 +33,29 @@ pub enum Section {
 }
 
 impl Section {
-    // A single tentative target token replaces one row per layer. Save
-    // both small parity pools; no draft ring is written before settlement.
-    pub(super) fn singleton(self, position: usize, bytes: usize) -> Range<usize> {
-        match self {
-            Self::Window(_) => {
-                let offset = (position % WINDOW) * ROW_BYTES;
-                offset..offset + ROW_BYTES
+    // A tentative target block writes at most one turn of the ring. Pack
+    // its undo rows in token order, even when they straddle the wrap.
+    pub(super) fn backup_ranges(
+        self,
+        position: usize,
+        bytes: usize,
+        verify_rows: Option<usize>,
+    ) -> [Range<usize>; 2] {
+        match (self, verify_rows) {
+            (Self::Window(_), Some(rows)) => {
+                debug_assert!(rows <= WINDOW);
+                let first = position % WINDOW;
+                let tail = rows.min(WINDOW - first);
+                [
+                    first * ROW_BYTES..(first + tail) * ROW_BYTES,
+                    0..(rows - tail) * ROW_BYTES,
+                ]
             }
-            Self::PendingKv(_) | Self::PendingScore(_) => 0..bytes,
-            Self::DraftWindow(_) => 0..0,
-            Self::Compressed(_) | Self::Index(_) => unreachable!("append-only section"),
+            // Draft rows publish only after settlement. Keep both small
+            // parity pools, since two adjacent inputs can overwrite both.
+            (Self::DraftWindow(_), Some(_)) => [0..0, 0..0],
+            (Self::Compressed(_) | Self::Index(_), _) => unreachable!("append-only section"),
+            _ => [0..bytes, 0..0],
         }
     }
 

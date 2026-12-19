@@ -103,7 +103,6 @@ pub(crate) type VerifiedPools = Vec<(usize, [MlxBuffer; 2])>;
 /// reduced image as a reusable prefix, recovery point or encoder cut.
 pub(crate) struct VerifyAnchor {
     saved: Snapshot,
-    singleton: bool,
 }
 
 impl VerifyAnchor {
@@ -115,7 +114,7 @@ impl VerifyAnchor {
         pools: VerifiedPools,
     ) -> Result<()> {
         match keep {
-            None => cache.rewind(&self.saved, self.singleton),
+            None => cache.restore(&self.saved),
             Some(n) if n < rows => cache.retain_verified(&self.saved, n, pools),
             _ => Ok(()),
         }
@@ -125,6 +124,8 @@ impl VerifyAnchor {
 pub struct Snapshot {
     key: Arc<()>,
     overwrite: Vec<u8>,
+    // Only populated inside a single-use VerifyAnchor.
+    verify_rows: Option<usize>,
     progress: Progress,
     position: usize,
     cut: Option<storage::cut::Cut>,
@@ -284,40 +285,35 @@ impl Cache {
     }
 
     pub(crate) fn verify_anchor(&mut self, rows: usize) -> Result<VerifyAnchor> {
-        let singleton = rows == 1
+        let compact = (1..=6).contains(&rows)
             && self.progress.decoder == self.position()
             && self.progress.draft == self.position()
             && self.identity.has_draft();
         Ok(VerifyAnchor {
-            saved: self.save(singleton)?,
-            singleton,
+            saved: self.save(compact.then_some(rows))?,
         })
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
-        self.save(false)
+        self.save(None)
     }
 
-    fn save(&mut self, singleton: bool) -> Result<Snapshot> {
+    fn save(&mut self, verify_rows: Option<usize>) -> Result<Snapshot> {
         ensure!(!self.poisoned, "cannot snapshot a poisoned V4.1 cache");
         let position = self.position();
         let mut total = 0usize;
-        let range = |kind: storage::Section, len| {
-            if singleton {
-                kind.singleton(position, len)
-            } else {
-                0..len
-            }
-        };
+        let ranges = |kind: storage::Section, len| kind.backup_ranges(position, len, verify_rows);
         self.plan().sections(position, false, |kind, size| {
-            let size = range(kind, size).len();
+            let size = ranges(kind, size).into_iter().map(|r| r.len()).sum();
             total = total.checked_add(size).context("snapshot overflow")?;
             Ok(())
         })?;
         let mut overwrite = Vec::new();
         overwrite.try_reserve_exact(total)?;
         self.storage.sections(position, false, |kind, data| {
-            overwrite.extend_from_slice(&data[range(kind, data.len())]);
+            for range in ranges(kind, data.len()) {
+                overwrite.extend_from_slice(&data[range]);
+            }
             Ok(())
         })?;
         let key = Arc::new(());
@@ -326,6 +322,7 @@ impl Cache {
         Ok(Snapshot {
             key,
             overwrite,
+            verify_rows,
             position,
             progress: self.progress,
             cut: None,
@@ -365,6 +362,7 @@ impl Cache {
             !self.poisoned
                 && (1..rows).contains(&keep)
                 && rows <= 128
+                && anchor.verify_rows.is_none_or(|n| n == rows)
                 && self.progress.decoder == self.position()
                 && self.progress.draft == start
                 && anchor.progress.decoder == start
@@ -381,7 +379,12 @@ impl Cache {
         });
         self.poisoned = true;
         self.storage.sections_mut(start, false, |kind, dst| {
-            let (saved, rest) = bytes.split_at(dst.len());
+            let size = kind
+                .backup_ranges(start, dst.len(), anchor.verify_rows)
+                .into_iter()
+                .map(|r| r.len())
+                .sum();
+            let (saved, rest) = bytes.split_at(size);
             bytes = rest;
             match kind {
                 Section::Window(_) => {
@@ -389,8 +392,12 @@ impl Cache {
                     let stride = dst.len() / 128;
                     for pos in end..start + rows {
                         let offset = (pos % 128) * stride;
-                        dst[offset..offset + stride]
-                            .copy_from_slice(&saved[offset..offset + stride]);
+                        let src = if anchor.verify_rows.is_some() {
+                            (pos - start) * stride
+                        } else {
+                            offset
+                        };
+                        dst[offset..offset + stride].copy_from_slice(&saved[src..src + stride]);
                     }
                 }
                 Section::PendingKv(_) | Section::PendingScore(_) => {
@@ -429,14 +436,10 @@ impl Cache {
     }
 
     pub fn restore(&mut self, anchor: &Snapshot) -> Result<()> {
-        self.rewind(anchor, false)
-    }
-
-    fn rewind(&mut self, anchor: &Snapshot, singleton: bool) -> Result<()> {
-        if singleton {
+        if let Some(rows) = anchor.verify_rows {
             ensure!(
-                self.position() == anchor.position + 1 && self.progress.draft == anchor.position,
-                "invalid singleton rollback"
+                self.position() == anchor.position + rows && self.progress.draft == anchor.position,
+                "invalid verification rollback"
             );
         }
         let index = self.anchor_index(anchor)?;
@@ -444,15 +447,11 @@ impl Cache {
         let mut bytes = anchor.overwrite.as_slice();
         self.storage
             .sections_mut(anchor.position, false, |kind, dst| {
-                let dst = if singleton {
-                    let range = kind.singleton(anchor.position, dst.len());
-                    &mut dst[range]
-                } else {
-                    dst
-                };
-                let (src, tail) = bytes.split_at(dst.len());
-                dst.copy_from_slice(src);
-                bytes = tail;
+                for range in kind.backup_ranges(anchor.position, dst.len(), anchor.verify_rows) {
+                    let (src, tail) = bytes.split_at(range.len());
+                    dst[range].copy_from_slice(src);
+                    bytes = tail;
+                }
                 Ok(())
             })?;
         self.tokens.truncate(anchor.position);
