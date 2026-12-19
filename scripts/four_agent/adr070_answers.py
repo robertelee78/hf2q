@@ -10,7 +10,11 @@ With --reference and --reference-bound-sha256, compare a C2 arm against the
 selected overlay. Both roots must contain bound.json and bound/predictions.csv
 from adr070_capture bind. No dense logits needed. Keep both free responses and
 report forced changes separately. Positions are zero-based; delta_nats sums
-candidate minus reference loss on answer labels only.
+candidate minus reference loss on answer labels only. by_label splits forced
+hits by expected ID: control tokens vs payload (including tool names and
+arguments). first_miss records each side's first wrong prediction, even when
+both predict the same ID. Its position is the input row predicting the next
+label, not the position of the expected token.
 
 Add --comparison REPORT SHA256 for the matching adr070_rows comparison.
 Attribute full-vocabulary KL and top-1 changes to shared text (seed included),
@@ -183,7 +187,8 @@ def add_drift(parts, phase, case, pos, token, changed, kl):
 def forced(item, rows, *, metrics=None, shared=0, totals=None):
     parts = {}
     changes, first, loss = {}, {}, []
-    reference_hits = arm_hits = 0
+    by_label = {kind: dict(answer_tokens=0, reference_hits=0, arm_hits=0) for kind in ('control', 'payload')}
+    first_miss = dict(reference=None, arm=None)
     for pos, token in enumerate(item['ids']):
         label, phase = next_label(item, pos)
         key = dict(row=item['first_row'] + pos, case=item['case'], position=pos, input_id=token,
@@ -208,12 +213,21 @@ def forced(item, rows, *, metrics=None, shared=0, totals=None):
             if phase not in first:
                 first[phase] = dict(position=pos, reference=a, arm=b)
         if phase == 'answer':
-            reference_hits += a == label
-            arm_hits += b == label
+            kind = 'control' if label >= render.ROLE['user'] else 'payload'
+            counts = by_label[kind]
+            counts['answer_tokens'] += 1
+            for side, prediction, row in (('reference', a, left), ('arm', b, right)):
+                if prediction == label:
+                    counts[side + '_hits'] += 1
+                elif first_miss[side] is None:
+                    first_miss[side] = dict(position=pos, kind=kind, expected=label, greedy=prediction,
+                                            rank=int(row['next_rank']))
             loss.append(float(right['next_nll']) - float(left['next_nll']))
     require(len(loss) == item['continuation'] and all(map(math.isfinite, loss)), 'bad answer losses')
-    result = dict(changes=changes, first=first, answer_tokens=len(loss), reference_hits=reference_hits,
-                  arm_hits=arm_hits, delta_nats=math.fsum(loss) if loss else None)
+    result = dict(changes=changes, first=first, first_miss=first_miss, by_label=by_label,
+                  answer_tokens=len(loss), delta_nats=math.fsum(loss) if loss else None)
+    for key in ('reference_hits', 'arm_hits'):
+        result[key] = sum(part[key] for part in by_label.values())
     if metrics is not None:
         result['drift'] = parts
     return result
@@ -306,8 +320,11 @@ def run(args):
         before = {x['case'] for x in answers if x['reference']['verdict'] == 'match'}
         after = {x['case'] for x in answers if x['verdict'] == 'match'}
         summary.update(reference_matches=len(before), gained=sorted(after - before), lost=sorted(before - after))
+        summary['by_label'] = {kind: {} for kind in ('control', 'payload')}
         for name in ('reference_hits', 'arm_hits', 'answer_tokens'):
             summary[name] = sum(x['forced'][name] for x in answers)
+            for kind, counts in summary['by_label'].items():
+                counts[name] = sum(x['forced']['by_label'][kind][name] for x in answers)
         summary['delta_nats'] = (math.fsum(x['forced']['delta_nats'] or 0 for x in answers)
                                  if summary['answer_tokens'] else None)
     print(json.dumps(header))
