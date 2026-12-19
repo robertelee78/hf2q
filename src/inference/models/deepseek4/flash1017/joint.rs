@@ -472,7 +472,18 @@ impl Flash1017 {
                 }
                 return Ok(());
             }
-            let (mut selected, mut pending) = if project && !decode && graph.verify_lead(&lanes) {
+            // One text encoder can submit layer zero while the two Engram
+            // tables are read. Join before encoding the first consumer.
+            let encode_lead = retain
+                && count == 1
+                && lanes[0].step == Step::Encode
+                && lanes[0].image.is_none()
+                && graph.first_layer_independent()
+                && super::super::submission::retained_reference_pipeline_enabled();
+            #[cfg(test)]
+            let encode_lead = encode_lead && !EARLY_JOIN.get();
+            let verify_lead = project && !decode && graph.verify_lead(&lanes);
+            let (mut selected, mut pending) = if encode_lead || verify_lead {
                 (&[][..], Some(prefetch))
             } else {
                 (prefetch.wait()?, None)
