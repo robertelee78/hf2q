@@ -658,9 +658,9 @@ impl Flash1017 {
                         )?,
                     );
                 }
-                if layer == 0 && pending.is_some() {
-                    // No Engram binding occurs in this prefix. All consumers
-                    // of deferred rows must stay in the uncommitted tail.
+                if layer == 0 && (encode_lead || pending.is_some()) {
+                    // Even with primed rows, overlap layer zero with encoding
+                    // the tail. All Engram consumers stay in that tail.
                     prefix = graph.submit_layer_prefix()?;
                     if split {
                         let commands = split_tails.insert(tails::Tails::new(count));
@@ -685,7 +685,7 @@ impl Flash1017 {
                         }
                         break;
                     }
-                    if !late {
+                    if !late && !primed {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
                 } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
@@ -738,7 +738,7 @@ impl Flash1017 {
                 self.reader.prefetch_flash1017(ids, total)?.wait()?;
                 Ok(())
             })();
-            let tail = submitted.wait_until_completed();
+            let tail = drain_prefix(Some(submitted));
             drain_prefix(prefix)?;
             tail?;
             prepared?;
