@@ -427,18 +427,7 @@ pub(in super::super::super) fn run(
                 &mut slot.row.raw[3],
             )?;
             live = pipe.pool.v()?;
-            batch.dispatch_writer(
-                &mut e,
-                pipe.r,
-                d,
-                &slot.cache(),
-                &slot.row.raw[3],
-                w.taps("ffn_sconv.weight")?,
-                &residual,
-                state::Finish::Ffn,
-                &live,
-            )?;
-            batch.dispatch_commit(
+            batch.dispatch_ffn_commit(
                 &mut e,
                 pipe.r,
                 d,
@@ -446,7 +435,9 @@ pub(in super::super::super) fn run(
                 &slot.row.key,
                 &slot.row.value,
                 slot.row.raw.each_ref(),
-                &[1],
+                w.taps("ffn_sconv.weight")?,
+                &residual,
+                &live,
             )?;
             Ok(())
         })()

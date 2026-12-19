@@ -197,7 +197,8 @@ impl Control<'_> {
                 1,
                 &[1],
                 &input,
-                &status
+                &status,
+                true,
             )
             .is_err());
         for run in 0..3 {
@@ -205,7 +206,7 @@ impl Control<'_> {
             status.as_mut_slice::<u32>()?[0] = sentinel;
             let start = Instant::now();
             let mut e = d.command_encoder()?;
-            w.encode(&mut e, r, d, &bank, 1, &[1], &input, &status)?;
+            w.encode(&mut e, r, d, &bank, 1, &[1], &input, &status, run == 0)?;
             let encode = start.elapsed();
             let gpu = e.commit_wait_with_gpu_time()?;
             eprintln!(
@@ -237,12 +238,14 @@ impl Control<'_> {
                 ("router", &w.logits),
                 ("weights", &w.weights),
                 ("w13", &w.w13),
-                ("mid", &w.mid),
                 ("down", &w.down),
                 ("accumulated", &w.accumulated),
                 ("output", &w.output),
             ] {
                 self.compare(run, site, values)?;
+            }
+            if run == 0 || !bank.is_nv() {
+                self.compare(run, "mid", &w.mid)?;
             }
             self.planes(run, "second", &w.second)?;
         }
