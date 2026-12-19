@@ -21,6 +21,8 @@ thread_local! {
     pub(super) static SPLIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DISABLE_TAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static EARLY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static HOLD_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static VERIFY_SUBMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static JOIN_NS: std::cell::Cell<Option<(bool, u128)>> = const { std::cell::Cell::new(None) };
 }
 use super::super::cache::flash1017::PendingAppend;
@@ -502,6 +504,7 @@ impl Flash1017 {
             .begin()
             .map(crate::inference::native_observation::session)?;
         let mut states: [Option<MlxBuffer>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
+        let mut first = None;
         let mut prefix = None;
         let mut split_tails = None;
         // Outlive all command drains, including on a late read error.
@@ -596,13 +599,16 @@ impl Flash1017 {
                 Some(read) if encode_lead || verify_lead => (&[][..], Some(read)),
                 Some(read) => (read.wait()?, None),
             };
-            // A solo verifier also has one unsubmitted tail after layer zero.
-            // Encode it during the read, but never defer a prompt upload.
+            // Encode both Engram layers during the read. Their uploads must
+            // be filled before submitting any command that consumes them.
             let late = pending.is_some()
                 && (count > 1 || verifier.is_some())
                 && extra.engram.layers().len() == 2;
             #[cfg(test)]
             let late = late && !EARLY_JOIN.get();
+            let submit_verify = late && verifier.is_some() && extra.engram.layers() == [1, 14];
+            #[cfg(test)]
+            let submit_verify = submit_verify && !HOLD_VERIFY.get();
             let split = late && count > 1 && independent_tails;
             #[cfg(test)]
             let split = split && !DISABLE_TAILS.get();
@@ -736,6 +742,16 @@ impl Flash1017 {
                     if !late && !primed {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
+                } else if submit_verify && layer == 14 {
+                    // Both bindings now exist. Run layers 1..=14 while the
+                    // host encodes the rest of this one verifier on the same queue.
+                    let rows = join_rows(pending.take().expect("verifier read"), true)?;
+                    let lane = &lanes[0];
+                    bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
+                    first = prefix.take();
+                    prefix = graph.submit_layer_prefix()?;
+                    #[cfg(test)]
+                    VERIFY_SUBMITS.set(VERIFY_SUBMITS.get() + 1);
                 } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
                     debug_assert!(pending.is_none());
                     prefix = graph.submit_layer_prefix()?;
@@ -765,7 +781,7 @@ impl Flash1017 {
             }
             if let Some(read) = pending {
                 // Fresh shared roots, never layer scratch. Their first GPU
-                // read is ordered after this upload by the terminal commit.
+                // read is ordered after this upload by the remaining commit.
                 let rows = join_rows(read, true)?;
                 for lane in &lanes {
                     bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
@@ -791,7 +807,11 @@ impl Flash1017 {
             tail?;
             prepared?;
         } else {
-            finish_layers(session, prefix)?;
+            // Drain the original layer-zero command even if the second
+            // submission or its tail failed. No append can settle before both.
+            let body = finish_layers(session, prefix);
+            drain_prefix(first)?;
+            body?;
             encoded?;
         }
         ensure!(

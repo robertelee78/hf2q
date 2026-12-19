@@ -87,6 +87,16 @@ fn trained_solo_verify_carry() -> Result<()> {
 #[test]
 #[ignore = "requires Flash-1214 C9a, DSpark, HF2Q_GPU_BUSY=1 and exclusive M5 Ultra"]
 fn trained_solo_deferred_upload() -> Result<()> {
+    compare_solo(false)
+}
+
+#[test]
+#[ignore = "requires Flash-1214 C9a, DSpark, HF2Q_GPU_BUSY=1 and exclusive M5 Ultra"]
+fn trained_solo_verify_submission() -> Result<()> {
+    compare_solo(true)
+}
+
+fn compare_solo(submit: bool) -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let (mut model, draft) = loaded()?;
     let ids: Vec<u32> = (1000..3048).collect();
@@ -99,7 +109,10 @@ fn trained_solo_deferred_upload() -> Result<()> {
     let anchor = model.cache_at(2)?.snapshot()?;
     for block in 0..13 {
         let mut expected = None;
-        for early in [block % 2 == 0, block % 2 != 0] {
+        for control in [block % 2 == 0, block % 2 != 0] {
+            let early = !submit && control;
+            joint::HOLD_VERIFY.set(!submit || control);
+            joint::VERIFY_SUBMITS.set(0);
             model.release_encode_scratch();
             model.cache_at(2)?.restore(&anchor)?;
             joint::EARLY_JOIN.set(early);
@@ -132,10 +145,13 @@ fn trained_solo_deferred_upload() -> Result<()> {
                 let logits = draw.context("missing verifier draw")?;
                 receipt.update(fingerprint(&mut model, &draft, 2, Some(&logits))?);
                 if i != 0 && block != 0 {
-                    eprintln!("SOLO_JOIN {block} {width} {early} {wall} {gpu} {wait}");
+                    let label = if submit { "SOLO_SUBMIT" } else { "SOLO_JOIN" };
+                    eprintln!("{label} {block} {width} {control} {wall} {gpu} {wait}");
                 }
             }
             joint::EARLY_JOIN.set(false);
+            joint::HOLD_VERIFY.set(false);
+            assert_eq!(joint::VERIFY_SUBMITS.get(), if submit && !control { 6 } else { 0 });
             assert_eq!(joint::SPLIT_COUNT.get(), 0);
             let digest = receipt.finalize();
             assert_eq!(expected.get_or_insert(digest), &digest);
