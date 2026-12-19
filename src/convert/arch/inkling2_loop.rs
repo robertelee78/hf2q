@@ -1,5 +1,5 @@
-//! ADR-070: header-only catalog inspection and explicit, source-preserving
-//! bundle conversion. Neither admits an inference graph.
+//! ADR-070: inspect, convert a source-preserved bundle or write a calibrated
+//! overlay against it. None of these operations admits an inference graph.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -19,6 +19,7 @@ use crate::convert::source_reader::inkling2_loop::{
 use crate::core::bounded_file::StableRegularFile;
 
 pub(crate) mod catalog;
+mod profile;
 mod publication;
 pub(crate) mod schema;
 mod stream;

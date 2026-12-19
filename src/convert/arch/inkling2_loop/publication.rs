@@ -368,6 +368,10 @@ pub(crate) fn convert(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
         "--experimental-family requires HF2Q_UNSAFE_EXPERIMENTS=1"
     );
+    if family == ENTRY.arch && is_split_document_path(root) && quant != INKLING_PROFILE {
+        ensure!(!text_only, "Inkling profiles require the complete C2 set");
+        return super::profile::convert(root, quant, output, dry_run);
+    }
     ensure!(
         family == ENTRY.arch && quant == INKLING_PROFILE,
         "experimental Inkling requires --quant {INKLING_PROFILE}"

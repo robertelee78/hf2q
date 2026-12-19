@@ -382,3 +382,36 @@ fn inkling_bundle_rejects_ambiguous_or_incomplete_conversion_before_publication(
     assert!(!output.exists());
     assert!(!root.path().join(".hf2q-split-generations").exists());
 }
+
+#[test]
+fn inkling_overlay_refuses_implicit_calibration_or_destination_substitution() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("candidate.c3.gguf");
+    let convert = |quant: &str, dest: &std::path::Path| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_INKLING_IMATRIX")
+            .env_remove("HF2Q_INKLING_IMATRIX_SHA256")
+            .arg("convert")
+            .arg(root.path().join("control.hf2q.json"))
+            .args(["--experimental-family", "inkling2_loop", "--quant", quant, "-o"])
+            .arg(dest);
+        cmd
+    };
+    for quant in ["Q8_0", "q6_k", "q5_k_m", "q4_k_m"] {
+        convert(quant, &output).assert().code(3).stderr(predicate::str::contains("missing Inkling imatrix"));
+        convert(quant, &output).env("HF2Q_INKLING_IMATRIX", root.path().join("foreign.json"))
+            .assert().code(3).stderr(predicate::str::contains("missing preselection freeze"));
+    }
+    convert("q4_k_s", &output).assert().code(3).stderr(predicate::str::contains("unknown Inkling C3 profile"));
+    convert("q8_0", &output).env_remove("HF2Q_UNSAFE_EXPERIMENTS")
+        .assert().code(3).stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    for suffix in ["invalid.gguf", "source.hf2q.json"] {
+        convert("q6_k", &root.path().join(suffix))
+            .env("HF2Q_INKLING_IMATRIX", root.path().join("imatrix.json"))
+            .env("HF2Q_INKLING_IMATRIX_SHA256", "0".repeat(64))
+            .assert().code(3).stderr(predicate::str::contains("dependent .c3.gguf"));
+        assert!(!root.path().join(suffix).exists());
+    }
+    assert!(!output.exists());
+}
