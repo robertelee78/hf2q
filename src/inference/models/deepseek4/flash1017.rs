@@ -135,6 +135,7 @@ struct Encode<'a, 'g> {
     cfg: &'a Deepseek4Config,
     weights: GraphWeights<'a>,
     served: Option<&'a Served>,
+    split_router: bool,
     floor: Option<usize>,
     shape: DeepSeek41Shape,
     start: usize,
@@ -611,6 +612,7 @@ impl Flash1017 {
             .map(crate::inference::native_observation::session)?;
         let mut graph = Encode {
             session: &mut session,
+            split_router: false,
             registry,
             device,
             cfg,

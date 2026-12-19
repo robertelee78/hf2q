@@ -673,6 +673,7 @@ mod tests {
         let mut session = executor.begin()?;
         let mut encode = Encode {
             session: &mut session,
+            split_router: false,
             registry,
             device: &device,
             cfg: &cfg,

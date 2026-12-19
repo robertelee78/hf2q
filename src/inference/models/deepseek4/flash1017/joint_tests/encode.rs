@@ -234,3 +234,46 @@ fn trained_joint_encode_carry() -> Result<()> {
     eprintln!("joint encode bytes fresh={peak} reuse={retained} hostile={hostile_peak}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_whole_encode_router_fold() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_model(8192)?;
+    let anchor = model.cache_at(1)?.snapshot()?;
+    // Same 6144 rows in 12, 4 or 3 groups, then identical Replay.
+    let ids: Vec<u32> = (1000..1000 + 6144 + 384).collect();
+    let mut run = |width: usize| -> Result<_> {
+        model.release_encode_scratch();
+        model.cache_at(1)?.restore(&anchor)?;
+        let mut peak = 0;
+        let start = std::time::Instant::now();
+        for (i, part) in ids[..6144].chunks_exact(width).enumerate() {
+            let left = ids.len() - (i + 1) * width;
+            let result = model.serve_batch(&[(1, part, &[], Some(left))])?;
+            assert!(result[0].is_none());
+            let pool = &model.encode_scratch.as_ref().context("missing pool")?.pool;
+            peak = peak.max(pool.free_bytes());
+        }
+        let elapsed = start.elapsed().as_nanos();
+        let mut digest = Sha256::new();
+        model.cache_at(1)?.write_image(&mut digest)?;
+        let mut replay = model.serve_batch(&[(1, &ids[6144..], &[], Some(0))])?;
+        let logits = replay.pop().flatten().context("missing Replay logits")?;
+        digest.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+        model.cache_at(1)?.write_image(&mut digest)?;
+        eprintln!("ENCODE_FOLD {width} {elapsed} {peak}");
+        Ok(digest.finalize())
+    };
+    let fixed = run(512)?;
+    for pair in 0..5 {
+        let mut widths = [1536, 2048];
+        if pair % 2 != 0 {
+            widths.reverse();
+        }
+        for width in widths {
+            assert_eq!(run(width)?, fixed, "cache or logits drift at {width}");
+        }
+    }
+    Ok(())
+}

@@ -305,7 +305,8 @@ impl Flash1017 {
                 CARRIED.set(CARRIED.get() + 1);
             }
         }
-        let retain = total >= ced::MIN_SPAN && self.grouped_encode_enabled();
+        let grouped = total >= ced::MIN_SPAN && self.grouped_encode_enabled();
+        let retain = grouped;
         #[cfg(test)]
         let retain = retain && !trace::capturing();
         let cfg = &self.cfg;
@@ -460,6 +461,11 @@ impl Flash1017 {
         let encoded = (|| -> Result<()> {
             let mut graph = Encode {
                 session: &mut session,
+                split_router: grouped
+                    && count == 1
+                    && total == 2048
+                    && lanes[0].step == Step::Encode
+                    && lanes[0].image.is_none(),
                 registry,
                 device,
                 cfg,

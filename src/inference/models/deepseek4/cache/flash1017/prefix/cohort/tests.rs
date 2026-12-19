@@ -119,7 +119,7 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
         }
         assert!(decoded);
         if borrow {
-            assert_eq!(widths, [1024, 512, 512, 512, 1536, 1024, 384, 1]);
+            assert_eq!(widths, [1024, 512, 512, 512, 2048, 512, 384, 1]);
         }
         assert_eq!(logits[0].len(), 2);
         assert_eq!(logits[1].len(), 3);

@@ -63,7 +63,7 @@ fn trained_solo_engram_preview() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut model = served_model(8192)?;
     let anchor = model.cache_at(2)?.snapshot()?;
-    let ids: Vec<u32> = (1000..5992).collect();
+    let ids: Vec<u32> = (1000..1000 + 3 * 2048 + 384).collect();
     let mut expected = None;
     for pair in 0..=4 {
         for ahead in [pair % 2 == 0, pair % 2 != 0] {
@@ -71,8 +71,8 @@ fn trained_solo_engram_preview() -> Result<()> {
             model.cache_at(2)?.restore(&anchor)?;
             let mut digest = Sha256::new();
             let mut elapsed = 0;
-            for (i, part) in ids.chunks(1536).enumerate() {
-                let suffix = &ids[i * 1536 + part.len()..];
+            for (i, part) in ids.chunks(2048).enumerate() {
+                let suffix = &ids[i * 2048 + part.len()..];
                 let replay = suffix.is_empty();
                 joint::JOIN_NS.set(None);
                 let poison = POISON_SCRATCH.replace(pair == 0);
@@ -105,16 +105,16 @@ fn trained_solo_engram_preview() -> Result<()> {
 
     // Same width and cursor with different text must never consume stale rows.
     model.cache_at(2)?.restore(&anchor)?;
-    model.encode_solo(2, &ids[..1536], &ids[1536..], None)?;
-    let wrong = model.serve_batch(&[(2, &ids[..1536], &[], Some(384))]);
+    model.encode_solo(2, &ids[..2048], &ids[2048..], None)?;
+    let wrong = model.serve_batch(&[(2, &ids[..2048], &[], Some(384))]);
     assert!(matches!(wrong, Err(e) if e.to_string().contains("Engram lookahead mismatch")));
     assert!(model.encode_scratch.is_none());
-    assert_eq!(model.cache_at(2)?.position(), 1536);
+    assert_eq!(model.cache_at(2)?.position(), 2048);
     // A scheduling change may subdivide the next group without changing IDs.
     model.cache_at(2)?.restore(&anchor)?;
-    model.encode_solo(2, &ids[..1536], &ids[1536..], None)?;
+    model.encode_solo(2, &ids[..2048], &ids[2048..], None)?;
     joint::JOIN_NS.set(None);
-    model.serve_batch(&[(2, &ids[1536..2048], &[], Some(2944))])?;
+    model.serve_batch(&[(2, &ids[2048..2560], &[], Some(ids.len() - 2560))])?;
     assert!(joint::JOIN_NS.take().is_some());
     assert!(!model.encode_scratch.as_ref().unwrap().primed);
     Ok(())

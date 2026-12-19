@@ -187,7 +187,8 @@ fn trained_joint_dspark_seeds() -> Result<()> {
 // Encode never consumes a draft seed. After grouping, require identical
 // stale state, then exact Replay logits, draft windows and next proposals.
 fn check_draft_encode_groups(model: &mut Flash1017, draft: &Draft) -> Result<()> {
-    let ids: Vec<u32> = (1000..1000 + 4 * 2048).collect();
+    let stride = 2048 + ced::MIN_SPAN;
+    let ids: Vec<u32> = (1000..1000 + 4 * stride as u32).collect();
     let active = [3, 1];
     for &slot in &active {
         model.serve_cohort(&[(slot, &ids[..17], &[], Some(0))], Some(draft))?;
@@ -195,12 +196,12 @@ fn check_draft_encode_groups(model: &mut Flash1017, draft: &Draft) -> Result<()>
     let anchors = (0..4)
         .map(|i| model.cache_at(i)?.snapshot())
         .collect::<Result<Vec<_>>>()?;
-    for count in [1, 2] {
+    for (count, remaining, expected) in [(1, 2048, 1536), (1, stride, 2048), (2, stride, 1024)] {
         let lanes = &active[..count];
         let width = model
-            .encode_group(2048 / count, 2048)
+            .encode_group(2048 / count, remaining)
             .context("draft disabled whole Encode groups")?;
-        assert_eq!(width, if count == 1 { 1536 } else { 1024 });
+        assert_eq!(width, expected);
         let run = |model: &mut Flash1017, chunk: usize| -> Result<Vec<_>> {
             for (slot, anchor) in anchors.iter().enumerate() {
                 model.cache_at(slot)?.restore(anchor)?;
@@ -213,7 +214,7 @@ fn check_draft_encode_groups(model: &mut Flash1017, draft: &Draft) -> Result<()>
                 let requests = lanes
                     .iter()
                     .map(|&slot| {
-                        let start = slot * 2048 + pos;
+                        let start = slot * stride + pos;
                         (
                             slot,
                             &ids[start..start + rows],
