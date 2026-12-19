@@ -538,7 +538,15 @@ impl Draft {
             self.block_size(),
             prefetch.then_some(first),
             |graph| {
-                graph.draft_stages(first, &self.weights, &rings, None, Some(graph.rotary), output)
+                graph.draft_stages(
+                    first,
+                    &self.weights,
+                    &rings,
+                    None,
+                    Some(graph.rotary),
+                    output,
+                    None,
+                )
             },
         )
         .map(|block| block.map(finish));
@@ -612,6 +620,7 @@ impl Draft {
                     Some(&main),
                     block.as_ref(),
                     HeadOutput::Owned,
+                    None,
                 )
             },
         )?;
@@ -756,6 +765,7 @@ impl Encode<'_, '_> {
         main: Option<&MlxBuffer>,
         block: Option<&Rotary>,
         output: HeadOutput,
+        mut lead: Option<&mut Option<mlx_native::CommandEncoder>>,
     ) -> Result<Option<DraftBlock>> {
         let cfg = weights.config();
         let main_rows = if main.is_some() { self.rows } else { 0 };
@@ -791,6 +801,12 @@ impl Encode<'_, '_> {
                 let (x, post, comb) = self.hc_pre(layer, "attn", &state, &previous, &next)?;
                 let y = self.draft_attention(layer, &x, ring, &block.base, committed)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
+                if let Some(command) = lead.take() {
+                    // Start the first attention while encoding the rest of this proposal.
+                    *command = self.submit_layer_prefix()?;
+                    #[cfg(test)]
+                    ensure!(!FAIL_AFTER_SUBMIT.get(), "injected proposal failure");
+                }
                 let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &next, &previous)?;
                 let y = self.ffn(layer, &x, None, &mut None, None)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;

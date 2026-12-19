@@ -16,7 +16,7 @@ impl Draft {
         let mut remaining = seeds.iter().flatten().count();
         // An encode failure can drop a lane-local buffer before the partial
         // tail drains. Match the target's retained-reference requirement.
-        let pipeline = remaining >= 2
+        let pipeline = remaining != 0
             && model.proposal_pool.is_some()
             && matches!(self.shape, DeepSeek41Shape::Dspark)
             && model.ctx.device().name() == "Apple M5 Ultra"
@@ -46,6 +46,9 @@ impl Draft {
         let (executor, registry) = model.ctx.split();
         let device = executor.device();
         let mut session = crate::inference::native_observation::session(executor.begin()?);
+        // A single seed has no following lane to encode. Its attention lead
+        // uses the first free command slot, independent of the physical lane.
+        let solo = remaining == 1;
         let mut commands = [const { None }; 3];
         let mut outputs = [const { None }; 4];
         let rows = self.block_size();
@@ -80,6 +83,7 @@ impl Draft {
                         None,
                         Some(&rotary),
                         HeadOutput::ProposalScratch,
+                        solo.then_some(&mut commands[0]),
                     )?
                     .context("missing DSpark proposal")?;
                 remaining -= 1;
