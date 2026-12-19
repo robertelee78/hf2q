@@ -576,10 +576,14 @@ impl Flash1017 {
                 Some(read) if encode_lead || verify_lead => (&[][..], Some(read)),
                 Some(read) => (read.wait()?, None),
             };
-            let late = pending.is_some() && count > 1 && extra.engram.layers().len() == 2;
+            // A solo verifier also has one unsubmitted tail after layer zero.
+            // Encode it during the read, but never defer a prompt upload.
+            let late = pending.is_some()
+                && (count > 1 || verifier.is_some())
+                && extra.engram.layers().len() == 2;
             #[cfg(test)]
             let late = late && !EARLY_JOIN.get();
-            let split = late && independent_tails;
+            let split = late && count > 1 && independent_tails;
             #[cfg(test)]
             let split = split && !DISABLE_TAILS.get();
             let sweep = count == MAX_SLOTS

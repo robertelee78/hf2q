@@ -84,6 +84,66 @@ fn trained_solo_verify_carry() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Flash-1214 C9a, DSpark, HF2Q_GPU_BUSY=1 and exclusive M5 Ultra"]
+fn trained_solo_deferred_upload() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded()?;
+    let ids: Vec<u32> = (1000..3048).collect();
+    const BASE: usize = 1789;
+    for start in (0..BASE).step_by(512) {
+        let end = (start + 512).min(BASE);
+        let req = [(2, &ids[start..end], &[] as &[ImageSpan], Some(BASE - end))];
+        model.serve_cohort(&req, Some(&draft))?;
+    }
+    let anchor = model.cache_at(2)?.snapshot()?;
+    for block in 0..13 {
+        let mut expected = None;
+        for early in [block % 2 == 0, block % 2 != 0] {
+            model.release_encode_scratch();
+            model.cache_at(2)?.restore(&anchor)?;
+            joint::EARLY_JOIN.set(early);
+            joint::SPLIT_COUNT.set(0);
+            let mut receipt = Sha256::new();
+            // Warm the pool, then rotate widths to separate order from size.
+            let mut widths = [2, 3, 4, 5, 6];
+            let shift = block % widths.len();
+            widths.rotate_left(shift);
+            let mut pos = BASE;
+            for (i, width) in std::iter::once(6).chain(widths).enumerate() {
+                let keep = if i == 0 { 1 } else { width - 1 };
+                let req = [(2, &ids[pos..pos + width], &[] as &[ImageSpan], None)];
+                let mut draw = None;
+                joint::JOIN_NS.set(None);
+                let busy = mlx_native::gpu_busy_ns();
+                let start = std::time::Instant::now();
+                model.verify_cohort(&req, &draft, |slot, logits| {
+                    assert_eq!(slot, 2);
+                    assert!(draw.replace(logits).is_none());
+                    Some(keep)
+                })?;
+                let wall = start.elapsed().as_nanos();
+                let gpu = mlx_native::gpu_busy_ns() - busy;
+                let (late, wait) = joint::JOIN_NS.take().context("missing Engram join")?;
+                assert_ne!(late, early);
+                assert!(gpu > 0, "set HF2Q_GPU_BUSY=1 for paired GPU intervals");
+                pos += keep;
+                assert_eq!(model.cache_at(2)?.position(), pos);
+                let logits = draw.context("missing verifier draw")?;
+                receipt.update(fingerprint(&mut model, &draft, 2, Some(&logits))?);
+                if i != 0 && block != 0 {
+                    eprintln!("SOLO_JOIN {block} {width} {early} {wall} {gpu} {wait}");
+                }
+            }
+            joint::EARLY_JOIN.set(false);
+            assert_eq!(joint::SPLIT_COUNT.get(), 0);
+            let digest = receipt.finalize();
+            assert_eq!(expected.get_or_insert(digest), &digest);
+        }
+    }
+    Ok(())
+}
+
 fn compare(split: bool) -> Result<()> {
     use super::super::super::super::forward_support::POISON_SCRATCH;
     let _gpu = crate::inference::hf2q_gpu_test_lock();
