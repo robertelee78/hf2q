@@ -198,12 +198,11 @@ impl Slot {
         )?;
         self.encode_attention(d, r, e, w, batch)?;
         let row = &self.row;
-        state::dispatch_ordered_projection(
+        w.attention_output()?.dispatch(
             e,
             r,
             d,
             &row.gated.with_shape(vec![1, row.gated.element_count()])?,
-            w.get("attn_output.weight")?,
             &row.raw[2],
         )?;
         Ok(())

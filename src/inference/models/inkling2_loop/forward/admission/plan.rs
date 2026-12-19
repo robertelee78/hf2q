@@ -81,12 +81,16 @@ impl Bank {
             }
         }
         // All-literal banks fit the original extents. Charge one index
-        // root per Q and gate matrix, even on the bundled route. All loads
-        // are serial and share a single strip's worth of temporary storage.
-        bank.weights = sum(&[bank.weights, times(24 * 2, round(4 * 3072, page)?)?])?;
+        // root per Q, gate and output matrix, even on the bundled route.
+        // The output has the widest input strip; all loads are serial.
+        bank.weights = sum(&[
+            bank.weights,
+            times(24 * 2, round(4 * 3072, page)?)?,
+            times(24, round(4 * W, page)?)?,
+        ])?;
         bank.staging = sum(&[
             bank.staging,
-            round(state::PackedHead::STAGING_BYTES as u64, page)?,
+            round(state::PackedOutput::STAGING_BYTES as u64, page)?,
         ])?;
         if !bundled {
             bank.head = sum(&[bank.head, round(4 * PADDED, page)?])?;

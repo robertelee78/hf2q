@@ -181,14 +181,7 @@ impl Slot {
         let gated = row
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
-        state::dispatch_ordered_projection(
-            e,
-            r,
-            d,
-            &gated,
-            w.get("attn_output.weight")?,
-            &row.raw[2],
-        )?;
+        w.attention_output()?.dispatch(e, r, d, &gated, &row.raw[2])?;
         // Each check ORs into one idle expert flag. Reset once, before the
         // submission, and never reuse the flag until the attention fence.
         let gate_check = gates.first().is_some_and(depth::Gate::device_check);

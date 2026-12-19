@@ -8,6 +8,7 @@ pub(super) struct Weights {
     pub(super) dense: HashMap<String, MlxBuffer>,
     pub(super) classifier: Option<Box<state::PackedHead>>,
     pub(super) inputs: Option<Box<[state::PackedInput; 2]>>,
+    pub(super) output: Option<Box<state::PackedOutput>>,
     pub(super) expert: Option<experts::Layer>,
 }
 
@@ -27,6 +28,9 @@ impl Weights {
         self.inputs
             .as_deref()
             .context("missing Q and gate projections")
+    }
+    pub(super) fn attention_output(&self) -> Result<&state::PackedOutput> {
+        self.output.as_deref().context("missing output projection")
     }
     pub(super) fn project_input(
         &self,
@@ -70,6 +74,7 @@ impl Weights {
     ) -> Result<Self> {
         let mut classifier = None;
         let (mut query, mut gate) = (None, None);
+        let mut output = None;
         let mut dense = HashMap::new();
         let prefix = physical.map(|p| format!("blk.{p}."));
         for name in file.tensor_names() {
@@ -110,6 +115,21 @@ impl Weights {
                         bytemuck::cast_slice_mut(dst),
                     )
                 })?);
+                continue;
+            }
+            if expert.is_some() && suffix == "attn_output.weight" {
+                ensure!(
+                    info.ggml_type == GgmlType::BF16 && shape.as_slice() == [WIDTH, 3072],
+                    "invalid Inkling attention matrix {name}"
+                );
+                ensure!(output.is_none(), "duplicate {name}");
+                let start = src.range().start;
+                output = Some(Box::new(state::PackedOutput::load(d, |row, dst| {
+                    src.read_exact_at(
+                        start + (row * 3072 * 2) as u64,
+                        bytemuck::cast_slice_mut(dst),
+                    )
+                })?));
                 continue;
             }
             if pack_head && suffix == "output.weight" {
@@ -164,10 +184,12 @@ impl Weights {
             };
             ensure!(dense.insert(suffix.into(), x).is_none(), "duplicate {name}");
         }
+        ensure!(expert.is_none() || output.is_some(), "missing output projection");
         Ok(Self {
             width,
             physical,
             dense,
+            output,
             inputs: if expert.is_some() {
                 Some(Box::new([
                     query.context("missing Q projection")?,
