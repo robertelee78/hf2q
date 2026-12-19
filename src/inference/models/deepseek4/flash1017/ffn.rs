@@ -203,9 +203,9 @@ impl Encode<'_, '_> {
                     // At 1707 rows native switches from 2048-wide partial
                     // sums to a single K fold. Keep the 512-row arithmetic
                     // on disjoint views; the routed products stay wide.
-                    for half in 0..2 {
-                        let input = sweep::lane(x, half, 1024, self.shape.hidden_dim())?;
-                        let output = sweep::lane(&out, half, 1024, n)?;
+                    for stripe in 0..self.rows / 1024 {
+                        let input = sweep::lane(x, stripe, 1024, self.shape.hidden_dim())?;
+                        let output = sweep::lane(&out, stripe, 1024, n)?;
                         route(&input, &output)?;
                     }
                     self.session.barrier();

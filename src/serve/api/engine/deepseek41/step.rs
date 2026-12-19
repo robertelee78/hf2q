@@ -73,6 +73,11 @@ impl Worker {
                 .map(|s| s.token.is_none().then_some(&s.pending)),
         );
         let active = self.slots.iter().flatten().count();
+        if active == 1 {
+            if let Some(width) = group {
+                rows = rows.max(width);
+            }
+        }
         let operation = match (prompts, active) {
             (0, _) => "joint_decode",
             (p, n) if p == n => "cooperative_prefill",

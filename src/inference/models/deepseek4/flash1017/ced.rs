@@ -6,11 +6,17 @@ use super::*;
 pub(super) const WINDOW: usize = 128;
 pub(super) const MIN_SPAN: usize = WINDOW + 256;
 
-// Only concatenate complete 512-row Encode steps. The full four-step
-// group splits the router, never the expert map. Leave Replay/Last alone.
+// Only concatenate complete 512-row Encode steps. Split the router at
+// 2048 and above, never the expert map. Leave Replay/Last alone.
 pub(super) fn encode_group(available: usize, remaining: usize) -> Option<usize> {
     let whole = available.min(remaining.saturating_sub(MIN_SPAN)) / 512;
-    (whole >= 2).then_some(whole.min(4) * 512)
+    match whole {
+        0..=1 => None,
+        2..=3 => Some(whole * 512),
+        4..=7 => Some(2048),
+        8..=15 => Some(4096),
+        _ => Some(8192),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -173,11 +179,14 @@ mod tests {
         assert_eq!(encode_group(2047, 8192), Some(1536));
         assert_eq!(encode_group(2048, 2048 + MIN_SPAN - 1), Some(1536));
         assert_eq!(encode_group(2048, 2048 + MIN_SPAN), Some(2048));
-        assert_eq!(encode_group(8192, 8192), Some(2048));
+        assert_eq!(encode_group(8192, 4479), Some(2048));
+        assert_eq!(encode_group(8192, 4480), Some(4096));
+        assert_eq!(encode_group(8192, 8575), Some(4096));
+        assert_eq!(encode_group(8192, 8576), Some(8192));
         // Expand every offered group back to its control units. Include
         // sub-window remainders, exact multiples and the whole Replay tail.
-        for span in 1..=4096 {
-            for offer in [512, 1023, 1024, 1535, 1536, 2048] {
+        for span in 1..=9000 {
+            for offer in [512, 1023, 1024, 1535, 1536, 2048, 8192] {
                 let mut left = span;
                 let mut stale = false;
                 while left != 0 {

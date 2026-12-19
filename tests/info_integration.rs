@@ -518,14 +518,19 @@ fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
     for (context, mode, kv, scratch, total) in [
         ("524288", "off", 6_731_956_224u64, 85_005_287_424u64, 414_805_030_405u64),
         ("1048576", "off", 13_442_842_624, 91_716_173_824, 428_226_803_205),
-        ("524288", "dspark", 6_733_529_088, 85_844_803_584, 424_152_399_237),
-        ("1048576", "dspark", 13_444_415_488, 92_555_689_984, 437_574_172_037),
+        ("524288", "dspark", 6_733_529_088, 86_222_389_248, 424_841_411_973),
+        ("1048576", "dspark", 13_444_415_488, 92_933_275_648, 438_263_184_773),
     ] {
         let policy = if mode == "dspark" { "four-slot DSpark policy" } else { "four-slot policy" };
         inspect(context, mode)
             .assert()
             .success()
             .stdout(predicate::str::contains("Metal not initialized"))
+            .stdout(predicate::str::contains(if mode == "dspark" {
+                "8192 solo text Encode / 2048 joint"
+            } else {
+                "max aggregate prefill rows=2048"
+            }))
             .stdout(predicate::str::contains(format!(
                 "Planned KV for configured context and slots bytes: {kv}\n"
             )))
@@ -592,12 +597,14 @@ fn flash1214_text_defaults_preserve_plain_capacity_and_explicit_overrides() {
             .stdout(predicate::str::contains(enabled))
             .stdout(predicate::str::contains("Metal not initialized"))
             .stdout(predicate::str::contains("four-slot DSpark policy"))
+            .stdout(predicate::str::contains("max aggregate prefill rows=8192"))
             .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {kv}\n")));
         bounded(kv - 1).env(spec, "dspark").assert().failure()
             .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
         for bytes in [kv - 1, plain] {
             bounded(bytes).assert().success()
                 .stdout(predicate::str::contains("deepseek41_speculation_reason=kv-budget (fallback)"))
+                .stdout(predicate::str::contains("max aggregate prefill rows=2048"))
                 .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {plain}\n")));
         }
         bounded(plain - 1).assert().failure()

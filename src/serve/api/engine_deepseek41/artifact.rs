@@ -150,6 +150,7 @@ impl Prepared {
             };
             super::g6::plan(
                 plan,
+                &self.cfg,
                 &manifest.text.identity_sha256,
                 projector,
                 draft.map(|d| d.digest.as_str()),

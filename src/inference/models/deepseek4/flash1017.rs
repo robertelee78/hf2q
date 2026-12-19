@@ -125,6 +125,8 @@ pub struct Flash1017 {
     identity: CacheIdentity,
     glp: Option<BoundGlp>,
     max_rows: usize,
+    // Physical capacity before restricting joint work to its normal budget.
+    solo_rows: usize,
     flash: bool,
 }
 
@@ -304,6 +306,7 @@ impl Flash1017 {
             identity,
             glp,
             max_rows,
+            solo_rows: max_rows,
             flash: identity.flash_attention,
         })
     }
