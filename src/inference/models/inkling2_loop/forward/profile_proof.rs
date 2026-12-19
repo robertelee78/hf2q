@@ -17,6 +17,33 @@ const GATES: &[u8] = include_bytes!("../../../../../scripts/fixtures/adr070-gate
 
 mod panels;
 
+#[test]
+#[ignore = "exclusive Metal; exhaustive finite BF16 expansion for overlay projections"]
+fn c3_widen_exact() -> Result<()> {
+    let _guard = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new()?;
+    let worker = Worker::new(&device);
+    let mut cmd = device.command_encoder()?;
+    let words: Vec<u16> = (0..=u16::MAX).filter(|w| w & 0x7f80 != 0x7f80).collect();
+    let mut input = alloc(&device, DType::BF16, &[words.len()])?;
+    input.as_logical_mut_slice::<u16>()?.copy_from_slice(&words);
+    let output = alloc(&device, DType::F32, &[words.len()])?;
+    mlx_native::ops::elementwise::dispatch_cast_bf16_to_f32_with_encoder(
+        &mut cmd,
+        &mut worker.registry.borrow_mut(),
+        device.metal_device(),
+        &input,
+        &output,
+        words.len() as u32,
+    )?;
+    cmd.commit_and_wait()?;
+    for (&x, &y) in words.iter().zip(output.as_logical_slice::<u32>()?) {
+        assert_eq!(u32::from(x) << 16, y);
+    }
+    println!("exact {} finite words", words.len());
+    Ok(())
+}
+
 #[derive(Default)]
 struct Error {
     count: usize,
@@ -133,6 +160,12 @@ fn measure(target: &mut Target<'_>, report: &mut Value, dir: &Path) -> Result<Ve
     let mut timings = Vec::new();
     let mut logits = Vec::with_capacity(PROBE.len() * VOCAB);
     let mut top = Vec::new();
+    // Only the audited first row needs readback of every matrix input.
+    let mut controller = Rc::get_mut(&mut target.bank)
+        .context("shared profile audit bank")?
+        .depth
+        .take();
+    ensure!(controller.is_some(), "missing C3 controller");
     for (i, &id) in PROBE.iter().enumerate() {
         let start = Instant::now();
         let row = target.token(id)?;
@@ -155,6 +188,7 @@ fn measure(target: &mut Target<'_>, report: &mut Value, dir: &Path) -> Result<Ve
                 }
             }
             report["same_input_scalar"] = Value::Array(checks);
+            bank.depth = controller.take();
         } else {
             timings.push(elapsed);
         }
