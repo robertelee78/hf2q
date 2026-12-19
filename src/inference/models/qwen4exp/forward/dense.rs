@@ -118,6 +118,8 @@ fn padded(device: &MlxDevice, input: &[f32], width: usize) -> Result<MlxBuffer> 
 pub(super) struct Dense<'d> {
     pub device: &'d MlxDevice,
     pipelines: RefCell<KernelRegistry>,
+    pub(super) single: RefCell<Vec<single::Single>>,
+    pub(super) recurrent: RefCell<Vec<(usize, MlxBuffer)>>,
 }
 
 impl<'d> Dense<'d> {
@@ -125,10 +127,39 @@ impl<'d> Dense<'d> {
         Self {
             device,
             pipelines: RefCell::new(KernelRegistry::new()),
+            single: RefCell::new(Vec::new()),
+            recurrent: RefCell::new(Vec::new()),
         }
     }
 
+    fn narrow_product(
+        &self,
+        n: usize,
+        k: usize,
+        x: &[f32],
+        project: impl FnOnce(&mut mlx_native::CommandEncoder, &MlxBuffer, &MlxBuffer) -> Result<()>,
+    ) -> Result<Vec<f32>> {
+        ensure!(!x.is_empty() && x.len() % k == 0, Refusal::History);
+        let m = x.len() / k;
+        let input = upload(self.device, DType::BF16, &[m, k], x)?;
+        let out = empty(self.device, DType::BF16, &[m, n])?;
+        let mut enc = self.device.command_encoder()?;
+        project(&mut enc, &input, &out)?;
+        enc.commit_and_wait()?;
+        floats(&out)
+    }
+
     pub fn product(&self, w: &MlxBuffer, x: &[f32]) -> Result<Vec<f32>> {
+        if let &[tiles, strips, 16, 64] = w.shape() {
+            let (n, k) = (tiles * 16, strips * 64);
+            use mlx_native::ops::grouped_delta::single::Kernels;
+            return self.narrow_product(n, k, x, |enc, input, out| {
+                let mut reg = self.pipelines.borrow_mut();
+                let ops = Kernels::new(self.device, &mut reg)?;
+                ops.project(enc, self.device, w, input, out)?;
+                Ok(())
+            });
+        }
         let (n, k) = match w.shape() {
             &[n, k] => (n, k),
             &[k] => (1, k),
@@ -186,11 +217,12 @@ impl<'d> Dense<'d> {
             _ => anyhow::bail!("unsupported Qwen4 projection weight"),
         }
         enc.commit_and_wait()?;
-        Ok(out
+        let values = out
             .as_logical_slice::<f32>()?
             .iter()
             .map(|&v| round(w.dtype(), v))
-            .collect())
+            .collect();
+        Ok(values)
     }
 }
 
@@ -199,18 +231,39 @@ impl<S> Block<'_, S> {
         self.weights.get(suffix)
     }
     pub(super) fn linear(&self, suffix: &str, x: &[f32]) -> Result<Vec<f32>> {
-        self.dense
-            .product(self.weight(suffix)?, x)
-            .with_context(|| format!("Qwen4 block {} {suffix}", self.layer))
+        let result = if let Some(packed) = self.weights.exact(suffix) {
+            self.dense
+                .narrow_product(packed.outputs(), 2048, x, |enc, input, out| {
+                    packed.project(enc, self.device, input, out)?;
+                    Ok(())
+                })
+        } else {
+            self.dense.product(self.weight(suffix)?, x)
+        };
+        result.with_context(|| format!("Qwen4 block {} {suffix}", self.layer))
     }
     pub(super) fn expert(&self, suffix: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
+        if suffix == "ffn_gate_up_exps.weight" {
+            if let Some(bank) = self.weights.experts() {
+                let projection = bank.select(expert)?;
+                return self.dense.narrow_product(1024, 2048, x, |enc, input, out| {
+                    projection.project(enc, self.device, input, out)?;
+                    Ok(())
+                });
+            }
+        }
         let weight = self.weight(suffix)?;
-        let &[count, n, k] = weight.shape() else {
-            anyhow::bail!("bad Qwen4 expert rank")
+        let shape = weight.shape();
+        let count = match shape {
+            &[count, _, _] | &[count, _, _, 16, 64] => count,
+            _ => anyhow::bail!("bad Qwen4 expert rank"),
         };
         ensure!(expert < count, "Qwen4 expert out of range");
-        let offset = (expert * n * k * self.dtype.size_of()) as u64;
-        let view = weight.slice_view(offset, n * k).with_shape(vec![n, k])?;
+        let elements = shape[1..].iter().product::<usize>();
+        let offset = (expert * elements * self.dtype.size_of()) as u64;
+        let view = weight
+            .slice_view(offset, elements)
+            .with_shape(shape[1..].to_vec())?;
         self.dense.product(&view, x)
     }
 }

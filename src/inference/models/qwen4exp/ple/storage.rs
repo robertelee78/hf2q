@@ -25,7 +25,7 @@ pub struct Timing {
 pub(super) enum Storage {
     Cpu(Vec<u16>),
     Gpu(Box<Gpu>),
-    SsdPrefetch,
+    SsdPrefetch(rayon::ThreadPool),
 }
 
 fn fill(source: &Descriptor, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
@@ -135,6 +135,20 @@ impl Gpu {
     }
 }
 
+// Enqueue from one worker instead of waking every lane on the Metal
+// submitter. The parent scope still joins all children on every exit.
+fn dispatch<'s>(
+    scope: &rayon::Scope<'s>,
+    background: bool,
+    enqueue: impl FnOnce(&rayon::Scope<'s>) + Send + 's,
+) {
+    if background {
+        scope.spawn(enqueue);
+    } else {
+        enqueue(scope);
+    }
+}
+
 impl Storage {
     pub(super) fn load(
         source: &Descriptor,
@@ -163,7 +177,13 @@ impl Storage {
                     cancel,
                 )?)))
             }
-            Placement::SsdPrefetch => Ok(Self::SsdPrefetch),
+            Placement::SsdPrefetch => Ok(Self::SsdPrefetch(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(source.read_lanes(envelope.budget.page))
+                    .stack_size(STACK)
+                    .thread_name(|n| format!("qwen4-ple-{n}"))
+                    .build()?,
+            )),
         }
     }
 
@@ -194,27 +214,43 @@ impl Storage {
         #[cfg(test)]
         let mut completed_preads_during_layer = 0;
         let (read, native, pread_payload_bytes) = match self {
-            Self::SsdPrefetch => {
+            Self::SsdPrefetch(pool) => {
                 let stop = AtomicBool::new(false);
-                std::thread::scope(|scope| -> Result<_> {
-                    let worker = std::thread::Builder::new().stack_size(STACK).spawn_scoped(
-                        scope,
-                        || {
-                            span(&mut || {
-                                for (&id, dst) in rows
-                                    .as_flattened()
-                                    .iter()
-                                    .zip(output.chunks_exact_mut(width))
-                                {
-                                    check(&stop)?;
-                                    fill(source, id, dst, cancel)?;
+                let failed = std::sync::OnceLock::new();
+                let mut clocks = [None; HEADS];
+                let count = rows
+                    .as_flattened()
+                    .len()
+                    .div_ceil(pool.current_num_threads());
+                let lanes = rows
+                    .as_flattened()
+                    .chunks(count)
+                    .zip(output.chunks_mut(count * width))
+                    .zip(&mut clocks);
+                let native = pool.in_place_scope(|scope| {
+                    let (stop, failed) = (&stop, &failed);
+                    #[cfg(test)]
+                    let progress = &progress;
+                    dispatch(scope, rows.len() == 1, move |scope| {
+                        for ((ids, values), clock) in lanes {
+                            scope.spawn(move |_| {
+                                let begin = Instant::now();
+                                for (&id, dst) in ids.iter().zip(values.chunks_exact_mut(width)) {
+                                    if stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    if let Err(error) = fill(source, id, dst, cancel) {
+                                        let _ = failed.set(error);
+                                        stop.store(true, Ordering::Release);
+                                        break;
+                                    }
                                     #[cfg(test)]
                                     progress.fetch_add(1, Ordering::Release);
                                 }
-                                Ok(())
-                            })
-                        },
-                    )?;
+                                *clock = Some((begin, Instant::now()));
+                            });
+                        }
+                    });
                     #[cfg(test)]
                     let before = progress.load(Ordering::Acquire);
                     let native = run_layer();
@@ -225,12 +261,17 @@ impl Storage {
                     if native.is_err() {
                         stop.store(true, Ordering::Release);
                     }
-                    let read = worker
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("Qwen4 PLE reader panicked"))?;
-                    let native = native?;
-                    Ok((read?, native, selected_bytes))
-                })?
+                    native
+                })?;
+                if let Some(error) = failed.into_inner() {
+                    return Err(error);
+                }
+                let read = clocks
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    .context("empty Qwen4 PLE gather")?;
+                (read, native, selected_bytes)
             }
             Self::Cpu(data) => {
                 let read = span(&mut || {

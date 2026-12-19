@@ -88,6 +88,7 @@ pub struct Transaction<'cache, 'source> {
     steps: Vec<Step<'source>>,
     limit: usize,
     pending: usize,
+    recurrent: &'source mut [(usize, MlxBuffer)],
 }
 
 impl Cache {
@@ -102,11 +103,21 @@ impl Cache {
             steps: Vec::new(),
             limit: pending_limit,
             pending: 0,
+            recurrent: &mut [],
         })
     }
 }
 
 impl<'cache, 'source> Transaction<'cache, 'source> {
+    pub(in super::super) fn exchange(
+        mut self,
+        rows: &'source mut [(usize, MlxBuffer)],
+    ) -> Result<Self> {
+        ensure!(self.steps.is_empty(), "recurrent exchange after staging");
+        self.recurrent = rows;
+        Ok(self)
+    }
+
     pub fn pending_bytes(&self) -> usize {
         self.pending
     }
@@ -152,15 +163,31 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
                 .checked_add(plane.change(from, next).len())
                 .context("Qwen4 pending payload overflow")?;
         }
+        // A single settled state covers the entire chunk, not its interior.
+        // prepare() accepts only zero or the exact staged boundary.
+        ensure!(
+            self.recurrent.is_empty() || (self.steps.is_empty() && mtp.is_empty()),
+            "exchange requires a single target-only boundary"
+        );
         ensure!(
             pending <= self.limit,
             "Qwen4 pending payload exceeds admission"
         );
         let mut updates = Vec::new();
         updates.try_reserve_exact(planes.len())?;
+        let mut roots = self.recurrent.iter().peekable();
         for (index, &plane) in planes.iter().enumerate() {
             let range = plane.change(from, next);
             if range.is_empty() {
+                continue;
+            }
+            // Skip only an ordered exchange. The complete pending charge still
+            // applies, and prepare validates both roots before publication.
+            if roots
+                .peek()
+                .is_some_and(|(layer, _)| plane.component == Component::Recurrent(*layer))
+            {
+                roots.next();
                 continue;
             }
             let bytes = if let Component::Positions(stream) = plane.component {
@@ -212,9 +239,15 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
         };
         self.steps.truncate(count);
         let progress = self.progress();
-        let destinations = self.cache.destinations()?;
+        let retained = if count == 0 {
+            &mut [][..]
+        } else {
+            self.recurrent
+        };
+        let (destinations, exchanges) = self.cache.destinations_exchanging(retained)?;
         Ok(Prepared {
             destinations,
+            exchanges,
             steps: self.steps,
             progress,
         })
@@ -225,6 +258,7 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
 /// fallible operation, device mapping, or allocation between lanes.
 pub struct Prepared<'cache, 'source> {
     destinations: Destinations<'cache>,
+    exchanges: Vec<super::Exchange<'cache, 'source>>,
     steps: Vec<Step<'source>>,
     progress: Progress,
 }
@@ -238,6 +272,9 @@ impl Prepared<'_, '_> {
             for update in step.updates {
                 self.destinations.slices[update.index][update.range].copy_from_slice(&update.bytes);
             }
+        }
+        for pair in self.exchanges {
+            std::mem::swap(pair.old, pair.next);
         }
         self.destinations.publish(self.progress);
     }

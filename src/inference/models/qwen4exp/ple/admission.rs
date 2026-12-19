@@ -126,6 +126,12 @@ pub struct Charge {
 }
 
 impl Descriptor {
+    pub(super) fn read_lanes(&self, page: usize) -> usize {
+        // A row spans 16 independent heads. Don't schedule extra readers for
+        // a table with fewer physical pages than that.
+        (self.rows * self.width * 2).div_ceil(page).min(HEADS)
+    }
+
     /// Payload ledger for a single reader; no model mapping, body scratch, or
     /// implicit slot copies. Pending hash and tail bytes back G1 borrows, not
     /// additional allocations. Allocator/driver overhead belongs in reserve.
@@ -156,7 +162,8 @@ impl Descriptor {
         let mut worker_stack_and_guard_bytes = 0;
         let mut cached_file_pages_bytes = 0;
         // F_NOCACHE is applied to the dedicated, retained table member. Charge
-        // the maximum single unaligned read in addition to its destination.
+        // one unaligned I/O window per concurrent read, beyond its destination.
+        let mut lanes = 1;
         let window = match placement {
             Placement::Cpu => {
                 resident_payload_bytes = self.hash.extent()? * row;
@@ -185,7 +192,9 @@ impl Descriptor {
                 BLOCK.min(max_buffer_bytes)
             }
             Placement::SsdPrefetch => {
-                worker_stack_and_guard_bytes = pages(STACK) + budget.page;
+                lanes = self.read_lanes(budget.page);
+                // Preserve the submitting thread allowance alongside the workers.
+                worker_stack_and_guard_bytes = (lanes + 1) * (pages(STACK) + budget.page);
                 // F_NOCACHE cannot evict pages warmed by verification. Budget
                 // every possible page touched by one repeated window, even
                 // when process disk counters suggest a partial cache miss.
@@ -200,7 +209,7 @@ impl Descriptor {
                 row
             }
         };
-        let file_window_bytes = pages(window + budget.page - 1);
+        let file_window_bytes = lanes * pages(window + budget.page - 1);
         let unified_bytes = resident_pages_bytes
             + staging_pages_bytes
             + worker_stack_and_guard_bytes
@@ -267,8 +276,7 @@ impl Effect {
         b: &[u64; PAIRS],
         a: &[u64; PAIRS],
     ) -> Self {
-        let logs: [f64; PAIRS] =
-            std::array::from_fn(|i| (b[i] as f64).ln() - (a[i] as f64).ln());
+        let logs: [f64; PAIRS] = std::array::from_fn(|i| (b[i] as f64).ln() - (a[i] as f64).ln());
         let mean = logs.iter().sum::<f64>() / PAIRS as f64;
         let ss = logs.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
         let h = 2.5706 * (ss / ((PAIRS - 1) * PAIRS) as f64).sqrt();

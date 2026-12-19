@@ -4,7 +4,7 @@ use crate::serve::quant_select::QuantType;
 use clap::Parser;
 use std::path::PathBuf;
 
-fn capacity() -> ple::Capacity {
+pub(super) fn capacity() -> ple::Capacity {
     ple::Capacity {
         physical_bytes: 128 << 30,
         available_bytes: 120 << 30,
@@ -81,6 +81,18 @@ fn inclusive_limits_full_reservation_competition_and_release() -> Result<()> {
     assert_eq!(ledger.total(), peak);
     drop(reservation);
     assert_eq!(ledger.total(), 0);
+
+    let tags = live.page as u64;
+    candidate.profile.weights.prepared_planes = tags;
+    refused(attempt(&candidate, &ledger, live, peak + tags - 1).unwrap_err())?;
+    let (report, reservation) = attempt(&candidate, &ledger, live, peak + tags)?;
+    assert_eq!(
+        report.decision.unwrap().bytes.metal_subset,
+        terms.metal_subset + tags
+    );
+    assert_eq!(ledger.total(), peak + tags);
+    drop(reservation);
+    candidate.profile.weights.prepared_planes = 0;
 
     let owner = ledger.reserve(
         Path::new("other"),
@@ -191,11 +203,23 @@ fn placements_own_one_table_and_one_reader_even_with_four_pending_slots() -> Res
         let four = four.decision.unwrap().bytes;
         let slot = &four.per_slot;
         let additional = slot.committed + slot.pending_except_ple + slot.pending_ple + slot.anchor;
-        assert_eq!(four.peak - one.peak, 3 * additional);
-        assert_eq!(four.ple.unified_bytes, one.ple.unified_bytes);
+        // Compare like-sized workspaces. The single-lane reader can now
+        // consume a wider window, but its table and slot are still unique.
+        assert_eq!(one.ple.resident_pages_bytes, four.ple.resident_pages_bytes);
+        assert!(one.ple.envelope.tokens > four.ple.envelope.tokens);
+        assert!(one.provisional.decode_staging > four.provisional.decode_staging);
+        let common = one.peak
+            - one.ple.unified_bytes as u64
+            - one.provisional.decode_staging
+            - one.per_slot.pending_except_ple;
+        let four_width = common + four.provisional.decode_staging + slot.pending_except_ple;
+        assert_eq!(
+            four.peak,
+            four_width + four.ple.unified_bytes as u64 + 3 * additional
+        );
         assert_eq!(
             four.peak - four.ple.unified_bytes as u64,
-            *shared.get_or_insert(one.peak + 3 * additional - one.ple.unified_bytes as u64)
+            *shared.get_or_insert(four_width + 3 * additional)
         );
         assert_eq!(ledger.total(), four.peak);
         drop(reservation);
@@ -394,6 +418,7 @@ fn verified_consumers_agree_before_mapping_and_rollback() -> Result<()> {
         let decision = report.decision.unwrap();
         assert_eq!((decision.slots, decision.context_per_slot), (4, 8192));
         assert!(decision.bytes.weights.native_mtp > 0 && decision.bytes.weights.projector > 0);
+        assert_eq!(decision.bytes.weights.prepared_planes, 0);
         assert_eq!(ledger.total(), 0);
         if fits {
             let smaller = swap(&path, &config, decision.bytes.peak - 1, true)?;
@@ -430,6 +455,7 @@ fn official_hot_swap_receipt() -> Result<()> {
         assert_eq!(terms.per_slot.full_kv, 11 * 2 * 2 * 256 * 2 * 8192);
         assert_eq!(terms.all_slots_committed, terms.per_slot.committed * 4);
         assert_eq!(terms.all_slots_committed, exact);
+        assert!(terms.weights.prepared_planes > 0);
         assert_eq!(terms.ple.resident_pages_bytes, 0);
         assert!(terms.ple.cached_file_pages_bytes > 0);
         assert!(terms.peak > terms.weights.body + terms.all_slots_committed);

@@ -261,6 +261,13 @@ fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Rep
     Ok(report)
 }
 
+fn requested_slots(config: &EngineConfig) -> u32 {
+    match config.engine_mode {
+        EngineMode::SerialFifo => 1,
+        EngineMode::SlotAware { max_slots } => max_slots,
+    }
+}
+
 fn admit(
     path: &Path,
     config: &EngineConfig,
@@ -277,10 +284,6 @@ fn admit(
     let draft = mtp::Source::from_verified(Arc::clone(&set))?;
     let cache = plan::geometry(draft.descriptor())?;
     let table = ple::Descriptor::from_set(&set)?;
-    let slots = match config.engine_mode {
-        EngineMode::SerialFifo => 1,
-        EngineMode::SlotAware { max_slots } => max_slots,
-    };
     // Query the native device only after the immutable set and routes pass.
     // sysconf returns a process-wide page size; sample mutable limits inside
     // Ledger::admit, after the teardown wait and on every competing admission.
@@ -290,12 +293,12 @@ fn admit(
         name: &draft.descriptor().profile,
         projector,
         profile: Profile {
-            weights: Weights::from_set(&set, draft.placement(), page)?,
+            weights: Weights::from_set(&set, &draft, page)?,
             table: &table,
             cache: &cache,
             placement,
             context: context.effective_tokens as usize,
-            slots,
+            slots: requested_slots(config),
             kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
             spill: config
                 .slot_spill_budget_bytes
@@ -420,7 +423,9 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
         context: decision.context_per_slot,
         slots: decision.slots as usize,
         ple: terms.ple,
-        weights: (terms.weights.body + terms.weights.shared_embedding_and_head) as usize,
+        weights: (terms.weights.body
+            + terms.weights.shared_embedding_and_head
+            + terms.weights.prepared_planes) as usize,
         committed: slot.committed as usize,
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,
         anchor: slot.anchor as usize,

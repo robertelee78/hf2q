@@ -11,6 +11,7 @@ mod mixer;
 mod moe;
 #[cfg(test)]
 mod proof;
+mod single;
 
 use super::{
     cache::{Cache, Component, Payload, Token},
@@ -123,18 +124,24 @@ impl Block<'_> {
         Ok(())
     }
 
-    fn decoder(
+    // PLE belongs to the input of its block, not the preceding block.
+    // Preserve its history even when the decoder consumes the whole suffix.
+    fn prepare_input(
         &mut self,
-        kind: Layer,
-        mut x: Vec<f32>,
+        x: &mut [f32],
         batch: Option<&ple::Batch<'_>>,
-    ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
-        self.capture("input", &x);
+    ) -> Result<Option<MlxBuffer>> {
+        self.capture("input", x);
         let mut norm = None;
         if let Some(batch) = batch {
-            let ngrams = decode(DType::BF16, bytemuck::cast_slice(batch.bf16_bits()))?;
-            let (delta, normalized) = mixer::ple(self, &x, &ngrams)?;
+            let source = bytemuck::cast_slice(batch.bf16_bits());
+            let (delta, normalized) = if self.h == 2048 && self.dtype == DType::BF16 {
+                mixer::ple_pair(self, x, source)?
+            } else {
+                mixer::ple(self, x, &decode(DType::BF16, source)?)?
+            };
             if self.observer.is_some() {
+                let ngrams = decode(DType::BF16, source)?;
                 self.integers(
                     "ids",
                     &self
@@ -152,7 +159,20 @@ impl Block<'_> {
             }
             norm = Some(normalized);
         }
+        Ok(norm)
+    }
+
+    fn decoder(
+        &mut self,
+        kind: Layer,
+        mut x: Vec<f32>,
+        batch: Option<&ple::Batch<'_>>,
+    ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
+        let norm = self.prepare_input(&mut x, batch)?;
         self.capture("attn.input", &x);
+        if self.h == 2048 && self.dtype == DType::BF16 && self.tokens.len() == 1 {
+            return Ok((single::run(self, kind, x)?, norm));
+        }
         let (mixed, inject) = mixer::read(self, "attn", &x)?;
         self.capture("attn.mixed", &mixed);
         self.capture("attn.inject", &inject);
@@ -272,8 +292,32 @@ impl Graph<'_> {
         slot: &mut Cache,
         table: &mut ple::Reader<'_>,
         window: Window<'_>,
-        mut observer: Option<&mut dyn Observer>,
+        observer: Option<&mut dyn Observer>,
     ) -> Result<Output> {
+        self.process(slot, table, window, observer, true)?
+            .context(Refusal::History)
+    }
+
+    /// Advance an indivisible prompt prefix. No prediction can be consumed
+    /// at this cut. The final prompt row still uses the ordinary G2 step.
+    pub(crate) fn prefix(
+        &mut self,
+        slot: &mut Cache,
+        table: &mut ple::Reader<'_>,
+        window: Window<'_>,
+    ) -> Result<()> {
+        self.process(slot, table, window, None, false)?;
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        slot: &mut Cache,
+        table: &mut ple::Reader<'_>,
+        window: Window<'_>,
+        mut observer: Option<&mut dyn Observer>,
+        emit: bool,
+    ) -> Result<Option<Output>> {
         let Window {
             tokens,
             media,
@@ -288,79 +332,173 @@ impl Graph<'_> {
         );
         let mut hidden = Vec::with_capacity(tokens.len() * 4 * h);
         self.append_input(&mut hidden, tokens, &media)?;
+        let ordered = observer.is_none() && h == 2048 && self.dtype == DType::BF16;
+        let chain = ordered && tokens.len() == 1;
         let plan = qwen4::plan();
         let mut updates = Updates::new();
         let mut normalized = None;
-        let mut decoder =
-            |layer: usize, x: Vec<f32>, batch: Option<&ple::Batch<'_>>| -> Result<Vec<f32>> {
-                ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
-                let mut b = Block {
-                    device: self.dense.device,
-                    dense: &self.dense,
-                    registry: &mut self.registry,
-                    weights: Weights(&self.banks[layer]),
-                    layer,
-                    h,
-                    dtype: self.dtype,
-                    history: History {
-                        tokens,
-                        cache: slot,
-                        updates: &mut updates,
-                    },
-                    observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
-                    qsa_probe: false,
-                };
-                let (post, norm) = b.decoder(plan[layer], x, batch)?;
-                if norm.is_some() {
-                    normalized = norm;
-                }
-                Ok(post)
+        let mut classified = None;
+        let mut destinations = self.dense.recurrent.borrow_mut();
+        // A host-backed slot stages bytes as usual. Only Metal roots can
+        // exchange ownership with the settled recurrent destinations.
+        let mut staged =
+            (ordered && slot.owned().device != 0).then(|| single::Staged::new(&mut destinations));
+        let mut early = None;
+        let mut decoder = |layer: usize,
+                           end: usize,
+                           x: Vec<f32>,
+                           batch: Option<&ple::Batch<'_>>|
+         -> Result<Vec<f32>> {
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
+            let mut b = Block {
+                device: self.dense.device,
+                dense: &self.dense,
+                registry: &mut self.registry,
+                weights: Weights(&self.banks[layer]),
+                layer,
+                h,
+                dtype: self.dtype,
+                history: History {
+                    tokens,
+                    cache: slot,
+                    updates: &mut updates,
+                },
+                observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+                qsa_probe: false,
             };
-        let batch = table.gather(slot, tokens, cancel, || {
-            hidden = decoder(0, std::mem::take(&mut hidden), None)?;
-            Ok(())
-        })?;
-        for layer in 1..self.descriptor.block {
-            hidden = decoder(layer, hidden, (layer == PLE_LAYER).then_some(&batch))?;
-        }
-        let pre_mixer = hidden;
-        let layer = self.descriptor.block;
-        let mut b = Block {
-            device: self.dense.device,
-            dense: &self.dense,
-            registry: &mut self.registry,
-            weights: Weights(&self.banks[layer]),
-            layer,
-            h,
-            dtype: self.dtype,
-            history: (),
-            observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
-            qsa_probe: false,
+            if ordered && tokens.len() > 1 {
+                let mut x = x;
+                if batch.is_some() {
+                    normalized = b.prepare_input(&mut x, batch)?;
+                }
+                return single::wide::layers(
+                    &mut b,
+                    &self.banks[layer..end],
+                    &plan[layer..end],
+                    x,
+                    cancel,
+                    staged.as_mut(),
+                    batch.and_then(|p| p.workers),
+                );
+            }
+            if chain {
+                let Some(batch) = batch else {
+                    early = Some(single::submit::start_zero(
+                        &mut b,
+                        plan[0],
+                        &x,
+                        self.descriptor.block,
+                    )?);
+                    return Ok(x);
+                };
+                return single::submit::chain(
+                    &mut b,
+                    &self.banks[layer..end],
+                    &plan[layer..end],
+                    x,
+                    cancel,
+                    staged.as_mut(),
+                    batch.bf16_bits(),
+                    &mut normalized,
+                    &mut early,
+                    emit.then_some((Weights(&self.banks[end]), &mut classified)),
+                    #[cfg(test)]
+                    None,
+                );
+            }
+            let (post, norm) = b.decoder(plan[layer], x, batch)?;
+            if norm.is_some() {
+                normalized = norm;
+            }
+            Ok(post)
         };
-        b.capture("mtp.capture", &pre_mixer);
-        let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
-        b.capture("collapse", &collapse);
-        let logits = b.linear("output.weight", &collapse)?;
-        ensure!(
-            logits.iter().all(|v| v.is_finite()),
-            "nonfinite Qwen4 logits"
-        );
-        b.capture("logits", &logits);
+        // Only the first layer is independent of this window's n-gram read.
+        let batch = match table.gather(slot, tokens, cancel, || {
+            hidden = decoder(0, 1, std::mem::take(&mut hidden), None)?;
+            Ok(())
+        }) {
+            Ok(batch) => batch,
+            Err(err) => return single::submit::join(early, Err(err)),
+        };
+        let outcome = (|| -> Result<_> {
+            let mut layer = if chain { 0 } else { 1 };
+            while layer < self.descriptor.block {
+                // The chain resumes at its in-flight first layer. Wide prefill
+                // carries the residual on device from the PLE block onwards.
+                let end = if ordered {
+                    self.descriptor.block
+                } else {
+                    layer + 1
+                };
+                hidden = decoder(
+                    layer,
+                    end,
+                    hidden,
+                    (chain || layer == PLE_LAYER).then_some(&batch),
+                )?;
+                layer = end;
+            }
+            Ok(hidden)
+        })();
+        // Failure/cancellation inside gather or before the chain borrowed
+        // its prefix cannot leave a command touching the next turn's slot.
+        let hidden = single::submit::join(early, outcome)?;
+        let layer = self.descriptor.block;
+        let result = if emit {
+            let pre_mixer = hidden;
+            let mut b = Block {
+                device: self.dense.device,
+                dense: &self.dense,
+                registry: &mut self.registry,
+                weights: Weights(&self.banks[layer]),
+                layer,
+                h,
+                dtype: self.dtype,
+                history: (),
+                observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+                qsa_probe: false,
+            };
+            let logits = if let Some(output) = classified {
+                floats(&output)?
+            } else {
+                b.capture("mtp.capture", &pre_mixer);
+                let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
+                b.capture("collapse", &collapse);
+                b.linear("output.weight", &collapse)?
+            };
+            ensure!(
+                // A non-short-circuit reduction lets LLVM check several logits per lane.
+                logits.iter().fold(true, |ok, v| ok & v.is_finite()),
+                "nonfinite Qwen4 logits"
+            );
+            b.capture("logits", &logits);
+            Some(Output { logits, pre_mixer })
+        } else {
+            drop(hidden);
+            None
+        };
         let boundaries = [tokens.len()];
         let pending = batch.roll(
             slot,
             bytes(&normalized.context(Refusal::History)?)?,
             &boundaries,
         )?;
-        let ready = pending.prepare(slot, &[], pending_limit, tokens.len(), |_, request| {
-            let key = request.plane.component;
-            let data = updates
-                .iter()
-                .find(|(c, _)| *c == key)
-                .context(Refusal::History)?;
-            Ok(Payload::Host(&data.1))
-        })?;
+        let exchange = staged.map(single::Staged::into_rows).unwrap_or_default();
+        let ready = pending.exchange(exchange).prepare(
+            slot,
+            &[],
+            pending_limit,
+            tokens.len(),
+            |_, request| {
+                let key = request.plane.component;
+                let data = updates
+                    .iter()
+                    .find(|(c, _)| *c == key)
+                    .context(Refusal::History)?;
+                Ok(Payload::Host(&data.1))
+            },
+        )?;
         ready.publish();
-        Ok(Output { logits, pre_mixer })
+        Ok(result)
     }
 }

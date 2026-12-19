@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 // L2 admits one serialized graph and reader with a bounded prefill window.
 // Slots can all have outstanding transactions, including at a speculative cut.
 const WINDOW: usize = 128;
+const SERIAL_WINDOW: usize = 256;
 const CUTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -21,7 +22,8 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    pub fn from_set(set: &VerifiedSet, draft: mtp::Placement, page: usize) -> Result<Self> {
+    pub fn from_set(set: &VerifiedSet, source: &mtp::Source, page: usize) -> Result<Self> {
+        let draft = source.placement();
         let mut largest_root = draft.largest_root as u64;
         let mut mapped = |file: &mlx_native::GgufFile, exclude: Option<&str>| -> Result<u64> {
             let mut total = 0_u64;
@@ -48,7 +50,12 @@ impl Weights {
             shared_embedding_and_head: draft.shared_bytes as u64,
             native_mtp: draft.draft_bytes as u64,
             projector,
-            prepared_planes: 0, // Direct BF16 roots only. No prepared route is admitted.
+            prepared_planes: crate::inference::models::qwen4exp::forward::Source::exact_planes(
+                set,
+                page,
+                source.descriptor().block,
+                None,
+            )? as u64,
             largest_root,
         })
     }
@@ -240,20 +247,27 @@ fn sum(terms: &[u64]) -> Result<u64> {
     })
 }
 
+fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Envelope> {
+    super::operator_settings::validate_max_slots(slots).map_err(anyhow::Error::msg)?;
+    let tokens = context
+        .min(if slots == 1 { SERIAL_WINDOW } else { WINDOW })
+        .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
+    Ok(ple::Envelope {
+        budget,
+        tokens,
+        boundaries: tokens.min(CUTS),
+        precision: cache::Precision::Bf16,
+    })
+}
+
+fn logits_bytes(tokens: usize, page: usize) -> u64 {
+    (tokens * crate::core::qwen4_encoding::VOCAB as usize * 4).next_multiple_of(page) as u64
+}
+
 impl Profile<'_> {
     pub fn charge(&self, budget: ple::Budget, page: usize) -> Result<(Terms, Commitment)> {
-        super::operator_settings::validate_max_slots(self.slots).map_err(anyhow::Error::msg)?;
+        let envelope = envelope(self.context, self.slots, budget)?;
         let slots = u64::from(self.slots);
-        let tokens = self
-            .context
-            .min(WINDOW)
-            .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
-        let envelope = ple::Envelope {
-            budget,
-            tokens,
-            boundaries: tokens.min(CUTS),
-            precision: cache::Precision::Bf16,
-        };
         let ple = self.table.charge(self.placement, envelope)?;
         ensure!(
             ple.model_set == self.cache.model_set(),
@@ -273,8 +287,7 @@ impl Profile<'_> {
         // Not measured high-water marks. One shared graph workspace, a bounded
         // media tile, target + draft F32 logits and one host sampling copy,
         // and a separate process allowance, in addition to the B3 reserve.
-        let logits = (tokens * crate::core::qwen4_encoding::VOCAB as usize * 4)
-            .next_multiple_of(page) as u64;
+        let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
             media_workspace: 512 << 20,
@@ -369,44 +382,46 @@ pub(super) fn before_transfer(
             .map_err(anyhow::Error::msg)?
             .effective_tokens as usize;
     let page = limits.live.page;
-    let tokens = context
-        .min(WINDOW)
-        .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
-    let envelope = ple::Envelope {
-        budget: limits.live.budget(0),
-        tokens,
-        boundaries: tokens.min(CUTS),
-        precision: cache::Precision::Bf16,
-    };
+    let slots = super::requested_slots(config);
+    let envelope = envelope(context, slots, limits.live.budget(0))?;
+    let slots = u64::from(slots);
     let domain = Sha256::digest(b"qwen4exp.hub.capacity-only").into();
     let plan = capacity_plan("qwen4exp-bf16", domain, domain, domain)?;
     let slot = Slot::new(&plan, context, envelope, page)?;
+    let committed = slots * slot.committed;
     ensure!(
-        limits.kv_ceiling.is_none_or(|n| n >= slot.committed),
+        limits.kv_ceiling.is_none_or(|n| n >= committed),
         "Qwen4 Hub transfer exceeds KV cache budget"
     );
     // BF16 source includes projector, native MTP and PLE. Only the SSD
     // placement can subtract the table. One read may straddle two pages.
     let table = (PART_ROWS * TABLE_PARTS * 128 * 2) as u64;
+    let non_table = weights
+        .checked_sub(table)
+        .context("invalid Qwen4 source extent")?;
     let resident = if config.experimental_qwen4_ple == Some(ple::Placement::SsdPrefetch) {
-        weights
-            .checked_sub(table)
-            .context("invalid Qwen4 source extent")?
+        non_table
     } else {
         weights
     };
-    // 2048 mapped roots exceeds the B1 catalog; allow unaligned ends on
-    // both sides. 4 GiB covers the 2 GiB graph, 512 MiB vision, 1 GiB
-    // allocator, three 128-row logits windows and reader staging.
+    // 2048 roots exceeds the B1 catalog. Allow two unaligned mapping ends
+    // and one rounded tag plane per root. Until C2 identifies the eligible
+    // matrices, bound tags at one byte per 256 bytes of non-table weights.
+    let root_padding = 2048 * page as u64;
+    // The 4 GiB bound includes 2 GiB graph, 512 MiB vision, 1 GiB driver
+    // and three 128-row logits windows. Preserve the remaining reader and
+    // stack allowance when widening the serial window.
+    let extra_rows = envelope.tokens.saturating_sub(WINDOW);
     let peak = sum(&[
         resident,
-        4096 * page as u64,
-        (tokens * 16 * 2 * page) as u64,
-        4 << 30,
-        slot.committed.max(limits.kv_ceiling.unwrap_or(0)),
-        slot.anchor,
-        slot.pending_except_ple,
-        slot.pending_ple,
+        2 * root_padding,
+        non_table.div_ceil(256) + root_padding,
+        (envelope.tokens * 16 * 2 * page) as u64,
+        (4 << 30) + 3 * logits_bytes(extra_rows, page),
+        committed.max(limits.kv_ceiling.unwrap_or(0)),
+        slots * slot.anchor,
+        slots * slot.pending_except_ple,
+        slots * slot.pending_ple,
         config.lcp_resume_budget.bytes(),
         config
             .slot_spill_budget_bytes

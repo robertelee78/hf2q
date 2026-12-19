@@ -4,46 +4,90 @@ use super::*;
 
 // Rank the full F32 softmax, not logits: distinct logits can tie after softmax.
 // Both pinned profiles have norm_topk_prob=true (B2 reference.config).
-fn route(
+pub(super) fn route(
+    dtype: DType,
+    logits: Vec<f32>,
+    rows: usize,
+    k: usize,
+) -> Result<(Vec<i64>, Vec<f32>)> {
+    route_on(dtype, logits, rows, k, None)
+}
+
+pub(super) fn route_on(
     dtype: DType,
     mut logits: Vec<f32>,
     rows: usize,
     k: usize,
+    workers: Option<&rayon::ThreadPool>,
 ) -> Result<(Vec<i64>, Vec<f32>)> {
     let n = logits.len() / rows;
     let mut experts = vec![0; rows * k];
     let mut weights = vec![-1.0; rows * k];
-    for ((row, ids), top) in logits
-        .chunks_exact_mut(n)
-        .zip(experts.chunks_exact_mut(k))
-        .zip(weights.chunks_exact_mut(k))
-    {
-        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut mass = 0.0;
-        for x in &mut *row {
-            *x = (*x - max).exp();
-            mass += *x;
+    let skip = rows > 1;
+    let one = |((row, ids), top): ((&mut [f32], &mut [i64]), &mut [f32])| {
+        if skip {
+            rank::<true>(dtype, row, ids, top)
+        } else {
+            rank::<false>(dtype, row, ids, top)
         }
-        ensure!(mass.is_finite(), "non-finite Qwen4 router softmax");
-        let inv = mass.recip();
-        for (id, &x) in row.iter().enumerate() {
-            let p = x * inv;
-            // Insert after equal scores: lower IDs arrived first. Empty
-            // slots rank below even an underflowed zero probability.
-            let rank = top.partition_point(|&w| w >= p);
-            if rank < k {
-                top.copy_within(rank..k - 1, rank + 1);
-                ids.copy_within(rank..k - 1, rank + 1);
-                top[rank] = p;
-                ids[rank] = id as i64;
-            }
-        }
-        let selected = top.iter().sum::<f32>();
-        for p in top {
-            *p = round(dtype, *p / selected);
-        }
+    };
+    if let Some(pool) = workers {
+        use rayon::prelude::*;
+        // Only rows may be reordered. Each row retains the exact F32 mass
+        // and tie order, and writes its own contiguous eight slots.
+        pool.install(|| {
+            logits
+                .par_chunks_exact_mut(n)
+                .zip(experts.par_chunks_exact_mut(k))
+                .zip(weights.par_chunks_exact_mut(k))
+                .with_min_len(4)
+                .try_for_each(one)
+        })?;
+    } else {
+        logits
+            .chunks_exact_mut(n)
+            .zip(experts.chunks_exact_mut(k))
+            .zip(weights.chunks_exact_mut(k))
+            .try_for_each(one)?;
     }
     Ok((experts, weights))
+}
+
+pub(super) fn rank<const SKIP: bool>(
+    dtype: DType,
+    row: &mut [f32],
+    ids: &mut [i64],
+    top: &mut [f32],
+) -> Result<()> {
+    let k = top.len();
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut mass = 0.0;
+    for x in &mut *row {
+        *x = (*x - max).exp();
+        mass += *x;
+    }
+    ensure!(mass.is_finite(), "non-finite Qwen4 router softmax");
+    let inv = mass.recip();
+    for (id, &x) in row.iter().enumerate() {
+        let p = x * inv;
+        if SKIP && p <= top[k - 1] {
+            continue;
+        }
+        // Insert after equal scores: lower IDs arrived first. Empty
+        // slots rank below even an underflowed zero probability.
+        let rank = top.partition_point(|&w| w >= p);
+        if rank < k {
+            top.copy_within(rank..k - 1, rank + 1);
+            ids.copy_within(rank..k - 1, rank + 1);
+            top[rank] = p;
+            ids[rank] = id as i64;
+        }
+    }
+    let selected = top.iter().sum::<f32>();
+    for p in top {
+        *p = round(dtype, *p / selected);
+    }
+    Ok(())
 }
 
 fn swiglu(dtype: DType, gate: f32, up: f32) -> f32 {
@@ -52,7 +96,7 @@ fn swiglu(dtype: DType, gate: f32, up: f32) -> f32 {
 }
 
 fn routed<S>(
-    b: &Block<'_, S>,
+    b: &mut Block<'_, S>,
     x: &[f32],
     experts: &[i64],
     weights: &[f32],
@@ -101,6 +145,9 @@ fn routed<S>(
 }
 
 pub(super) fn apply<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
+    if b.h == 2048 && b.dtype == DType::BF16 && x.len() > b.h {
+        return single::wide::shared_rows(b, x);
+    }
     let shared = {
         let mut gate = b.linear("ffn_gate_shexp.weight", x)?;
         let up = b.linear("ffn_up_shexp.weight", x)?;
@@ -135,6 +182,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ragged_router_keeps_token_order_and_f32_ties() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+        let mut data = vec![0.; 249 * 256];
+        for (i, row) in data.chunks_exact_mut(256).enumerate() {
+            for j in 0..7 {
+                row[(i + j) % 256] = 2.;
+            }
+            row[(i + 128) % 256] = [0., 1e-9, 1e-5][i % 3];
+        }
+        let serial = route(DType::BF16, data.clone(), 249, 8)?;
+        assert_eq!(
+            route_on(DType::BF16, data.clone(), 249, 8, Some(&pool))?,
+            serial
+        );
+        *data.last_mut().unwrap() = f32::NAN;
+        assert!(route_on(DType::BF16, data, 249, 8, Some(&pool)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn router_breaks_only_exact_probability_ties_by_id() -> Result<()> {
         // Seven joint leaders. The last column ties at the cutoff, then
         // differs only in logits, then wins in F32 but not BF16 probability.
@@ -142,6 +209,16 @@ mod tests {
         for (row, delta) in logits.chunks_exact_mut(256).zip([0.0, 1e-9, 1e-5]) {
             row[..7].fill(2.0);
             row[255] = bf16::from_f32(delta).to_f32();
+        }
+        for row in logits.chunks_exact(256) {
+            let reference = route(DType::BF16, row.to_vec(), 1, 8)?;
+            let mut values = [0.0; 256];
+            values.copy_from_slice(row);
+            let mut ids = [0; 8];
+            let mut weights = [-1.0; 8];
+            rank::<true>(DType::BF16, &mut values, &mut ids, &mut weights)?;
+            assert_eq!(ids.as_slice(), reference.0);
+            assert_eq!(weights.as_slice(), reference.1);
         }
         let (ids, weights) = route(DType::BF16, logits, 3, 8)?;
         for (row, cutoff) in ids.chunks_exact(8).zip([7, 7, 255]) {

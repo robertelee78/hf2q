@@ -229,7 +229,7 @@ thiserror = "2"
 # Inkling requires ordered controller projections, NVFP4/MXFP8 expert panels,
 # fused NVFP4 SwiGLU packing, single-row FFN commit, prompt attention and mix
 # validation, and lossless BF16 head, Q/gate and output banks.
-mlx-native = "=0.29.38"
+mlx-native = "=0.29.39"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 # Original Qwen4 byte ranks and segment-local regex, not tokenizer-compat.
 tiktoken-rs = "=0.12.0"

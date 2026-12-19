@@ -261,13 +261,25 @@ fn compare(official: bool) -> Result<()> {
         "grouped_delta_ple_bf16",
     ];
     if official {
-        kernels.extend(["grouped_delta_scan_bf16", "qsa_select", "qsa_reduce"]);
+        // The solo controls visit one row, short tails and the five-row
+        // window. Require identities for all three scan pipelines.
+        kernels.extend([
+            "qsa_select",
+            "qsa_reduce",
+            "grouped_delta_scan_bf16",
+            "grouped_delta_scan_short",
+            "grouped_delta_scan_wide",
+        ]);
     }
     let mut pipelines = BTreeMap::new();
     for key in kernels {
         pipelines.insert(key, json!(graph.registry.pipeline_identity(key)?));
     }
-    writeln!(log, "{}", json!({"pipelines":pipelines}))?;
+    writeln!(
+        log,
+        "{}",
+        json!({"pipelines":pipelines,"scan_grid":[false, official]})
+    )?;
     tape.save(&format!("joint-{name}"))?;
     writeln!(
         log,

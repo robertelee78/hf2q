@@ -110,9 +110,11 @@ impl Decode {
             "Qwen4 logits width mismatch"
         );
         ensure!(
-            logits
-                .iter()
-                .all(|x| x.is_finite() || *x == f32::NEG_INFINITY),
+            // Keep this reduction vectorizable. Masks, unlike raw logits,
+            // can contain negative infinity.
+            logits.iter().fold(true, |ok, x| {
+                ok & (x.is_finite() | (*x == f32::NEG_INFINITY))
+            }),
             "invalid Qwen4 logits"
         );
         for &(id, bias) in &self.req.bias {
