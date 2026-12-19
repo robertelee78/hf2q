@@ -462,17 +462,20 @@ impl Plan {
                     times(4, p(4 * W)?)?,
                     p(4 * 2 * W)?,
                     p(4 * 64)?,
-                    // Independent F32, BF16 and sticky status roots per in-flight visit.
+                    // A solo row may prepare the following window in a second
+                    // bank while the current bank still awaits validation.
                     times(
-                        chain::VISITS as u64,
+                        2 * chain::VISITS as u64,
                         sum(&[
                             p(4 * chain::FLOATS as u64)?,
                             p(2 * chain::HALVES as u64)?,
                             p(4)?,
                         ])?,
                     )?,
-                    // Initial live row, four saved blocks and two previous-pass rows.
+                    // Initial live row, four saved blocks and two previous-pass rows,
+                    // plus a contiguous input slab for the unsubmitted window.
                     times(7, p(4 * W)?)?,
+                    p(7 * 4 * W)?,
                     lane.prompt_scratch,
                     // Joint depth producer: seven source planes, two mixes
                     // (values and stats each), plus the joined FFN residual,
