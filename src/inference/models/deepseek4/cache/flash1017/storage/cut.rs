@@ -93,6 +93,8 @@ impl Cache {
         split: Option<usize>,
     ) -> Result<()> {
         self.storage.cut = None;
+        // Either Replay or Last can reach the recovery boundary. Both
+        // produce the encoder rows needed to rewind a retokenized header.
         let Some(split) = split.filter(|_| rows >= WINDOW + EXTRA) else {
             return Ok(());
         };

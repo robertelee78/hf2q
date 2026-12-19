@@ -142,6 +142,24 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
         Ok((state.finalize(), logits))
     };
     assert_eq!(run(&mut cohort, true)?, run(&mut cohort, false)?);
+
+    // Reproduce the near-1M suffix geometry with just the last two chunks:
+    // Replay 512, Last 255, final ID. The chat suffix replaces two IDs.
+    cohort.reset(0)?;
+    let mut prompt = cohort.begin(0, &a[..768], &chat, None)?;
+    for span in [0..512, 512..767, 767..768] {
+        let remaining = prompt.remaining_after(span.len());
+        cohort.forward_vision(&[(0, &a[span], &[], Some(remaining))])?;
+        cohort.advance(0, &mut prompt)?;
+    }
+    let mut edited = a[..1280].to_vec();
+    edited[766] = 42;
+    assert_eq!(cohort.best_slot(&[3, 0], &edited, &chat, None)?, 0);
+    let resumed = cohort.begin(0, &edited, &chat, None)?;
+    assert_eq!(
+        (resumed.source, resumed.cached_tokens),
+        (PrefixSource::EncoderCut, 766)
+    );
     Ok(())
 }
 

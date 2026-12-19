@@ -405,7 +405,7 @@ impl Flash1017 {
             scratch.compact_ids = None;
             scratch.compact_state = None;
         }
-        let capture = step == Step::Replay && remaining == 0 && images.is_empty();
+        let capture = remaining == 0 && images.is_empty();
         self.cache.prepare_cut(
             self.ctx.device(),
             tokens.len(),

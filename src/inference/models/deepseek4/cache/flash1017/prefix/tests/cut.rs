@@ -132,6 +132,9 @@ fn served_encoder_cut() -> Result<()> {
     // last 128 rows for DSpark. At 2432, cancel after a wide Encode
     // with a pending 384-row successor.
     for (cut, distance, rows, budget) in [
+        // Last, not Replay: minimum capture width and the B6 near-1M tail.
+        (130, 1, 513, 1024),
+        (254, 1, 513, 1024),
         (511, 2, 513, 1024),
         (512, 1, 128, 1024),
         (639, 3, 384, 1024),
