@@ -7,7 +7,7 @@ import numpy as np
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
-from adr070_answers import assess, render
+from adr070_answers import assess, first_difference, forced, render
 from adr070_capture import CONTROL, SOURCE, VOCAB, next_token, record
 
 
@@ -52,6 +52,28 @@ class PanelRows(unittest.TestCase):
         actual[0]['greedy'][-1] = 1
         with self.assertRaisesRegex(ValueError, 'wrong greedy ID at 3'):
             record(index, capture, SOURCE, 'c2', 7, csv.writer(cases), csv.writer(rows), iter([logits]*6))
+
+    def test_paired_forcing_does_not_cross_a_request_or_count_the_end_as_an_answer(self):
+        item = dict(case=7, first_row=19, restored_at=1, prompt=2, continuation=1, ids=[2, 8, 0])
+        pairs = []
+        for i, (phase, label) in enumerate([('prefix', '8'), ('answer', '0'), ('end', '')]):
+            row = dict(case='7', row=str(19 + i), position=str(i), input_id=str(item['ids'][i]),
+                       next_id=label, partition=phase, greedy_id='0', next_nll='' if not label else '0.25')
+            pairs.append((row, dict(row, greedy_id='2', next_nll='' if not label else '0.75')))
+        result = forced(item, iter(pairs))
+        self.assertEqual(result['changes'], {'prefix': 1, 'answer': 1, 'end': 1})
+        self.assertEqual(result['first']['answer'], dict(position=1, reference=0, arm=2))
+        self.assertEqual((result['reference_hits'], result['arm_hits'], result['answer_tokens'],
+                          result['delta_nats']), (1, 0, 1, 0.5))
+        pairs[2][1]['next_id'] = '9'
+        with self.assertRaisesRegex(ValueError, 'misaligned'):
+            forced(item, iter(pairs))
+
+    def test_free_branch_prefix_is_not_a_complete_match(self):
+        self.assertEqual(first_difference([4], [4, 5]), 1)
+        self.assertEqual(first_difference([4, 5], [4]), 1)
+        self.assertEqual(first_difference([4, 3], [4, 5]), 1)
+        self.assertIsNone(first_difference([4], [4]))
 
 
 class FreeResponses(unittest.TestCase):

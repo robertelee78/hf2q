@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Read C3 free branches, NOT teacher-forced predictions or service verdicts.
+"""Read C3 free branches independently of teacher forcing and service verdicts.
 
 Use the panel directory, the sealed index and one bound arm. Decode original
 IDs with H's tokenizer independently of the S2 parser, then score the actual
 answer against the frozen case. Output JSONL, retaining failures and prose for
 review. Never dispatch a tool, infer an edit, or count a first read as a task.
+
+With --reference and --reference-bound-sha256, compare a C2 arm against the
+selected overlay. Both roots must contain bound.json and bound/predictions.csv
+from adr070_capture bind. No dense logits needed. Keep both free responses and
+report forced changes separately. Positions are zero-based; delta_nats sums
+candidate minus reference loss on answer labels only.
 """
 import argparse
+import csv
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import re
 import struct
 
 import adr070_gates as gates
-from adr070_profiles import read
+from adr070_capture import SOURCE, next_label
+from adr070_profiles import PROFILES, digest, read
 from adr070_retrieval import SEAL, packed, render, tokenizer
 
 require = gates.require
@@ -118,15 +127,71 @@ def settings(request, response):
             'free branch used different controls')
 
 
+def first_difference(a, b):
+    for pos, (left, right) in enumerate(zip(a, b)):
+        if left != right:
+            return pos
+    return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def forced(item, rows):
+    changes, first, loss = {}, {}, []
+    reference_hits = arm_hits = 0
+    for pos, token in enumerate(item['ids']):
+        label, phase = next_label(item, pos)
+        key = dict(row=item['first_row'] + pos, case=item['case'], position=pos, input_id=token,
+                   next_id='' if label is None else label, partition=phase)
+        pair = next(rows, None)
+        require(pair is not None and all(r[k] == str(v) for r in pair for k, v in key.items()),
+                'missing or misaligned prediction')
+        left, right = pair
+        a, b = int(left['greedy_id']), int(right['greedy_id'])
+        if a != b:
+            changes[phase] = changes.get(phase, 0) + 1
+            if phase not in first:
+                first[phase] = dict(position=pos, reference=a, arm=b)
+        if phase == 'answer':
+            reference_hits += a == label
+            arm_hits += b == label
+            loss.append(float(right['next_nll']) - float(left['next_nll']))
+    require(len(loss) == item['continuation'] and all(map(math.isfinite, loss)), 'bad answer losses')
+    return dict(changes=changes, first=first, answer_tokens=len(loss), reference_hits=reference_hits,
+                arm_hits=arm_hits, delta_nats=math.fsum(loss) if loss else None)
+
+
+def predictions(root, bound):
+    path = root / 'bound' / 'predictions.csv'
+    require(digest(path) == bound['files_sha256'][path.name], 'changed predictions')
+    with path.open(newline='') as stream:
+        yield from csv.DictReader(stream)
+
+
+def load_arm(root, pin, index, index_pin):
+    bound = read(root / 'bound.json', pin)
+    capture = read(root / 'capture.json', bound['capture_sha256'])
+    require(bound['index_sha256'] == index_pin and capture['manifest_sha256'] == index['manifest_sha256']
+            and capture['gates_sha256'] == index['gates_sha256'] == SEAL and not bound['qualified']
+            and all(bound[k] == capture[k] for k in ('profile', 'target', 'panel', 'context', 'rows',
+                                                      'logits_sha256', 'control_sha256')), 'incompatible bindings')
+    return bound, capture
+
+
 def run(args):
     tok, identity = tokenizer(args.h, gates.load(SEAL))
-    bound = read(args.arm / 'bound.json', args.bound_sha256)
-    capture = read(args.arm / 'capture.json', bound['capture_sha256'])
     index = read(args.index, args.index_sha256)
-    require(bound['index_sha256'] == args.index_sha256 and capture['manifest_sha256'] == index['manifest_sha256']
-            and capture['gates_sha256'] == index['gates_sha256'] == SEAL and not bound['qualified']
-            and all(bound[k] == capture[k] for k in ('profile', 'target', 'panel', 'context', 'rows', 'logits_sha256')),
-            'incompatible bindings')
+    bound, capture = load_arm(args.arm, args.bound_sha256, index, args.index_sha256)
+    header = dict(stage='input', bound_sha256=args.bound_sha256, index_sha256=args.index_sha256,
+                  tokenizer_sha256=identity, profile=bound['profile'], target=bound['target'],
+                  panel=bound['panel'], context=bound['context'])
+    if args.reference:
+        base, control = load_arm(args.reference, args.reference_bound_sha256, index, args.index_sha256)
+        require(base['profile'] == SOURCE and base['target'] == control['c2'] and bound['profile'] in PROFILES
+                and bound['target'] != base['target'] and all(control[k] == capture[k] for k in
+                ('control_sha256', 'c2', 'imatrix_sha256', 'projected', 'panel', 'context', 'rows')),
+                'different calibration, panel, or projected images')
+        require(len(control['cases']) == len(index['cases']), 'unmatched reference cases')
+        header.update(reference_bound_sha256=args.reference_bound_sha256, reference_target=base['target'])
+        rows = zip(predictions(args.reference, base), predictions(args.arm, bound), strict=True)
     manifest = read(args.panel / 'manifest.json', index['manifest_sha256'])
     data = (args.panel / 'receipts.jsonl').read_bytes()
     require(sha256(data).hexdigest() == manifest['files_sha256']['receipts.jsonl'], 'changed case authority')
@@ -134,28 +199,51 @@ def run(args):
     data = (args.panel / 'requests.jsonl').read_bytes()
     require(sha256(data).hexdigest() == manifest['files_sha256']['requests.jsonl'], 'changed request authority')
     requests = data.splitlines()
-    answers = []
-    for item, actual in zip(index['cases'], capture['cases'], strict=True):
+
+    def score(item, actual):
         n = item['case']
         expected = cases[n]
-        require(n == actual['case'] == expected['row'] and all(
-            item[k] == actual[k] == expected[k] for k in ('request_sha256', 'ids_sha256')), 'unmatched response')
+        require(n == expected['row'] and all(item[k] == expected[k] for k in ('request_sha256', 'ids_sha256'))
+                and all(actual[k] == v for k, v in item.items() if k != 'ids'), 'unmatched response')
         response = actual['free_response']
         require(sha256(requests[n]).hexdigest() == item['request_sha256'], 'wrong request bytes')
         settings(json.loads(requests[n]), response)
         require(re.fullmatch('[0-9a-f]{64}', response['prefix']) and response['elapsed_ns'] > 0,
                 'missing free branch')
-        verdict = assess(tok, expected, response)
-        answers.append(dict(case=n, request_sha256=item['request_sha256'], verdict=verdict,
-                            expected=expected.get('expected_answer', expected.get('expected_assistant')), response=response))
+        return dict(verdict=assess(tok, expected, response), response=response)
+
+    answers = []
+    for i, (item, actual) in enumerate(zip(index['cases'], capture['cases'], strict=True)):
+        n = item['case']
+        expected = cases[n]
+        row = score(item, actual)
+        answer = dict(case=n, request_sha256=item['request_sha256'], verdict=row['verdict'],
+                      expected=expected.get('expected_answer', expected.get('expected_assistant')),
+                      response=row['response'])
+        if args.reference:
+            reference = score(item, control['cases'][i])
+            a, b = reference['response'], row['response']
+            complete = all(x['finish'] in ('stop', 'tool_calls') for x in (a, b))
+            same = packed(functions(a['tool_calls'])) == packed(functions(b['tool_calls'])) if complete else None
+            answer.update(reference=reference, first_free_change=first_difference(a['ids'], b['ids']),
+                          same_calls=same, forced=forced(item, rows))
+        answers.append(answer)
     require(answers, 'empty panel')
-    print(json.dumps(dict(stage='input', bound_sha256=args.bound_sha256, index_sha256=args.index_sha256,
-                          tokenizer_sha256=identity, profile=bound['profile'], target=bound['target'],
-                          panel=bound['panel'], context=bound['context'])))
+    summary = dict(stage='complete', matches=sum(x['verdict'] == 'match' for x in answers),
+                   cases=len(answers), qualified=False)
+    if args.reference:
+        require(next(rows, None) is None, 'extra predictions')
+        before = {x['case'] for x in answers if x['reference']['verdict'] == 'match'}
+        after = {x['case'] for x in answers if x['verdict'] == 'match'}
+        summary.update(reference_matches=len(before), gained=sorted(after - before), lost=sorted(before - after))
+        for name in ('reference_hits', 'arm_hits', 'answer_tokens'):
+            summary[name] = sum(x['forced'][name] for x in answers)
+        summary['delta_nats'] = (math.fsum(x['forced']['delta_nats'] or 0 for x in answers)
+                                 if summary['answer_tokens'] else None)
+    print(json.dumps(header))
     for row in answers:
         print(json.dumps(dict(stage='answer', **row), allow_nan=False, ensure_ascii=False))
-    print(json.dumps(dict(stage='complete', matches=sum(row['verdict'] == 'match' for row in answers),
-                          cases=len(answers), qualified=False)))
+    print(json.dumps(summary, allow_nan=False))
 
 
 if __name__ == '__main__':
@@ -164,4 +252,9 @@ if __name__ == '__main__':
         parser.add_argument('--' + key, type=Path, required=True)
     parser.add_argument('--bound-sha256', required=True)
     parser.add_argument('--index-sha256', required=True)
-    run(parser.parse_args())
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--reference-bound-sha256')
+    args = parser.parse_args()
+    if (args.reference is None) != (args.reference_bound_sha256 is None):
+        parser.error('reference directory and bound digest must be supplied together')
+    run(args)

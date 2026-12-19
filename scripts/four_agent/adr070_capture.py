@@ -87,6 +87,14 @@ def next_token(values, token, greedy, scratch):
     return rank, math.log(scratch.sum()) + (maximum - float(score))
 
 
+def next_label(item, pos):
+    if pos + 1 == len(item['ids']):
+        return None, 'end'
+    phase = ('answer' if pos + 1 >= item['prompt'] else
+             'prefix' if pos < item['restored_at'] else 'suffix')
+    return item['ids'][pos + 1], phase
+
+
 def record(plan, capture, profile, target, registry, cases, predictions, logits):
     cases.writerow(['case', 'first_row', 'committed', 'restored_at', 'answer_ids', 'correct_answer_ids',
                     'first_answer_miss', 'graph_ns', 'process_peak_rss', 'metal_growth', 'footprint_growth'])
@@ -109,9 +117,7 @@ def record(plan, capture, profile, target, registry, cases, predictions, logits)
             index = actual['first_row'] + pos
             values = next(logits, None)
             gates.require(values is not None and int(values.argmax()) == greedy, f'wrong greedy ID at {index}')
-            label = ids[pos + 1] if pos + 1 < len(ids) else None
-            phase = ('end' if label is None else 'answer' if pos + 1 >= actual['prompt'] else
-                     'prefix' if pos < actual['restored_at'] else 'suffix')
+            label, phase = next_label(expected, pos)
             if phase == 'answer':
                 correct += greedy == label
                 if greedy != label and miss is None:
