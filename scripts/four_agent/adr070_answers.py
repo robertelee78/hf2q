@@ -11,6 +11,11 @@ selected overlay. Both roots must contain bound.json and bound/predictions.csv
 from adr070_capture bind. No dense logits needed. Keep both free responses and
 report forced changes separately. Positions are zero-based; delta_nats sums
 candidate minus reference loss on answer labels only.
+
+Add --comparison REPORT SHA256 for the matching adr070_rows comparison.
+Attribute full-vocabulary KL and top-1 changes to shared text (seed included),
+remaining prefix, restored suffix, answer predictions and unlabeled ends.
+Repeated rows count in full. This breakdown does not replace the panel gates.
 """
 import argparse
 import csv
@@ -134,7 +139,49 @@ def first_difference(a, b):
     return None if len(a) == len(b) else min(len(a), len(b))
 
 
-def forced(item, rows):
+def shared_text(index, control, capture):
+    # The seed computes these rows; subsequent cases reuse them. Count every
+    # occurrence, but keep the whole cohort apart from unshared predictions.
+    def counts(arm):
+        return [case.get('reused_text_rows', 0) for case in arm['cases']]
+
+    repeated = counts(capture)
+    require(repeated == counts(control) and repeated and repeated[0] == 0, 'different text reuse')
+    size = repeated[1] if len(repeated) > 1 else 0
+    require(type(size) is int and size >= 0 and all(n == size for n in repeated[1:]), 'inconsistent text reuse')
+    if size:
+        first = index['cases'][0]['ids'][:size]
+        for item in index['cases']:
+            require(size < item['prompt'] and (not item['restored_at'] or size <= item['restored_at'])
+                    and item['ids'][:size] == first, 'wrong shared text or cut')
+    return size
+
+
+def comparison(path, pin, base, bound):
+    report = read(path, pin)
+    require(report['schema'] == 'hf2q.adr070.rows.v1' and report['mode'] == 'compare'
+            and report['seal'] == SEAL and report['rows'] == bound['rows'] == base['rows']
+            and report['inputs_sha256'] == dict(reference=base['logits_sha256'], tested=bound['logits_sha256']),
+            'wrong comparison tapes or extent')
+    table = path.with_name('rows.csv')
+    require(digest(table) == report['files_sha256']['rows.csv'], 'changed comparison rows')
+    with table.open(newline='') as stream:
+        yield from csv.DictReader(stream)
+
+
+def add_drift(parts, phase, case, pos, token, changed, kl):
+    if phase not in parts:
+        parts[phase] = dict(rows=0, top1_changes=0, sum_kl=0., max_kl=-1.)
+    part = parts[phase]
+    part['rows'] += 1
+    part['top1_changes'] += changed
+    part['sum_kl'] += kl
+    if kl > part['max_kl']:
+        part.update(max_kl=kl, worst=dict(case=case, position=pos, input_id=token))
+
+
+def forced(item, rows, *, metrics=None, shared=0, totals=None):
+    parts = {}
     changes, first, loss = {}, {}, []
     reference_hits = arm_hits = 0
     for pos, token in enumerate(item['ids']):
@@ -146,6 +193,16 @@ def forced(item, rows):
                 'missing or misaligned prediction')
         left, right = pair
         a, b = int(left['greedy_id']), int(right['greedy_id'])
+        if metrics is not None:
+            metric = next(metrics, None)
+            require(metric is not None and metric['row'] == str(key['row'])
+                    and int(metric['reference']) == a and int(metric['tested_top1']) == b,
+                    'missing or misaligned comparison')
+            kl = float(metric['tested_kl'])
+            require(math.isfinite(kl) and kl >= 0, 'invalid KL')
+            part = 'shared_text' if pos < shared else phase
+            for dest in (parts, totals) if totals is not None else (parts,):
+                add_drift(dest, part, item['case'], pos, token, a != b, kl)
         if a != b:
             changes[phase] = changes.get(phase, 0) + 1
             if phase not in first:
@@ -155,8 +212,11 @@ def forced(item, rows):
             arm_hits += b == label
             loss.append(float(right['next_nll']) - float(left['next_nll']))
     require(len(loss) == item['continuation'] and all(map(math.isfinite, loss)), 'bad answer losses')
-    return dict(changes=changes, first=first, answer_tokens=len(loss), reference_hits=reference_hits,
-                arm_hits=arm_hits, delta_nats=math.fsum(loss) if loss else None)
+    result = dict(changes=changes, first=first, answer_tokens=len(loss), reference_hits=reference_hits,
+                  arm_hits=arm_hits, delta_nats=math.fsum(loss) if loss else None)
+    if metrics is not None:
+        result['drift'] = parts
+    return result
 
 
 def predictions(root, bound):
@@ -183,6 +243,7 @@ def run(args):
     header = dict(stage='input', bound_sha256=args.bound_sha256, index_sha256=args.index_sha256,
                   tokenizer_sha256=identity, profile=bound['profile'], target=bound['target'],
                   panel=bound['panel'], context=bound['context'])
+    metrics, shared, totals = None, 0, {}
     if args.reference:
         base, control = load_arm(args.reference, args.reference_bound_sha256, index, args.index_sha256)
         require(base['profile'] == SOURCE and base['target'] == control['c2'] and bound['profile'] in PROFILES
@@ -192,6 +253,11 @@ def run(args):
         require(len(control['cases']) == len(index['cases']), 'unmatched reference cases')
         header.update(reference_bound_sha256=args.reference_bound_sha256, reference_target=base['target'])
         rows = zip(predictions(args.reference, base), predictions(args.arm, bound), strict=True)
+        if args.comparison:
+            path, pin = args.comparison
+            shared = shared_text(index, control, capture)
+            metrics = comparison(Path(path), pin, base, bound)
+            header.update(comparison_sha256=pin, shared_text_per_case=shared)
     manifest = read(args.panel / 'manifest.json', index['manifest_sha256'])
     data = (args.panel / 'receipts.jsonl').read_bytes()
     require(sha256(data).hexdigest() == manifest['files_sha256']['receipts.jsonl'], 'changed case authority')
@@ -226,13 +292,17 @@ def run(args):
             complete = all(x['finish'] in ('stop', 'tool_calls') for x in (a, b))
             same = packed(functions(a['tool_calls'])) == packed(functions(b['tool_calls'])) if complete else None
             answer.update(reference=reference, first_free_change=first_difference(a['ids'], b['ids']),
-                          same_calls=same, forced=forced(item, rows))
+                          same_calls=same, forced=forced(item, rows, metrics=metrics, shared=shared, totals=totals))
         answers.append(answer)
     require(answers, 'empty panel')
     summary = dict(stage='complete', matches=sum(x['verdict'] == 'match' for x in answers),
                    cases=len(answers), qualified=False)
     if args.reference:
         require(next(rows, None) is None, 'extra predictions')
+        if metrics is not None:
+            require(next(metrics, None) is None and sum(p['rows'] for p in totals.values()) == bound['rows'],
+                    'unexpected comparison extent')
+            summary['drift'] = totals
         before = {x['case'] for x in answers if x['reference']['verdict'] == 'match'}
         after = {x['case'] for x in answers if x['verdict'] == 'match'}
         summary.update(reference_matches=len(before), gained=sorted(after - before), lost=sorted(before - after))
@@ -254,7 +324,10 @@ if __name__ == '__main__':
     parser.add_argument('--index-sha256', required=True)
     parser.add_argument('--reference', type=Path)
     parser.add_argument('--reference-bound-sha256')
+    parser.add_argument('--comparison', nargs=2, metavar=('REPORT', 'SHA256'))
     args = parser.parse_args()
+    if args.comparison and not args.reference:
+        parser.error('--comparison requires --reference')
     if (args.reference is None) != (args.reference_bound_sha256 is None):
         parser.error('reference directory and bound digest must be supplied together')
     run(args)
