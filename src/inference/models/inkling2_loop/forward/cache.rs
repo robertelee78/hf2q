@@ -151,7 +151,11 @@ impl State {
             key.update(b"no-modifiers/v1\0");
         }
         let mut key = key
-            .chain_update(Target::ARITHMETIC)
+            .chain_update(
+                pool.lease
+                    .as_ref()
+                    .map_or(Target::ARITHMETIC, |lease| lease.report.arithmetic),
+            )
             .chain_update([0])
             .chain_update(&bank.identity)
             .chain_update(capacity.to_le_bytes())

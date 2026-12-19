@@ -535,19 +535,19 @@ impl<'a> Target<'a> {
         })
     }
 
-    fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
+    fn project_head(&mut self, state: &[f32]) -> Result<Vec<f32>> {
         let shared = &self.bank.shared;
         let projected = if let Some(head) = shared.classifier.as_deref() {
-            floats(
-                &self
-                    .ops
-                    .packed_head(head, std::iter::once(Ok(captures[3].as_slice())))?,
-            )?
+            floats(&self.ops.packed_head(head, std::iter::once(Ok(state)))?)?
         } else {
             self.ops
-                .linear(shared.get("output.weight")?, &captures[3], false)?
+                .linear(shared.get("output.weight")?, state, false)?
         };
-        let logits = finish_head(projected, self.valid)?;
+        finish_head(projected, self.valid)
+    }
+
+    fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
+        let logits = self.project_head(&captures[3])?;
         let row = Row { logits, captures };
         if trace.enabled() {
             trace.path = format!("target{}", self.cursor);

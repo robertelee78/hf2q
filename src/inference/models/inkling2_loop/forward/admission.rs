@@ -119,7 +119,7 @@ impl Limits {
 pub(crate) struct Report {
     schema: &'static str,
     identity: String,
-    arithmetic: &'static str,
+    pub(super) arithmetic: &'static str,
     qualified: bool,
     pub(crate) before: Sample,
     limits: Limits,
