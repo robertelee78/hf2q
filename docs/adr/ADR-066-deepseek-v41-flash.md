@@ -1079,6 +1079,13 @@ plain arm. Neither a loaded draft nor a passing retrieval test establishes
 speculative execution: check nonzero proposals and multi-row verification
 in the corresponding server trace. Neither transport qualifies B6 speed.
 
+For a text suffix that rewrites the prompt header, retain the encoder
+recovery rows at the prompt boundary even when the final chunk runs the
+full decoder rather than replaying its window. The near-1M prompt ends
+with 255 such rows before its last token. Reuse still requires a matching
+prefix and enough new rows to rebuild the decoder and draft windows.
+Do not change the cold chunk widths to manufacture a cache hit.
+
 Four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
 execution, 2,048 aggregate prefill rows, context 524,288–1,048,576,
