@@ -2,6 +2,62 @@ use super::*;
 
 #[test]
 #[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_single_lane_encode_lead() -> Result<()> {
+    use super::super::super::super::forward_support::POISON_SCRATCH;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_model(4096)?;
+    let anchor = model.cache_at(3)?.snapshot()?;
+    let ids: Vec<u32> = (1000..4456).collect();
+    for rows in [512, 1536] {
+        let mut expected = None;
+        for pair in 0..=6 {
+            for early in [pair % 2 == 0, pair % 2 != 0] {
+                model.release_encode_scratch();
+                model.cache_at(3)?.restore(&anchor)?;
+                let mut digest = Sha256::new();
+                let mut elapsed = 0;
+                let mut wait = 0;
+                for i in 0..=2 {
+                    let replay = i == 2;
+                    let start = i * rows;
+                    let end = start + if replay { 384 } else { rows };
+                    let part = &ids[start..end];
+                    let remaining = 2 * rows + 384 - end;
+                    joint::JOIN_NS.set(None);
+                    joint::EARLY_JOIN.set(early);
+                    let poison = POISON_SCRATCH.replace(pair == 0);
+                    let timer = std::time::Instant::now();
+                    let res = model.serve_batch(&[(3, part, &[], Some(remaining))]);
+                    let duration = timer.elapsed().as_nanos();
+                    POISON_SCRATCH.set(poison);
+                    joint::EARLY_JOIN.set(false);
+                    let mut out = res?;
+                    let join = joint::JOIN_NS.take();
+                    assert_eq!(join.is_some(), !early && !replay);
+                    if let Some((late, ns)) = join {
+                        assert!(!late);
+                        wait += ns;
+                    }
+                    if replay {
+                        let logits = out.pop().flatten().context("missing replay logits")?;
+                        digest.update(bytemuck::cast_slice(logits.as_logical_slice::<f32>()?));
+                    } else {
+                        assert!(out[0].is_none());
+                        elapsed += duration;
+                    }
+                    model.cache_at(3)?.write_image(&mut digest)?;
+                }
+                let digest = hex::encode(digest.finalize());
+                assert_eq!(expected.get_or_insert_with(|| digest.clone()), &digest);
+                eprintln!("ENCODE_LEAD {rows} {pair} {early} {elapsed} {wait} {digest}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
 fn trained_packed_engram_lead() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut model = served_model(4096)?;
