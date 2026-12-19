@@ -15,6 +15,8 @@ use std::{
 const PROBE: &[u32] = &[200000, 200004, 69, 7, 16, 8, 200010, 200001, 200004, 16];
 const GATES: &[u8] = include_bytes!("../../../../../scripts/fixtures/adr070-gates.json");
 
+mod panels;
+
 #[derive(Default)]
 struct Error {
     count: usize,
