@@ -37,7 +37,7 @@ fn trained_joint_proposal_pipeline() -> Result<()> {
             let seeds = std::array::from_fn(|slot| {
                 ((slot + trial) % 4 < n).then_some(source(slot)[starts[slot] + trial])
             });
-            if n > 1 && trial == 0 {
+            if trial == 0 {
                 draft::FAIL_AFTER_SUBMIT.set(true);
                 let failed = draft.predict_cohort(&mut model, seeds);
                 draft::FAIL_AFTER_SUBMIT.set(false);
