@@ -145,6 +145,22 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
         let mut parsed: Value = serde_json::from_slice(&body)?;
         order.push((parsed["messages"][0]["content"][0].take(), src.digest));
     }
+    let image = |index: usize, text: &str| -> anyhow::Result<_> {
+        let body = serde_json::to_vec(
+            &json!({"model":"qwen4","messages":[{"role":"user","content":[order[index].0,{"type":"text","text":text}]}]}),
+        )?;
+        let req = prepare(&body, 2048).map_err(|e| anyhow::anyhow!("{:?}", e.error))?;
+        Ok(req.media.identity([1; 32])?.unwrap())
+    };
+    let a = image(0, "describe")?;
+    let continuation = image(0, "describe in depth")?;
+    let b = image(1, "describe")?;
+    assert_eq!(a.grids, continuation.grids);
+    assert_eq!(a.content, continuation.content);
+    assert_eq!(a.frames, continuation.frames);
+    assert_eq!(a.grids, b.grids);
+    assert_ne!(a.content, b.content);
+    assert_ne!(a.frames, b.frames);
     let video = fs::read(root.join("video-0-1.json"))?;
     assert_eq!(
         prepare(&video, 2047).err().unwrap().error.code.as_deref(),

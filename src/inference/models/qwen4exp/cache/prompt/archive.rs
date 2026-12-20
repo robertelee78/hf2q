@@ -84,6 +84,7 @@ impl Journal {
         cache: &mut Cache,
         marks: [&mut Prompt; 2],
         prompt: &[u32],
+        spans: &[crate::core::qwen4_encoding::Span],
     ) -> Result<bool> {
         self.reset();
         image::check_plan(&cache.plan)?;
@@ -110,7 +111,7 @@ impl Journal {
             image::read_mark(src, &cache.plan, prompt, cuts[1])?;
             image::read_mark(src, &cache.plan, ancestor, cuts[2])
         })?;
-        image::publish(cache, [prompt, ancestor], cuts, root.index.ids)?;
+        image::publish(cache, [prompt, ancestor], cuts, root.index.ids, spans)?;
         // A concurrent sibling may be borrowing this same root. Its next
         // publication can retire those pages before we get to our own commit.
         if self.store.try_hold(root.slot) {

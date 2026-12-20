@@ -23,6 +23,26 @@ pub(crate) struct Span {
 }
 
 impl Span {
+    /// Only the immediately preceding temporal segment sets the new base.
+    pub(crate) fn after(
+        previous: &[Self],
+        source: usize,
+        rows: Range<usize>,
+        start: usize,
+        width: usize,
+    ) -> Self {
+        let base = previous
+            .last()
+            .map_or(start, |p| p.next() + (start - p.pads.end));
+        Self {
+            source,
+            pads: start..start + rows.len(),
+            rows,
+            width,
+            base,
+        }
+    }
+
     fn next(&self) -> usize {
         self.base + self.width.max(self.pads.len() / self.width)
     }
@@ -66,16 +86,15 @@ impl Prompt<'_> {
                 self.ids.push(VISION_START);
             }
             let start = self.ids.len();
-            let base = Span::rope(&self.spans, start)[0] as usize;
             self.ids
                 .resize(start + n, if video { VIDEO } else { IMAGE });
-            self.spans.push(Span {
+            self.spans.push(Span::after(
+                &self.spans,
                 source,
-                rows: pair * n..(pair + 1) * n,
-                pads: start..start + n,
-                width: layout.width,
-                base,
-            });
+                pair * n..(pair + 1) * n,
+                start,
+                layout.width,
+            ));
             if video {
                 self.ids.push(VISION_END);
             }

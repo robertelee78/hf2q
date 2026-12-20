@@ -27,6 +27,68 @@ pub(crate) struct Media {
     pub spans: Vec<Span>,
 }
 
+impl Media {
+    /// A cache plan may outlive the decoder and the projector. Bind all media,
+    /// not just grids or placeholder IDs. Exclude trailing chat text so that a
+    /// matching visual conversation can still reuse its processed prefix.
+    pub(crate) fn identity(
+        &self,
+        projector: [u8; 32],
+    ) -> anyhow::Result<Option<crate::inference::models::qwen4exp::cache::Media>> {
+        if self.sources.is_empty() {
+            return Ok(None);
+        }
+        let mut content = Sha256::new();
+        content.update(
+            b"hf2q.qwen4.inline-image.v1/avfoundation-bgra-rgb8/hf2q.qwen4.video.v1/paired-bf16\0",
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use sysctl::Sysctl;
+            let build = sysctl::Ctl::new("kern.osversion")?.value_string()?;
+            anyhow::ensure!(!build.is_empty(), "missing Apple decoder build");
+            content.update(build.as_bytes());
+        }
+        let mut grids = Sha256::new();
+        let mut frames = Sha256::new();
+        for src in &self.sources {
+            content.update(src.digest);
+            let (s, d) = src.clock.unwrap_or((0, 0));
+            frames.update(s.to_le_bytes());
+            frames.update(d.to_le_bytes());
+            let grid = src.pixels.grid();
+            for v in [grid.temporal, grid.height, grid.width] {
+                grids.update((v as u64).to_le_bytes());
+            }
+            for frame in src.pixels.frames() {
+                frames.update((frame.index as u64).to_le_bytes());
+                frames.update(frame.decoded_sha256.as_bytes());
+                frames.update(frame.resized_sha256.as_bytes());
+            }
+        }
+        // Each temporal segment has a fresh base after its timestamp. Bind
+        // physical placement as well as row order and the exact spatial axes.
+        for span in &self.spans {
+            for n in [
+                span.source,
+                span.rows.start,
+                span.rows.end,
+                span.pads.start,
+                span.pads.end,
+                span.width,
+            ] {
+                grids.update((n as u64).to_le_bytes());
+            }
+        }
+        Ok(Some(crate::inference::models::qwen4exp::cache::Media {
+            content: content.finalize().into(),
+            grids: grids.finalize().into(),
+            frames: frames.finalize().into(),
+            projector,
+        }))
+    }
+}
+
 pub(super) struct Admission<'a> {
     pub staging_bytes: usize,
     pub cancelled: &'a (dyn Fn() -> bool + Sync),

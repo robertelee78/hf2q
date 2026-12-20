@@ -15,7 +15,7 @@ use std::{
 pub(super) const PAGE: usize = 1024;
 pub(super) const CUTS: usize = 3;
 
-// The served target-only graph has a single contiguous valid text stream.
+// The served target-only graph has a single contiguous valid stream.
 // Size from the plan, never lengths chosen by a disk plane. Recompute all
 // real cursors (including lookback) from the restored position ledger.
 fn shape(n: usize) -> Progress {
@@ -154,6 +154,7 @@ pub(super) fn publish(
     marks: [&mut Prompt; 2],
     cuts: [usize; CUTS],
     ids: [Fingerprint; CUTS],
+    spans: &[crate::core::qwen4_encoding::Span],
 ) -> Result<()> {
     let mut cursors = [Progress::default(); CUTS];
     let mut current = Progress::default();
@@ -166,8 +167,8 @@ pub(super) fn publish(
             token.valid
                 && token.segment == 0
                 && token.absolute as usize == i
-                && token.rope == [token.absolute; 3],
-            "incompatible Qwen4 text position"
+                && token.rope == crate::core::qwen4_encoding::Span::rope(spans, i),
+            "incompatible Qwen4 position"
         );
         current.target.push(token, false)?;
         for (dst, n) in cursors.iter_mut().zip(cuts) {

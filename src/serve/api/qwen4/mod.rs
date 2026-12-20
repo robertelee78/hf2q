@@ -55,9 +55,9 @@ use vocabulary::Vocabulary;
 /// `finish(false)` must discard *all* pending rows and join outstanding work,
 /// even after a failed prefill. `finish(true)` publishes only processed IDs,
 /// not a final sampled token that was never fed back into the graph.
-pub(crate) trait Graph {
-    fn prefill(&mut self, ids: &[u32], cancel: &dyn Fn() -> bool) -> Result<(usize, &mut [f32])>;
-    fn decode(&mut self, id: u32, cancel: &dyn Fn() -> bool) -> Result<&mut [f32]>;
+trait Graph {
+    fn prefill(&mut self, req: &Request, cancel: &dyn Fn() -> bool) -> Result<(usize, &mut [f32])>;
+    fn decode(&mut self, id: u32, req: &Request, cancel: &dyn Fn() -> bool) -> Result<&mut [f32]>;
     fn finish(&mut self, commit: bool) -> Result<()>;
 }
 

@@ -59,7 +59,7 @@ fn disk_preserves_every_plane_through_append_and_cross_page_rewind() -> Result<(
     let mut loaded = allocated(&plan, 2060)?;
     let mut a = Prompt::default();
     let mut b = Prompt::default();
-    assert!(journal.restore(&mut loaded, [&mut a, &mut b], &ids(1118))?);
+    assert!(journal.restore(&mut loaded, [&mut a, &mut b], &ids(1118), &[])?);
     assert_eq!(loaded.snapshot(usize::MAX)?.bytes, turn.bytes);
     extend(&mut loaded, 2048, 0x54)?;
     journal.save(&loaded, [&a, &b])?;
@@ -70,7 +70,7 @@ fn disk_preserves_every_plane_through_append_and_cross_page_rewind() -> Result<(
     );
     let exact = loaded.snapshot(usize::MAX)?;
     let mut replay = allocated(&plan, 2060)?;
-    assert!(journal.restore(&mut replay, [&mut a, &mut b], &ids(2049))?);
+    assert!(journal.restore(&mut replay, [&mut a, &mut b], &ids(2049), &[])?);
     assert_eq!(replay.snapshot(usize::MAX)?.bytes, exact.bytes);
     a.rewind_preserving(&mut replay, &mut b)?;
     assert_eq!(replay.snapshot(usize::MAX)?.bytes, repeated.bytes);
@@ -80,7 +80,7 @@ fn disk_preserves_every_plane_through_append_and_cross_page_rewind() -> Result<(
     extend(&mut replay, 1025, 0x65)?;
     journal.save(&replay, [&a, &b])?;
     let mut changed = allocated(&plan, 2060)?;
-    assert!(journal.restore(&mut changed, [&mut a, &mut b], &ids(1026))?);
+    assert!(journal.restore(&mut changed, [&mut a, &mut b], &ids(1026), &[])?);
     assert_eq!(
         changed.snapshot(usize::MAX)?.bytes,
         replay.snapshot(usize::MAX)?.bytes
@@ -108,7 +108,7 @@ fn disk_rejects_untrusted_frame_or_wrong_plan_before_publication() -> Result<()>
     let request = ids(1030);
     assert!(Archive::open(dir.path(), u64::MAX, [3; 32])?
         .journal()
-        .restore(&mut dst, [&mut a, &mut b], &request)
+        .restore(&mut dst, [&mut a, &mut b], &request, &[])
         .is_err());
     let mut journal = Archive::open(dir.path(), u64::MAX, [2; 32])?.journal();
     let mut other = identity();
@@ -116,12 +116,18 @@ fn disk_rejects_untrusted_frame_or_wrong_plan_before_publication() -> Result<()>
     assert!(!journal.restore(
         &mut allocated(&tiny(&other)?, 1030)?,
         [&mut a, &mut b],
-        &request
+        &request,
+        &[]
     )?);
     let mut edited = request.clone();
     edited[42] += 1;
-    assert!(!journal.restore(&mut dst, [&mut a, &mut b], &edited)?);
-    assert!(!journal.restore(&mut allocated(&plan, 1027)?, [&mut a, &mut b], &request)?);
+    assert!(!journal.restore(&mut dst, [&mut a, &mut b], &edited, &[])?);
+    assert!(!journal.restore(
+        &mut allocated(&plan, 1027)?,
+        [&mut a, &mut b],
+        &request,
+        &[]
+    )?);
     let root = files(dir.path(), "root")?.pop().unwrap();
     let page = files(dir.path(), "page")?.pop().unwrap();
     for (path, where_) in [
@@ -136,7 +142,7 @@ fn disk_rejects_untrusted_frame_or_wrong_plan_before_publication() -> Result<()>
         file.seek(where_)?;
         file.write_all(&[byte[0] ^ 1])?;
         assert!(journal
-            .restore(&mut dst, [&mut a, &mut b], &request)
+            .restore(&mut dst, [&mut a, &mut b], &request, &[])
             .is_err());
         assert_eq!(ticket, dst.ticket());
         assert_eq!(dst.progress(), Progress::default());
@@ -146,7 +152,7 @@ fn disk_rejects_untrusted_frame_or_wrong_plan_before_publication() -> Result<()>
         file.seek(where_)?;
         file.write_all(&byte)?;
     }
-    assert!(journal.restore(&mut dst, [&mut a, &mut b], &request)?);
+    assert!(journal.restore(&mut dst, [&mut a, &mut b], &request, &[])?);
     assert_eq!(
         dst.snapshot(usize::MAX)?.bytes,
         live.snapshot(usize::MAX)?.bytes
@@ -199,7 +205,7 @@ fn refused_first_save_leaves_every_existing_root_available_for_append() -> Resul
     for request in requests {
         let mut sibling = store.journal();
         let mut cache = allocated(&plan, 1026)?;
-        assert!(sibling.restore(&mut cache, [&mut a, &mut b], &request)?);
+        assert!(sibling.restore(&mut cache, [&mut a, &mut b], &request, &[])?);
         extend(&mut cache, 1025, 4)?;
         sibling.save(&cache, [&a, &b])?;
     }
@@ -235,12 +241,12 @@ fn four_roots_survive_reordering_and_peak_quota_refusal() -> Result<()> {
     for (i, lane) in lanes.iter_mut().rev().enumerate() {
         let mut c = allocated(&plan, 8)?;
         let request = [token(0).id + i as u32, 12];
-        assert!(lane.restore(&mut c, [&mut a, &mut b], &request)?);
+        assert!(lane.restore(&mut c, [&mut a, &mut b], &request, &[])?);
         assert_eq!(c.snapshot(usize::MAX)?.key, expected[i]);
         append(&mut c, &[token(1)], &[], 77)?;
         assert!(lane.save(&c, [&a, &b]).is_err());
         let mut cold = allocated(&plan, 8)?;
-        assert!(lane.restore(&mut cold, [&mut a, &mut b], &request)?);
+        assert!(lane.restore(&mut cold, [&mut a, &mut b], &request, &[])?);
         assert_eq!(cold.snapshot(usize::MAX)?.key, expected[i]);
     }
     Ok(())

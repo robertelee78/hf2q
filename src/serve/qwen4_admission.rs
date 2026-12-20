@@ -402,6 +402,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 /// Only the admission owner constructs these budgets.
 pub(super) struct Runtime {
     pub archive: Option<cache::Archive>,
+    pub projector: [u8; 32],
     pub source: crate::inference::models::qwen4exp::forward::Source,
     pub context: usize,
     pub slots: usize,
@@ -464,6 +465,8 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
     let slot = terms.per_slot;
     Ok(Runtime {
         archive: None,
+        projector: hex::FromHex::from_hex(&decision.projector_sha256)
+            .context("malformed Qwen4 projector digest")?,
         source: crate::inference::models::qwen4exp::forward::Source::from_verified(set)?,
         context: decision.context_per_slot,
         slots: decision.slots as usize,
