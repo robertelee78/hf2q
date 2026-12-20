@@ -1161,6 +1161,14 @@ unchanged allowances. With the projector resident, total required bytes
 are 425,334,504,837 and 438,756,277,637, respectively. These are capacity results,
 not B6 speed.
 
+For served M5 Ultra verification, mlx-native 0.29.43 can also rank candidate
+blocks during direct selection. Use it only for a complete 1–6 row producer
+with 17–32 chunks of 32,768 keys, ratio one and 2,048 eight-key blocks. Keep
+the existing merge storage, causal IDs and global newest-block pin. The
+[paired Flash-1214 verification](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7886034411)
+improved near 1M but not reliably at 128K. This does not change admission
+or establish an end-to-end speedup.
+
 Repository ownership: hf2q.
 
 Validation: Hardware qualification closure.

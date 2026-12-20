@@ -15,11 +15,11 @@ use mlx_native::ops::deepseek41_candidates::{
 };
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
-    dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_served_index_gather,
-    dispatch_deepseek41_joint_publish, dispatch_deepseek41_served_index_radix,
-    supports_deepseek41_joint_publish, DeepSeek41IndexerParams,
-    DEEPSEEK41_INDEXER_HEADS as HEADS, DEEPSEEK41_INDEXER_HEAD_DIM as DIM,
-    DEEPSEEK41_INDEXER_TOP_K as TOP_K,
+    dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_joint_publish,
+    dispatch_deepseek41_long_publish, dispatch_deepseek41_served_index_gather,
+    dispatch_deepseek41_served_index_radix, supports_deepseek41_joint_publish,
+    supports_deepseek41_long_publish, DeepSeek41IndexerParams, DEEPSEEK41_INDEXER_HEADS as HEADS,
+    DEEPSEEK41_INDEXER_HEAD_DIM as DIM, DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
 use mlx_native::ops::{elementwise::scalar_mul_f32_with_precision, ActivationPrecision};
 
@@ -298,6 +298,40 @@ impl Encode<'_, '_> {
                 continue;
             };
             let banks = tile(banks, 0, [1, rows, banks.shape()[2]])?;
+            if let Some(Candidates::Produce(mask)) = &step.candidates {
+                if self.served.is_some()
+                    && self.rows == rows
+                    && extra.candidate_block_size == 8
+                    && extra.candidate_top_k_blocks == 2048
+                    // Use the 17–32 chunk schedule only. At 128K the GPU
+                    // saving did not transfer to trained verification time.
+                    && width > 524_288
+                    && supports_deepseek41_long_publish(self.device, &params)
+                {
+                    let mask = tile(mask, 0, [1, rows, 2048])?;
+                    self.session
+                        .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids, &mask]);
+                    dispatch_deepseek41_long_publish(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        &q,
+                        keys,
+                        &weights,
+                        &scores,
+                        &banks,
+                        &ids,
+                        &mask,
+                        &params,
+                    )?;
+                    #[cfg(test)]
+                    {
+                        trace::snapshot(self, "candidate_scores", &scores)?;
+                        trace::snapshot(self, "candidate_blocks", &mask)?;
+                    }
+                    return Ok(());
+                }
+            }
             self.session
                 .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
             let score = if self.served.is_some() {

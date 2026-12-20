@@ -105,7 +105,25 @@ fn cycle(
 fn copy_proposals(history: &[u32], seed: u32) -> Option<&[u32]> {
     let history = &history[history.len().saturating_sub(65_536)..];
     let suffix = history.last_chunk::<23>()?;
-    let start = history[..history.len() - 5]
+    let mut end = history.len() - 5;
+    while end >= 23 + 16 {
+        // Check the last two IDs in parallel before comparing whole suffixes.
+        let last = history[..end].last_chunk::<16>()?;
+        let prev = history[..end - 1].last_chunk::<16>()?;
+        let mut hit = false;
+        for i in 0..16 {
+            hit |= (last[i] == seed) & (prev[i] == suffix[22]);
+        }
+        if hit {
+            for i in (end - 16..end).rev() {
+                if history[i] == seed && &history[i - 23..i] == suffix {
+                    return Some(&history[i + 1..i + 6]);
+                }
+            }
+        }
+        end -= 16;
+    }
+    let start = history[..end]
         .windows(24)
         .rposition(|w| w[23] == seed && &w[..23] == suffix)?;
     Some(&history[start + 24..start + 29])
@@ -128,6 +146,22 @@ fn copies_use_the_newest_complete_match_in_the_retained_prefix() {
     assert_eq!(copy_proposals(&[1; 28], 1), None);
     assert_eq!(copy_proposals(&[1; 29], 1), Some(&[1; 5][..]));
     assert_eq!(copy_proposals(&[], 1), None);
+}
+
+#[test]
+fn copy_search_respects_vector_edges_and_history_limit() {
+    let run: Vec<u32> = (1..=29).collect();
+    // The first four candidates are the scalar tail of a 65,536-token search.
+    for start in [0, 3, 4, 19, 20] {
+        let mut history = vec![0; 65_536];
+        history[start..start + 29].copy_from_slice(&run);
+        history[65_513..].copy_from_slice(&run[..23]);
+        // A newer two-ID hit is not sufficient to accept this proposal.
+        history[401..403].copy_from_slice(&[23, 24]);
+        assert_eq!(copy_proposals(&history, 24), Some(&run[24..]));
+        history.extend_from_slice(&run[..23]);
+        assert_eq!(copy_proposals(&history, 24), None);
+    }
 }
 
 // A prediction always runs the full drafter, even when fewer guesses fit
