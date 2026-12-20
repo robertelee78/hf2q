@@ -20,6 +20,7 @@ thread_local! {
     pub(super) static DISABLE_PACKED_PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static PACKED_LEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FAIL_AFTER_TAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SPLIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DISABLE_TAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static EARLY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

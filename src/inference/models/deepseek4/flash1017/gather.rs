@@ -7,12 +7,22 @@ pub(super) enum LayerRows<'a> {
     // Second table retained while the shared reader serves decoding slots.
     Retained(&'a MlxBuffer),
     Deferred(&'a mut TailRows),
+    // Both uploads are already populated before an earlier group submits.
+    Prepared(&'a TailRows),
 }
 
 #[derive(Default)]
 pub(super) struct TailRows([Option<MlxBuffer>; 2]);
 
 impl TailRows {
+    pub(super) fn reserve(&mut self, device: &MlxDevice, rows: usize, width: usize) -> Result<()> {
+        for root in &mut self.0 {
+            ensure!(root.is_none(), "duplicate verification upload");
+            *root = Some(allocate(device, rows, width)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn fill(&mut self, selected: &[half::bf16], width: usize) -> Result<()> {
         for (slot, buffer) in self.0.iter_mut().enumerate() {
             let buffer = buffer
@@ -74,6 +84,13 @@ impl Encode<'_, '_> {
                     "invalid retained Engram rows"
                 );
                 rows
+            }
+            LayerRows::Prepared(tail) => {
+                let root = tail.0[slot]
+                    .as_ref()
+                    .context("unprepared verification upload")?;
+                ensure!(root.shape() == [self.rows, width], "verification upload shape");
+                root
             }
             LayerRows::Deferred(tail) => {
                 ensure!(tail.0[slot].is_none(), "duplicate verification Engram slot");

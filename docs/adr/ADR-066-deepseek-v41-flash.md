@@ -1189,7 +1189,11 @@ physical slots up to six rows without splitting a slot. Reuse the short
 projection and expert kernels, not the wider reduction paths. Positions,
 attention, capture, cancellation and rollback remain per slot. Submit layer
 zero while reading Engram, and fill every group's two uploads before any
-tail submission. Drain and check every group before publishing any slot.
+tail submission. With [three or four groups](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7895883768),
+join the read after encoding the first tail and submit each independent
+command while the CPU encodes the next. One or two groups still join after
+encoding all tails. Drain every submitted command even on a later encode
+failure. Check every group before publishing any slot.
 The [trained width replay](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7892414937)
 measures verification, not the long-context wall clock. The
 [ready-first variant](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7892270746)
