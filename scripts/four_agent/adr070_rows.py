@@ -7,7 +7,7 @@ widths, taps or arms. The caller binds capture provenance and row identities;
 row in rows.csv is the zero-based position in each SHA256-bound tape.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import csv
 from hashlib import file_digest, sha256
 import json
@@ -32,7 +32,27 @@ ABS_EDGES = [25, 29, 30]
 GAP_EDGES = [0.01, 0.1, 1, 10]
 
 
-def _tape(stream, role, expected, rows):
+def _tape(source, role, expected, rows):
+    """Consume a path or a factory yielding temporary (path, row count, SHA256) cases."""
+    if not callable(source):
+        with Path(source).open('rb') as stream:
+            yield from _part(stream, role, expected, rows)
+        return
+    total = sha256()
+    offset = 0
+    with closing(source()) as cases:
+        for path, count, pin in cases:
+            gates.require(type(count) is int and 0 < count <= rows - offset, f'wrong {role} case extent')
+            with Path(path).open('rb') as stream:
+                for row in _part(stream, role, pin, count):
+                    total.update(row)
+                    yield row
+            offset += count
+    gates.require(offset == rows, f'incomplete {role} tape')
+    gates.require(total.hexdigest() == expected, f'wrong {role} SHA256')
+
+
+def _part(stream, role, expected, rows):
     gates.require(re.fullmatch('[0-9a-f]{64}', expected), f'invalid {role} SHA256')
     gates.require(os.fstat(stream.fileno()).st_size == rows * ROW_BYTES, f'wrong {role} extent')
     digest = sha256()
@@ -155,7 +175,7 @@ def _report(inputs, rows, out):
     with TemporaryDirectory(dir=out.parent) as tmp:
         path = Path(tmp) / 'rows.csv'
         with ExitStack() as stack:
-            tapes = [_tape(stack.enter_context(Path(p).open('rb')), role, digest, rows)
+            tapes = [stack.enter_context(closing(_tape(p, role, digest, rows)))
                      for role, (p, digest) in inputs.items()]
             stream = stack.enter_context(path.open('x', newline='', encoding='ascii'))
             for index, batch in enumerate(zip(*tapes, strict=True)):

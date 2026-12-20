@@ -52,6 +52,31 @@ class LogitTapes(unittest.TestCase):
         self.assertAlmostEqual(sample['relative_l2'], 1 / math.sqrt(200))
         self.assertAlmostEqual(sample['relative_peak'], .1)
 
+    def test_replayed_cases_match_flat_tape_and_reject_reordering_or_drift(self):
+        first = self.tape(self.ref, 3, 9)
+        last = self.tape(self.tested, 10, 1)
+        parts = [(self.ref, 1, first), (self.tested, 1, last)]
+        flat = self.root / 'both'
+        raw = self.ref.read_bytes() + self.tested.read_bytes()
+        flat.write_bytes(raw)
+        pin = sha256(raw).hexdigest()
+
+        def score(order, out):
+            def replay():
+                yield from order
+            return rows.compare(flat, replay, reference_sha256=pin, tested_sha256=pin, rows=2, out=out)
+
+        report = score(parts, self.out)
+        self.assertEqual(report['results']['tested']['sample']['max_kl'], 0.)
+        with (self.out / 'rows.csv').open() as stream:
+            self.assertEqual([int(row['reference']) for row in csv.DictReader(stream)], [rows.VOCAB - 1, 0])
+        bad = self.root / 'bad'
+        for order, reason in [(parts[::-1], 'tested SHA256'), (parts[:1], 'incomplete'),
+                              (parts + parts, 'extent'), ([parts[0], (self.tested, 1, first)], 'tested SHA256')]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                score(order, bad)
+            self.assertFalse(bad.exists())
+
     def test_bad_candidate_never_publishes_partial_output(self):
         left = self.tape(self.ref, 1, 2)
         for value, error in [(float('nan'), 'nonfinite'), (31, 'softcap'), (3, 'tested SHA256')]:
