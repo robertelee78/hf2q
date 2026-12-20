@@ -1,7 +1,7 @@
 //! A worker-private G1 slot. No sampling state is cached: every request starts
 //! a new E2 decoder. Even in the same session every reused ID must match.
 use crate::inference::models::qwen4exp::{
-    cache::{Backend, Cache, Identity, Plan, Precision, Prompt, Stream},
+    cache::{Archive, Backend, Cache, Identity, Journal, Plan, Precision, Prompt, Stream},
     mtp,
 };
 use crate::serve::qwen4_admission::ancestor_cut;
@@ -14,6 +14,7 @@ pub(super) struct Slot {
     committed: usize,
     anchor: usize,
     current: Option<Cache>,
+    journal: Option<Journal>,
     // E1 may normalize the assistant response, so the prompt can still
     // match when the generated rows do not.
     prompt: Prompt,
@@ -38,12 +39,18 @@ fn common_prefix(cache: &Cache, prompt: &[u32]) -> Result<usize> {
 }
 
 impl Slot {
-    pub(super) fn new(context: usize, committed: usize, anchor: usize) -> Self {
+    pub(super) fn new(
+        context: usize,
+        committed: usize,
+        anchor: usize,
+        archive: Option<&Archive>,
+    ) -> Self {
         Self {
             context,
             committed,
             anchor,
             current: None,
+            journal: archive.map(Archive::journal),
             prompt: Prompt::default(),
             ancestor: Prompt::default(),
             cut: None,
@@ -84,42 +91,64 @@ impl Slot {
             "invalid Qwen4 prompt length"
         );
         self.cut = ancestor_cut(prompt.len());
-        if let Some(current) = &mut self.current {
-            if current.plan().fingerprint() == plan.fingerprint() {
-                let prefix = common_prefix(current, prompt)?;
-                let end = current.progress().target.physical;
-                if self.cut.is_some() && (1..end.min(prompt.len() - 1)).contains(&prefix) {
-                    // Retain the observed fork during refill. Never count
-                    // recomputed rows as reused, even on a full miss.
-                    self.cut = Some(prefix);
-                }
-                let mark = self.prompt.rows(current);
-                let cuts = [Some(end), mark, self.ancestor.rows(current)];
-                if let Some(rows) = cuts.into_iter().flatten().filter(|&n| n <= prefix).max() {
-                    if rows != end {
-                        if mark == Some(rows) {
-                            self.prompt.rewind_preserving(current, &mut self.ancestor)?;
-                        } else {
-                            self.ancestor.rewind(current)?;
-                        }
-                    }
-                    return Ok(rows);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.plan().fingerprint() == plan.fingerprint())
+        {
+            if let Some(rows) = self.reuse(prompt)? {
+                return Ok(rows);
+            }
+        }
+        // Only empty, unpublished storage can be a disk destination. Any
+        // failed hydration leaves all planes invisible at the zero cursor.
+        if !self.current.as_mut().is_some_and(|c| c.reset_for(&plan)) {
+            self.finish(false)?;
+            self.current = Some(Cache::allocate(
+                plan,
+                self.context,
+                backend,
+                self.committed,
+            )?);
+        }
+        if let Some(journal) = &mut self.journal {
+            let cache = self.current.as_mut().context("Qwen4 slot not active")?;
+            match journal.restore(cache, [&mut self.prompt, &mut self.ancestor], prompt) {
+                Ok(true) => return self.reuse(prompt)?.context("Qwen4 disk prefix mismatch"),
+                Ok(false) => (),
+                Err(error) => {
+                    journal.reset();
+                    tracing::warn!(%error, "Qwen4 archive unavailable; starting cold");
                 }
             }
         }
-        // Reuse only this worker's storage. Neither conversation history nor
-        // either checkpoint may span an identity or LCP miss.
-        if self.current.as_mut().is_some_and(|c| c.reset_for(&plan)) {
-            return Ok(0);
-        }
-        self.finish(false)?;
-        self.current = Some(Cache::allocate(
-            plan,
-            self.context,
-            backend,
-            self.committed,
-        )?);
         Ok(0)
+    }
+
+    fn reuse(&mut self, prompt: &[u32]) -> Result<Option<usize>> {
+        let current = self.current.as_mut().context("Qwen4 slot not active")?;
+        let prefix = common_prefix(current, prompt)?;
+        let end = current.progress().target.physical;
+        if self.cut.is_some() && (1..end.min(prompt.len() - 1)).contains(&prefix) {
+            // Retain the observed fork during refill, even on a full miss.
+            self.cut = Some(prefix);
+        }
+        let mark = self.prompt.rows(current);
+        let cuts = [Some(end), mark, self.ancestor.rows(current)];
+        let Some(rows) = cuts.into_iter().flatten().filter(|&n| n <= prefix).max() else {
+            return Ok(None);
+        };
+        if rows != end {
+            if mark == Some(rows) {
+                self.prompt.rewind_preserving(current, &mut self.ancestor)?;
+            } else {
+                self.ancestor.rewind(current)?;
+            }
+        }
+        if let Some(journal) = &mut self.journal {
+            journal.retain(rows);
+        }
+        Ok(Some(rows))
     }
 
     pub(super) fn cache(&mut self) -> Result<&mut Cache> {
@@ -147,7 +176,16 @@ impl Slot {
     }
 
     pub(super) fn finish(&mut self, commit: bool) -> Result<()> {
-        if !commit {
+        if commit {
+            if let (Some(journal), Some(cache)) = (&mut self.journal, &self.current) {
+                if let Err(error) = journal.save(cache, [&self.prompt, &self.ancestor]) {
+                    tracing::warn!(%error, "Qwen4 archive write skipped");
+                }
+            }
+        } else {
+            if let Some(journal) = &mut self.journal {
+                journal.reset();
+            }
             // A G2 step publishes one window; never reuse an earlier window
             // of a failed request as if the whole turn had succeeded.
             self.current = None;
@@ -184,13 +222,53 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_refill_does_not_replace_durable_prompt_or_its_exact_mark() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let plan = tests::tiny(&tests::identity())?;
+        let bytes = plan.bytes(8, false)?.total()?;
+        let key = [7; 32];
+        let open = || -> Result<Slot> {
+            let archive = Archive::open(dir.path(), 1 << 20, key)?;
+            Ok(Slot::new(8, bytes, plan.prompt_bytes()?, Some(&archive)))
+        };
+        let original = [7, 8, 9];
+        {
+            let mut slot = open()?;
+            slot.select(Backend::Host, plan.clone(), &original)?;
+            for &id in &original {
+                slot.checkpoint(original.len())?;
+                append(&mut slot, id)?;
+            }
+            append(&mut slot, 10)?;
+            slot.finish(true)?;
+        }
+        {
+            let mut slot = open()?;
+            assert_eq!(slot.select(Backend::Host, plan.clone(), &original)?, 2);
+            append(&mut slot, 33)?;
+            slot.finish(false)?;
+        }
+        let mut slot = open()?;
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &[7, 8, 9, 10, 11])?,
+            4
+        );
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &[7, 8, 33, 11])?,
+            2
+        );
+        assert_eq!(slot.select(Backend::Host, plan, &[7, 3, 9, 10])?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn long_edits_survive_exact_replays_and_ragged_grants() -> Result<()> {
         let plan = tests::tiny(&tests::identity())?;
         let bytes = plan.bytes(1537, false)?.total()?;
         let zero = vec![0; bytes];
         let mut tokens = Vec::new();
         for (len, grant) in [(258, 1), (385, 37), (1536, 128), (1537, 256)] {
-            let mut slot = Slot::new(1537, bytes, plan.prompt_bytes()?);
+            let mut slot = Slot::new(1537, bytes, plan.prompt_bytes()?, None);
             let mut ids = vec![7; len];
             let cut = len - 128;
             for (at, id, expected) in [
@@ -244,7 +322,7 @@ mod tests {
         identity.extensions.clear();
         let plan = tests::tiny(&identity)?;
         let bytes = plan.bytes(8, false)?.total()?;
-        let mut slot = Slot::new(8, bytes, bytes);
+        let mut slot = Slot::new(8, bytes, bytes, None);
         slot.select(Backend::Host, plan.clone(), &[1, 2, 3])?;
         append(&mut slot, 1)?;
         append(&mut slot, 2)?;
@@ -278,7 +356,7 @@ mod tests {
         identity.extensions.clear();
         let plan = tests::tiny(&identity)?;
         let bytes = plan.bytes(8, false)?.total()?;
-        let mut slot = Slot::new(8, bytes, bytes);
+        let mut slot = Slot::new(8, bytes, bytes, None);
         assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 2])?, 0);
         append(&mut slot, 1)?;
         slot.checkpoint(2)?;

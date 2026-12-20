@@ -102,42 +102,47 @@ def validate(label, text, usage, expected, length, limit, lcp, slack):
     require(0 < tokens <= limit and usage['total_tokens'] == length + tokens, usage)
     require(usage['completion_tokens_details']['reasoning_tokens'] == 0, 'unexpected reasoning')
     require(type(cached) is int and 0 <= cached <= min(lcp, length - 1), (label, lcp, usage))
-    emit('observed', label=label, expected=expected, text=text, answer_ok=answer_ok,
-         cached=cached, lcp=lcp, slack=lcp - cached)
     return answer_ok, lcp - cached <= slack
 
 
-def send(args, label, session, body, stream, expected, length, lcp, slack):
-    request = dict(body, model=args.model, user=session, stream=stream)
+def request_bytes(model, session, body, stream):
+    request = dict(body, model=model, user=session, stream=stream)
     if stream:
         request['stream_options'] = {'include_usage': True}
-    data = json.dumps(request, separators=(',', ':'), allow_nan=False).encode()
-    emit('request', label=label, wire=wire(data), sha256=sha(data), lcp=lcp)
+    return json.dumps(request, separators=(',', ':'), allow_nan=False).encode()
+
+
+def send(args, label, session, body, stream, expected, length, lcp, slack, record, gate):
+    data = request_bytes(args.model, session, body, stream)
+    record('request', label=label, wire=wire(data), sha256=sha(data), lcp=lcp)
     conn = http.client.HTTPConnection('127.0.0.1', args.port, timeout=7200)
     try:
+        if gate:
+            gate.wait(timeout=7200)
         start = clock_ns()
         conn.request('POST', '/v1/chat/completions', data, {'Content-Type': 'application/json'})
         response = conn.getresponse()
-        emit('headers', label=label, status=response.status, headers=response.getheaders(), start_ns=start)
+        record('headers', label=label, status=response.status, headers=response.getheaders(), start_ns=start)
         if response.status != 200:
-            emit('wire', label=label, data=wire(response.read()), ns=clock_ns())
+            record('wire', label=label, data=wire(response.read()), ns=clock_ns())
             raise ValueError((label, response.status))
-        key, text, usage, times, end = receive(response, stream, label, args.model)
+        key, text, usage, times, end = receive(response, stream, label, args.model, record)
         cached = usage['prompt_tokens_details']['cached_tokens']
         if not stream:
             require(response.getheader('x-hf2q-cached-tokens') == str(cached), 'unary header disagrees')
     finally:
         conn.close()
     answer_ok, reused = validate(label, text, usage, expected, length, body['max_tokens'], lcp, slack)
+    record('observed', label=label, expected=expected, text=text, answer_ok=answer_ok,
+           cached=cached, lcp=lcp, slack=lcp - cached)
     stage = 'answer_miss' if not answer_ok else 'validated' if reused else 'reuse_miss'
-    emit(stage, label=label, id=key, text=text, usage=usage, answer_ok=answer_ok, reuse_ok=reused,
-         cached=cached, new=length - cached, slack=lcp - cached, start_ns=start, event_ns=times, end_ns=end,
-         semantic_timing_v3=semantic_timing_v3(start, times, end, stream, True) if answer_ok else None)
+    record(stage, label=label, id=key, text=text, usage=usage, answer_ok=answer_ok, reuse_ok=reused,
+           cached=cached, new=length - cached, slack=lcp - cached, start_ns=start, event_ns=times, end_ns=end,
+           semantic_timing_v3=semantic_timing_v3(start, times, end, stream, True) if answer_ok else None)
     return answer_ok, reused
 
 
-def run(args):
-    primary = load(args.root, args.sha256, args.depth)
+def run(args, primary, record=emit, gate=None):
     plan, case, _, _, slack = primary
     n, fork = case['prompt_tokens'], case['lcp']
     require(bool(args.alternate) == (args.phase == 'key'), 'only key requires --alternate DIR SHA256')
@@ -145,15 +150,15 @@ def run(args):
         root, digest = args.alternate
         alternate = load(Path(root), digest, args.depth)
         fork = key_edit(primary, alternate)
-    emit('plan', sha256=args.sha256, phase=args.phase, context=plan['context'], depth=args.depth,
-         lane=plan['lane'], block=plan['block'], key=case['key'], qualified=False,
-         alternate_sha256=args.alternate and args.alternate[1], fork=fork, max_slack=slack)
+    record('plan', sha256=args.sha256, phase=args.phase, context=plan['context'], depth=args.depth,
+           lane=plan['lane'], block=plan['block'], key=case['key'], qualified=False,
+           alternate_sha256=args.alternate and args.alternate[1], fork=fork, max_slack=slack)
     wrong, misses = [], []
     # Never call a unary completion a TTFT measurement. Alternate transports
     # across each branch and independently check a second user with equal IDs.
     def ask(label, role, stream, lcp, session=args.session, source=primary):
         _, target, turns, _, _ = source
-        answer_ok, reused = send(args, label, session, turns[role], stream, target['key'], n, lcp, slack)
+        answer_ok, reused = send(args, label, session, turns[role], stream, target['key'], n, lcp, slack, record, gate)
         if not answer_ok:
             wrong.append(label)
         if not reused:
@@ -180,9 +185,10 @@ def run(args):
             ask('repeat', 'query', False, n)
             ask('isolation', 'query', True, 0, args.session + ':other')
     if wrong or misses:
-        emit('failed', phase=args.phase, answers=wrong, reuse=misses, qualified=False)
-        raise ValueError(('wrong answer', wrong, 'prefix reuse below frozen floor', misses))
-    emit('complete', phase=args.phase, qualified=False)
+        record('failed', phase=args.phase, answers=wrong, reuse=misses, qualified=False)
+        return False
+    record('complete', phase=args.phase, qualified=False)
+    return True
 
 
 if __name__ == '__main__':
@@ -195,4 +201,6 @@ if __name__ == '__main__':
     p.add_argument('--model', required=True)
     p.add_argument('--session', required=True)
     p.add_argument('--port', type=int, required=True)
-    run(p.parse_args())
+    args = p.parse_args()
+    if not run(args, load(args.root, args.sha256, args.depth)):
+        sys.exit(1)

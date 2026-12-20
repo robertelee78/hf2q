@@ -2,6 +2,8 @@ use super::*;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
 
+mod archive;
+
 pub(crate) fn identity() -> Identity {
     Identity {
         conversation: [1; 32],

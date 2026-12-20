@@ -64,7 +64,12 @@ impl<'d> Lane<'d> {
             descriptor: source.descriptor(),
             graph,
             table,
-            slot: Slot::new(runtime.context, runtime.committed, runtime.anchor),
+            slot: Slot::new(
+                runtime.context,
+                runtime.committed,
+                runtime.anchor,
+                runtime.archive.as_ref(),
+            ),
             pending: runtime.pending,
             shutdown,
             namespace: [0; 32],

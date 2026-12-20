@@ -239,13 +239,39 @@ fn validate(path: &Path, config: &EngineConfig) -> Result<ple::Placement> {
     Ok(placement)
 }
 
+fn archive_key(root: &Path) -> Result<[u8; 32]> {
+    let path = std::env::var_os("HF2Q_QWEN4_ARCHIVE_KEY_FILE")
+        .filter(|p| !p.is_empty())
+        .context("Qwen4 --kv-persist requires HF2Q_QWEN4_ARCHIVE_KEY_FILE")?;
+    let key = Path::new(&path);
+    let bytes = crate::core::bounded_file::read_bounded_regular_nofollow(key, 32)
+        .context("cannot read Qwen4 archive key")?
+        .context("missing Qwen4 archive key")?;
+    let key_bytes: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .context("expected a 32-byte Qwen4 archive key")?;
+    ensure!(key_bytes != [0; 32], "empty Qwen4 archive key");
+    // Preflight must not create the cache. Activation checks again against
+    // the opened directory before binding the key to the worker.
+    if root.try_exists()? {
+        ensure!(
+            !key.canonicalize()?.starts_with(root.canonicalize()?),
+            "keep the Qwen4 archive key outside --kv-persist"
+        );
+    }
+    Ok(key_bytes)
+}
+
 fn validate_options(config: &EngineConfig) -> Result<()> {
     ensure!(config.operator_model_path.is_none() && config.config_path.is_none()
             && config.tokenizer_path.is_none() && config.dwq_overlay_path.is_none()
             && config.glp_reference.is_none() && config.glp_alpha.is_none()
-            && config.kv_graft_path.is_none() && config.kv_persist_dir.is_none()
-            && config.kv_persist_budget_bytes == 0,
-        "Qwen4 C2 requires paired BF16 without --config, --tokenizer, DWQ overlays, --glp, --kv-graft or --kv-persist");
+            && config.kv_graft_path.is_none(),
+        "Qwen4 C2 requires paired BF16 without --config, --tokenizer, DWQ overlays, --glp or --kv-graft");
+    if let Some(root) = &config.kv_persist_dir {
+        archive_key(root)?;
+    }
     let request = std::env::var(dflash2_policy::DFLASH2_ENV).ok();
     ensure!(
         dflash2_policy::parse_policy(request.as_deref()).map_err(anyhow::Error::msg)?
@@ -355,6 +381,7 @@ fn resolve(
             .bytes,
         ),
         kv_persist_dir: args.kv_persist_path.clone(),
+        kv_persist_budget_bytes: settings.bytes.unwrap_or_default(),
         ..EngineConfig::default()
     })
 }
@@ -374,6 +401,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 /// Native weights are mapped on the owning thread after a fresh L2 decision.
 /// Only the admission owner constructs these budgets.
 pub(super) struct Runtime {
+    pub archive: Option<cache::Archive>,
     pub source: crate::inference::models::qwen4exp::forward::Source,
     pub context: usize,
     pub slots: usize,
@@ -409,7 +437,21 @@ pub(super) fn activate(
         set.identity() == expected,
         "Qwen4 catalog generation changed; restart and re-admit"
     );
-    runtime(report, reservation, set)
+    let mut runtime = runtime(report, reservation, set)?;
+    if let Some(root) = &config.kv_persist_dir {
+        let directory = crate::core::bounded_file::StableDirectory::create_and_open(root)?;
+        let key = archive_key(directory.canonical_path())?;
+        let budget = match config.kv_persist_budget_bytes {
+            0 => u64::MAX,
+            n => n,
+        };
+        runtime.archive = Some(cache::Archive::open(
+            directory.canonical_path(),
+            budget,
+            key,
+        )?);
+    }
+    Ok(runtime)
 }
 
 fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> Result<Runtime> {
@@ -421,6 +463,7 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
     let terms = decision.bytes;
     let slot = terms.per_slot;
     Ok(Runtime {
+        archive: None,
         source: crate::inference::models::qwen4exp::forward::Source::from_verified(set)?,
         context: decision.context_per_slot,
         slots: decision.slots as usize,
