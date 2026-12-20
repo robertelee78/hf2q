@@ -13,6 +13,7 @@ Neither teacher forcing nor these placement samples measure serving quality or
 speed. Use adr070_rows separately on the bound logits for full-distribution loss.
 """
 import argparse
+from contextlib import closing
 import csv
 from hashlib import sha256
 import json
@@ -132,7 +133,27 @@ def record(plan, capture, profile, target, registry, cases, predictions, logits)
     gates.require(next(logits, None) is None, 'unmatched logits after final case')
 
 
-def bind(args):
+def replay_cases(root, capture_sha256, run):
+    """Return a fresh tape factory; run(index, path) invokes c3_replay_case."""
+    capture = read(root / 'capture.json', capture_sha256)
+
+    def parts():
+        first = 0
+        for i, case in enumerate(capture['cases']):
+            count = case['committed']
+            gates.require(case['first_row'] == first and 0 < count <= capture['rows'] - first,
+                          'noncontiguous replay cases')
+            with TemporaryDirectory(dir=root) as tmp:
+                path = Path(tmp) / 'logits.f32le'
+                run(i, path)
+                yield path, count, case['logits_sha256']
+            first += count
+        gates.require(first == capture['rows'], 'incomplete replay cases')
+
+    return parts
+
+
+def bind(args, *, replay=None):
     gates.load(SEAL)
     plan = read(args.index, args.index_sha256)
     capture = read(args.root / 'capture.json', args.capture_sha256)
@@ -157,9 +178,9 @@ def bind(args):
     gates.require(not out.is_relative_to(gates.ROOT) and not out.exists(), 'need a fresh external destination')
     with TemporaryDirectory(dir=out.parent) as tmp:
         cases, predictions = (Path(tmp) / name for name in ('cases.csv', 'predictions.csv'))
+        source = args.root / 'logits.f32le' if replay is None else replay
         with (cases.open('x', newline='') as a, predictions.open('x', newline='') as b,
-              (args.root / 'logits.f32le').open('rb') as stream):
-            logits = _tape(stream, args.profile, capture['logits_sha256'], plan['rows'])
+              closing(_tape(source, args.profile, capture['logits_sha256'], plan['rows'])) as logits):
             record(plan, capture, args.profile, args.target, control['registry'], csv.writer(a), csv.writer(b), logits)
         out.mkdir()
         for path in (cases, predictions):

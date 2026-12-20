@@ -6,6 +6,7 @@ use crate::core::inkling_encoding::PATCH;
 use crate::inference::models::inkling2_loop::vision::{Batch, Binding};
 use std::collections::BTreeMap;
 
+mod archive;
 mod prefix;
 
 const CONTROL: &str = "inkling2-source-preserved";
@@ -200,16 +201,30 @@ fn capture_case(
 #[test]
 #[ignore = "exclusive Metal; authenticated C3 input manifest, calibration and explicit arm"]
 fn c3_panel_capture() -> Result<()> {
-    capture_panel(false)
+    capture_panel(Storage::Cold)
 }
 
 #[test]
 #[ignore = "exclusive Metal; reuse one authenticated text history per C3 quality cell, not timing"]
 fn c3_shared_text_capture() -> Result<()> {
-    capture_panel(true)
+    capture_panel(Storage::Shared)
 }
 
-fn capture_panel(share_text: bool) -> Result<()> {
+#[test]
+#[ignore = "exclusive Metal; C3 shared text with checked per-case head archives, not timing"]
+fn c3_archive_text_capture() -> Result<()> {
+    capture_panel(Storage::Archive)
+}
+
+enum Storage {
+    Cold,
+    Shared,
+    Archive,
+}
+
+fn capture_panel(storage: Storage) -> Result<()> {
+    let archive = matches!(storage, Storage::Archive);
+    let share_text = !matches!(storage, Storage::Cold);
     let _guard = crate::inference::hf2q_gpu_test_lock();
     let (manifest, mut cases, decoder) = read_panel()?;
     let panel = env::var("HF2Q_INKLING_CELL_PANEL")?;
@@ -274,7 +289,14 @@ fn capture_panel(share_text: bool) -> Result<()> {
         target
     };
     let load_ns = start.elapsed().as_nanos();
-    let mut logits = Tape::create(&out.join("logits.f32le"))?;
+    let mut logits = if archive {
+        Tape {
+            file: tempfile::tempfile_in(&out)?,
+            sha: Sha256::new(),
+        }
+    } else {
+        Tape::create(&out.join("logits.f32le"))?
+    };
     let mut states = Tape::create(&out.join("head-input.f32le"))?;
     let mut shared = share_text
         .then(|| prefix::Shared::seed(&mut target, &cases, &out, &mut logits, &mut states))
@@ -282,7 +304,7 @@ fn capture_panel(share_text: bool) -> Result<()> {
     let mut records = Vec::new();
     let mut rows = 0usize;
     for case in &mut cases {
-        let record = capture_case(
+        let mut record = capture_case(
             &mut target,
             case,
             &decoder,
@@ -291,14 +313,20 @@ fn capture_panel(share_text: bool) -> Result<()> {
             shared.as_mut(),
             rows,
         )?;
-        rows += target.position();
+        let count = target.position();
+        if archive {
+            archive::check(&mut target, &mut logits, &states, rows, count, &mut record)?;
+        }
+        rows += count;
         records.push(record);
         eprintln!(
             "{panel} {name} case={} cumulative_rows={rows}",
             case.ids.row
         );
     }
-    let logits_sha = logits.finish(rows, VOCAB)?;
+    // The archive scratch holds the last case; sha still covers all cases.
+    let stored = if archive { target.position() } else { rows };
+    let logits_sha = logits.finish(stored, VOCAB)?;
     let states_sha = states.finish(rows, WIDTH)?;
     let receipt = json!({"schema":"hf2q.adr070.c3.rows.v1", "panel":panel, "context":capacity,
         "manifest_sha256":manifest,"control_sha256":seal,"gates_sha256":digest(GATES),
@@ -317,7 +345,17 @@ fn capture_panel(share_text: bool) -> Result<()> {
 #[test]
 #[ignore = "exclusive Metal; regenerate a C3 tape from a retained capture and the paired C2 head"]
 fn c3_replay_head() -> Result<()> {
-    use std::io::Read;
+    replay(None)
+}
+
+#[test]
+#[ignore = "exclusive Metal; replay one zero-based case from an authenticated C3 archive"]
+fn c3_replay_case() -> Result<()> {
+    replay(Some(env::var("HF2Q_INKLING_CASE_INDEX")?.parse()?))
+}
+
+fn replay(index: Option<usize>) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
     let _guard = crate::inference::hf2q_gpu_test_lock();
     let dir = path("HF2Q_INKLING_C3_DIR")?;
     let raw = read_bounded_regular_nofollow(&dir.join("capture.json"), 8 << 20)?
@@ -335,7 +373,9 @@ fn c3_replay_head() -> Result<()> {
         "incompatible capture"
     );
     let mut input = File::open(dir.join("head-input.f32le"))?;
-    let rows = usize::try_from(input.metadata()?.len())? / (WIDTH * 4);
+    let size = usize::try_from(input.metadata()?.len())?;
+    ensure!(size % (WIDTH * 4) == 0, "partial state row");
+    let rows = size / (WIDTH * 4);
     ensure!(
         rows > 0 && capture["rows"] == rows && rows.checked_mul(VOCAB * 4).is_some(),
         "wrong tape extent"
@@ -344,6 +384,11 @@ fn c3_replay_head() -> Result<()> {
     let worker = Worker::new(&device);
     let mut target = Target::load(&worker, &path("HF2Q_INKLING_C2")?, 1)?;
     ensure!(capture["c2"] == target.identity(), "wrong head identity");
+    let (first, rows, expected) = match index {
+        Some(i) => archive::window(&capture, i, rows)?,
+        None => (0, rows, &capture),
+    };
+    input.seek(SeekFrom::Start((first * WIDTH * 4) as u64))?;
     let output = path("HF2Q_INKLING_REPLAY")?;
     let mut logits = Tape::create(&output)?;
     let mut hash = Sha256::new();
@@ -356,12 +401,13 @@ fn c3_replay_head() -> Result<()> {
         logits.push(&row)?;
     }
     ensure!(
-        input.read(&mut [0])? == 0 && capture["head_input_sha256"] == hex::encode(hash.finalize()),
+        (index.is_some() || input.read(&mut [0])? == 0)
+            && expected["head_input_sha256"] == hex::encode(hash.finalize()),
         "changed head inputs"
     );
     let sha = logits.finish(rows, VOCAB)?;
     ensure!(
-        capture["logits_sha256"] == sha,
+        expected["logits_sha256"] == sha,
         "head replay changed logits"
     );
     eprintln!("rows={rows} logits_sha256={sha}");
