@@ -171,6 +171,20 @@ class Activation(unittest.TestCase):
                 self.result()
             self.rows[-1][key] = old
 
+    def test_resealed_cold_only_client(self):
+        # Remove the entire continuation, including all its receipts. No
+        # orphan wire or trace can reveal the missing coverage on its own.
+        removed = self.plan['clients'][0].pop()
+        del self.rows[2:]
+        for path in (self.root / removed['wire']).iterdir():
+            path.unlink()
+        with self.assertRaisesRegex(ValueError, 'each client needs a cold and cached turn'):
+            self.result()
+        for rank in range(1, 4):
+            self.client(rank)
+        with self.assertRaisesRegex(ValueError, 'each client needs a cold and cached turn'):
+            self.result()
+
     def test_incomplete_duplicate_and_reordered_evidence(self):
         a, b, c, d = self.rows
         for rows in ([a, b, c], [a, b, c, d, d], [a, b, d], [a, c, b, d], [c, d, a, b],

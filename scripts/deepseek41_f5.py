@@ -222,8 +222,8 @@ def replay(inventory, expected, root):
     require(plan['schema'] == SCHEMA and plan['route'] in ('serial', 'joint')
             and plan['speculation'] in ('off', 'dspark') and isinstance(clients, list)
             and len(clients) in (1, 4) and (len(clients) == 1 or plan['route'] == 'joint')
-            and all(isinstance(c, list) and c for c in clients)
             and all(type(plan[k]) is int and plan[k] > 0 for k in ('pid', 'port', 'context')), 'wrong launch plan')
+    require(all(isinstance(c, list) and len(c) >= 2 for c in clients), 'each client needs a cold and cached turn')
     files = plan['files'].copy()
 
     def read(path, limit=64 << 20):
