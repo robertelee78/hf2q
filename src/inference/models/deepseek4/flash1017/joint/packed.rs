@@ -1,16 +1,31 @@
-//! The short served kernels keep the singleton reduction per row. Only
-//! their row axis is shared: each append has its own absolute position,
-//! causal window, compression state, candidate set and publication checks.
+//! Only the row axis of the short served kernels is shared. Each lane keeps
+//! its own absolute positions, causal window, compressed state and candidates.
 use super::*;
 use attention::{DIM, HEADS};
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT;
 
-fn row(matrix: &MlxBuffer, index: usize) -> Result<MlxBuffer> {
-    let width = matrix.shape()[1];
-    let offset = index * width * matrix.dtype().size_of();
+// Seven rows can change expert and vocabulary reduction order.
+pub(super) const SHORT_ROWS: usize = 6;
+
+pub(super) struct Batch {
+    input: MlxBuffer,
+    attn: MlxBuffer,
+    ffn: MlxBuffer,
+}
+
+pub(super) enum Capture<'a> {
+    Singletons(Option<&'a draft::PackedTaps>),
+    Verify(&'a [Option<draft::Seed>; MAX_SLOTS]),
+}
+
+fn span(matrix: &MlxBuffer, first: usize, rows: usize) -> Result<MlxBuffer> {
+    let mut shape = matrix.shape().to_vec();
+    let width = matrix.element_count() / shape[0];
+    let offset = first * width * matrix.dtype().size_of();
+    shape[0] = rows;
     Ok(matrix
-        .slice_view(offset as u64, width)
-        .with_shape(vec![1, width])?)
+        .slice_view(offset as u64, rows * width)
+        .with_shape(shape)?)
 }
 
 impl<'a> Encode<'a, '_> {
@@ -36,11 +51,39 @@ impl<'a> Encode<'a, '_> {
         };
         // Physical slot order is also the Engram gather order. Undo the
         // permutation only when publishing the logits to the caller.
-        let mut tokens = [0; MAX_SLOTS];
-        for (id, lane) in tokens.iter_mut().zip(lanes.iter()) {
-            *id = lane.tokens[0];
+        let batch = self.pack_lanes(lanes)?;
+        let mut scratch = MlxBufferPool::new();
+        for layer in 0..self.cfg.layer_plans.len() {
+            let _layer = LayerScratch::enter(&mut scratch);
+            self.packed_layer(
+                layer,
+                lanes,
+                phases,
+                &batch,
+                LayerRows::Ready(selected),
+                width,
+                Capture::Singletons(bank),
+            )?;
+            if let Some(read) = pending.take() {
+                selected = read.wait()?;
+                #[cfg(test)]
+                PACKED_LEADS.set(PACKED_LEADS.get() + 1);
+            }
+            if layer + 1 == DECODE_PREFIX_LAYERS {
+                *prefix = self.submit_layer_prefix()?;
+            }
         }
-        let n = lanes.len();
+        self.publish_rows(lanes, &batch, states)
+    }
+
+    pub(super) fn pack_lanes(&mut self, lanes: &[Lane<'_>]) -> Result<Batch> {
+        let mut tokens = [0; SHORT_ROWS];
+        let mut n = 0;
+        for lane in lanes.iter() {
+            let end = n + lane.tokens.len();
+            tokens[n..end].copy_from_slice(lane.tokens);
+            n = end;
+        }
         self.rows = n;
         let input = self.embed(&tokens[..n])?;
         let mix = || {
@@ -54,38 +97,69 @@ impl<'a> Encode<'a, '_> {
         let attn = mix()?;
         let mut ffn = mix()?;
         ForwardArena::reset_mix(&mut ffn, n)?;
-        let mut scratch = MlxBufferPool::new();
-        for layer in 0..self.cfg.layer_plans.len() {
-            let _layer = LayerScratch::enter(&mut scratch);
-            let injected =
-                self.layer_engram(layer, &input, LayerRows::Ready(selected), width, None)?;
-            let state = injected.as_ref().unwrap_or(&input);
-            if let Some(bank) = bank {
-                bank.record(self, layer, state)?;
+
+        Ok(Batch { input, attn, ffn })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn packed_layer(
+        &mut self,
+        layer: usize,
+        lanes: &mut [Lane<'_>],
+        phases: &'a [Option<Rotary>; MAX_SLOTS],
+        batch: &Batch,
+        selected: LayerRows<'_>,
+        width: usize,
+        capture: Capture<'_>,
+    ) -> Result<()> {
+        let Batch { input, attn, ffn } = batch;
+        let n = input.shape()[0];
+        self.rows = n;
+        let injected = self.layer_engram(layer, input, selected, width, None)?;
+        let state = injected.as_ref().unwrap_or(input);
+        match capture {
+            Capture::Singletons(Some(bank)) => bank.record(self, layer, state)?,
+            Capture::Verify(seeds) if layer + draft::STAGES >= self.cfg.layer_plans.len() => {
+                // Keep the original per-slot FC fold, private invalid flag and
+                // consumption range even when a neighbour rejects its suffix.
+                let mut first = 0;
+                for lane in lanes.iter() {
+                    self.select_lane(lane, phases);
+                    let part = span(state, first, self.rows)?;
+                    let seed = seeds[lane.slot].as_ref().context("missing DSpark seed")?;
+                    seed.taps().record(self, layer, &part)?;
+                    first += self.rows;
+                }
+                self.rows = n;
             }
-            let (x, post, comb) = self.hc_pre(layer, "attn", state, &ffn, &attn)?;
-            let y = self
-                .packed_attention(layer, &x, lanes, phases)
-                .with_context(|| format!("V4.1 joint attention at layer {layer}"))?;
-            let state = self.hc_post(state, &y, &post, &comb)?;
-            let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &attn, &ffn)?;
-            let y = self
-                .ffn(layer, &x, None, &mut None, None)
-                .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
-            self.hc_post_into(&state, &y, &post, &comb, &input)?;
-            self.session.barrier();
-            if let Some(read) = pending.take() {
-                selected = read.wait()?;
-                #[cfg(test)]
-                PACKED_LEADS.set(PACKED_LEADS.get() + 1);
-            }
-            if layer + 1 == DECODE_PREFIX_LAYERS {
-                *prefix = self.submit_layer_prefix()?;
-            }
+            _ => {}
         }
-        let logits = self.forward_logits(&input, &ffn)?;
-        for (i, lane) in lanes.iter().enumerate() {
-            states[lane.order] = Some(row(&logits, i)?);
+        let (x, post, comb) = self.hc_pre(layer, "attn", state, ffn, attn)?;
+        let y = self
+            .packed_attention(layer, &x, lanes, phases)
+            .with_context(|| format!("V4.1 joint attention at layer {layer}"))?;
+        let state = self.hc_post(state, &y, &post, &comb)?;
+        let (x, post, comb) = self.hc_pre(layer, "ffn", &state, attn, ffn)?;
+        let y = self
+            .ffn(layer, &x, None, &mut None, None)
+            .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
+        self.hc_post_into(&state, &y, &post, &comb, input)?;
+        self.session.barrier();
+        Ok(())
+    }
+    pub(super) fn publish_rows(
+        &mut self,
+        lanes: &[Lane<'_>],
+        batch: &Batch,
+        states: &mut [Option<MlxBuffer>; MAX_SLOTS],
+    ) -> Result<()> {
+        self.rows = batch.input.shape()[0];
+        let logits = self.forward_logits(&batch.input, &batch.ffn)?;
+        let mut first = 0;
+        for lane in lanes {
+            let rows = lane.tokens.len();
+            states[lane.order] = Some(span(&logits, first, rows)?);
+            first += rows;
         }
         Ok(())
     }
@@ -97,40 +171,31 @@ impl<'a> Encode<'a, '_> {
         lanes: &mut [Lane<'_>],
         phases: &'a [Option<Rotary>; MAX_SLOTS],
     ) -> Result<MlxBuffer> {
+        let n = self.rows;
         let mut input = linear::ProjectionInput::new(x);
         let (qr, q) = self.project_query(layer, &mut input)?;
         let kv = self.project_window(layer, &mut input)?;
-        let heads = alloc(
-            self.device,
-            DType::F32,
-            vec![lanes.len(), HEADS * DIM],
-            "joint heads",
-        )?;
-        for (i, lane) in lanes.iter_mut().enumerate() {
+        let heads = alloc(self.device, DType::F32, vec![n, HEADS * DIM], "joint heads")?;
+        let mut first = 0;
+        for lane in lanes.iter_mut() {
             self.select_lane(lane, phases);
             let phase = self.attention_phases(layer);
-            let query = self.rotate_query(&row(&q, i)?, phase)?;
-            let window = self.rotate_window(layer, &row(&kv, i)?, phase)?;
-            let output = row(&heads, i)?.with_shape(vec![1, 1, HEADS, DIM])?;
-            let buffers = lane.append.storage().layer(layer, lane.start + 1)?;
+            let rows = self.rows;
+            let part = span(x, first, rows)?;
+            let projected = attention::QueryWindow {
+                qr: span(&qr, first, rows)?,
+                q: self.rotate_query(&span(&q, first, rows)?, phase)?,
+                window: self.rotate_window(layer, &span(&kv, first, rows)?, phase)?,
+                pending: None,
+            };
+            let output = span(&heads, first, rows)?.with_shape(vec![1, rows, HEADS, DIM])?;
+            let buffers = lane.append.storage().layer(layer, lane.start + rows)?;
             lane.pass.packed_attention(layer, |pass| {
-                self.attention_heads(
-                    layer,
-                    &row(x, i)?,
-                    pass,
-                    &buffers,
-                    true,
-                    attention::QueryWindow {
-                        qr: row(&qr, i)?,
-                        q: query,
-                        window,
-                        pending: None,
-                    },
-                    &output,
-                )
+                self.attention_heads(layer, &part, pass, &buffers, true, projected, &output)
             })?;
+            first += rows;
         }
-        self.rows = lanes.len();
+        self.rows = n;
         self.project_heads(layer, &heads, &mut None)
     }
 }
