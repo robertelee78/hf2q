@@ -23,6 +23,7 @@ thread_local! {
     pub(super) static EARLY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static HOLD_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static VERIFY_SUBMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static USED_FORECAST_SEED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static JOIN_NS: std::cell::Cell<Option<(bool, u128)>> = const { std::cell::Cell::new(None) };
 }
 use super::super::cache::flash1017::PendingAppend;
@@ -68,6 +69,8 @@ pub(super) struct EncodeScratch {
     next: Next,
     // Only a receipt. The sorted selection and rows stay in the reader.
     pub(super) primed: bool,
+    // A settled read for the next solo verifier only. Never a draft guess.
+    pub(super) seed: Option<u32>,
     // Solo full-width residual, completely overwritten by the next gather.
     pub(super) residual: Option<MlxBuffer>,
     pub(super) pool: MlxBufferPool,
@@ -317,6 +320,7 @@ impl Flash1017 {
         let mut scratch = MlxBufferPool::new();
         let mut residual = None;
         let mut primed = false;
+        let mut seed = None;
         if let Some(saved) = previous {
             let same = match saved.next {
                 Next::Verify { slot, position } => verifier == Some((slot, position)),
@@ -346,6 +350,7 @@ impl Flash1017 {
             };
             if same {
                 primed = saved.primed;
+                seed = saved.seed;
                 residual = saved.residual;
                 scratch = saved.pool;
                 // Exact buckets only. Retire untouched roots before growing
@@ -497,6 +502,16 @@ impl Flash1017 {
                 .prepared_rows(hashes)
                 .context("joint Engram lookahead mismatch")?;
             (rows, None)
+        } else if verifier.is_some() && seed == Some(lanes[0].tokens[0]) {
+            // The slot and cursor matched above. Also authenticate the complete
+            // recomputed selection in order, including any repeated IDs.
+            #[cfg(test)]
+            USED_FORECAST_SEED.set(true);
+            let first = extra.engram.output_len(1)?;
+            (
+                &[][..],
+                Some(self.reader.prefetch_after_seed(hashes, first)?),
+            )
         } else {
             (&[][..], Some(self.reader.prefetch_flash1017(hashes, total)?))
         };
@@ -856,6 +871,7 @@ impl Flash1017 {
             self.encode_scratch = Some(EncodeScratch {
                 next,
                 primed: prime,
+                seed: None,
                 residual,
                 pool: scratch,
             });
