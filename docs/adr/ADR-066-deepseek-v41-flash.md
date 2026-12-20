@@ -1158,6 +1158,15 @@ only when the entire bank round-trips exactly. Keep the original eight-FMA
 reduction and BF16 output boundary. The same widths use narrower dense KV
 windows and fixed-stride HC projections, pairing controls at 2 and 4 rows.
 
+With mlx-native 0.29.45, keep the rounded BF16 output between exact packed
+attention projections at two rows as well as four through six. For M5 Ultra
+DSpark with retained references, submit the first attention stage early
+for each of one to three active proposals. Keep four unsplit: the
+[trained comparison](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7888703347)
+found a regression there. Drain every submitted command before scratch reuse,
+including on failure. The [paired verification](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7888997132)
+measured individual steps, not end-to-end throughput.
+
 The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887552741) and
 [1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887980032) measurements on instrumented
 0.29.44 include a solo cold retrieval before each four-slot run. Maximum
