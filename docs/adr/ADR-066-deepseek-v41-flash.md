@@ -1167,6 +1167,14 @@ found a regression there. Drain every submitted command before scratch reuse,
 including on failure. The [paired verification](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7888997132)
 measured individual steps, not end-to-end throughput.
 
+With mlx-native 0.29.46, M5 Ultra verification splits the compact expert
+output over two threadgroups at two and four rows, as at six. Adjacent
+groups process the same output columns for different tokens. Keep three
+rows unsplit: the [trained comparison](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7890183684)
+and [replication](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7890198990)
+showed inconsistent whole-round gains there. The reduction order, cache
+layout and speculation policy are unchanged.
+
 The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887552741) and
 [1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887980032) measurements on instrumented
 0.29.44 include a solo cold retrieval before each four-slot run. Maximum
