@@ -10,6 +10,8 @@ receipts; observing a cache hit alone cannot prove a disk restart.
 For `key`, pass --alternate DIR SHA256 from the same lane at a different
 block. This changes the answer at the selected depth. Report actual prefix
 reuse separately from semantic correctness; neither substitutes for the other.
+Finish the sequence after a wrong answer or a reuse miss, then exit nonzero
+with both failure lists. Invalid transport or token accounting aborts at once.
 """
 import argparse
 import array
@@ -94,14 +96,15 @@ def key_edit(primary, alternate):
 
 def validate(label, text, usage, expected, length, limit, lcp, slack):
     cached = usage['prompt_tokens_details']['cached_tokens']
-    emit('observed', label=label, expected=expected, text=text, answer_ok=text.strip() == expected,
-         cached=cached, lcp=lcp, slack=lcp - cached)
-    require(text.strip() == expected and usage['prompt_tokens'] == length, (label, text, usage))
+    answer_ok = text.strip() == expected
+    require(usage['prompt_tokens'] == length, (label, text, usage))
     tokens = usage['completion_tokens']
     require(0 < tokens <= limit and usage['total_tokens'] == length + tokens, usage)
     require(usage['completion_tokens_details']['reasoning_tokens'] == 0, 'unexpected reasoning')
     require(type(cached) is int and 0 <= cached <= min(lcp, length - 1), (label, lcp, usage))
-    return lcp - cached <= slack
+    emit('observed', label=label, expected=expected, text=text, answer_ok=answer_ok,
+         cached=cached, lcp=lcp, slack=lcp - cached)
+    return answer_ok, lcp - cached <= slack
 
 
 def send(args, label, session, body, stream, expected, length, lcp, slack):
@@ -125,11 +128,12 @@ def send(args, label, session, body, stream, expected, length, lcp, slack):
             require(response.getheader('x-hf2q-cached-tokens') == str(cached), 'unary header disagrees')
     finally:
         conn.close()
-    reused = validate(label, text, usage, expected, length, body['max_tokens'], lcp, slack)
-    emit('validated' if reused else 'reuse_miss', label=label, id=key, text=text, usage=usage,
+    answer_ok, reused = validate(label, text, usage, expected, length, body['max_tokens'], lcp, slack)
+    stage = 'answer_miss' if not answer_ok else 'validated' if reused else 'reuse_miss'
+    emit(stage, label=label, id=key, text=text, usage=usage, answer_ok=answer_ok, reuse_ok=reused,
          cached=cached, new=length - cached, slack=lcp - cached, start_ns=start, event_ns=times, end_ns=end,
-         semantic_timing_v3=semantic_timing_v3(start, times, end, stream, True))
-    return reused
+         semantic_timing_v3=semantic_timing_v3(start, times, end, stream, True) if answer_ok else None)
+    return answer_ok, reused
 
 
 def run(args):
@@ -144,12 +148,15 @@ def run(args):
     emit('plan', sha256=args.sha256, phase=args.phase, context=plan['context'], depth=args.depth,
          lane=plan['lane'], block=plan['block'], key=case['key'], qualified=False,
          alternate_sha256=args.alternate and args.alternate[1], fork=fork, max_slack=slack)
-    misses = []
+    wrong, misses = [], []
     # Never call a unary completion a TTFT measurement. Alternate transports
     # across each branch and independently check a second user with equal IDs.
     def ask(label, role, stream, lcp, session=args.session, source=primary):
         _, target, turns, _, _ = source
-        if not send(args, label, session, turns[role], stream, target['key'], n, lcp, slack):
+        answer_ok, reused = send(args, label, session, turns[role], stream, target['key'], n, lcp, slack)
+        if not answer_ok:
+            wrong.append(label)
+        if not reused:
             misses.append(label)
 
     if args.phase == 'cold':
@@ -172,7 +179,9 @@ def run(args):
             ask('rebranch', 'query', True, fork)
             ask('repeat', 'query', False, n)
             ask('isolation', 'query', True, 0, args.session + ':other')
-    require(not misses, ('prefix reuse below frozen floor', misses))
+    if wrong or misses:
+        emit('failed', phase=args.phase, answers=wrong, reuse=misses, qualified=False)
+        raise ValueError(('wrong answer', wrong, 'prefix reuse below frozen floor', misses))
     emit('complete', phase=args.phase, qualified=False)
 
 
