@@ -248,6 +248,30 @@ fn compare(split: bool) -> Result<()> {
         joint::DISABLE_TAILS.set(!split || control);
         joint::SPLIT_COUNT.set(0);
         joint::EARLY_JOIN.set(early);
+        if split && !control {
+            // The first two groups are already in flight. Neither may
+            // publish; the worker must explicitly drain both and layer zero.
+            use mlx_native::command_timeline as clock;
+            restore(&mut model)?;
+            joint::FAIL_AFTER_TAILS.set(2);
+            clock::set_enabled(true);
+            let result =
+                model.verify_cohort(&ragged, &draft, |_, _| panic!("published failed tail"));
+            clock::set_enabled(false);
+            joint::FAIL_AFTER_TAILS.set(0);
+            let err = result.err().context("accepted a partial submission")?;
+            assert!(err
+                .to_string()
+                .contains("injected failure after tail submission"));
+            let spans = clock::drain();
+            assert_eq!(spans.len(), 3);
+            assert!(spans.iter().all(|c| c.completed && !c.waited_in_drain));
+            for slot in order {
+                let cache = model.cache_at(slot)?;
+                assert_eq!(cache.position(), BASE);
+                assert!(cache.snapshot().is_err());
+            }
+        }
         if !control {
             restore(&mut model)?;
             model.reader.fail_next_read();
@@ -368,7 +392,13 @@ fn trained_mixed_verification_bands() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     // One complete group, two groups, then a singleton before a packed tail.
     // Cancel and reject rows on either side of a physical group boundary.
-    for (widths, commands) in [([2, 2, 1, 1], 1), ([1, 5, 4, 2], 2), ([6, 1, 2, 3], 2)] {
+    for (widths, commands) in [
+        ([2, 2, 1, 1], 1),
+        ([1, 5, 4, 2], 2),
+        ([6, 1, 2, 3], 2),
+        ([6, 3, 3, 4], 3),
+        ([4, 5, 3, 5], 4),
+    ] {
         let req = order.map(|s| {
             (
                 s,

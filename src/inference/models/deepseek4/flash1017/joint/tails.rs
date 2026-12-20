@@ -13,11 +13,17 @@ struct Tail {
     command: Option<mlx_native::CommandEncoder>,
 }
 
-pub(super) struct Tails(Vec<Tail>);
+pub(super) struct Tails {
+    groups: Vec<Tail>,
+    submitted: usize,
+}
 
 impl Tails {
     pub(super) fn new(count: usize) -> Self {
-        Self(Vec::with_capacity(count))
+        Self {
+            groups: Vec::with_capacity(count),
+            submitted: 0,
+        }
     }
 
     // Preserve physical slot order and the gather's contiguous row ranges.
@@ -39,6 +45,7 @@ impl Tails {
     ) -> Result<()> {
         let mut inputs = [const { None }; MAX_SLOTS];
         let mut ends = [0; MAX_SLOTS];
+        let mut groups = 0;
         let mut first = 0;
         while first < lanes.len() {
             let mut end = first + 1;
@@ -84,9 +91,14 @@ impl Tails {
             };
             inputs[first] = Some(input);
             ends[first] = end;
+            groups += 1;
             first = end;
         }
         *prefix = target.submit_layer_prefix()?;
+        // Only three or more groups repaid the earlier join. Keep the first
+        // tail's encoding under the read; overlap its GPU work with the rest.
+        let overlap = groups >= 3;
+        let mut pending = Some(prefetch);
         for (first, part) in inputs.into_iter().enumerate() {
             let Some(input) = part else { continue };
             let end = ends[first];
@@ -102,18 +114,45 @@ impl Tails {
                 &mut bindings[first],
                 width,
                 last,
+                overlap && first != 0,
             )?;
-        }
-        // No tail may be committed until all group uploads have succeeded.
-        let selected = join_rows(prefetch, true)?;
-        for (first, end) in ends.into_iter().enumerate() {
-            if end == 0 {
-                continue;
+            if (overlap && first == 0) || (!overlap && last) {
+                let read = pending.take().context("verification gather already joined")?;
+                let selected = join_rows(read, true)?;
+                for (start, stop) in ends.iter().copied().enumerate() {
+                    if stop == 0 {
+                        continue;
+                    }
+                    // All uploads must succeed before *any* tail submits.
+                    // Later groups haven't encoded their consumers yet.
+                    if overlap && start > 0 {
+                        let rows = lanes[start..stop].iter().map(|lane| lane.tokens.len()).sum();
+                        bindings[start].reserve(target.device, rows, width)?;
+                    }
+                    let range = lanes[start].selected.start..lanes[stop - 1].selected.end;
+                    bindings[start].fill(&selected[range], width)?;
+                }
             }
-            let range = lanes[first].selected.start..lanes[end - 1].selected.end;
-            bindings[first].fill(&selected[range], width)?;
+            if overlap && !last {
+                self.submit_pending();
+                #[cfg(test)]
+                ensure!(
+                    FAIL_AFTER_TAILS.get() != self.submitted,
+                    "injected failure after tail submission"
+                );
+            }
         }
         Ok(())
+    }
+
+    // Only rotated commands are here. The last group stays in the session.
+    fn submit_pending(&mut self) {
+        for tail in &mut self.groups[self.submitted..] {
+            if let Some(command) = &mut tail.command {
+                command.commit();
+                self.submitted += 1;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -129,7 +168,15 @@ impl Tails {
         binding: &mut gather::TailRows,
         width: usize,
         last: bool,
+        prepared: bool,
     ) -> Result<()> {
+        fn rows(binding: &mut gather::TailRows, prepared: bool) -> LayerRows<'_> {
+            if prepared {
+                LayerRows::Prepared(binding)
+            } else {
+                LayerRows::Deferred(binding)
+            }
+        }
         let invalid = target.device.alloc_buffer(4, DType::U32, vec![1])?;
         let mut scratch = MlxBufferPool::new();
         let mut graph = Encode {
@@ -151,7 +198,7 @@ impl Tails {
                         lane.append.storage(),
                         &mut lane.pass,
                         state,
-                        LayerRows::Deferred(binding),
+                        rows(binding, prepared),
                         width,
                         true,
                         None,
@@ -171,7 +218,7 @@ impl Tails {
                         lanes,
                         phases,
                         &batch,
-                        LayerRows::Deferred(binding),
+                        rows(binding, prepared),
                         width,
                         packed::Capture::Verify(seeds),
                     )?;
@@ -185,7 +232,7 @@ impl Tails {
             }
         }
         // The final command stays in the session for the ordinary terminal
-        // wait. Unlike submit_layer_prefix we cannot commit on rotation.
+        // wait. Rotation alone does not authorize submission.
         let command = if last {
             None
         } else {
@@ -193,7 +240,7 @@ impl Tails {
                 crate::inference::native_observation::encoder(graph.device.command_encoder()?);
             Some(std::mem::replace(graph.session.encoder_mut(), next))
         };
-        self.0.push(Tail {
+        self.groups.push(Tail {
             invalid,
             _scratch: scratch,
             command,
@@ -207,28 +254,25 @@ impl Tails {
         prefix: Option<mlx_native::CommandEncoder>,
         encoded: Result<()>,
     ) -> Result<()> {
-        if let Err(error) = encoded {
-            // The prefix is the only submitted command; abandon all private
-            // tails on encode or gather failure, even the incomplete last one.
+        let mut status = if encoded.is_ok() {
+            self.submit_pending();
+            finish_layers(session, prefix)
+        } else {
+            // Never submit an incomplete group. Its predecessors may already
+            // be in flight, even though the terminal session must be dropped.
             drop(session);
-            drain_prefix(prefix)?;
-            return Err(error);
-        }
-        for tail in &mut self.0 {
-            if let Some(command) = &mut tail.command {
-                command.commit();
-            }
-        }
-        // Same-queue order is not a success check. Keep all group pools and
-        // flags until the last wait, including when an earlier wait failed.
-        let mut status = finish_layers(session, prefix);
-        for tail in &mut self.0 {
+            drain_prefix(prefix)
+        };
+        // Keep every pool and flag alive until *all* waits have run, even
+        // when a prior command failed. Never wait an unsubmitted encoder.
+        for tail in &mut self.groups[..self.submitted] {
             status = status.and(drain_prefix(tail.command.take()));
         }
         status?;
+        encoded?;
         #[cfg(test)]
-        SPLIT_COUNT.set(self.0.len());
-        for tail in self.0 {
+        SPLIT_COUNT.set(self.groups.len());
+        for tail in self.groups {
             ensure!(
                 tail.invalid.as_slice::<u32>()?[0] == 0,
                 "invalid Flash-1214 verification tail"
