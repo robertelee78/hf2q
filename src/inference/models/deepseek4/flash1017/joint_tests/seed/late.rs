@@ -297,3 +297,46 @@ fn compare(split: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires C9a lossless text, DSpark and exclusive M5 Ultra"]
+fn trained_forecast_seed() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded()?;
+    let ids: Vec<u32> = (1000..1500).collect();
+    model.serve_cohort(&[(2, &ids[..128], &[], Some(0))], Some(&draft))?;
+    let anchor = model.cache_at(2)?.snapshot()?;
+    let mut oracle = None;
+    // The other arms settle the right or the wrong token at the same cursor.
+    for ahead in [None, Some(0), Some(1)] {
+        model.release_encode_scratch();
+        model.cache_at(2)?.restore(&anchor)?;
+        let mut pos = 128;
+        let mut receipt = Sha256::new();
+        for (i, width) in [6, 3, 1, 4, 5, 2, 6, 3].into_iter().enumerate() {
+            if let Some(delta) = ahead {
+                draft.predict_cohort(&mut model, [None, None, Some(ids[pos + delta]), None])?;
+            }
+            let keep = if i == 4 { None } else { Some(1.max(width - 1)) };
+            let req = [(2, &ids[pos..pos + width], &[] as &[ImageSpan], None)];
+            let mut draw = None;
+            joint::USED_FORECAST_SEED.set(false);
+            model.verify_cohort(&req, &draft, |slot, logits| {
+                assert_eq!(slot, 2);
+                assert!(draw.replace(logits).is_none());
+                keep
+            })?;
+            // No carry into the first step or the step after cancellation.
+            assert_eq!(
+                joint::USED_FORECAST_SEED.get(),
+                ahead == Some(0) && i != 0 && i != 5
+            );
+            pos += keep.unwrap_or(0);
+            assert_eq!(model.cache_at(2)?.position(), pos);
+            receipt.update(fingerprint(&mut model, &draft, 2, draw.as_ref())?);
+        }
+        let digest = receipt.finalize();
+        assert_eq!(oracle.get_or_insert(digest), &digest);
+    }
+    Ok(())
+}

@@ -22,6 +22,37 @@ pub(super) struct Round<'a> {
 }
 
 impl Flash1017 {
+    // Only a settled solo verifier can hand off this scratch. Previewing
+    // the target token must not advance the live history or the draft ring.
+    pub(in super::super) fn forecast_seed(
+        &mut self,
+        seeds: &[Option<u32>; MAX_SLOTS],
+    ) -> Result<Option<(u32, usize)>> {
+        let Some(scratch) = self.encode_scratch.as_mut() else {
+            return Ok(None);
+        };
+        let Next::Verify { slot, position } = scratch.next else {
+            return Ok(None);
+        };
+        let Some(token) = seeds[slot] else {
+            return Ok(None);
+        };
+        let cache = if slot == 0 {
+            &self.cache
+        } else {
+            &self.extra_slots[slot - 1].cache
+        };
+        if cache.position() != position {
+            return Ok(None);
+        }
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            unreachable!()
+        };
+        let count = extra.engram.output_len(1)?;
+        cache.preview_seed(token, &mut self.hashes[..count])?;
+        Ok(Some((token, count)))
+    }
+
     /// `None` remaining marks decoder input: the pending token followed by
     /// zero to five guesses. Stage output until this call succeeds. Return
     /// None from draw for a cancelled/failed slot, otherwise the number of

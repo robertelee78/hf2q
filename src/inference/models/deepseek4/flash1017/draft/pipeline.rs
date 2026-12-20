@@ -12,6 +12,10 @@ impl Draft {
         model: &mut Flash1017,
         seeds: [Option<u32>; 4],
     ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
+        // A second forecast supersedes any unread seed, including on failure.
+        if let Some(scratch) = &mut model.encode_scratch {
+            scratch.seed = None;
+        }
         let mut predictions = [const { None }; 4];
         let mut remaining = seeds.iter().flatten().count();
         // An encode failure can drop a lane-local buffer before the partial
@@ -40,6 +44,11 @@ impl Draft {
             inputs[slot] = Some((start, token, cache.draft_views()?));
         }
 
+        let preview = if remaining == 1 {
+            model.forecast_seed(&seeds)?
+        } else {
+            None
+        };
         // Even host-written pre-mixes must be distinct through the last
         // completion. One pool cycle spans every command, including errors.
         let _cycle = LayerScratch::enter(model.proposal_pool.as_mut().unwrap());
@@ -96,6 +105,11 @@ impl Draft {
             }
             Ok(())
         })();
+        // The lead is already in flight. Wake the reader now, not on the
+        // critical path to the first submit. Even a read error must drain it.
+        let pending = preview
+            .filter(|_| encoded.is_ok())
+            .map(|(_, count)| model.reader.prefetch_decode(&model.hashes[..count]));
         // Never short circuit a wait: queue ordering does not report the
         // status of earlier commands. No predictions escape a failed step.
         let tail = session.finish();
@@ -106,11 +120,21 @@ impl Draft {
         status?;
         tail?;
         encoded?;
+        if let Some(job) = pending {
+            job?.wait()?;
+        }
         for (slot, output) in outputs.into_iter().enumerate() {
             if let Some((invalid, block)) = output {
                 validate_result(&self.weights, &invalid, Some(&block))?;
                 predictions[slot] = Some((block.ids, block.confidence));
             }
+        }
+        if let Some((token, _)) = preview {
+            model
+                .encode_scratch
+                .as_mut()
+                .expect("solo verify scratch")
+                .seed = Some(token);
         }
         Ok(predictions)
     }
