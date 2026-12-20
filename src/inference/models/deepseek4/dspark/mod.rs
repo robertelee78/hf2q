@@ -116,9 +116,10 @@ pub struct DsparkTensorRef<'a> {
     pub shape: &'a [usize],
 }
 
-// Three stages of Q-B, grouped O-A and O-B, 33 bytes per 32 weights.
+// Three stages of Q-A/B, O-A/B and shared gate/up/down, 33 bytes per 32 weights.
 // Reserve the complete companion even when an individual bank stays dense.
-pub(crate) const PACKED_DRAFT_BYTES: u64 = 3 * (32768 * 1280 + 8192 * 4096 + 5120 * 8192) / 32 * 33;
+pub(crate) const PACKED_DRAFT_BYTES: u64 =
+    3 * (1280 * 5120 + 32768 * 1280 + 8192 * 4096 + 5120 * 8192 + 3 * 2304 * 5120) / 32 * 33;
 
 struct Tensor {
     packed: Option<DeepSeek41DraftWeights>,
@@ -231,8 +232,16 @@ impl DsparkWeights {
     ) -> anyhow::Result<()> {
         let mut bytes = 0;
         for layer in 0..self.config.stages {
-            for op in ["q_b", "output_a", "output_b"] {
-                let name = format!("blk.{layer}.attn_{op}.weight");
+            for op in [
+                "attn_q_a",
+                "attn_q_b",
+                "attn_output_a",
+                "attn_output_b",
+                "ffn_gate_shexp",
+                "ffn_up_shexp",
+                "ffn_down_shexp",
+            ] {
+                let name = format!("blk.{layer}.{op}.weight");
                 let tensor = self
                     .tensors
                     .get_mut(&name)

@@ -68,7 +68,46 @@ pub(crate) struct PendingAppend<'a> {
     progress: Progress,
 }
 
+// A partially written image cannot be sampled or used as a prompt anchor.
+// Dropping this record on cancellation deliberately leaves the cache poisoned.
+pub(crate) struct Suspended {
+    history: EngramHashState,
+    progress: Progress,
+}
+
+impl Suspended {
+    pub(crate) fn resume<'a>(
+        self,
+        cache: &'a mut Cache,
+        tokens: &'a [u32],
+    ) -> Result<PendingAppend<'a>> {
+        ensure!(
+            cache.poisoned
+                && cache.position() + tokens.len() == self.history.next_position() as usize,
+            "wrong text span for parked append"
+        );
+        Ok(PendingAppend {
+            cache,
+            tokens,
+            text_mask: None,
+            history: self.history,
+            progress: self.progress,
+        })
+    }
+}
+
 impl PendingAppend<'_> {
+    pub(crate) fn park(self) -> Result<Suspended> {
+        ensure!(
+            self.text_mask.is_none() && self.cache.poisoned,
+            "expected a started text append"
+        );
+        Ok(Suspended {
+            history: self.history,
+            progress: self.progress,
+        })
+    }
+
     pub(crate) fn storage(&mut self) -> &mut Storage {
         self.cache.poisoned = true;
         &mut self.cache.storage

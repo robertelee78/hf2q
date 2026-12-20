@@ -239,12 +239,14 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
             let left = pending.remaining_after(span.len());
             let part = &ids[span.clone()];
             widths.push(part.len());
-            let out = if group.is_some() {
+            let out = if group.is_some() && left > 0 {
                 cohort.encode_solo(3, part, &ids[span.end..span.end + left], None)?
             } else {
                 cohort.forward_vision(&[(3, part, &[], Some(left))])?
             };
-            if left == 384 || left == 0 {
+            // Match both control arms immediately before the terminal group,
+            // at the recovery cut, and after the final prompt ID.
+            if left == 4096 + 384 || left == 0 {
                 cohort.model.cache_at(3)?.write_image(&mut receipt)?;
             }
             if left == 0 {
@@ -258,7 +260,7 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
             }
         }
         if wide {
-            assert_eq!(widths, [8192, 8192, 4096, 384, 1]);
+            assert_eq!(widths, [8192, 8192, 4480, 1]);
         }
         Ok(receipt.finalize())
     };

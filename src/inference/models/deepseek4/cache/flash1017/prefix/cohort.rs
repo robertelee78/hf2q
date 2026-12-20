@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
+use crate::inference::models::deepseek4::flash1017::{Draft, Flight, ImageSpan};
 
 use anyhow::{ensure, Context, Result};
 
@@ -36,6 +36,28 @@ impl Slot {
     }
 }
 
+// Keep the interrupted append and its immutable input in the same owner.
+// Cancellation drops both. Never accept a replacement slice on resume.
+pub(crate) struct Prompt {
+    tokens: Vec<u32>,
+    flight: Option<Flight>,
+}
+
+impl Prompt {
+    pub(crate) fn new(tokens: Vec<u32>) -> Self {
+        Self {
+            tokens,
+            flight: None,
+        }
+    }
+    pub(crate) fn parked(&self) -> bool {
+        self.flight.is_some()
+    }
+    pub(crate) fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+}
+
 pub(crate) struct Pending {
     pub(crate) cached_tokens: usize,
     pub(crate) source: PrefixSource,
@@ -63,6 +85,11 @@ impl Pending {
     }
 
     pub(crate) fn next(&self, budget: usize, group: Option<usize>) -> Range<usize> {
+        // A terminal group includes Replay. Splitting it for read-ahead
+        // would leave no next group to prefetch and change the final width.
+        if group.is_some_and(|rows| rows <= budget && rows == self.boundary() - self.cursor) {
+            return self.cursor..self.boundary();
+        }
         prompt_range(
             self.cursor,
             self.boundary(),
@@ -73,7 +100,7 @@ impl Pending {
 }
 
 // Served projection widths and the CED recovery boundary are numerical
-// inputs. Only whole, equivalent Encode groups may replace the lane share.
+// inputs. Only equivalent groups may replace the lane share.
 fn prompt_range(
     cursor: usize,
     boundary: usize,
@@ -278,6 +305,47 @@ impl Cohort {
         }
         self.model
             .encode_group(self.max_rows.checked_div(count)?, shortest)
+    }
+
+    pub(crate) fn can_interleave(&self) -> bool {
+        self.model.can_interleave()
+    }
+
+    pub(crate) fn prefill_slice(
+        &mut self,
+        slot: usize,
+        pending: &Pending,
+        prompt: &mut Prompt,
+        span: Range<usize>,
+        draft: &Draft,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        ensure!(
+            pending.slot == slot
+                && pending.revision == self.slots[slot].revision
+                && pending.key.vision.is_none(),
+            "superseded or foreign prefill slice"
+        );
+        ensure!(
+            span.start == pending.cursor
+                && span.end <= pending.boundary()
+                && pending.end == prompt.tokens.len(),
+            "invalid interrupted prompt range"
+        );
+        let remaining = pending.remaining_after(span.len());
+        let logits = self.model.prefill_slice(
+            slot,
+            pending.revision,
+            &prompt.tokens[span],
+            remaining,
+            draft,
+            &mut prompt.flight,
+        )?;
+        // An empty result means no slot is ready for Worker::tick to advance.
+        Ok(if prompt.parked() {
+            Vec::new()
+        } else {
+            vec![logits]
+        })
     }
 
     pub(crate) fn encode_solo(

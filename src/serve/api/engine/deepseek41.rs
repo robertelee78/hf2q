@@ -3,10 +3,12 @@
 use super::*;
 #[path = "deepseek41/step.rs"]
 mod step;
+#[path = "deepseek41/choice.rs"]
+mod choice;
 use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
 use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
-use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending};
+use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
     engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, PROMPT_IO_TIMEOUT},
     registry::ModelRegistration,
@@ -16,10 +18,11 @@ use crate::serve::api::{
 const FAMILY: &str = "DeepSeek-V4.1";
 
 struct Slot {
+    arrival: u64,
     handle: SlotHandle,
     reply: SlotReply,
     params: SamplingParams,
-    prompt: Vec<u32>,
+    prompt: Prompt,
     pending: Pending,
     images: Vec<ImageSpan>,
     decode: Decode,
@@ -35,6 +38,8 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 }
 
 struct Worker {
+    interleave: bool,
+    owed: usize,
     cohort: Cohort,
     draft: Option<Draft>,
     adaptive: bool,
@@ -160,7 +165,8 @@ impl Worker {
             handle,
             reply,
             params,
-            prompt,
+            arrival: self.scheduler.stats().admitted_total as u64,
+            prompt: Prompt::new(prompt),
             pending,
             images,
             decode,
@@ -326,14 +332,14 @@ impl Worker {
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
                 if let Some(trace) = &slot.params.omp_trace {
                     let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
-                    trace.prefill(ledger.len(), slot.prompt.len());
+                    trace.prefill(ledger.len(), slot.prompt.tokens().len());
                 }
                 if !complete {
                     continue;
                 }
                 slot.images.clear();
                 tracing::info!(slot = idx, source = ?slot.pending.source, cached_tokens = slot.pending.cached_tokens,
-                    prompt_tokens = slot.prompt.len(), "DeepSeek-V4.1 prefill complete");
+                    prompt_tokens = slot.prompt.tokens().len(), "DeepSeek-V4.1 prefill complete");
             }
             let sample = if let Some(staged) = staged[idx].take() {
                 staged.and_then(|(consumed, next)| {
@@ -370,7 +376,7 @@ impl Worker {
             }
             let result = sample.and_then(|_| {
                 if let Some(trace) = &slot.params.omp_trace {
-                    trace.complete(&slot.prompt, self.cohort.committed_tokens(idx)?, slot.pending.cached_tokens)?;
+                    trace.complete(slot.prompt.tokens(), self.cohort.committed_tokens(idx)?, slot.pending.cached_tokens)?;
                 }
                 slot.decode
                     .finish(&slot.params, events(&slot.reply), &self.tokenizer)
@@ -458,6 +464,8 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
+        interleave: adaptive && model.draft.is_some() && cohort.can_interleave(),
+        owed: 0,
         vision: model.vision,
         draft: model.draft,
         adaptive,

@@ -15,6 +15,13 @@ fn loaded_with_graft(graft: Option<graft::Bank>) -> Result<(Flash1017, Draft)> {
 }
 
 fn loaded_for(graft: Option<graft::Bank>, context: usize) -> Result<(Flash1017, Draft)> {
+    loaded_with_rows(graft, context, 2048)
+}
+fn loaded_with_rows(
+    graft: Option<graft::Bank>,
+    context: usize,
+    rows: usize,
+) -> Result<(Flash1017, Draft)> {
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
     let companion = bundle
@@ -59,13 +66,14 @@ fn loaded_for(graft: Option<graft::Bank>, context: usize) -> Result<(Flash1017, 
         GpuContext::new()?,
         identity,
         context,
-        2048,
+        rows,
         Modifiers { glp: None, graft },
     )?;
     model.provision_slots(4)?;
     Ok((model, draft))
 }
 
+mod interleave;
 mod pipeline;
 
 fn fingerprint(

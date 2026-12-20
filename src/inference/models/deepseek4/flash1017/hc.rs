@@ -241,7 +241,7 @@ impl Encode<'_, '_> {
             // the collapse rounding boundary without materializing it in F32.
             None if residual.dtype() == DType::BF16
                 && matches!(self.shape, DeepSeek41Shape::Main)
-                && self.rows >= 2048 =>
+                && (self.rows == 512 || self.rows >= 2048) =>
             {
                 let weight = self.weights.f32_state(&norm_name)?;
                 let out = alloc(self.device, DType::F32, vec![self.rows, hidden], &norm_name)?;

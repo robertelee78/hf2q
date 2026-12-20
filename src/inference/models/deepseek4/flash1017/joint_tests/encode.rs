@@ -4,6 +4,10 @@ use sha2::{Digest, Sha256};
 mod lead;
 
 fn served_model(context: usize) -> Result<Flash1017> {
+    served_with_rows(context, 2048)
+}
+
+fn served_with_rows(context: usize, rows: usize) -> Result<Flash1017> {
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
     let text = &bundle.manifest().text;
@@ -26,7 +30,7 @@ fn served_model(context: usize) -> Result<Flash1017> {
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Disabled,
     };
-    let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, context, 2048, Default::default())?;
+    let mut model = Flash1017::load(gguf, GpuContext::new()?, identity, context, rows, Default::default())?;
     model.provision_slots(4)?;
     Ok(model)
 }
@@ -34,9 +38,21 @@ fn served_model(context: usize) -> Result<Flash1017> {
 #[test]
 #[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
 fn trained_joint_expert_sweep() -> Result<()> {
-    use super::super::super::forward_support::POISON_SCRATCH;
     let _gpu = crate::inference::hf2q_gpu_test_lock();
-    let mut model = served_model(4096)?;
+    check_expert_sweep(served_model(4096)?)
+}
+
+#[test]
+#[ignore = "requires C9a lossless text and exclusive M5 Ultra"]
+fn trained_wide_joint_expert_sweep() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let mut model = served_with_rows(8192, 8192)?;
+    model.bind_wide_solo()?;
+    check_expert_sweep(model)
+}
+
+fn check_expert_sweep(mut model: Flash1017) -> Result<()> {
+    use super::super::super::forward_support::POISON_SCRATCH;
     let ids: Vec<u32> = (1000..1000 + 4 * 2048).collect();
     let split = model.served.as_ref().unwrap().split;
     assert!(split > 0);
