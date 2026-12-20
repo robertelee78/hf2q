@@ -14,7 +14,10 @@ pub use plan::{
     Precision, Steering, Stream,
 };
 pub use position::{Cursor, Progress, Token};
-pub(crate) use prompt::Prompt;
+pub(crate) use prompt::{
+    archive::{Archive, Journal},
+    Prompt,
+};
 pub use transaction::{Payload, Prepared, Request, Transaction};
 
 use anyhow::{bail, ensure, Context, Result};

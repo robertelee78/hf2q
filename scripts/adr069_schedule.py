@@ -44,12 +44,21 @@ def events(file, timeout):
     raise TimeoutError('missing worker event')
 
 
-def receive(response, stream, label, model):
+def receive(response, stream, label, model, record=emit):
+    def packets():
+        for data in response if stream else (response.read(),):
+            now = clock_ns()
+            record('wire', label=label, ns=now, data=wire(data))
+            yield data, now
+
+    return parse_reply(packets(), stream, label, model)
+
+
+def parse_reply(packets, stream, label, model):
+    """Decode live or recorded packets with their original client timestamps."""
     times = []
     if not stream:
-        data = response.read()
-        end = clock_ns()
-        emit('wire', label=label, ns=end, data=wire(data))
+        (data, end), = packets
         obj = json.loads(data)
         choice, = obj['choices']
         require(obj['model'] == model and choice['finish_reason'] == 'stop', obj)
@@ -58,9 +67,7 @@ def receive(response, stream, label, model):
         return obj['id'], message['content'], obj['usage'], times, end
     ids, chunks, finishes, usages = set(), [], [], []
     done = None
-    for line in response:
-        now = clock_ns()
-        emit('wire', label=label, ns=now, data=wire(line))
+    for line, now in packets:
         if line.startswith(b':') or not line.strip():
             continue
         require(done is None and line.startswith(b'data:'), (label, line))
@@ -130,51 +137,64 @@ def ask(args, label, lane, session, messages, stream, warm=False, gate=None, dis
     return result
 
 
-def verify(args, answers, cancelled):
-    ids = {a['id']: a for a in answers.values()}
-    require(len(ids) == len(answers) and cancelled not in ids, 'reused response ID')
-    done, active = {}, {}
+def check_steps(entries, turns, cancelled=None):
+    """Join every physical slot advance to its HTTP usage, including cached rows."""
+    done, active, owners = set(), {}, {}
     widths, mixed, decode4 = {}, 0, 0
+    expected = set(turns)
+    if cancelled is not None:
+        expected.add(cancelled)
+    for entry in entries:
+        if entry['event'] == 'finish':
+            key = entry['id']
+            require(key in active and key not in done and entry['commit'] == (key != cancelled), entry)
+            done.add(key)
+            del owners[active[key][0]]
+            if cancelled is not None and done == expected:
+                break  # Live cancellation campaign tails an open worker trace.
+            continue
+        require(entry['event'] == 'step', entry)
+        lanes, width = entry['lanes'], entry['width']
+        n = len(lanes)
+        require(1 <= n <= 4 and n == len({v['slot'] for v in lanes}) == width['head_rows'], entry)
+        require(width['rows'] == sum(v['count'] for v in lanes) and width['router_layers'] == 40, entry)
+        phases = [v['phase'] for v in lanes]
+        require(phases == sorted(phases) and set(phases) <= {'decode', 'prefill'}, entry)
+        widths[n] = widths.get(n, 0) + 1
+        joint = len(set(phases)) == 2
+        mixed += joint
+        decode4 += phases == ['decode'] * 4
+        for v in lanes:
+            key = v['id']
+            require(key in expected and key not in done and 0 <= v['slot'] < 4, v)
+            require(v['count'] > 0 and (v['phase'] != 'decode' or v['count'] == 1), v)
+            if joint:
+                require(v['count'] <= 4, entry)
+            slot, cursor = active.get(key, (v['slot'], v['cached']))
+            require((slot, cursor) == (v['slot'], v['start']), v)
+            require(owners.setdefault(slot, key) == key, ('overlapping owners', v))
+            if key in turns:
+                usage = turns[key]
+                require(v['cached'] == usage['prompt_tokens_details']['cached_tokens'], v)
+                require((cursor < usage['prompt_tokens']) == (v['phase'] == 'prefill'), v)
+                if v['phase'] == 'prefill':
+                    require(cursor + v['count'] <= usage['prompt_tokens'], v)
+            active[key] = (slot, cursor + v['count'])
+    require(done == expected, ('missing commit', expected - done))
+    for key, usage in turns.items():
+        require(active[key][1] == usage['prompt_tokens'] + usage['completion_tokens'], key)
+    return widths, mixed, decode4
+
+
+def verify(args, answers, cancelled):
+    turns = {a['id']: a['usage'] for a in answers.values()}
+    require(len(turns) == len(answers) and cancelled not in turns, 'reused response ID')
     with args.schedule.open() as file:
-        for entry in events(file, args.timeout):
-            if entry['event'] == 'finish':
-                key = entry['id']
-                require(key in active and key not in done and entry['commit'] == (key != cancelled), entry)
-                done[key] = entry
-                if len(done) == len(ids) + 1:
-                    break
-                continue
-            require(entry['event'] == 'step', entry)
-            lanes = entry['lanes']
-            width = entry['width']
-            n = len(lanes)
-            require(1 <= n <= 4 and n == len({v['slot'] for v in lanes}) == width['head_rows'], entry)
-            require(width['rows'] == sum(v['count'] for v in lanes) and width['router_layers'] == 40, entry)
-            phases = [v['phase'] for v in lanes]
-            require(phases == sorted(phases) and set(phases) <= {'decode', 'prefill'}, entry)
-            widths[n] = widths.get(n, 0) + 1
-            mixed += int(len(set(phases)) == 2)
-            decode4 += int(phases == ['decode'] * 4)
-            for v in lanes:
-                key = v['id']
-                require((key in ids or key == cancelled) and key not in done, v)
-                require(v['count'] > 0 and (v['phase'] != 'decode' or v['count'] == 1), v)
-                if len(set(phases)) == 2:
-                    require(v['count'] <= 4, entry)
-                slot, cursor = active.get(key, (v['slot'], v['cached']))
-                require((slot, cursor) == (v['slot'], v['start']), v)
-                if key in ids:
-                    usage = ids[key]['usage']
-                    require(v['cached'] == usage['prompt_tokens_details']['cached_tokens'], v)
-                    require((cursor < usage['prompt_tokens']) == (v['phase'] == 'prefill'), v)
-                active[key] = (slot, cursor + v['count'])
-    require(mixed and decode4 and set(done) == set(ids) | {cancelled}, (mixed, decode4, done))
-    for key, answer in ids.items():
-        usage = answer['usage']
-        require(active[key][1] == usage['prompt_tokens'] + usage['completion_tokens'], answer)
+        widths, mixed, decode4 = check_steps(events(file, args.timeout), turns, cancelled)
+    require(mixed and decode4, (mixed, decode4))
     for lane in range(4):
         emit('semantic', lane=lane, **slot_semantic_summary([v for v in answers.values() if v['lane'] == lane]))
-    emit('complete', widths=widths, mixed=mixed, decode4=decode4, responses=len(ids),
+    emit('complete', widths=widths, mixed=mixed, decode4=decode4, responses=len(turns),
          trace_sha256=hashlib.sha256(args.schedule.read_bytes()).hexdigest(), qualified=False)
 
 

@@ -1,5 +1,7 @@
 //! A live mark borrows its immutable prefix from the same append lineage.
 //! Unlike a portable image it cannot be imported, forked or used after reset.
+pub(super) mod archive;
+
 use super::{Cache, Progress, Ticket};
 use anyhow::{ensure, Context, Result};
 

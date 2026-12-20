@@ -4,6 +4,7 @@ Emit append-only JSONL to stdout, keeping server diagnostics on stderr. A run
 passes only with exit 0 and a final complete record. Never downloads a model.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -170,7 +171,8 @@ def schema_policy(api):
         check(finish == "stop" and answer["content"] == "caller", answer)
 
 
-def run_owned(args, env, options=()):
+@contextmanager
+def owned_server(args, env, options=()):
     # Refuse an occupied listener and verify the exec'd process owns the
     # bound socket before sending requests. Never signal another server.
     check(not env.get("HF2Q_AUTH_TOKEN"), "run this loopback proof without HF2Q_AUTH_TOKEN")
@@ -202,21 +204,7 @@ def run_owned(args, env, options=()):
         [model] = request(args, "/v1/models")["data"]
         check(not model["loaded"] and model["profile"] == "qwen4exp-bf16" and model["id"] == args.model, model)
         check(child.poll() is None, "owned server exited")
-        api = protocol.Endpoint(args)
-        if args.mode == "http":
-            activation(api, model)
-        elif args.mode == "prose":
-            prose_policy(api)
-        elif args.mode in ("schema", "locked"):
-            schema_policy(api)
-        elif args.mode == "schedule":
-            subprocess.run([sys.executable, "-B", ROOT / "scripts/adr069_schedule.py",
-                            "--schedule", args.schedule, "--model", args.model,
-                            "--port", str(args.port), "--timeout", str(args.timeout)], check=True)
-        elif args.mode == "delimiter":
-            protocol.paired_stop(api)
-        else:
-            protocol.coding(api)
+        yield child.pid, model
         check_owner()
         result = request(args, "/shutdown", {}, 202)
         check(result["pid"] == child.pid, "shutdown PID mismatch")
@@ -233,6 +221,25 @@ def run_owned(args, env, options=()):
             sock.settimeout(1)
             check(sock.connect_ex(("127.0.0.1", args.port)) != 0, "listener leaked")
         emit("shutdown", pid=child.pid, exit_code=child.returncode)
+
+
+def run_owned(args, env, options=()):
+    with owned_server(args, env, options) as (_, model):
+        api = protocol.Endpoint(args)
+        if args.mode == "http":
+            activation(api, model)
+        elif args.mode == "prose":
+            prose_policy(api)
+        elif args.mode in ("schema", "locked"):
+            schema_policy(api)
+        elif args.mode == "schedule":
+            subprocess.run([sys.executable, "-B", ROOT / "scripts/adr069_schedule.py",
+                            "--schedule", args.schedule, "--model", args.model,
+                            "--port", str(args.port), "--timeout", str(args.timeout)], check=True)
+        elif args.mode == "delimiter":
+            protocol.paired_stop(api)
+        else:
+            protocol.coding(api)
 
 
 def main():

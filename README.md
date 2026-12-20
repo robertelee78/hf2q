@@ -266,8 +266,18 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model qwen4.hf2q.json \
 
 `admitted` means the proposed reservation fits, including provisional
 workspace estimates. It does not mean the model can serve requests.
-`serve` with the same flags reports the resource decision, releases the
-reservation and exits with an error while execution is unqualified.
+Use `serve --experimental-qwen4-preflight` to stop after the resource
+check. Experimental Qwen4 text serving uses the paired BF16 model with
+speculation off.
+
+To resume across restarts, add `--kv-persist PATH` and set
+`HF2Q_QWEN4_ARCHIVE_KEY_FILE` to a file containing 32 random bytes outside
+that directory. Keep the same key, model, user and session headers on
+restart. Protect the directory: the key authenticates cached data but does
+not encrypt it. `--kv-persist-budget SIZE` limits disk use including the
+pending write. A skipped write leaves the last completed turn available;
+a missing or invalid checkpoint starts cold. Omit `--kv-persist` to keep
+prefixes in memory only.
 
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`

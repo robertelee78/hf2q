@@ -271,7 +271,12 @@ pub(super) fn run<'d>(
         .transpose()?;
     let seats = (0..runtime.slots)
         .map(|_| Seat {
-            slot: Slot::new(runtime.context, runtime.committed, runtime.anchor),
+            slot: Slot::new(
+                runtime.context,
+                runtime.committed,
+                runtime.anchor,
+                runtime.archive.as_ref(),
+            ),
             owner: None,
             last: None,
             turn: None,

@@ -508,8 +508,8 @@ async fn ordinary_http_rejects_bad_controls_and_cancels_queued_stream() -> Resul
 fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
     use crate::inference::models::qwen4exp::ple;
     use crate::serve::{
-        api::engine::EngineMode, multi_model::EngineConfig, operator_settings, qwen4_admission,
-        resident_memory,
+        api::engine::EngineMode, kv_persist::lcp_registry::LcpResumeBudget,
+        multi_model::EngineConfig, operator_settings, qwen4_admission, resident_memory,
     };
     let path = PathBuf::from(std::env::var("HF2Q_QWEN4_L2_OFFICIAL")?);
     let config = EngineConfig {
@@ -517,6 +517,8 @@ fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
         engine_mode: EngineMode::SlotAware { max_slots: 4 },
         requested_context: operator_settings::requested_context(Some(128), None)
             .map_err(anyhow::Error::msg)?,
+        // Match serve_qwen4_opencode.sh rather than reserving the generic 8 GiB registry.
+        lcp_resume_budget: LcpResumeBudget::from_bytes(16 << 20),
         slot_spill_budget_bytes: Some(0),
         kv_cache_budget_bytes: Some(0),
         ..Default::default()

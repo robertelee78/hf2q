@@ -33,7 +33,7 @@ while (( $# )); do
     case $1 in
         --preflight) args+=(--experimental-qwen4-preflight) ;;
         --gcd|--gcd-schema-locked|--quiet) args+=("$1") ;;
-        --gcd-schema|--queue-capacity|--kv-cache-budget|--default-thinking-token-budget|--default-tool-thinking-token-budget|--default-repetition-penalty)
+        --gcd-schema|--queue-capacity|--kv-cache-budget|--kv-persist|--kv-persist-budget|--default-thinking-token-budget|--default-tool-thinking-token-budget|--default-repetition-penalty)
             (( $# >= 2 )) || fail "$1 requires a value"
             args+=("$1" "$2"); shift ;;
         *) fail "unsupported option: $1" ;;
