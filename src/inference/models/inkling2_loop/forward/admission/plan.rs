@@ -426,7 +426,11 @@ impl Plan {
             depth_messages: times(64 * count, p(4 * W)?)?,
             // Individual controls plus a single width-N workspace. Rounding
             // each row separately bounds each contiguous packed allocation.
-            routing: times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
+            routing: sum(&[
+                times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
+                // Cohorts and prompt tiles use at least two rows; only serial lanes stage W2.
+                times(count, p(NV_W2)?)?,
+            ])?,
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
             staging: sum(&[
@@ -531,6 +535,9 @@ impl Plan {
     }
 }
 
+const NV_W2: u64 = 4 * experts::S as u64 * (W / 2);
+
+// Per-row bound for packed and tiled work. Singleton W2 is charged separately.
 fn routing(page: u64) -> Result<u64> {
     let s = experts::S as u64;
     let mut total = sum(&[round(2 * W, page)?, round(4, page)?])?; // input and status
@@ -565,8 +572,9 @@ fn routing(page: u64) -> Result<u64> {
                 root(rows * width / 32)?;
             }
         }
+        let singleton = if physical == 0 { NV_W2 } else { 0 };
         ensure!(
-            payload == experts::Workspace::bytes(physical, 1, &[1])? as u64,
+            sum(&[payload, singleton])? == experts::Workspace::bytes(physical, 1, &[1])? as u64,
             "Inkling routing workspace geometry mismatch"
         );
     }
