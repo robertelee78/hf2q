@@ -111,13 +111,19 @@ impl Graph for Lane<'_> {
         let cached = self
             .slot
             .begin(self.device, self.descriptor, self.namespace, ids)?;
-        let (last, prefix) = ids.split_last().context("empty Qwen4 prompt")?;
-        for chunk in prefix[cached..].chunks(self.table.charge().envelope.tokens) {
-            self.step(chunk, cancel, false)?;
+        let limit = self.table.charge().envelope.tokens;
+        let mut cursor = cached;
+        while cursor < ids.len() {
+            ensure!(!cancel(), "cancelled Qwen4 prefill");
+            let count = Slot::prefill_rows(cursor, ids.len()).min(limit);
+            self.slot.checkpoint(ids.len())?;
+            self.step(
+                &ids[cursor..cursor + count],
+                cancel,
+                cursor + 1 == ids.len(),
+            )?;
+            cursor += count;
         }
-        ensure!(!cancel(), "cancelled Qwen4 prefill");
-        self.slot.checkpoint()?;
-        self.step(std::slice::from_ref(last), cancel, true)?;
         Ok((cached, &mut self.logits))
     }
 

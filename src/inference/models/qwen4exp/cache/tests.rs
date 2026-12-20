@@ -394,6 +394,42 @@ fn admission_and_cohort_preflight_have_no_partial_publication() -> Result<()> {
 }
 
 #[test]
+fn paired_rewind_preserves_only_the_shared_ancestor() -> Result<()> {
+    let mut binding = identity();
+    binding.native_mtp = Some([5; 32]);
+    let plan = tiny(&binding)?;
+    let budget = plan.prompt_bytes()?;
+    let rows: Vec<_> = (0..9).map(token).collect();
+    let mut slot = allocated(&plan, rows.len())?;
+    let mut earlier = Prompt::default();
+    let mut later = Prompt::default();
+    let mut future = Prompt::default();
+    append(&mut slot, &rows[..3], &rows[..2], 0x11)?;
+    earlier.save(&slot, budget)?;
+    let expected = slot.snapshot(usize::MAX)?;
+    append(&mut slot, &rows[3..7], &rows[2..6], 0x22)?;
+    later.save(&slot, budget)?;
+    append(&mut slot, &rows[7..], &rows[6..], 0x33)?;
+    future.save(&slot, budget)?;
+    let mut fork = slot.fork(rows.len(), Backend::Host, usize::MAX)?;
+    let mut foreign = Prompt::default();
+    foreign.save(&fork, budget)?;
+    assert!(later.rewind_preserving(&mut fork, &mut earlier).is_err());
+    later.rewind_preserving(&mut slot, &mut earlier)?;
+    assert_eq!(earlier.rows(&slot), Some(3));
+    assert!(future.rewind(&mut slot).is_err());
+    append(&mut slot, &rows[7..], &rows[6..], 0x44)?;
+    later.rewind_preserving(&mut slot, &mut earlier)?;
+    earlier.rewind_preserving(&mut slot, &mut later)?;
+    assert!(later.rewind(&mut slot).is_err());
+    earlier.rewind_preserving(&mut slot, &mut foreign)?;
+    assert!(foreign.rewind(&mut slot).is_err());
+    foreign.rewind(&mut fork)?;
+    assert_eq!(slot.snapshot(usize::MAX)?.bytes, expected.bytes);
+    Ok(())
+}
+
+#[test]
 fn prompt_rewinds_open_pools_and_fixed_state_but_not_sibling_histories() -> Result<()> {
     let mut binding = identity();
     binding.native_mtp = Some([5; 32]);

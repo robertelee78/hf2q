@@ -91,9 +91,7 @@ impl Seat {
         };
         let prompt = turn.decoder.req.prompt.len();
         if self.cursor < prompt {
-            // Leave the final prompt token for its own cut: the anchor is
-            // exactly one replay before sampling, even after a warm restore.
-            Demand::Prefill((prompt - self.cursor - 1).max(1))
+            Demand::Prefill(Slot::prefill_rows(self.cursor, prompt))
         } else {
             Demand::Decode
         }
@@ -103,9 +101,7 @@ impl Seat {
         let turn = self.turn.as_ref().context("idle Qwen4 window")?;
         let prompt = &turn.decoder.req.prompt;
         let ids = if self.cursor < prompt.len() {
-            if self.cursor + 1 == prompt.len() {
-                self.slot.checkpoint()?;
-            }
+            self.slot.checkpoint(prompt.len())?;
             &prompt[self.cursor..self.cursor + count]
         } else {
             std::slice::from_ref(

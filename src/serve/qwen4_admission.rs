@@ -7,6 +7,7 @@ mod plan;
 mod tests;
 
 pub(super) use launch::{generate, serve};
+pub(super) use plan::ancestor_cut;
 
 use super::api::engine::EngineMode;
 use super::multi_model::{EngineConfig, LoadedPool};
@@ -380,6 +381,7 @@ pub(super) struct Runtime {
     pub weights: usize,
     pub committed: usize,
     pub pending: usize,
+    /// Per live mark; admission reserves their combined size per slot.
     pub anchor: usize,
     pub peak: u64,
     pub reservation: Reservation,
@@ -428,7 +430,7 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
             + terms.weights.prepared_planes) as usize,
         committed: slot.committed as usize,
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,
-        anchor: slot.anchor as usize,
+        anchor: slot.anchor as usize / plan::mark_count(decision.context_per_slot),
         peak: terms.peak,
         reservation,
     })

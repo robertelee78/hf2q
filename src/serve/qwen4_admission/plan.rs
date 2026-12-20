@@ -11,6 +11,16 @@ const WINDOW: usize = 128;
 const SERIAL_WINDOW: usize = 256;
 const CUTS: usize = 8;
 
+// Keep one window of editable suffix on multi-window prompts. Count back
+// from the end, not from a grid boundary: prompts can have ragged tails.
+pub(in crate::serve) fn ancestor_cut(prompt: usize) -> Option<usize> {
+    (prompt > SERIAL_WINDOW + 1).then(|| prompt - WINDOW)
+}
+
+pub(super) fn mark_count(context: usize) -> usize {
+    1 + usize::from(ancestor_cut(context).is_some())
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Weights {
     pub body: u64,
@@ -149,8 +159,9 @@ impl Slot {
     fn new(plan: &cache::Plan, context: usize, window: ple::Envelope, page: usize) -> Result<Self> {
         let mut slot = Self::default();
         let payload = plan.bytes(context, true)?.total()?;
-        // One live prompt mark per slot, sharing the immutable prefix.
-        slot.anchor = plan.prompt_bytes()?.next_multiple_of(page) as u64;
+        // Separate allocations for the last-logit mark and optional ancestor.
+        let mark = plan.prompt_bytes()?.next_multiple_of(page);
+        slot.anchor = (mark * mark_count(context)) as u64;
         for &plane in plan.planes() {
             use cache::Component::*;
             let n = plane.capacity(context, false) * plane.row_bytes;
