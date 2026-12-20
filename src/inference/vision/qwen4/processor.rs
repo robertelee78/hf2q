@@ -116,19 +116,50 @@ fn grid(width: u32, height: u32, padded: usize) -> Result<Grid> {
 }
 
 pub fn prepare_image(bytes: &[u8]) -> Result<Prepared> {
-    ensure!(
-        bytes.len() <= super::super::MAX_ENCODED_IMAGE_BYTES,
-        "oversize Qwen4 image"
-    );
-    let format = image::guess_format(bytes)?;
-    ensure!(
-        matches!(format, ImageFormat::Png | ImageFormat::Jpeg),
-        "Qwen4 requires a PNG or JPEG image"
-    );
-    let (w, h) = super::super::preprocess::validate_decode_dimensions(bytes)?;
-    let grid = grid(w, h, 1)?;
-    let rgb = image::load_from_memory_with_format(bytes, format)?.into_rgb8();
-    prepare((w, h), grid, &[0], std::iter::once(Ok((0, rgb))))
+    ImagePlan::new(bytes)?.prepare(|| Ok(()))
+}
+
+pub(crate) struct ImagePlan<T> {
+    encoded: T,
+    size: (u32, u32),
+    pub grid: Grid,
+    format: ImageFormat,
+}
+
+impl<T: AsRef<[u8]>> ImagePlan<T> {
+    pub(crate) fn new(encoded: T) -> Result<Self> {
+        let bytes = encoded.as_ref();
+        ensure!(
+            bytes.len() <= super::super::MAX_ENCODED_IMAGE_BYTES,
+            "oversize Qwen4 image"
+        );
+        let format = image::guess_format(bytes)?;
+        ensure!(
+            matches!(format, ImageFormat::Png | ImageFormat::Jpeg),
+            "Qwen4 requires a PNG or JPEG image"
+        );
+        let (w, h) = super::super::preprocess::validate_decode_dimensions(bytes)?;
+        let grid = grid(w, h, 1)?;
+        Ok(Self {
+            encoded,
+            size: (w, h),
+            grid,
+            format,
+        })
+    }
+
+    pub(crate) fn prepare(self, check: impl Fn() -> Result<()>) -> Result<Prepared> {
+        check()?;
+        let rgb =
+            image::load_from_memory_with_format(self.encoded.as_ref(), self.format)?.into_rgb8();
+        prepare(
+            self.size,
+            self.grid,
+            &[0],
+            std::iter::once(Ok((0, rgb))),
+            check,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -211,7 +242,15 @@ impl VideoPlan {
         &self,
         frames: impl IntoIterator<Item = Result<(usize, RgbImage)>>,
     ) -> Result<Prepared> {
-        prepare(self.size, self.grid, &self.indices, frames.into_iter())
+        self.prepare_with(frames.into_iter(), || Ok(()))
+    }
+
+    pub(super) fn prepare_with(
+        &self,
+        frames: impl Iterator<Item = Result<(usize, RgbImage)>>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Prepared> {
+        prepare(self.size, self.grid, &self.indices, frames, check)
     }
 }
 
@@ -220,15 +259,22 @@ fn prepare(
     grid: Grid,
     indices: &[usize],
     mut input: impl Iterator<Item = Result<(usize, RgbImage)>>,
+    check: impl Fn() -> Result<()>,
 ) -> Result<Prepared> {
+    check()?;
     let rows = grid.rows()?;
     let resize = Resize::new(
         size,
         (grid.width * PATCH) as u32,
         (grid.height * PATCH) as u32,
     );
+    check()?;
     let mut frames = Vec::with_capacity(2 * grid.temporal);
-    let mut patches = Vec::with_capacity(rows * PATCH_WIDTH);
+    check()?;
+    let mut patches = Vec::new();
+    patches
+        .try_reserve_exact(rows * PATCH_WIDTH)
+        .map_err(|_| super::video::Refusal::Capacity)?;
     for pair in indices.chunks(2) {
         let mut next = |expected: usize| -> Result<RgbImage> {
             let (index, rgb) = input
@@ -239,6 +285,7 @@ fn prepare(
                 "wrong Qwen4 frame identity or geometry at {expected}"
             );
             let decoded_sha256 = format!("{:x}", Sha256::digest(rgb.as_raw()));
+            check()?;
             let resized = resize.apply(rgb);
             frames.push(FrameIdentity {
                 index,
@@ -252,6 +299,7 @@ fn prepare(
         if second.is_none() {
             frames.push(frames[frames.len() - 1].clone());
         }
+        check()?;
         for i in 0..grid.height * grid.width {
             let [y, x] = grid.coords(i);
             for channel in 0..3 {
@@ -270,6 +318,7 @@ fn prepare(
         }
     }
     ensure!(input.next().transpose()?.is_none(), "extra Qwen4 frame");
+    check()?;
     Ok(Prepared {
         grid,
         patches,

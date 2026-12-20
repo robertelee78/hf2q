@@ -8,6 +8,8 @@
 //! generation_config.json. Only decoding to text replaces malformed UTF-8;
 //! the raw token vocabulary (including grammar input) is always lossless.
 mod json;
+mod media;
+pub(crate) use media::{Layout, Span};
 mod parser;
 #[cfg(test)]
 mod tests;
@@ -15,8 +17,8 @@ mod tokenizer;
 mod tools;
 
 pub use parser::{Assistant, ToolCall};
-pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
 pub(crate) use tokenizer::{verified_gguf_tokenizer, CALL, END_CALL, END_THINK, TOKENIZER_FILES};
+pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
 
 use anyhow::{bail, ensure, Context, Result};
 pub use json::Json;
@@ -104,7 +106,7 @@ fn reasoning(value: &Json) -> Result<Cow<'_, str>> {
 
 enum Part<'a> {
     Text(&'a str),
-    Media([u32; 3]),
+    Media([u32; 3], &'a Json),
 }
 
 impl<'a> Part<'a> {
@@ -117,10 +119,10 @@ impl<'a> Part<'a> {
                 Some(t) => t.text().context("content text must be a string")?,
                 None => "",
             }),
-            Some("image" | "image_url") => Self::Media([VISION_START, IMAGE, VISION_END]),
-            Some("video" | "video_url") => Self::Media([VISION_START, VIDEO, VISION_END]),
+            Some("image" | "image_url") => Self::Media([VISION_START, IMAGE, VISION_END], part),
+            Some("video" | "video_url") => Self::Media([VISION_START, VIDEO, VISION_END], part),
             // Wire placeholders only. No audio inference is admitted here.
-            Some("audio" | "audio_url") => Self::Media([248070, 248076, 248071]),
+            Some("audio" | "audio_url") => Self::Media([248070, 248076, 248071], part),
             _ => bail!("unsupported Qwen4 content part"),
         })
     }
@@ -129,6 +131,8 @@ impl<'a> Part<'a> {
 struct Prompt<'a> {
     tok: &'a Qwen4Tokenizer,
     ids: Vec<u32>,
+    layouts: &'a [Layout<'a>],
+    spans: Vec<Span>,
 }
 
 impl Prompt<'_> {
@@ -169,7 +173,8 @@ impl Prompt<'_> {
         for part in parts {
             match part {
                 Part::Text(s) => self.data(s)?,
-                Part::Media(ids) => self.ids.extend(ids),
+                Part::Media(ids, _) if self.layouts.is_empty() => self.ids.extend(ids),
+                Part::Media(_, source) => self.expand(source)?,
             }
         }
         Ok(())
@@ -194,10 +199,20 @@ impl Prompt<'_> {
 
 impl Qwen4Tokenizer {
     pub fn render(&self, chat: &Chat) -> Result<Vec<u32>> {
+        Ok(self.render_media(chat, &[])?.0)
+    }
+
+    pub(crate) fn render_media(
+        &self,
+        chat: &Chat,
+        layouts: &[Layout<'_>],
+    ) -> Result<(Vec<u32>, Vec<Span>)> {
         let effort = chat.effort()?;
         let mut prompt = Prompt {
             tok: self,
             ids: Vec::new(),
+            layouts,
+            spans: Vec::new(),
         };
         prompt.start("system")?;
         prompt.data(match effort {
@@ -264,6 +279,6 @@ impl Qwen4Tokenizer {
                 prompt.ids.push(END_THINK);
             }
         }
-        Ok(prompt.ids)
+        Ok((prompt.ids, prompt.spans))
     }
 }

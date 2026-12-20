@@ -120,7 +120,13 @@ async fn catalog(
 
 async fn runtime(State(service): State<Arc<Service>>) -> Json<Value> {
     let pool = service.pool.lock().await;
-    Json(pool.status())
+    let mut status = pool.status();
+    status["capabilities"] = json!({"qwen4_video":{
+        "enabled":false,
+        "reason":"requires a qualified Qwen4 video decoder, profile and paired projector",
+        "part_schema":serde_json::from_str::<Value>(include_str!("../../../../docs/research/adr069-qwen4-video-v1.json")).expect("bundled video schema"),
+    }});
+    Json(status)
 }
 
 async fn activate(
