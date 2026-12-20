@@ -518,8 +518,8 @@ fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
     for (context, mode, kv, scratch, total) in [
         ("524288", "off", 6_731_956_224u64, 85_005_287_424u64, 414_805_030_405u64),
         ("1048576", "off", 13_442_842_624, 91_716_173_824, 428_226_803_205),
-        ("524288", "dspark", 6_733_529_088, 86_222_389_248, 425_334_504_837),
-        ("1048576", "dspark", 13_444_415_488, 92_933_275_648, 438_756_277_637),
+        ("524288", "dspark", 6_733_529_088, 86_222_389_248, 425_415_605_637),
+        ("1048576", "dspark", 13_444_415_488, 92_933_275_648, 438_837_378_437),
     ] {
         let policy = if mode == "dspark" { "four-slot DSpark policy" } else { "four-slot policy" };
         inspect(context, mode)
