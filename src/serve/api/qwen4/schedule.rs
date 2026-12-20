@@ -48,7 +48,8 @@ impl Seat {
             device,
             runtime.source.descriptor(),
             namespace,
-            &turn.decoder.req.prompt,
+            runtime.projector,
+            &turn.decoder.req,
         ) {
             Ok(cached) => {
                 self.cursor = cached;
@@ -111,7 +112,12 @@ impl Seat {
                     .context("missing Qwen4 decode token")?,
             )
         };
-        worker::tokens(&mut self.tokens, self.cursor, ids);
+        worker::tokens(
+            &mut self.tokens,
+            self.cursor,
+            ids,
+            &turn.decoder.req.media.spans,
+        );
         Ok(())
     }
 }

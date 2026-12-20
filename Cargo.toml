@@ -70,6 +70,7 @@ exclude = [
     # Runtime authorities for ADR-066 split sets and ADR-069/070 native sources.
     "!docs/research/adr066-reference-inventory.json",
     "!docs/research/adr069-hub-lock.json",
+    "!docs/research/adr069-qwen4-video-v1.json",
     "!docs/research/adr070-hub-lock.json",
     "archive/",
     "docs/reference-lock.md",
@@ -359,6 +360,7 @@ futures-util = "0.3"
 resvg = { version = "=0.47.0", default-features = false }
 
 [build-dependencies]
+cc = "1.2.61"
 # Same locked parser/features as the runtime manifest reader; build-time pin identity.
 toml = { version = "=1.1.4", default-features = false, features = ["parse", "display", "serde"] }
 # ADR-051 compiles the exact hf2q.us SVG into deterministic native-protocol

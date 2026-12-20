@@ -1,5 +1,6 @@
 //! A worker-private G1 slot. No sampling state is cached: every request starts
 //! a new E2 decoder. Even in the same session every reused ID must match.
+use crate::core::qwen4_encoding::Span;
 use crate::inference::models::qwen4exp::{
     cache::{Archive, Backend, Cache, Identity, Journal, Plan, Precision, Prompt, Stream},
     mtp,
@@ -23,7 +24,7 @@ pub(super) struct Slot {
     cut: Option<usize>,
 }
 
-fn common_prefix(cache: &Cache, prompt: &[u32]) -> Result<usize> {
+fn common_prefix(cache: &Cache, prompt: &[u32], spans: &[Span]) -> Result<usize> {
     let rows = cache.progress().target.physical;
     let positions = cache.positions(Stream::Target)?;
     ensure!(positions.len() == rows, "corrupt Qwen4 prefix length");
@@ -31,7 +32,8 @@ fn common_prefix(cache: &Cache, prompt: &[u32]) -> Result<usize> {
     // that is a useful fork even if no saved state reaches it yet.
     let limit = rows.min(prompt.len() - 1);
     for (i, (token, &id)) in positions.take(limit).zip(prompt).enumerate() {
-        if token?.id != id {
+        let token = token?;
+        if token.id != id || token.rope != Span::rope(spans, i) {
             return Ok(i);
         }
     }
@@ -62,7 +64,8 @@ impl Slot {
         device: &MlxDevice,
         descriptor: &mtp::Descriptor,
         namespace: [u8; 32],
-        prompt: &[u32],
+        projector: [u8; 32],
+        req: &super::Request,
     ) -> Result<usize> {
         let plan = Plan::new(&Identity {
             conversation: namespace,
@@ -71,7 +74,7 @@ impl Slot {
             profile: Sha256::digest(descriptor.profile.as_bytes()).into(),
             tokenizer: descriptor.token_map,
             encoding: Sha256::digest(b"qwen4exp.e1.original-bpe").into(),
-            media: None,
+            media: req.media.identity(projector)?,
             numerics: Sha256::digest(b"qwen4exp.g2.bf16.f32-recurrent").into(),
             precision: Precision::Bf16,
             sampling: Sha256::digest(b"qwen4exp.e2.fresh-decoder").into(),
@@ -82,10 +85,16 @@ impl Slot {
             extensions: Vec::new(),
             packed: false,
         })?;
-        self.select(Backend::Metal(device), plan, prompt)
+        self.select(Backend::Metal(device), plan, &req.prompt, &req.media.spans)
     }
 
-    fn select(&mut self, backend: Backend<'_>, plan: Plan, prompt: &[u32]) -> Result<usize> {
+    fn select(
+        &mut self,
+        backend: Backend<'_>,
+        plan: Plan,
+        prompt: &[u32],
+        spans: &[Span],
+    ) -> Result<usize> {
         ensure!(
             !prompt.is_empty() && prompt.len() <= self.context,
             "invalid Qwen4 prompt length"
@@ -96,7 +105,7 @@ impl Slot {
             .as_ref()
             .is_some_and(|c| c.plan().fingerprint() == plan.fingerprint())
         {
-            if let Some(rows) = self.reuse(prompt)? {
+            if let Some(rows) = self.reuse(prompt, spans)? {
                 return Ok(rows);
             }
         }
@@ -113,8 +122,12 @@ impl Slot {
         }
         if let Some(journal) = &mut self.journal {
             let cache = self.current.as_mut().context("Qwen4 slot not active")?;
-            match journal.restore(cache, [&mut self.prompt, &mut self.ancestor], prompt) {
-                Ok(true) => return self.reuse(prompt)?.context("Qwen4 disk prefix mismatch"),
+            match journal.restore(cache, [&mut self.prompt, &mut self.ancestor], prompt, spans) {
+                Ok(true) => {
+                    return self
+                        .reuse(prompt, spans)?
+                        .context("Qwen4 disk prefix mismatch")
+                }
                 Ok(false) => (),
                 Err(error) => {
                     journal.reset();
@@ -125,9 +138,9 @@ impl Slot {
         Ok(0)
     }
 
-    fn reuse(&mut self, prompt: &[u32]) -> Result<Option<usize>> {
+    fn reuse(&mut self, prompt: &[u32], spans: &[Span]) -> Result<Option<usize>> {
         let current = self.current.as_mut().context("Qwen4 slot not active")?;
-        let prefix = common_prefix(current, prompt)?;
+        let prefix = common_prefix(current, prompt, spans)?;
         let end = current.progress().target.physical;
         if self.cut.is_some() && (1..end.min(prompt.len() - 1)).contains(&prefix) {
             // Retain the observed fork during refill, even on a full miss.
@@ -222,6 +235,83 @@ mod tests {
     }
 
     #[test]
+    fn media_across_an_archive_page_keeps_axes_and_ple_after_rewind() -> Result<()> {
+        use crate::inference::models::qwen4exp::cache::Media;
+        let dir = tempfile::tempdir()?;
+        let mut identity = tests::identity();
+        let text = tests::tiny(&identity)?;
+        identity.media = Some(Media {
+            content: [1; 32],
+            frames: [2; 32],
+            grids: [3; 32],
+            projector: [4; 32],
+        });
+        let plan = tests::tiny(&identity)?;
+        let mut ids = vec![11; 1061];
+        let spans = [Span::after(&[], 0, 0..64, 995, 8)];
+        ids[995..1059].fill(248056);
+        let bytes = plan.bytes(1062, false)?.total()?;
+        let archive = Archive::open(dir.path(), 1 << 26, [9; 32])?;
+        let open = || Slot::new(1062, bytes, bytes, Some(&archive));
+        let mut slot = open();
+        let mut rows = Vec::new();
+        let zero = vec![0; bytes];
+        let mut feed = |slot: &mut Slot, start: usize, end: usize| -> Result<()> {
+            super::super::worker::tokens(&mut rows, start, &ids[start..end], &spans);
+            slot.checkpoint(ids.len())?;
+            let cache = slot.cache()?;
+            let mut tx = cache.transaction(cache.ticket(), bytes)?;
+            tx.stage(&rows, &[], |r| {
+                Ok(Payload::Host(&zero[..r.rows * r.plane.row_bytes]))
+            })?;
+            tx.prepare(end - start)?.publish();
+            Ok(())
+        };
+        assert_eq!(slot.select(Backend::Host, text, &ids[..995], &[])?, 0);
+        feed(&mut slot, 0, 994)?;
+        // A new visual attachment must not reuse a text-only position plan.
+        assert_eq!(slot.select(Backend::Host, plan.clone(), &ids, &spans)?, 0);
+        for (start, end) in [(0, 1000), (1000, 1024), (1024, 1060), (1060, 1061)] {
+            feed(&mut slot, start, end)?;
+        }
+        slot.finish(true)?;
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &ids, &spans)?,
+            1060
+        );
+        assert_eq!(slot.cache()?.progress().target.lookback, [248056, 11]);
+        slot.finish(false)?;
+        drop(slot);
+        let mut slot = open();
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &ids, &spans)?,
+            1060
+        );
+        let cursor = slot.cache()?.progress().target;
+        assert_eq!(cursor.rope_delta(), -56);
+        assert_eq!(cursor.lookback, [248056, 11]);
+        assert_eq!(
+            slot.cache()?
+                .positions(Stream::Target)?
+                .nth(1024)
+                .unwrap()?
+                .rope,
+            [995, 998, 1000]
+        );
+        // Physical IDs alone agree, but a different geometry cannot hydrate.
+        let other = [Span::after(&[], 0, 0..64, 995, 16)];
+        slot.finish(false)?;
+        assert_eq!(slot.select(Backend::Host, plan, &ids, &other)?, 0);
+        slot.finish(false)?;
+        identity.media.as_mut().unwrap().content[0] ^= 1;
+        assert_eq!(
+            slot.select(Backend::Host, tests::tiny(&identity)?, &ids, &spans)?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_refill_does_not_replace_durable_prompt_or_its_exact_mark() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let plan = tests::tiny(&tests::identity())?;
@@ -234,7 +324,7 @@ mod tests {
         let original = [7, 8, 9];
         {
             let mut slot = open()?;
-            slot.select(Backend::Host, plan.clone(), &original)?;
+            slot.select(Backend::Host, plan.clone(), &original, &[])?;
             for &id in &original {
                 slot.checkpoint(original.len())?;
                 append(&mut slot, id)?;
@@ -244,20 +334,20 @@ mod tests {
         }
         {
             let mut slot = open()?;
-            assert_eq!(slot.select(Backend::Host, plan.clone(), &original)?, 2);
+            assert_eq!(slot.select(Backend::Host, plan.clone(), &original, &[])?, 2);
             append(&mut slot, 33)?;
             slot.finish(false)?;
         }
         let mut slot = open()?;
         assert_eq!(
-            slot.select(Backend::Host, plan.clone(), &[7, 8, 9, 10, 11])?,
+            slot.select(Backend::Host, plan.clone(), &[7, 8, 9, 10, 11], &[])?,
             4
         );
         assert_eq!(
-            slot.select(Backend::Host, plan.clone(), &[7, 8, 33, 11])?,
+            slot.select(Backend::Host, plan.clone(), &[7, 8, 33, 11], &[])?,
             2
         );
-        assert_eq!(slot.select(Backend::Host, plan, &[7, 3, 9, 10])?, 0);
+        assert_eq!(slot.select(Backend::Host, plan, &[7, 3, 9, 10], &[])?, 0);
         Ok(())
     }
 
@@ -288,12 +378,17 @@ mod tests {
                 (cut - 1, 9, cut - 1),
             ] {
                 ids[at] = id;
-                let mut cursor = slot.select(Backend::Host, plan.clone(), &ids)?;
+                let mut cursor = slot.select(Backend::Host, plan.clone(), &ids, &[])?;
                 assert_eq!(cursor, expected);
                 while cursor < len {
                     let count = slot.prefill_rows(cursor, len).min(grant);
                     slot.checkpoint(len)?;
-                    super::super::worker::tokens(&mut tokens, cursor, &ids[cursor..cursor + count]);
+                    super::super::worker::tokens(
+                        &mut tokens,
+                        cursor,
+                        &ids[cursor..cursor + count],
+                        &[],
+                    );
                     let cache = slot.cache()?;
                     let mut tx = cache.transaction(cache.ticket(), bytes)?;
                     tx.stage(&tokens, &[], |r| {
@@ -305,11 +400,11 @@ mod tests {
                 slot.finish(true)?;
             }
             slot.finish(false)?;
-            assert_eq!(slot.select(Backend::Host, plan.clone(), &ids)?, 0);
+            assert_eq!(slot.select(Backend::Host, plan.clone(), &ids, &[])?, 0);
             assert_eq!(slot.ancestor.rows(slot.current.as_ref().unwrap()), None);
             assert_eq!(slot.prefill_rows(0, len), cut);
             slot.finish(false)?;
-            slot.select(Backend::Host, plan.clone(), &ids[..257])?;
+            slot.select(Backend::Host, plan.clone(), &ids[..257], &[])?;
             assert_eq!(slot.prefill_rows(0, 257), 256);
         }
         Ok(())
@@ -323,7 +418,7 @@ mod tests {
         let plan = tests::tiny(&identity)?;
         let bytes = plan.bytes(8, false)?.total()?;
         let mut slot = Slot::new(8, bytes, bytes, None);
-        slot.select(Backend::Host, plan.clone(), &[1, 2, 3])?;
+        slot.select(Backend::Host, plan.clone(), &[1, 2, 3], &[])?;
         append(&mut slot, 1)?;
         append(&mut slot, 2)?;
         slot.checkpoint(3)?;
@@ -331,7 +426,10 @@ mod tests {
         let old = slot.cache()?.ticket();
         identity.conversation[0] ^= 1;
         let fresh = tests::tiny(&identity)?;
-        assert_eq!(slot.select(Backend::Host, fresh.clone(), &[1, 2, 3, 4])?, 0);
+        assert_eq!(
+            slot.select(Backend::Host, fresh.clone(), &[1, 2, 3, 4], &[])?,
+            0
+        );
         assert_eq!(slot.prompt.rows(slot.current.as_ref().unwrap()), None);
         let cache = slot.cache()?;
         assert!(cache.transaction(old, bytes).is_err());
@@ -342,8 +440,8 @@ mod tests {
         append(&mut slot, 7)?;
         slot.checkpoint(2)?;
         append(&mut slot, 8)?;
-        assert_eq!(slot.select(Backend::Host, fresh.clone(), &[7, 9])?, 1);
-        assert_eq!(slot.select(Backend::Host, fresh, &[5, 6])?, 0);
+        assert_eq!(slot.select(Backend::Host, fresh.clone(), &[7, 9], &[])?, 1);
+        assert_eq!(slot.select(Backend::Host, fresh, &[5, 6], &[])?, 0);
         slot.finish(false)?;
         assert!(slot.current.is_none());
         Ok(())
@@ -357,30 +455,42 @@ mod tests {
         let plan = tests::tiny(&identity)?;
         let bytes = plan.bytes(8, false)?.total()?;
         let mut slot = Slot::new(8, bytes, bytes, None);
-        assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 2])?, 0);
+        assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 2], &[])?, 0);
         append(&mut slot, 1)?;
         slot.checkpoint(2)?;
         append(&mut slot, 2)?;
         slot.finish(true)?;
-        assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 2, 3])?, 2);
-        assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 4, 3])?, 1);
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &[1, 2, 3], &[])?,
+            2
+        );
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &[1, 4, 3], &[])?,
+            1
+        );
         slot.checkpoint(2)?;
         append(&mut slot, 4)?;
         append(&mut slot, 3)?;
         slot.finish(true)?;
-        assert_eq!(slot.select(Backend::Host, plan.clone(), &[1, 4, 3])?, 1);
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &[1, 4, 3], &[])?,
+            1
+        );
         assert_eq!(slot.cache()?.progress().target.physical, 1);
         append(&mut slot, 4)?;
         slot.finish(true)?;
-        assert_eq!(slot.select(Backend::Host, plan.clone(), &[9, 4, 3])?, 0);
+        assert_eq!(
+            slot.select(Backend::Host, plan.clone(), &[9, 4, 3], &[])?,
+            0
+        );
         slot.finish(false)?;
-        assert_eq!(slot.select(Backend::Host, plan, &[1, 4, 3])?, 0);
+        assert_eq!(slot.select(Backend::Host, plan, &[1, 4, 3], &[])?, 0);
         append(&mut slot, 1)?;
         slot.checkpoint(2)?;
         slot.finish(true)?;
         identity.conversation[0] ^= 1;
         assert_eq!(
-            slot.select(Backend::Host, tests::tiny(&identity)?, &[1, 2])?,
+            slot.select(Backend::Host, tests::tiny(&identity)?, &[1, 2], &[])?,
             0
         );
         Ok(())

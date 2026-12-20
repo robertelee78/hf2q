@@ -45,15 +45,14 @@ impl Job {
         })
     }
 
-    pub(crate) fn run(self, graph: &mut impl Graph) -> Result<()> {
+    pub(super) fn run(self, graph: &mut impl Graph) -> Result<()> {
         let mut turn = self.begin()?;
         if turn.cancelled() {
             turn.end(None);
             return Ok(());
         }
         let result = (|| {
-            let (cached, mut row) =
-                graph.prefill(&turn.decoder.req.prompt, &|| turn.cancelled())?;
+            let (cached, mut row) = graph.prefill(&turn.decoder.req, &|| turn.cancelled())?;
             ensure!(
                 cached < turn.decoder.req.prompt.len(),
                 "invalid cached Qwen4 prefix"
@@ -68,7 +67,7 @@ impl Job {
                     .generated
                     .last()
                     .context("missing Qwen4 token")?;
-                row = graph.decode(id, &|| turn.cancelled())?;
+                row = graph.decode(id, &turn.decoder.req, &|| turn.cancelled())?;
             }
         })();
         let commit = result.is_ok() && !turn.cancelled();

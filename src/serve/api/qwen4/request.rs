@@ -1,12 +1,14 @@
+mod media;
+#[cfg(test)]
+mod media_tests;
+mod wire;
+
 use super::{tools::Tools, Vocabulary};
 use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};
 use crate::serve::api::{
     gcd_policy,
     grammar::{request as constraints, GrammarRuntime},
-    schema::{
-        ApiError, ChatCompletionRequest, ContentPart, MessageContent, OverflowPolicy,
-        ToolChoiceValue,
-    },
+    schema::{ApiError, ChatCompletionRequest, OverflowPolicy, ToolChoiceValue},
     state::ServerConfig,
 };
 use crate::serve::sampler_pure::SamplingParams;
@@ -115,14 +117,6 @@ fn validate_history(req: &ChatCompletionRequest) -> Result<(), ApiError> {
     }
     let mut pending = HashSet::<&str>::new();
     for m in &req.messages {
-        if let Some(MessageContent::Parts(parts)) = m.content.as_ref() {
-            if parts
-                .iter()
-                .any(|part| !matches!(part, ContentPart::Text { .. }))
-            {
-                return Err(ApiError::no_mmproj_loaded());
-            }
-        }
         if m.role == "tool" {
             if m.tool_call_id
                 .as_deref()
@@ -197,6 +191,7 @@ fn output_limit(
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
+    pub media: media::Media,
     pub stream: bool,
     pub usage: bool,
     pub thinking: bool,
@@ -217,8 +212,20 @@ pub(super) fn prepare(
     config: &ServerConfig,
     vocab: &Vocabulary,
 ) -> Result<Request, ApiError> {
+    prepare_inner(body, model, context, config, vocab, None)
+}
+
+fn prepare_inner(
+    body: &[u8],
+    model: &str,
+    context: usize,
+    config: &ServerConfig,
+    vocab: &Vocabulary,
+    admission: Option<&media::Admission<'_>>,
+) -> Result<Request, ApiError> {
+    let wire = wire::scan(body)?;
     let mut req: ChatCompletionRequest =
-        serde_json::from_slice(body).map_err(|e| invalid("body", e))?;
+        serde_json::from_slice(&wire.body).map_err(|e| invalid("body", e))?;
     if req.model != model {
         return Err(ApiError::model_not_found(&req.model));
     }
@@ -281,7 +288,8 @@ pub(super) fn prepare(
             "expected up to four nonempty stop strings of at most 4096 bytes",
         ));
     }
-    let history: History = serde_json::from_slice(body).map_err(|e| invalid("messages", e))?;
+    let history: History =
+        serde_json::from_slice(&wire.body).map_err(|e| invalid("messages", e))?;
     let chat = Chat {
         messages: history.messages,
         tools: if tools.is_some() { history.tools } else { None },
@@ -291,9 +299,10 @@ pub(super) fn prepare(
         add_generation_prompt: true,
     };
     let thinking = chat.effort().map_err(|e| invalid("reasoning_effort", e))? != Effort::Off;
-    let prompt = vocab
+    let plans = media::Plans::inspect(body.len(), &wire.parts, admission)?;
+    let (prompt, spans) = vocab
         .tokenizer
-        .render(&chat)
+        .render_media(&chat, &plans.layouts())
         .map_err(|e| invalid("messages", e))?;
     let max_tokens = output_limit(
         context,
@@ -359,6 +368,7 @@ pub(super) fn prepare(
     }
     Ok(Request {
         prompt,
+        media: plans.decode(spans)?,
         stream: req.stream.unwrap_or(false),
         usage: req
             .stream_options

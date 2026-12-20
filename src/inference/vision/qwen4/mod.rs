@@ -11,6 +11,7 @@ mod proof;
 mod resize;
 #[cfg(test)]
 mod tests;
+pub(crate) mod video;
 
 use anyhow::{ensure, Result};
 use half::bf16;
@@ -19,6 +20,7 @@ use mlx_native::MlxBuffer;
 use crate::models::vit::qwen4::{Dimensions, Pair};
 use attention::{attend, Positions};
 use dense::{vector, Compute, LayerNorm, Linear, PatchEmbed};
+pub(crate) use processor::ImagePlan;
 use processor::PATCH_WIDTH;
 pub use processor::{prepare_image, FrameIdentity, Grid, Prepared, VideoPlan};
 

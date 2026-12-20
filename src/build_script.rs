@@ -103,7 +103,31 @@ fn compile_terminal_assets(manifest_dir: &Path, out_dir: &Path) -> Result<(), St
     Ok(())
 }
 
+#[cfg(not(test))]
+fn compile_video_reader() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let source = "src/inference/vision/qwen4/video/apple.m";
+    println!("cargo:rerun-if-changed={source}");
+    // This package also builds an unrelated library facade. Cargo directs
+    // rustc-link-lib to that target only. Let the binary's FFI own its links.
+    cc::Build::new()
+        .cargo_metadata(false)
+        .file(source)
+        .flag("-fobjc-arc")
+        .flag("-fblocks")
+        .flag("-fobjc-arc-exceptions")
+        .compile("hf2q_video_reader");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        env::var("OUT_DIR").unwrap()
+    );
+}
+
 fn main() {
+    #[cfg(not(test))]
+    compile_video_reader();
     for name in ["GIT_COMMIT_SHA", "VERGEN_GIT_SHA", "GITHUB_SHA"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -120,8 +144,8 @@ fn main() {
         .join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", cargo_manifest.display());
     let manifest = fs::read_to_string(&cargo_manifest).expect("read canonical Cargo.toml");
-    let native_version = native_pin::exact_native_pin(&manifest)
-        .expect("exact canonical mlx-native pin required");
+    let native_version =
+        native_pin::exact_native_pin(&manifest).expect("exact canonical mlx-native pin required");
     println!("cargo:rustc-env=HF2Q_MLX_NATIVE_VERSION={native_version}");
     compile_terminal_assets(
         manifest_dir

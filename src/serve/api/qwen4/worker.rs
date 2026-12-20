@@ -1,7 +1,7 @@
 //! The G2 device, reader, weights and caches never leave their owning thread.
 use super::{request, slot::Slot, Decode, GenerationEvent, Graph, Job, Vocabulary};
 use crate::{
-    core::qwen4_encoding::{Qwen4Tokenizer, VOCAB},
+    core::qwen4_encoding::{Qwen4Tokenizer, Span, VOCAB},
     inference::models::qwen4exp::{cache, forward, mtp, ple},
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 struct Lane<'d> {
     device: &'d MlxDevice,
     descriptor: &'d mtp::Descriptor,
+    projector: [u8; 32],
     graph: forward::Graph<'d>,
     table: ple::Reader<'d>,
     slot: Slot,
@@ -31,14 +32,14 @@ struct Lane<'d> {
     fatal: bool,
 }
 
-pub(super) fn tokens(dst: &mut Vec<cache::Token>, start: usize, ids: &[u32]) {
+pub(super) fn tokens(dst: &mut Vec<cache::Token>, start: usize, ids: &[u32], spans: &[Span]) {
     dst.clear();
     dst.extend(ids.iter().enumerate().map(|(i, &id)| {
         let absolute = (start + i) as u32;
         cache::Token {
             id,
             absolute,
-            rope: [absolute; 3],
+            rope: Span::rope(spans, start + i),
             segment: 0,
             valid: true,
         }
@@ -62,6 +63,7 @@ impl<'d> Lane<'d> {
         Ok(Self {
             device,
             descriptor: source.descriptor(),
+            projector: runtime.projector,
             graph,
             table,
             slot: Slot::new(
@@ -79,14 +81,20 @@ impl<'d> Lane<'d> {
         })
     }
 
-    fn step(&mut self, ids: &[u32], cancel: &dyn Fn() -> bool, emit: bool) -> Result<()> {
+    fn step(
+        &mut self,
+        ids: &[u32],
+        req: &super::Request,
+        cancel: &dyn Fn() -> bool,
+        emit: bool,
+    ) -> Result<()> {
         ensure!(
             !cancel() && !self.shutdown.load(Acquire),
             "cancelled Qwen4 window"
         );
         let cache = self.slot.cache()?;
         let start = cache.progress().target.physical;
-        tokens(&mut self.tokens, start, ids);
+        tokens(&mut self.tokens, start, ids, &req.media.spans);
         // A native failure can invalidate device state. Decoder/protocol
         // failures are lane-local and only invalidate the active transaction.
         self.fatal = true;
@@ -112,10 +120,19 @@ impl<'d> Lane<'d> {
 }
 
 impl Graph for Lane<'_> {
-    fn prefill(&mut self, ids: &[u32], cancel: &dyn Fn() -> bool) -> Result<(usize, &mut [f32])> {
-        let cached = self
-            .slot
-            .begin(self.device, self.descriptor, self.namespace, ids)?;
+    fn prefill(
+        &mut self,
+        req: &super::Request,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(usize, &mut [f32])> {
+        let ids = &req.prompt;
+        let cached = self.slot.begin(
+            self.device,
+            self.descriptor,
+            self.namespace,
+            self.projector,
+            req,
+        )?;
         let limit = self.table.charge().envelope.tokens;
         let mut cursor = cached;
         while cursor < ids.len() {
@@ -124,6 +141,7 @@ impl Graph for Lane<'_> {
             self.slot.checkpoint(ids.len())?;
             self.step(
                 &ids[cursor..cursor + count],
+                req,
                 cancel,
                 cursor + 1 == ids.len(),
             )?;
@@ -132,8 +150,13 @@ impl Graph for Lane<'_> {
         Ok((cached, &mut self.logits))
     }
 
-    fn decode(&mut self, id: u32, cancel: &dyn Fn() -> bool) -> Result<&mut [f32]> {
-        self.step(&[id], cancel, true)?;
+    fn decode(
+        &mut self,
+        id: u32,
+        req: &super::Request,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<&mut [f32]> {
+        self.step(&[id], req, cancel, true)?;
         Ok(&mut self.logits)
     }
 
@@ -196,7 +219,7 @@ pub(in crate::serve) fn generate(
     let device = MlxDevice::new()?;
     let shutdown = AtomicBool::new(false);
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
-    let (_, mut row) = lane.prefill(&req.prompt, &|| false)?;
+    let (_, mut row) = lane.prefill(&req, &|| false)?;
     let mut decoder = Decode::new(req);
     let mut out = std::io::stdout().lock();
     loop {
@@ -220,7 +243,7 @@ pub(in crate::serve) fn generate(
             );
             break;
         }
-        row = lane.decode(id, &|| false)?;
+        row = lane.decode(id, &decoder.req, &|| false)?;
     }
     Ok(())
 }
