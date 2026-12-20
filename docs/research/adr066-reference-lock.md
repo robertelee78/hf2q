@@ -38,9 +38,20 @@ official 1214 revision, with its own paired vision and DSpark. The reference
 is the 1214 Lossless pack on the official v26.12.4 executable. The [B6
 freeze](adr066-thresholds.json) still supplies the numerical limits, workload
 and noise rules. Its 1017 primary identities, input and plan hashes and old
-observations are historical, not 1214 runtime evidence. For 1214, the
-reference settings are unchanged except for `version` (`26.12.4`); the
-collector must verify the complete live `/props` against the plan.
+observations are historical, not 1214 runtime evidence. The base plan uses `26.12.4`. For paired context timing, launch
+one arm at a time. Keep the 2 GiB RAM cache at 8K and 128K. Start a
+separate reference process for near-1M with `--prefix-cache-mem 34359738368`
+(32 GiB), including both client counts and all three arms. Keep disk caching
+off. A single 1M snapshot exceeds the smaller budget. This is the only
+[approved override](https://github.com/robertelee78/hf2q/issues/640#issuecomment-7890583885);
+the base plan hash and all performance thresholds stay unchanged.
+
+For paired runs, use `adr066_context_capture.reference_command` with the
+validated plan and the cells assigned to that process. Capture and replay
+`/props` immediately before and after each wave. Reject any settings drift,
+nonzero cold reuse or missed suffix restore, even on just one client. Keep
+previous diagnostics unscored. The standalone reference-only commands
+below intentionally use the original base profile, not the paired override.
 
 The [context fixture](../../scripts/fixtures/adr066-reference-context.txt)
 is the exact B6 corpus, including the final newline. From the repo root,

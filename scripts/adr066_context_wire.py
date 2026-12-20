@@ -5,13 +5,44 @@ from adr066_reference_task_validate import request_body as read_body
 from adr066_reference_wire import replay, usage_counts
 from adr066_replay.long_retrieval import replay_group
 from capture_adr066_reference_baseline import (
-    BOS_USER, TAIL, read_body as read_probe, render, request_body, sentinel_for,
+    BOS_USER, CONTEXT, SERVER_PROFILE, TAIL, read_body as read_probe, render, request_body, sentinel_for,
 )
 from deepseek_omp_cache import check_prefix, token_hash
 from deepseek_omp_compare import reference_metrics
 from deepseek_omp_task import SETTINGS
 from deepseek_omp_wire import ROUTE, read_stream
 from verify_adr066_reference_lock import require
+
+
+def reference_settings(cell):
+    # The near-1M process must fit a prompt and a decode snapshot for each of four clients.
+    require(cell['label'] in ('8K', '128K', 'near1M'), 'unknown context profile')
+    if cell['label'] != 'near1M':
+        return SERVER_PROFILE
+    cache = {**SERVER_PROFILE['prefix_cache'], 'mem_bytes': 32 << 30}
+    return {**SERVER_PROFILE, 'prefix_cache': cache}
+
+
+def check_settings(cell, props, record):
+    require(record['route'] == '/props' and record['http_status'] == 200
+            and props['settings'] == reference_settings(cell)
+            and props['default_generation_settings']['n_ctx'] == CONTEXT,
+            'wrong paired reference profile')
+
+
+def replay_settings(directory, cell, phase, captures):
+    times = {}
+    for point in ('before', 'after'):
+        path = directory / f'props-{phase}-{point}'
+        props, record = replay(path)
+        check_settings(cell, props, record)
+        require((path / 'request.http').read_bytes().startswith(b'GET /props HTTP/1.1\r\n')
+                and record['started_ns'] <= record['send_finished_ns'] <= record['finished_ns']
+                and record['reads'][-1][1] <= record['finished_ns'], 'invalid profile capture')
+        times[point] = record
+    require(all(times['before']['finished_ns'] <= r['started_ns'] < r['finished_ns']
+                <= times['after']['started_ns'] for _, _, r in captures),
+            'reference profile does not bracket every client')
 
 
 def context_head(sentinel):
@@ -96,6 +127,8 @@ def replay_cohort(directory, inputs, plan, cell, n, model, peer_model, *, candid
             with (directory / f'{phase}.jsonl').open('rb') as lines:
                 witnesses, steps = replay_group(lines, ids)
                 require(not lines.read(1), 'extra transaction after completed wave')
+        else:
+            replay_settings(directory, cell, phase, captures)
         for i, (body, reply, record) in enumerate(captures):
             prefix = cold[i][0] if phase == 'warm' else None
             content, tokens = prompt_input(inputs, peer_model, plan, cell, n, i, phase, prefix)

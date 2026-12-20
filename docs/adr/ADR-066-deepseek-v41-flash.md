@@ -185,6 +185,15 @@ fixture](../research/adr066-reference-lock.md#reproducing-the-1214-comparison)
 instead of the historical primary identities and observations in the freeze.
 No numerical limit changes.
 
+For paired 1214 context timings, apply the [owner-approved reference
+cache budget](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7890583213)
+only to the near-1M cells: 32 GiB RAM, disk disabled. Use separate
+processes for the 8K and 128K group at the frozen 2 GiB setting. Validate
+settings before and after each wave and verify each client's warm reuse
+against its own token ledger. Cold replays, older diagnostics and missing
+reference evidence do not count as wins. This changes neither hf2q's
+defaults nor the acceptance thresholds.
+
 ### Measurement and acceptance rules
 
 Every hardware run MUST record source commit, binary SHA-256, artifact digests (every shard), mlx-native version, macOS and Metal build, and the host receipt (M1 on the M5 Max, Q1 on the M5 Ultra). Performance claims follow AGENTS.md: identical artifacts, prompts, sampling, context and batch against matched peers, warm-up, medians of at least 5 runs, and a checked-in command. The owner is the integration owner: schedules heavy builds and model loads, owns release-gate infrastructure, and assigns agent workers per area with independent agent reviewers. On any host, only one large model runtime is resident at a time. Work on the shared M5 Max follows the ADR-063/ADR-065 host-reservation rules; 0731 gate runs load the 100 GB artifact and need a reserved window.

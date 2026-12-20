@@ -8,11 +8,30 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
 from adr066_reference_wire import exchange
-from capture_adr066_reference_baseline import Capture, request_body, sentinel_for
-from adr066_context_wire import candidate_body, context_head, prompt_input
+from capture_adr066_reference_baseline import Capture, launch_command, request_body, sentinel_for, validate_plan
+from adr066_context_wire import candidate_body, check_settings, context_head, prompt_input, reference_settings
 from deepseek_omp_cache import Trace, direct_stream
 from deepseek_omp_wire import ROUTE
 from verify_adr066_reference_lock import require
+
+
+def reference_command(args, plan, cells):
+    """One owned runtime per arm and cache budget. Never rewrite the frozen base plan."""
+    validate_plan(plan)
+    require(cells and all(c in plan['cells'] for c in cells), 'missing or undeclared context cell')
+    settings = reference_settings(cells[0])
+    require(all(c['arm'] == cells[0]['arm'] and reference_settings(c) == settings for c in cells),
+            'separate reference launches required for different arms or cache budgets')
+    command = launch_command(args, plan)
+    if settings != plan['server_profile']:
+        command.extend(['--prefix-cache-mem', str(settings['prefix_cache']['mem_bytes'])])
+    return command
+
+
+def capture_settings(directory, plan, cell, phase, point):
+    path = directory / f'props-{phase}-{point}'
+    props, record = exchange(plan['port'], '/props', None, path, plan['request_timeout_s'], plan['max_response_bytes'])
+    check_settings(cell, props, record)
 
 
 def prepare(inputs, plan, peer_model, cell, n):
@@ -55,6 +74,8 @@ def cohort(directory, inputs, plan, cell, n, model, peer_model, abort, snapshot,
         snapshot(directory, phase + '-before')
         if candidate:
             trace = Trace(trace_path, directory / f'{phase}.jsonl')
+        else:
+            capture_settings(directory, plan, cell, phase, 'before')
         gate = threading.Barrier(len(bodies))
         with ThreadPoolExecutor(max_workers=len(bodies)) as pool:
             futures = [pool.submit(send, plan, body, directory / f'wire-{phase}-{i}', gate, candidate)
@@ -70,4 +91,6 @@ def cohort(directory, inputs, plan, cell, n, model, peer_model, abort, snapshot,
             rows = trace.rows()
             require(sum(row['event'] == 'complete' for row in rows) == len(bodies),
                     'missing candidate transcript; replay required before comparison')
+        else:
+            capture_settings(directory, plan, cell, phase, 'after')
         snapshot(directory, phase + '-after')

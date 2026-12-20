@@ -17,6 +17,8 @@ import tempfile
 import threading
 import unittest
 
+from adr066_context_capture import reference_command
+from adr066_context_wire import check_settings
 from adr066_reference_wire import HTTP, SSE, encode, exchange, replay, timing_rates
 from capture_adr066_reference_baseline import CONTEXT, make_plan, stop, validate_plan
 
@@ -192,7 +194,7 @@ class BoundedHTTPStreamAndCleanupEdges(unittest.TestCase):
 
 
 class ContextReservationEdges(unittest.TestCase):
-    def test_near_million_prompt_reserves_suffix_and_full_output_before_execution(self):
+    def context_plan(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             corpus = root / "corpus.txt"
@@ -205,17 +207,47 @@ class ContextReservationEdges(unittest.TestCase):
                 make_plan(args)
             plan = json.loads(args.output.read_bytes())
             validate_plan(plan)
-            for cell in plan["cells"]:
-                if cell["label"] == "near1M":
-                    self.assertEqual(cell["cold_prompt_tokens"] + 512 + 256, CONTEXT)
-                    self.assertEqual(cell["warm_prompt_tokens"] + 256, CONTEXT)
-            # A superficially named 1M prompt that actually consumes the output
-            # reserve must fail, rather than relying on server-side clamping.
-            cell = next(c for c in plan["cells"] if c["label"] == "near1M")
-            cell["cold_prompt_tokens"] = CONTEXT
-            with self.assertRaisesRegex(ValueError, "cold count differs"):
-                validate_plan(plan)
+            return plan
 
+    def test_paired_context_cache_is_bound_to_the_process(self):
+        plan = self.context_plan()
+        args = argparse.Namespace(binary=Path("peer"), model=Path("model"))
+        transport = {"route": "/props", "http_status": 200}
+        for arm in plan["arms"]:
+            small = [c for c in plan["cells"] if c["arm"] == arm and c["label"] != "near1M"]
+            long = [c for c in plan["cells"] if c["arm"] == arm and c["label"] == "near1M"]
+            with self.subTest(arm=arm):
+                before = reference_command(args, plan, small)
+                self.assertNotIn("--prefix-cache-mem", before)
+                self.assertEqual(reference_command(args, plan, long), before + ["--prefix-cache-mem", "34359738368"])
+                self.assertEqual(reference_command(args, plan, small), before)
+                with self.assertRaisesRegex(ValueError, "separate reference launches"):
+                    reference_command(args, plan, small + long)
+                for cell in long:
+                    props = {"settings": plan["server_profile"], "default_generation_settings": {"n_ctx": CONTEXT}}
+                    with self.assertRaisesRegex(ValueError, "wrong paired reference profile"):
+                        check_settings(cell, props, transport)
+                    cache = {"ram_enabled": True, "mem_bytes": 32 << 30, "disk_bytes": 0}
+                    props["settings"] = {**plan["server_profile"], "prefix_cache": cache}
+                    check_settings(cell, props, transport)
+                    cache["disk_bytes"] = 1
+                    with self.assertRaisesRegex(ValueError, "wrong paired reference profile"):
+                        check_settings(cell, props, transport)
+        with self.assertRaisesRegex(ValueError, "separate reference launches"):
+            reference_command(args, plan, [c for c in plan["cells"] if c["label"] == "near1M"])
+
+    def test_near_million_prompt_reserves_suffix_and_full_output_before_execution(self):
+        plan = self.context_plan()
+        for cell in plan["cells"]:
+            if cell["label"] == "near1M":
+                self.assertEqual(cell["cold_prompt_tokens"] + 512 + 256, CONTEXT)
+                self.assertEqual(cell["warm_prompt_tokens"] + 256, CONTEXT)
+        # A superficially named 1M prompt that actually consumes the output
+        # reserve must fail, rather than relying on server-side clamping.
+        cell = next(c for c in plan["cells"] if c["label"] == "near1M")
+        cell["cold_prompt_tokens"] = CONTEXT
+        with self.assertRaisesRegex(ValueError, "cold count differs"):
+            validate_plan(plan)
 
 if __name__ == "__main__":
     unittest.main()
