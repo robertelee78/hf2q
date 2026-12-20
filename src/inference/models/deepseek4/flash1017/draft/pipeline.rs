@@ -55,10 +55,12 @@ impl Draft {
         let (executor, registry) = model.ctx.split();
         let device = executor.device();
         let mut session = crate::inference::native_observation::session(executor.begin()?);
-        // A single seed has no following lane to encode. Its attention lead
-        // uses the first free command slot, independent of the physical lane.
-        let solo = remaining == 1;
-        let mut commands = [const { None }; 3];
+        // At four seeds splitting attention costs more overlap than it saves.
+        // Otherwise keep each attention lead and all but the final lane tail:
+        // at most three leads + two tails, regardless of physical slot order.
+        let lead = remaining < 4;
+        let mut commands = [const { None }; 5];
+        let mut free = commands.iter_mut();
         let mut outputs = [const { None }; 4];
         let rows = self.block_size();
         let encoded = (|| -> Result<()> {
@@ -92,12 +94,12 @@ impl Draft {
                         None,
                         Some(&rotary),
                         HeadOutput::ProposalScratch,
-                        solo.then_some(&mut commands[0]),
+                        lead.then(|| free.next().expect("reserved attention lead")),
                     )?
                     .context("missing DSpark proposal")?;
                 remaining -= 1;
                 if remaining != 0 {
-                    commands[slot] = graph.submit_layer_prefix()?;
+                    *free.next().expect("reserved proposal tail") = graph.submit_layer_prefix()?;
                     #[cfg(test)]
                     ensure!(!FAIL_AFTER_SUBMIT.get(), "injected proposal failure");
                 }
