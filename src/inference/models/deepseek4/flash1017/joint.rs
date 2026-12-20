@@ -537,9 +537,14 @@ impl Flash1017 {
         let mut split_tails = None;
         // Outlive all command drains, including on a late read error.
         let mut bindings: [gather::TailRows; MAX_SLOTS] = Default::default();
-        let whole = grouped
-            && count == 1
-            && lanes[0].image.is_none()
+        let solo_text = grouped && count == 1 && lanes[0].image.is_none();
+        // A full lane can use the compact stream and layer-zero lead
+        // without widening the replay window or splitting the router.
+        let full_replay = solo_text
+            && self.solo_rows == 8192
+            && total == 512
+            && lanes[0].step == Step::Replay;
+        let whole = solo_text
             && match lanes[0].step {
                 Step::Encode => matches!(total, 2048 | 4096 | 8192),
                 Step::Replay => ced::wide_replay(total),
@@ -598,7 +603,7 @@ impl Flash1017 {
             let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
             // Only the wide four-slot profile includes the compact sweep
             // in its measured reservation. Each lane owns its ID upload.
-            let compact = (whole || (sweep && self.solo_rows == 8192))
+            let compact = (whole || full_replay || (sweep && self.solo_rows == 8192))
                 && retain
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
@@ -641,9 +646,8 @@ impl Flash1017 {
             // One text encoder can submit layer zero while the two Engram
             // tables are read. Join before encoding the first consumer.
             let encode_lead = retain
-                && count == 1
-                && (lanes[0].step == Step::Encode || whole)
-                && lanes[0].image.is_none()
+                && solo_text
+                && (lanes[0].step == Step::Encode || whole || full_replay)
                 && graph.first_layer_independent()
                 && super::super::submission::retained_reference_pipeline_enabled();
             #[cfg(test)]

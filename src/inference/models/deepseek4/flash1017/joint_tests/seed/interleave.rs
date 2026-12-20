@@ -101,3 +101,44 @@ fn trained_interleaved_prefill() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires lossless 1214 DSpark and exclusive M5 Ultra"]
+fn trained_full_lane_replay() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded_with_rows(None, 32768, 8192)?;
+    model.bind_wide_solo()?;
+    let ids: Vec<u32> = (1000..1532).collect();
+    model.serve_cohort(&[(3, &ids[..17], &[], Some(0))], Some(&draft))?;
+    let anchor = model.cache_at(3)?.snapshot()?;
+    // Replay can end at the checkpoint or leave two tokens before it.
+    for left in [0, 2] {
+        let mut expected = None;
+        for optimized in [false, true] {
+            model.release_encode_scratch();
+            model.cache_at(3)?.restore(&anchor)?;
+            joint::JOIN_NS.set(None);
+            let early = joint::EARLY_JOIN.replace(!optimized);
+            let gather = DISABLE_DIRECT_GATHER.replace(!optimized);
+            let replay = model.serve_cohort(&[(3, &ids[17..529], &[], Some(left))], Some(&draft));
+            joint::EARLY_JOIN.set(early);
+            DISABLE_DIRECT_GATHER.set(gather);
+            let replay = replay?;
+            assert_eq!(
+                joint::JOIN_NS.take().map(|(late, _)| late),
+                optimized.then_some(false)
+            );
+            let mut digest = Sha256::new();
+            digest.update(fingerprint(&mut model, &draft, 3, replay[0].as_ref())?);
+            for part in [&ids[529..529 + left], &ids[529 + left..530 + left]] {
+                if !part.is_empty() {
+                    let out = model.serve_cohort(&[(3, part, &[], Some(0))], Some(&draft))?;
+                    digest.update(fingerprint(&mut model, &draft, 3, out[0].as_ref())?);
+                }
+            }
+            let actual = digest.finalize();
+            assert_eq!(*expected.get_or_insert(actual), actual);
+        }
+    }
+    Ok(())
+}
