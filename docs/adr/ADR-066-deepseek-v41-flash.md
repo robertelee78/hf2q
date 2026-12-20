@@ -1195,6 +1195,16 @@ measures verification, not the long-context wall clock. The
 [ready-first variant](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7892270746)
 lost that overlap and is not used.
 
+On this profile only, before submitting the first layer of a single
+8,192-token text encode, use mlx-native 0.29.47 to commit pending changes
+and request residency on the same Metal set. A clean or disabled set
+needs no work. Do not wait for residency, change command boundaries or
+apply the hint to replay, verification or shorter spans. The
+[paired runs](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893612242)
+and [uninstrumented replay](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893914297)
+support reducing occasional long submission stalls, not a guaranteed
+residency deadline or higher steady-state throughput.
+
 The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887552741) and
 [1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887980032) measurements on instrumented
 0.29.44 include a solo cold retrieval before each four-slot run. Maximum
