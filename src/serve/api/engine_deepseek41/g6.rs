@@ -15,8 +15,8 @@ const PROJECTOR: &str = "cd0e6132162d4a06c3b843d729b0f924c8aa8137b44775a062f48c5
 const HALF: &str = "e2aff065091df99b5b99c824d1b4dcac3526f1c8fe577f72a2fe9ce3201b525a";
 const FULL: &str = "191e63dc02898eaa35cc3c235fca60411bf7ef23b43e8c58a880d568371291ca";
 pub(super) const DSPARK: &str = "ae6dbbff6df18ceebb67d8cdabc64fe47fc3774ea66e5a6327f2cd884cdbe019";
-const DRAFT_HALF: &str = "5bd6c2fadae7cd36ecab43a6dda6d749a38064a017301df861128b41911599f2";
-const DRAFT_FULL: &str = "945fef45de3849f506e0946ff6d5c57ddad6c45b8d83a2b5c2f26129a031311b";
+const DRAFT_HALF: &str = "2b46bd28197ccd8e29b9c2476ae07456c2be0891e580c46b12e72ade31f44b51";
+const DRAFT_FULL: &str = "1b979b247eabedb10231e8b1d8342bd08037fdcc6329b2c25acb63d495b96ebf";
 
 // Never probe Metal from info, or infer the GPU from memory size alone.
 pub(super) fn host_matches() -> bool {

@@ -116,10 +116,13 @@ pub struct DsparkTensorRef<'a> {
     pub shape: &'a [usize],
 }
 
-// Three stages of Q-A/B, O-A/B and shared gate/up/down, 33 bytes per 32 weights.
+// One tap FC plus three stages of Q-A/B, O-A/B and shared gate/up/down.
+// Each group stores 32 codes and one scale byte.
 // Reserve the complete companion even when an individual bank stays dense.
-pub(crate) const PACKED_DRAFT_BYTES: u64 =
-    3 * (1280 * 5120 + 32768 * 1280 + 8192 * 4096 + 5120 * 8192 + 3 * 2304 * 5120) / 32 * 33;
+pub(crate) const PACKED_DRAFT_BYTES: u64 = (5120 * 15360
+    + 3 * (1280 * 5120 + 32768 * 1280 + 8192 * 4096 + 5120 * 8192 + 3 * 2304 * 5120))
+    / 32
+    * 33;
 
 struct Tensor {
     packed: Option<DeepSeek41DraftWeights>,
@@ -230,7 +233,21 @@ impl DsparkWeights {
         &mut self,
         registry: &mut mlx_native::KernelRegistry,
     ) -> anyhow::Result<()> {
-        let mut bytes = 0;
+        let mut pack = |name: &str| -> anyhow::Result<u64> {
+            let tensor = self
+                .tensors
+                .get_mut(name)
+                .ok_or_else(|| DsparkLoadError::Lookup {
+                    name: name.to_owned(),
+                })?;
+            tensor.packed =
+                DeepSeek41DraftWeights::try_pack(registry, &self._device, &tensor.buffer)?;
+            Ok(tensor
+                .packed
+                .as_ref()
+                .map_or(0, |bank| bank.byte_len() as u64))
+        };
+        let mut bytes = pack("fc.weight")?;
         for layer in 0..self.config.stages {
             for op in [
                 "attn_q_a",
@@ -241,17 +258,7 @@ impl DsparkWeights {
                 "ffn_up_shexp",
                 "ffn_down_shexp",
             ] {
-                let name = format!("blk.{layer}.{op}.weight");
-                let tensor = self
-                    .tensors
-                    .get_mut(&name)
-                    .ok_or(DsparkLoadError::Lookup { name })?;
-                if let Some(bank) =
-                    DeepSeek41DraftWeights::try_pack(registry, &self._device, &tensor.buffer)?
-                {
-                    bytes += bank.byte_len() as u64;
-                    tensor.packed = Some(bank);
-                }
+                bytes += pack(&format!("blk.{layer}.{op}.weight"))?;
             }
         }
         anyhow::ensure!(

@@ -1148,17 +1148,22 @@ GLP and graft work cannot start an interrupted span.
 
 All four arenas, shared Engram staging and draft taps are provisioned for
 8,192 rows. Four 512-row text Encode lanes may retain BF16 residuals and
-fuse collapse with normalization. Reserve 493,092,864 additional bytes
-for packed draft attention and shared feed-forward projections, even when
-an inexact bank stays dense. Plain fallback retains its own 2,048-row plan
-without that charge.
+fuse collapse with normalization. Reserve 574,193,664 additional bytes
+for packed draft attention, shared feed-forward projections and the tap
+projection, even when an inexact bank stays dense. Plain fallback retains
+its own 2,048-row plan without that charge.
 
-The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7884759200) and
-[1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7885150769) measurements on instrumented
-0.29.42 include a solo cold retrieval before each four-slot run. Maximum
-load excess 21,056,501,184 B, carried 9,411,395,584 B and fresh 8,637,906,944 B fit the
+On the M5 Ultra, mlx-native 0.29.44 uses the packed tap for 2–6 rows
+only when the entire bank round-trips exactly. Keep the original eight-FMA
+reduction and BF16 output boundary. The same widths use narrower dense KV
+windows and fixed-stride HC projections, pairing controls at 2 and 4 rows.
+
+The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887552741) and
+[1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887980032) measurements on instrumented
+0.29.44 include a solo cold retrieval before each four-slot run. Maximum
+load excess 21,056,501,184 B, carried 9,681,944,576 B and fresh 8,637,906,944 B fit the
 unchanged allowances. With the projector resident, total required bytes
-are 425,334,504,837 and 438,756,277,637, respectively. These are capacity results,
+are 425,415,605,637 and 438,837,378,437, respectively. These are capacity results,
 not B6 speed.
 
 For served M5 Ultra verification, mlx-native 0.29.43 can also rank candidate

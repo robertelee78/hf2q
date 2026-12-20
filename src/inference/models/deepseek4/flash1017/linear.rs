@@ -377,15 +377,19 @@ impl Encode<'_, '_> {
             && tail != 0
             && ((engram && tail <= 16)
                 || (tail <= 128 && name.ends_with(".indexer.attn_q_b.weight")));
+        // Tap capture uses the decode fold, including a six-token verify.
+        // Leave singleton, wider captures and inexact banks on the dense path.
+        let tap = (k, n) == (15360, 5120) && (2..=6).contains(&rows);
         let draft_qmv = match self.weights {
             GraphWeights::Draft(draft)
                 if vector
                     && round_output
-                    && rows == 5
-                    && matches!(
-                        (k, n),
-                        (1280, 32768) | (8192 | 2304, 5120) | (5120, 1280 | 2304)
-                    ) =>
+                    && (tap
+                        || (rows == 5
+                            && matches!(
+                                (k, n),
+                                (1280, 32768) | (8192 | 2304, 5120) | (5120, 1280 | 2304)
+                            ))) =>
             {
                 draft.packed_projection(name)
             }
