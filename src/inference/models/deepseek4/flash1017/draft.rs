@@ -18,7 +18,7 @@ pub(super) use seed::{PackedTaps, Seed};
 
 const WINDOW: usize = 128;
 const DIM: usize = 512;
-const STAGES: usize = 3;
+pub(super) const STAGES: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(super) enum GraphWeights<'a> {

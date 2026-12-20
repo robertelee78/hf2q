@@ -277,7 +277,8 @@ fn compare(split: bool) -> Result<()> {
         POISON_SCRATCH.set(false);
         assert_eq!(
             joint::SPLIT_COUNT.get(),
-            if split && !control { 4 } else { 0 }
+            // In physical order the 1- and 4-row slots share a command.
+            if split && !control { 3 } else { 0 }
         );
         assert_ne!(
             joint::JOIN_NS.take().context("missing ragged lead")?.0,
@@ -337,6 +338,73 @@ fn trained_forecast_seed() -> Result<()> {
         }
         let digest = receipt.finalize();
         assert_eq!(oracle.get_or_insert(digest), &digest);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Flash-1214 C9a, DSpark and exclusive M5 Ultra"]
+fn trained_mixed_verification_bands() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded()?;
+    let ids: Vec<u32> = (1000..1000 + 4 * 2048).collect();
+    let source = |slot: usize| &ids[slot * 2048..(slot + 1) * 2048];
+    let order = [3, 1, 2, 0];
+    let ends = [1789usize, 1791, 1792, 1790];
+    for start in (0..1792).step_by(512) {
+        let req = order.map(|s| {
+            let end = ends[s].min(start + 512);
+            (
+                s,
+                &source(s)[start..end],
+                &[] as &[ImageSpan],
+                Some(ends[s] - end),
+            )
+        });
+        model.serve_cohort(&req, Some(&draft))?;
+    }
+    let anchors = (0..4)
+        .map(|s| model.cache_at(s)?.snapshot())
+        .collect::<Result<Vec<_>>>()?;
+    // One complete group, two groups, then a singleton before a packed tail.
+    // Cancel and reject rows on either side of a physical group boundary.
+    for (widths, commands) in [([2, 2, 1, 1], 1), ([1, 5, 4, 2], 2), ([6, 1, 2, 3], 2)] {
+        let req = order.map(|s| {
+            (
+                s,
+                &source(s)[ends[s]..ends[s] + widths[s]],
+                &[] as &[ImageSpan],
+                None,
+            )
+        });
+        let mut reference = None;
+        for grouped in [false, true] {
+            for (slot, anchor) in anchors.iter().enumerate() {
+                model.cache_at(slot)?.restore(anchor)?;
+            }
+            joint::DISABLE_TAILS.set(!grouped);
+            joint::SPLIT_COUNT.set(0);
+            let mut draws = [const { None }; 4];
+            let keep = [Some(1), None, Some(widths[2]), Some(1)];
+            model.verify_cohort(&req, &draft, |slot, logits| {
+                assert!(draws[slot].replace(logits).is_none());
+                keep[slot]
+            })?;
+            joint::DISABLE_TAILS.set(false);
+            assert_eq!(joint::SPLIT_COUNT.get(), if grouped { commands } else { 0 });
+            let mut receipt = Sha256::new();
+            for s in order {
+                assert_eq!(
+                    model.cache_at(s)?.position(),
+                    ends[s] + keep[s].unwrap_or(0)
+                );
+                let logits = draws[s].take().context("missing verified span")?;
+                assert_eq!(logits.shape()[0], widths[s]);
+                receipt.update(fingerprint(&mut model, &draft, s, Some(&logits))?);
+            }
+            let digest = receipt.finalize();
+            assert_eq!(reference.get_or_insert(digest), &digest);
+        }
     }
     Ok(())
 }

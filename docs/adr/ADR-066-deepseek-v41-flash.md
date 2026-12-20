@@ -1184,6 +1184,17 @@ and [replication](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7
 showed inconsistent whole-round gains there. The reduction order, cache
 layout and speculation policy are unchanged.
 
+For short text-only DSpark verification on this profile, group adjacent
+physical slots up to six rows without splitting a slot. Reuse the short
+projection and expert kernels, not the wider reduction paths. Positions,
+attention, capture, cancellation and rollback remain per slot. Submit layer
+zero while reading Engram, and fill every group's two uploads before any
+tail submission. Drain and check every group before publishing any slot.
+The [trained width replay](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7892414937)
+measures verification, not the long-context wall clock. The
+[ready-first variant](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7892270746)
+lost that overlap and is not used.
+
 The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887552741) and
 [1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887980032) measurements on instrumented
 0.29.44 include a solo cold retrieval before each four-slot run. Maximum
