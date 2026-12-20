@@ -180,7 +180,7 @@ fn native_mtp_and_every_qsa_layer_keep_full_context_in_all_lanes() -> Result<()>
     );
     assert_eq!(terms.all_slots_committed, 4 * slot.committed);
     assert_eq!(terms.all_slots_anchors, 4 * slot.anchor);
-    // The mark contains all fixed planes, including codecs and both
+    // Each mark contains all fixed planes, including codecs and both
     // streams' tails, but only one provisional row per QSA pool.
     let mutable = slot.recurrent_f32
         + slot.convolution
@@ -190,7 +190,7 @@ fn native_mtp_and_every_qsa_layer_keep_full_context_in_all_lanes() -> Result<()>
         + size_of::<cache::Prompt>() as u64;
     assert_eq!(
         slot.anchor,
-        mutable.next_multiple_of(capacity().page as u64)
+        2 * mutable.next_multiple_of(capacity().page as u64)
     );
     assert!(terms.all_slots_pending_except_reader >= 4 * 8 * slot.recurrent_f32);
     assert_eq!(ledger.total(), 0);

@@ -41,6 +41,24 @@ impl Prompt {
         Ok(())
     }
 
+    /// A rewind normally invalidates every other mark. Carry only a known
+    /// prefix on this same append lineage across the branch change.
+    pub(crate) fn rewind_preserving(&mut self, cache: &mut Cache, older: &mut Self) -> Result<()> {
+        let prefix = older.saved.filter(|_| older.progress(cache).is_some());
+        self.rewind(cache)?;
+        if let Some((mut ticket, p)) = prefix {
+            if p.target.physical <= cache.progress.target.physical
+                && p.mtp.physical <= cache.progress.mtp.physical
+            {
+                // Retain the original revision: save() must not mistake
+                // the older bytes for the state we just restored.
+                ticket.branch = cache.ticket.branch;
+                older.saved = Some((ticket, p));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn rewind(&mut self, cache: &mut Cache) -> Result<()> {
         let progress = self.progress(cache).context("stale Qwen4 prompt mark")?;
         let planes = cache.plan.planes.clone();
