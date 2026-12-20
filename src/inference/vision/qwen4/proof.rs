@@ -166,6 +166,8 @@ fn paired_vision_capture() -> Result<()> {
     let profile = match plan.profile.as_str() {
         "official" => Profile::Official,
         "b2" => Profile::B2,
+        "q8_0" => Profile::Q8,
+        "q4_k_m" => Profile::Q4,
         _ => bail!("unknown V1 proof profile"),
     };
     ensure!(!plan.cases.is_empty(), "empty V1 proof");

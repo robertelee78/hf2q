@@ -119,11 +119,16 @@ pub struct Descriptor {
     start: u64,
     rows: usize,
     width: usize,
+    codec: GgmlType,
     hash: Hash,
     identity: [u8; 32],
 }
 
 impl Descriptor {
+    fn row_bytes(&self) -> usize {
+        self.width / self.codec.block_values() as usize * self.codec.block_bytes() as usize
+    }
+
     pub fn open(manifest: &Path) -> Result<Self> {
         Self::from_set(&VerifiedSet::open(manifest)?)
     }
@@ -138,19 +143,26 @@ impl Descriptor {
         let hash = Hash::read(gguf)?;
         let active = hash.extent()?;
         let range = table.range();
+        let codec = info.ggml_type;
+        let precision = match (codec, width) {
+            (GgmlType::BF16, 1 | 128) => "BF16",
+            (GgmlType::Q8_0, 128) => "Q8_0",
+            _ => anyhow::bail!("unsupported Qwen4 PLE storage or width"),
+        };
+        let row_bytes = width / codec.block_values() as usize * codec.block_bytes() as usize;
         ensure!(
-            info.ggml_type == GgmlType::BF16
-                && matches!(width, 1 | 128)
+            gguf.metadata_string("hf2q.qwen4.table_precision") == Some(precision)
                 && gguf.metadata_u32("qwen4exp.embedding_length") == Some((width * HEADS) as u32)
                 && active.next_multiple_of(512) == rows
-                && range.end - range.start == (rows * width * 2) as u64,
-            "invalid Qwen4 PLE BF16 layout"
+                && range.end - range.start == (rows * row_bytes) as u64,
+            "invalid Qwen4 PLE layout"
         );
         Ok(Self {
             file: table.try_clone_file()?,
             start: range.start,
             rows,
             width,
+            codec,
             hash,
             identity: set.identity(),
         })

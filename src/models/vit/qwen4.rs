@@ -13,6 +13,8 @@ use crate::core::provenance::KEY_SOURCE_SHA256;
 pub enum Profile {
     Official,
     B2,
+    Q8,
+    Q4,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +30,7 @@ pub(crate) struct Dimensions {
 impl Profile {
     pub(crate) fn dimensions(self) -> Dimensions {
         match self {
-            Self::Official => Dimensions {
+            Self::Official | Self::Q8 | Self::Q4 => Dimensions {
                 depth: 27,
                 hidden: 1152,
                 heads: 16,
@@ -48,9 +50,12 @@ impl Profile {
     }
 
     pub fn name(self) -> &'static str {
+        use crate::convert::arch::qwen4exp::Profile as Storage;
         match self {
-            Self::Official => "qwen4exp-bf16",
-            Self::B2 => "qwen4exp-b2-bf16",
+            Self::Official => Storage::B1.name(),
+            Self::B2 => Storage::B2.name(),
+            Self::Q8 => Storage::Q8.name(),
+            Self::Q4 => Storage::Q4.name(),
         }
     }
 }
@@ -62,11 +67,13 @@ fn string<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str> {
     }
 }
 
-/// C2 owns the complete member inventory, digest, exact metadata, BF16
+use std::sync::Arc;
+
+/// C2/C3 own the complete member inventory, digest, exact metadata,
 /// catalog, shape and extent checks. Keep its open descriptors, never reopen
 /// the projector by name after checking a different file.
 pub struct Pair {
-    set: VerifiedSet,
+    set: Arc<VerifiedSet>,
     pub(crate) profile: Profile,
 }
 
@@ -76,7 +83,10 @@ impl Pair {
     }
 
     pub fn open(manifest: &Path, expected: Profile) -> Result<Self> {
-        let set = VerifiedSet::open(manifest)?;
+        Self::from_verified(Arc::new(VerifiedSet::open(manifest)?), expected)
+    }
+
+    pub(crate) fn from_verified(set: Arc<VerifiedSet>, expected: Profile) -> Result<Self> {
         let text = set.text();
         let projector = set.projector().context("missing Qwen4 paired projector")?;
         let dims = expected.dimensions();

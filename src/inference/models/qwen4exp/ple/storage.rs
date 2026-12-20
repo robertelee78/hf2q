@@ -29,6 +29,25 @@ pub(super) enum Storage {
 }
 
 fn fill(source: &Descriptor, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
+    if source.codec == mlx_native::GgmlType::Q8_0 {
+        check(cancel)?;
+        // 128 values in four independent 32-value blocks. Scale is F16;
+        // multiply signed lanes in F32, then round once to live BF16.
+        let mut packed = [0; 4 * 34];
+        let offset = source.start + first_row * packed.len() as u64;
+        source
+            .file
+            .read_exact_at(&mut packed, offset)
+            .with_context(|| format!("Qwen4 PLE Q8_0 read at {offset}"))?;
+        for (block, out) in packed.chunks_exact(34).zip(dst.chunks_exact_mut(32)) {
+            let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+            ensure!(scale.is_finite() && scale >= 0., "invalid Qwen4 PLE scale");
+            for (&q, word) in block[2..].iter().zip(out) {
+                *word = half::bf16::from_f32(scale * f32::from(q as i8)).to_bits();
+            }
+        }
+        return Ok(());
+    }
     let mut offset = source.start + first_row * (source.width * 2) as u64;
     for chunk in bytemuck::cast_slice_mut(dst).chunks_mut(BLOCK) {
         check(cancel)?;
@@ -271,7 +290,7 @@ impl Storage {
                     .flatten()
                     .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
                     .context("empty Qwen4 PLE gather")?;
-                (read, native, selected_bytes)
+                (read, native, rows.len() * HEADS * source.row_bytes())
             }
             Self::Cpu(data) => {
                 let read = span(&mut || {

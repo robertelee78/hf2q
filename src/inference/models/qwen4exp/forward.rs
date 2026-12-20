@@ -1,4 +1,4 @@
-//! ADR-069 G2/G3. Preserved-value target graph. Each participating slot
+//! ADR-069 G2/G3. Target graph. Each participating slot
 //! consumes one indivisible contiguous window per call. The speculative
 //! consumer, not the ordinary target, owns draft positions and draft state.
 mod attention;
@@ -170,7 +170,7 @@ impl Block<'_> {
     ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
         let norm = self.prepare_input(&mut x, batch)?;
         self.capture("attn.input", &x);
-        if self.h == 2048 && self.dtype == DType::BF16 && self.tokens.len() == 1 {
+        if self.tokens.len() == 1 && self.weights.experts().is_some() {
             return Ok((single::run(self, kind, x)?, norm));
         }
         let (mixed, inject) = mixer::read(self, "attn", &x)?;
@@ -332,7 +332,9 @@ impl Graph<'_> {
         );
         let mut hidden = Vec::with_capacity(tokens.len() * 4 * h);
         self.append_input(&mut hidden, tokens, &media)?;
-        let ordered = observer.is_none() && h == 2048 && self.dtype == DType::BF16;
+        // Only the preserved expert layout can feed the fused chain. C3
+        // keeps ordered attention but consumes the mapped GGML experts.
+        let ordered = observer.is_none() && Weights(&self.banks[0]).experts().is_some();
         let chain = ordered && tokens.len() == 1;
         let plan = qwen4::plan();
         let mut updates = Updates::new();

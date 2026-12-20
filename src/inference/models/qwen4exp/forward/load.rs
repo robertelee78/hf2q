@@ -1,5 +1,6 @@
 use super::*;
 use crate::convert::arch::qwen4exp::VerifiedSet;
+use mlx_native::GgmlType;
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -26,7 +27,8 @@ use mlx_native::ops::grouped_delta::single::{ExactExperts, ExactProjection, Kern
 
 #[derive(Default)]
 pub(super) struct Bank {
-    tensors: HashMap<String, MlxBuffer>,
+    // Mapped low-bit planes are all U8: retain the authenticated codec.
+    tensors: HashMap<String, (MlxBuffer, GgmlType)>,
     // At most one eligible projection per bank: QKV, sparse query or untied head.
     exact: Option<(String, ExactProjection)>,
     experts: Option<ExactExperts>,
@@ -45,6 +47,10 @@ impl<'a> Weights<'a> {
         self.0.experts.as_ref()
     }
     pub fn get(self, suffix: &str) -> Result<&'a MlxBuffer> {
+        self.plane(suffix).map(|v| &v.0)
+    }
+
+    pub(super) fn plane(self, suffix: &str) -> Result<&'a (MlxBuffer, GgmlType)> {
         self.0
             .tensors
             .get(suffix)
@@ -78,11 +84,6 @@ enum Layout {
     Mapped,
     Panel,
     Exact,
-}
-
-fn ordered_profile(file: &mlx_native::GgufFile) -> bool {
-    file.metadata_string("hf2q.qwen4.profile") == Some("qwen4exp-bf16")
-        && file.metadata_u32("qwen4exp.embedding_length") == Some(2048)
 }
 
 fn layout(ordered: bool, key: &str, ty: mlx_native::GgmlType, shape: &[usize]) -> Layout {
@@ -126,7 +127,7 @@ impl Source {
         only: Option<&[usize]>,
     ) -> Result<usize> {
         let file = set.text();
-        let ordered = ordered_profile(file);
+        let ordered = set.profile.hidden() == 2048;
         let mut bytes = 0usize;
         for name in file.tensor_names() {
             let Some((_, key)) = target_key(name, block, only)? else {
@@ -199,7 +200,7 @@ impl Source {
         let file = self.set.text();
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
         ensure!(page.is_power_of_two(), "invalid Qwen4 page size");
-        let ordered = dtype == DType::BF16 && ordered_profile(file);
+        let ordered = self.set.profile.hidden() == 2048;
         let mut total = 0usize;
         let mut plans = Vec::new();
         for name in file.tensor_names() {
@@ -227,14 +228,13 @@ impl Source {
                 root <= device.metal_device().max_buffer_length() as usize && total <= limit,
                 Refusal::Placement
             );
-            plans.push((name, layer, key, layout));
+            plans.push((name, layer, key, layout, info));
         }
         let mut banks: Vec<Bank> = (0..=d.block).map(|_| Bank::default()).collect();
         let mut registry = KernelRegistry::new();
         let mut packer = None;
-        for (name, layer, key, layout) in plans {
+        for (name, layer, key, layout, info) in plans {
             let value = if layout != Layout::Mapped {
-                let info = file.tensor_info(name).context(Refusal::Artifact)?;
                 let base = file
                     .shard_info(info.shard_index)
                     .context(Refusal::Artifact)?
@@ -266,7 +266,19 @@ impl Source {
             } else {
                 file.load_tensor_f32(name, device)?
             };
-            ensure!(value.dtype() == dtype, Refusal::Profile);
+            let expected = match info.ggml_type {
+                GgmlType::BF16 => dtype,
+                GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 if dtype == DType::BF16 => {
+                    DType::U8
+                }
+                _ => return Err(Refusal::Profile.into()),
+            };
+            ensure!(
+                value.dtype() == expected
+                    && value.data_byte_len()
+                        == info.byte_len * if dtype == DType::F32 { 2 } else { 1 },
+                Refusal::Profile
+            );
             if layout == Layout::Exact {
                 let (kernels, _) = packer.as_ref().context(Refusal::Placement)?;
                 let stored = if key == "ffn_gate_up_exps.weight" {
@@ -305,7 +317,9 @@ impl Source {
                 );
                 continue;
             }
-            banks[layer].tensors.insert(key.to_owned(), value);
+            banks[layer]
+                .tensors
+                .insert(key.to_owned(), (value, info.ggml_type));
         }
         Ok(Graph {
             dense: Dense::new(device),

@@ -14,7 +14,7 @@ use crate::core::provenance::{KEY_MMPROJ_SHA256, KEY_PRODUCER_VERSION};
 use crate::core::qwen4_encoding::EOS;
 use crate::quantize::ggml_quants::{GgmlType, GgufFtype};
 
-use super::catalog::{Catalog, Mapping, Tensor};
+use super::catalog::{Catalog, Mapping, Profile, Tensor};
 use super::gguf;
 
 pub(super) const PROJECTOR: &str = "mmproj.gguf";
@@ -32,11 +32,16 @@ impl Tensor {
 pub(super) struct Destination<'a> {
     pub mapping: &'a Mapping,
     pub index: usize,
+    pub codec: GgmlType,
 }
 
 impl<'a> Destination<'a> {
     pub fn tensor(self) -> &'a Tensor {
         &self.mapping.outputs()[self.index]
+    }
+
+    pub fn bytes(self) -> usize {
+        self.codec.row_size(self.tensor().shape.iter().product())
     }
 }
 
@@ -62,7 +67,7 @@ impl Member<'_> {
             writer.reserve_tensor_info(
                 &tensor.name,
                 &dims[..tensor.shape.len()],
-                GgmlType::BF16,
+                destination.codec,
             )?;
         }
         writer.pad_to_alignment()?;
@@ -78,7 +83,7 @@ impl Member<'_> {
             .outputs
             .iter()
             .fold(header.len() as u64, |bytes, dest| {
-                bytes + (dest.tensor().bytes() as u64).next_multiple_of(ALIGNMENT)
+                bytes + (dest.bytes() as u64).next_multiple_of(ALIGNMENT)
             });
         ensure!(
             total <= MAX_NON_ENGRAM_BYTES,
@@ -96,6 +101,12 @@ pub(super) struct Layout<'a> {
 
 fn fields(catalog: &Catalog, generation: &str, producer: &str, vision: bool) -> Fields {
     let mut fields = gguf::metadata(catalog, vision);
+    let profile = catalog.profile;
+    let file_type = if vision {
+        GgufFtype::BF16
+    } else {
+        profile.file_type()
+    };
     fields.extend([
         (PROFILE, M::String(catalog.profile.name().into())),
         (KEY_PRODUCER_VERSION, M::String(producer.into())),
@@ -104,7 +115,7 @@ fn fields(catalog: &Catalog, generation: &str, producer: &str, vision: bool) -> 
             M::String(PAIR_METADATA_SCHEMA_VERSION.into()),
         ),
         (KEY_PAIR_GENERATION, M::String(generation.into())),
-        ("general.file_type", M::U32(GgufFtype::BF16 as u32)),
+        ("general.file_type", M::U32(file_type as u32)),
     ]);
     if vision {
         fields.extend([
@@ -123,10 +134,27 @@ fn fields(catalog: &Catalog, generation: &str, producer: &str, vision: bool) -> 
                 "tokenizer.qwen4.eos_token_ids",
                 M::ArrayI32(EOS.map(|n| n as i32).into()),
             ),
-            ("hf2q.qwen4.body_precision", M::String("BF16".into())),
-            ("hf2q.qwen4.table_precision", M::String("BF16".into())),
+            (
+                "hf2q.qwen4.body_precision",
+                M::String(profile.precision().into()),
+            ),
+            (
+                "hf2q.qwen4.table_precision",
+                M::String(if profile.packed() { "Q8_0" } else { "BF16" }.into()),
+            ),
             ("hf2q.qwen4.mtp_precision", M::String("BF16".into())),
         ]);
+        if profile.packed() {
+            fields.extend([
+                ("general.quantization_version", M::U32(2)),
+                (
+                    "hf2q.qwen4.quant_policy",
+                    M::String("target_experts_ple_q8_0_v1".into()),
+                ),
+                ("hf2q.qwen4.imatrix", M::Bool(false)),
+                ("hf2q.qwen4.protected_precision", M::String("BF16".into())),
+            ]);
+        }
     }
     fields
         .into_iter()
@@ -134,9 +162,17 @@ fn fields(catalog: &Catalog, generation: &str, producer: &str, vision: bool) -> 
         .collect()
 }
 
-fn outputs(mappings: &[Mapping]) -> impl Iterator<Item = Destination<'_>> {
-    mappings.iter().flat_map(|mapping| {
-        (0..mapping.outputs().len()).map(move |index| Destination { mapping, index })
+fn outputs(mappings: &[Mapping], profile: Profile) -> impl Iterator<Item = Destination<'_>> {
+    mappings.iter().flat_map(move |mapping| {
+        mapping
+            .outputs()
+            .iter()
+            .enumerate()
+            .map(move |(index, tensor)| Destination {
+                mapping,
+                index,
+                codec: profile.storage(tensor),
+            })
     })
 }
 
@@ -151,7 +187,7 @@ impl<'a> Layout<'a> {
         let vision = projector.map(|_| Member {
             name: PROJECTOR.into(),
             fields: fields(catalog, generation, producer, true),
-            outputs: outputs(&catalog.vision).collect(),
+            outputs: outputs(&catalog.vision, Profile::B1).collect(),
         });
         let mut metadata = fields(catalog, generation, producer, false);
         if let Some(digest) = projector {
@@ -170,14 +206,20 @@ impl<'a> Layout<'a> {
         let mut bytes = 0;
         let mut table = None;
         let mut count = 0;
-        for dest in outputs(&catalog.text) {
+        for dest in outputs(&catalog.text, catalog.profile) {
             count += 1;
             let tensor = dest.tensor();
             if tensor.name == TABLE {
                 ensure!(table.replace(dest).is_none(), "duplicate PLE table");
                 continue;
             }
-            let size = (tensor.bytes() as u64).next_multiple_of(ALIGNMENT);
+            let width = *tensor.shape.last().context("missing Qwen4 row dimension")?;
+            ensure!(
+                width % dest.codec.block_size() == 0,
+                "partial Qwen4 block in {}",
+                tensor.name
+            );
+            let size = (dest.bytes() as u64).next_multiple_of(ALIGNMENT);
             if bytes + size > MAX_NON_ENGRAM_BYTES - (1 << 20) {
                 groups.push(std::mem::take(&mut current));
                 bytes = 0;

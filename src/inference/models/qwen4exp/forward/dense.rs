@@ -1,9 +1,12 @@
-//! Synchronous C2 control. Each native product settles before the host uses
-//! its result. No per-expert expansion of the original BF16 planes.
+//! Synchronous C2/C3 products. Packed planes stay file backed; selected
+//! experts use logical byte ranges, never expanded roots or padded strides.
 use super::*;
 use mlx_native::ops::{
     dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params},
     dense_mm_f32_f32::{dense_matmul_f32_f32_tensor, DenseMmF32F32Params},
+    quantized_matmul_ggml::{
+        quantized_matmul_ggml_with_policy, GgmlQuantizedMatmulParams, GgmlType,
+    },
 };
 use std::cell::RefCell;
 
@@ -149,6 +152,42 @@ impl<'d> Dense<'d> {
         floats(&out)
     }
 
+    fn packed(
+        &self,
+        w: &MlxBuffer,
+        codec: GgmlType,
+        n: usize,
+        k: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>> {
+        ensure!(!x.is_empty() && x.len() % k == 0, "bad Qwen4 packed input");
+        let m = x.len() / k;
+        let input = upload(self.device, DType::F32, &[m, k], x)?;
+        let out = empty(self.device, DType::F32, &[m, n])?;
+        let mut enc = self.device.command_encoder()?;
+        quantized_matmul_ggml_with_policy(
+            &mut enc,
+            &mut self.pipelines.borrow_mut(),
+            self.device,
+            &input,
+            w,
+            &out,
+            &GgmlQuantizedMatmulParams {
+                m: m.try_into()?,
+                n: n.try_into()?,
+                k: k.try_into()?,
+                ggml_type: codec,
+            },
+            &mlx_native::GgmlRoutingPolicy::default(),
+        )?;
+        enc.commit_and_wait()?;
+        Ok(out
+            .as_logical_slice::<f32>()?
+            .iter()
+            .map(|&v| round(DType::BF16, v))
+            .collect())
+    }
+
     pub fn product(&self, w: &MlxBuffer, x: &[f32]) -> Result<Vec<f32>> {
         if let &[tiles, strips, 16, 64] = w.shape() {
             let (n, k) = (tiles * 16, strips * 64);
@@ -226,6 +265,24 @@ impl<'d> Dense<'d> {
     }
 }
 
+fn expert_bytes(codec: GgmlType, n: usize, k: usize) -> usize {
+    n * (k / codec.block_values() as usize) * codec.block_bytes() as usize
+}
+
+fn packed_expert(
+    weight: &MlxBuffer,
+    codec: GgmlType,
+    [count, n, k]: [usize; 3],
+    expert: usize,
+) -> Result<MlxBuffer> {
+    let stride = expert_bytes(codec, n, k);
+    ensure!(
+        expert < count && weight.data_byte_len() == count * stride,
+        Refusal::Artifact
+    );
+    Ok(weight.slice_view((expert * stride) as u64, stride))
+}
+
 impl<S> Block<'_, S> {
     pub(super) fn weight(&self, suffix: &str) -> Result<&MlxBuffer> {
         self.weights.get(suffix)
@@ -238,7 +295,15 @@ impl<S> Block<'_, S> {
                     Ok(())
                 })
         } else {
-            self.dense.product(self.weight(suffix)?, x)
+            let (weight, codec) = self.weights.plane(suffix)?;
+            if weight.dtype() == DType::U8 {
+                let &[n, k] = weight.shape() else {
+                    anyhow::bail!("bad Qwen4 packed projection rank")
+                };
+                self.dense.packed(weight, *codec, n, k, x)
+            } else {
+                self.dense.product(weight, x)
+            }
         };
         result.with_context(|| format!("Qwen4 block {} {suffix}", self.layer))
     }
@@ -252,9 +317,13 @@ impl<S> Block<'_, S> {
                 });
             }
         }
-        let weight = self.weight(suffix)?;
+        let (weight, codec) = self.weights.plane(suffix)?;
         let shape = weight.shape();
         let count = match shape {
+            &[count, n, k] if weight.dtype() == DType::U8 => {
+                let view = packed_expert(weight, *codec, [count, n, k], expert)?;
+                return self.dense.packed(&view, *codec, n, k, x);
+            }
             &[count, _, _] | &[count, _, _, 16, 64] => count,
             _ => anyhow::bail!("bad Qwen4 expert rank"),
         };
@@ -266,4 +335,63 @@ impl<S> Block<'_, S> {
             .with_shape(shape[1..].to_vec())?;
         self.dense.product(&view, x)
     }
+}
+
+#[test]
+fn packed_expert_stride_includes_scales_and_high_bits() {
+    for (codec, gate, down) in [
+        (GgmlType::Q8_0, 2_228_224, 1_114_112),
+        (GgmlType::Q4_K, 1_179_648, 589_824),
+        (GgmlType::Q6_K, 1_720_320, 860_160),
+    ] {
+        assert_eq!(expert_bytes(codec, 1024, 2048), gate);
+        assert_eq!(expert_bytes(codec, 2048, 512), down);
+    }
+}
+
+#[test]
+#[ignore = "C3 fixed-input packed expert offset products on reserved Metal device"]
+fn c3_native_expert_slices() -> Result<()> {
+    use crate::quantize::ggml_quants::{q4_k, q6_k, q8_0};
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let device = MlxDevice::new()?;
+    let dense = Dense::new(&device);
+    let (count, n, k) = (3, 32, 512);
+    // Constant magnitudes within each plane, opposite signs in adjacent
+    // rows, distinct powers of two across experts. One-hot products make
+    // offset mistakes visible without conflating them with reduction error.
+    let data: Vec<f32> = (0..count * n * k)
+        .map(|i| {
+            let sign = if (i / k) % 2 == 0 { 1. } else { -1. };
+            sign * (1 << (i / (n * k))) as f32
+        })
+        .collect();
+    let mut x = vec![0.; k];
+    x[k - 1] = 1.;
+    for (codec, bytes) in [
+        (GgmlType::Q8_0, q8_0::quantize(&data, k, None)?),
+        (GgmlType::Q4_K, q4_k::quantize(&data, k, None)),
+        (GgmlType::Q6_K, q6_k::quantize(&data, k, None)),
+    ] {
+        let mut weight = empty(&device, DType::U8, &[bytes.len()])?;
+        weight.as_logical_mut_slice::<u8>()?.copy_from_slice(&bytes);
+        let mut oracle = vec![0.; data.len()];
+        mlx_native::gguf::test_only_dequantize(&bytes, codec, &mut oracle)
+            .map_err(|e| anyhow::anyhow!("decoding {codec:?}: {e}"))?;
+        for expert in [2, 0, 1] {
+            let view = packed_expert(&weight, codec, [count, n, k], expert)?;
+            let out = dense.packed(&view, codec, n, k, &x)?;
+            for (row, &value) in out.iter().enumerate() {
+                let expected = oracle[(expert * n + row + 1) * k - 1];
+                assert_ne!(expected, 0.);
+                assert_eq!(
+                    value,
+                    round(DType::BF16, expected),
+                    "{codec:?} {expert}:{row}"
+                );
+            }
+        }
+        assert!(packed_expert(&weight, codec, [count, n, k], count).is_err());
+    }
+    Ok(())
 }

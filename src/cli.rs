@@ -516,10 +516,12 @@ pub struct ConvertCliArgs {
     pub experimental_catalog: Option<String>,
 
     /// Convert a pinned local checkpoint or a verified Inkling bundle.
-    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
-    /// requires --quant bf16 and includes vision unless --text-only. Inkling
-    /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
-    /// directory, including vision and MTP. Only a verified .hf2q.json can
+    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 accepts --quant bf16,
+    /// q8_0 or q4_k_m (qwen4exp-b2: bf16 only). Reduced profiles pack
+    /// target experts and the Q8_0 PLE table without imatrix. Routers,
+    /// GR, vocabulary, MTP and vision remain BF16. Omit vision with --text-only.
+    /// Inkling (inkling2_loop) takes --quant inkling2-source-preserved from
+    /// the HF directory, including vision and MTP. Only a verified Inkling bundle can
     /// be the input to q8_0/q6_k/q5_k_m/q4_k_m. These write a dependent
     /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
     /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration

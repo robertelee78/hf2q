@@ -1,6 +1,6 @@
-//! Source partition → destination order. No floating-point decode, even for
-//! vectors. The SHA-256 of the expected header + source stream + alignment
-//! must match the seal of the finalized, independently read output inode.
+//! Source partition → destination order. C2 planes never pass through float
+//! arithmetic. C3 encodes whole rows only for the selected target experts.
+//! The finalized inode must match the expected header, payloads and padding.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::backends::gguf::types::{MetaValue as M, ALIGNMENT};
 use crate::convert::cli_driver::split_transaction::{GenerationWorkspace, SealedBundleMember};
+use crate::quantize::ggml_quants::GgmlType;
 
 use super::catalog::{Mapping, Tensor};
 use super::hf::Source;
@@ -127,6 +128,8 @@ pub(super) struct StoredTensor {
     absolute_offset: u64,
     bytes: usize,
     sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codec: Option<&'static str>,
 }
 
 impl StoredTensor {
@@ -145,7 +148,8 @@ impl StoredTensor {
                 .map(|t| t.name.clone())
                 .collect(),
             absolute_offset,
-            bytes: dest.tensor().bytes(),
+            bytes: dest.bytes(),
+            codec: (dest.codec != GgmlType::BF16).then(|| dest.codec.name()),
             sha256: hex::encode(hash.finalize()),
         }
     }
@@ -155,6 +159,7 @@ impl StoredTensor {
 /// reader walks physical GGUF members, never reopens the HF checkpoint.
 pub(super) struct Stream {
     scratch: Vec<u8>,
+    wide: Vec<f32>,
     pub tensors: Vec<StoredTensor>,
 }
 
@@ -162,6 +167,7 @@ impl Stream {
     pub fn new() -> Self {
         Self {
             scratch: vec![0; CHUNK],
+            wide: Vec::new(),
             tensors: Vec::new(),
         }
     }
@@ -186,6 +192,14 @@ impl Stream {
             stripes(dest, |input, start, len| {
                 let (file, base) = source.region(input)?;
                 chunks(file, base + start as u64, len, &mut self.scratch, |chunk| {
+                    let packed;
+                    let chunk = if dest.codec == GgmlType::BF16 {
+                        chunk
+                    } else {
+                        let k = *input.shape.last().context("missing expert width")?;
+                        packed = super::quant::encode(dest.codec, k, chunk, &mut self.wide)?;
+                        &packed[..]
+                    };
                     writer.write_tensor_payload_chunk(index, chunk)?;
                     hash.update(chunk);
                     tensor.update(chunk);
@@ -196,7 +210,7 @@ impl Stream {
             writer.finish_tensor_payload(index)?;
             self.tensors
                 .push(StoredTensor::new(member, dest, offset, tensor));
-            let end = offset + dest.tensor().bytes() as u64;
+            let end = offset + dest.bytes() as u64;
             offset = end.next_multiple_of(ALIGNMENT);
             hash.update(&[0; 32][..(offset - end) as usize]);
         }
@@ -232,7 +246,7 @@ impl Stream {
         }
         for &dest in &member.outputs {
             let mut tensor = Sha256::new();
-            let size = dest.tensor().bytes();
+            let size = dest.bytes();
             chunks(file, offset, size, &mut self.scratch, |chunk| {
                 hash.update(chunk);
                 tensor.update(chunk);

@@ -39,7 +39,7 @@ impl Weights {
             }
             Ok(total)
         };
-        // C2 verifies every BF16 layout. D1 owns the appended block and both
+        // C2/C3 verify exact physical layouts. D1 owns the appended block and both
         // untied vocabulary tables; L1 alone owns the table's placement.
         let body = mapped(set.text(), Some(ple::TABLE))?
             .checked_sub(draft.total() as u64)
@@ -97,11 +97,13 @@ fn capacity_plan(
         extensions: extensions(),
         packed: false,
     };
-    match profile {
-        "qwen4exp-bf16" => cache::Plan::new(&identity),
+    use crate::convert::arch::qwen4exp::Profile as Storage;
+    match Storage::from_name(profile)? {
+        Storage::B1 | Storage::Q8 | Storage::Q4 => cache::Plan::new(&identity),
         #[cfg(test)]
-        "qwen4exp-b2-bf16" => cache::tests::tiny(&identity),
-        other => anyhow::bail!("unsupported Qwen4 admission profile: {other}"),
+        Storage::B2 => cache::tests::tiny(&identity),
+        #[cfg(not(test))]
+        Storage::B2 => anyhow::bail!("unsupported Qwen4 admission profile: {profile}"),
     }
 }
 

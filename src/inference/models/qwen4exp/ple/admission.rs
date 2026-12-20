@@ -15,6 +15,10 @@ pub enum Placement {
     SsdPrefetch,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Qwen4 Q8_0 PLE requires ssd-prefetch, not {0:?}")]
+pub(crate) struct UnsupportedPlacement(pub Placement);
+
 impl Placement {
     pub const ALL: [Self; 3] = [Self::Cpu, Self::Gpu, Self::SsdPrefetch];
 }
@@ -129,7 +133,7 @@ impl Descriptor {
     pub(super) fn read_lanes(&self, page: usize) -> usize {
         // A row spans 16 independent heads. Don't schedule extra readers for
         // a table with fewer physical pages than that.
-        (self.rows * self.width * 2).div_ceil(page).min(HEADS)
+        (self.rows * self.row_bytes()).div_ceil(page).min(HEADS)
     }
 
     /// Payload ledger for a single reader; no model mapping, body scratch, or
@@ -147,11 +151,15 @@ impl Descriptor {
             "invalid Qwen4 PLE window or rollback boundary count"
         );
         let pages = |n: usize| n.next_multiple_of(budget.page);
-        let row = self.width * 2;
+        if self.codec == mlx_native::GgmlType::Q8_0 && placement != Placement::SsdPrefetch {
+            return Err(UnsupportedPlacement(placement).into());
+        }
+        let row = self.row_bytes();
         let history_bytes = 4 * self.embedding_width() * TAIL * precision.dtype().size_of();
         let pending_history_bytes = history_bytes * boundaries;
         let hashes = tokens * HEADS * 8;
-        let selected = tokens * HEADS * row;
+        // SSD reads packed bytes; the gathered activation always owns BF16.
+        let selected = tokens * self.embedding_width() * 2;
         let mut staging_bytes = hashes + selected + pending_history_bytes;
         let mut staging_pages_bytes =
             pages(hashes) + pages(selected) + pages(pending_history_bytes);

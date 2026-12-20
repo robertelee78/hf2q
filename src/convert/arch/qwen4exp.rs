@@ -1,4 +1,4 @@
-//! ADR-069: the exact Qwen4 checkpoint and source-preserving split output.
+//! ADR-069: the exact Qwen4 checkpoint and explicit split profiles.
 //! Conversion and inspection are experimental, never runtime registration.
 
 mod catalog;
@@ -6,10 +6,12 @@ mod gguf;
 mod hf;
 mod layout;
 mod publication;
+mod quant;
 mod stream;
-pub(crate) use publication::{convert, VerifiedSet};
+pub(crate) use catalog::Profile;
 #[cfg(test)]
 pub(crate) use publication::open_paired;
+pub(crate) use publication::{convert, VerifiedSet};
 #[cfg(test)]
 mod tests;
 
@@ -25,21 +27,36 @@ use crate::input::hf_download::qwen4::{REPOSITORY, REVISION};
 use catalog::{Catalog, Mapping};
 
 fn open(path: &Path) -> Result<File> {
-    let file = File::options().read(true)
+    let file = File::options()
+        .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path).with_context(|| format!("open {}", path.display()))?;
-    ensure!(file.metadata()?.is_file(), "expected regular file: {}", path.display());
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected regular file: {}",
+        path.display()
+    );
     Ok(file)
 }
 
 pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
     if !path.is_dir() && crate::core::split_artifact::is_split_document_path(path) {
-        ensure!(projector.is_none(), "a Qwen4 split manifest owns its projector; omit --mmproj");
+        ensure!(
+            projector.is_none(),
+            "a Qwen4 split manifest owns its projector; omit --mmproj"
+        );
         return publication::inspect(path);
     }
     let (catalog, inspected) = if path.is_dir() {
-        ensure!(projector.is_none(), "HF Qwen4 headers already include vision; --mmproj requires a text GGUF");
-        (hf::inspect(path)?, "HF config + index + 33 B1 headers (1466 tensors: 1102 text, 31 MTP, 333 vision)")
+        ensure!(
+            projector.is_none(),
+            "HF Qwen4 headers already include vision; --mmproj requires a text GGUF"
+        );
+        (
+            hf::inspect(path)?,
+            "HF config + index + 33 B1 headers (1466 tensors: 1102 text, 31 MTP, 333 vision)",
+        )
     } else {
         let catalog = Catalog::new(&plan())?;
         gguf::inspect(path, &catalog, false).context("Qwen4 text/MTP GGUF catalog")?;

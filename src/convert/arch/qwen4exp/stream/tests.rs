@@ -9,7 +9,7 @@ use std::io::Write;
 
 #[test]
 fn source_profiles_bind_every_weight_and_original_bpe() -> Result<()> {
-    for profile in [Profile::B1, Profile::B2] {
+    for profile in [Profile::B1, Profile::B2, Profile::Q8, Profile::Q4] {
         let inputs = super::super::hf::pins(profile)?;
         let shards: Vec<_> = inputs
             .into_iter()
@@ -61,7 +61,11 @@ fn finite_bf16_bits_survive_chunk_boundaries_and_native_reader() -> Result<()> {
     let member = Member {
         name: "body.gguf".into(),
         fields: vec![],
-        outputs: vec![Destination { mapping, index: 0 }],
+        outputs: vec![Destination {
+            mapping,
+            index: 0,
+            codec: GgmlType::BF16,
+        }],
     };
     let dir = tempfile::tempdir()?;
     let workspace = GenerationWorkspace::create(&dir.path().join("model.hf2q.json"))?;
@@ -86,7 +90,11 @@ fn exact_mtp_rows_qk_temporal_slices_and_numeric_table_parts() -> Result<()> {
     let mut witnessed = 0;
     for mapping in catalog.text.iter().chain(&catalog.vision) {
         for (index, output) in mapping.outputs().iter().enumerate() {
-            let dest = Destination { mapping, index };
+            let dest = Destination {
+                mapping,
+                index,
+                codec: GgmlType::BF16,
+            };
             match output.name.as_str() {
                 "blk.40.nextn.eh_proj.weight" => {
                     let mut n = 0;
@@ -181,7 +189,11 @@ fn short_source_after_first_chunk_remains_private_and_restart_recovers_only_its_
     let member = Member {
         name: "body.gguf".into(),
         fields: vec![],
-        outputs: vec![Destination { mapping, index: 0 }],
+        outputs: vec![Destination {
+            mapping,
+            index: 0,
+            codec: GgmlType::BF16,
+        }],
     };
     let dir = tempfile::tempdir()?;
     let output = dir.path().join("model.hf2q.json");

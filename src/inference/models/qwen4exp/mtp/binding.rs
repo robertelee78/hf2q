@@ -58,31 +58,15 @@ pub struct Descriptor {
     pub capture_width: usize,
 }
 
-// Generation-independent C2 value pins for the B1 revision and reviewed B2
-// source. SHA256 over sorted GGUF name || NUL || lowercase payload SHA256.
-// Hash the verified physical values, not declared source names or shard zero.
-// C2 separately verifies the exact typed geometry, controls and canonical
-// headers. Split identity additionally distinguishes two publications.
-const B1: (&str, &str) = (
-    "b425792a59af0a5604f120c8740a26ab30e98d565c055099e1d3c2c3b876a937",
-    "1edd05ff503fd332d18876914644c6502ca09598944c306fca253e3c6c993a35",
-);
-const B2: (&str, &str) = (
-    "1f46319fdd12bd649243836a93975f977550d3193ca5c95bca938a86724712fc",
-    "131e72eb5427d21bacab04e5d030e3d6d128589d9874287587a39da2538a51be",
-);
-
 impl Descriptor {
     pub(super) fn inspect(set: &VerifiedSet) -> Result<Self> {
         let text = set.text();
         let profile = text
             .metadata_string("hf2q.qwen4.profile")
             .context(Refusal::Architecture)?;
-        let (revision, pins) = match profile {
-            "qwen4exp-bf16" => (REVISION, B1),
-            "qwen4exp-b2-bf16" => ("adr069-b2", B2),
-            _ => return Err(Refusal::Architecture.into()),
-        };
+        ensure!(profile == set.profile.name(), Refusal::Architecture);
+        let revision = set.profile.pick(REVISION, "adr069-b2");
+        let pins = set.profile.pins().context(Refusal::Architecture)?;
         let field = |key| {
             text.metadata_u32(key)
                 .map(|n| n as usize)
@@ -91,26 +75,7 @@ impl Descriptor {
         let block = field("qwen4exp.block_count")? - field("qwen4exp.nextn_predict_layers")?;
         let hidden = field("qwen4exp.embedding_length")?;
         let streams = field("qwen4exp.hyper_connection.count")?;
-        let prefix = format!("blk.{block}.");
-        let mut names = text.tensor_names();
-        names.sort_unstable();
-        let mut target = Sha256::new();
-        let mut draft = Sha256::new();
-        for name in names {
-            let hash = if name.starts_with(&prefix) {
-                &mut draft
-            } else {
-                &mut target
-            };
-            hash.update(name);
-            hash.update([0]);
-            hash.update(
-                set.tensor_sha256(name)
-                    .context("missing verified tensor digest")?,
-            );
-        }
-        let target_payload: Fingerprint = target.finalize().into();
-        let draft_payload: Fingerprint = draft.finalize().into();
+        let (target_payload, draft_payload) = set.payloads()?;
         ensure!(hex::encode(target_payload) == pins.0, Refusal::Target);
         ensure!(hex::encode(draft_payload) == pins.1, Refusal::Revision);
 

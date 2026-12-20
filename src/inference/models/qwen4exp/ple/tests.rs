@@ -42,8 +42,66 @@ pub(crate) fn tiny() -> Result<Descriptor> {
         hash,
         rows,
         width: 1,
+        codec: GgmlType::BF16,
         identity: [2; 32],
     })
+}
+
+#[test]
+fn q8_table_strided_preads_round_once_and_charge_packed_bytes() -> Result<()> {
+    let mut d = tiny()?;
+    d.codec = GgmlType::Q8_0;
+    d.width = 128;
+    d.rows = 16;
+    d.hash = hash([1; HEADS]);
+    let cancel = AtomicBool::new(false);
+    let e = Envelope {
+        tokens: 1,
+        boundaries: 1,
+        ..envelope()
+    };
+    for placement in [Placement::Cpu, Placement::Gpu] {
+        let error = d.load(placement, e, None, &cancel).err().unwrap();
+        assert_eq!(
+            error
+                .downcast_ref::<admission::UnsupportedPlacement>()
+                .unwrap()
+                .0,
+            placement
+        );
+    }
+    let mut expected = Vec::new();
+    let mut encoded = Vec::new();
+    for i in 1..=64 {
+        let scale = half::f16::from_bits(0x3000 + i);
+        encoded.extend(scale.to_le_bytes());
+        for q in -16i8..16 {
+            encoded.push(q as u8);
+            expected.push(half::bf16::from_f32(scale.to_f32() * f32::from(q)).to_bits());
+        }
+    }
+    d.file.write_all_at(&encoded, d.start)?;
+    let mut reader = d.load(Placement::SsdPrefetch, e, None, &cancel)?;
+    assert_eq!(reader.charge().artifact_bytes, 16 * 136);
+    let mut id = cache::tests::identity();
+    id.model_set = d.identity;
+    id.native_mtp = None;
+    id.precision = Precision::Bf16;
+    let slot = Cache::allocate(
+        cache::tests::isolated(&id, true)?,
+        1,
+        Backend::Host,
+        16 << 20,
+    )?;
+    let tokens = [token(0, 7)];
+    let batch = reader.gather(&slot, &tokens, &cancel, || Ok(()))?;
+    assert_eq!(batch.bf16_bits(), expected);
+    assert_eq!(batch.timing().selected_bytes, 16 * 256);
+    assert_eq!(batch.timing().pread_payload_bytes, 16 * 136);
+    d.file
+        .write_all_at(&0x7c00u16.to_le_bytes(), d.start + 136)?;
+    assert!(reader.gather(&slot, &tokens, &cancel, || Ok(())).is_err());
+    Ok(())
 }
 
 fn envelope() -> Envelope {

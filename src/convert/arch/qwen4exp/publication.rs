@@ -40,7 +40,10 @@ struct Receipt<'a> {
     excluded_vision: Vec<&'a str>,
     i64_to_u64: Vec<(&'a str, &'static str)>,
     payload_chunk_bound: usize,
-    bf16: &'a [StoredTensor],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bf16: Option<&'a [StoredTensor]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tensors: Option<&'a [StoredTensor]>,
 }
 
 fn receipt(
@@ -68,8 +71,13 @@ fn receipt(
             _ => None,
         })
         .collect();
+    let packed = catalog.profile.packed();
     let data = serde_json::to_vec(&Receipt {
-        schema: "hf2q.qwen4.source-to-stored.v1",
+        schema: if packed {
+            "hf2q.qwen4.source-to-stored.v2"
+        } else {
+            "hf2q.qwen4.source-to-stored.v1"
+        },
         source: catalog.profile.pick(REVISION, "adr069-b2"),
         source_files: pins,
         profile: catalog.profile.name(),
@@ -79,7 +87,8 @@ fn receipt(
         excluded_vision,
         i64_to_u64,
         payload_chunk_bound: CHUNK,
-        bf16: &stream.tensors,
+        bf16: (!packed).then_some(&stream.tensors),
+        tensors: packed.then_some(&stream.tensors),
     })?;
     ensure!(
         data.len() as u64 <= RECEIPT_BOUND,
@@ -100,12 +109,7 @@ pub(crate) fn convert(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
         "--experimental-family requires HF2Q_UNSAFE_EXPERIMENTS=1"
     );
-    let profile = match family {
-        "qwen4exp" => Profile::B1,
-        "qwen4exp-b2" => Profile::B2,
-        _ => anyhow::bail!("unknown experimental family {family}"),
-    };
-    ensure!(quant == "bf16", "experimental Qwen4 requires --quant bf16");
+    let profile = Profile::requested(family, quant)?;
     ensure!(
         root.is_dir(),
         "experimental Qwen4 requires a local HF checkpoint"
@@ -241,8 +245,8 @@ fn verify_catalog(members: &[super::layout::Member<'_>], file: &GgufFile) -> Res
                 info.shard_index == index
                     && info.shape == tensor.shape
                     && info.offset == cursor
-                    && info.ggml_type == mlx_native::GgmlType::BF16
-                    && info.byte_len == tensor.bytes(),
+                    && info.ggml_type == super::quant::native(output.codec)
+                    && info.byte_len == output.bytes(),
                 "wrong Qwen4 payload layout for {}",
                 tensor.name
             );
@@ -261,11 +265,7 @@ fn verify_catalog(members: &[super::layout::Member<'_>], file: &GgufFile) -> Res
 
 fn open_set(bundle: &ResolvedSplitBundle) -> Result<VerifiedSet> {
     let manifest = bundle.manifest();
-    let profile = match manifest.profile.as_str() {
-        name if name == Profile::B1.name() => Profile::B1,
-        name if name == Profile::B2.name() => Profile::B2,
-        other => anyhow::bail!("not a Qwen4 BF16 split profile: {other}"),
-    };
+    let profile = Profile::from_name(&manifest.profile)?;
     ensure!(
         manifest.text.architecture == ENTRY.arch
             && manifest.text.embedding_length == u64::from(profile.hidden()),
@@ -380,6 +380,7 @@ fn open_set(bundle: &ResolvedSplitBundle) -> Result<VerifiedSet> {
         text,
         projector: vision,
         identity,
+        profile,
         digests: stream
             .tensors
             .into_iter()
@@ -399,6 +400,7 @@ pub(crate) struct VerifiedSet {
     text: GgufFile,
     projector: Option<GgufFile>,
     identity: [u8; 32],
+    pub(crate) profile: Profile,
     digests: std::collections::HashMap<String, String>,
 }
 
@@ -423,7 +425,11 @@ impl VerifiedSet {
             crate::debug::INVESTIGATION_ENV.unsafe_experiments_acked,
             "experimental Qwen4 loading requires HF2Q_UNSAFE_EXPERIMENTS=1"
         );
-        open_set(&resolve(path)?)
+        let set = open_set(&resolve(path)?)?;
+        if set.profile.packed() {
+            set.verify_quantized_payload()?;
+        }
+        Ok(set)
     }
 
     pub fn tensor_sha256(&self, name: &str) -> Option<&str> {
@@ -460,7 +466,13 @@ pub(crate) fn open_paired(path: &Path) -> Result<(GgufFile, GgufFile)> {
 pub(super) fn inspect(path: &Path) -> Result<String> {
     let bundle = resolve(path)?;
     let set = open_set(&bundle)?;
+    if set.profile.packed() {
+        set.verify_quantized_payload()?;
+    }
     let manifest = bundle.manifest();
     Ok(format!("Experimental Qwen4 {}: verified {} text members, {} text/MTP tensors, {} projector tensors\nText-set SHA-256: {}\nVerified complete local membership and stored bytes; no runtime admission.",
         manifest.profile, set.text().shard_count(), set.text().tensor_count(), set.projector().map_or(0, GgufFile::tensor_count), manifest.text.identity_sha256))
 }
+
+#[cfg(test)]
+mod replay;
