@@ -11,6 +11,10 @@ fn loaded() -> Result<(Flash1017, Draft)> {
 }
 
 fn loaded_with_graft(graft: Option<graft::Bank>) -> Result<(Flash1017, Draft)> {
+    loaded_for(graft, 4096)
+}
+
+fn loaded_for(graft: Option<graft::Bank>, context: usize) -> Result<(Flash1017, Draft)> {
     let path = std::env::var_os("MODEL").context("set MODEL")?;
     let bundle = resolve_split_bundle(Path::new(&path))?.context("missing C9a publication")?;
     let companion = bundle
@@ -54,7 +58,7 @@ fn loaded_with_graft(graft: Option<graft::Bank>) -> Result<(Flash1017, Draft)> {
         &draft,
         GpuContext::new()?,
         identity,
-        4096,
+        context,
         2048,
         Modifiers { glp: None, graft },
     )?;
@@ -428,5 +432,46 @@ fn check_joint_verify((mut model, draft): (Flash1017, Draft)) -> Result<()> {
     assert!(model
         .verify_cohort(&oversized, &draft, |_, _| unreachable!())
         .is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires C9a lossless text, DSpark and exclusive M5 Ultra"]
+fn trained_short_query_overlap() -> Result<()> {
+    use super::super::index::OPEN_GATHERS;
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let (mut model, draft) = loaded_for(None, 40_960)?;
+    let end = 32_768;
+    let ids: Vec<u32> = (1000..1000 + end as u32 + 6).collect();
+    let mut pos = 0;
+    while pos < end {
+        let rows = model.encode_group(2048, end - pos).unwrap_or(512);
+        let (run, suffix) = ids[pos..end].split_at(rows);
+        model.encode_solo(0, run, suffix, Some(&draft))?;
+        pos += rows;
+    }
+    let anchor = model.cache_at(0)?.snapshot()?;
+    for width in 2..=6 {
+        let mut expected = None;
+        for enabled in [false, true] {
+            model.release_encode_scratch();
+            model.cache_at(0)?.restore(&anchor)?;
+            let lane = [(0, &ids[end..end + width], &[] as &[ImageSpan], None)];
+            let mut draw = None;
+            OPEN_GATHERS.set(enabled.then_some(0));
+            let result = model.verify_cohort(&lane, &draft, |slot, logits| {
+                assert_eq!(slot, 0);
+                assert!(draw.replace(logits).is_none());
+                Some(width - 1)
+            });
+            let opened = OPEN_GATHERS.replace(Some(0)).unwrap_or(0);
+            result?;
+            assert_eq!(opened > 0, enabled && width <= 4);
+            assert_eq!(model.cache_at(0)?.position(), end + width - 1);
+            let logits = draw.context("missing verifier draw")?;
+            let digest = fingerprint(&mut model, &draft, 0, Some(&logits))?;
+            assert_eq!(expected.get_or_insert(digest), &digest);
+        }
+    }
     Ok(())
 }

@@ -59,16 +59,28 @@ impl<'a> Encode<'a, '_> {
             &[x, qa_norm, kv_norm, phases, self.invalid],
             &[&raw, &qr, &q, &window, self.invalid],
         );
-        // Only overlap the register selectors in the measured joint
-        // publication range. Packed lanes already computed their queries.
-        let deferred = self.rows == 1
-            && (40_961..=73_728).contains(&(self.start + 1))
-            && self.device.name() == "Apple M5 Ultra"
-            && !self.session.encoder_mut().is_capturing()
-            && matches!(
-                self.cfg.layer_plans[layer],
-                LayerPlan::Flash1017 { attention: Some(plan), .. } if plan.index == Source::Produce
-            );
+        // Q-B is independent of the selector. Leave its last write open
+        // only where project_after_index will publish both together.
+        let route = self.cfg.layer_plans[layer];
+        let deferred = match route {
+            LayerPlan::Flash1017 {
+                attention: Some(plan),
+                ..
+            } if plan.index == Source::Produce => match self.rows {
+                1 => {
+                    (40_961..=73_728).contains(&(self.start + 1))
+                        && self.device.name() == "Apple M5 Ultra"
+                }
+                2..=4 if matches!(plan.candidates, Some(Source::Reuse(_))) => {
+                    self.candidate_gather((self.start + self.rows) / route.ratio() as usize)
+                }
+                _ => false,
+            },
+            _ => false,
+        } && !self.session.encoder_mut().is_capturing();
+        #[cfg(test)]
+        let deferred =
+            deferred && (self.rows == 1 || super::super::index::OPEN_GATHERS.get().is_some());
         query::dispatch_ordered(
             self.session.encoder_mut(),
             self.registry,
