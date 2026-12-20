@@ -172,10 +172,17 @@ impl Flash1017 {
     ) -> Result<(Self, Draft)> {
         use super::dspark::{DsparkTargetWeights, DsparkWeights};
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        let model = Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)?;
+        let mut model = Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)?;
         let device = model.ctx.device().clone();
         let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
-        let weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
+        let mut weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
+        if model.served.is_some()
+            && matches!(model.shape, DeepSeek41Shape::Main)
+            && model.ctx.device().name() == "Apple M5 Ultra"
+            && weights.storage() == super::dspark::DsparkStorage::Bf16
+        {
+            weights.pack_projections(model.ctx.split().1)?;
+        }
         let draft = Draft::new(&model, Arc::new(weights))?;
         ensure!(
             draft.block_size() == 5 && max_rows >= 6,

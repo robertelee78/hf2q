@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits};
+use mlx_native::ops::deepseek41_served_linear::DeepSeek41DraftWeights;
 use mlx_native::ops::quantized_matmul_ggml::GgmlType;
 use mlx_native::{MlxBuffer, MlxDevice, MlxError};
 use thiserror::Error;
@@ -115,7 +116,12 @@ pub struct DsparkTensorRef<'a> {
     pub shape: &'a [usize],
 }
 
+// Three stages of Q-B, grouped O-A and O-B, 33 bytes per 32 weights.
+// Reserve the complete companion even when an individual bank stays dense.
+pub(crate) const PACKED_DRAFT_BYTES: u64 = 3 * (32768 * 1280 + 8192 * 4096 + 5120 * 8192) / 32 * 33;
+
 struct Tensor {
+    packed: Option<DeepSeek41DraftWeights>,
     buffer: MlxBuffer,
     ggml_type: GgmlType,
 }
@@ -200,6 +206,7 @@ impl DsparkWeights {
             tensors.insert(
                 spec.name,
                 Tensor {
+                    packed: None,
                     buffer,
                     ggml_type: spec.ggml_type,
                 },
@@ -216,6 +223,37 @@ impl DsparkWeights {
             mapped_segments: mapped.segment_count(),
             _device: device,
         })
+    }
+
+    pub(super) fn pack_projections(
+        &mut self,
+        registry: &mut mlx_native::KernelRegistry,
+    ) -> anyhow::Result<()> {
+        let mut bytes = 0;
+        for layer in 0..self.config.stages {
+            for op in ["q_b", "output_a", "output_b"] {
+                let name = format!("blk.{layer}.attn_{op}.weight");
+                let tensor = self
+                    .tensors
+                    .get_mut(&name)
+                    .ok_or(DsparkLoadError::Lookup { name })?;
+                if let Some(bank) =
+                    DeepSeek41DraftWeights::try_pack(registry, &self._device, &tensor.buffer)?
+                {
+                    bytes += bank.byte_len() as u64;
+                    tensor.packed = Some(bank);
+                }
+            }
+        }
+        anyhow::ensure!(
+            bytes <= PACKED_DRAFT_BYTES,
+            "DSpark projection budget exceeded"
+        );
+        Ok(())
+    }
+
+    pub(super) fn packed_projection(&self, name: &str) -> Option<&DeepSeek41DraftWeights> {
+        self.tensors.get(name)?.packed.as_ref()
     }
 
     pub fn config(&self) -> &DsparkConfig {

@@ -777,6 +777,19 @@ impl<'a> Encode<'a, '_> {
             )?;
             let tail = rows % SPAN;
             let vector = grouped && vector_output_tail(rows);
+            if let (true, GraphWeights::Draft(draft)) = (vector && rows == 5, self.weights) {
+                if let Some(codes) = draft.packed_projection(&name) {
+                    self.session.barrier_between(&[input], &[&out]);
+                    codes.dispatch(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        input,
+                        &out,
+                    )?;
+                    return Ok(out);
+                }
+            }
             self.project_spans(input, weights, &out, if vector { tail } else { 0 }, vector)?;
             return Ok(out);
         }
