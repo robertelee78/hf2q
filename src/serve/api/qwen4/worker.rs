@@ -115,7 +115,7 @@ impl Graph for Lane<'_> {
         let mut cursor = cached;
         while cursor < ids.len() {
             ensure!(!cancel(), "cancelled Qwen4 prefill");
-            let count = Slot::prefill_rows(cursor, ids.len()).min(limit);
+            let count = self.slot.prefill_rows(cursor, ids.len()).min(limit);
             self.slot.checkpoint(ids.len())?;
             self.step(
                 &ids[cursor..cursor + count],

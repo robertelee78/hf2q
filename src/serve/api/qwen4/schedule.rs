@@ -91,7 +91,7 @@ impl Seat {
         };
         let prompt = turn.decoder.req.prompt.len();
         if self.cursor < prompt {
-            Demand::Prefill(Slot::prefill_rows(self.cursor, prompt))
+            Demand::Prefill(self.slot.prefill_rows(self.cursor, prompt))
         } else {
             Demand::Decode
         }

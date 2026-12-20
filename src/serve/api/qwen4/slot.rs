@@ -18,35 +18,23 @@ pub(super) struct Slot {
     // match when the generated rows do not.
     prompt: Prompt,
     ancestor: Prompt,
+    // Desired boundary for this prefill, not evidence of a cache hit.
+    cut: Option<usize>,
 }
 
-fn matching(
-    cache: &Cache,
-    mark: &Prompt,
-    ancestor: &Prompt,
-    prompt: &[u32],
-) -> Result<Option<usize>> {
+fn common_prefix(cache: &Cache, prompt: &[u32]) -> Result<usize> {
     let rows = cache.progress().target.physical;
-    // All live boundaries share one ledger. Scan it once, leaving at
-    // least the final input for the sampler.
-    let cuts = [Some(rows), mark.rows(cache), ancestor.rows(cache)];
-    let best = |prefix| {
-        cuts.into_iter()
-            .flatten()
-            .filter(|&n| n < prompt.len() && n <= prefix)
-            .max()
-    };
-    let Some(limit) = best(rows) else {
-        return Ok(None);
-    };
     let positions = cache.positions(Stream::Target)?;
     ensure!(positions.len() == rows, "corrupt Qwen4 prefix length");
+    // Leave the last input for the sampler. A mismatch earlier than
+    // that is a useful fork even if no saved state reaches it yet.
+    let limit = rows.min(prompt.len() - 1);
     for (i, (token, &id)) in positions.take(limit).zip(prompt).enumerate() {
         if token?.id != id {
-            return Ok(best(i));
+            return Ok(i);
         }
     }
-    Ok(Some(limit))
+    Ok(limit)
 }
 
 impl Slot {
@@ -58,6 +46,7 @@ impl Slot {
             current: None,
             prompt: Prompt::default(),
             ancestor: Prompt::default(),
+            cut: None,
         }
     }
 
@@ -94,11 +83,21 @@ impl Slot {
             !prompt.is_empty() && prompt.len() <= self.context,
             "invalid Qwen4 prompt length"
         );
+        self.cut = ancestor_cut(prompt.len());
         if let Some(current) = &mut self.current {
             if current.plan().fingerprint() == plan.fingerprint() {
-                if let Some(rows) = matching(current, &self.prompt, &self.ancestor, prompt)? {
-                    if rows != current.progress().target.physical {
-                        if self.prompt.rows(current) == Some(rows) {
+                let prefix = common_prefix(current, prompt)?;
+                let end = current.progress().target.physical;
+                if self.cut.is_some() && (1..end.min(prompt.len() - 1)).contains(&prefix) {
+                    // Retain the observed fork during refill. Never count
+                    // recomputed rows as reused, even on a full miss.
+                    self.cut = Some(prefix);
+                }
+                let mark = self.prompt.rows(current);
+                let cuts = [Some(end), mark, self.ancestor.rows(current)];
+                if let Some(rows) = cuts.into_iter().flatten().filter(|&n| n <= prefix).max() {
+                    if rows != end {
+                        if mark == Some(rows) {
                             self.prompt.rewind_preserving(current, &mut self.ancestor)?;
                         } else {
                             self.ancestor.rewind(current)?;
@@ -129,8 +128,8 @@ impl Slot {
 
     /// Both workers must stop before crossing either live mark, even
     /// when a scheduler grant straddles it or starts at a warm prefix.
-    pub(super) fn prefill_rows(cursor: usize, len: usize) -> usize {
-        if let Some(cut) = ancestor_cut(len).filter(|&cut| cursor < cut) {
+    pub(super) fn prefill_rows(&self, cursor: usize, len: usize) -> usize {
+        if let Some(cut) = self.cut.filter(|&cut| cursor < cut) {
             return cut - cursor;
         }
         (len - cursor - 1).max(1)
@@ -141,7 +140,7 @@ impl Slot {
         let cursor = active.progress().target.physical;
         if cursor + 1 == len {
             self.prompt.save(active, self.anchor)?;
-        } else if ancestor_cut(len) == Some(cursor) {
+        } else if self.cut == Some(cursor) {
             self.ancestor.save(active, self.anchor)?;
         }
         Ok(())
@@ -190,17 +189,31 @@ mod tests {
         let bytes = plan.bytes(1537, false)?.total()?;
         let zero = vec![0; bytes];
         let mut tokens = Vec::new();
-        assert_eq!(Slot::prefill_rows(0, 257), 256);
         for (len, grant) in [(258, 1), (385, 37), (1536, 128), (1537, 256)] {
             let mut slot = Slot::new(1537, bytes, plan.prompt_bytes()?);
             let mut ids = vec![7; len];
             let cut = len - 128;
-            for (id, expected) in [(7, 0), (7, len - 1), (8, cut), (8, len - 1), (9, cut)] {
-                ids[cut] = id;
+            for (at, id, expected) in [
+                (cut, 7, 0),
+                (cut, 7, len - 1),
+                (cut, 8, cut),
+                (cut, 8, len - 1),
+                (cut, 9, cut),
+                // First edit after the saved cut, then a deeper edit
+                // requiring a full refill. Repeats must preserve each fork.
+                (cut + 13, 8, cut),
+                (cut + 13, 8, len - 1),
+                (cut + 13, 7, cut + 13),
+                (cut - 1, 8, 0),
+                (cut - 1, 8, len - 1),
+                (cut - 1, 7, cut - 1),
+                (cut - 1, 9, cut - 1),
+            ] {
+                ids[at] = id;
                 let mut cursor = slot.select(Backend::Host, plan.clone(), &ids)?;
                 assert_eq!(cursor, expected);
                 while cursor < len {
-                    let count = Slot::prefill_rows(cursor, len).min(grant);
+                    let count = slot.prefill_rows(cursor, len).min(grant);
                     slot.checkpoint(len)?;
                     super::super::worker::tokens(&mut tokens, cursor, &ids[cursor..cursor + count]);
                     let cache = slot.cache()?;
@@ -213,10 +226,13 @@ mod tests {
                 }
                 slot.finish(true)?;
             }
-            ids[cut - 1] ^= 1;
+            slot.finish(false)?;
             assert_eq!(slot.select(Backend::Host, plan.clone(), &ids)?, 0);
             assert_eq!(slot.ancestor.rows(slot.current.as_ref().unwrap()), None);
+            assert_eq!(slot.prefill_rows(0, len), cut);
             slot.finish(false)?;
+            slot.select(Backend::Host, plan.clone(), &ids[..257])?;
+            assert_eq!(slot.prefill_rows(0, 257), 256);
         }
         Ok(())
     }
