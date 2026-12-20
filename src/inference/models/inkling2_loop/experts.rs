@@ -390,8 +390,13 @@ fn group_shape(stride: u32, valid: &[u32]) -> Option<[usize; 2]> {
     grouped_words(stride as usize * valid.len())
 }
 
+fn reconstruction(format: Format, rows: usize) -> Option<[usize; 2]> {
+    (format == Format::Nv && rows == 1).then_some([S, H])
+}
+
 pub struct Workspace {
     grouped: Option<Grouped>,
+    reconstructed: Option<MlxBuffer>,
     format: Format,
     rows: usize,
     pub(super) logits: MlxBuffer,
@@ -416,10 +421,12 @@ impl Workspace {
             let (c, s) = f.activation(k);
             c + s + f.factor()
         };
-        let extra = group_shape(stride, valid).map_or(0, |[map, pairs]| 4 * (map + pairs));
-        Ok(extra
-            + stride as usize
-                * valid.len()
+        let rows = stride as usize * valid.len();
+        let grouped = group_shape(stride, valid).map_or(0, |[map, pairs]| 4 * (map + pairs));
+        let direct = reconstruction(f, rows).map_or(0, |[s, k]| 4 * s * k);
+        Ok(grouped
+            + direct
+            + rows
                 * (4 * E + 8 * S + activation(K) + S * activation(H) + 2 * S * (2 * K + H) + 6 * K))
     }
     pub fn new(
@@ -444,6 +451,9 @@ impl Workspace {
         };
         Ok(Self {
             grouped,
+            reconstructed: reconstruction(format, rows)
+                .map(|shape| alloc(d, DType::F32, &shape))
+                .transpose()?,
             format,
             rows,
             logits: alloc(d, DType::F32, &[rows, E])?,
@@ -540,6 +550,22 @@ impl Workspace {
             },
             None => op::Packed::Mxfp8(&layer.up),
         };
+        let mut first = self.first.destination();
+        let mut source = self.first.source();
+        let mut second = self.second.destination();
+        let mut slotted = self.second.source();
+        if let Some(values) = self
+            .reconstructed
+            .as_ref()
+            .filter(|_| !capture_mid && layer.gate_up.weights.shape().len() == 4)
+        {
+            // Both projections consume the quantizer's selected reconstruction.
+            // W13 finishes before reduction writes accumulated; W2 needs all eight slots.
+            first.codes = &self.accumulated;
+            source.codes = &self.accumulated;
+            second.codes = values;
+            slotted.codes = values;
+        }
         b.dispatch_router(e, r, d, input, &layer.router, &self.logits, status)?;
         b.dispatch_top8_and_pack(
             e,
@@ -550,7 +576,7 @@ impl Workspace {
             &self.ids,
             &self.weights,
             input,
-            self.first.destination(),
+            first,
             status,
         )?;
         // The same workspace may be reused with new valid prefixes. Never
@@ -603,23 +629,17 @@ impl Workspace {
                 gate: layer.gate_up.arg(),
                 up,
             },
-            self.first.source(),
+            source,
             &self.w13,
         )?;
         if layer.is_nv() && !capture_mid {
-            q.dispatch_swiglu_nvfp4(e, r, d, &self.w13, self.second.destination(), status)?;
+            q.dispatch_swiglu_nvfp4(e, r, d, &self.w13, second, status)?;
         } else {
             b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
             q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
         }
         if let Some(down) = down {
-            project(
-                e,
-                r,
-                op::Projection::W2(down.arg()),
-                self.second.source(),
-                &self.down,
-            )?;
+            project(e, r, op::Projection::W2(down.arg()), slotted, &self.down)?;
         }
         Ok(())
     }

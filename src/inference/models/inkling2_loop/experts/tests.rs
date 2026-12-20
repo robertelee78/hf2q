@@ -19,7 +19,13 @@ fn physical_bank_and_lane_admission() -> Result<()> {
             Layer::bytes(p)?,
             128 * (4612 + 2304 * (row + row / 2) + scales)
         );
-        let token = Workspace::bytes(p, 1, &[1])?;
+        let token = Workspace::bytes(p, 2, &[2])? / 2;
+        let slot_values = if Format::layer(p)? == Format::Nv {
+            8 * 1152 * 4
+        } else {
+            0
+        };
+        assert_eq!(Workspace::bytes(p, 1, &[1])?, token + slot_values);
         assert_eq!(Workspace::bytes(p, 17, &[17, 1, 0, 3])?, 68 * token);
         // Grouped scratch is paid once for both projections, not for a
         // masked cohort or one-row decode. Both formats stage activations.
@@ -127,8 +133,11 @@ impl Control<'_> {
         assert!(error <= 0.006 * norm && delta <= 0.003 * peak, "{name}");
         Ok(())
     }
-    fn planes(&self, run: usize, name: &str, planes: &Planes) -> Result<()> {
+    fn planes(&self, run: usize, name: &str, planes: &Planes, packed: bool) -> Result<()> {
         for (key, b) in [("codes", &planes.codes), ("scales", &planes.scales)] {
+            if !packed && key == "codes" {
+                continue;
+            }
             let expected = self.data(&format!("{name}.{key}"), Dtype::U8)?;
             let bytes = b.as_slice::<u8>()?;
             self.exact(run, name, key, bytes, expected);
@@ -201,6 +210,7 @@ impl Control<'_> {
                 true,
             )
             .is_err());
+        let mut captured = [Vec::new(), Vec::new()];
         for run in 0..3 {
             let sentinel = if run == 2 { 0x80000000 } else { 0 };
             status.as_mut_slice::<u32>()?[0] = sentinel;
@@ -233,7 +243,21 @@ impl Control<'_> {
                 .data("ids", Dtype::I64)?
                 .chunks_exact(8)
                 .map(|b| i64::from_le_bytes(b.try_into().unwrap()))));
-            self.planes(run, "first", &w.first)?;
+            let packed = run == 0 || !bank.is_nv();
+            self.planes(run, "first", &w.first, packed)?;
+            // Uncaptured NV writes reconstructions instead of codes. Require both
+            // projections to match the independently checked packed pass exactly.
+            for ((name, buffer), reference) in [("w13", &w.w13), ("down", &w.down)]
+                .into_iter()
+                .zip(&mut captured)
+            {
+                let bytes = bytemuck::cast_slice(buffer.as_slice::<u16>()?);
+                if run == 0 {
+                    reference.extend_from_slice(bytes);
+                } else {
+                    self.exact(run, name, "packed_projection", bytes, reference);
+                }
+            }
             for (site, values) in [
                 ("router", &w.logits),
                 ("weights", &w.weights),
@@ -244,10 +268,10 @@ impl Control<'_> {
             ] {
                 self.compare(run, site, values)?;
             }
-            if run == 0 || !bank.is_nv() {
+            if packed {
                 self.compare(run, "mid", &w.mid)?;
             }
-            self.planes(run, "second", &w.second)?;
+            self.planes(run, "second", &w.second, packed)?;
         }
         Ok(())
     }

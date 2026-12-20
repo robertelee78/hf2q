@@ -188,7 +188,10 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// selection and Inkling attention and expert checks leave Gemma routing unchanged.
 /// Re-reviewed 0.29.38 -> 0.29.39 (`7c7492e` -> `4eed6b1`): Qwen4 grouped delta
 /// and QSA pipelines do not change Gemma routing or selection.
-pub const WITNESS_NATIVE_VERSION: &str = "0.29.39";
+/// Re-reviewed 0.29.39 -> 0.29.48 (`4eed6b1` -> `00eb4ea`): DeepSeek dispatch,
+/// opt-in residency preparation and Inkling expert panels leave both Gemma
+/// routing witness ops and all four selection shaders unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.48";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
