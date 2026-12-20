@@ -23,7 +23,31 @@ use mlx_native::ops::deepseek41_indexer::{
 };
 use mlx_native::ops::{elementwise::scalar_mul_f32_with_precision, ActivationPrecision};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static OPEN_GATHERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
+}
+
 impl Encode<'_, '_> {
+    pub(super) fn candidate_gather(&self, width: usize) -> bool {
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            return false;
+        };
+        if self.served.is_none()
+            || extra.candidate_block_size != 8
+            || extra.candidate_top_k_blocks != 2048
+        {
+            return false;
+        }
+        // Short queries cannot amortize dense scoring. Wide prefill wins
+        // with contiguous keys until the prefix spans two candidate windows.
+        if self.rows <= 6 {
+            width >= 2048 * 8 && self.device.name().starts_with("Apple M5")
+        } else {
+            width >= 2 * 2048 * 8 && self.device.name() == "Apple M5 Ultra"
+        }
+    }
+
     pub(super) fn shared_attention(
         &mut self,
         layer: usize,
@@ -141,20 +165,7 @@ impl Encode<'_, '_> {
         // The source layer still scores every key. Later layers can select
         // directly in its candidate set, retaining the original causal IDs.
         if let Some(Candidates::Reuse(mask)) = &step.candidates {
-            // A short query does not amortize a dense launch. During wide
-            // prefill, sharing contiguous keys still wins at small prefixes.
-            let gather = if self.rows <= 6 {
-                width >= 2048 * 8 && self.device.name().starts_with("Apple M5")
-            } else {
-                // Gather wins across full and partial tiles once the prefix
-                // spans twice the candidate window.
-                width >= 2 * 2048 * 8 && self.device.name() == "Apple M5 Ultra"
-            };
-            if self.served.is_some()
-                && gather
-                && extra.candidate_block_size == 8
-                && extra.candidate_top_k_blocks == 2048
-            {
+            if self.candidate_gather(width) {
                 let scratch = alloc(
                     self.device,
                     DType::F32,
@@ -171,6 +182,10 @@ impl Encode<'_, '_> {
                     self.session
                         .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
                     let gather = if deferred {
+                        #[cfg(test)]
+                        if self.rows > 1 {
+                            OPEN_GATHERS.set(OPEN_GATHERS.get().map(|n| n + 1));
+                        }
                         mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_served_index_gather_open
                     } else {
                         dispatch_deepseek41_served_index_gather
