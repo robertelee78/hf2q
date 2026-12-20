@@ -1205,6 +1205,12 @@ and [uninstrumented replay](https://github.com/robertelee78/hf2q/issues/603#issu
 support reducing occasional long submission stalls, not a guaranteed
 residency deadline or higher steady-state throughput.
 
+On the same wide profile a single full 512-row text Replay also keeps
+BF16 embeddings and residuals. As on wide Replay, submit the independent
+first layer while the Engram rows are fetched. This preserves the 128-row
+decoder window, router and recovery cut. The [paired control](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7894942404)
+measures that transaction with a real cached suffix, not server TTFT.
+
 The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887552741) and
 [1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7887980032) measurements on instrumented
 0.29.44 include a solo cold retrieval before each four-slot run. Maximum
