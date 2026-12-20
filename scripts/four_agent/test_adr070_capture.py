@@ -9,6 +9,7 @@ from tokenizers.models import WordLevel
 
 from adr070_answers import assess, first_difference, forced, render, shared_text
 from adr070_capture import CONTROL, SOURCE, VOCAB, next_token, record
+from adr070_terminals import compare, review
 
 
 class PanelRows(unittest.TestCase):
@@ -127,6 +128,42 @@ class PanelRows(unittest.TestCase):
         self.assertEqual(first_difference([4, 5], [4]), 1)
         self.assertEqual(first_difference([4, 3], [4, 5]), 1)
         self.assertIsNone(first_difference([4], [4]))
+
+
+class NativeTerminals(unittest.TestCase):
+    def test_nonparallel_end_is_not_a_second_token_or_a_sampled_eos(self):
+        role = render.ROLE['assistant']
+        call = [role, 0, render.CALL, 1, render.END]
+        gold = call + [render.EOS]
+        ids = [role, render.THINK, render.END] + call
+        end = compare(gold, ids, 'tool_calls', render.END)
+        self.assertEqual((end['generated'], end['selected'], end['first_difference'],
+                          end['first_after_empty_think']), (8, 8, 1, 5))
+        self.assertTrue(end['only_forced_eos_after_framing'])
+        eos = compare(gold, ids, 'tool_calls', render.EOS)
+        self.assertEqual((eos['generated'], eos['selected']), (8, 9))
+        self.assertIsNone(eos['first_after_empty_think'])
+        for changed in (ids + [render.END], ids[:-2] + [2, render.END]):
+            self.assertFalse(compare(gold, changed, 'tool_calls', render.END)['only_forced_eos_after_framing'])
+        self.assertFalse(compare(gold, call, 'length', render.END)['only_forced_eos_after_framing'])
+        with self.assertRaisesRegex(ValueError, 'terminal'):
+            compare(gold, call[:-1], 'tool_calls', render.END)
+        with self.assertRaisesRegex(ValueError, 'generated IDs'):
+            compare(gold, gold, 'tool_calls', render.EOS)
+
+    def test_trace_must_identify_every_original_prompt(self):
+        item = dict(ids=[4, 5, 9, render.EOS], prompt=2, continuation=2)
+        pair = [dict(id='a', stage='prompt', ids=[4, 5], terminal=None, cached=0),
+                dict(id='a', stage='stop', ids=[9], terminal=render.EOS, cached=0)]
+        self.assertIsNone(review(item, {'a': pair}, 1)[0]['first_difference'])
+        with self.assertRaisesRegex(ValueError, 'request set'):
+            review(item, {'a': pair}, 2)
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            review(item, {'a': pair + pair}, 1)
+        with self.assertRaisesRegex(ValueError, 'prompt'):
+            review(item, {'a': [dict(pair[0], ids=[4, 6]), pair[1]]}, 1)
+        with self.assertRaisesRegex(ValueError, 'cache'):
+            review(item, {'a': [pair[0], dict(pair[1], cached=1)]}, 1)
 
 
 class FreeResponses(unittest.TestCase):
