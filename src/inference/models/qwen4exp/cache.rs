@@ -5,6 +5,7 @@
 mod image;
 mod plan;
 mod position;
+mod prompt;
 mod transaction;
 
 pub use image::{Anchor, AnchorKey};
@@ -13,6 +14,7 @@ pub use plan::{
     Precision, Steering, Stream,
 };
 pub use position::{Cursor, Progress, Token};
+pub(crate) use prompt::Prompt;
 pub use transaction::{Payload, Prepared, Request, Transaction};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -86,6 +88,8 @@ impl Storage {
 pub struct Ticket {
     owner: Uuid,
     revision: u64,
+    // Revision of the last non-append publication on this owner.
+    branch: u64,
 }
 
 pub struct Cache {
@@ -135,6 +139,7 @@ impl Cache {
             ticket: Ticket {
                 owner: Uuid::new_v4(),
                 revision: 0,
+                branch: 0,
             },
             storage,
         }
@@ -384,7 +389,7 @@ impl Cache {
             Destinations {
                 slices,
                 progress: &mut self.progress,
-                revision: &mut self.ticket.revision,
+                ticket: &mut self.ticket,
             },
             exchanges,
         ))
@@ -440,7 +445,7 @@ struct Exchange<'c, 's> {
 struct Destinations<'a> {
     slices: Vec<&'a mut [u8]>,
     progress: &'a mut Progress,
-    revision: &'a mut u64,
+    ticket: &'a mut Ticket,
 }
 
 impl Destinations<'_> {
@@ -448,12 +453,17 @@ impl Destinations<'_> {
         for (dst, src) in self.slices.iter_mut().zip(sources) {
             dst[..src.len()].copy_from_slice(src);
         }
+        self.rebranch(progress);
+    }
+
+    fn rebranch(self, progress: Progress) {
+        self.ticket.branch = self.ticket.revision + 1;
         self.publish(progress);
     }
 
     fn publish(self, progress: Progress) {
         *self.progress = progress;
-        *self.revision += 1;
+        self.ticket.revision += 1;
     }
 }
 

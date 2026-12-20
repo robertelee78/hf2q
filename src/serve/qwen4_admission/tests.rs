@@ -180,6 +180,18 @@ fn native_mtp_and_every_qsa_layer_keep_full_context_in_all_lanes() -> Result<()>
     );
     assert_eq!(terms.all_slots_committed, 4 * slot.committed);
     assert_eq!(terms.all_slots_anchors, 4 * slot.anchor);
+    // The mark contains all fixed planes, including codecs and both
+    // streams' tails, but only one provisional row per QSA pool.
+    let mutable = slot.recurrent_f32
+        + slot.convolution
+        + slot.draft_and_capture
+        + slot.provisional_codecs
+        + 11 * (128 * 2 + 4 * 256 * 2)
+        + size_of::<cache::Prompt>() as u64;
+    assert_eq!(
+        slot.anchor,
+        mutable.next_multiple_of(capacity().page as u64)
+    );
     assert!(terms.all_slots_pending_except_reader >= 4 * 8 * slot.recurrent_f32);
     assert_eq!(ledger.total(), 0);
     Ok(())
@@ -332,15 +344,20 @@ fn charged_slot_holds_a_real_anchor_and_rollback_at_every_cut() -> Result<()> {
         assert_eq!(state.progress().target.physical, retain);
         assert_eq!(state.progress().mtp.physical, retain);
     }
-    let image = state.snapshot(slot.anchor as usize)?;
+    let mut prompt = cache::Prompt::default();
+    prompt.save(&state, slot.anchor as usize)?;
+    let ticket = state.ticket();
+    prompt.rewind(&mut state)?;
+    assert_ne!(ticket, state.ticket());
+    assert_eq!(state.progress().target.physical, 8);
+    assert_eq!(state.progress().mtp.physical, 8);
     assert_eq!(
-        image.bytes.len(),
-        state.owned().total()? + cache::Anchor::OVERHEAD
-    );
-    assert_eq!(
-        image.bytes.len().next_multiple_of(capacity().page) as u64,
+        cache.prompt_bytes()?.next_multiple_of(capacity().page) as u64,
         slot.anchor
     );
+    let full = state.owned().total()? + cache::Anchor::OVERHEAD;
+    assert_eq!(state.snapshot(full)?.bytes.len(), full);
+    assert!(state.snapshot(full - 1).is_err());
     Ok(())
 }
 
