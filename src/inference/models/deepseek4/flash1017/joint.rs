@@ -769,6 +769,11 @@ impl Flash1017 {
                 if layer == 0 && (encode_lead || pending.is_some()) {
                     // Even with primed rows, overlap layer zero with encoding
                     // the tail. All Engram consumers stay in that tail.
+                    if whole && total == 8192 && lanes[0].step == Step::Encode {
+                        // Prepare the changed set before Metal schedules the
+                        // first command following a long, fully drained span.
+                        graph.device.prepare_pending_residency();
+                    }
                     prefix = graph.submit_layer_prefix()?;
                     if !late && !primed {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
