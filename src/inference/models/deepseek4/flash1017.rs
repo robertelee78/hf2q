@@ -16,6 +16,7 @@ mod hc;
 pub(crate) mod imatrix;
  mod index;
 mod joint;
+pub(crate) use joint::Flight;
 #[cfg(test)]
 mod joint_tests;
 mod linear;

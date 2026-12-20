@@ -1131,18 +1131,35 @@ proposal pools and recovery remain additional charges. Total required
 bytes: 424,152,399,237 and 437,574,172,037 respectively. This does not
 select a default or establish B6 speed.
 
-[DSpark resource update](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7874824150): at these same two endpoints the
-16-window policy retains 2,048 joint rows and a 512-row Replay/Last lane.
-One active text prompt may group 4,096 or 8,192 whole Encode rows,
-leaving at least 384 before the next recovery boundary. A second request
-or cancellation waits for the current group, not the entire prompt.
-All four arenas, shared Engram staging and draft taps are provisioned at
-8,192. Plain fallback retains its own 2,048-row plan and measurements.
-The new 0.29.37 measurements include one solo cold retrieval before each
-four-slot run. Maximum load excess 21,056,402,880 B,
-carried 9,578,905,600 B and fresh 8,637,906,944 B fit the unchanged allowances.
-With vision active, total required bytes are 424,841,411,973 and
-438,263,184,773, respectively. These are capacity results, not B6 speed.
+The [wide DSpark policy](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7874824150)
+retains 2,048 aggregate joint rows and a 512-row lane for Replay and Last
+at 16 windows. One active text prompt may group 4,096 or 8,192 whole
+Encode rows, leaving at least 384 before the next recovery boundary.
+It may also finish the span with one 2,049–8,192-row Replay if the final
+512-row lane is full or has at least 384 rows. Only the last 128 rows
+rebuild the decoder and draft windows. Never cross the recovery cut or
+fold the final token into the preceding span. At a group boundary the worker
+can admit a new request or drop a cancelled one. With live decoders and
+another large text prompt, the M5 Ultra may yield between complete encoder
+layers. Keep the incomplete prompt in its original slot; expose no prefix
+or draft cursor until the entire span commits. An interrupted append that
+is dropped must recover from a compatible anchor or start cold. Vision,
+GLP and graft work cannot start an interrupted span.
+
+All four arenas, shared Engram staging and draft taps are provisioned for
+8,192 rows. Four 512-row text Encode lanes may retain BF16 residuals and
+fuse collapse with normalization. Reserve 493,092,864 additional bytes
+for packed draft attention and shared feed-forward projections, even when
+an inexact bank stays dense. Plain fallback retains its own 2,048-row plan
+without that charge.
+
+The [512K](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7884759200) and
+[1M](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7885150769) measurements on instrumented
+0.29.42 include a solo cold retrieval before each four-slot run. Maximum
+load excess 21,056,501,184 B, carried 9,411,395,584 B and fresh 8,637,906,944 B fit the
+unchanged allowances. With the projector resident, total required bytes
+are 425,334,504,837 and 438,756,277,637, respectively. These are capacity results,
+not B6 speed.
 
 Repository ownership: hf2q.
 

@@ -199,13 +199,19 @@ impl Encode<'_, '_> {
                         output,
                     )
                 };
-                if self.split_router {
+                if self.split_router && self.rows >= 2048 {
                     // At 1707 rows native switches from 2048-wide partial
                     // sums to a single K fold. Keep the 512-row arithmetic
                     // on disjoint views; the routed products stay wide.
-                    for stripe in 0..self.rows / 1024 {
-                        let input = sweep::lane(x, stripe, 1024, self.shape.hidden_dim())?;
-                        let output = sweep::lane(&out, stripe, 1024, n)?;
+                    for first in (0..self.rows).step_by(1024) {
+                        let rows = (self.rows - first).min(1024);
+                        let stripe = |buf: &MlxBuffer, cols: usize| {
+                            let offset = first * cols * buf.dtype().size_of();
+                            buf.slice_view(offset as u64, rows * cols)
+                                .with_shape(vec![rows, cols])
+                        };
+                        let input = stripe(x, self.shape.hidden_dim())?;
+                        let output = stripe(&out, n)?;
                         route(&input, &output)?;
                     }
                     self.session.barrier();

@@ -382,7 +382,10 @@ impl Encode<'_, '_> {
                 if vector
                     && round_output
                     && rows == 5
-                    && matches!((k, n), (1280, 32768) | (8192, 5120)) =>
+                    && matches!(
+                        (k, n),
+                        (1280, 32768) | (8192 | 2304, 5120) | (5120, 1280 | 2304)
+                    ) =>
             {
                 draft.packed_projection(name)
             }

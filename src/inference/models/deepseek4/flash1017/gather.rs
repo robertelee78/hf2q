@@ -4,6 +4,8 @@ use super::*;
 
 pub(super) enum LayerRows<'a> {
     Ready(&'a [half::bf16]),
+    // Second table retained while the shared reader serves decoding slots.
+    Retained(&'a MlxBuffer),
     Deferred(&'a mut TailRows),
 }
 
@@ -60,23 +62,41 @@ impl Encode<'_, '_> {
         else {
             return Ok(None);
         };
-        let mut gathered = alloc_persistent(
-            self.device,
-            DType::BF16,
-            vec![self.rows, width],
-            "Engram layer rows",
-        )?;
+        let gathered;
         let binding = match selected {
             LayerRows::Ready(rows) => {
-                upload(&mut gathered, rows, slot, width)?;
+                gathered = gather_rows(self.device, self.rows, width, slot, rows)?;
                 &gathered
+            }
+            LayerRows::Retained(rows) => {
+                ensure!(
+                    slot == 1 && rows.shape() == [self.rows, width],
+                    "invalid retained Engram rows"
+                );
+                rows
             }
             LayerRows::Deferred(tail) => {
                 ensure!(tail.0[slot].is_none(), "duplicate verification Engram slot");
-                tail.0[slot].insert(gathered)
+                tail.0[slot].insert(allocate(self.device, self.rows, width)?)
             }
         };
         self.inject_engram(layer, input, binding, text_mask)
             .map(Some)
     }
+}
+
+fn allocate(device: &MlxDevice, rows: usize, width: usize) -> Result<MlxBuffer> {
+    alloc_persistent(device, DType::BF16, vec![rows, width], "Engram layer rows")
+}
+
+pub(super) fn gather_rows(
+    device: &MlxDevice,
+    rows: usize,
+    width: usize,
+    slot: usize,
+    selected: &[half::bf16],
+) -> Result<MlxBuffer> {
+    let mut buffer = allocate(device, rows, width)?;
+    upload(&mut buffer, selected, slot, width)?;
+    Ok(buffer)
 }

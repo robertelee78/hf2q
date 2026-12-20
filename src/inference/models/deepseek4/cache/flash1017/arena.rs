@@ -116,6 +116,21 @@ impl ForwardArena {
     /// any work encoded before an error, must have settled before reuse. The
     /// first attention consumes identity; subsequent ones consume the last FFN.
     pub fn begin_forward(&mut self, start: usize, rows: usize) -> Result<Forward<'_>> {
+        self.bind(start, rows, None)
+    }
+
+    // Restore only ownership metadata. All image views are rebound to this
+    // slot and the HC mix from the preceding FFN must not be reset.
+    pub(crate) fn resume_forward(
+        &mut self,
+        start: usize,
+        rows: usize,
+        cursor: Cursor,
+    ) -> Result<Forward<'_>> {
+        self.bind(start, rows, Some(cursor))
+    }
+
+    fn bind(&mut self, start: usize, rows: usize, resume: Option<Cursor>) -> Result<Forward<'_>> {
         let end = start
             .checked_add(rows)
             .context("V4.1 forward end overflow")?;
@@ -124,7 +139,10 @@ impl ForwardArena {
             "V4.1 forward {start}..{end} exceeds arena capacity"
         );
         let lanes = DEEPSEEK_HC_MULT;
-        Self::reset_mix(&mut self.ffn_mix, rows)?;
+        if resume.is_none() {
+            Self::reset_mix(&mut self.ffn_mix, rows)?;
+        }
+        let cursor = resume.unwrap_or_default();
         let completed = end / DEEPSEEK41_COMPRESS_RATIO;
         let appended = completed - start / DEEPSEEK41_COMPRESS_RATIO;
         let blocks = end
@@ -132,7 +150,7 @@ impl ForwardArena {
             .min(self.candidates.shape()[2]);
         Ok(Forward {
             plans: &self.plans,
-            layer: 0,
+            layer: cursor.layer,
             in_attention: false,
             attention_mix: prefix(&self.attention_mix, &[rows, lanes])?,
             ffn_mix: prefix(&self.ffn_mix, &[rows, lanes])?,
@@ -144,9 +162,9 @@ impl ForwardArena {
             #[cfg(test)]
             replay_committed: false,
             verified: None,
-            kv_owner: None,
-            index_owner: None,
-            candidate_owner: None,
+            kv_owner: cursor.kv_owner,
+            index_owner: cursor.index_owner,
+            candidate_owner: cursor.candidate_owner,
         })
     }
 
@@ -238,7 +256,28 @@ fn owner(source: Source, layer: usize) -> usize {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Cursor {
+    pub(crate) layer: usize,
+    kv_owner: Option<(usize, Compressor1017)>,
+    index_owner: Option<usize>,
+    candidate_owner: Option<usize>,
+}
+
 impl Forward<'_> {
+    pub(crate) fn park(self) -> Result<Cursor> {
+        ensure!(
+            !self.in_attention && self.verified.is_none(),
+            "cannot park an unfinished layer or verifier"
+        );
+        Ok(Cursor {
+            layer: self.layer,
+            kv_owner: self.kv_owner,
+            index_owner: self.index_owner,
+            candidate_owner: self.candidate_owner,
+        })
+    }
+
     fn check_attention(&self, layer: usize) -> Result<()> {
         ensure!(
             layer == self.layer && layer < self.plans.len() && !self.in_attention,

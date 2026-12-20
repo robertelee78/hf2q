@@ -1,6 +1,8 @@
 //! Flash cohorts share one Engram selection. Short verification can split
 //! the post-embedding commands by lane, but must drain every command and
 //! check all validation flags before publishing any append.
+mod interleave;
+pub(crate) use interleave::Flight;
 mod packed;
 mod sweep;
 mod tails;
@@ -121,19 +123,23 @@ impl Flash1017 {
         available: usize,
         remaining: usize,
     ) -> Option<usize> {
-        // Whole Encode groups leave both the decoder and draft stale.
-        // Replay retains its fixed width and rebuilds both windows.
+        // Only the wide single-lane profile can fold the final Encode
+        // steps into Replay. The cut and the last 128 rows do not move.
         let offer = if available == self.max_rows {
             self.solo_rows
         } else {
             available
         };
-        let rows = ced::encode_group(offer, remaining)?;
+        let rows = if offer == 8192 && ced::wide_replay(remaining) {
+            remaining
+        } else {
+            ced::encode_group(offer, remaining)?
+        };
         self.grouped_encode_enabled().then_some(rows)
     }
 
     // Called only after all four arenas have their measured physical capacity.
-    // Keep the normal lane budget for Replay, Last, verification and neighbours.
+    // Keep the normal lane budget for Last, verification and neighbours.
     pub(in super::super) fn bind_wide_solo(&mut self) -> Result<usize> {
         ensure!(self.max_rows == 8192, "unprovisioned wide solo arena");
         self.max_rows = 2048;
@@ -232,7 +238,7 @@ impl Flash1017 {
         self.forward_lanes(requests(lanes), draft, None, &[])
     }
 
-    /// A solo whole Encode group cannot draw tokens or capture draft taps.
+    /// A nonterminal solo Encode group cannot draw tokens or capture draft taps.
     /// The suffix is bounded by the current recovery anchor, not the request.
     pub(in super::super) fn encode_solo(
         &mut self,
@@ -242,7 +248,9 @@ impl Flash1017 {
         draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
         let remaining = suffix.len();
-        let ahead = if self.encode_group(self.max_rows, remaining) == Some(tokens.len()) {
+        let ahead = if remaining > tokens.len()
+            && self.encode_group(self.max_rows, remaining) == Some(tokens.len())
+        {
             &suffix[..tokens.len()]
         } else {
             &[]
@@ -293,8 +301,13 @@ impl Flash1017 {
             let wide = count == 1
                 && images.is_empty()
                 && self.solo_rows == 8192
-                && matches!(tokens.len(), 4096 | 8192)
-                && matches!(intent, Intent::Prompt { remaining } if remaining >= ced::MIN_SPAN)
+                && match intent {
+                    Intent::Prompt { remaining: 0 } => ced::wide_replay(tokens.len()),
+                    Intent::Prompt { remaining } => {
+                        remaining >= ced::MIN_SPAN && matches!(tokens.len(), 4096 | 8192)
+                    }
+                    Intent::All => false,
+                }
                 && self.grouped_encode_enabled();
             ensure!(
                 !tokens.is_empty() && (wide || tokens.len() <= self.max_rows - total),
@@ -526,11 +539,14 @@ impl Flash1017 {
         let mut bindings: [gather::TailRows; MAX_SLOTS] = Default::default();
         let whole = grouped
             && count == 1
-            && matches!(total, 2048 | 4096 | 8192)
-            && lanes[0].step == Step::Encode
-            && lanes[0].image.is_none();
+            && lanes[0].image.is_none()
+            && match lanes[0].step {
+                Step::Encode => matches!(total, 2048 | 4096 | 8192),
+                Step::Replay => ced::wide_replay(total),
+                _ => false,
+            };
         // Keep CPU uploads local to this submission, even across early drains.
-        let mut compact_ids = None;
+        let mut compact_ids = [const { None }; MAX_SLOTS];
         let encoded = (|| -> Result<()> {
             let mut graph = Encode {
                 session: &mut session,
@@ -558,7 +574,21 @@ impl Flash1017 {
             #[cfg(test)]
             let decode = decode && !trace::capturing();
             let packed = count > 1 && decode && (draft.is_none() || bank.is_some());
-            let compact = whole
+            let sweep = count == MAX_SLOTS
+                && lane_budget == 512
+                && graph.served.is_some()
+                && self.flash
+                && self.glp.is_none()
+                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && device.name() == "Apple M5 Ultra"
+                && lanes.iter().all(|lane| {
+                    lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
+                });
+            #[cfg(test)]
+            let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
+            // Only the wide four-slot profile includes the compact sweep
+            // in its measured reservation. Each lane owns its ID upload.
+            let compact = (whole || (sweep && self.solo_rows == 8192))
                 && retain
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
@@ -570,7 +600,7 @@ impl Flash1017 {
                 if compact {
                     states[lane.order] = Some(graph.embed_compact(
                         lane.tokens,
-                        &mut compact_ids,
+                        &mut compact_ids[lane.order],
                         residual.take(),
                     )?);
                 } else if !packed {
@@ -602,7 +632,7 @@ impl Flash1017 {
             // tables are read. Join before encoding the first consumer.
             let encode_lead = retain
                 && count == 1
-                && lanes[0].step == Step::Encode
+                && (lanes[0].step == Step::Encode || whole)
                 && lanes[0].image.is_none()
                 && graph.first_layer_independent()
                 && super::super::submission::retained_reference_pipeline_enabled();
@@ -627,18 +657,6 @@ impl Flash1017 {
             let split = late && count > 1 && independent_tails;
             #[cfg(test)]
             let split = split && !DISABLE_TAILS.get();
-            let sweep = count == MAX_SLOTS
-                && lane_budget == 512
-                && graph.served.is_some()
-                && self.flash
-                && self.glp.is_none()
-                && matches!(graph.shape, DeepSeek41Shape::Main)
-                && device.name() == "Apple M5 Ultra"
-                && lanes.iter().all(|lane| {
-                    lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
-                });
-            #[cfg(test)]
-            let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
             let mut mids = [const { None }; MAX_SLOTS];
             let sweep_layers = if sweep {
                 for lane in &lanes {
@@ -680,7 +698,7 @@ impl Flash1017 {
                                 &input,
                             )?;
                             if lane.step == Step::Encode {
-                                if compact {
+                                if compact && whole {
                                     residual = Some(input);
                                 }
                                 continue;

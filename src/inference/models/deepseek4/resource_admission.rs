@@ -132,7 +132,7 @@ impl fmt::Display for ScratchBasis {
             Self::Unbound0731Profile { reason } => write!(f, "unavailable: {reason}; existing 0731 admission is not a measured fit claim"),
             Self::Flash1214FourSlot { reference, dspark } => {
                 let mode = if *dspark { " DSpark" } else { "" };
-                let extra = if *dspark { ", draft extra; 8192 solo text Encode / 2048 joint" } else { "" };
+                let extra = if *dspark { ", draft extra; 8192 solo text Encode or terminal Replay / 2048 joint" } else { "" };
                 write!(f, "G6 Flash-1214 M5 Ultra four-slot{mode} policy; measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, cut and active vision extra{extra}")
             }
             Self::ProvisionalV41SyntheticCachePlan => f.write_str("PROVISIONAL V4.1 materialized synthetic/cache-plan bound; not measured; replace at M2/G6"),
