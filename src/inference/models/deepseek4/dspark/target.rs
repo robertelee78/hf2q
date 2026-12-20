@@ -46,6 +46,7 @@ impl DsparkTargetWeights {
                 "expected resident BF16 {name}"
             );
             Ok(Tensor {
+                packed: None,
                 buffer: matrix
                     .buffer
                     .slice_view(0, matrix.shape.iter().product())
@@ -121,6 +122,7 @@ impl DsparkTargetWeights {
                 .expect("validated selected target weight");
             gguf.load_tensor_mapped(name, &device)
                 .map(|buffer| Tensor {
+                    packed: None,
                     buffer,
                     ggml_type: info.ggml_type,
                 })

@@ -274,8 +274,18 @@ pub(super) fn inspect(
     )?;
     let speculate = routes.speculation.value;
     let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
-    let Companions { draft, vision, pending } =
+    let Companions { mut draft, vision, pending } =
         inspect_companions(gguf, &bundle, speculate, enable_vision)?;
+    // Info cannot probe Metal. Reserve the worst case for served DSpark;
+    // the plain plan and automatic fallback both drop the entire companion.
+    if routes.execution.value == Execution::Served {
+        if let Some(draft) = &mut draft {
+            draft.bytes = draft
+                .bytes
+                .checked_add(dspark::PACKED_DRAFT_BYTES)
+                .context("DSpark packed projections overflow")?;
+        }
+    }
     let resident_weight_bytes = resident_weight_bytes
         .checked_add(routes.execution.value.served_bytes(&cfg)?)
         .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))

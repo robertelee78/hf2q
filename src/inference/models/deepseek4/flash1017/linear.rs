@@ -377,7 +377,27 @@ impl Encode<'_, '_> {
             && tail != 0
             && ((engram && tail <= 16)
                 || (tail <= 128 && name.ends_with(".indexer.attn_q_b.weight")));
-        if control {
+        let draft_qmv = match self.weights {
+            GraphWeights::Draft(draft)
+                if vector
+                    && round_output
+                    && rows == 5
+                    && matches!((k, n), (1280, 32768) | (8192, 5120)) =>
+            {
+                draft.packed_projection(name)
+            }
+            _ => None,
+        };
+        if let Some(codes) = draft_qmv {
+            self.session.barrier_between(&[input], &[&out]);
+            codes.dispatch(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                &out,
+            )?;
+        } else if control {
             self.session
                 .barrier_between(&[input, weight.buffer], &[&out]);
             mlx_native::ops::deepseek41_served_linear::dispatch_deepseek41_served_linear_bf16(
