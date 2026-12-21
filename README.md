@@ -1222,8 +1222,11 @@ layers, stream policy or effective dose isolates reusable state. Inspection
 never authorizes execution. The four-slot 1M GLP memory profile is scoped to
 the verified L40 bytes on the 512 GiB M5 Ultra; a different conformant policy
 does not inherit that measurement. Capacity checks still apply, and context
-is never silently reduced. Automatic DSpark with GLP is not yet qualified,
-so its reported fallback is target-only, with GLP retained. Full modifier,
+is never silently reduced. On this complete audited generation, native
+DSpark and L40 GLP run together by default; no performance opt-in is needed.
+The GLP graph retains 2,048-row arenas rather than borrowing the plain
+8,192-row solo path. `HF2Q_DEEPSEEK41_SPECULATION=off` is the explicit
+drafting-off control and does not disable GLP. Full modifier,
 matched-performance and extended qualification campaigns remain in v0.1.38.
 Minimum interoperability proof is not a beneficial-steering or matched-speed claim.
 

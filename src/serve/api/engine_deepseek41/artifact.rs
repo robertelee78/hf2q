@@ -111,15 +111,18 @@ impl Prepared {
         persistent: bool,
         kv_budget: Option<u64>,
     ) -> Result<Option<super::ResourcePlan>> {
+        let glp_qualified = glp.map(|_| {
+            self.scratch_basis(plan.envelope, glp, self.draft.as_ref(), persistent).is_some()
+        });
         if let Some(reason) = self.routes.exclusion(
-            plan.envelope, self.vision.is_some(), glp.is_some() || self.graft.is_some(), persistent,
+            plan.envelope, self.vision.is_some(), glp_qualified, self.graft.is_some(), persistent,
         ) {
             self.without_draft(reason)?;
         }
         let plain = self.routes.automatic_draft().then(|| plan.clone());
-        self.charge(plan, glp, self.draft.as_ref())?;
+        self.charge(plan, glp, self.draft.as_ref(), persistent)?;
         let Some(mut plain) = plain else { return Ok(None) };
-        self.charge(&mut plain, glp, None)?;
+        self.charge(&mut plain, glp, None, persistent)?;
         let reason = if kv_budget.is_some_and(|b| b != 0 && b < plan.planned_kv_bytes) {
             Some("kv-budget")
         } else if plan.assess(&super::CapacitySnapshot::for_info())?.violates_physical {
@@ -135,33 +138,48 @@ impl Prepared {
         Ok(Some(plain))
     }
 
+    // One eligibility authority for info, load and automatic modifier selection.
+    fn scratch_basis(
+        &self,
+        envelope: crate::inference::models::deepseek4::resource_admission::ScratchEnvelope,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
+        draft: Option<&Companion>,
+        persistent: bool,
+    ) -> Option<crate::inference::models::deepseek4::resource_admission::ScratchBasis> {
+        if self.routes.execution.value != Execution::Served || self.graft.is_some()
+            || (glp.is_some() && (self.vision.is_some() || persistent))
+        {
+            return None;
+        }
+        let manifest = self.bundle.manifest();
+        // Text-only DSpark still requires the audited projector in the same
+        // generation. Its retained FD is verified even while vision is inactive.
+        let projector = match (&self.vision, draft) {
+            (Some(vision), _) => Some(vision.digest()),
+            (None, Some(_)) => manifest.companions.iter()
+                .find(|c| c.role == SplitCompanionRole::VisionProjector)
+                .map(|c| c.file.sha256.as_str()),
+            (None, None) => None,
+        };
+        super::g6::basis(
+            envelope,
+            &manifest.text.identity_sha256,
+            projector,
+            draft.map(|d| d.digest.as_str()),
+            glp,
+        )
+    }
+
     fn charge(
         &self,
         plan: &mut super::ResourcePlan,
         glp: Option<&crate::inference::glp::flash1017::Policy>,
         draft: Option<&Companion>,
+        persistent: bool,
     ) -> Result<()> {
         let execution = self.routes.execution.value;
-        if execution == Execution::Served && self.graft.is_none() {
-            let manifest = self.bundle.manifest();
-            // Text-only DSpark still requires the audited projector in the
-            // same generation. Its FD is checked before mapping, even inactive.
-            let projector = match (&self.vision, draft) {
-                (Some(vision), _) => Some(vision.digest()),
-                (None, Some(_)) => manifest.companions.iter()
-                    .find(|c| c.role == SplitCompanionRole::VisionProjector)
-                    .map(|c| c.file.sha256.as_str()),
-                (None, None) => None,
-            };
-            super::g6::plan(
-                plan,
-                &self.cfg,
-                &manifest.text.identity_sha256,
-                projector,
-                draft.map(|d| d.digest.as_str()),
-                glp,
-            )?;
-        }
+        let basis = self.scratch_basis(plan.envelope, glp, draft, persistent);
+        super::g6::plan(plan, &self.cfg, basis)?;
         if let Some(vision) = &self.vision {
             vision.plan(plan)?;
         }

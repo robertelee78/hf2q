@@ -75,42 +75,48 @@ fn glp_reference(
         && e.context_tokens == 1_048_576
         && e.prefill_rows == 2048
         && text == AUDITED_TEXT
-        && projector.is_none()
-        && draft.is_none()
+        && matches!(
+            (draft, projector),
+            (None, None) | (Some(DSPARK), Some(PROJECTOR))
+        )
         && file == GLP_FILE)
         .then_some(GLP_FULL)
 }
 
-pub(super) fn plan(
-    plan: &mut ResourcePlan,
-    cfg: &Deepseek4Config,
+pub(super) fn basis(
+    envelope: ScratchEnvelope,
     text: &str,
     projector: Option<&str>,
     draft: Option<&str>,
     glp: Option<&Policy>,
-) -> Result<()> {
+) -> Option<ScratchBasis> {
     let dspark = draft.is_some();
     let basis = match glp {
         // Finite admitted dose overrides change values, not allocation geometry.
         Some(policy) => policy
             .standard_file_sha256()
-            .and_then(|file| glp_reference(plan.envelope, text, projector, draft, file))
-            .map(|reference| ScratchBasis::Flash1214GlpFourSlot { reference }),
-        None => reference(plan.envelope, text, projector, draft)
+            .and_then(|file| glp_reference(envelope, text, projector, draft, file))
+            .map(|reference| ScratchBasis::Flash1214GlpFourSlot { reference, dspark }),
+        None => reference(envelope, text, projector, draft)
             .map(|reference| ScratchBasis::Flash1214FourSlot { reference, dspark }),
-    };
+    }?;
+    if ((dspark || glp.is_some()) && !retained()) || !host_matches() {
+        return None;
+    }
+    Some(basis)
+}
+
+pub(super) fn plan(
+    plan: &mut ResourcePlan,
+    cfg: &Deepseek4Config,
+    basis: Option<ScratchBasis>,
+) -> Result<()> {
     let Some(basis) = basis else {
         return Ok(());
     };
-    if (dspark || glp.is_some()) && !retained() {
-        return Ok(());
-    }
-    if !host_matches() {
-        return Ok(());
-    }
-    // The measured DSpark graph provisions every arena for solo text prefill.
-    // Charge the shared reader and (via include_dspark) taps at that width.
-    if dspark {
+    // Only the plain measured DSpark graph provisions wide solo text prefill.
+    // GLP keeps the generic graph's 2048-row arenas, including DSpark taps.
+    if matches!(basis, ScratchBasis::Flash1214FourSlot { dspark: true, .. }) {
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
         };
@@ -216,14 +222,70 @@ mod tests {
             None
         );
         assert_eq!(
+            glp_reference(e, AUDITED_TEXT, Some(PROJECTOR), Some(DSPARK), GLP_FILE),
+            Some(GLP_FULL)
+        );
+        for (text, projector, draft, file) in [
+            ("different", Some(PROJECTOR), Some(DSPARK), GLP_FILE),
+            (AUDITED_TEXT, Some("different"), Some(DSPARK), GLP_FILE),
+            (AUDITED_TEXT, Some(PROJECTOR), Some("different"), GLP_FILE),
+            (AUDITED_TEXT, Some(PROJECTOR), Some(DSPARK), "different"),
+        ] {
+            assert_eq!(glp_reference(e, text, projector, draft, file), None);
+        }
+        for changed in [
+            ScratchEnvelope { slots: 1, ..e },
+            ScratchEnvelope { slots: 3, ..e },
+            ScratchEnvelope {
+                prefill_rows: 2049,
+                ..e
+            },
+            ScratchEnvelope {
+                prefill_rows: 8192,
+                ..e
+            },
+            ScratchEnvelope {
+                context_tokens: 524_288,
+                ..e
+            },
+            ScratchEnvelope {
+                context_tokens: 1_048_575,
+                ..e
+            },
+            ScratchEnvelope {
+                context_tokens: 1_048_577,
+                ..e
+            },
+        ] {
+            assert_eq!(
+                glp_reference(
+                    changed,
+                    AUDITED_TEXT,
+                    Some(PROJECTOR),
+                    Some(DSPARK),
+                    GLP_FILE
+                ),
+                None
+            );
+        }
+        assert_eq!(
             glp_reference(e, AUDITED_TEXT, None, None, "different"),
             None
         );
-        let basis = ScratchBasis::Flash1214GlpFourSlot {
-            reference: GLP_FULL,
-        };
-        validate_device(basis, CHIP).unwrap();
-        assert!(validate_device(basis, "Apple M5 Max").is_err());
+        for dspark in [false, true] {
+            let basis = ScratchBasis::Flash1214GlpFourSlot {
+                reference: GLP_FULL,
+                dspark,
+            };
+            validate_device(basis, CHIP).unwrap();
+            assert!(validate_device(basis, "Apple M5 Max").is_err());
+            if dspark {
+                let display = basis.to_string();
+                assert!(display.contains("target-only measured reference="));
+                assert!(display.contains("DSpark additional/derived"));
+                assert!(!display.contains("8192"));
+            }
+        }
         assert_ne!(GLP_FULL, FULL);
     }
 

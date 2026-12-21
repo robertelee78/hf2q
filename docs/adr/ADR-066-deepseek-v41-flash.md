@@ -174,15 +174,19 @@ For v0.1.37 this amendment overrides the earlier first-release qualification
 requirements above and the broader F5/F8/Q3/Q4/Q5 release dependencies below.
 The required boundary is working native Flash-1214 lossless serving, vanilla
 and with the verified checkpoint-bound GLP, at four slots × 1,048,576 context
-tokens per slot. Keep real unary/SSE tool calls, tool-result continuation,
+tokens per slot. Native DSpark speculative decoding MUST work together with
+the verified L40 GLP on this operating boundary; a target-only GLP fallback
+does not satisfy the release requirement. DFlash2 remains deferred.
+Keep real unary/SSE tool calls, tool-result continuation,
 prefix reuse and isolation smoke proof; shared info/load memory admission;
 ordinary default execution; explicit GLP auto/override/dose/off controls;
 and accurate operating documentation. Preserve the published dependency,
 artifact/source identity, capacity and unsupported-profile guards.
 No silent context reduction or dropped requested GLP is permitted.
 
-Move unfinished F5 combined-modifier qualification, F8 extended external
+Move the unfinished exhaustive F5 modifier matrix, extended F8 external
 GLP qualification and Q4 matched performance work to v0.1.38 (milestone 17).
+The minimum native DSpark + L40 GLP composition is not deferred.
 Q3p and Q5p retain the extended agentic and release-qualification campaigns.
 Those tasks MUST NOT block v0.1.37 and MUST NOT be described as passed.
 Do not start another benchmark, reference campaign or exhaustive feature
@@ -2777,13 +2781,14 @@ Delivery boundary: Receipts merged to main.
 
 Outcome: The v0.1.37 lossless profile actually works for agentic clients, vanilla and with GLP.
 
-Requirement: Apply the owner-approved minimum shipping scope. Prove ordinary native serving with four slots × 1,048,576 configured context per slot, vanilla and with the verified Flash-1214 GLP. Exercise one and four clients, unary/SSE tools, tool-result continuation, prefix reuse and conversation isolation. Reuse exact source-bound functional observations when their graph, policy and inputs are unchanged. Keep capacity and incompatible-policy refusal proof. Full E6/reference, modifier, image and performance campaigns belong to Q3p/F5/F8/Q4, not this release boundary.
+Requirement: Apply the owner-approved minimum shipping scope. Prove ordinary native serving with four slots × 1,048,576 configured context per slot, vanilla and with native DSpark speculative decoding plus the verified Flash-1214 L40 GLP together. Exercise one and four clients, unary/SSE tools, tool-result continuation, prefix reuse and conversation isolation. Reuse exact source-bound functional observations when their graph, policy and inputs are unchanged. Keep capacity and incompatible-policy refusal proof. Full E6/reference, exhaustive modifier, image and performance campaigns belong to Q3p/F5/F8/Q4, not this release boundary. DFlash2 is not required for v0.1.37.
 
 Acceptance:
 - Actual responses perform the requested tools and correct continuation; unary/SSE framing and completion semantics remain valid.
 - Cached tokens demonstrate prefix reuse; independent conversations and changed GLP policies cannot share incompatible state.
 - Record exact candidate/dependency/model/GLP identities, context, slots, prompts, settings, observed outcomes and remaining limitations. A private calibration does not replace an ordinary production launch.
 - Both vanilla and GLP production launches retain the required four-slot 1M capacity without silently lowering context or bypassing memory checks.
+- Runtime identities and response-linked counters prove DSpark and the requested GLP are active together on eligible requests. Target-only fallback is not a passing verdict for the required L40 composition.
 
 Repository ownership: hf2q.
 
@@ -3241,8 +3246,9 @@ without the selected policy when required bytes cannot be verified. Preserve
 explicit vector/dose overrides and an off control. Downloading source vector
 bytes is allowed; external conversion or inference is not.
 For minimum v0.1.37, automatic selection requires F7 numerical and
-state-lineage proof plus minimum Q3 real-client smoke; pinning alone is not
-qualification. Extended F8 qualification remains in v0.1.38.
+state-lineage proof plus minimum Q3 real-client smoke with native DSpark
+and the selected L40 GLP active together. Pinning or target-only fallback
+is not qualification. Extended F8 qualification remains in v0.1.38.
 
 Acceptance:
 - Compare per-layer activations with an independent numerical oracle, including nonidentical copies, layer boundaries, rank/scales, clamp boundaries, asymmetric probes and biases. No FFN-only or independent-slice substitute for the fold.
@@ -3293,12 +3299,12 @@ observed model, source receipt and all weights are Flash-1214.
 
 Four-slot 1M GLP failed unchanged memory admission (756,000,346,495 required
 physical bytes). The explicit 262K run is not a silent context fallback.
-Default served execution remains active; automatic DSpark reports its
-unqualified-modifier fallback and retains GLP. F5/F8 composition, GLP+DSpark
-default promotion and matched B6 performance remain separate and unpassed;
-the minimum shipping amendment defers those campaigns to v0.1.38. The
-required ordinary four-slot 1M GLP planner correction and production smoke
-are not waived by this historical 262K observation.
+That historical candidate retained GLP through a target-only fallback.
+It does not satisfy the current minimum shipping requirement. Native DSpark
+and L40 GLP together, ordinary four-slot 1M admission and production smoke
+remain required. Only the exhaustive F5/F8 matrices, DFlash2 and matched B6
+performance campaigns move to v0.1.38; this 262K observation waives none of
+the required capacity or composition behavior.
 
 Predecessors: F6.
 

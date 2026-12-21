@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The qualified lossless Flash-1214 profile no longer requires the experimental acknowledgement. Other profiles retain their existing gates.
-- Ordinary serving keeps its native default routes; GLP retains target-only fallback where automatic DSpark composition is unqualified. Extended modifier, agentic, matched-performance and hardware qualification moves to v0.1.38 without a passing claim.
+- Ordinary serving keeps its native default routes, including native DSpark with the verified L40 GLP at the audited four-slot 1M boundary. DFlash2 and the exhaustive modifier, agentic, matched-performance and hardware campaigns move to v0.1.38 without a passing claim.
 
 ## [0.1.36]
 

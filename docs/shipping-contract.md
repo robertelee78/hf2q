@@ -38,8 +38,8 @@ The owner-approved v0.1.37 minimum release adds the audited
 `deepseek41-mxfp4-lossless` Flash-1214 native serving profile, vanilla and with
 the verified standard L40 GLP. Four slots × 1,048,576 context tokens per slot
 requires the source-bound plan on the 512 GiB M5 Ultra. Ordinary default routes
-need no performance opt-in or experimental acknowledgement. GLP retains
-target-only execution when automatic DSpark composition is unqualified;
+need no performance opt-in or experimental acknowledgement. Native DSpark
+and the verified L40 GLP remain active together at this operating boundary;
 a requested policy never silently disappears. Extended modifier, agentic,
 matched-performance and hardware qualification moves to v0.1.38; this release
 does not claim those campaigns passed.
@@ -91,9 +91,12 @@ device capacity and the serving ledger are still checked before mapping.
 Each configured slot has its own full logical context; four slots do not divide
 a single 1M grant. Default route selection and fallback reasons appear under
 `measurement_snapshot.active_controls.default_routes` in `/hf2q/v1/runtime`.
-Plain eligible serving retains automatic DSpark. GLP keeps its requested
-target policy and reports target-only fallback; the full composition matrix
-is deferred, not passed.
+Eligible plain serving and the audited L40 GLP composition retain automatic
+native DSpark. The complete generation must include its bound DSpark and
+projector companions. GLP retains the generic 2,048-row graph; it does not
+inherit the plain route's wide-solo allocation profile.
+`HF2Q_DEEPSEEK41_SPECULATION=off` disables drafting only. The exhaustive
+composition matrix and DFlash2 are deferred, not passed.
 
 Optional vision retains its independent generation-bound projector checks
 and explicit activation (`VISION_MODE=on` in the launcher or

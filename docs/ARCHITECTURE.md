@@ -52,8 +52,8 @@ published identity and narrow validation scope. The [0.15.3 adoption
 record](research/adr063-native-0153-registry-adoption-2026-10-25.md) preserves its
 primitive and operator evidence. The historical [0.15.4 adoption
 record](research/adr063-native-0154-registry-adoption-2026-10-25.md) binds the
-successor package and bounded public controls. This dependency update does not
-install the optional root-creation authority or change existing hf2q dispatch.
+successor package and bounded public controls. Those historical adoption
+records do not authorize an optional root-creation authority or new hf2q routes.
 
 Gemma's `native_matrix`, `native_storage`, and shared mapped-storage helpers
 admit and retain original embedding/head, projection, router, and expert bytes.
@@ -77,9 +77,11 @@ attention HC expansion. Arithmetic remains FP32; vector bytes are not normalized
 
 The minimum v0.1.37 boundary is vanilla and verified L40 GLP native serving
 at four slots × 1M on the source-bound 512 GiB M5 Ultra plan. GLP's capacity
-profile is separate from the plain G6 measurement. GLP retains target-only
-fallback rather than silently dropping steering to enable DSpark.
-Extended composition/performance qualification remains scheduled for v0.1.38.
+profile is separate from the plain G6 measurement. Native DSpark and the
+audited L40 GLP run together on the generic 2,048-row graph, with the full
+draft model, KV, taps and recovery state charged separately. Neither GLP
+nor speculation is dropped to satisfy the minimum release check.
+Extended composition/performance qualification and DFlash2 remain in v0.1.38.
 
 ### Sovereignty rule (`docs/arch-onboarding.md`)
 

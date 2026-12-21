@@ -121,7 +121,7 @@ pub(crate) enum ScratchBasis {
     Missing0731Measurement,
     Unbound0731Profile { reason: &'static str },
     Flash1214FourSlot { reference: &'static str, dspark: bool },
-    Flash1214GlpFourSlot { reference: &'static str },
+    Flash1214GlpFourSlot { reference: &'static str, dspark: bool },
     ProvisionalV41SyntheticCachePlan,
 }
 
@@ -136,7 +136,10 @@ impl fmt::Display for ScratchBasis {
                 let extra = if *dspark { ", draft extra; 8192 solo text Encode or terminal Replay / 2048 joint" } else { "" };
                 write!(f, "G6 Flash-1214 M5 Ultra four-slot{mode} policy; measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, cut and active vision extra{extra}")
             }
-            Self::Flash1214GlpFourSlot { reference } => write!(f, "F7 Flash-1214 M5 Ultra four-slot L40 GLP policy; measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, GLP banks/coefficients, cut and active vision extra"),
+            Self::Flash1214GlpFourSlot { reference, dspark } => {
+                let extra = if *dspark { "; DSpark additional/derived model, KV, taps and recovery commitments; 2048 rows, not a measured combined graph" } else { "" };
+                write!(f, "F7 Flash-1214 M5 Ultra four-slot L40 GLP policy; target-only measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, GLP banks/coefficients and cut extra{extra}")
+            }
             Self::ProvisionalV41SyntheticCachePlan => f.write_str("PROVISIONAL V4.1 materialized synthetic/cache-plan bound; not measured; replace at M2/G6"),
         }
     }

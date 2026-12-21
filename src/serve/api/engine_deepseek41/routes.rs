@@ -84,7 +84,8 @@ impl Routes {
         self,
         e: ScratchEnvelope,
         vision: bool,
-        modified: bool,
+        glp_qualified: Option<bool>,
+        graft: bool,
         persistent: bool,
     ) -> Option<&'static str> {
         if !self.automatic_draft() {
@@ -93,7 +94,7 @@ impl Routes {
         if vision {
             return Some("vision-not-qualified");
         }
-        if modified || persistent {
+        if graft || persistent || glp_qualified == Some(false) {
             return Some("modifiers-or-persistence-not-qualified");
         }
         if e.prefill_rows != 2048 || !g6::retained() {
@@ -147,6 +148,47 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_glp_requires_its_exact_composition() {
+        let automatic = Routes::select(40, true, Some(g6::DSPARK), None, None).unwrap();
+        let e = ScratchEnvelope {
+            slots: 4,
+            context_tokens: 1_048_576,
+            prefill_rows: 2048,
+        };
+        assert_eq!(
+            automatic.exclusion(e, false, Some(true), false, false),
+            None
+        );
+        for (vision, glp, graft, persistent) in [
+            (true, Some(true), false, false),
+            (false, Some(false), false, false),
+            (false, Some(true), true, false),
+            (false, Some(true), false, true),
+        ] {
+            assert!(automatic
+                .exclusion(e, vision, glp, graft, persistent)
+                .is_some());
+        }
+        // Wrong GLP geometry/artifacts are rejected by the shared scratch
+        // authority even if they are otherwise qualified for plain DSpark.
+        for changed in [
+            ScratchEnvelope { slots: 1, ..e },
+            ScratchEnvelope {
+                context_tokens: 524_288,
+                ..e
+            },
+            ScratchEnvelope {
+                prefill_rows: 8192,
+                ..e
+            },
+        ] {
+            assert!(automatic
+                .exclusion(changed, false, Some(false), false, false)
+                .is_some());
+        }
+    }
 
     #[test]
     fn only_implicit_qualified_routes_can_back_off() {
