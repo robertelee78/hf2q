@@ -1,5 +1,7 @@
 # progress
 
+- F6 inspection follows the pinned upstream GLP contract, not the unchanged native parser's inferred defaults. Missing project dose stays unknown; a native `per_stream` residual binding cannot be reported as standard `mean` support. Raw tensor identities and exact semantic F32 bits are distinct from diagnostic norms. Reader/CLI conformance is not Flash-1214 runtime or automatic-selection qualification; F7/F8 retain those obligations.
+
 ## AWA projects, tasks and milestones; references do not prove delivery
 
 - project: [https://github.com/users/robertelee78/projects/70](https://github.com/users/robertelee78/projects/70)

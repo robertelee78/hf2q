@@ -48,6 +48,7 @@ exclude = [
     "!tests/fixtures/deepseek41/config.json",
     "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
     "!tests/fixtures/ggml_quants/**",
+    "!tests/fixtures/glp-standard/corpus.json",
     "!tests/fixtures/hf2q-0.1.24-normalized-cargo.toml",
     "!tests/fixtures/qwen38/**",
     "!tests/fixtures/structured_output/r2c/**",

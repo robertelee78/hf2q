@@ -203,6 +203,7 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q convert` | HuggingFace safetensors → GGUF; `repo[:quant]` derives hardware defaults and a managed output. |
 | `hf2q gguf-patch` | Rewrite a GGUF's metadata in place (e.g. inject a chat template). |
 | `hf2q info` | Preview static GGUF serving support and the resolved context/memory plan without loading tensor data or Metal. |
+| `hf2q glp-inspect PATH [--json] [--model MODEL]` | Inspect an upstream GLP v1–v4 vector and optionally check existing static model-binding rules without loading weights or initializing Metal. |
 | `hf2q generate` | Single-shot text generation from a GGUF on the local GPU. |
 | `hf2q chat` | Minimal diagnostic terminal chat; a model operand prepares and starts its owned local server. |
 | `hf2q serve` | Local-first `repo[:quant]` preparation plus an OpenAI-compatible HTTP API. |
@@ -213,6 +214,44 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q completions` | Generate shell completions. |
 
 Run `hf2q <command> --help` for the full flag surface.
+
+`glp-inspect` reports the vector's operation, hook, covered layers, strengths,
+stream and clamp policy, probes, biases, payload digests, provenance and warnings.
+With `--model` pointing to a local GGUF, it reports whether the existing static
+family/checkpoint/site rules support or refuse that binding; without it, binding
+is not evaluated. Inspection never grants execution authority. Recognized v2–v4
+features and standard Flash-1214 vectors remain refused by the current runtime
+binding rules until separately implemented and qualified.
+
+An undeclared project dose stays `alpha_default: null` (`not declared` in
+human output); it is not silently replaced by 1.0. Legacy additive multipliers
+still default to 1.0, and an explicit zero remains zero. Static binding reports
+the unchanged `native_verdict` separately from the standard-compatible
+`verdict`: a native success that invents a project dose is refused by inspection.
+A supported static binding includes its cross-checked `identity` (operation,
+hook, capture site, dose, coordinates and raw F32 tensor digests) and its
+`resolved_stream_convention`. Legacy H-wide multi-copy residual vectors require
+`mean`, but the existing native DeepSeek-V4 residual kernel applies a
+`per_stream` projection. Inspection refuses that mismatch without changing
+native runtime admission. Dense writers resolve to `single`. Missing, unreadable
+or invalid `--model` metadata is a command error, not a family refusal.
+
+Inspection follows the pinned specification's Apply parameters and Reader
+conformance items 12–13: orientation margins have no extra version gate, and
+layer-scale entries outside sparse coverage are preserved rather than rejected
+(the existing-layer requirement applies to biases). This does not widen runtime
+admission.
+
+`policy_sha256` hashes compact UTF-8 JSON with recursively sorted object keys.
+Start with the inspection report, omit `file_sha256`, `policy_sha256`,
+`provenance`, `warnings`, `warning_codes`, `binding`,
+`declared_content_sha256` and `content_digest_verified`, and remove each
+direction/probe's diagnostic `norm`. Replace every semantic float (`alpha_default`,
+direction/layer scales, biases and orientation margins) with its eight lowercase
+hex F32 bits; an unknown dose remains null. Row SHA-256 values identify exact
+little-endian tensor bytes. This excludes platform-dependent F64 diagnostics
+and float-printing differences; the independent Python consumer reproduces and
+checks the policy digest.
 
 Interactive human commands show the exact hf2q.us rabbit mark once on stderr.
 The bare `hf2q` command is the branded interactive overview; explicit
