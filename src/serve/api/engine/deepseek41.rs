@@ -11,11 +11,39 @@ use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
     engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, PROMPT_IO_TIMEOUT},
+    omp_trace::F5,
     registry::ModelRegistration,
     sse::GenerationEvent,
 };
 
 const FAMILY: &str = "DeepSeek-V4.1";
+
+fn cancelled_completion(client_closed: bool, result: &Result<GenerationResult>) -> bool {
+    client_closed && result.as_ref().is_err_and(|error| {
+        !error.is::<crate::serve::api::omp_trace::CompletionFailure>()
+    })
+}
+
+#[test]
+fn joint_trace_failure_after_done_is_not_counted_as_disconnect() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (tx, rx) = mpsc::channel(1);
+    let cancellations = Arc::new(AtomicU64::new(0));
+    let reply = SlotReply::deepseek_stream(tx, Some(cancellations.clone()), None);
+    drop(rx);
+    let trace_failure = Err(anyhow::Error::new(
+        crate::serve::api::omp_trace::CompletionFailure(anyhow::anyhow!("trace write failed")),
+    ));
+    if cancelled_completion(reply.client_closed(), &trace_failure) {
+        reply.record_client_cancellation();
+    }
+    assert_eq!(cancellations.load(Ordering::Relaxed), 0);
+    let disconnected = Err(anyhow::anyhow!("client disconnected before terminal"));
+    if cancelled_completion(reply.client_closed(), &disconnected) {
+        reply.record_client_cancellation();
+    }
+    assert_eq!(cancellations.load(Ordering::Relaxed), 1);
+}
 
 struct Slot {
     arrival: u64,
@@ -355,6 +383,9 @@ impl Worker {
                 let logits = logits
                     .context("missing Flash-1017 completion logits")
                     .map_err(SlotAwareGpuFatal::invariant)?;
+                if slot.token.is_some() && self.draft.is_none() {
+                    slot.decode.record_plain();
+                }
                 slot.decode.sample(
                     &slot.params,
                     events(&slot.reply),
@@ -375,11 +406,28 @@ impl Worker {
                 slot.spec.report(idx, &slot.decode);
             }
             let result = sample.and_then(|_| {
-                if let Some(trace) = &slot.params.omp_trace {
-                    trace.complete(slot.prompt.tokens(), self.cohort.committed_tokens(idx)?, slot.pending.cached_tokens)?;
-                }
-                slot.decode
-                    .finish(&slot.params, events(&slot.reply), &self.tokenizer)
+                anyhow::ensure!(
+                    !slot.reply.client_closed(),
+                    "DeepSeek-V4.1 client disconnected"
+                );
+                let witness = slot.params.omp_trace.as_deref();
+                let identity = witness.map(|_| self.cohort.identity());
+                slot.decode.finish(
+                    &slot.params,
+                    events(&slot.reply),
+                    &self.tokenizer,
+                    |response| {
+                        if let (Some(trace), Some(identity)) = (witness, identity) {
+                            trace.complete_f5(
+                                slot.prompt.tokens(),
+                                self.cohort.committed_tokens(idx)?,
+                                slot.pending.cached_tokens,
+                                F5::new(response, identity, "joint"),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )
             });
             self.scheduler.release(slot.handle);
             if result.is_ok() && self.cohort.persistent() && slot.params.vision_fingerprint.is_none() {
@@ -387,7 +435,7 @@ impl Worker {
                     .map_err(SlotAwareGpuFatal::invariant)?;
             }
             // Decode::finish owns the terminal SSE frame, including logprobs.
-            if slot.reply.client_closed() && result.is_err() {
+            if cancelled_completion(slot.reply.client_closed(), &result) {
                 slot.reply.record_client_cancellation();
             } else if result.is_err() || matches!(slot.reply, SlotReply::Unary(_)) {
                 slot_fire_done(slot.reply, result, false);

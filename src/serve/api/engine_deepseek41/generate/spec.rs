@@ -271,6 +271,7 @@ pub(super) fn run(
                 },
             )
         })?;
+        decode.activity.record(predicted, depth, verified.accepted);
         if let Some(plain) = &mut loaded.plain_cost {
             if depth == 0 {
                 plain.sample(start_verify.elapsed());

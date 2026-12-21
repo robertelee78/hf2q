@@ -163,6 +163,10 @@ impl Cohort {
         Ok(self.model.cache_at(slot)?.committed_tokens())
     }
 
+    pub(crate) fn identity(&mut self) -> super::super::identity::CacheIdentity {
+        self.model.cache().identity()
+    }
+
     pub(crate) fn max_rows(&self) -> usize {
         self.max_rows
     }

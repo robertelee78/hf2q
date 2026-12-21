@@ -178,6 +178,10 @@ fn hash_config(config: &Deepseek4Config) -> Result<&EngramHashConfig> {
 }
 
 impl Cache {
+    pub(crate) fn identity(&self) -> CacheIdentity {
+        self.identity
+    }
+
     pub fn allocate(
         device: &MlxDevice,
         config: Arc<Deepseek4Config>,

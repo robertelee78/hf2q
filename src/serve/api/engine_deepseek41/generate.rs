@@ -5,6 +5,9 @@ mod output;
 mod spec;
 pub(in crate::serve::api) use spec::joint::{Block, JointSpec};
 
+#[cfg(test)]
+mod f5_tests;
+
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
@@ -27,6 +30,7 @@ use crate::serve::api::engine_deepseek4::sampling::{
 };
 use crate::serve::api::engine_supervisor::EngineSupervisor;
 use crate::serve::api::handlers::choice_logprobs;
+use crate::serve::api::omp_trace::{F5Counters, F5Response, F5};
 use crate::serve::api::registry::{ModelRegistration, DEEPSEEK41};
 use crate::serve::api::sse::GenerationEvent;
 use crate::serve::api::token_text::TokenTextDecoder;
@@ -195,9 +199,15 @@ pub(in crate::serve::api) struct Decode {
     started: Instant,
     counters: Option<(u64, u64)>,
     prefill: Option<(Instant, usize)>,
+    activity: F5Counters,
+    eos: bool,
 }
 
 impl Decode {
+    pub(in crate::serve::api) fn record_plain(&mut self) {
+        self.activity.record(false, 0, 0);
+    }
+
     pub(in crate::serve::api) fn new(
         params: &SamplingParams,
         registration: Option<&ModelRegistration>,
@@ -238,6 +248,8 @@ impl Decode {
             started,
             counters,
             prefill: None,
+            activity: F5Counters::default(),
+            eos: false,
         })
     }
 
@@ -270,6 +282,7 @@ impl Decode {
     ) -> Result<(u32, bool)> {
         let (token, record) = self.sampler.sample(params, eos, row, &self.generated)?;
         if eos.contains(&token) {
+            self.eos = true;
             self.finish_reason = "stop";
             return Ok((token, true));
         }
@@ -297,6 +310,7 @@ impl Decode {
         params: &SamplingParams,
         events: Option<&mpsc::Sender<GenerationEvent>>,
         tokenizer: &Tokenizer,
+        complete: impl FnOnce(F5Response<'_>) -> Result<()>,
     ) -> Result<GenerationResult> {
         let (decode_started, cached_tokens) =
             self.prefill.context("DeepSeek-V4.1 missing prompt logits")?;
@@ -340,6 +354,20 @@ impl Decode {
                 stats,
             })?;
         }
+        if let Some(trace) = &params.omp_trace {
+            trace.terminal_published();
+        }
+        complete(F5Response {
+            counters: &self.activity,
+            generated_token_ids: &self.generated,
+            eos: self.eos,
+            masked_draws: self.sampler.masked_draws(),
+            grammar: self.sampler.grammar_label(params),
+            finish_reason: result.finish_reason,
+        }).map_err(|error| {
+            tracing::error!(%error, "V4.1 completion evidence failed after output finalization");
+            anyhow::Error::new(crate::serve::api::omp_trace::CompletionFailure(error))
+        })?;
         Ok(result)
     }
 }
@@ -410,12 +438,22 @@ fn generate(
         logits = supervised_gpu_call(supervisor, "deepseek41_decode", || {
             loaded.session.commit_token(token, &mut scratch)
         })?;
+        decode.record_plain();
     }
     client.check()?;
-    if let Some(trace) = &params.omp_trace {
-        trace.complete(prompt_tokens, loaded.session.decode_model()?.cache().committed_tokens(), cached_tokens)?;
-    }
-    let result = decode.finish(params, events, &loaded.tokenizer)?;
+    let result = decode.finish(params, events, &loaded.tokenizer, |response| {
+        if let Some(trace) = &params.omp_trace {
+            let cache = loaded.session.decode_model()?.cache();
+            let identity = cache.identity();
+            trace.complete_f5(
+                prompt_tokens,
+                cache.committed_tokens(),
+                cached_tokens,
+                F5::new(response, identity, "serial"),
+            )?;
+        }
+        Ok(())
+    })?;
     if loaded.session.persistent() && params.v41_images.is_none() {
         super::save_prompt(supervisor, || loaded.session.save_prompt())?;
     }
@@ -442,9 +480,20 @@ pub(in crate::serve::api) fn generate_stream(
     cancellation_counter: Option<&AtomicU64>,
     supervisor: &EngineSupervisor,
 ) -> SerialStreamResult {
-    match generate(loaded, prompt_tokens, params, registration, Client::Stream(events), supervisor) {
+    let result = generate(loaded, prompt_tokens, params, registration, Client::Stream(events), supervisor);
+    classify_stream_result(result, events.is_closed(), supervisor.is_healthy(), cancellation_counter)
+}
+
+fn classify_stream_result(
+    result: Result<GenerationResult>,
+    client_closed: bool,
+    supervisor_healthy: bool,
+    cancellation_counter: Option<&AtomicU64>,
+) -> SerialStreamResult {
+    match result {
         Ok(_) => Ok(SerialStreamEnd::TerminalSent),
-        Err(error) if events.is_closed() && supervisor.is_healthy() && !is_fatal_command_buffer_error(&error) => {
+        Err(error) if client_closed && supervisor_healthy && !is_fatal_command_buffer_error(&error)
+            && !error.is::<crate::serve::api::omp_trace::CompletionFailure>() => {
             // Completed appends are exact. E5 checks the entire live prefix
             // and controls, or restores its prompt/recovery anchor on retry.
             serial_stream_client_closed(cancellation_counter)

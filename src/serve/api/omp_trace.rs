@@ -11,6 +11,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 
+mod f5;
+pub(in crate::serve::api) use f5::{F5Counters, F5Response, F5};
+
+#[derive(Debug, thiserror::Error)]
+#[error("V4.1 completion evidence failed after output finalization: {0}")]
+pub(in crate::serve::api) struct CompletionFailure(#[source] pub anyhow::Error);
+
 static OUTPUT: LazyLock<Result<Option<Mutex<File>>>> = LazyLock::new(open);
 // E6 deliberately replays unary requests outside its stream ledger.
 static UNARY: LazyLock<bool> =
@@ -47,6 +54,7 @@ struct Restore {
     digest: String,
     action: &'static str,
     complete: bool,
+    terminal_published: bool,
 }
 
 #[derive(Debug)]
@@ -68,6 +76,8 @@ struct Completion<'a> {
     cache_action: &'static str,
     restored_sha256: &'a str,
     fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    f5: Option<F5<'a>>,
 }
 
 pub(super) fn start(
@@ -130,6 +140,10 @@ pub(super) fn action(
 }
 
 impl Witness {
+    pub(super) fn terminal_published(&self) {
+        self.restore.lock().expect("E6 restore lock").terminal_published = true;
+    }
+
     pub(super) fn set_action(&self, action: &'static str) {
         self.restore.lock().expect("E6 restore lock").action = action;
     }
@@ -165,6 +179,26 @@ impl Witness {
     }
 
     pub(super) fn complete(&self, prompt: &[u32], ledger: &[u32], cached: usize) -> Result<()> {
+        self.complete_response(prompt, ledger, cached, None)
+    }
+
+    pub(super) fn complete_f5(
+        &self,
+        prompt: &[u32],
+        ledger: &[u32],
+        cached: usize,
+        f5: F5<'_>,
+    ) -> Result<()> {
+        self.complete_response(prompt, ledger, cached, Some(f5))
+    }
+
+    fn complete_response(
+        &self,
+        prompt: &[u32],
+        ledger: &[u32],
+        cached: usize,
+        f5: Option<F5<'_>>,
+    ) -> Result<()> {
         let mut state = self.restore.lock().expect("E6 restore lock");
         ensure!(
             !state.complete
@@ -182,6 +216,7 @@ impl Witness {
             cache_action: state.action,
             restored_sha256: &state.digest,
             fingerprint: &self.fingerprint,
+            f5,
         })?;
         state.complete = true;
         Ok(())
@@ -192,6 +227,7 @@ impl Drop for Witness {
     fn drop(&mut self) {
         if self.events.as_ref().is_some_and(mpsc::Sender::is_closed)
             && !self.restore.get_mut().expect("E6 restore lock").complete
+            && !self.restore.get_mut().expect("E6 restore lock").terminal_published
         {
             if let Err(error) =
                 self.emit(serde_json::json!({"event":"cancelled", "response_id":self.response_id}))
