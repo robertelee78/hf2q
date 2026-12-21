@@ -1,26 +1,49 @@
 //! Flash-1017 inflight worker. One scheduler handle owns one complete E5
 //! history. Only the GPU submission is shared; sampling and replies are not.
 use super::*;
-#[path = "deepseek41/choice.rs"]
-mod choice;
 #[path = "deepseek41/step.rs"]
 mod step;
-use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
-use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{
-    Cohort, Pending, Prompt,
-};
+#[path = "deepseek41/choice.rs"]
+mod choice;
 use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
 use crate::inference::vision::deepseek41::VisionEncoder;
+use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
+use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
-    engine_deepseek41::{
-        save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, PROMPT_IO_TIMEOUT,
-    },
+    engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, PROMPT_IO_TIMEOUT},
     omp_trace::F5,
     registry::ModelRegistration,
     sse::GenerationEvent,
 };
 
 const FAMILY: &str = "DeepSeek-V4.1";
+
+fn cancelled_completion(client_closed: bool, result: &Result<GenerationResult>) -> bool {
+    client_closed && result.as_ref().is_err_and(|error| {
+        !error.is::<crate::serve::api::omp_trace::CompletionFailure>()
+    })
+}
+
+#[test]
+fn joint_trace_failure_after_done_is_not_counted_as_disconnect() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (tx, rx) = mpsc::channel(1);
+    let cancellations = Arc::new(AtomicU64::new(0));
+    let reply = SlotReply::deepseek_stream(tx, Some(cancellations.clone()), None);
+    drop(rx);
+    let trace_failure = Err(anyhow::Error::new(
+        crate::serve::api::omp_trace::CompletionFailure(anyhow::anyhow!("trace write failed")),
+    ));
+    if cancelled_completion(reply.client_closed(), &trace_failure) {
+        reply.record_client_cancellation();
+    }
+    assert_eq!(cancellations.load(Ordering::Relaxed), 0);
+    let disconnected = Err(anyhow::anyhow!("client disconnected before terminal"));
+    if cancelled_completion(reply.client_closed(), &disconnected) {
+        reply.record_client_cancellation();
+    }
+    assert_eq!(cancellations.load(Ordering::Relaxed), 1);
+}
 
 struct Slot {
     arrival: u64,
@@ -114,12 +137,7 @@ impl Worker {
             }
         }
         let mut reserve = || -> Result<SlotHandle> {
-            let preferred = self.cohort.best_slot(
-                &free[..count],
-                &prompt,
-                options,
-                params.vision_fingerprint,
-            )?;
+            let preferred = self.cohort.best_slot(&free[..count], &prompt, options, params.vision_fingerprint)?;
             // All physical KV is reserved up front. A flat per-token estimate
             // cannot account for the ragged shared compressor/index pools.
             let admitted = self
@@ -145,13 +163,9 @@ impl Worker {
         };
         let idx = handle.slot_id.0 as usize;
         let persistent = self.cohort.persistent() && params.vision_fingerprint.is_none();
-        let mut begin = || {
-            self.cohort
-                .begin(idx, &prompt, options, params.vision_fingerprint)
-        };
+        let mut begin = || self.cohort.begin(idx, &prompt, options, params.vision_fingerprint);
         let resumed = if persistent {
-            self.supervisor
-                .run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, begin)
+            self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, begin)
         } else {
             begin()
         };
@@ -160,10 +174,7 @@ impl Worker {
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
         };
         if let Some(trace) = &params.omp_trace {
-            let ledger = self
-                .cohort
-                .committed_tokens(idx)
-                .map_err(SlotAwareGpuFatal::invariant)?;
+            let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
             trace.restored(ledger, super::super::omp_trace::action(pending.source));
         }
         self.scheduler
@@ -348,10 +359,7 @@ impl Worker {
                 self.scheduler
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
                 if let Some(trace) = &slot.params.omp_trace {
-                    let ledger = self
-                        .cohort
-                        .committed_tokens(idx)
-                        .map_err(SlotAwareGpuFatal::invariant)?;
+                    let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
                     trace.prefill(ledger.len(), slot.prompt.tokens().len());
                 }
                 if !complete {
@@ -409,9 +417,6 @@ impl Worker {
                     events(&slot.reply),
                     &self.tokenizer,
                     |response| {
-                        if self.cohort.persistent() && slot.params.vision_fingerprint.is_none() {
-                            save_prompt(&self.supervisor, || self.cohort.save_prompt(idx))?;
-                        }
                         if let (Some(trace), Some(identity)) = (witness, identity) {
                             trace.complete_f5(
                                 slot.prompt.tokens(),
@@ -425,8 +430,12 @@ impl Worker {
                 )
             });
             self.scheduler.release(slot.handle);
+            if result.is_ok() && self.cohort.persistent() && slot.params.vision_fingerprint.is_none() {
+                save_prompt(&self.supervisor, || self.cohort.save_prompt(idx))
+                    .map_err(SlotAwareGpuFatal::invariant)?;
+            }
             // Decode::finish owns the terminal SSE frame, including logprobs.
-            if slot.reply.client_closed() && result.is_err() {
+            if cancelled_completion(slot.reply.client_closed(), &result) {
                 slot.reply.record_client_cancellation();
             } else if result.is_err() || matches!(slot.reply, SlotReply::Unary(_)) {
                 slot_fire_done(slot.reply, result, false);

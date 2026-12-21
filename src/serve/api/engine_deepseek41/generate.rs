@@ -63,10 +63,7 @@ impl<'a> Client<'a> {
         match self {
             Self::Warmup => Ok(()),
             Self::Unary(reply) => {
-                ensure!(
-                    !reply.is_closed(),
-                    "DeepSeek-V4.1 unary client disconnected"
-                );
+                ensure!(!reply.is_closed(), "DeepSeek-V4.1 unary client disconnected");
                 Ok(())
             }
             Self::Stream(events) => check_client(Some(events)),
@@ -169,9 +166,7 @@ impl Deepseek41LoadedModel {
         }
         // Neither a live suffix nor a recovery anchor from this synthetic
         // transaction may contribute to a user's cached-token count.
-        self.session
-            .reset()
-            .context("reset DeepSeek-V4.1 after warmup")
+        self.session.reset().context("reset DeepSeek-V4.1 after warmup")
     }
 }
 
@@ -222,13 +217,9 @@ impl Decode {
         eos: &[u32],
     ) -> Result<Self> {
         check_client(events)?;
+        ensure!(params.max_tokens > 0, "DeepSeek-V4.1 requires max_tokens > 0");
         ensure!(
-            params.max_tokens > 0,
-            "DeepSeek-V4.1 requires max_tokens > 0"
-        );
-        ensure!(
-            params.vision_fingerprint
-                == params.v41_images.as_ref().map(|images| images.fingerprint)
+            params.vision_fingerprint == params.v41_images.as_ref().map(|images| images.fingerprint)
                 && (params.v41_images.is_none() || params.v41_options.is_some()),
             "DeepSeek-V4.1 requires native image spans and matching content identity"
         );
@@ -274,8 +265,7 @@ impl Decode {
         mut logits: MlxBuffer,
         cached_tokens: usize,
     ) -> Result<Option<u32>> {
-        self.prefill
-            .get_or_insert_with(|| (Instant::now(), cached_tokens));
+        self.prefill.get_or_insert_with(|| (Instant::now(), cached_tokens));
         check_client(events)?;
         let row = next_row(&mut logits, vocab)?;
         let (token, terminal) = self.draw(params, events, tokenizer, eos, row)?;
@@ -322,9 +312,8 @@ impl Decode {
         tokenizer: &Tokenizer,
         complete: impl FnOnce(F5Response<'_>) -> Result<()>,
     ) -> Result<GenerationResult> {
-        let (decode_started, cached_tokens) = self
-            .prefill
-            .context("DeepSeek-V4.1 missing prompt logits")?;
+        let (decode_started, cached_tokens) =
+            self.prefill.context("DeepSeek-V4.1 missing prompt logits")?;
         let tail = self.decoder.finish();
         if self.output.push_text(&tail, &params.stop_strings, events)? {
             self.finish_reason = "stop";
@@ -347,8 +336,7 @@ impl Decode {
             let mut stats = slot_stream_stats(&result);
             stats.time_to_first_token_ms = answer.first_visible.map(|t| t.as_secs_f64() * 1000.0);
             stats.gpu_sync_count = Some(mlx_native::sync_count().saturating_sub(syncs));
-            stats.gpu_dispatch_count =
-                Some(mlx_native::dispatch_count().saturating_sub(dispatches));
+            stats.gpu_dispatch_count = Some(mlx_native::dispatch_count().saturating_sub(dispatches));
             let send = |event| {
                 events
                     .blocking_send(event)
@@ -357,9 +345,7 @@ impl Decode {
             // The router can buffer many pieces before a single visible event.
             // Send all logprobs with the terminal frame, not one per delta.
             if let Some(records) = &result.logprobs {
-                send(GenerationEvent::Logprobs(choice_logprobs(
-                    tokenizer, records,
-                )))?;
+                send(GenerationEvent::Logprobs(choice_logprobs(tokenizer, records)))?;
             }
             send(GenerationEvent::Done {
                 finish_reason: result.finish_reason,
@@ -368,6 +354,9 @@ impl Decode {
                 stats,
             })?;
         }
+        if let Some(trace) = &params.omp_trace {
+            trace.terminal_published();
+        }
         complete(F5Response {
             counters: &self.activity,
             generated_token_ids: &self.generated,
@@ -375,6 +364,9 @@ impl Decode {
             masked_draws: self.sampler.masked_draws(),
             grammar: self.sampler.grammar_label(params),
             finish_reason: result.finish_reason,
+        }).map_err(|error| {
+            tracing::error!(%error, "V4.1 completion evidence failed after output finalization");
+            anyhow::Error::new(crate::serve::api::omp_trace::CompletionFailure(error))
         })?;
         Ok(result)
     }
@@ -449,10 +441,7 @@ fn generate(
         decode.record_plain();
     }
     client.check()?;
-    decode.finish(params, events, &loaded.tokenizer, |response| {
-        if loaded.session.persistent() && params.v41_images.is_none() {
-            super::save_prompt(supervisor, || loaded.session.save_prompt())?;
-        }
+    let result = decode.finish(params, events, &loaded.tokenizer, |response| {
         if let Some(trace) = &params.omp_trace {
             let cache = loaded.session.decode_model()?.cache();
             let identity = cache.identity();
@@ -464,7 +453,11 @@ fn generate(
             )?;
         }
         Ok(())
-    })
+    })?;
+    if loaded.session.persistent() && params.v41_images.is_none() {
+        super::save_prompt(supervisor, || loaded.session.save_prompt())?;
+    }
+    Ok(result)
 }
 
 pub(in crate::serve::api) fn generate_once(
@@ -475,14 +468,7 @@ pub(in crate::serve::api) fn generate_once(
     reply: &oneshot::Sender<Result<GenerationResult>>,
     supervisor: &EngineSupervisor,
 ) -> Result<GenerationResult> {
-    generate(
-        loaded,
-        prompt_tokens,
-        params,
-        registration,
-        Client::Unary(reply),
-        supervisor,
-    )
+    generate(loaded, prompt_tokens, params, registration, Client::Unary(reply), supervisor)
 }
 
 pub(in crate::serve::api) fn generate_stream(
@@ -494,20 +480,20 @@ pub(in crate::serve::api) fn generate_stream(
     cancellation_counter: Option<&AtomicU64>,
     supervisor: &EngineSupervisor,
 ) -> SerialStreamResult {
-    match generate(
-        loaded,
-        prompt_tokens,
-        params,
-        registration,
-        Client::Stream(events),
-        supervisor,
-    ) {
+    let result = generate(loaded, prompt_tokens, params, registration, Client::Stream(events), supervisor);
+    classify_stream_result(result, events.is_closed(), supervisor.is_healthy(), cancellation_counter)
+}
+
+fn classify_stream_result(
+    result: Result<GenerationResult>,
+    client_closed: bool,
+    supervisor_healthy: bool,
+    cancellation_counter: Option<&AtomicU64>,
+) -> SerialStreamResult {
+    match result {
         Ok(_) => Ok(SerialStreamEnd::TerminalSent),
-        Err(error)
-            if events.is_closed()
-                && supervisor.is_healthy()
-                && !is_fatal_command_buffer_error(&error) =>
-        {
+        Err(error) if client_closed && supervisor_healthy && !is_fatal_command_buffer_error(&error)
+            && !error.is::<crate::serve::api::omp_trace::CompletionFailure>() => {
             // Completed appends are exact. E5 checks the entire live prefix
             // and controls, or restores its prompt/recovery anchor on retry.
             serial_stream_client_closed(cancellation_counter)

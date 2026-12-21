@@ -14,11 +14,14 @@ use tokio::sync::mpsc;
 mod f5;
 pub(in crate::serve::api) use f5::{F5Counters, F5Response, F5};
 
+#[derive(Debug, thiserror::Error)]
+#[error("V4.1 completion evidence failed after output finalization: {0}")]
+pub(in crate::serve::api) struct CompletionFailure(#[source] pub anyhow::Error);
+
 static OUTPUT: LazyLock<Result<Option<Mutex<File>>>> = LazyLock::new(open);
 // E6 deliberately replays unary requests outside its stream ledger.
-static UNARY: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE_UNARY").as_deref() == Some("1".as_ref())
-});
+static UNARY: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE_UNARY").as_deref() == Some("1".as_ref()));
 
 fn open() -> Result<Option<Mutex<File>>> {
     let Some(path) = std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE") else {
@@ -51,6 +54,7 @@ struct Restore {
     digest: String,
     action: &'static str,
     complete: bool,
+    terminal_published: bool,
 }
 
 #[derive(Debug)]
@@ -136,6 +140,10 @@ pub(super) fn action(
 }
 
 impl Witness {
+    pub(super) fn terminal_published(&self) {
+        self.restore.lock().expect("E6 restore lock").terminal_published = true;
+    }
+
     pub(super) fn set_action(&self, action: &'static str) {
         self.restore.lock().expect("E6 restore lock").action = action;
     }
@@ -219,6 +227,7 @@ impl Drop for Witness {
     fn drop(&mut self) {
         if self.events.as_ref().is_some_and(mpsc::Sender::is_closed)
             && !self.restore.get_mut().expect("E6 restore lock").complete
+            && !self.restore.get_mut().expect("E6 restore lock").terminal_published
         {
             if let Err(error) =
                 self.emit(serde_json::json!({"event":"cancelled", "response_id":self.response_id}))

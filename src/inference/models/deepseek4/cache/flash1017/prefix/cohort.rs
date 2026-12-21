@@ -216,10 +216,7 @@ impl Cohort {
         for &slot in free {
             let cache = self.model.cache_at(slot)?;
             let turn = self.slots[slot].turn.as_ref();
-            let key = Key {
-                vision,
-                ..Key::new(cache, options)
-            };
+            let key = Key { vision, ..Key::new(cache, options) };
             let cached = turn
                 .and_then(|t| t.probe(cache, input, key))
                 .map_or(0, |(_, position)| position);
@@ -250,10 +247,7 @@ impl Cohort {
             input.iter().all(|&id| id < cache.config.vocab_size),
             "invalid Flash-1017 prompt ID"
         );
-        let key = Key {
-            vision,
-            ..Key::new(cache, options)
-        };
+        let key = Key { vision, ..Key::new(cache, options) };
         let state = &mut self.slots[slot];
         let mut previous = state.revoke();
         let memory = match &mut previous {

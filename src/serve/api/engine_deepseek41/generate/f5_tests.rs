@@ -135,12 +135,16 @@ fn failed_grammar_or_stream_finalization_never_emits_completion() -> Result<()> 
     state.prefill = Some((Instant::now(), 0));
     state.draw(&params, None, &tokenizer, &[2], &mut [10., 0., 0.])?;
     drop(rx);
-    assert!(state
-        .finish(&params, Some(&tx), &tokenizer, |_| {
-            completed.set(true);
-            Ok(())
-        })
-        .is_err());
+    let result = state.finish(&params, Some(&tx), &tokenizer, |_| {
+        completed.set(true);
+        Ok(())
+    });
+    let cancellations = AtomicU64::new(0);
+    assert_eq!(
+        classify_stream_result(result, tx.is_closed(), true, Some(&cancellations))?,
+        SerialStreamEnd::ClientClosed
+    );
+    assert_eq!(cancellations.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(!completed.get());
     Ok(())
 }
@@ -180,7 +184,34 @@ fn normal_terminal_receiver_closure_still_completes_evidence() -> Result<()> {
 }
 
 #[test]
-fn response_rounds_keep_neural_copy_plain_and_terminal_acceptance_separate() -> Result<()> {
+fn serial_trace_failure_after_done_is_not_counted_as_disconnect() -> Result<()> {
+    let tokenizer = tokenizer();
+    let params = SamplingParams { max_tokens: 1, ..Default::default() };
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut state = Decode::new(&params, None, Some(&tx), 3, 32, &[2])?;
+    state.prefill = Some((Instant::now(), 0));
+    state.draw(&params, Some(&tx), &tokenizer, &[2], &mut [10., 0., 0.])?;
+    let receiver = std::thread::spawn(move || {
+        while let Some(event) = rx.blocking_recv() {
+            if matches!(event, GenerationEvent::Done { .. }) { return; }
+        }
+        panic!("missing normal terminal event");
+    });
+    let result = state.finish(&params, Some(&tx), &tokenizer, |_| {
+        receiver.join().expect("normal terminal consumer");
+        Err(anyhow::anyhow!("trace output unavailable"))
+    });
+    let cancellations = AtomicU64::new(0);
+    let error = classify_stream_result(result, tx.is_closed(), true, Some(&cancellations))
+        .expect_err("post-terminal evidence failure must propagate");
+    assert!(error.is::<crate::serve::api::omp_trace::CompletionFailure>());
+    assert!(format!("{error:#}").contains("trace output unavailable"));
+    assert_eq!(cancellations.load(std::sync::atomic::Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn response_rounds_count_neural_and_copy_acceptance_including_terminal_matches() -> Result<()> {
     let mut counts = F5Counters::default();
     for (predicted, proposals, targets, terminal) in [
         (true, vec![1, 2, 3], vec![9], false),
