@@ -436,23 +436,29 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
         return fail("glp.probe_sha256 mismatch");
     }
     let mut warnings = Vec::new();
+    let mut warning_codes = Vec::new();
     if derived_at
         .as_deref()
         .is_some_and(|site| site != hook.as_str())
     {
         warnings.push("capture site differs from apply hook; preserve the declared site transfer and validate its dose".into());
+        warning_codes.push(super::WarningCode::SiteTransfer);
     }
     if clamp == Clamp::Relu && !metadata.contains_key("glp.orientation_margin") {
         warnings.push("relu row orientation is unattested; tensors alone cannot prove the target contrast sign".into());
+        warning_codes.push(super::WarningCode::OrientationUnattested);
     }
     if probes.values().any(|(row, _)| row.norm > 4.0) {
         warnings.push("probe norm exceeds 4; coefficient gain may amplify noise".into());
+        warning_codes.push(super::WarningCode::HighProbeGain);
     }
     if hook == Hook::HcFoldPreEngram {
         warnings.push("execution requires the next fold AND paired attention writer; format recognition enables neither".into());
+        warning_codes.push(super::WarningCode::PairedFoldWriter);
     }
     if stream_convention.is_none() {
         warnings.push("stream convention requires model binding; v1–v3 H-wide multi-copy defaults are mean, not per_stream".into());
+        warning_codes.push(super::WarningCode::UnresolvedStream);
     }
     let mut provenance = BTreeMap::new();
     for (key, value) in metadata {
@@ -491,6 +497,7 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
         policy_sha256: String::new(),
         provenance,
         warnings,
+        warning_codes,
     };
     result.seal_policy();
     Ok(result)
