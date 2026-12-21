@@ -30,6 +30,7 @@ mod debug;
 pub mod distribution;
 mod doctor;
 pub mod gguf_patch;
+mod glp_inspect;
 pub mod inference;
 pub mod input;
 pub mod intelligence;
@@ -364,6 +365,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             }
         }),
         Command::GgufPatch(args) => cmd_gguf_patch(args),
+        Command::GlpInspect(args) => glp_inspect::run(args).map_err(AppError::Input),
         Command::Info(args) => {
             let report_rejection = matches!(log_format, cli::LogFormat::Text);
             let operator_config = match load_operator_config(state_root.as_deref()) {

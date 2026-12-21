@@ -203,6 +203,7 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q convert` | HuggingFace safetensors → GGUF; `repo[:quant]` derives hardware defaults and a managed output. |
 | `hf2q gguf-patch` | Rewrite a GGUF's metadata in place (e.g. inject a chat template). |
 | `hf2q info` | Preview static GGUF serving support and the resolved context/memory plan without loading tensor data or Metal. |
+| `hf2q glp-inspect PATH [--json]` | Inspect an upstream GLP v1–v4 vector without loading a model or initializing Metal. |
 | `hf2q generate` | Single-shot text generation from a GGUF on the local GPU. |
 | `hf2q chat` | Minimal diagnostic terminal chat; a model operand prepares and starts its owned local server. |
 | `hf2q serve` | Local-first `repo[:quant]` preparation plus an OpenAI-compatible HTTP API. |
@@ -213,6 +214,10 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q completions` | Generate shell completions. |
 
 Run `hf2q <command> --help` for the full flag surface.
+
+`glp-inspect` reports the vector's declared operation, hook, covered layers,
+payload digests and provenance. Format recognition does not authorize runtime
+execution: model binding and supported apply sites are checked separately.
 
 Interactive human commands show the exact hf2q.us rabbit mark once on stderr.
 The bare `hf2q` command is the branded interactive overview; explicit

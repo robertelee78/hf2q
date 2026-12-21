@@ -138,16 +138,16 @@ enum MetaValue {
     Str(String),
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
-    pos: usize,
+    pub(super) pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], GlpError> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], GlpError> {
         let end = self
             .pos
             .checked_add(n)
@@ -159,16 +159,16 @@ impl<'a> Reader<'a> {
         self.pos = end;
         Ok(out)
     }
-    fn u32(&mut self) -> Result<u32, GlpError> {
+    pub(super) fn u32(&mut self) -> Result<u32, GlpError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Result<u64, GlpError> {
+    pub(super) fn u64(&mut self) -> Result<u64, GlpError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn i32(&mut self) -> Result<i32, GlpError> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn f32(&mut self) -> Result<f32, GlpError> {
+    pub(super) fn f32(&mut self) -> Result<f32, GlpError> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn string(&mut self) -> Result<String, GlpError> {
