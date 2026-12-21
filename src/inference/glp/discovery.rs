@@ -5,7 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use mlx_native::gguf::GgufFile;
 
 use super::compatibility::{validate_glp_for_model, CheckpointIdentity};
@@ -32,9 +33,10 @@ pub struct ResolvedGlp {
 /// passes that single-site family set at bind, so a writer-site
 /// (`ffn_out_pre_residual`) vector is refused by name on gemma4 even though
 /// the architecture itself is servable with `--glp`.
-pub const GLP_SERVING_ARCHITECTURES: &[&str] = &["qwen35", "qwen35moe", "deepseek4", "gemma4"];
+pub const GLP_SERVING_ARCHITECTURES: &[&str] =
+    &["qwen35", "qwen35moe", "deepseek4", "gemma4", "deepseek41"];
 
-type LoadResolutionKey = (PathBuf, PathBuf);
+type LoadResolutionKey = (PathBuf, PathBuf, bool);
 
 fn load_resolutions(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<LoadResolutionKey, PathBuf>> {
@@ -98,13 +100,22 @@ pub fn resolve_glp_for_load(
             model_path: model_path.to_path_buf(),
         });
     }
-    resolve_cached(reference, model_path).map_err(GlpLoadError::Unusable)
+    let split = architecture == "deepseek41";
+    if split && reference == Path::new("auto") {
+        // Authenticate the selected source inventory before any cache/Hub
+        // resolution. Never infer Flash-1214 from a name or a broad search.
+        return super::flash1017::VerifiedTarget::for_model_path(model_path)
+            .and_then(|target| resolve_flash1214_auto(&target))
+            .map(|resolved| resolved.path)
+            .map_err(GlpLoadError::Unusable);
+    }
+    resolve_cached(reference, model_path, split).map_err(GlpLoadError::Unusable)
 }
 
-fn resolve_cached(reference: &Path, model_path: &Path) -> Result<PathBuf> {
+fn resolve_cached(reference: &Path, model_path: &Path, split: bool) -> Result<PathBuf> {
     let model_key = std::fs::canonicalize(model_path)
         .with_context(|| format!("canonicalize model {} for GLP", model_path.display()))?;
-    let key = (reference.to_path_buf(), model_key);
+    let key = (reference.to_path_buf(), model_key, split);
     if let Some(path) = load_resolutions()
         .lock()
         .map_err(|_| anyhow::anyhow!("GLP resolution cache poisoned"))?
@@ -114,9 +125,15 @@ fn resolve_cached(reference: &Path, model_path: &Path) -> Result<PathBuf> {
     {
         return Ok(path);
     }
-    let resolved = resolve_glp(reference, model_path, &ProgressReporter::new())
-        .with_context(|| format!("resolve GLP modifier {}", reference.display()))?
-        .path;
+    // Flash binds the envelope to the entire retained set in the family
+    // loader. The legacy single-file reader cannot authenticate that set.
+    let resolved = if split {
+        resolve_with(reference, model_path, &mut LiveHub { api: None })
+    } else {
+        resolve_glp(reference, model_path, &ProgressReporter::new())
+    }
+    .with_context(|| format!("resolve GLP modifier {}", reference.display()))?
+    .path;
     load_resolutions()
         .lock()
         .map_err(|_| anyhow::anyhow!("GLP resolution cache poisoned"))?
@@ -156,6 +173,7 @@ struct RepositoryInventory {
 /// Isolate network I/O so adversarial inventories and mutable branch responses
 /// are exercised without live Hub access or a model/device allocation.
 trait GlpHub {
+    fn cached(&mut self, reference: &ResolvedHfModelReference, filename: &str) -> Option<PathBuf>;
     fn search(&mut self, author: &str, search: &str, limit: usize) -> Result<Vec<String>>;
     fn inventory(&mut self, reference: &HfModelReference) -> Result<RepositoryInventory>;
     fn download(&mut self, reference: &ResolvedHfModelReference, filename: &str)
@@ -179,6 +197,10 @@ impl LiveHub {
 }
 
 impl GlpHub for LiveHub {
+    fn cached(&mut self, reference: &ResolvedHfModelReference, filename: &str) -> Option<PathBuf> {
+        hf_download::cached_pinned_file(reference.repo_id(), reference.revision(), filename)
+    }
+
     fn search(&mut self, author: &str, search: &str, limit: usize) -> Result<Vec<String>> {
         Ok(hf_download::search_hub_model_repos(
             self.api()?,
@@ -247,6 +269,10 @@ fn resolve_with(reference: &Path, model_path: &Path, hub: &mut impl GlpHub) -> R
         );
     }
     let parsed = if value == "auto" {
+        if crate::core::split_artifact::is_split_document_path(model_path) {
+            let target = super::flash1017::VerifiedTarget::for_model_path(model_path)?;
+            return resolve_flash1214_pinned_with(&target, hub);
+        }
         let model = GgufFile::open(model_path).context("open resolved model for GLP discovery")?;
         let identity = CheckpointIdentity::for_model_path(model_path, &model)?;
         let slug = identity.slug().context("GLP auto-discovery needs a declared model identity; select a local file or Hub reference explicitly")?;
@@ -374,6 +400,83 @@ fn resolve_hub(reference: HfModelReference, hub: &mut impl GlpHub) -> Result<Res
         source_repo: Some(resolved.repo_id().to_owned()),
         source_revision: Some(resolved.revision().to_owned()),
         source_filename: Some(filename),
+    })
+}
+
+struct PinnedArtifact {
+    repository: &'static str,
+    revision: &'static str,
+    filename: &'static str,
+    sha256: &'static str,
+    bytes: u64,
+}
+
+const FLASH1214_GLP: PinnedArtifact = PinnedArtifact {
+    repository: "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40",
+    revision: "6f87d6a03d17a0adbb3cfdfb901d3d979d974fd2",
+    filename: "glp.dsv41-flash-1214-GLP-40-L1-30.gguf",
+    sha256: "8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633",
+    bytes: 617664,
+};
+
+pub(crate) fn resolve_flash1214_auto(target: &super::flash1017::VerifiedTarget) -> Result<ResolvedGlp> {
+    resolve_flash1214_pinned_with(target, &mut LiveHub { api: None })
+}
+
+fn resolve_flash1214_pinned_with(
+    target: &super::flash1017::VerifiedTarget,
+    hub: &mut impl GlpHub,
+) -> Result<ResolvedGlp> {
+    // VerifiedTarget construction retains the original receipt/source checks.
+    let expected = super::envelope::flash1017_checkpoint();
+    ensure!(target.checkpoint() == &expected, "automatic GLP requires the verified Flash-1214 checkpoint");
+    resolve_pinned_with(&FLASH1214_GLP, hub)
+}
+
+type PinnedResolutions = std::collections::HashMap<PathBuf, (u64, String)>;
+
+fn pinned_resolutions() -> &'static std::sync::Mutex<PinnedResolutions> {
+    static RESOLUTIONS: std::sync::LazyLock<std::sync::Mutex<PinnedResolutions>> =
+        std::sync::LazyLock::new(Default::default);
+    &RESOLUTIONS
+}
+
+/// Path resolution is not byte authority. The final consumer checks the pin
+/// again against its own retained read, before semantic admission/allocation.
+pub(crate) fn validate_resolved_policy_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let resolutions = pinned_resolutions().lock()
+        .map_err(|_| anyhow::anyhow!("pinned GLP resolution cache poisoned"))?;
+    if let Some((len, hash)) = resolutions.get(path) {
+        ensure!(bytes.len() as u64 == *len && hex::encode(Sha256::digest(bytes)) == *hash,
+            "resolved pinned GLP bytes changed before policy admission");
+    }
+    Ok(())
+}
+
+fn resolve_pinned_with(asset: &PinnedArtifact, hub: &mut impl GlpHub) -> Result<ResolvedGlp> {
+    let reference = HfModelReference::parse(asset.repository, Some(asset.revision))?
+        .resolve(asset.revision)?;
+    // No inventory request or credential lookup precedes the local cache.
+    // A corrupt cached file is a refusal, not permission to select other bytes.
+    let path = match hub.cached(&reference, asset.filename) {
+        Some(path) => path,
+        None => hub.download(&reference, asset.filename)
+            .context("required pinned Flash-1214 GLP is unavailable; use existing HF authorization or an explicit artifact")?,
+    };
+    let bytes = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(&path, asset.bytes)?
+        .context("pinned GLP must be a regular file of the nominated length")?
+        .read_bounded(asset.bytes)?
+        .context("pinned GLP changed while reading")?;
+    ensure!(bytes.len() as u64 == asset.bytes && hex::encode(Sha256::digest(&bytes)) == asset.sha256,
+        "pinned Flash-1214 GLP bytes do not match the nominated SHA-256");
+    pinned_resolutions().lock()
+        .map_err(|_| anyhow::anyhow!("pinned GLP resolution cache poisoned"))?
+        .insert(path.clone(), (asset.bytes, asset.sha256.into()));
+    Ok(ResolvedGlp {
+        path,
+        source_repo: Some(asset.repository.into()),
+        source_revision: Some(asset.revision.into()),
+        source_filename: Some(asset.filename.into()),
     })
 }
 

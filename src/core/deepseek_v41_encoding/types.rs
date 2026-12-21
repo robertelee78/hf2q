@@ -338,7 +338,7 @@ impl EncodedPrompt {
 
     /// Ascending, disjoint UTF-8 byte ranges recorded when protocol tokens are inserted.
     /// Adjacent controls retain separate ranges. Source text is plain except for
-    /// the pinned recipe's assistant-only grounding whitelist.
+    /// grounding markers in assistant text, reasoning and tool arguments.
     pub fn special_ranges(&self) -> &[std::ops::Range<usize>] {
         &self.special_ranges
     }

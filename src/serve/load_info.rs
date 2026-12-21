@@ -152,6 +152,8 @@ pub enum ArchFamily {
     Qwen3VlText,
     /// DeepSeek-V4-Flash verifier with compressed/indexed sparse attention.
     Deepseek4,
+    /// Experimental text-only Flash-1017.
+    Deepseek41,
     /// Reserved — Llama4 (placeholder; the dispatcher errors at the
     /// `LoadedModel::load` arch peek today).
     Llama4Reserved,
@@ -166,6 +168,7 @@ impl ArchFamily {
             ArchFamily::Qwen35 => "qwen35",
             ArchFamily::Qwen3VlText => "qwen3vl-text",
             ArchFamily::Deepseek4 => "deepseek4",
+            ArchFamily::Deepseek41 => "deepseek41",
             ArchFamily::Llama4Reserved => "llama4",
         }
     }

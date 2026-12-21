@@ -475,7 +475,7 @@ fn owned_b3_cli_bundle_preserves_every_payload_receipt_and_loads_through_d1a() {
         }
     }
     let device = mlx_native::MlxDevice::new().unwrap();
-    let weights = load_converted_b3(&a.output, drafter, device, token_identity(), 1).unwrap();
+    let weights = load_converted_b3(&a.output, drafter, device, token_identity(), 1, 1).unwrap();
     assert_eq!(weights.storage(), DsparkStorage::Bf16);
     assert_eq!(weights.config().hidden_size, 1024);
     assert_eq!(weights.config().experts, 8);
@@ -495,6 +495,7 @@ fn owned_b3_cli_bundle_preserves_every_payload_receipt_and_loads_through_d1a() {
         &reduced,
         mlx_native::MlxDevice::new().unwrap(),
         token_identity(),
+        1,
         1,
     )
     .unwrap();
@@ -546,6 +547,7 @@ fn assert_drafter_identity(
     assert_eq!(companion.file.bytes, std::fs::metadata(drafter).unwrap().len());
     assert_eq!(receipt.drafter_bytes, companion.file.bytes);
     assert_eq!(receipt.profile, "dspark-bf16-mxfp4-lossless");
+    assert_eq!(gguf.metadata_string("general.version"), Some("1214"));
     assert_eq!(
         gguf.metadata_string("hf2q.quantization.profile"),
         Some(receipt.profile.as_str())
@@ -643,6 +645,7 @@ fn deepseek41_mxfp4_profiles_load_original_dspark_values_with_native_target() {
             &path,
             mlx_native::MlxDevice::new().unwrap(),
             token_identity(),
+            1,
             1,
         )
         .unwrap();
@@ -827,7 +830,9 @@ fn drafter_source_storage_and_destination_failures_preserve_unknown_recovery_fil
     let (path, offset) = &locations["mtp.0.attn.wkv.scale"];
     let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     file.write_all_at(&[255], *offset).unwrap();
-    let source = HfModelSource::open_dspark(dir.path()).unwrap();
+    let source = HfModelSource::open_dspark(
+        dir.path(), &QuantSelector::from_name("deepseek41-mxfp4-lossless").unwrap(),
+    ).unwrap();
     assert!(source
         .decode_dspark_rows("mtp.0.attn.wkv.weight", 0..32)
         .is_err());
@@ -862,7 +867,9 @@ fn bounded_fp8_rows_preserve_global_scale_tiles_across_unaligned_chunks() {
         &[record(name, "F8_E4M3", vec![65, 64]), scales],
         false,
     );
-    let source = HfModelSource::open_dspark(dir.path()).unwrap();
+    let source = HfModelSource::open_dspark(
+        dir.path(), &QuantSelector::from_name("deepseek41-mxfp4-lossless").unwrap(),
+    ).unwrap();
     let mut decoded = Vec::new();
     for rows in [0..2, 2..31, 31..33, 33..64, 64..65] {
         decoded.extend(source.decode_dspark_rows(name, rows).unwrap());

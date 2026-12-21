@@ -19,6 +19,9 @@ use super::{
     GPU_TRANSACTION_TIMEOUT,
 };
 
+#[path = "flash1017_sampling.rs"]
+pub(in crate::serve::api) mod flash1017;
+
 pub(super) fn sampler_config(params: &SamplingParams) -> sampler_pure::SamplingParams {
     sampler_pure::SamplingParams {
         temperature: params.temperature as f64,
@@ -31,7 +34,7 @@ pub(super) fn sampler_config(params: &SamplingParams) -> sampler_pure::SamplingP
     }
 }
 
-pub(super) fn decode_token_limit(
+pub(in crate::serve::api) fn decode_token_limit(
     requested: usize,
     prompt_tokens: usize,
     context_limit: usize,
@@ -61,12 +64,14 @@ pub(super) fn accepted_single_tool_call_is_terminal(
     params: &SamplingParams,
     runtime: Option<&GrammarRuntime>,
 ) -> bool {
-    !params.parallel_tool_calls
-        && matches!(
-            params.grammar_kind,
-            GrammarKind::ToolCallBodyAuto | GrammarKind::ToolCallBodyRequired
-        )
-        && params.tool_call_policy.enforces_body_grammar()
+    !params.parallel_tool_calls && accepted_tool_block(params, runtime)
+}
+
+fn accepted_tool_block(params: &SamplingParams, runtime: Option<&GrammarRuntime>) -> bool {
+    matches!(
+        params.grammar_kind,
+        GrammarKind::ToolCallBodyAuto | GrammarKind::ToolCallBodyRequired
+    ) && params.tool_call_policy.enforces_body_grammar()
         && runtime.is_some_and(|runtime| {
             !runtime.is_awaiting_trigger() && !runtime.is_dead() && runtime.is_accepted()
         })
@@ -80,6 +85,11 @@ fn sample_cpu_logits(
     runtime: Option<&GrammarRuntime>,
     eog_token_ids: &[u32],
 ) -> Result<(u32, Option<TokenLogprobRecord>)> {
+    for (&token, &bias) in &params.logit_bias {
+        if let Some(logit) = values.get_mut(token as usize) {
+            *logit += bias;
+        }
+    }
     sample_logits_with_grammar(
         values,
         sampler,
@@ -124,11 +134,6 @@ pub(super) fn sample(
     drop(readback);
     let host_selection =
         crate::inference::stage_profile::CpuSpan::begin("host_selection");
-    for (&token, &bias) in &params.logit_bias {
-        if let Some(logit) = values.get_mut(token as usize) {
-            *logit += bias;
-        }
-    }
     let (token, logprob) = sample_cpu_logits(
         &mut values,
         params,
@@ -178,7 +183,7 @@ pub(super) fn accept_forced_token(
     Ok(())
 }
 
-pub(super) fn split_reasoning(
+pub(in crate::serve::api) fn split_reasoning(
     raw: &str,
     registration: Option<&ModelRegistration>,
     forced_open: bool,

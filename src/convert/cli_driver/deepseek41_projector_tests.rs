@@ -543,7 +543,7 @@ fn assert_paired_output(
     }
     let projected = GgufFile::open(projector).unwrap();
     catalog::validate_text_pair(&text, &projected).unwrap();
-    let original = HfModelSource::open_projector(&args.hf_dir).unwrap();
+    let original = HfModelSource::open_projector(&args.hf_dir, &args.selector).unwrap();
     for (source_name, stored_name) in [
         ("vision.norm.weight", "v.post_ln.weight"),
         ("image_start", "v.token_embd.img_start"),
@@ -909,7 +909,9 @@ fn deepseek41_projector_malformed_missing_cross_family_and_mixed_dtypes_never_pu
     config["model_type"] = json!("deepseek_v4");
     config["architectures"] = json!(["DeepseekV4ForCausalLM"]);
     write_source(dir.path(), &config, &official_inputs("BF16"), false);
-    assert!(HfModelSource::open_projector(dir.path()).is_err());
+    assert!(HfModelSource::open_projector(
+        dir.path(), &QuantSelector::from_name("deepseek41-mxfp4-lossless").unwrap(),
+    ).is_err());
 }
 
 #[test]

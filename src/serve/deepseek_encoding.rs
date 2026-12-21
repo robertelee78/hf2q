@@ -1,6 +1,8 @@
 //! DeepSeek wire identity is available before model allocation. Never infer a
 //! loaded model's protocol from a display name or execute its embedded Jinja.
+use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::deepseek_v41_encoding as v41;
+use mlx_native::gguf::GgufFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeepseekEncoding {
@@ -17,7 +19,47 @@ pub(crate) struct DsmlTags {
     pub parameter_close: &'static str,
 }
 
-pub(crate) const V41_REFUSAL: &str = "DeepSeek V4.1 metadata/storage inspection only; the deepseek41 inference graph is not qualified or admitted by this build";
+pub(crate) const V41_REFUSAL: &str = "deepseek41 is not supported by the DeepSeek-V4 0731 graph; use experimental text serving";
+
+#[derive(Debug, thiserror::Error)]
+#[error("unqualified deepseek41 serving requires HF2Q_UNSAFE_EXPERIMENTS=1")]
+pub(crate) struct V41AcknowledgementRequired;
+
+/// This lifts only the profile acknowledgement. The family loader still
+/// checks storage, geometry, generation/source receipts and host capacity.
+pub(crate) fn require_v41_serving(gguf: &GgufFile) -> anyhow::Result<()> {
+    require_v41_profile(
+        gguf.metadata_string("hf2q.quantization.profile"),
+        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+    )
+}
+
+fn require_v41_profile(profile: Option<&str>, acknowledged: bool) -> anyhow::Result<()> {
+    if !acknowledged
+        && !profile.and_then(Deepseek41Profile::from_name).is_some_and(Deepseek41Profile::is_qualified)
+    {
+        return Err(V41AcknowledgementRequired.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn v41_acknowledgement_is_lifted_only_for_the_qualified_profile() {
+    require_v41_profile(Some(Deepseek41Profile::Lossless.name()), false).unwrap();
+    for profile in [
+        None,
+        Some(Deepseek41Profile::Reduced.name()),
+        Some(Deepseek41Profile::Iq3.name()),
+        Some(Deepseek41Profile::Iq2.name()),
+        Some("UD-IQ1_S"),
+        Some("mxfp4_moe-engram-mxfp8"),
+        Some("unknown"),
+    ] {
+        assert!(require_v41_profile(profile, false)
+            .unwrap_err().is::<V41AcknowledgementRequired>());
+        require_v41_profile(profile, true).unwrap();
+    }
+}
 
 impl DeepseekEncoding {
     pub(crate) fn for_architecture(arch: &str) -> Option<Self> {
@@ -88,6 +130,15 @@ pub(super) fn render_v41(
     enable_thinking: bool,
     kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> anyhow::Result<String> {
+    Ok(encode_v41(messages, tools, enable_thinking, kwargs)?.into_text())
+}
+
+pub(super) fn encode_v41(
+    messages: &[super::api::schema::ChatMessage],
+    tools: Option<&[super::api::schema::Tool]>,
+    enable_thinking: bool,
+    kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<v41::EncodedPrompt> {
     let mut messages: Vec<v41::Message> = serde_json::from_value(serde_json::to_value(messages)?)?;
     // Offline render callers do not pass through HTTP request preparation.
     normalize_v41_roles(messages.iter_mut().map(|message| &mut message.role));
@@ -97,6 +148,14 @@ pub(super) fn render_v41(
         }
         messages[0].tools = serde_json::from_value(serde_json::to_value(tools)?)?;
     }
+    let options = v41_options(enable_thinking, kwargs)?;
+    Ok(v41::encode_messages_with_context(&messages, &[], options)?)
+}
+
+pub(super) fn v41_options(
+    enable_thinking: bool,
+    kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<v41::EncodeOptions> {
     let mut options = v41::EncodeOptions::new(if enable_thinking {
         v41::ThinkingMode::Thinking
     } else {
@@ -111,5 +170,5 @@ pub(super) fn render_v41(
             anyhow::anyhow!("DeepSeek-V4.1 drop_thinking must be boolean")
         })?;
     }
-    Ok(v41::encode_messages(&messages, options)?)
+    Ok(options)
 }

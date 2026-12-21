@@ -66,6 +66,74 @@ class NativeContracts(unittest.TestCase):
             owner.tree.signal_identity(live[50002], signal.SIGTERM)
         self.assertEqual(owner.native.signals, [])
 
+    def exec_burst(self, pids, *, first=1, change=None):
+        # Each census sees a different child just before it execs. Revalidation
+        # sees the same lifetime with a new execution version.
+        owner = self.owner()
+        table = owner.native
+        table.rows.update({pid: identity(pid, 50001) for pid in pids})
+        collect = table.collect
+
+        def census(known=None):
+            rows = collect(known)
+            index = table.observations - first
+            if 0 <= index < len(pids):
+                pid = pids[index]
+                row = rows[pid]
+                table.rows[pid] = dict(row, pid_version=row['pid_version'] + 1)
+                if change and index == 0:
+                    table.rows[pid].update(change)
+            return rows
+
+        table.collect = census
+        return owner
+
+    def test_distinct_tool_execs_require_a_fresh_complete_sample(self):
+        for first in (1, 2):  # Initial census or footprint revalidation.
+            with self.subTest(first=first):
+                owner = self.exec_burst(range(50002, 50006), first=first)
+                with (mock.patch.object(q5_host, 'host_memory', return_value={'observed': True}),
+                      mock.patch.object(q5_host, 'native_table', return_value=owner.native),
+                      mock.patch.object(q5_runtime, '_native_footprint', return_value=100)):
+                    sample = q5_runtime.take_sample(0, 50001, (50001,), owner, 10**20)
+                self.assertEqual(sample['errors'], [])
+                self.assertTrue(sample['group']['cohort_complete'])
+                self.assertEqual(sample['group']['footprint_bytes'], 500)
+                versions = {r['pid']: r['pid_version'] for r in sample['group']['native_identities']}
+                self.assertEqual(versions, {50001: 1, 50002: 2, 50003: 2, 50004: 2, 50005: 2})
+                self.assertTrue(owner.tree.metadata_transitions[-1]['confirmed_by_fresh_census'])
+
+    def test_confirmation_never_extends_churn_signaling_or_expired_samples(self):
+        burst = range(50002, 50006)
+        cases = [
+            (burst, None, None, 4),
+            (burst, 0, None, 4),
+            ([50002] * 4, 10**20, None, 4),
+            (burst, 10**20, {'pgid': 51001}, 4),
+            (burst, 10**20, {'ppid': 1}, 4),
+            (burst, 10**20, {'parent_lifetime_id': 'darwin-unique:1'}, 4),
+            (range(50002, 50007), 10**20, None, 5),
+        ]
+        for pids, deadline, change, scans in cases:
+            with self.subTest(pids=pids, deadline=deadline, change=change):
+                owner = self.exec_burst(pids, change=change)
+                with self.assertRaisesRegex(native_owned.OwnershipError, 'did not stabilize'):
+                    if deadline is None:
+                        owner.signal_live(signal.SIGTERM)
+                    else:
+                        owner.observe(sample_deadline_ns=deadline)
+                self.assertEqual(owner.native.observations, scans)
+                self.assertFalse(owner.native.signals)
+
+    def test_late_confirmation_and_recycled_lifetimes_fail_closed(self):
+        owner = self.exec_burst(range(50002, 50006))
+        with (mock.patch.object(native_owned.time, 'monotonic_ns', side_effect=[1, 2, 3, 4, 5, 6]),
+              self.assertRaisesRegex(native_owned.OwnershipError, 'exceeded sample deadline')):
+            owner.observe(sample_deadline_ns=6)
+        owner = self.exec_burst(range(50002, 50006), change={'lifetime_id': 'darwin-unique:99999'})
+        with self.assertRaisesRegex(native_owned.OwnershipError, 'recycled lifetime'):
+            owner.observe(sample_deadline_ns=10**20)
+
     def test_live_unmeasured_member_never_becomes_rss_or_partial_total(self):
         owner = self.owner()
         _, live = owner.observe()

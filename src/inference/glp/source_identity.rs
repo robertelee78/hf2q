@@ -52,6 +52,18 @@ pub(super) fn from_conversion_receipt(
         return Ok(None);
     };
     crate::serve::api::local_artifacts::validate_receipt_identity(&receipt)?;
+    let identity = remote_checkpoint(source, model)?;
+    if receipt.output.size != std::fs::metadata(model_path)?.len() {
+        bail!("GLP target model size does not match its conversion receipt");
+    }
+    verify_output(&mut opened, &receipt.output.sha256)?;
+    Ok(Some(identity))
+}
+
+pub(super) fn remote_checkpoint(
+    source: &crate::convert::receipt::RemoteSourceReceipt,
+    model: &GgufFile,
+) -> Result<CheckpointIdentity> {
     let original = HfModelReference::parse(&source.original_reference, None)?;
     if original.repo_id() != source.repository_id
         || original.filename() != source.filename.as_deref()
@@ -66,23 +78,19 @@ pub(super) fn from_conversion_receipt(
         bail!("conversion receipt canonical URL does not identify its source repository");
     }
     let reference = reference.resolve(&source.revision)?;
-    if receipt.output.size != std::fs::metadata(model_path)?.len() {
-        bail!("GLP target model size does not match its conversion receipt");
-    }
     if let Some(bundle) = model.metadata_string(crate::core::provenance::KEY_SOURCE_SHA256) {
         if !bundle.eq_ignore_ascii_case(&source.bundle_sha256) {
             bail!("GLP target source-bundle metadata contradicts its conversion receipt");
         }
     }
-    verify_output(&mut opened, &receipt.output.sha256)?;
-    Ok(Some(CheckpointIdentity {
+    Ok(CheckpointIdentity {
         name: reference.repo_id().rsplit('/').next().map(str::to_owned),
         // GGUF organization strings may be descriptive labels, so an HF
         // account handle is not silently repurposed as one.
         organization: None,
         repository: Some(reference.repo_id().to_owned()),
         revision: Some(reference.revision().to_owned()),
-    }))
+    })
 }
 
 fn verify_output(opened: &mut StableRegularFile, expected: &str) -> Result<()> {

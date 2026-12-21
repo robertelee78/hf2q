@@ -95,12 +95,23 @@ class ReferenceVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserved host window"):
                 verifier.verify_local(entry, tmp)
 
-    def test_committed_lock_has_unchanged_official_members(self):
-        lock = json.loads(verifier.DEFAULT_LOCK.read_bytes())
-        verifier.validate_lock(lock)
-        lock["hub"]["official"]["files"]["config.json"]["size"] += 1
-        with self.assertRaisesRegex(ValueError, "unchanged-member relation"):
-            verifier.validate_lock(lock)
+    def test_reject_mixed_checkpoint_members(self):
+        raw = verifier.DEFAULT_LOCK.read_bytes()
+        verifier.validate_lock(json.loads(raw))
+        for section, name, error in [
+            ("official", "config.json", "geometry"),
+            ("official", "model-00004-of-00048.safetensors", "reused from 1017"),
+            ("lossless", "chat_template.jinja", "prompt member"),
+            ("lossless", "engram/model-00048-of-00048.safetensors", "Engram"),
+        ]:
+            with self.subTest(name=name):
+                lock = json.loads(raw)
+                old = lock["hub"]["official_previous"]["files"][Path(name).name]
+                lock["hub"][section]["files"][name] = dict(old)
+                if name == "config.json":
+                    lock["hub"][section]["files"][name]["size"] += 1
+                with self.assertRaisesRegex(ValueError, error):
+                    verifier.validate_lock(lock)
 
 
 class ReleaseStreamSafetyTests(unittest.TestCase):

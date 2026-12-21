@@ -560,7 +560,10 @@ pub(super) fn plan_projector_output_bytes_for_source(
     })?;
     match paired::projector_emitter(detect_arch(&config)?)? {
         paired::ProjectorEmitter::Deepseek41Mapper => {
-            let source = HfModelSource::open_projector(hf_dir)?;
+            let source = HfModelSource::open_projector(
+                hf_dir,
+                &QuantSelector::Deepseek41(super::quant_selector::Deepseek41Profile::Lossless),
+            )?;
             deepseek41_projector::ProjectorPlan::new(&source)?.planned_output_bytes(
                 remote_source.as_ref().map(RemoteConversionSource::source_sha256),
                 pair_generation,
@@ -677,7 +680,7 @@ fn run_convert_internal_with_imatrix_loader(
             &std::fs::read(args.hf_dir.join("config.json"))?,
         ).map_err(|error| ConvertError::Source(SourceError::ConfigParse(error)))?;
         if detect_arch(&config)? == ArchName::Deepseek41 {
-            let source = HfModelSource::open_projector(&args.hf_dir)?;
+            let source = HfModelSource::open_projector(&args.hf_dir, &args.selector)?;
             return deepseek41_projector::run(&source, &args, pair_binding, emit_dry_run_summary);
         }
     }
@@ -686,7 +689,7 @@ fn run_convert_internal_with_imatrix_loader(
     // source reader does NOT load every safetensors shard into RAM. It
     // mmaps each shard and records a flat tensor index. Payload bytes are
     // read one tensor at a time in the streaming stage below.
-    let src = HfModelSource::open(&args.hf_dir)?;
+    let src = HfModelSource::open_for_conversion(&args.hf_dir, &args.selector)?;
     let evidence_source = evidence_request
         .as_ref()
         .map(|request| {
@@ -723,6 +726,27 @@ fn run_convert_internal_with_imatrix_loader(
         });
     }
     let (imatrix_data, mut imatrix_receipt) = imatrix_input::resolve(&args, detected_arch, locked_loader)?;
+    // Native calibration is checkpoint-specific even when planning. A 1017
+    // checkpoint has the same expert shapes, so geometry alone cannot admit it.
+    let native = imatrix_receipt.as_ref().is_some_and(|r| r.is_native_1214());
+    let conversion_source = if detected_arch == ArchName::Deepseek41
+        && (native
+            || (!args.dry_run && config["text_config"]["num_hidden_layers"].as_u64() == Some(40)))
+    {
+        let source = match conversion_source {
+            Some(source) => source,
+            None => SourceReceipt::from_local_directory(&args.hf_dir)?,
+        };
+        source.verify_flash1214().map_err(|err| {
+            ConvertError::Source(SourceError::InvalidDeepseek41(err.to_string()))
+        })?;
+        Some(source)
+    } else {
+        conversion_source
+    };
+    if let (Some(path), Some(data)) = (&args.imatrix_out, imatrix_data.as_ref()) {
+        data.write_gguf(path, &data.loaded.datasets)?;
+    }
     let split_context = if detected_arch == ArchName::Deepseek41 {
         Some(split_conversion::SplitContext::prepare(&args, &src, pair_binding)?)
     } else {

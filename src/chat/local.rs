@@ -72,7 +72,7 @@ impl EndpointResolver for AutomaticEndpointResolver {
         let auth_token = std::env::var("HF2Q_AUTH_TOKEN")
             .ok()
             .filter(|token| !token.is_empty());
-        if args.target.is_none() {
+        if args.target.is_none() && args.glp.is_none() {
             require_credentialless_automatic_discovery(auth_token.as_deref())?;
         }
         if !discovery::is_supported() {
@@ -113,7 +113,9 @@ async fn resolve_local(
         .timeout(HTTP_PROBE_TIMEOUT)
         .build()
         .context("build local server probe client")?;
-    if args.target.is_none() {
+    // GLP is a server-wide policy. An already running endpoint cannot
+    // accept a requested vector or dose at activation time.
+    if args.target.is_none() && args.glp.is_none() {
         let mut browser = LocalDiscoveryBrowser::start().context("start local hf2q discovery")?;
         let existing = collect_verified(&mut browser, &http, EXISTING_DISCOVERY_WINDOW).await?;
         if !existing.is_empty() {

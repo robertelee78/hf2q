@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 
 fn mode() -> CacheIdentity {
     CacheIdentity {
+        glp_sha256: None,
+        graft_sha256: None,
         model_sha256: [1; 32],
         engram_sha256: [2; 32],
         replay: ReplayPolicy::Exact,
@@ -120,6 +122,37 @@ fn wrap_partial_group_growth_restart_and_image_boundary_are_exact() {
 }
 
 #[test]
+fn read_ahead_uses_post_append_history_without_publishing_the_suffix() -> Result<()> {
+    let device = MlxDevice::new()?;
+    let mut cache = Cache::allocate(&device, Arc::new(test_config()), 8, mode())?;
+    fill(&mut cache, 3, 21);
+    let anchor = cache.snapshot()?;
+    let saved = image(&cache);
+    let width = hash_config(&cache.config)?.output_len(1)?;
+    let mut current = vec![0; width];
+    let mut next = vec![0; width * 2];
+    let step = Progress { decoder: 4, draft: 4 };
+    {
+        let mut pending = cache.prepare_append(&[4], None, step, &mut current)?;
+        let _ = pending.storage();
+        assert!(pending.preview_text(&[7, 9], &mut next[..width]).is_err());
+    }
+    assert!(cache.snapshot().is_err());
+    cache.restore(&anchor)?;
+    assert_eq!(image(&cache), saved);
+
+    let pending = cache.prepare_append(&[4], None, step, &mut current)?;
+    pending.preview_text(&[7, 9], &mut next)?;
+    pending.commit();
+    assert_eq!(cache.committed_tokens(), &[17, 17, 17, 4]);
+    let mut actual = vec![0; width * 2];
+    let end = Progress { decoder: 6, draft: 6 };
+    cache.append(&[7, 9], None, end, &mut actual, |_, _, _| Ok(()))?;
+    assert_eq!(next, actual);
+    Ok(())
+}
+
+#[test]
 fn failed_writes_require_restore_and_invalid_requests_never_touch_storage() {
     let device = MlxDevice::new().unwrap();
     let mut cache = Cache::allocate(&device, Arc::new(test_config()), 8, mode()).unwrap();
@@ -177,6 +210,20 @@ fn corrupt_or_foreign_snapshots_are_not_admitted_even_with_valid_checksum() {
             ..identity
         },
     );
+    rejects(
+        &saved,
+        CacheIdentity {
+            glp_sha256: Some([7; 32]),
+            ..identity
+        },
+    );
+    rejects(
+        &saved,
+        CacheIdentity {
+            graft_sha256: Some([7; 32]),
+            ..identity
+        },
+    );
     rejects(&saved, mode());
     rejects(&saved[..saved.len() - 1], identity);
     let body = saved.len() - 32;
@@ -200,4 +247,157 @@ fn corrupt_or_foreign_snapshots_are_not_admitted_even_with_valid_checksum() {
         rejects(&saved, identity);
         saved[offset] ^= 0x80;
     }
+}
+
+#[test]
+#[ignore = "exclusive Metal host for paired undo capture timing"]
+fn verification_undo_across_ring_boundary() -> Result<()> {
+    let device = MlxDevice::new()?;
+    let mut cache = Cache::allocate(&device, Arc::new(test_config()), 150, mode())?;
+    fill(&mut cache, 125, 7);
+    let full = cache.snapshot()?;
+    for rows in [2, 3, 4, 5, 6] {
+        let undo = cache.verify_anchor(rows)?;
+        assert_eq!(
+            full.overwrite.len() - undo.saved.overwrite.len(),
+            (40 * (128 - rows) + 3 * 128) * 1024
+        );
+        for pair in 0..=12 {
+            for compact in [pair % 2 == 0, pair % 2 != 0] {
+                let start = std::time::Instant::now();
+                let copy = if compact {
+                    cache.verify_anchor(rows)?.saved
+                } else {
+                    cache.snapshot()?
+                };
+                let bytes = copy.overwrite.len();
+                drop(std::hint::black_box(copy));
+                let elapsed = start.elapsed().as_nanos();
+                eprintln!("VERIFY_UNDO {rows} {pair} {compact} {bytes} {elapsed}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_prefix_keeps_original_rows_across_wrap_and_restores_both_pool_slots() -> Result<()> {
+    let device = MlxDevice::new()?;
+    let mut cache = Cache::allocate(&device, Arc::new(test_config()), 150, mode())?;
+    let start = 125;
+    fill(&mut cache, start, 7);
+    let seed = image(&cache);
+    let anchor = cache.snapshot()?;
+    let partial = (1..=6).flat_map(|rows| (0..rows).map(move |keep| (rows, keep)));
+    for (rows, keep) in partial.chain([1, 2, 4, 14].map(|keep| (15, keep))) {
+        let undo = cache.verify_anchor(rows)?;
+        if rows <= 6 {
+            // The provisional decoder can replace at most `rows` ring
+            // entries per layer. Neither draft nor append-only tables copy.
+            let mut expected = 0;
+            cache.plan().sections(start, false, |kind, size| {
+                expected += match kind {
+                    Section::Window(_) => rows * 1024,
+                    Section::PendingKv(_) | Section::PendingScore(_) => size,
+                    Section::DraftWindow(_) => 0,
+                    _ => unreachable!(),
+                };
+                Ok(())
+            })?;
+            assert_eq!(undo.saved.overwrite.len(), expected);
+        }
+        let mut hashes = vec![0; hash_config(&cache.config)?.output_len(rows)?];
+        let mut pools = Vec::new();
+        let mut tokens = vec![17; rows];
+        tokens[keep..].fill(18);
+        cache.append(
+            &tokens,
+            None,
+            Progress {
+                decoder: start + rows,
+                draft: start,
+            },
+            &mut hashes,
+            |storage, _, _| {
+                storage.sections_mut(start, false, |kind, dst| {
+                    match kind {
+                        Section::Window(_) => {
+                            for i in 0..rows {
+                                let offset = (start + i) % 128 * 1024;
+                                dst[offset..offset + 1024].fill(100 + i as u8);
+                            }
+                        }
+                        Section::PendingKv(layer) => {
+                            let project = |bias: usize| -> Result<MlxBuffer> {
+                                let mut data = device.alloc_buffer(
+                                    rows * 512 * 4,
+                                    mlx_native::DType::F32,
+                                    vec![rows, 512],
+                                )?;
+                                for (i, row) in data
+                                    .as_mut_slice::<f32>()?
+                                    .chunks_exact_mut(512)
+                                    .enumerate()
+                                {
+                                    row.fill((layer + bias + i) as f32);
+                                }
+                                Ok(data)
+                            };
+                            pools.push((layer, [project(100)?, project(200)?]));
+                            dst.fill(255);
+                        }
+                        Section::PendingScore(_) => dst.fill(255),
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        undo.settle(&mut cache, (keep > 0).then_some(keep), rows, pools)?;
+        if keep == 0 {
+            ensure!(image(&cache) == seed, "cancellation changed cache at {rows}");
+            continue;
+        }
+        assert_eq!(
+            cache.progress(),
+            Progress {
+                decoder: start + keep,
+                draft: start
+            }
+        );
+        assert_eq!(cache.committed_tokens(), vec![17; start + keep]);
+        let mut original = anchor.overwrite.as_slice();
+        cache
+            .storage
+            .sections(start + keep, false, |kind, actual| {
+                let (before, rest) = original.split_at(actual.len());
+                original = rest;
+                let mut expected = before.to_vec();
+                for i in 0..keep {
+                    match kind {
+                        Section::Window(_) => {
+                            let offset = (start + i) % 128 * 1024;
+                            expected[offset..offset + 1024].fill(100 + i as u8);
+                        }
+                        Section::PendingKv(layer) | Section::PendingScore(layer) => {
+                            let bias = if matches!(kind, Section::PendingKv(_)) {
+                                100
+                            } else {
+                                200
+                            };
+                            let offset = (start + i) % 2 * 2048;
+                            for v in expected[offset..offset + 2048].chunks_exact_mut(4) {
+                                v.copy_from_slice(&((layer + bias + i) as f32).to_ne_bytes());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(actual == expected, "wrong {kind:?} at {keep}");
+                Ok(())
+            })?;
+        cache.restore(&anchor)?;
+        ensure!(image(&cache) == seed, "verification anchor changed");
+    }
+    Ok(())
 }

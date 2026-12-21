@@ -30,7 +30,7 @@ Metal kernels we own end-to-end.
 | **Rust** | 1.89+ |
 | **Inference backend** | Exact [`mlx-native`](https://crates.io/crates/mlx-native) registry pin in `Cargo.toml` (Apple Metal) — ADR-008 |
 | **Output formats** | GGUF; full-model MLX-affine safetensors output is planned under [ADR-046](docs/adr/ADR-046-evidence-driven-apple-auto-quant.md). |
-| **Status** | This checkout describes the hf2q 0.1.36 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.36` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match the exact release source and proofs. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
+| **Status** | This checkout describes the hf2q 0.1.37 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.37` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match the exact release source and proofs. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
 
 ```bash
 curl -fsSL https://hf2q.us/install.sh | sh
@@ -71,8 +71,10 @@ hf2q doctor
 
 Native generation and chat serving support **Gemma 4 (dense + MoE)**,
 **Qwen 3.5 / 3.6 (`qwen35` / `qwen35moe`)**, **Qwen 3.8-27B through the
-`qwen35` graph**, and **DeepSeek-V4-Flash-0731**. **BERT / Nomic-BERT** are
-embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
+`qwen35` graph**, and **DeepSeek-V4-Flash-0731**. The audited
+**DeepSeek-V4.1-Flash-1214 lossless** profile supports native chat serving,
+including checkpoint-bound GLP; standalone generation remains unsupported.
+**BERT / Nomic-BERT** are embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
 Qwen3-VL, Llama 3, and MiniMax M2.7 artifacts.
 Standalone Qwen3-VL generation and serving fail closed before model load
 pending ADR-041; it must not be confused with the qualified Qwen3.8
@@ -203,6 +205,7 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q convert` | HuggingFace safetensors → GGUF; `repo[:quant]` derives hardware defaults and a managed output. |
 | `hf2q gguf-patch` | Rewrite a GGUF's metadata in place (e.g. inject a chat template). |
 | `hf2q info` | Preview static GGUF serving support and the resolved context/memory plan without loading tensor data or Metal. |
+| `hf2q glp-inspect PATH [--json] [--model MODEL]` | Inspect an upstream GLP v1–v4 vector and optionally check existing static model-binding rules without loading weights or initializing Metal. |
 | `hf2q generate` | Single-shot text generation from a GGUF on the local GPU. |
 | `hf2q chat` | Minimal diagnostic terminal chat; a model operand prepares and starts its owned local server. |
 | `hf2q serve` | Local-first `repo[:quant]` preparation plus an OpenAI-compatible HTTP API. |
@@ -213,6 +216,45 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q completions` | Generate shell completions. |
 
 Run `hf2q <command> --help` for the full flag surface.
+
+`glp-inspect` reports the vector's operation, hook, covered layers, strengths,
+stream and clamp policy, probes, biases, payload digests, provenance and warnings.
+With `--model` pointing to a local GGUF, it reports whether the existing static
+family/checkpoint/site rules support or refuse that binding; without it, binding
+is not evaluated. Inspection never grants execution authority. Recognized v2–v4
+features are not automatically executable: Flash-1214 admits only source-bound
+v3/v4 `project` at `hc_fold_pre_engram`, with arithmetic-mean fold and paired
+attention-writer projection. Other standard operation/site combinations fail closed.
+
+An undeclared project dose stays `alpha_default: null` (`not declared` in
+human output); it is not silently replaced by 1.0. Legacy additive multipliers
+still default to 1.0, and an explicit zero remains zero. Static binding reports
+the unchanged `native_verdict` separately from the standard-compatible
+`verdict`: a native success that invents a project dose is refused by inspection.
+A supported static binding includes its cross-checked `identity` (operation,
+hook, capture site, dose, coordinates and raw F32 tensor digests) and its
+`resolved_stream_convention`. Legacy H-wide multi-copy residual vectors require
+`mean`, but the existing native DeepSeek-V4 residual kernel applies a
+`per_stream` projection. Inspection refuses that mismatch without changing
+native runtime admission. Dense writers resolve to `single`. Missing, unreadable
+or invalid `--model` metadata is a command error, not a family refusal.
+
+Inspection follows the pinned specification's Apply parameters and Reader
+conformance items 12–13: orientation margins have no extra version gate, and
+layer-scale entries outside sparse coverage are preserved rather than rejected
+(the existing-layer requirement applies to biases). This does not widen runtime
+admission.
+
+`policy_sha256` hashes compact UTF-8 JSON with recursively sorted object keys.
+Start with the inspection report, omit `file_sha256`, `policy_sha256`,
+`provenance`, `warnings`, `warning_codes`, `binding`,
+`declared_content_sha256` and `content_digest_verified`, and remove each
+direction/probe's diagnostic `norm`. Replace every semantic float (`alpha_default`,
+direction/layer scales, biases and orientation margins) with its eight lowercase
+hex F32 bits; an unknown dose remains null. Row SHA-256 values identify exact
+little-endian tensor bytes. This excludes platform-dependent F64 diagnostics
+and float-printing differences; the independent Python consumer reproduces and
+checks the policy digest.
 
 Interactive human commands show the exact hf2q.us rabbit mark once on stderr.
 The bare `hf2q` command is the branded interactive overview; explicit
@@ -300,10 +342,13 @@ hf2q's native reader and the Unsloth fork understand this layout; the
 upstream peer instead interprets type 43 as unscaled F8_E4M3 and silently
 misreads it. Do not load these artifacts with the upstream peer.
 
-Experimental `deepseek41-iq3` and `deepseek41-iq2` require explicit
-`--imatrix <path>` pointing to the [pinned Unsloth calibration](docs/research/adr066-reference-inventory.json).
-Both use Q8_0 for other matrices and F32 for controls. These are conversion
-profiles, not quality-qualified serving modes.
+Experimental `deepseek41-iq3` and `deepseek41-iq2` require an explicit
+`--imatrix <path>`. Use the [audited native Flash-1214 calibration](docs/research/ADR-066-c7b-1214-results.json)
+with the pinned 1214 source weights. The [Unsloth calibration](docs/research/adr066-reference-inventory.json)
+is for interim local comparisons only: its text GGUF sets
+`hf2q.quantization.interim = true` and its receipt sets `imatrix.interim = true`.
+Both profiles use Q8_0 for other matrices and F32 for controls.
+Conversion alone does not qualify a profile for serving.
 
 | `--quant` | Routed gate/up | Routed down | Engram |
 |---|---|---|---|
@@ -541,8 +586,41 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
+# DeepSeek-V4.1-Flash-1214: audited lossless split set, text by default.
+# Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
+# On the qualified M5 Ultra, the launcher uses served execution and DSpark.
+# HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
+# dspark request requires a bound drafter and room for all configured slots.
+# DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
+# full forward; changing execution can change outputs and invalidates prefixes.
+# Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
+# per chat request). Requires mmproj.gguf in this exact split generation.
+# Optional: GLP=auto selects the pinned standard 1214 vector.
+# GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
+MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
+  ./scripts/serve_deepseek41_opencode.sh --ctx 1048576 --max-slots 4
+
 curl http://127.0.0.1:8081/v1/models
 ```
+
+Flash-1214 automatic drafting covers the audited lossless text and DSpark
+pair on a 512 GiB M5 Ultra, with the default prefill settings. Use four
+slots at 8,192 (launcher default), 262,144, 524,288 or 1,048,576 tokens
+per slot, or a single slot at 8,192, 81,920 or 262,144. The two largest
+sizes also require the matching projector file, even for text. Vision,
+GLP, grafts and disk persistence do not automatically enable drafting.
+For inflight chat, an omitted completion limit fits the remaining context.
+An explicit limit must fit alongside the prompt, even with one drafting slot.
+`hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
+loaded routes and reason under `measurement_snapshot.active_controls.default_routes`.
+Device or memory limits can prevent activation. A four-slot server can
+stream prose one token at a time and speculate inside tool calls; check
+the server's per-request proposal and acceptance counts for actual use.
+
+DeepSeek-V4.1-Flash-1214 can return multiple tool calls in one response when
+`tool_choice` is `auto` or omitted. Set `parallel_tool_calls: false` for
+clients that handle only one call per response. Required and named tools
+still default to a single call.
 
 For DeepSeek-V4 through OpenCode's generic OpenAI-compatible provider, use an
 explicit agent profile instead of relying on client defaults. The locally
@@ -1094,10 +1172,8 @@ updates: either operation can run on dense or MoE activations at a supported
 site. Exact parameter equivalence depends on the writer, biases, and residual
 paths. hf2q applies GLP at runtime; it does not bake GLP into weights or LoRA.
 Compatibility depends on the checkpoint, graph layers, activation site, mode,
-and strength. The inspected application paths are Qwen 3.5/3.6/3.8,
-DeepSeek-V4, and Gemma 4. Binding checks the declared hook, layer range, and
-vector width. Qwen applies steering at the post-layer residual; DeepSeek
-applies the declared operation at the FFN writer before residual integration;
+and strength. Binding checks the declared hook, layer range and vector width.
+Qwen 3.5/3.6/3.8 and DeepSeek-V4 (0731) support residual and FFN-writer sites.
 Gemma 4 applies steering at the post-layer residual only (a writer-site
 vector is refused by name on Gemma 4). The reader checks
 declared direction hashes and checkpoint identity. Model-card ancestors do
@@ -1105,11 +1181,69 @@ not identify the checkpoint being served; converted models use an output-bound
 conversion receipt when available. A declared revision that cannot be verified
 is rejected.
 
+Flash-1214 standard GLP follows the current
+[Weightless specification](https://github.com/msuiche/weightless/blob/4d3ff2216c83cd5fb1aece33a50ed742fcb1417c/docs/spec/GLP.md),
+not a reinterpretation as a native envelope. Bare `--glp` (or `--glp auto`)
+selects the pinned
+[1214 L40 artifact](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40);
+its actual coverage is layers **1–30**, width 5,120, rank 1 and default dose 1.
+The fold projects the unweighted mean of four carried copies after that layer's
+FFN expansion and subtracts the same update from all copies. Its paired writer
+projects completed attention output-B before attention expansion. Raw directions
+and probes are never normalized. Supported v4 policies retain rank/scales,
+asymmetric probes, affine biases and optional ReLU; other tuples are refused.
+Standard project policies require a declared or explicit finite dose.
+
+```bash
+# Native default routes; no performance opt-in or experimental acknowledgement:
+hf2q serve "$MODEL"
+
+# Four independent 1M contexts, with the checkpoint-correct GLP selected:
+hf2q serve "$MODEL" --ctx 1048576 --max-slots 4 --glp
+
+# Explicit copy of the verified L40 artifact and a dose override:
+GLP=./glp.dsv41-flash-1214-GLP-40-L1-30.gguf
+hf2q serve "$MODEL" --ctx 1048576 --max-slots 4 --glp "$GLP" --glp-alpha 0.5
+
+# Static policy/selection inspection, without loading weights:
+hf2q glp-inspect "$GLP" --model "$MODEL" --json
+hf2q info --model "$MODEL" --ctx 1048576 --max-slots 4 --glp
+```
+
+Omit `--glp` to turn steering off. Automatic selection uses authenticated
+Hugging Face cache/downloads at an immutable revision; the gated artifact
+requires existing access and credentials. hf2q never accepts third-party terms
+automatically. Missing, changed or incompatible required bytes abort startup,
+not silently unsteered serving. Descriptor, manifest and canonical first-shard
+operands select the same checkpoint-bound generation. The audited lossless
+text set or a matching Hub conversion receipt is required; activation hashes
+the retained text shards before mapping weights. Changing vector bytes,
+layers, stream policy or effective dose isolates reusable state. Inspection
+never authorizes execution. The four-slot 1M GLP memory profile is scoped to
+the verified L40 bytes on the 512 GiB M5 Ultra; a different conformant policy
+does not inherit that measurement. Capacity checks still apply, and context
+is never silently reduced. On this complete audited generation, native
+DSpark and L40 GLP run together by default; no performance opt-in is needed.
+The GLP graph retains 2,048-row arenas rather than borrowing the plain
+8,192-row solo path. `HF2Q_DEEPSEEK41_SPECULATION=off` is the explicit
+drafting-off control and does not disable GLP. Full modifier,
+matched-performance and extended qualification campaigns remain in v0.1.38.
+Minimum interoperability proof is not a beneficial-steering or matched-speed claim.
+
+Explicit checkpoint-bound `hf2q.glp.envelope` v1 files retain their original
+FFN-writer or independent post-layer-copy semantics and calibration reader.
+They are not the standard mean-fold policy.
+`hf2q chat --model MODEL --glp VECTOR` starts a private server and applies
+that policy when activating the local model. Do not combine `--glp` with
+`--url`; configure steering on the remote server instead.
+
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
 URLs resolve to immutable revisions. Bare `--glp` uses convention-based Hub
 discovery and rejects ambiguous repositories or files; select an explicit
-artifact when discovery cannot choose uniquely. `--glp-alpha` overrides the artifact's
-`glp.alpha_default`, falling back to 1.0 when that metadata is absent.
+artifact when discovery cannot choose uniquely. Flash-1214 instead uses the exact
+pinned selection above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
+standard project policies never invent a missing dose. Legacy native defaults
+are unchanged.
 Strength needs validation for the actual checkpoint and application site.
 Reset inference state when comparing steered and unsteered computation,
 since existing KV or recurrent state can retain earlier steering effects.
@@ -1120,7 +1254,8 @@ measurements must still hold the actual grammar, model, prompts, sampling
 settings, and budget fixed while varying steering.
 
 **Calibration.** `hf2q calibrate <model.gguf>` works for the families with
-calibrate capture adapters — qwen35, qwen35moe, and deepseek4. Since the
+calibrate capture adapters — qwen35, qwen35moe, deepseek4 and experimental
+deepseek41 (same-site procedure below). Since the
 gemma4 GLP reopen (#299), gemma4 *serves* `--glp` (post-layer residual) but
 has no calibrate capture adapter, so it is refused at calibrate only, not at
 serve time. It exports a normalized
@@ -1139,6 +1274,23 @@ behavioral validation. The tested dose ladders showed no refusal reduction
 under their recorded conditions; the site options are plumbing, not
 effectiveness claims, and the same-site measurement ladder
 (ADR-054's deferred follow-up 4) owns that question.
+
+For DeepSeek V4.1 Flash-1214, use an owned lossless split document, a new
+output path, and the served graph. Both sites must match. Use `writer` for
+one 5,120-component projection, or `residual` for four independently
+normalized streams. The exported layer is zero-based (1 through 39).
+
+```bash
+HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
+HF2Q_DEEPSEEK41_SPECULATION=off HF2Q_DEEPSEEK41_VISION=off \
+  hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
+  --hook-point writer --capture-site writer
+```
+
+This route uses the final native chat prompt row, not the older family's
+forced-prefix arms or refusal register. The report binds the selected pairs,
+site, normalizations and logit checks. A passing canary shows participation,
+not a quality improvement. No vector is enabled automatically.
 
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.

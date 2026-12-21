@@ -6,7 +6,13 @@
 use anyhow::{bail, Result};
 use mlx_native::gguf::GgufFile;
 
-type Admission = fn(&GgufFile) -> Result<()>;
+use crate::input::hf_download::gguf_set::HubGgufSet;
+
+#[derive(Clone, Copy)]
+enum Admission {
+    File(fn(&GgufFile) -> Result<()>),
+    Set(fn(&GgufFile, &HubGgufSet) -> Result<()>),
+}
 
 pub(crate) struct RuntimeContract {
     pub(crate) architecture: &'static str,
@@ -16,21 +22,25 @@ pub(crate) struct RuntimeContract {
 const CONTRACTS: &[RuntimeContract] = &[
     RuntimeContract {
         architecture: "gemma4",
-        admission: Some(super::models::gemma4::admission::validate),
+        admission: Some(Admission::File(super::models::gemma4::admission::validate)),
     },
     RuntimeContract {
         architecture: "qwen35",
-        admission: Some(validate_qwen),
+        admission: Some(Admission::File(validate_qwen)),
     },
     RuntimeContract {
         architecture: "qwen35moe",
-        admission: Some(validate_qwen),
+        admission: Some(Admission::File(validate_qwen)),
     },
     RuntimeContract {
         architecture: "deepseek4",
         // The existing loader owns this forward graph. Its complete bounded
         // hosted contract has not been established; do not imply otherwise.
         admission: None,
+    },
+    RuntimeContract {
+        architecture: super::models::deepseek4::ARCH_DEEPSEEK41,
+        admission: Some(Admission::Set(super::models::deepseek4::admission::validate)),
     },
 ];
 
@@ -45,9 +55,17 @@ impl RuntimeContract {
         self.admission.is_some()
     }
 
+    pub(crate) fn requires_hosted_set(&self) -> bool {
+        matches!(self.admission, Some(Admission::Set(_)))
+    }
+
     pub(crate) fn validate_hosted(&self, gguf: &GgufFile) -> Result<()> {
         match self.admission {
-            Some(validate) => validate(gguf),
+            Some(Admission::File(validate)) => validate(gguf),
+            Some(Admission::Set(_)) => bail!(
+                "architecture {:?} requires the complete locked hosted GGUF set",
+                self.architecture
+            ),
             None => bail!(
                 "architecture {:?} has no complete bounded runtime admission contract",
                 self.architecture
@@ -56,7 +74,9 @@ impl RuntimeContract {
     }
 
     pub(crate) fn validate_before_load(&self, gguf: &GgufFile) -> Result<()> {
-        if let Some(validate) = self.admission {
+        // Local split bundles have no Hub authority. Their loader checks the
+        // generation, profile and actual configured load reservation instead.
+        if let Some(Admission::File(validate)) = self.admission {
             validate(gguf)?;
         }
         Ok(())
@@ -74,6 +94,14 @@ pub(crate) fn validate_hosted(gguf: &GgufFile) -> Result<()> {
         anyhow::anyhow!("architecture {architecture:?} has no registered primary serving runtime")
     })?;
     contract.validate_hosted(gguf)
+}
+
+pub(crate) fn validate_hosted_set(gguf: &GgufFile, set: &HubGgufSet) -> Result<()> {
+    let arch = gguf.metadata_string("general.architecture").unwrap_or("");
+    match runtime_contract(arch).and_then(|contract| contract.admission) {
+        Some(Admission::Set(validate)) => validate(gguf, set),
+        _ => bail!("architecture {arch:?} has no complete hosted split-set admission contract"),
+    }
 }
 
 #[cfg(test)]

@@ -103,11 +103,34 @@ impl ForwardArena {
             candidates: plane(DType::I32, blocks, "candidate blocks")?,
         })
     }
+    pub(crate) fn reset_mix(mix: &mut MlxBuffer, rows: usize) -> Result<()> {
+        let lanes = DEEPSEEK_HC_MULT;
+        for row in mix.as_mut_slice::<f32>()?[..rows * lanes].chunks_exact_mut(lanes) {
+            row.copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
+        }
+        Ok(())
+    }
+
 
     /// Start a fresh publication scope. The previous submission, including
     /// any work encoded before an error, must have settled before reuse. The
     /// first attention consumes identity; subsequent ones consume the last FFN.
     pub fn begin_forward(&mut self, start: usize, rows: usize) -> Result<Forward<'_>> {
+        self.bind(start, rows, None)
+    }
+
+    // Restore only ownership metadata. All image views are rebound to this
+    // slot and the HC mix from the preceding FFN must not be reset.
+    pub(crate) fn resume_forward(
+        &mut self,
+        start: usize,
+        rows: usize,
+        cursor: Cursor,
+    ) -> Result<Forward<'_>> {
+        self.bind(start, rows, Some(cursor))
+    }
+
+    fn bind(&mut self, start: usize, rows: usize, resume: Option<Cursor>) -> Result<Forward<'_>> {
         let end = start
             .checked_add(rows)
             .context("V4.1 forward end overflow")?;
@@ -116,9 +139,10 @@ impl ForwardArena {
             "V4.1 forward {start}..{end} exceeds arena capacity"
         );
         let lanes = DEEPSEEK_HC_MULT;
-        for row in self.ffn_mix.as_mut_slice::<f32>()?[..rows * lanes].chunks_exact_mut(lanes) {
-            row.copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
+        if resume.is_none() {
+            Self::reset_mix(&mut self.ffn_mix, rows)?;
         }
+        let cursor = resume.unwrap_or_default();
         let completed = end / DEEPSEEK41_COMPRESS_RATIO;
         let appended = completed - start / DEEPSEEK41_COMPRESS_RATIO;
         let blocks = end
@@ -126,7 +150,7 @@ impl ForwardArena {
             .min(self.candidates.shape()[2]);
         Ok(Forward {
             plans: &self.plans,
-            layer: 0,
+            layer: cursor.layer,
             in_attention: false,
             attention_mix: prefix(&self.attention_mix, &[rows, lanes])?,
             ffn_mix: prefix(&self.ffn_mix, &[rows, lanes])?,
@@ -135,9 +159,12 @@ impl ForwardArena {
             has_gated_history: completed != 0,
             top_k: prefix(&self.top_k, &[1, rows, DEEPSEEK41_INDEXER_TOP_K])?,
             candidates: prefix(&self.candidates, &[1, rows, blocks])?,
-            kv_owner: None,
-            index_owner: None,
-            candidate_owner: None,
+            #[cfg(test)]
+            replay_committed: false,
+            verified: None,
+            kv_owner: cursor.kv_owner,
+            index_owner: cursor.index_owner,
+            candidate_owner: cursor.candidate_owner,
         })
     }
 
@@ -214,6 +241,9 @@ pub struct Forward<'a> {
     has_gated_history: bool,
     top_k: Cow<'a, MlxBuffer>,
     candidates: Cow<'a, MlxBuffer>,
+    #[cfg(test)]
+    pub(crate) replay_committed: bool,
+    pub(crate) verified: Option<&'a mut super::VerifiedPools>,
     kv_owner: Option<(usize, Compressor1017)>,
     index_owner: Option<usize>,
     candidate_owner: Option<usize>,
@@ -226,20 +256,103 @@ fn owner(source: Source, layer: usize) -> usize {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Cursor {
+    pub(crate) layer: usize,
+    kv_owner: Option<(usize, Compressor1017)>,
+    index_owner: Option<usize>,
+    candidate_owner: Option<usize>,
+}
+
 impl Forward<'_> {
-    /// Begin the layer. Collapse with the first binding and write the next
-    /// sublayer's F32 pre-mix into the second, disjoint binding.
-    pub fn attention_pre_mix(
-        &mut self,
-        layer: usize,
-        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn park(self) -> Result<Cursor> {
+        ensure!(
+            !self.in_attention && self.verified.is_none(),
+            "cannot park an unfinished layer or verifier"
+        );
+        Ok(Cursor {
+            layer: self.layer,
+            kv_owner: self.kv_owner,
+            index_owner: self.index_owner,
+            candidate_owner: self.candidate_owner,
+        })
+    }
+
+    fn check_attention(&self, layer: usize) -> Result<()> {
         ensure!(
             layer == self.layer && layer < self.plans.len() && !self.in_attention,
             "out-of-order V4.1 attention pre-mix at layer {layer}"
         );
-        encode(&self.ffn_mix, &self.attention_mix)?;
+        Ok(())
+    }
+
+    fn check_ffn(&self, layer: usize) -> Result<()> {
+        ensure!(
+            self.in_attention && self.layer == layer,
+            "out-of-order V4.1 FFN pre-mix at layer {layer}"
+        );
+        if self.plans[layer].is_some() {
+            self.shared_rows(layer)?;
+            self.top_k(layer)?;
+        }
+        Ok(())
+    }
+
+    /// In a packed layer the two HC mixes live in cohort-wide matrices.
+    /// Only the attention publications advance through this lane's arena.
+    pub(crate) fn packed_attention(
+        &mut self,
+        layer: usize,
+        encode: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.check_attention(layer)?;
         self.in_attention = true;
+        encode(self)?;
+        self.check_ffn(layer)?;
+        self.in_attention = false;
+        self.layer += 1;
+        Ok(())
+    }
+
+    /// Begin the layer. Collapse with the first binding and write the next
+    /// sublayer's F32 pre-mix into the second, disjoint binding.
+    pub fn attention_pre_mix<T>(
+        &mut self,
+        layer: usize,
+        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<T>,
+    ) -> Result<T> {
+        self.check_attention(layer)?;
+        let result = encode(&self.ffn_mix, &self.attention_mix)?;
+        self.in_attention = true;
+        Ok(result)
+    }
+
+    /// Re-enter the final producer with its global KV already published.
+    /// Preserve the preceding FFN mix and any reusable candidate masks at
+    /// exactly the positions retained by the decoder.
+    pub(crate) fn replay_window(&mut self, keep: usize) -> Result<()> {
+        ensure!(
+            self.in_attention && self.kv_owner == Some((self.layer, Compressor1017::Projection)),
+            "CED requires a published ratio-one source"
+        );
+        let rows = self.ffn_mix.shape()[0];
+        ensure!(keep > 0 && keep <= rows, "invalid CED window");
+        for (buf, axis) in [
+            (&mut self.attention_mix, 0),
+            (&mut self.ffn_mix, 0),
+            (&mut self.top_k, 1),
+            (&mut self.candidates, 1),
+        ] {
+            let stride = buf.element_count() / rows;
+            let mut shape = buf.shape().to_vec();
+            shape[axis] = keep;
+            let offset = (rows - keep) * stride * buf.dtype().size_of();
+            *buf = Cow::Owned(
+                buf.slice_view(offset as u64, keep * stride)
+                    .with_shape(shape)?,
+            );
+        }
+        self.in_attention = false;
         Ok(())
     }
 
@@ -278,6 +391,12 @@ impl Forward<'_> {
 
     pub fn shared_rows(&self, layer: usize) -> Result<Option<SharedRows<'_>>> {
         let plan = self.attention(layer)?;
+        // Only the trained teacher can replay an explicitly observed sliced
+        // prefix. The cache owns the global rows; this pass publishes none.
+        #[cfg(test)]
+        if self.replay_committed {
+            return Ok(None);
+        }
         ensure!(
             self.kv_owner == Some((owner(plan.kv, layer), plan.compressor)),
             "V4.1 KV rows not published for layer {layer}"
@@ -342,23 +461,16 @@ impl Forward<'_> {
 
     /// Finish attention, consuming its mix and producing the next layer's
     /// input (or the output head's mix on the last layer).
-    pub fn ffn_pre_mix(
+    pub fn ffn_pre_mix<T>(
         &mut self,
         layer: usize,
-        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(
-            self.in_attention && self.layer == layer,
-            "out-of-order V4.1 FFN pre-mix at layer {layer}"
-        );
-        if self.plans[layer].is_some() {
-            self.shared_rows(layer)?;
-            self.top_k(layer)?;
-        }
-        encode(&self.attention_mix, &self.ffn_mix)?;
+        encode: impl FnOnce(&MlxBuffer, &MlxBuffer) -> Result<T>,
+    ) -> Result<T> {
+        self.check_ffn(layer)?;
+        let result = encode(&self.attention_mix, &self.ffn_mix)?;
         self.in_attention = false;
         self.layer += 1;
-        Ok(())
+        Ok(result)
     }
 
     pub fn head_pre_mix(&self) -> Result<&MlxBuffer> {

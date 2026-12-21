@@ -580,10 +580,8 @@ pub fn register(entry: ModelRegistration) {
 /// `DeltaKind::Content`).
 ///
 /// The state machine is simple: a single `in_reasoning` flag that flips on
-/// `reasoning_open` and off on `reasoning_close`. Markers are detected by
-/// substring scan over the most-recent accumulated text — the engine holds
-/// a **tail buffer** of the last `max(open.len, close.len)` bytes to avoid
-/// missing markers that span fragment boundaries.
+/// `reasoning_open` and off on `reasoning_close`. Retain only an undecided
+/// marker prefix or channel framing; ordinary text is visible immediately.
 #[derive(Debug, Clone)]
 pub struct ReasoningSplitter {
     open_marker: &'static str,
@@ -604,10 +602,8 @@ pub struct ReasoningSplitter {
     open_label: &'static str,
     open_label_state: OpenLabelState,
     in_reasoning: bool,
-    /// Sliding tail of decoded text — long enough to see either marker span
-    /// across token boundaries.
+    /// Unresolved bytes for the current channel.
     tail_buf: String,
-    tail_cap: usize,
 }
 
 /// Progress through stripping [`ReasoningSplitter::open_label`] (plus the
@@ -651,11 +647,6 @@ impl ReasoningSplitter {
         };
         let implicit_reasoning_close_marker =
             (reg.family == "qwen35").then_some(reg.tool_open).flatten();
-        let cap = open
-            .len()
-            .max(close.len())
-            .max(implicit_reasoning_close_marker.map_or(0, str::len))
-            .max(1);
         Some(Self {
             open_marker: open,
             close_marker: close,
@@ -669,8 +660,7 @@ impl ReasoningSplitter {
             },
             open_label_state: OpenLabelState::Idle,
             in_reasoning: forced_open,
-            tail_buf: String::with_capacity(cap * 2),
-            tail_cap: cap,
+            tail_buf: String::new(),
         })
     }
 
@@ -684,11 +674,7 @@ impl ReasoningSplitter {
     /// marker delimiters are hidden.
     pub fn feed(&mut self, fragment: &str) -> Vec<(SplitSlot, String)> {
         let mut out: Vec<(SplitSlot, String)> = Vec::new();
-        // Prepend the sliding tail so markers that span fragment boundaries
-        // are still detected. The tail was *held back* from prior emission
-        // (not already emitted), so scan + emit from offset 0.
-        let mut scan = std::mem::take(&mut self.tail_buf);
-        scan.push_str(fragment);
+        let scan = join_pending(&mut self.tail_buf, fragment);
 
         let mut scan_cursor = 0usize;
         let mut out_cursor = 0usize;
@@ -803,28 +789,21 @@ impl ReasoningSplitter {
                     }
                 }
                 None => {
-                    // No more markers in the remainder. Commit the tail
-                    // portion that's still sitting after out_cursor, minus
-                    // the last `tail_cap` bytes which we hold back in case
-                    // they're the start of a next-fragment marker.
-                    let total_len = scan.len();
-                    let emit_end = total_len.saturating_sub(self.tail_cap);
-                    if emit_end > out_cursor {
-                        // Align emit_end to a char boundary so we never split
-                        // a UTF-8 code point.
-                        let emit_end = snap_down_char_boundary(&scan, emit_end);
-                        if emit_end > out_cursor {
-                            let slot = if self.in_reasoning {
-                                SplitSlot::Reasoning
-                            } else {
-                                SplitSlot::Content
-                            };
-                            out.push((slot, scan[out_cursor..emit_end].to_string()));
-                            out_cursor = emit_end;
+                    let rest = &scan[scan_cursor..];
+                    let mut keep = partial_marker(rest, active_marker);
+                    let slot = if self.in_reasoning {
+                        if let Some(marker) = self.implicit_reasoning_close_marker {
+                            keep = keep.max(partial_marker(rest, marker));
                         }
+                        SplitSlot::Reasoning
+                    } else {
+                        SplitSlot::Content
+                    };
+                    let end = scan.len() - keep;
+                    if end > out_cursor {
+                        out.push((slot, scan[out_cursor..end].to_string()));
                     }
-                    // Stash the remainder as the new tail.
-                    self.tail_buf = scan[out_cursor..].to_string();
+                    self.tail_buf = scan[end..].to_string();
                     break;
                 }
             }
@@ -881,13 +860,23 @@ pub(crate) fn strip_gemma4_channel_label(reasoning: &str) -> &str {
     }
 }
 
-fn snap_down_char_boundary(s: &str, mut idx: usize) -> usize {
-    // Snap idx DOWN to the nearest char boundary so we don't split a UTF-8
-    // code point when slicing out a contiguous run.
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
+fn join_pending<'a>(tail: &'a mut String, fragment: &'a str) -> &'a str {
+    if tail.is_empty() {
+        return fragment;
     }
-    idx
+    tail.push_str(fragment);
+    tail
+}
+
+/// Longest suffix that can still become a marker on the next token. Match
+/// only proper prefixes, at UTF-8 boundaries, after any consumed delimiter.
+pub(super) fn partial_marker(text: &str, marker: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .take_while(|&(i, _)| text.len() - i < marker.len())
+        .filter(|&(i, _)| marker.starts_with(&text[i..]))
+        .last()
+        .map_or(0, |(i, _)| text.len() - i)
 }
 
 /// Which OpenAI delta slot a fragment belongs to.
@@ -988,8 +977,7 @@ enum DsmlPhase {
 }
 
 impl DsmlPhase {
-    /// Return the byte position of the outer close, or the end of the last
-    /// consumed delimiter if the next one may span fragments.
+    /// Return the outer close position or the end of unambiguous body text.
     fn scan(&mut self, encoding: DeepseekEncoding, text: &str) -> (usize, bool) {
         let tags = encoding.tags();
         let mut cursor = 0;
@@ -1001,7 +989,9 @@ impl DsmlPhase {
                         let tail = &rest[*offset..];
                         tail.starts_with(tags.calls_close) || tail.starts_with(tags.parameter_prefix)
                     }) else {
-                        return (cursor, false);
+                        let keep = partial_marker(rest, tags.calls_close)
+                            .max(partial_marker(rest, tags.parameter_prefix));
+                        return (text.len() - keep, false);
                     };
                     cursor += offset;
                     if rest[offset..].starts_with(tags.calls_close) {
@@ -1015,7 +1005,7 @@ impl DsmlPhase {
                 Self::ParameterValue => (tags.parameter_close, Self::BetweenParameters),
             };
             let Some(offset) = rest.find(marker) else {
-                return (cursor, false);
+                return (text.len() - partial_marker(rest, marker), false);
             };
             cursor += offset + marker.len();
             *self = next;
@@ -1034,12 +1024,8 @@ pub struct ToolCallSplitter {
     in_call_resync: &'static [&'static str],
     in_tool_call: bool,
     dsml: Option<(DeepseekEncoding, DsmlPhase)>,
-    /// Sliding tail of decoded text — long enough to see either marker span
-    /// across token boundaries. See `ReasoningSplitter::tail_buf` for the
-    /// identical mechanism. iter-219c: tail_cap now must accommodate the
-    /// LONGEST resync marker too.
+    /// Only the unresolved prefix of a delimiter active in this phase.
     tail_buf: String,
-    tail_cap: usize,
 }
 
 impl ToolCallSplitter {
@@ -1051,25 +1037,14 @@ impl ToolCallSplitter {
             _ => return None,
         };
         let in_call_resync = family_resync_markers(open);
-        // tail_cap must accommodate the longest of: open, close, any resync
-        // marker — so all marker types are detectable across token boundaries.
-        let mut cap = open.len().max(close.len()).max(1);
-        for m in in_call_resync {
-            cap = cap.max(m.len());
-        }
-        let dsml = reg.deepseek_encoding().map(|encoding| {
-            let tags = encoding.tags();
-            cap = cap.max(tags.parameter_prefix.len()).max(tags.parameter_close.len());
-            (encoding, DsmlPhase::BetweenParameters)
-        });
+        let dsml = reg.deepseek_encoding().map(|e| (e, DsmlPhase::BetweenParameters));
         Some(Self {
             open_marker: open,
             close_marker: close,
             in_call_resync,
             in_tool_call: false,
             dsml,
-            tail_buf: String::with_capacity(cap * 2),
-            tail_cap: cap,
+            tail_buf: String::new(),
         })
     }
 
@@ -1087,10 +1062,10 @@ impl ToolCallSplitter {
     /// observing `ToolCallClose`).
     pub fn feed(&mut self, fragment: &str) -> Vec<ToolCallEvent> {
         let mut out: Vec<ToolCallEvent> = Vec::new();
-        // Prepend the sliding tail so markers that span fragment boundaries
-        // are still detected (same mechanism as ReasoningSplitter).
-        let mut scan = std::mem::take(&mut self.tail_buf);
-        scan.push_str(fragment);
+        let scan = join_pending(&mut self.tail_buf, fragment);
+        // Flash-1017's encoder supplies the two newlines before `calls` on
+        // every render. They belong to the opener, not the echoed prose.
+        let spaced_calls = matches!(self.dsml, Some((DeepseekEncoding::V41Flash1017, _)));
 
         let mut scan_cursor = 0usize;
         let mut out_cursor = 0usize;
@@ -1170,13 +1145,15 @@ impl ToolCallSplitter {
                     let marker = match kind {
                         Hit::StateFlip(m) | Hit::Swallow(m) => m,
                     };
-                    // Emit text [out_cursor..marker_start] as the current slot.
-                    if marker_start > out_cursor {
-                        let text = scan[out_cursor..marker_start].to_string();
+                    let mut text = &scan[out_cursor..marker_start];
+                    if spaced_calls && !self.in_tool_call && matches!(kind, Hit::StateFlip(_)) {
+                        text = text.strip_suffix("\n\n").unwrap_or(text);
+                    }
+                    if !text.is_empty() {
                         if self.in_tool_call {
-                            out.push(ToolCallEvent::ToolCallText(text));
+                            out.push(ToolCallEvent::ToolCallText(text.to_owned()));
                         } else {
-                            out.push(ToolCallEvent::Content(text));
+                            out.push(ToolCallEvent::Content(text.to_owned()));
                         }
                     }
                     match kind {
@@ -1197,26 +1174,39 @@ impl ToolCallSplitter {
                     out_cursor = scan_cursor;
                 }
                 None => {
-                    // No more markers in the remainder. Emit the portion that's
-                    // still after out_cursor MINUS the last `tail_cap` bytes,
-                    // which we hold back in case they're the start of a
-                    // next-fragment marker.
-                    let total_len = scan.len();
-                    // Never replay a consumed DSML delimiter in the next phase.
-                    let emit_end = total_len.saturating_sub(self.tail_cap).max(scan_cursor);
-                    if emit_end > out_cursor {
-                        let emit_end = snap_down_char_boundary(&scan, emit_end);
-                        if emit_end > out_cursor {
-                            let text = scan[out_cursor..emit_end].to_string();
-                            if self.in_tool_call {
-                                out.push(ToolCallEvent::ToolCallText(text));
-                            } else {
-                                out.push(ToolCallEvent::Content(text));
-                            }
-                            out_cursor = emit_end;
+                    let end = if self.in_tool_call && self.dsml.is_some() {
+                        // DSML knows which delimiter can terminate this field.
+                        scan_cursor
+                    } else {
+                        let rest = &scan[scan_cursor..];
+                        let mut keep = partial_marker(rest, self.close_marker);
+                        if !self.in_tool_call {
+                            keep = keep.max(partial_marker(rest, self.open_marker));
                         }
+                        for marker in self.in_call_resync {
+                            keep = keep.max(partial_marker(rest, marker));
+                        }
+                        if spaced_calls && !self.in_tool_call {
+                            // A separator can straddle pieces or be fused to
+                            // prose. Retain at most two bytes before the tag.
+                            let before = &rest[..rest.len() - keep];
+                            if before.ends_with("\n\n") {
+                                keep += 2;
+                            } else if keep == 0 && before.ends_with('\n') {
+                                keep += 1;
+                            }
+                        }
+                        scan.len() - keep
+                    };
+                    if end > out_cursor {
+                        let text = scan[out_cursor..end].to_string();
+                        out.push(if self.in_tool_call {
+                            ToolCallEvent::ToolCallText(text)
+                        } else {
+                            ToolCallEvent::Content(text)
+                        });
                     }
-                    self.tail_buf = scan[out_cursor..].to_string();
+                    self.tail_buf = scan[end..].to_string();
                     break;
                 }
             }
@@ -1224,18 +1214,14 @@ impl ToolCallSplitter {
         out
     }
 
-    /// Drain any buffered tail at generation end. Called by the engine when
-    /// decode finishes so tail-stashed text isn't lost. Note: if generation
-    /// ends mid-tool-call (e.g. EOS while `in_tool_call=true`) the tail goes
-    /// into `ToolCallText`; the caller is responsible for deciding what to
-    /// do with an unterminated call (typical: emit a synthetic
-    /// `ToolCallClose` and finalize anyway, OR drop the partial call).
+    /// An open call is truncated even when every body byte was already
+    /// delivered by `feed`. Signal it once, with any undecided suffix.
     pub fn finish(&mut self) -> Option<ToolCallEvent> {
-        if self.tail_buf.is_empty() {
+        if self.tail_buf.is_empty() && !self.in_tool_call {
             return None;
         }
         let text = std::mem::take(&mut self.tail_buf);
-        if self.in_tool_call {
+        if std::mem::take(&mut self.in_tool_call) {
             Some(ToolCallEvent::ToolCallText(text))
         } else {
             Some(ToolCallEvent::Content(text))
@@ -5271,12 +5257,10 @@ mod tests {
 
     #[test]
     fn splitter_does_not_split_utf8_at_fragment_end() {
-        // Greek α is 2 bytes. If snap_down_char_boundary were wrong, we'd
-        // panic with "byte index X is not a char boundary".
         let mut sp = ReasoningSplitter::from_registration(&GEMMA4).unwrap();
-        let _ = sp.feed("hello α");
-        let _ = sp.feed("β world");
-        let _ = sp.finish();
+        assert_eq!(sp.feed("hello α<|cha"), [(SplitSlot::Content, "hello α".into())]);
+        assert_eq!(sp.feed("β"), [(SplitSlot::Content, "<|chaβ".into())]);
+        assert!(sp.finish().is_none());
     }
 
     #[test]
@@ -5420,6 +5404,35 @@ mod tests {
             out.push(ev.clone());
         }
         out
+    }
+
+    #[test]
+    fn plain_text_crosses_both_splitters_on_the_first_piece() {
+        for reg in [&DEEPSEEK41, &DEEPSEEK4, &QWEN35, &GEMMA4] {
+            let mut reasoning = ReasoningSplitter::from_registration(reg).unwrap();
+            let mut tools = ToolCallSplitter::from_registration(reg).unwrap();
+            let pieces = reasoning.feed("G");
+            assert_eq!(pieces, [(SplitSlot::Content, "G".into())]);
+            assert_eq!(tools.feed(&pieces[0].1), [ToolCallEvent::Content("G".into())]);
+        }
+    }
+
+    #[test]
+    fn streaming_retains_only_the_active_marker_prefix() {
+        use ToolCallEvent::{Content, ToolCallClose, ToolCallOpen, ToolCallText};
+        let mut q = ReasoningSplitter::from_registration_forced(&QWEN35, true).unwrap();
+        assert_eq!(q.feed("why<tool_ca"), [(SplitSlot::Reasoning, "why".into())]);
+        assert_eq!(q.feed("ll>"), [(SplitSlot::Content, "<tool_call>".into())]);
+
+        let mut gemma = ToolCallSplitter::from_registration(&GEMMA4).unwrap();
+        assert_eq!(gemma.feed("ok<|tool_"), [Content("ok".into())]);
+        assert_eq!(gemma.feed("call>x<|turn"), [ToolCallOpen, ToolCallText("x".into())]);
+        assert_eq!(gemma.feed(">y"), [ToolCallClose, Content("y".into())]);
+
+        let mut ds = ToolCallSplitter::from_registration(&DEEPSEEK41).unwrap();
+        assert_eq!(ds.feed("α<｜DSML｜ ca"), [Content("α".into())]);
+        assert_eq!(ds.feed("lls>β</｜DSML｜"), [ToolCallOpen, ToolCallText("β".into())]);
+        assert_eq!(ds.feed(" calls>z"), [ToolCallClose, Content("z".into())]);
     }
 
     #[test]
@@ -5627,9 +5640,8 @@ mod tests {
 
     #[test]
     fn tool_call_splitter_open_without_close_finishes_in_call() {
-        // Mid-call EOS: `finish()` returns the partial body as ToolCallText.
+        // Mid-call EOS must retain the partial body as ToolCallText.
         let out = tcfeed(&GEMMA4, "<|tool_call>call:f{a:1");
-        // Coalesce because the splitter holds back a tail.
         let joined = tc_coalesce(&out);
         assert_eq!(
             joined,

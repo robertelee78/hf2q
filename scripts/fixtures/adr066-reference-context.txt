@@ -1,0 +1,10 @@
+Project: deterministic coding-context reference workload.
+The workspace is a small Rust library with isolated client sessions.
+Module arithmetic implements checked addition and checked multiplication.
+Module ledger stores ordered transaction identifiers and committed values.
+Each transaction begins from a checkpoint, validates its input, and either commits all changes or leaves the checkpoint unchanged.
+A resumed request must preserve the unchanged conversation prefix and must never inherit another client's private transaction.
+Tests cover ordinary values, zero, negative values, overflow refusal, and recovery after an interrupted operation.
+The public API reports typed errors; it does not retry failed operations or silently repair invalid inputs.
+The review asks for correct behavior, exact tool arguments, reproducible file changes, and successful focused tests.
+A completion should summarize these project requirements after the explicitly requested session identifier.

@@ -1,6 +1,6 @@
 [package]
 name = "hf2q"
-version = "0.1.36"
+version = "0.1.37"
 edition = "2021"
 rust-version = "1.89.0"
 build = "src/build_script.rs"
@@ -25,6 +25,8 @@ exclude = [
     # Repository-only agent memory is not a CLI/runtime input.
     "memory-bank/**",
     "artifacts/**",
+    "**/*.gguf",
+    "**/*.hf2q.json",
     # Test harnesses are excluded except the small source/fixture files that
     # crate-local unit tests read with include_str!. Keeping those makes the
     # exact registry archive testable after download.
@@ -46,6 +48,7 @@ exclude = [
     "!tests/fixtures/deepseek41/config.json",
     "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
     "!tests/fixtures/ggml_quants/**",
+    "!tests/fixtures/glp-standard/corpus.json",
     "!tests/fixtures/hf2q-0.1.24-normalized-cargo.toml",
     "!tests/fixtures/qwen38/**",
     "!tests/fixtures/structured_output/r2c/**",
@@ -68,6 +71,11 @@ exclude = [
     "docs/research/**",
     # Runtime authority for pinned ADR-066 Hub split-set catalog membership.
     "!docs/research/adr066-reference-inventory.json",
+    # Compile-time authority for the native Flash-1214 importance matrix.
+    "!docs/research/ADR-066-c7b-1214-results.json",
+    # Gate-time identity of the Flash-1214 reference host and split publication.
+    "!docs/research/ADR-066-q1-m5ultra-results.json",
+    "!docs/research/ADR-066-c9a-1214-lossless-results.json",
     "archive/",
     "docs/reference-lock.md",
     # Per-runbook docs that ship at the URL via repository link.
@@ -75,7 +83,10 @@ exclude = [
     # Release history and the large four-agent operator runbook remain at the
     # repository URL; neither is a runtime or crate-test input.
     "CHANGELOG.md",
-    "scripts/four_agent/README.md",
+    # Four-agent research campaigns run from the repository. The packed
+    # deepseek_omp_compare.py still uses their paired effect estimator.
+    "scripts/four_agent/**",
+    "!scripts/four_agent/q3_stats.py",
     # The GCD write-up ships at the repository URL; its rebuilt PDF and the
     # stack diagram are multi-MB binaries that pushed the package past the
     # crates.io 10 MiB upload cap (0.1.21 measured 12.28 MiB and was rejected
@@ -190,7 +201,7 @@ thiserror = "2"
 # direct packed Q5_K/Q6_K embedding gathers and deterministic lowest-index
 # argmax tie handling, native BF16 GGUF/dense/expert execution, and sticky
 # expert-ID validation and optional deduplicated pool checkpoints use the
-# published mlx-native 0.28.2 contract (optional measurement observers default off;
+# mlx-native 0.29.3 contract (optional measurement observers default off;
 # compact expert-matmul tile schedule with schedule reuse, ADR-063 Q4-GEMMA-PREFILL-MOE;
 # tile-fastest mm_id, grouped GeGLU decode and GQA vec-hybrid attention, opt-in SIMD MoE top-k;
 # row-exact few-row mat-vecs, DeepSeek rows kernels, tensor prefill flash attention,
@@ -222,7 +233,12 @@ thiserror = "2"
 # V4.1 vision producer/layout primitives remain separate from graph admission.
 # Retained shard clones bind runtime fingerprints to the exact loaded sources.
 # IQ3_XXS, IQ2_S, IQ3_S, IQ2_XS and IQ1_S support expert routing, not generic dense matmul.
-mlx-native = "=0.28.2"
+# Served Flash-1017 tracks singleton HC dependencies and schedules compact expert tiles on M5 Ultra.
+# Flash-1214 immutable donor rows share the real sparse-attention softmax.
+# Raw-bank GLP fold/writer projection keeps coefficients on the GPU.
+mlx-native = "=0.29.49"
+# Reproduce the served Flash-1017 f32 rotary reduction, including expf rounding.
+libm = "=0.2.16"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 # Transitive via tokenizers but we consume it directly to construct
 # the WordPiece builder's AHashMap vocab (tokenizers 0.22 requires it).

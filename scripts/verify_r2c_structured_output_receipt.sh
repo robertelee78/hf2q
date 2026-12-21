@@ -33,7 +33,7 @@ for command in awk cmp find grep jq mktemp rm shasum stat tr wc; do
   command -v "$command" >/dev/null || fail "missing required command: $command"
 done
 [[ -x "$sse_extractor" ]] || fail "OpenAI SSE extractor is missing or not executable"
-case "$family" in deepseek|gemma|qwen|qwen38) ;; *) fail "unsupported family" ;; esac
+case "$family" in deepseek|deepseek41|gemma|qwen|qwen38) ;; *) fail "unsupported family" ;; esac
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || fail "source SHA is not canonical"
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || \
   fail "version is not canonical stable SemVer"

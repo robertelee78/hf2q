@@ -606,7 +606,13 @@ where
         None
     };
     let ceiling = if v41 && reasoning_forced_open {
-        controls.effort.and_then(EffortLevel::budget)
+        use crate::core::deepseek_v41_encoding::ReasoningEffort;
+        // The native template renders the default effort even when omitted.
+        // Resolve it before looking up the ceiling: explicit max has none.
+        controls
+            .effort
+            .unwrap_or_else(|| EffortLevel::Numeric(ReasoningEffort::default().budget()))
+            .budget()
     } else {
         None
     };

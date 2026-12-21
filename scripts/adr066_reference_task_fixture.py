@@ -360,9 +360,12 @@ def bootstrap_content(sentinel: str) -> str:
     return f'B6_{sentinel}_SESSION_READY'
 
 
-def bootstrap_prompt(workspace: Path, sentinel: str) -> str:
+def bootstrap_prompt(workspace: Path, sentinel: str, *, thinking: bool = False) -> str:
+    verification = ('Before answering, reason privately through a character-by-character check that the '
+                    'ready string contains the exact sentinel and the correct client number. '
+                    if thinking else '')
     return (f'B6_TASK_TURN=-1\nB6_SENTINEL={sentinel}\nB6_WORKSPACE={workspace}\n'
-            'Initialize this isolated session only. Use no tools. Answer exactly: '
+            f'Initialize this isolated session only. Use no tools. {verification}Answer exactly: '
             + bootstrap_content(sentinel))
 
 

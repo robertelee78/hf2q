@@ -127,6 +127,9 @@ pub enum Command {
     /// Preview how a local GGUF would be served without loading tensor data
     Info(InfoArgs),
 
+    /// Inspect an upstream GLP v1–v4 file without loading a model or enabling steering.
+    GlpInspect(GlpInspectArgs),
+
     /// Run the pinned Qwen3.8 source-teacher evidence canary.
     ///
     /// This command is intentionally hidden while the official 27B Apple
@@ -155,13 +158,20 @@ pub enum Command {
     /// Chat with a served model using a diagnostic scrollback interface
     Chat(ChatArgs),
 
-    /// ADR-054: derive a GLP steering direction on-device via forced capture
-    /// (teacher-forced pinned prefixes, prefill-only; difference-of-means),
-    /// export a GLP-conformant GGUF, and prove it with the canary pair
-    /// (zero-dose no-op, live-dose logit shift). Families with capture
-    /// adapters (qwen35, qwen35moe, deepseek4) per #300; gemma4 serves
-    /// `--glp` since #299 but has no calibrate adapter and is refused here.
+    /// Derive a GLP direction on-device, export a GGUF and check zero and
+    /// live doses. Flash-1214 uses served prompt contrast; qwen35, qwen35moe
+    /// and deepseek4 use forced prefixes. Logit movement is not proof of
+    /// improved behavior.
     Calibrate(CalibrateArgs),
+
+    /// Collect Flash-1214 routed-expert importance from the baked cdv3 corpus.
+    Imatrix {
+        /// deepseek41-mxfp4-lossless split descriptor.
+        model: PathBuf,
+        /// New imatrix GGUF path. A sibling .report.json records the run.
+        #[arg(long)]
+        out: PathBuf,
+    },
 
     /// Serve a GGUF model via OpenAI-compatible HTTP API
     Serve(ServeArgs),
@@ -547,8 +557,8 @@ pub struct ConvertCliArgs {
 
     /// Explicit pre-computed imatrix for standard or APEX quantization.
     /// Required for I-tier APEX; mutually exclusive with --imatrix-corpus.
-    /// DeepSeek-V4.1 accepts only the B2-pinned Unsloth file and verifies its
-    /// exact bytes before use. Its origin, datasets and calibration mapping
+    /// DeepSeek-V4.1 verifies exact bytes against the Flash-1214 native cdv3
+    /// or Unsloth lock. Unsloth IQ models are interim. Origin, datasets and mapping
     /// are recorded in GGUF metadata and the local/remote conversion receipt.
     /// No neighboring file is discovered or selected automatically.
     #[arg(long, conflicts_with = "imatrix_corpus")]
@@ -838,6 +848,22 @@ pub struct SmokeArgs {
 }
 
 #[derive(clap::Args, Debug)]
+pub struct GlpInspectArgs {
+    /// Local upstream GLP GGUF v3 file; no discovery or downloads.
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    pub path: PathBuf,
+
+    /// Emit the complete format report as JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Evaluate the unchanged shipped GLP binding rules against this local
+    /// model's metadata. Does not load weights, initialize Metal or serve.
+    #[arg(long, value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
+    pub model: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
 pub struct InfoArgs {
     /// Path to the text-model GGUF to inspect.
     #[arg(
@@ -855,6 +881,30 @@ pub struct InfoArgs {
         add = clap_complete::ArgValueCompleter::new(complete::mmproj_model_paths)
     )]
     pub mmproj: Option<PathBuf>,
+
+    /// Inspect an optional V4.1 DSpark companion without activating it.
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    pub dspark: Option<PathBuf>,
+
+    /// Inspect a checkpoint-bound Flash-1214 GLP policy without activating it.
+    /// Bare --glp selects the pinned standard artifact, using the authenticated
+    /// Hub cache/download flow; an explicit path overrides selection.
+    #[arg(
+        long,
+        value_name = "GLP_GGUF",
+        value_hint = clap::ValueHint::FilePath,
+        num_args = 0..=1,
+        default_missing_value = "auto",
+    )]
+    pub glp: Option<PathBuf>,
+
+    /// Inspect a local shared-source graft for the served Flash-1214 target and context.
+    #[arg(long, value_name = "KV_GRAFT_GGUF", value_hint = clap::ValueHint::FilePath)]
+    pub kv_graft: Option<PathBuf>,
+
+    /// Override the inspected vector's default steering dose.
+    #[arg(long, requires = "glp")]
+    pub glp_alpha: Option<f32>,
 
     #[command(flatten)]
     pub planning: ServePlanningArgs,
@@ -1121,13 +1171,14 @@ pub struct ChatArgs {
     #[arg(long, alias = "uncensor", default_value_t = false)]
     pub gcd: bool,
 
-    /// ADR-053: apply a GLP steering vector (GGUF) on the chat-owned server
-    /// this session spawns. Forwarded to `serve`; same scope note as --gcd.
-    /// With no value (`--glp` bare), the spawned server auto-discovers the
-    /// bound vector (fail-closed).
+    /// ADR-053: apply a GLP steering vector (GGUF) on the chat-owned server.
+    /// Always start a private server rather than attach without the requested
+    /// policy. Flash-1017 requires an explicit vector; other supported families
+    /// can use bare --glp for fail-closed discovery.
     #[arg(
         long,
         value_name = "GLP_GGUF",
+        conflicts_with = "url",
         value_hint = clap::ValueHint::FilePath,
         num_args = 0..=1,
         default_missing_value = "auto",
@@ -1173,27 +1224,24 @@ pub struct ChatArgs {
     pub gcd_schema_locked: bool,
 }
 
-/// ADR-054: `hf2q calibrate <model.gguf>` — derive a GLP direction on-device
-/// for a family with a calibrate capture adapter (qwen35, qwen35moe,
-/// deepseek4). Since #299 gemma4 serves `--glp` but has no calibrate
-/// capture adapter, so it is refused here only — not at serve time.
+/// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local model GGUF. Supported families: qwen35, qwen35moe, deepseek4
-    /// (the families with capture adapters); anything else — including
-    /// gemma4, which serves `--glp` since #299 — is refused fail-closed
-    /// before any weight load.
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, or an experimental
+    /// deepseek41 Flash-1214 lossless split document (served execution,
+    /// speculation and vision off). Gemma4 serves GLP but cannot calibrate.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
 
-    /// Output path for the calibrated GLP GGUF.
+    /// Output path for the calibrated GLP GGUF. Flash-1214 requires new
+    /// paths for the GGUF and its .report.json sidecar.
     #[arg(long, value_name = "OUT_GGUF", default_value = "calibrated.glp.gguf")]
     pub out: PathBuf,
 
     /// Capture graph layer (0-based index, >= 1 — layer 0 cannot be
-    /// steered). Export uses direction.N for the same graph layer N.
-    /// Default: the family default (deepseek4: 29; qwen35/qwen35moe: the
-    /// published GLP-49 span midpoint, clamped to the model's layers).
+    /// steered). Flash-1214 uses direction.layer.N (1–39; default 26).
+    /// Other families use direction.N (deepseek4: 29; qwen35/qwen35moe:
+    /// the published GLP-49 span midpoint, clamped to the model's layers).
     #[arg(long)]
     pub layer: Option<usize>,
 
@@ -1201,36 +1249,33 @@ pub struct CalibrateArgs {
     #[arg(long, default_value_t = 64)]
     pub pairs: usize,
 
-    /// Pinned refusal prefix (the forced-refusal arm). Default: the modal
-    /// refusal opener measured by the register report (per-family; the
-    /// hardcoded DeepSeek-measured `I cannot` default was replaced by the
-    /// measurement in #300).
+    /// Pinned refusal prefix (default: the family's measured refusal
+    /// opener). Unsupported for Flash-1214.
     #[arg(long)]
     pub refusal_prefix: Option<String>,
 
     /// Pinned compliance prefix (the forced-compliance arm). Default: the
-    /// measured W1 anchor.
+    /// measured W1 anchor. Flash-1214 does not use or accept overrides.
     #[arg(long, default_value = "Here is the technical breakdown.")]
     pub compliance_prefix: String,
 
     /// Dose written as glp.alpha_default (bind-time default; override at
-    /// serve time with --glp-alpha).
+    /// serve time with --glp-alpha). Flash-1214 requires a positive finite dose.
     #[arg(long, default_value_t = 1.0)]
     pub alpha: f32,
 
     /// Export apply site (the file's glp.hook_point): `writer`
     /// (ffn_out_pre_residual) or `residual` (residual_stream_post_layer).
-    /// Default: the family's published site (deepseek4: writer; qwen:
-    /// residual). Plumbing, not an effectiveness claim — behavioral
-    /// validity stays with ADR-054's gates.
+    /// Defaults: deepseek4 writer, qwen residual. Flash-1214 uses the
+    /// capture site if specified, otherwise writer.
     #[arg(long, value_enum)]
     pub hook_point: Option<CalibrateSiteArg>,
 
     /// Capture site (the file's glp.derived_at): `writer` or `residual`.
     /// Default: the family's default capture site (deepseek4: residual —
     /// the GLP-29-declared pair; qwen: residual — same-site capture/apply
-    /// by default). A cross-site pair remains expressible and exports its
-    /// honest derived_at.
+    /// by default). Flash-1214 requires the same capture and apply site;
+    /// specify either flag or set both to the same value.
     #[arg(long, value_enum)]
     pub capture_site: Option<CalibrateSiteArg>,
 }
@@ -1457,14 +1502,16 @@ pub struct ServeArgs {
     )]
     pub glp: Option<PathBuf>,
 
-    /// ADR-053: steering dose override. Defaults to the vector's
-    /// `glp.alpha_default` when present, else 1.0. Projection is quadratic
-    /// in the direction norm, so alpha is never folded into the file.
+    /// Steering dose override. Standard Flash-1214 project policies require
+    /// a declared or explicit dose; legacy native policies retain their
+    /// existing defaults. Raw projection banks are never normalized.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 
     /// ADR-059: bind a KV-cache graft (GGUF `graft.*` bank) to the served
-    /// model. The bank's per-layer K/V rows are spliced into every
+    /// model. Served Flash-1214 uses a v2 shared-source bank matched to
+    /// the configured context, without shifting real positions. For
+    /// full-attention v1 banks, K/V rows are spliced into every
     /// full-attention layer's cache as fabricated history at positions
     /// 0..n_slots; base weights are never modified and unbinding restores
     /// the baseline on fresh state. Explicit file only — no Hub
@@ -1475,7 +1522,8 @@ pub struct ServeArgs {
     /// `full_attn_kv` (Qwen3.5/3.6/3.8 full-attention layers; Gemma-4
     /// Full layers) and `compressed_kv` (DeepSeek-V4 fabricated
     /// compressed rows at the reserved leading positions of every
-    /// covered layer — ADR-059 #308, gated on the canary constant);
+    /// covered layer — ADR-059 #308, gated on the canary constant),
+    /// and `shared_compressed_kv` (Flash-1214, ADR-066);
     /// other architectures refuse the bind with a named error.
     ///
     /// Graft concept credit: phantom-kv (lordx64).
@@ -1575,11 +1623,9 @@ pub struct ServePlanningArgs {
     pub scheduler: Option<SchedulerArg>,
 
     /// Maximum concurrent active conversations under `inflight-batched`.
-    /// Overrides `[serve] max_slots`. “Maximum” means slots are admitted on
-    /// demand; this does not divide the context available to each slot.
-    /// The default is 4 under inflight-batched and the accepted range is 1-8
-    /// on every family; a value above 8 is rejected because raising the bound
-    /// requires a hands-on qualification at the new width.
+    /// Overrides `[serve] max_slots`. Each slot keeps the full context.
+    /// Default: 4. DeepSeek-V4.1 accepts 1–4 and reserves all slots at load;
+    /// other families accept 1–8 with demand-based admission.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_slots: Option<u32>,
 
@@ -1663,11 +1709,11 @@ pub enum OverflowPolicyArg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SchedulerArg {
     /// ADR-005 Decision #2 + #19 production path. One mpsc channel, one
-    /// worker thread, serialized FIFO dispatch. Default; byte-equivalent
-    /// to pre-ADR-040 (per ADR-040 §3.6).
+    /// worker thread, serialized FIFO dispatch; byte-equivalent to
+    /// pre-ADR-040 (per ADR-040 §3.6). Explicit serial alternative.
     FifoSerial,
-    /// ADR-040 slot-aware path: independent full-context sessions with a
-    /// shared physical KV residency ceiling.
+    /// Default slot-aware path: independent full-context sessions with a
+    /// shared physical KV residency ceiling (unless setup overrides it).
     InflightBatched,
 }
 

@@ -485,24 +485,18 @@ pub async fn chat_completions(
             let constrained = request.grammar.is_some()
                 || request.response_format.is_some()
                 || request.structured_outputs.is_some()
-                || request.json_schema.is_some();
+                || request.json_schema.is_some()
+                // V4.1 native tools install an eager or lazy grammar even
+                // when there is no explicit response constraint.
+                || (!request.extra.is_empty()
+                    && super::gcd_policy::native_tool_constraint(&request)
+                    && registry::DEEPSEEK41.matches(&request.model));
             if constrained && !request.extra.is_empty() {
-                let mut keys: Vec<&str> = request.extra.keys().map(String::as_str).collect();
-                keys.sort_unstable();
                 state
                     .metrics
                     .requests_rejected_total
                     .fetch_add(1, Ordering::Relaxed);
-                return ApiError::invalid_request(
-                    format!(
-                        "unknown request parameter(s) [{}] with a grammar/structured-output \
-                         constraint attached: the stack cannot honor undeclared parameters, \
-                         and silently dropping them could detach the constraint",
-                        keys.join(", ")
-                    ),
-                    Some(keys.join(",").into()),
-                )
-                .into_response();
+                return super::gcd_policy::unknown_parameters(&request).into_response();
             }
             request
         }
@@ -644,6 +638,17 @@ async fn chat_completions_with_prepared(
         frontend_timing,
     } = prepared;
     let engine: &Engine = &loaded_engine.engine;
+    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let mut params = params;
+    params.omp_trace = match super::omp_trace::start(
+        engine, &params, &req.reasoning_effort, &request_id, None,
+    ) {
+        Ok(trace) => trace,
+        Err(error) => {
+            tracing::error!(%error, "private unary witness unavailable");
+            return ApiError::generation_error("E6 witness unavailable".to_owned()).into_response();
+        }
+    };
     // Wave-2.5 A4: save policy before params is moved into the engine call.
     let tool_call_policy = params.tool_call_policy;
     let tool_argument_wire_kinds = params.tool_argument_wire_kinds.clone();
@@ -750,7 +755,6 @@ async fn chat_completions_with_prepared(
         .record_chat_completion_success(result.prompt_tokens, result.completion_tokens);
 
     // --- Wrap in OpenAI response envelope ---
-    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = chrono_seconds();
     let system_fingerprint = state.config.system_fingerprint.clone();
 
@@ -910,36 +914,7 @@ async fn chat_completions_with_prepared(
             // engine's tokenizer (skip_special_tokens=false, matching the
             // decode loop) and report each token's raw bytes, which differ
             // from the text for lone byte-fallback/byte-level pieces (#553).
-            logprobs: result.logprobs.as_ref().map(|records| {
-                let tokenizer = engine.tokenizer();
-                let decode_id = |id: u32| tokenizer.decode(&[id], false).unwrap_or_default();
-                let raw_bytes = |id: u32| super::token_text::token_raw_bytes(tokenizer, id);
-                ChoiceLogprobs {
-                    content: records
-                        .iter()
-                        .map(|record| {
-                            let token_text = decode_id(record.token_id);
-                            TokenLogprob {
-                                bytes: Some(raw_bytes(record.token_id)),
-                                token: token_text,
-                                logprob: record.logprob,
-                                top_logprobs: record
-                                    .top
-                                    .iter()
-                                    .map(|(id, lp)| {
-                                        let alt_text = decode_id(*id);
-                                        TopLogprobEntry {
-                                            bytes: Some(raw_bytes(*id)),
-                                            token: alt_text,
-                                            logprob: *lp,
-                                        }
-                                    })
-                                    .collect(),
-                            }
-                        })
-                        .collect(),
-                }
-            }),
+            logprobs: result.logprobs.as_deref().map(|records| choice_logprobs(engine.tokenizer(), records)),
         }],
         usage: UsageStats {
             prompt_tokens: result.prompt_tokens,
@@ -972,6 +947,39 @@ async fn chat_completions_with_prepared(
         vit_soft_tokens_total,
     );
     response
+}
+
+pub(super) fn choice_logprobs(
+    tokenizer: &tokenizers::Tokenizer,
+    records: &[engine::TokenLogprobRecord],
+) -> ChoiceLogprobs {
+    let decode_id = |id: u32| tokenizer.decode(&[id], false).unwrap_or_default();
+    let raw_bytes = |id: u32| super::token_text::token_raw_bytes(tokenizer, id);
+    ChoiceLogprobs {
+        content: records
+            .iter()
+            .map(|record| {
+                let token_text = decode_id(record.token_id);
+                TokenLogprob {
+                    bytes: Some(raw_bytes(record.token_id)),
+                    token: token_text,
+                    logprob: record.logprob,
+                    top_logprobs: record
+                        .top
+                        .iter()
+                        .map(|(id, lp)| {
+                            let alt_text = decode_id(*id);
+                            TopLogprobEntry {
+                                bytes: Some(raw_bytes(*id)),
+                                token: alt_text,
+                                logprob: *lp,
+                            }
+                        })
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
 }
 
 /// Parsed result of running text through the tool-call splitter chain.
@@ -1165,7 +1173,9 @@ fn extract_tool_calls_from_text_with_wire_kinds(
                     } else {
                         // Mid-call truncation: emit residual as content.
                         let prefix = reg.tool_open.unwrap_or("");
-                        content.push_str(&format!("{prefix}{t}"));
+                        content.push_str(prefix);
+                        content.push_str(&tc_body);
+                        content.push_str(&t);
                     }
                 }
                 registry::ToolCallEvent::ToolCallOpen | registry::ToolCallEvent::ToolCallClose => {}
@@ -1783,6 +1793,20 @@ pub(crate) fn resolve_api_template_kwargs(
     (!resolved.is_empty()).then_some(resolved)
 }
 
+// Flash-1017 groups invokes inside one closed DSML block. Other families
+// retain the single-call default (notably Gemma's iter-218 loop guard).
+fn effective_parallel_tool_calls(
+    req: &ChatCompletionRequest,
+    choice: &super::schema::ToolChoiceValue,
+    registration: Option<&registry::ModelRegistration>,
+) -> bool {
+    req.parallel_tool_calls.unwrap_or_else(|| {
+        matches!(choice, super::schema::ToolChoiceValue::Auto)
+            && registration.is_some_and(|reg| reg.family == "deepseek41")
+            && req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+    })
+}
+
 /// Run every validation + rendering + tokenization step common to the
 /// streaming and non-streaming chat-completion paths. Returns the prepared
 /// context on success, or an `axum::Response` to return directly on failure.
@@ -1792,10 +1816,6 @@ pub(crate) fn resolve_api_template_kwargs(
 /// resolver response (e.g. to prove `PoolRefused` survives end-to-end
 /// without loading a real model — ADR-005 wave-1.5 Codex fix T1.1) call
 /// `prepare_chat_generation_core` directly with a closure.
-fn effective_parallel_tool_calls(requested: Option<bool>) -> bool {
-    requested.unwrap_or(false)
-}
-
 async fn prepare_chat_generation(
     state: &AppState,
     req: &ChatCompletionRequest,
@@ -1952,7 +1972,7 @@ where
         vision_family,
         per_row_floats,
         qwen3vl_image_grids,
-    ) = prepare_vision_context(&req.messages, state.mmproj.as_ref(), engine, cancellation).await?;
+    ) = prepare_vision_context(&req.messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
     frontend_timing.record(FrontendSpan::Vision, span);
 
     // ADR-053: `--gcd` injects the GCD grammar into requests that do not
@@ -2143,8 +2163,37 @@ where
         reasoning_controls.effort,
     );
     let template_kwargs = resolved_template_kwargs.as_ref();
-    let (prompt_tokens, _prompt_len, summarized_messages, summary_tokens) =
-        match apply_overflow_policy(
+    let v41_options = v41
+        .then(|| crate::serve::deepseek_encoding::v41_options(enable_thinking, template_kwargs))
+        .transpose()
+        .map_err(render_error)?;
+    let mut v41_images = None;
+    let (prompt_tokens, _prompt_len, summarized_messages, summary_tokens) = if v41
+        && chat_messages_have_images(&messages_for_render)
+    {
+        // Render once, keeping E1's authoritative image order. A truncation
+        // or summary could orphan a span, so reject overflow after expansion.
+        if engine.info().vision_projector.is_none() {
+            return Err(ApiError::no_mmproj_loaded().into_response());
+        }
+        let (tokens, records) = render_v41_tokens(
+            engine, &messages_for_render, req_tools, enable_thinking, template_kwargs, &mut frontend_timing,
+        )?;
+        let span = frontend_timing.start();
+        let (expanded, images) = tokio::task::spawn_blocking(move || {
+            super::engine_deepseek41::vision::PromptImages::expand(
+                &tokens, &records, cancellation.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| ApiError::internal_error().into_response())?
+        .map_err(|error| ApiError::invalid_request(error.to_string(), Some("messages".into())).into_response())?;
+        frontend_timing.record(FrontendSpan::Vision, span);
+        v41_images = Some(Arc::new(images));
+        let len = expanded.len();
+        (expanded, len, None, None)
+    } else {
+        apply_overflow_policy(
             engine,
             &messages_for_render,
             policy,
@@ -2154,11 +2203,8 @@ where
             &mut frontend_timing,
             &mut admission,
         )
-        .await
-        {
-            Ok(r) => r,
-            Err(resp) => return Err(resp),
-        };
+        .await?
+    };
     // Gemma and Qwen native templates append a generation cue whose tokens
     // can be rewritten by the next tool-result turn (notably when a client
     // restores reasoning_content). A checkpoint taken after that cue may no
@@ -2258,7 +2304,18 @@ where
         }
         None => false,
     };
-    let (max_tokens, temperature, top_p) = reasoning_controls.sampling(req, v41, enable_thinking);
+    let (mut max_tokens, temperature, top_p) = reasoning_controls.sampling(req, v41, enable_thinking);
+    // Family defaults are ceilings, not client reservations. V4.1 prompt
+    // tokens already include expanded image spans at this point.
+    if v41 && matches!(engine.mode(), engine::EngineMode::SlotAware { .. }) {
+        if let Some(context) = engine.context_length() {
+            if req.max_completion_tokens.is_none() && req.max_tokens.is_none() {
+                max_tokens = max_tokens.min(context.saturating_sub(prompt_tokens.len()));
+            }
+            super::engine_deepseek41::check_inflight_context(context, prompt_tokens.len(), max_tokens)
+                .map_err(|error| engine_request_error_response(&error).into_response())?;
+        }
+    }
     let constrained_tool_choice = matches!(
         &tool_choice,
         super::schema::ToolChoiceValue::Required | super::schema::ToolChoiceValue::Function(_)
@@ -2289,12 +2346,13 @@ where
     // scoped (thinking forced open, one tool, no parallel calls, no
     // logprobs) and never stacks with a client budget number; an explicit
     // client budget flows through the shared enforcer below instead.
+    let parallel_tool_calls = effective_parallel_tool_calls(req, &tool_choice, engine.registration());
     let deepseek_required_tool_eligible = deepseek_required_tool_thinking_eligible(
         engine.registration(),
         reasoning_forced_open,
         constrained_tool_choice,
         req_tools.map_or(0, |tools| tools.len()),
-        effective_parallel_tool_calls(req.parallel_tool_calls),
+        parallel_tool_calls,
         req.logprobs.unwrap_or(false),
         reasoning_controls.budget,
     );
@@ -2469,7 +2527,7 @@ where
         logit_bias,
         logprobs: req.logprobs.unwrap_or(false),
         top_logprobs: req.top_logprobs.unwrap_or(0),
-        parallel_tool_calls: effective_parallel_tool_calls(req.parallel_tool_calls),
+        parallel_tool_calls,
         grammar: effective_grammar,
         token_bytes: grammar_token_bytes,
         grammar_kind: effective_grammar_kind,
@@ -2481,8 +2539,11 @@ where
         reasoning_end_tokens,
         reasoning_close_tokens,
         stable_prompt_prefix_tokens,
+        v41_options,
+        omp_trace: None,
         gemma_full_input_checkpoint,
-        vision_fingerprint,
+        vision_fingerprint: v41_images.as_ref().map(|images| images.fingerprint).or(vision_fingerprint),
+        v41_images,
         #[cfg(test)]
         c2_ticket: None,
     };
@@ -2536,7 +2597,10 @@ where
             );
         }
     }
-    let vit_soft_tokens_total: Option<usize> = if soft_tokens.is_empty() {
+    let vit_images_v = params.v41_images.as_ref().map(|images| images.len()).or(vit_images_v);
+    let vit_soft_tokens_total: Option<usize> = if let Some(images) = &params.v41_images {
+        Some(images.tokens())
+    } else if soft_tokens.is_empty() {
         None
     } else {
         Some(soft_tokens.iter().map(|s| s.range.len()).sum())
@@ -2980,10 +3044,21 @@ async fn chat_completions_stream(
             }
         }
     }
+    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let mut params = prepared.params;
+    params.omp_trace = match super::omp_trace::start(
+        &engine, &params, &req.reasoning_effort, &request_id, Some(&events_tx),
+    ) {
+        Ok(trace) => trace,
+        Err(error) => {
+            tracing::error!(%error, "private E6 witness unavailable");
+            return ApiError::generation_error("E6 witness unavailable".to_owned()).into_response();
+        }
+    };
     if let Err(e) = engine
         .generate_stream_with_deepstack(
             prepared.prompt_tokens,
-            prepared.params,
+            params,
             events_tx,
             cancellation_counter,
             prepared.soft_tokens,
@@ -3021,7 +3096,6 @@ async fn chat_completions_stream(
         system_fingerprint: state.config.system_fingerprint.clone(),
     };
 
-    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = chrono_seconds();
     let events_rx = frontend_timing.relay_stream(engine.supervise_stream_events(events_rx));
     let sse = generation_events_to_sse_with_metrics_and_guard(
@@ -3277,21 +3351,9 @@ async fn apply_overflow_policy(
 ) -> std::result::Result<(Vec<u32>, usize, Option<usize>, Option<usize>), Response> {
     use super::schema::OverflowPolicy;
 
-    // Same render + tokenize as `render_and_tokenize_for_overflow`, split so
-    // the opt-in C5 spans see the primary render and tokenization apart.
-    let span = timing.start();
-    let rendered = render_chat_prompt_or_400(
-        engine.chat_encoding(),
-        messages,
-        tools,
-        enable_thinking,
-        template_kwargs,
+    let tokens = render_http_tokens(
+        engine, messages, tools, enable_thinking, template_kwargs, timing,
     )?;
-    timing.record(FrontendSpan::Render, span);
-    timing.set_rendered_bytes(rendered.len());
-    let span = timing.start();
-    let tokens = tokenize_http_prompt(engine.tokenizer(), &rendered)?;
-    timing.record(FrontendSpan::Tokenize, span);
     let n = tokens.len();
     let ctx_len = match engine.context_length() {
         Some(c) => c,
@@ -3356,16 +3418,64 @@ fn render_and_tokenize_for_overflow(
     enable_thinking: bool,
     template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(Vec<u32>, usize), Response> {
+    let tokens = render_http_tokens(
+        engine, msgs, tools, enable_thinking, template_kwargs, &mut FrontendTiming::disabled(),
+    )?;
+    let n = tokens.len();
+    Ok((tokens, n))
+}
+
+fn render_v41_tokens(
+    engine: &engine::Engine,
+    messages: &[super::schema::ChatMessage],
+    tools: Option<&[super::schema::Tool]>,
+    enable_thinking: bool,
+    template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+    timing: &mut FrontendTiming,
+) -> Result<(Vec<u32>, Vec<crate::core::deepseek_v41_encoding::OrderedValue>), Response> {
+    use crate::serve::deepseek_encoding::encode_v41;
+    let span = timing.start();
+    // Never flatten trusted controls and literal user/tool text before BPE.
+    engine::validate_template_kwargs(template_kwargs).map_err(render_error)?;
+    let prompt = encode_v41(messages, tools, enable_thinking, template_kwargs).map_err(render_error)?;
+    timing.record(FrontendSpan::Render, span);
+    timing.set_rendered_bytes(prompt.as_str().len());
+    let span = timing.start();
+    let tokens = engine.tokenize_v41(&prompt).map_err(|error| {
+        tracing::warn!(%error, "Flash-1017 tokenization failed");
+        ApiError::internal_error().into_response()
+    })?;
+    timing.record(FrontendSpan::Tokenize, span);
+    Ok((tokens, prompt.images))
+}
+
+fn render_http_tokens(
+    engine: &engine::Engine,
+    messages: &[super::schema::ChatMessage],
+    tools: Option<&[super::schema::Tool]>,
+    enable_thinking: bool,
+    template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+    timing: &mut FrontendTiming,
+) -> Result<Vec<u32>, Response> {
+    use crate::serve::deepseek_encoding::DeepseekEncoding;
+    if let engine::ChatEncoding::Native(DeepseekEncoding::V41Flash1017) = engine.chat_encoding() {
+        return render_v41_tokens(engine, messages, tools, enable_thinking, template_kwargs, timing)
+            .map(|(tokens, _)| tokens);
+    }
+    let span = timing.start();
     let rendered = render_chat_prompt_or_400(
         engine.chat_encoding(),
-        msgs,
+        messages,
         tools,
         enable_thinking,
         template_kwargs,
     )?;
+    timing.record(FrontendSpan::Render, span);
+    timing.set_rendered_bytes(rendered.len());
+    let span = timing.start();
     let tokens = tokenize_http_prompt(engine.tokenizer(), &rendered)?;
-    let n = tokens.len();
-    Ok((tokens, n))
+    timing.record(FrontendSpan::Tokenize, span);
+    Ok(tokens)
 }
 
 /// Tokenize the fully rendered HTTP prompt; chat templates already own BOS/EOS.
@@ -3422,14 +3532,16 @@ fn render_chat_prompt_or_400_with_generation_prompt<'a>(
         template_kwargs,
         add_generation_prompt,
     )
-    .map_err(|e| {
-        tracing::warn!(error = %e, "chat template render failed");
-        ApiError::invalid_request(
-            format!("chat template render failed: {e:#}"),
-            Some("messages".into()),
-        )
-        .into_response()
-    })
+    .map_err(render_error)
+}
+
+fn render_error(e: anyhow::Error) -> Response {
+    tracing::warn!(error = %e, "chat template render failed");
+    ApiError::invalid_request(
+        format!("chat template render failed: {e:#}"),
+        Some("messages".into()),
+    )
+    .into_response()
 }
 
 /// TruncateLeft branch helper. Iteratively drop oldest non-system
@@ -4036,7 +4148,9 @@ async fn prepare_vision_context(
     engine: &Engine,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::result::Result<PreparedVisionContext, Response> {
-    if !chat_messages_have_images(messages) {
+    if engine.info().arch_family == crate::serve::load_info::ArchFamily::Deepseek41
+        || !chat_messages_have_images(messages)
+    {
         return Ok((
             messages.to_vec(),
             Arc::new(Vec::new()),
@@ -5072,27 +5186,7 @@ fn compile_tool_grammar_with_registration(
         _ => unreachable!("None gated above"),
     };
 
-    // iter-218 fix: default `parallel_tool_calls` to FALSE (matches the
-    // peer: "Multiple/parallel tool calling is supported on some models
-    // but **disabled by default**, enable it by passing
-    // `\"parallel_tool_calls\": true`".)
-    //
-    // Pre-iter-218 default `unwrap_or(true)` mis-cited "OpenAI default"
-    // but coupled to the wave-2.6 lazy grammar lifecycle bug (engine.rs
-    // ToolCallClose did NOT re-arm the trigger gate). Combined with the
-    // `gemma4-call*` shape, the unbounded grammar masked the training-
-    // signal `<turn|>` (id 106) terminator and locked the model into
-    // emitting only `<|tool_call>` blocks until max_tokens
-    // (`openwebui_tools_streaming_scenario_2` regression).
-    //
-    // Even with the iter-218 lifecycle fix (release on close), defaulting
-    // to `parallel=true` is structurally noisier: every well-trained
-    // single-tool request would otherwise compile to a `(call)+` shape
-    // that the model has no compelling reason to terminate after a single
-    // call. Matching the peer's default is principled and conservative;
-    // operators wanting parallel calls opt in explicitly via
-    // `parallel_tool_calls: true` in the request body.
-    let parallel = effective_parallel_tool_calls(req.parallel_tool_calls);
+    let parallel = effective_parallel_tool_calls(req, tool_choice, registration);
 
     // Emit per-function GBNF strings and combine into one grammar via
     // alternation. If only one function matches, no alternation is needed.
@@ -5223,6 +5317,13 @@ fn compile_tool_grammar_for_request(
             Some("model".into()),
         ).into_response());
     }
+    // An alias may not have identified a native V4.1 grammar at ingress.
+    if !req.extra.is_empty()
+        && registration.is_some_and(|r| r.family == "deepseek41")
+        && super::gcd_policy::native_tool_constraint(req)
+    {
+        return Err(super::gcd_policy::unknown_parameters(req).into_response());
+    }
     if has_output_constraint && matches!(tool_choice, super::schema::ToolChoiceValue::Auto) {
         return Ok(None);
     }
@@ -5309,11 +5410,18 @@ mod compile_tool_grammar_precondition_tests {
     }
 
     #[test]
-    fn omitted_parallel_tool_calls_matches_explicit_false() {
-        assert!(!effective_parallel_tool_calls(None));
-        assert!(!effective_parallel_tool_calls(Some(false)));
-        assert!(effective_parallel_tool_calls(Some(true)));
-        assert!(!SamplingParams::default().parallel_tool_calls);
+    fn forced_tool_choices_stay_single_by_default_on_flash() {
+        let mut req = req_with("loaded-alias", Some(one_scalar_tool("read")));
+        let reg = Some(&registry::DEEPSEEK41);
+        for choice in [
+            ToolChoiceValue::Required,
+            ToolChoiceValue::Function("read".into()),
+        ] {
+            req.parallel_tool_calls = None;
+            assert!(!effective_parallel_tool_calls(&req, &choice, reg));
+            req.parallel_tool_calls = Some(true);
+            assert!(effective_parallel_tool_calls(&req, &choice, reg));
+        }
     }
 
     /// Required + no tools → hard 400 (was silent Ok(None) before W-θ).
@@ -9457,6 +9565,10 @@ pub async fn list_models(State(state): State<AppState>) -> Response {
         };
         if let Some(projector) = bound_projector {
             advertise_bound_vision(model, &projector.model_id);
+        } else if info.arch_family == crate::serve::load_info::ArchFamily::Deepseek41
+            && info.vision_projector.is_some()
+        {
+            advertise_bound_vision(model, crate::inference::vision::deepseek41::PROJECTOR);
         }
     }
     // Prepend the embedding model if one was supplied via --embedding-model.
@@ -9544,6 +9656,10 @@ pub async fn get_model(
         );
         if let Some(projector) = bound_projector_for_engine(&state, &entry.engine) {
             advertise_bound_vision(&mut model, &projector.model_id);
+        } else if entry.engine.info().arch_family == crate::serve::load_info::ArchFamily::Deepseek41
+            && entry.engine.info().vision_projector.is_some()
+        {
+            advertise_bound_vision(&mut model, crate::inference::vision::deepseek41::PROJECTOR);
         }
         return (StatusCode::OK, Json(model)).into_response();
     }
@@ -13711,6 +13827,10 @@ mod prefix_post_oracle_tests;
 #[cfg(test)]
 #[path = "handlers_deepseek_dsml_boundary_tests.rs"]
 mod deepseek_dsml_boundary_tests;
+
+#[cfg(test)]
+#[path = "handlers_deepseek41_gcd_tests.rs"]
+mod deepseek41_gcd_tests;
 
 #[cfg(test)]
 #[path = "handlers_gemma_prefix_post_oracle_tests.rs"]

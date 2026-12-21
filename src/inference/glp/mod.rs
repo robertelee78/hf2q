@@ -20,8 +20,10 @@ pub mod bind;
 pub mod compatibility;
 pub mod discovery;
 pub mod envelope;
+pub(crate) mod flash1017;
 pub mod reader;
 mod source_identity;
+pub mod standard;
 
 pub use apply::{apply_layer_add, apply_layer_project};
 pub use apply_gpu::{

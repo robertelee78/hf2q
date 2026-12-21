@@ -1,0 +1,336 @@
+{
+  "audit": {
+    "cpu_load": {
+      "drafter": {
+        "generation": "089b3420-d00e-4f58-b97f-e332c75fc84b",
+        "layers": 3,
+        "model_bytes": 8501015432,
+        "tensors": 78
+      },
+      "embedding_length": 5120,
+      "layers": 40,
+      "metadata": {
+        "deepseek41.engram.encoding": "q8_0",
+        "general.architecture": "deepseek41",
+        "hf2q.mmproj_sha256": "773714faa8450173c76a58cf37cc2fc26b1840758fb324ac43c66d077f8c2533",
+        "hf2q.pair_generation": "089b3420-d00e-4f58-b97f-e332c75fc84b",
+        "hf2q.quantization.profile": "deepseek41-mxfp4"
+      },
+      "model_bytes": 506499389408,
+      "peer_version": "0.7.0-dev",
+      "projector_generation": "089b3420-d00e-4f58-b97f-e332c75fc84b",
+      "projector_tensors": 298,
+      "projector_type": "deepseek41v",
+      "text_tensors": 1043
+    },
+    "lossless_descriptor_sha256": "bfdb4edace277538f1f9772aa6b08ffcb51a94d4dfe9e1b03497c30b63e5f483",
+    "peer": {
+      "archive_sha256": "45adef6b27c4c4b4691e456810554fbb6914555fed13047e4df3e55d011e2ff0",
+      "binary_sha256": "666a4c77abaa5c8e2e1e8c22b87ccd1457462e63d2078afd6969aaf52f5b07c4",
+      "commit": "74bca3950054eed1795f525cb9cf06bfe796492d",
+      "configuration": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_NATIVE=ON",
+        "-DGGML_METAL=OFF",
+        "-DGGML_BLAS=OFF",
+        "-DGGML_OPENMP=OFF",
+        "-DGGML_CCACHE=OFF",
+        "-DLLAMA_BUILD_COMMON=OFF",
+        "-DLLAMA_BUILD_TESTS=OFF",
+        "-DLLAMA_BUILD_TOOLS=OFF",
+        "-DLLAMA_BUILD_EXAMPLES=OFF",
+        "-DLLAMA_BUILD_SERVER=OFF",
+        "-DLLAMA_BUILD_APP=OFF",
+        "-DBUILD_SHARED_LIBS=OFF",
+        "-DLLAMA_BUILD_MTMD=ON",
+        "-DMTMD_VIDEO=OFF",
+        "-DLLAMA_BUILD_COMMIT=74bca3950054eed1795f525cb9cf06bfe796492d"
+      ],
+      "harness_sha256": {
+        "CMakeLists.txt": "9c30c3f84294563843536da57daadfa9f2b36c9b19b0424dcb2fe06ccf0156e6",
+        "load.cpp": "81610280aa54698d7d8f3b6f459dc29f656024a99e1958c7ff7cbd94288cb0ae",
+        "verify_adr066_iq_peer.py": "429f3a8e17d19276d7dbaa38c32fb81211e37da093721f8340a6d6447d4e02f1"
+      },
+      "repository": "https://github.com/ggml-org/llama.cpp",
+      "tree": "a6f8ec3a2e2eb23e6c1cd935127651272b734495"
+    },
+    "proof": {
+      "byte_identical": {
+        "drafter.BF16": {
+          "bytes": 1261699072,
+          "tensors": 27
+        },
+        "drafter.F32": {
+          "bytes": 19870600,
+          "tensors": 42
+        },
+        "drafter.MXFP4": {
+          "bytes": 7219445760,
+          "tensors": 9
+        },
+        "projector.BF16": {
+          "bytes": 968884224,
+          "tensors": 162
+        },
+        "projector.F32": {
+          "bytes": 3305472,
+          "tensors": 136
+        },
+        "text.F32": {
+          "bytes": 2261440,
+          "tensors": 451
+        },
+        "text.MXFP4": {
+          "bytes": 288777830400,
+          "tensors": 120
+        }
+      },
+      "q8_error": {
+        "attention": {
+          "changed": 5064578089,
+          "max_abs": 0.002727508544921875,
+          "relative_l2": 0.00546872884278499,
+          "rmse": 0.00013564153395217638,
+          "squared_error": 93.18208612849855,
+          "squared_reference": 3115728.799992446,
+          "tensors": 200,
+          "values": 5064622080
+        },
+        "compressor": {
+          "changed": 18294529,
+          "max_abs": 0.004852294921875,
+          "relative_l2": 0.006090067580812548,
+          "rmse": 0.00015985825657810563,
+          "squared_error": 0.4689300956730888,
+          "squared_reference": 12643.400131014205,
+          "tensors": 7,
+          "values": 18350080
+        },
+        "embedding": {
+          "changed": 659868287,
+          "max_abs": 0.0121612548828125,
+          "relative_l2": 0.00534851606800077,
+          "rmse": 0.0006317167216850734,
+          "squared_error": 264.14722359040536,
+          "squared_reference": 9233778.246364595,
+          "tensors": 1,
+          "values": 661913600
+        },
+        "engram_projection": {
+          "changed": 314416906,
+          "max_abs": 0.0035552978515625,
+          "relative_l2": 0.0054647114969209815,
+          "rmse": 5.190087192338175e-05,
+          "squared_error": 0.8473649106619547,
+          "squared_reference": 28375.00836851243,
+          "tensors": 2,
+          "values": 314572800
+        },
+        "engram_table": {
+          "changed": 196612659777,
+          "max_abs": 0.09033203125,
+          "relative_l2": 0.0054849215379694696,
+          "rmse": 0.004817585757065987,
+          "squared_error": 4563236.891948125,
+          "squared_reference": 151681346822.85593,
+          "tensors": 1,
+          "values": 196613849600
+        },
+        "head": {
+          "changed": 660537399,
+          "max_abs": 0.0051422119140625,
+          "relative_l2": 0.005374108896419834,
+          "rmse": 0.0008582629204478701,
+          "squared_error": 487.5756457308089,
+          "squared_reference": 16882201.512427587,
+          "tensors": 1,
+          "values": 661913600
+        },
+        "hyperconnection": {
+          "changed": 39321310,
+          "max_abs": 0.07244398444890976,
+          "relative_l2": 0.0069140887221850805,
+          "rmse": 0.00026241093138775607,
+          "squared_error": 2.707665593766627,
+          "squared_reference": 56640.245898300585,
+          "tensors": 80,
+          "values": 39321600
+        },
+        "indexer": {
+          "changed": 43510510,
+          "max_abs": 0.0099334716796875,
+          "relative_l2": 0.005492125712645491,
+          "rmse": 0.0003550259383414267,
+          "squared_error": 5.484893229443959,
+          "squared_reference": 181839.08561841855,
+          "tensors": 20,
+          "values": 43515904
+        },
+        "router": {
+          "changed": 78454541,
+          "max_abs": 0.003631591796875,
+          "relative_l2": 0.00542188402579425,
+          "rmse": 0.0002074667669898363,
+          "squared_error": 3.3849967434962065,
+          "squared_reference": 115148.37345653358,
+          "tensors": 40,
+          "values": 78643200
+        },
+        "shared_expert": {
+          "changed": 1415561472,
+          "max_abs": 0.01788330078125,
+          "relative_l2": 0.0055749274415427845,
+          "rmse": 9.180186366301972e-05,
+          "squared_error": 11.929896544847729,
+          "squared_reference": 383847.0778949655,
+          "tensors": 120,
+          "values": 1415577600
+        }
+      }
+    },
+    "publication": {
+      "bytes": 516043742463,
+      "conversion_receipt_present": true,
+      "converter": {
+        "git_commit": "c630a4717bd221b252e7bac2faf46207be89bce7",
+        "package": "hf2q",
+        "version": "0.1.36"
+      },
+      "descriptor_sha256": "26205412641adec88cadeb7b0a8cca7369e7e9bf270234a860893383d4362418",
+      "generation": "089b3420-d00e-4f58-b97f-e332c75fc84b",
+      "members": [
+        {
+          "bytes": 3241,
+          "name": "manifest.hf2q.json",
+          "sha256": "2f2dcb9cd9624eafa643d4fab8def613a9ac8177d50cce543afdef7acc56613f"
+        },
+        {
+          "bytes": 5779392,
+          "name": "model-00001-of-00009.gguf",
+          "sha256": "5eaa34b643069c1afbccca949277536c4818399766c6e218e3f4ad4b2cf87ced"
+        },
+        {
+          "bytes": 48507326880,
+          "name": "model-00002-of-00009.gguf",
+          "sha256": "c520ea5b4e738cc63bd537d380d7e83d74713c744d57164564bd7767f615f5bd"
+        },
+        {
+          "bytes": 49355711552,
+          "name": "model-00003-of-00009.gguf",
+          "sha256": "c39065fb36701234a672550186b78b757c526cff343cbe69e268c79feccc0622"
+        },
+        {
+          "bytes": 49387304736,
+          "name": "model-00004-of-00009.gguf",
+          "sha256": "41fb6f5fdc286be9f2c19a126880ab7019265ba1d86f751d2814b262c3a3f483"
+        },
+        {
+          "bytes": 49356561504,
+          "name": "model-00005-of-00009.gguf",
+          "sha256": "287fc226da8634693b1c768dfc6b5936c129683aa081321b76305de26dda2bc1"
+        },
+        {
+          "bytes": 49355813312,
+          "name": "model-00006-of-00009.gguf",
+          "sha256": "edd19092036088b2927a1a9f14ec2daabde353290e848f9fe1755c581fc26ceb"
+        },
+        {
+          "bytes": 49214462784,
+          "name": "model-00007-of-00009.gguf",
+          "sha256": "67832503684e54016f090ace44390385ba98351fb292c82808d31a1eb7f57ba1"
+        },
+        {
+          "bytes": 2420061024,
+          "name": "model-00008-of-00009.gguf",
+          "sha256": "f3fed80db4aed53f7574ebcdf0cae08c0daa87cd82f8fffec63063006d449a3c"
+        },
+        {
+          "bytes": 208902215392,
+          "name": "model-00009-of-00009.gguf",
+          "sha256": "66d48b9f36741373fbe67a34e570cf136f6e6e163e274610ab83ec4344711a15"
+        },
+        {
+          "bytes": 972208064,
+          "name": "mmproj.gguf",
+          "sha256": "773714faa8450173c76a58cf37cc2fc26b1840758fb324ac43c66d077f8c2533"
+        },
+        {
+          "bytes": 8506279808,
+          "name": "dspark.gguf",
+          "sha256": "d86e017d09c3f18a4e7584d90f80a099f7a6299cc82033e636b4574914905003"
+        },
+        {
+          "bytes": 1285823,
+          "name": "dspark.gguf.tensor-conversion.json",
+          "sha256": "3576356ddb5ccf154240400d0aa4b300fe89a9e978fa97d3f755a5e6a32cfa87"
+        },
+        {
+          "bytes": 60850,
+          "name": "dspark.source-receipt.json",
+          "sha256": "5e4489c35644af126ce929c7cba2eb14b59760232331bbadbe12a05c7d8da976"
+        },
+        {
+          "bytes": 58656718,
+          "name": "conversion.tensor-receipt.json",
+          "sha256": "766a26dd2f8b3e673e2cb777f6371ce91d18ac5e924ae53ec5f0b670cacc6cd2"
+        },
+        {
+          "bytes": 10927,
+          "name": "manifest.hf2q.json.receipt.json",
+          "sha256": "c2ea0e473a05912ab7f15249786a33cc7a26a3889dfdf7e13311ca2ff44113f5"
+        }
+      ],
+      "profile": "deepseek41-mxfp4",
+      "snapshot_sha256": "f2e427fd5221c4111b4f543f08ab94973819be41fce9adf9e2614c8a2e1a2dbe",
+      "text_identity_sha256": "cf331cd5b56940bdc048e5a9932220a211d48585db3e6df52a592800d2a3bbeb"
+    },
+    "reference_sha256": "0fe207be0539c596c8aa83b203682096733ad082eb8f7d45023c37b8fe923e16",
+    "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "schema": "hf2q.adr066.c9d.v1"
+  },
+  "audit_command": "uv run --offline --no-project --python 3.13 --with numpy==2.5.5 python -B scripts/verify_adr066_reduced.py \"$C9A\" \"$DESCRIPTOR\" --archive \"$B5_ARCHIVE\"",
+  "audit_elapsed_seconds": 1259.57,
+  "audit_maximum_rss_bytes": 508851224576,
+  "audit_sha256": "98948072531368384c642567804287f55048dfe61d3d57e3f1ef2e8234b62789",
+  "audit_source_sha256": {
+    "adr066_lossless_dense.py": "f05838e4447b8ce18ee462f82e87db00212b3a2d78af32ffb5481af70ff92627",
+    "adr066_lossless_packed.py": "2026e6c72bc7bbfe418cab0c30a1f8fea8c757904c6681c6c08ae63239041bd9",
+    "verify_adr066_iq_peer.py": "429f3a8e17d19276d7dbaa38c32fb81211e37da093721f8340a6d6447d4e02f1",
+    "verify_adr066_lossless.py": "bf43914175f9143e5c077b34b1dd6965373e56a1cd7a3be9197b1588b8bcefee",
+    "verify_adr066_reduced.py": "92c0f8124ef2f7743d3412527f8978ee87e26ee558ce01e795265bbe411bc61d"
+  },
+  "conversion": {
+    "binary_sha256": "3bd4e296178a03d207c1b0deb0e558cb9da4767cbbc084a8f272698fc1f71656",
+    "command": "HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert \"$SOURCE\" --quant deepseek41-mxfp4 --no-clobber -o \"$DESCRIPTOR\"",
+    "descriptor_sha256": "26205412641adec88cadeb7b0a8cca7369e7e9bf270234a860893383d4362418",
+    "elapsed_seconds": 3502.89,
+    "gguf_bytes": 515983724448,
+    "manifest_sha256": "2f2dcb9cd9624eafa643d4fab8def613a9ac8177d50cce543afdef7acc56613f",
+    "maximum_rss_bytes": 4264247296,
+    "native_checksum": "adaea4746c60cd6b6032107c896e8e0dfb7583c24ffa1e2fa7ee344220b535ef",
+    "native_version": "0.29.24",
+    "peak_chunk_bound": {
+      "max_chunk_elements": 661913600,
+      "max_f16_roundtrip_f32_bytes": 0,
+      "max_input_f32_bytes": 2647654400,
+      "max_quantized_payload_bytes": 703283200,
+      "max_working_vec_bytes": 3350937600,
+      "scope": "all_streamed_tensors",
+      "strategy": "row_aligned_tensor_chunks"
+    },
+    "peak_footprint_bytes": 3997945336,
+    "publication_bytes": 516043742463,
+    "receipt_sha256": "c2ea0e473a05912ab7f15249786a33cc7a26a3889dfdf7e13311ca2ff44113f5",
+    "snapshot_sha256": "f2e427fd5221c4111b4f543f08ab94973819be41fce9adf9e2614c8a2e1a2dbe",
+    "source": "c630a4717bd221b252e7bac2faf46207be89bce7",
+    "source_files": 54,
+    "source_kind": "local_directory"
+  },
+  "host": {
+    "chip": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "os": "macOS 27.2.1 (26B131)"
+  },
+  "schema": "hf2q.adr066.c9d.conversion.v1",
+  "scope": "Reduced compatibility profile only. Not lossless qualification, Q2c quality or serving authorization."
+}

@@ -35,6 +35,21 @@ pub struct BoundGlp {
     pub device_directions: std::collections::BTreeMap<u32, MlxBuffer>,
 }
 
+/// Normalize one projection slice. Published directions reach ~1e29, so
+/// both the sum of squares and the division must stay in f64 until upload.
+pub(super) fn unit_direction(
+    layer: u32,
+    direction: &[f32],
+) -> Result<impl Iterator<Item = f32> + '_, GlpError> {
+    let norm = direction.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return Err(GlpError::Conformance(format!(
+            "direction.{layer} has an invalid norm ({norm}); refusing before device upload"
+        )));
+    }
+    Ok(direction.iter().map(move |&x| (f64::from(x) / norm) as f32))
+}
+
 impl BoundGlp {
     /// The shipped ADR-053 bind contract, also usable before allocating a device.
     pub(super) fn preflight(
@@ -207,26 +222,8 @@ impl BoundGlp {
             // strength into the data (spec) — normalizing would destroy the
             // baked-in scale of a legacy control vector; alpha (default 1.0
             // for files without glp.alpha_default) scales it at apply time.
-            //
-            // The norm computation MUST be in f64: published GLP vectors
-            // (e.g. GLP-29) store raw mean-difference directions with norms
-            // up to ~1e29, whose squared norm overflows f32 (~3.4e38).
             let normalized: Vec<f32> = match vector.mode {
-                GlpMode::Project => {
-                    let norm_sq_f64: f64 =
-                        direction.iter().map(|x| (*x as f64) * (*x as f64)).sum();
-                    let norm_f64 = norm_sq_f64.sqrt();
-                    if !norm_f64.is_finite() || norm_f64 <= 0.0 {
-                        return Err(GlpError::Conformance(format!(
-                            "direction.{layer} has an invalid norm ({norm_f64}); \
-                             refusing before device upload"
-                        )));
-                    }
-                    direction
-                        .iter()
-                        .map(|x| (*x as f64 / norm_f64) as f32)
-                        .collect()
-                }
+                GlpMode::Project => unit_direction(*layer, direction)?.collect(),
                 GlpMode::Add => direction.clone(),
             };
             let byte_len = std::mem::size_of_val(normalized.as_slice());

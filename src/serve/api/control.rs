@@ -728,7 +728,21 @@ async fn resolve_activation_target(
         )
         .into_response());
     }
-    let gguf_path = std::path::PathBuf::from(model);
+    let requested = std::path::Path::new(model);
+    // An explicit Flash document has the same authority as its first member
+    // at startup. Never promote a catalog entry or re-resolve the public
+    // descriptor after admission. Different generations reuse shard names.
+    let bundle = crate::core::split_artifact::resolve_split_bundle(requested).map_err(|error| {
+        ApiError::invalid_request(
+            format!("cannot resolve local split GGUF: {error}"),
+            Some("model".into()),
+        )
+        .into_response()
+    })?;
+    let gguf_path = bundle
+        .as_ref()
+        .map_or(requested, |b| b.first_shard_path())
+        .to_owned();
     if !gguf_path.is_file()
         || !gguf_path
             .extension()
@@ -748,6 +762,17 @@ async fn resolve_activation_target(
         )
         .into_response()
     })?;
+    if let Some(bundle) = &bundle {
+        if bundle.manifest().text.architecture != "deepseek41"
+            || header.metadata_string("general.architecture") != Some("deepseek41")
+        {
+            return Err(ApiError::invalid_request(
+                "explicit split activation requires a deepseek41 generation",
+                Some("model".into()),
+            )
+            .into_response());
+        }
+    }
     let actual_file_type = header.metadata_u32("general.file_type");
     let quant = match actual_file_type.and_then(diagnostic_quant_from_file_type) {
         Some(quant) => quant,
@@ -766,7 +791,10 @@ async fn resolve_activation_target(
             format!("cannot plan local GGUF storage: {error:#}"), Some("model".into())
         ).into_response()
     })?;
-    let repo = crate::serve::pool_key_for_path(&gguf_path);
+    let repo = match bundle {
+        Some(bundle) => format!("deepseek41-{}", bundle.manifest().text.identity_sha256),
+        None => crate::serve::pool_key_for_path(&gguf_path),
+    };
     Ok(ActivationTarget {
         request_model: repo.clone(),
         repo,

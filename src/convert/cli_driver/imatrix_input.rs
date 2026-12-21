@@ -25,10 +25,11 @@ pub(super) fn resolve(
     }
     if arch == ArchName::Deepseek41 {
         if let Some(path) = &args.imatrix {
-            let (data, receipt) = locked_loader(path)?;
-            if let Some(output) = &args.imatrix_out {
-                data.write_gguf(output, &data.loaded.datasets)?;
-            }
+            let (data, mut receipt) = locked_loader(path)?;
+            receipt.interim = matches!(
+                args.selector,
+                QuantSelector::Deepseek41(profile) if profile.requires_imatrix()
+            ) && !receipt.is_native_1214();
             return Ok((Some(data), Some(receipt)));
         }
     }
@@ -49,9 +50,6 @@ pub(super) fn resolve(
             args.imatrix_n_ctx.unwrap_or(512),
         )?,
     };
-    if let (Some(path), Some(data)) = (&args.imatrix_out, data.as_ref()) {
-        data.write_gguf(path, &data.loaded.datasets)?;
-    }
     Ok((data, None))
 }
 

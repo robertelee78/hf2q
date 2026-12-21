@@ -1,9 +1,13 @@
 """ADR-063 Q5 model/projector identity and the text-only model locator.
 
-Identity never hashes a model inline. The sha256 comes from the adjacent hf2q
+Identity never hashes weights inline. For a single file the sha256 comes from the adjacent hf2q
 conversion receipt `<artifact>.receipt.json`, field `output.sha256`, accepted only
 when that receipt's `output.size` equals the file's size. Otherwise the identity is
 size + mtime (plus any operator-provided digest, labeled unverified).
+
+An ADR-066 split artifact binds the descriptor itself and the complete pinned C9a
+publication. Only the three small JSON seals are hashed on the model volume;
+weight and tensor-evidence digests come from the audit, not a new payload scan.
 
 `hf2q serve` without `--mmproj` automatically loads a sibling projector
 (`mmproj*` / `*-mmproj*.gguf`) or one bound by the conversion receipt beside the
@@ -15,12 +19,20 @@ directory that contains nothing else.
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import stat
+import struct
+
+import q5_case
 
 RECEIPT_SUFFIX = '.receipt.json'
 MAX_RECEIPT_BYTES = 1 << 20
 INPUT_FILE_LIMIT = 64 << 20  # argv files hashed into the receipt; models are never hashed inline
 LOCATOR_DIR = 'text-model'
+SPLIT_SUFFIX = '.hf2q.json'
+C9A_RESULTS = Path(__file__).resolve().parents[2] / 'docs/research/ADR-066-c9a-1214-lossless-results.json'
+C9A_SHA256 = '0fe207be0539c596c8aa83b203682096733ad082eb8f7d45023c37b8fe923e16'
 
 
 class ArtifactError(ValueError):
@@ -43,8 +55,10 @@ def input_hashes(plan, output_root):
     if plan.get('client') and plan['client'].get('approval'):
         argv = argv + [plan['client']['approval']['template']]
     inputs, hashed = {}, {}
+    artifact = (plan.get('artifact') or {}).get('path')
     for item in argv:
-        if item in inputs or not os.path.isabs(item):
+        # The split descriptor has its own bounded, no-symlink reader in artifact_identity.
+        if item in inputs or not os.path.isabs(item) or (item == artifact and item.lower().endswith(SPLIT_SUFFIX)):
             continue
         path = os.path.realpath(item)
         if path == output or path.startswith(prefix):
@@ -67,7 +81,121 @@ def file_checks(plan):
     return {name: os.path.isfile(path) for name, path in paths.items()}
 
 
+def _require_split(ok, detail):
+    if not ok:
+        raise ArtifactError('DeepSeek-V4.1 Flash-1214 C9a: ' + detail)
+
+
+def _split_file(path, size=None):
+    info = path.lstat()
+    _require_split(stat.S_ISREG(info.st_mode), f'not a regular file: {path}')
+    _require_split(size is None or info.st_size == size, f'wrong size: {path}')
+    return {'bytes': info.st_size, 'mtime_ns': info.st_mtime_ns, 'ctime_ns': info.st_ctime_ns,
+            'device': info.st_dev, 'inode': info.st_ino}
+
+
+def _sealed_json(path, digest, size=None):
+    record = _split_file(path, size)
+    _require_split(0 < record['bytes'] <= 65536, f'invalid metadata length: {path}')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+        raw = handle.read(record['bytes'] + 1)
+    _require_split(len(raw) == record['bytes'] and hashlib.sha256(raw).hexdigest() == digest,
+                   f'metadata digest mismatch: {path}')
+    return q5_case.loads(raw), record
+
+
+def _text_identity(shards):
+    # Same ordered set encoding as verify_adr066_lossless.text_identity (without its tensor dependencies).
+    digest = hashlib.sha256(b'hf2q\0split-gguf-set\0v1\0' + struct.pack('<Q', len(shards)))
+    for i, shard in enumerate(shards):
+        digest.update(struct.pack('<QQ', i, shard['bytes']))
+        digest.update(bytes.fromhex(shard['sha256']))
+    return digest.hexdigest()
+
+
+def _deepseek41_identity(path, provided_sha256):
+    descriptor = Path(path)
+    _require_split(descriptor.is_absolute() and descriptor.resolve(strict=True) == descriptor,
+                   f'unsafe descriptor path: {path}')
+    results, _ = _sealed_json(C9A_RESULTS, C9A_SHA256)
+    audit, conversion = results['audit'], results['conversion']
+    publication = audit['publication']
+    generation, profile = publication['generation'], publication['profile']
+    digest = publication['descriptor_sha256']
+    _require_split(provided_sha256 is None or provided_sha256 == digest, 'provided sha256 contradicts descriptor')
+    doc, info = _sealed_json(descriptor, digest)
+    members = {row['name']: row for row in publication['members']}
+    manifest = members['manifest.hf2q.json']
+    receipt = members['manifest.hf2q.json.receipt.json']
+    _require_split(doc == {'schema_version': 1, 'kind': 'hf2q.split-gguf.publication', 'generation': generation,
+                           'manifest': manifest, 'conversion_receipt': receipt}, 'wrong publication or seals')
+
+    # Never resolve a member path supplied by the descriptor, manifest or receipt.
+    leaf = descriptor.name.encode()
+    key = hashlib.sha256(b'hf2q\0split-gguf-publication\0v1\0' + struct.pack('<Q', len(leaf)) + leaf).hexdigest()
+    root = descriptor.parent / '.hf2q-split-generations' / key / generation
+    _require_split(root.resolve(strict=True) == root, f'unsafe generation path: {root}')
+    for seal in (manifest, receipt):
+        parsed, attrs = _sealed_json(root / seal['name'], seal['sha256'], seal['bytes'])
+        seal.update(attrs)
+        if seal is manifest:
+            model = parsed
+        else:
+            converted = parsed
+
+    shards = [members[f'model-{i:05}-of-00009.gguf'] for i in range(1, 10)]
+    target = _text_identity(shards)
+    _require_split(target == publication['text_identity_sha256'], 'wrong ordered shard identity')
+    companions = [{'role': role, 'architecture': arch, 'embedding_length': 5120,
+                   'target_identity_sha256': target, 'file': members[name]}
+                  for role, arch, name in (('vision-projector', 'deepseek41v', 'mmproj.gguf'),
+                                           ('dspark-drafter', 'dflash', 'dspark.gguf'))]
+    evidence = [members[name] for name in ('dspark.gguf.tensor-conversion.json', 'dspark.source-receipt.json',
+                                           'conversion.tensor-receipt.json')]
+    _require_split(model == {'schema_version': 1, 'kind': 'hf2q.split-gguf.manifest', 'generation': generation,
+                             'profile': profile, 'text': {'architecture': 'deepseek41', 'embedding_length': 5120,
+                                                          'identity_sha256': target, 'shards': shards},
+                             'companions': companions, 'evidence': evidence}, 'wrong manifest or members')
+    source = converted['source']
+    _require_split(converted['schema_version'] == 3 and converted['quant_selector'] == profile
+                   and source['kind'] == conversion['source_kind'] and len(source['files']) == conversion['source_files']
+                   and source['snapshot_sha256'] == conversion['snapshot_sha256']
+                   and converted['converter']['git_commit'] == conversion['source']
+                   and converted['output'] == {'path': str(root / manifest['name']), 'size': manifest['bytes'],
+                                               'sha256': manifest['sha256']}, 'wrong conversion receipt binding')
+
+    for row in (*shards, *(c['file'] for c in companions), *evidence):
+        row.update(_split_file(root / row['name'], row['bytes']))
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.lower().endswith('.gguf'):
+                _require_split(entry.name in members, f'unexpected GGUF: {entry.name}')
+    total = info['bytes'] + sum(row['bytes'] for row in members.values())
+    _require_split(total == publication['bytes'], 'wrong publication size')
+    split = {'profile': profile, 'generation': generation, 'root': str(root), 'bytes': total,
+             'repo': audit['repo'], 'revision': audit['revision'], 'source_snapshot_sha256': source['snapshot_sha256'],
+             'manifest': manifest, 'conversion_receipt': receipt, 'text_identity_sha256': target,
+             'shards': shards, 'companions': companions, 'evidence': evidence, 'payloads_hashed_by_supervisor': False}
+    return {'path': path, **info, 'sha256': digest, 'provided_sha256': provided_sha256,
+            'sha256_source': {'field': 'audit.publication.descriptor_sha256', 'results_sha256': C9A_SHA256},
+            'sha256_hashed_by_supervisor': True, 'split': split}
+
+
+def require_deepseek41_identity(identity):
+    """Reject a single-file substitute, incomplete proof or stale frozen split identity."""
+    path = (identity or {}).get('path')
+    _require_split(isinstance(path, str) and path.endswith(SPLIT_SUFFIX) and 'split' in identity,
+                   'expected a split publication identity')
+    _require_split(identity == artifact_identity(path, identity.get('provided_sha256')), 'split identity changed')
+
+
 def artifact_identity(path, provided_sha256=None):
+    path = os.fspath(path)
+    if path.lower().endswith(SPLIT_SUFFIX):
+        try:
+            return _deepseek41_identity(path, provided_sha256)
+        except (OSError, KeyError, TypeError, q5_case.CaseError) as error:
+            raise ArtifactError(f'cannot bind C9a split publication {path}: {error}') from error
     stat = os.stat(path)
     identity = {'path': path, 'bytes': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': None,
                 'sha256_source': None, 'provided_sha256': provided_sha256, 'sha256_hashed_by_supervisor': False}

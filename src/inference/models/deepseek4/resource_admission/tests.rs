@@ -159,7 +159,7 @@ fn body_114_gib_names_the_needed_limit_without_tuning_or_lowering_quality() {
     assert_eq!(assessment.required_physical_bytes, 127 * gib + gib / 8);
     assert!(report.contains("Binding limit: configured Metal working-set limit"));
     assert!(report.contains("PROVISIONAL V4.1"));
-    assert!(report.contains("Serving remains unsupported"));
+    assert!(report.contains("resource fit does not authorize serving"));
     assert_eq!(plan.envelope.slots, 4);
     assert_eq!(plan.envelope.context_tokens, 1024);
 }
@@ -315,7 +315,7 @@ fn header_and_staging_error_paths_refuse_before_mapping() {
     invalid.engram_workers = 0;
     assert!(ResourcePlan::from_gguf(&gguf, 129, 4, invalid).is_err());
     invalid = policy();
-    invalid.max_prefill_rows = 2049;
+    invalid.max_prefill_rows = super::super::engram::MAX_ENGRAM_CHUNK_TOKENS as u64 + 1;
     assert!(ResourcePlan::from_gguf(&gguf, 129, 4, invalid).is_err());
     invalid = policy();
     invalid.runtime_reserve_bytes = u64::MAX;
@@ -370,7 +370,7 @@ fn standard_policy_refuses_114_gib_body_on_128_gib_physical_limit() {
     assert!(plan.require_admission(&capacity).is_err());
     let report = plan.report(&capacity, None).unwrap();
     assert!(report.contains("Refusal: physical memory minus OS reserve is insufficient"));
-    assert!(report.contains("Serving remains unsupported"));
+    assert!(report.contains("resource fit does not authorize serving"));
 }
 
 #[test]
@@ -434,29 +434,55 @@ fn parsed_header_logical_weights_replace_norm_storage_and_exclude_engram() {
 }
 
 #[test]
-fn shared_plan_report_preserves_both_explicit_kv_budget_warnings() {
+fn shared_plan_report_requires_all_configured_flash1017_slots() {
     let (_directory, gguf) = fixture(true);
     let plan = ResourcePlan::from_gguf(&gguf, 129, 4, policy()).unwrap();
     let capacity = capacity(1 << 40, 0, 1 << 40);
     let one_slot = plan.planned_kv_bytes / 4;
-    let one_message =
-        "Warning: one full-context slot is estimated to exceed the shared KV-cache budget";
-    let all_message = "Warning: all 4 slots at full context are estimated to exceed the shared KV-cache budget; admission remains demand-based";
-    let below_one = plan.report(&capacity, Some(one_slot - 1)).unwrap();
-    assert!(below_one.contains(one_message));
-    assert!(!below_one.contains(all_message));
-    for budget in [one_slot, plan.planned_kv_bytes - 1] {
+    for budget in [one_slot - 1, one_slot, plan.planned_kv_bytes - 1] {
         let report = plan.report(&capacity, Some(budget)).unwrap();
-        assert!(!report.contains(one_message));
-        assert!(report.contains(all_message));
+        assert!(report.contains("V4.1 reserves all 4 slots at load"));
+        assert!(!report.contains("admission remains demand-based"));
     }
-    for budget in [None, Some(plan.planned_kv_bytes)] {
+    for budget in [None, Some(0), Some(plan.planned_kv_bytes)] {
         let report = plan.report(&capacity, budget).unwrap();
-        assert!(!report.contains(one_message));
-        assert!(!report.contains(all_message));
+        assert!(!report.contains("Insufficient KV-cache budget"));
     }
-    // These reports are the verbatim DeepSeek branch rendered by info, even
-    // though V4.1's legacy flat bytes/token field is deliberately unavailable.
+    let below_one = plan.report(&capacity, Some(one_slot - 1)).unwrap();
     assert!(below_one.contains("V4.1 shared-source KV bytes per slot"));
-    assert!(below_one.contains("Serving remains unsupported"));
+    assert!(below_one.contains("resource fit does not authorize serving"));
+}
+
+#[test]
+fn draft_reserves_each_slots_kv_and_restore_state_but_shares_weights_and_taps() {
+    let (_directory, gguf) = fixture(true);
+    let rings = 3 * 128 * 512 * 2;
+    for (slots, max_prefill_rows) in (1..=4).flat_map(|slots| [(slots, 7), (slots, 2048)]) {
+        let limits = ResourcePolicy {
+            max_prefill_rows,
+            ..policy()
+        };
+        let mut plan = ResourcePlan::from_gguf(&gguf, 129, slots, limits).unwrap();
+        let base = plan.known_required_bytes().unwrap();
+        let target = plan.shared_kv.unwrap();
+        let per_slot = target.resident_bytes_per_slot + rings;
+        let count = u64::from(slots);
+        let rows = plan.envelope.prefill_rows.min(129 * count);
+        let checkpoint = target.window_bytes + target.compressor_state_bytes + 3 * rings;
+        let expected = base
+            + 37
+            + (rings + checkpoint) * count
+            + rows * (3 * 5120 + 4) * 4
+            + (count - 1) * (48 << 20)
+            + if slots > 1 { count * (128 << 20) } else { 0 };
+        plan.include_dspark(per_slot, 37, 5120).unwrap();
+        assert_eq!(plan.kv_commitment_bytes().unwrap(), per_slot * count);
+        assert_eq!(plan.known_required_bytes().unwrap(), expected);
+        plan.require_admission(&capacity(expected, 0, 1 << 40))
+            .unwrap();
+        assert!(plan
+            .require_admission(&capacity(expected, 1, 1 << 40))
+            .is_err());
+        assert!(plan.include_dspark(per_slot, 37, 5120).is_err());
+    }
 }

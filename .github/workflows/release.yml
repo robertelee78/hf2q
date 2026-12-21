@@ -235,7 +235,6 @@ jobs:
           unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           tag="v${EXPECTED_VERSION}"
           release_dir=$(mktemp -d "$RUNNER_TEMP/hf2q-draft-release.XXXXXX")
-          gh release download "$tag" --dir "$release_dir"
           assets=(
             "$STANDALONE_STAGE/hf2q-aarch64-apple-darwin"
             "$STANDALONE_STAGE/hf2q-aarch64-apple-darwin.sha256"
@@ -248,6 +247,11 @@ jobs:
             "target/package/hf2q-${EXPECTED_VERSION}.crate"
             "$RUNNER_TEMP/release-crate.sha256"
           )
+          expected=$(printf '%s\n' "${assets[@]##*/}" | jq -Rnac '[inputs] | sort')
+          echo "EXPECTED_RELEASE_ASSETS=$expected" >> "$GITHUB_ENV"
+          gh release view "$tag" --json assets |
+            jq -e --argjson expected "$expected" '(.assets | map(.name) | sort) == $expected'
+          gh release download "$tag" --dir "$release_dir"
           for asset in "${assets[@]}"; do
             cmp -s "$asset" "$release_dir/$(basename "$asset")"
           done
@@ -324,7 +328,9 @@ jobs:
           set -euo pipefail
           unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           tag="v${EXPECTED_VERSION}"
-          release_json=$(gh release view "$tag" --json isDraft,targetCommitish)
+          release_json=$(gh release view "$tag" --json isDraft,targetCommitish,assets)
+          jq -e --argjson expected "$EXPECTED_RELEASE_ASSETS" \
+            '(.assets | map(.name) | sort) == $expected' <<<"$release_json"
           test "$(jq -r .targetCommitish <<<"$release_json")" = "$EXPECTED_SHA"
           if [[ $(jq -r .isDraft <<<"$release_json") == true ]]; then
             gh release edit "$tag" --draft=false

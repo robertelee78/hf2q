@@ -105,6 +105,7 @@ impl Deepseek4PrefillState {
             prompt_tokens.len(),
             params.max_tokens,
         );
+        progress.trace = params.omp_trace.clone();
         let plan = loaded.begin_resumable_cold_prefill(
             &prompt_tokens,
             params.max_tokens,
@@ -139,6 +140,7 @@ impl Deepseek4PrefillState {
             prompt_tokens.len(),
             params.max_tokens,
         );
+        progress.trace = params.omp_trace.clone();
         let plan = loaded.begin_resumable_cached_prefill(
             &prompt_tokens,
             params.max_tokens,
@@ -297,7 +299,7 @@ impl Deepseek4PrefillState {
         debug_assert_eq!(plan.start, self.plan.cursor);
         debug_assert!(plan.end() <= self.plan.recovery_position);
         self.plan.cursor = plan.end();
-        self.progress.advance_prefill(plan.token_count);
+        self.progress.advance_prefill(plan.token_count, plan.end());
         if plan.captures_anchor() {
             self.progress
                 .recovery_anchor_captured(self.plan.recovery_position);
@@ -466,6 +468,7 @@ impl Deepseek4SlotState {
             params.max_tokens,
         );
         let prefill_started = Instant::now();
+        progress.trace = params.omp_trace.clone();
         let (logits, cached_tokens) = loaded.prefill_suffix(
             &prompt_tokens,
             params.max_tokens,
@@ -694,6 +697,7 @@ impl Deepseek4SlotState {
 
     pub(crate) fn finish(
         mut self,
+        committed_tokens: &[u32],
         registration: Option<&ModelRegistration>,
         events: Option<&mpsc::Sender<GenerationEvent>>,
     ) -> Result<Deepseek4SlotCompletion> {
@@ -708,6 +712,11 @@ impl Deepseek4SlotState {
             self.params.grammar_kind,
             self.finish_reason,
         )?;
+        if let Some(trace) = &self.params.omp_trace {
+            // Joint ticks share a model, not a KV ledger. Read the owning
+            // session only after the scheduler has selected this finalizer.
+            trace.complete(&self.prompt_tokens, committed_tokens, self.cached_tokens)?;
+        }
         let semantic_ttft = self
             .stream_router
             .as_ref()

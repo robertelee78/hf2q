@@ -41,12 +41,15 @@ pub(crate) struct TransientScratchStats {
 }
 
 thread_local! {
+    #[cfg(test)]
+    pub(super) static POISON_SCRATCH: Cell<bool> = const { Cell::new(false) };
     // Prefill scratch grows with prompt position (notably the ratio-four
     // indexer score/top-k workspaces). Keeping it in the decode arena retains
     // the cold prompt's multi-gigabyte high-water for the rest of an agentic
     // session. Separate arenas let serving release prefill scratch after TTFT
     // while preserving the small steady-state decode working set.
     static PREFILL_POOL: RefCell<MlxBufferPool> = RefCell::new(MlxBufferPool::new());
+    static DOUBLE_LEAD: Cell<bool> = const { Cell::new(false) };
     // Multi-layer recorded prefill may recycle GPU-only scratch between
     // layers, but CPU-written parameters must remain unique until the grouped
     // command buffer completes.
@@ -60,12 +63,49 @@ thread_local! {
     static DECODE_POOL_WAS_RELEASED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Issue the lead's GPU temporaries from successor-sized roots. Keep the
+/// wider buckets out of decode, host uploads and subsequent submissions.
+pub(super) struct WideLead;
+
+impl WideLead {
+    pub(super) fn enter() -> Self {
+        assert!(!DOUBLE_LEAD.replace(true));
+        Self
+    }
+}
+
+impl Drop for WideLead {
+    fn drop(&mut self) {
+        DOUBLE_LEAD.set(false);
+    }
+}
+
 pub(super) fn begin_prefill_pool_layer() {
     begin_transient_pool_cycle(TransientPoolPhase::Prefill);
 }
 
 pub(super) fn end_prefill_pool_layer() {
     end_transient_pool_cycle(TransientPoolPhase::Prefill);
+}
+
+/// Lend a submission-local arena to `alloc` for GPU-only layer temporaries.
+/// The caller must order the last reader before recycling and keep escaping
+/// outputs and host-written inputs outside the arena.
+pub(super) struct LayerScratch<'a>(&'a mut MlxBufferPool);
+
+impl<'a> LayerScratch<'a> {
+    pub(super) fn enter(pool: &'a mut MlxBufferPool) -> Self {
+        begin_prefill_pool_layer();
+        PREFILL_POOL.with_borrow_mut(|active| std::mem::swap(active, pool));
+        Self(pool)
+    }
+}
+
+impl Drop for LayerScratch<'_> {
+    fn drop(&mut self) {
+        end_prefill_pool_layer();
+        PREFILL_POOL.with_borrow_mut(|active| std::mem::swap(active, self.0));
+    }
 }
 
 pub(super) fn begin_prefill_submission_inputs() {
@@ -226,8 +266,27 @@ pub(super) fn alloc(
     match TRANSIENT_POOL_PHASE.with(Cell::get) {
         TransientPoolPhase::Prefill => PREFILL_POOL
             .with(|pool| {
-                pool.borrow_mut()
-                    .alloc_uninitialized(device, bytes, dtype, shape)
+                let buffer = if DOUBLE_LEAD.get() {
+                    // The checked byte product also bounds twice the element count.
+                    // Expose only the logical lead extent to graph kernels.
+                    let capacity = bytes.checked_mul(2).context("wide lead size overflow")?;
+                    pool.borrow_mut()
+                        .alloc_uninitialized(device, capacity, dtype, vec![elements * 2])?
+                        .slice_view(0, elements)
+                        .with_shape(shape)?
+                } else {
+                    pool.borrow_mut()
+                        .alloc_uninitialized(device, bytes, dtype, shape)?
+                };
+                #[cfg(test)]
+                let buffer = if POISON_SCRATCH.get() {
+                    let mut buffer = buffer;
+                    buffer.as_mut_slice::<u8>()?.fill(0xff);
+                    buffer
+                } else {
+                    buffer
+                };
+                Ok::<_, anyhow::Error>(buffer)
             })
             .with_context(|| format!("allocate pooled DeepSeek-V4 prefill {label}")),
         TransientPoolPhase::Decode => {

@@ -324,7 +324,13 @@ pub fn validate_tensor_catalog(
     } else {
         None
     };
-    let specs = required_tensor_specs(cfg);
+    let mut specs = required_tensor_specs(cfg);
+    if v41 && matches!(
+        gguf.metadata("deepseek41.vision_enabled"),
+        Some(mlx_native::gguf::MetadataValue::Bool(false))
+    ) && gguf.metadata("hf2q.mmproj_sha256").is_none() {
+        specs.retain(|entry| !entry.name.ends_with(".exp_probs_b_vl.bias"));
+    }
     let expected: HashSet<&str> = specs.iter().map(|entry| entry.name.as_str()).collect();
     for entry in &specs {
         let info = gguf

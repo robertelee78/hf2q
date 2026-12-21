@@ -63,12 +63,14 @@ pub enum QuantType {
     /// (ADR-063 Q4-DS4-RACE L1). hf2q never converts to it and the
     /// hardware table never selects it.
     IQ2_XXS,
+    /// Mixed MXFP4 experts. The verifier checks the exact profile separately.
+    MXFP4_MOE,
 }
 
 impl QuantType {
     /// Complete runtime pool/cache identity set. Exhaustive operations use
     /// this catalog so a new quant type cannot leave stale cache namespaces.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Q2_K,
         Self::Q8_0,
         Self::Q6_K,
@@ -76,6 +78,7 @@ impl QuantType {
         Self::Q4_K_M,
         Self::Q3_K_M,
         Self::IQ2_XXS,
+        Self::MXFP4_MOE,
     ];
 
     /// Canonical GGML name (matches `quant_name_to_ggml_type` strings in
@@ -89,6 +92,7 @@ impl QuantType {
             Self::Q4_K_M => "Q4_K_M",
             Self::Q3_K_M => "Q3_K_M",
             Self::IQ2_XXS => "IQ2_XXS",
+            Self::MXFP4_MOE => "MXFP4_MOE",
         }
     }
 
@@ -110,8 +114,9 @@ impl QuantType {
             "Q4_K_M" => Ok(Self::Q4_K_M),
             "Q3_K_M" => Ok(Self::Q3_K_M),
             "IQ2_XXS" => Ok(Self::IQ2_XXS),
+            "MXFP4_MOE" => Ok(Self::MXFP4_MOE),
             other => Err(format!(
-                "unknown quant type {other:?}: supported = Q2_K, Q8_0, Q6_K, Q5_K_M, Q4_K_M, Q3_K_M, IQ2_XXS"
+                "unknown quant type {other:?}: supported = Q2_K, Q8_0, Q6_K, Q5_K_M, Q4_K_M, Q3_K_M, IQ2_XXS, MXFP4_MOE"
             )),
         }
     }
@@ -128,6 +133,7 @@ impl QuantType {
             GgufFtype::MostlyQ4_K_M => Some(Self::Q4_K_M),
             GgufFtype::MostlyQ3_K_M => Some(Self::Q3_K_M),
             GgufFtype::MostlyIQ2_XXS => Some(Self::IQ2_XXS),
+            GgufFtype::MostlyMXFP4_MOE => Some(Self::MXFP4_MOE),
             _ => None,
         }
     }
@@ -144,6 +150,7 @@ impl QuantType {
             Self::Q4_K_M => GgufFtype::MostlyQ4_K_M as u32,
             Self::Q3_K_M => GgufFtype::MostlyQ3_K_M as u32,
             Self::IQ2_XXS => GgufFtype::MostlyIQ2_XXS as u32,
+            Self::MXFP4_MOE => GgufFtype::MostlyMXFP4_MOE as u32,
         }
     }
 }
@@ -160,7 +167,7 @@ impl std::fmt::Display for QuantType {
 /// a pool key is part of cache and lifecycle identity, so it must describe the
 /// artifact that will actually execute.
 pub fn quant_type_from_gguf_path(path: &Path) -> Result<QuantType> {
-    let gguf = mlx_native::gguf::GgufFile::open(path)
+    let gguf = crate::inference::gguf_storage::open(path)
         .with_context(|| format!("open GGUF header for pool identity: {}", path.display()))?;
     quant_type_from_gguf(&gguf, &path.display().to_string())
 }
@@ -441,9 +448,11 @@ mod tests {
         assert_eq!(QuantType::Q4_K_M.as_str(), "Q4_K_M");
         assert_eq!(QuantType::Q3_K_M.as_str(), "Q3_K_M");
         assert_eq!(QuantType::IQ2_XXS.as_str(), "IQ2_XXS");
-        assert_eq!(QuantType::ALL.len(), 7);
+        assert_eq!(QuantType::from_gguf_file_type(38), Some(QuantType::MXFP4_MOE));
+        assert_eq!(QuantType::MXFP4_MOE.as_str(), "MXFP4_MOE");
         for quant in QuantType::ALL {
             assert_eq!(QuantType::from_canonical_str(quant.as_str()), Ok(quant));
+            assert_eq!(QuantType::from_gguf_file_type(quant.gguf_file_type()), Some(quant));
         }
     }
 

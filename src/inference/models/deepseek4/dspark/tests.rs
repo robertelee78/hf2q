@@ -33,6 +33,7 @@ fn synthetic_contract() -> Contract {
     Contract {
         config: c,
         merge_count: 2,
+        padding_token_id: 1,
         target: TargetGeometry {
             layers: 40,
             experts: 384,
@@ -95,8 +96,8 @@ fn drafter_metadata(contract: &Contract, storage: DsparkStorage) -> Vec<(String,
     for (key, value) in [
         ("general.architecture", "dflash"),
         ("general.type", "model"),
-        ("general.name", "DeepSeek V4.1 Flash 1017"),
-        ("general.version", "1017"),
+        ("general.name", "DeepSeek V4.1 Flash 1214"),
+        ("general.version", "1214"),
         ("general.basename", "DeepSeek-V4.1-Flash"),
         ("general.size_label", "128x742M"),
         ("general.license", "mit"),
@@ -188,7 +189,7 @@ fn target_metadata(contract: &Contract) -> Vec<(String, MetaValue)> {
         "general.architecture".into(),
         MetaValue::String("deepseek41".into()),
     ));
-    m.push(("general.version".into(), MetaValue::String("1017".into())));
+    m.push(("general.version".into(), MetaValue::String("1214".into())));
     for (key, value) in [
         ("block_count", contract.target.layers),
         ("context_length", c.context_length),
@@ -557,6 +558,7 @@ fn consumer_refuses_catalogue_metadata_token_map_and_storage_corruption() {
             "dflash.hyper_connection.single_pass",
             MetaValue::Bool(false),
         ),
+        ("general.version", MetaValue::String("1017".into())),
         ("dflash.has_confidence_head", MetaValue::Bool(false)),
         ("dflash.block_size", MetaValue::U32(6)),
         ("tokenizer.ggml.mask_token_id", MetaValue::U32(6)),

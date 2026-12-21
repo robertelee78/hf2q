@@ -147,6 +147,24 @@ class KernelContracts(unittest.TestCase):
 
 
 class ArtifactContracts(unittest.TestCase):
+    def test_trained_limits_do_not_cross_compression_or_loosen_encoded_bytes(self):
+        from adr066_replay.trained_inventory import ceilings, compare
+
+        def key(pos, layer, expert):
+            return (f'position.{pos:05d}.kernel.fp4_gemm.site.layers.{layer}.ffn.experts.'
+                    f'{expert}.w2.weight.token_rows.0.call.0000.output')
+
+        limits = ceilings({'floating': {key(0, 4, 3): {'bf16_rounding_units': 1},
+                                        key(1, 5, 7): {'bf16_rounding_units': 0}}})
+        x, y = torch.tensor([1.]), torch.tensor([1. + 1. / 256.])
+        paired, unit = key(3, 14, 91), key(3, 20, 91)
+        self.assertTrue(compare({paired: x}, {paired: y}, limits)['passed'])
+        self.assertFalse(compare({unit: x}, {unit: y}, limits)['passed'])
+        self.assertFalse(compare({paired: x.to(torch.float8_e4m3fn)},
+                                 {paired: (-x).to(torch.float8_e4m3fn)}, limits)['passed'])
+        with self.assertRaises(ValueError):
+            compare({paired: x}, {key(3, 14, 92): x}, limits)
+
     def test_deterministic_fp4_allocation_is_fully_initialized_and_restored(self):
         previous_algorithms = torch.are_deterministic_algorithms_enabled()
         previous_fill = torch.utils.deterministic.fill_uninitialized_memory

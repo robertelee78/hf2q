@@ -154,6 +154,7 @@ def validate_preflight(value, base, engine_kind="hf2q", family="qwen", setup=Non
         from native_peers import adapter
         keys = adapter(engine_kind).preflight(keys, family)
     if setup is not None:
+        require(family == "qwen", "request setups are Qwen only")
         import request_setup
         keys = request_setup.preflight(keys, setup)
     require(isinstance(value, dict) and set(value) == keys and
@@ -312,6 +313,8 @@ def validate_agent_result(agent, result, exit_code, cleaned, pid, run, engine_ki
     """Validate one completed task without requiring its peers to have succeeded."""
     require(result.get("engine_kind", "hf2q") == engine_kind, "mixed engine result")
     require(result.get("family", "qwen") == family, "mixed diagnostic family result")
+    if family == "deepseek41":
+        family_contract.validate_binding(result, family, 4)
     require(exit_code == 0 and cleaned is True and result.get("cleanup") is True,
             "client exit/cleanup unknown")
     require(result.get("schema") == family_contract.schema(family, "agent-result", 4) and result.get("profile") == family_contract.profile(family, 4)
@@ -339,7 +342,7 @@ def validate_agent_result(agent, result, exit_code, cleaned, pid, run, engine_ki
             and isinstance(result.get("final_source_sha256"), str), "final fixture changed")
     require(qualify(result["turns"], result["tools"], result["cleanup"],
                     result["final_source_sha256"], result["observed_final_source_sha256"],
-                    repair_turns) == result["status"],
+                    repair_turns, family=family) == result["status"],
             "child protocol receipt contradiction")
     return result.get("initial_messages_sha256")
 
@@ -456,6 +459,8 @@ def main():
         require(packet.get("schema") == family_contract.schema(args.family, "coordinator-approval", 4) and
                 packet.get("profile") == family_contract.profile(args.family, 4) and packet.get("approved") is True, "N4 approval")
         family_contract.validate_binding(packet, args.family, 4)
+        if args.family == "deepseek41":
+            summary.update(model=packet["model"], family_controls=packet["family_controls"])
         require(packet.get("server_pid") == args.server_pid and packet.get("base_url") == args.base_url
                 and packet.get("model") == args.model, "single server binding")
         module_dir = Path(__file__).resolve().parent

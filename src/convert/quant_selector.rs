@@ -100,6 +100,12 @@ impl Deepseek41Profile {
         matches!(self, Self::Iq3 | Self::Iq2)
     }
 
+    /// E7b qualifies only the primary lossless storage contract. Additional
+    /// profiles keep their independent acknowledgement and admission gates.
+    pub(crate) const fn is_qualified(self) -> bool {
+        matches!(self, Self::Lossless)
+    }
+
     pub(super) fn file_type(self) -> GgufFtype {
         match self {
             Self::Lossless | Self::Reduced => GgufFtype::MostlyMXFP4_MOE,

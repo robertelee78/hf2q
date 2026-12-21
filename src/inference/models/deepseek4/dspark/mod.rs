@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits};
+use mlx_native::ops::deepseek41_served_linear::DeepSeek41DraftWeights;
 use mlx_native::ops::quantized_matmul_ggml::GgmlType;
 use mlx_native::{MlxBuffer, MlxDevice, MlxError};
 use thiserror::Error;
@@ -23,7 +24,8 @@ use thiserror::Error;
 pub use metadata::{DsparkConfig, DsparkStorage, TokenMapIdentity};
 pub use target::{inspect_target, DsparkTargetWeights};
 
-use catalog::{tensor_specs, validate_catalog, validate_ranges};
+pub(crate) use catalog::validate_ranges;
+use catalog::{tensor_specs, validate_catalog};
 use metadata::{validate_drafter, Contract};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +116,16 @@ pub struct DsparkTensorRef<'a> {
     pub shape: &'a [usize],
 }
 
+// One tap FC plus three stages of Q-A/B, O-A/B and shared gate/up/down.
+// Each group stores 32 codes and one scale byte.
+// Reserve the complete companion even when an individual bank stays dense.
+pub(crate) const PACKED_DRAFT_BYTES: u64 = (5120 * 15360
+    + 3 * (1280 * 5120 + 32768 * 1280 + 8192 * 4096 + 5120 * 8192 + 3 * 2304 * 5120))
+    / 32
+    * 33;
+
 struct Tensor {
+    packed: Option<DeepSeek41DraftWeights>,
     buffer: MlxBuffer,
     ggml_type: GgmlType,
 }
@@ -199,6 +210,7 @@ impl DsparkWeights {
             tensors.insert(
                 spec.name,
                 Tensor {
+                    packed: None,
                     buffer,
                     ggml_type: spec.ggml_type,
                 },
@@ -215,6 +227,49 @@ impl DsparkWeights {
             mapped_segments: mapped.segment_count(),
             _device: device,
         })
+    }
+
+    pub(super) fn pack_projections(
+        &mut self,
+        registry: &mut mlx_native::KernelRegistry,
+    ) -> anyhow::Result<()> {
+        let mut pack = |name: &str| -> anyhow::Result<u64> {
+            let tensor = self
+                .tensors
+                .get_mut(name)
+                .ok_or_else(|| DsparkLoadError::Lookup {
+                    name: name.to_owned(),
+                })?;
+            tensor.packed =
+                DeepSeek41DraftWeights::try_pack(registry, &self._device, &tensor.buffer)?;
+            Ok(tensor
+                .packed
+                .as_ref()
+                .map_or(0, |bank| bank.byte_len() as u64))
+        };
+        let mut bytes = pack("fc.weight")?;
+        for layer in 0..self.config.stages {
+            for op in [
+                "attn_q_a",
+                "attn_q_b",
+                "attn_output_a",
+                "attn_output_b",
+                "ffn_gate_shexp",
+                "ffn_up_shexp",
+                "ffn_down_shexp",
+            ] {
+                bytes += pack(&format!("blk.{layer}.{op}.weight"))?;
+            }
+        }
+        anyhow::ensure!(
+            bytes <= PACKED_DRAFT_BYTES,
+            "DSpark projection budget exceeded"
+        );
+        Ok(())
+    }
+
+    pub(super) fn packed_projection(&self, name: &str) -> Option<&DeepSeek41DraftWeights> {
+        self.tensors.get(name)?.packed.as_ref()
     }
 
     pub fn config(&self) -> &DsparkConfig {
@@ -261,7 +316,7 @@ pub fn inspect_drafter(gguf: &GgufFile) -> Result<(DsparkConfig, DsparkStorage),
     Ok((contract.config, storage))
 }
 
-fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
+pub(crate) fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
     // Preserve native's canonical split-name classification while explicitly
     // refusing every drafter split member before pathless bounded parsing.
     // Metadata declarations are independently refused by validate_drafter.
@@ -306,6 +361,7 @@ pub(crate) fn load_converted_b3(
     device: MlxDevice,
     token_map: TokenMapIdentity,
     merge_count: usize,
+    padding_token_id: usize,
 ) -> Result<DsparkWeights, DsparkLoadError> {
     let mut config = DsparkConfig::reference();
     config.context_length = 16;
@@ -324,6 +380,7 @@ pub(crate) fn load_converted_b3(
         target: metadata::TargetGeometry { layers: 8, experts: 16, experts_per_token: 6 },
         token_map,
         merge_count,
+        padding_token_id,
     };
     let target = Arc::new(DsparkTargetWeights::load_synthetic_path(target_path, device.clone(), &contract)?);
     let drafter = open_header(drafter_path, ArtifactRole::Drafter)?;

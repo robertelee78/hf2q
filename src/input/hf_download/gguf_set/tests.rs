@@ -12,7 +12,7 @@ fn recorded_catalog() -> HubGgufCatalog {
     let reference = HfModelReference::parse(B2_REPOSITORY, None).unwrap();
     let resolved = super::super::resolution::resolve_repository_info(
         reference,
-        B2_REVISION,
+        default_revision_for(B2_REPOSITORY),
         repository["revision"].as_str().unwrap(),
         files.keys(),
     )
@@ -50,6 +50,93 @@ fn recorded_catalog() -> HubGgufCatalog {
 }
 
 #[test]
+fn hosted_b2_refuses_relabelled_inventory_before_any_range_request() {
+    let catalog = recorded_catalog();
+    let spec =
+        crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:UD-Q4_K_XL")).unwrap();
+    let mut set = select_set(&catalog, &spec).unwrap().unwrap();
+    set.selector = "UD-Q8_K_XL".into();
+    assert!(admission::preflight(&set).is_err());
+}
+
+fn live_set() -> HubGgufSet {
+    let selector = std::env::var("HF2Q_V41_HOSTED_SELECTOR").unwrap_or_else(|_| "UD-Q4_K_XL".into());
+    let spec =
+        crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:{selector}")).unwrap();
+    select_set(&recorded_catalog(), &spec).unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "opt-in: B2 header ranges and sufficient Metal capacity; no bulk transfer"]
+fn hosted_b2_live_header_admission() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let set = live_set();
+    let prefixes = admission::preflight(&set).unwrap();
+    assert_eq!(prefixes.len(), set.members.len());
+}
+
+#[test]
+#[ignore = "opt-in: B2 header ranges on a host too small for the full L4 envelope"]
+fn hosted_b2_live_capacity_refusal() {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let set = live_set();
+    let Err(error) = admission::preflight(&set) else {
+        panic!("unexpected full-context admission for {}", set.selector);
+    };
+    let report = format!("{error:#}");
+    eprintln!("{}: {report}", set.selector);
+    assert!(report.starts_with("DeepSeek resource admission refused"));
+    assert!(report.contains("Insufficient (context=1048576 slots=4"));
+    assert!(report.contains("Accounting complete with both actual capacities sampled: true"));
+    assert!(report.contains("Refusal: physical memory minus OS reserve is insufficient"));
+}
+
+#[test]
+fn locked_profiles_keep_shared_payloads_distinct_and_exclude_iq1_m_before_transfer() {
+    let catalog = recorded_catalog();
+    let sets = catalog_sets(&catalog).unwrap();
+    let profiles = [
+        ("BF16", 9, 698_846_431_494),
+        ("Q8_0", 9, 514_520_947_494),
+        ("UD-IQ1_M", 5, 250_404_355_421),
+        ("UD-IQ1_S", 5, 232_979_612_925),
+        ("UD-IQ2_XXS", 6, 300_475_475_709),
+        ("UD-IQ3_S", 8, 423_631_035_265),
+        ("UD-IQ3_XXS", 7, 394_736_610_849),
+        ("UD-Q2_K_XL", 7, 334_793_555_357),
+        ("UD-Q3_K_XL", 8, 491_212_838_333),
+        ("UD-Q4_K_XL", 9, 506_851_760_870),
+        ("UD-Q8_K_XL", 9, 508_376_764_694),
+    ];
+    assert_eq!(sets.len(), profiles.len());
+    for (set, (selector, count, bytes)) in sets.iter().zip(profiles) {
+        assert_eq!(set.selector, selector);
+        assert_eq!(set.members.len(), count, "{selector}");
+        assert_eq!(set.bytes().unwrap(), bytes, "{selector}");
+    }
+    let select = |label: &str| {
+        let spec =
+            crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:{label}")).unwrap();
+        select_set(&catalog, &spec).unwrap().unwrap()
+    };
+    // All but the Engram shard are byte-identical across these three sets.
+    let q8 = select("q8_0");
+    assert_eq!(q8.selector, "Q8_0");
+    for alias in ["bf16", "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL"] {
+        let other = select(alias);
+        assert_ne!(other.identity_sha256, q8.identity_sha256);
+        for (index, (a, b)) in q8.members.iter().zip(&other.members).enumerate() {
+            assert_eq!(a.sha256 == b.sha256, index != 7, "{alias} shard {index}");
+        }
+    }
+    assert_eq!(select("UD-Q4_K_XL").members[7].sha256, q8.members[7].sha256);
+    let Err(error) = admission::preflight(&select("ud-iq1_m")) else {
+        panic!("excluded comparison admitted");
+    };
+    assert!(error.to_string().contains("UD-IQ1_M is excluded"));
+}
+
+#[test]
 fn recorded_hub_response_resolves_exact_b2_nine_member_selector() {
     let catalog = recorded_catalog();
     let spec =
@@ -60,65 +147,53 @@ fn recorded_hub_response_resolves_exact_b2_nine_member_selector() {
         assert_eq!(
             member.filename,
             format!(
-                "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-{:05}-of-00009.gguf",
+                "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-{:05}-of-00009.gguf",
                 index + 1
             )
         );
     }
-    assert_eq!(set.members[0].bytes, 5_780_589);
-    assert_eq!(
-        set.members[0].sha256,
-        "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f"
-    );
-    assert_eq!(set.members[7].bytes, 202_758_032_592);
-    assert_eq!(
-        set.members[8].sha256,
-        "c21ad6105a780bc2f44eb7dd41f9b1a1efb4e8ec87618f60b733bc2652bd2ffe"
-    );
-    assert_eq!(
-        set.members
-            .iter()
-            .map(|member| (member.bytes, member.sha256.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            (
-                5_780_589,
-                "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f"
-            ),
-            (
-                48_129_640_000,
-                "17df217d8fc26a39f21ea40805dc6ab788c7ce8623a59a95c431051df7eafc94"
-            ),
-            (
-                48_129_640_000,
-                "0c8065f620a049cb437024c54ff12c314c94603a1cc683f5191be4689d6d6d3b"
-            ),
-            (
-                48_129_640_000,
-                "3bd8b2ebf8f51d8708a73ae0895f8d4acc7e4c983ba4e89d038492b203cc89ac"
-            ),
-            (
-                48_129_640_000,
-                "929054a6bbf3701765779b58c37988b6c6284a3b8413901858b59c0e95f37cc3"
-            ),
-            (
-                48_129_640_000,
-                "49d3de04bd6a09de786c9ef7db900eae02ee9fd391573f91a923013d7d5b24d3"
-            ),
-            (
-                48_129_640_000,
-                "f18feae5878dd680f1ea87ecd1d84f4fb098480298b25a3162dcbdab8dc2ca5b"
-            ),
-            (
-                202_758_032_592,
-                "12df293355efbd104b088a77e13ee22410fb1ec3f7ab3863947f09896e64bec7"
-            ),
-            (
-                9_165_923_392,
-                "c21ad6105a780bc2f44eb7dd41f9b1a1efb4e8ec87618f60b733bc2652bd2ffe"
-            ),
-        ]
-    );
+    let expected = [
+        (
+            5_782_086,
+            "e2fde950acb6b31e84794cb4430c167704cd87d0205842b1820b52ac3e6026db",
+        ),
+        (
+            48_129_640_000,
+            "f95d71216fe4f7be7cd1136da2ed6b191f630a85c8a304996a57fee0a7798a3b",
+        ),
+        (
+            48_129_640_000,
+            "cfde8f1257371746882aa6c5607e7c43fa5533092ea997717c78942c9718c4f4",
+        ),
+        (
+            48_129_640_000,
+            "b38e21a8410c3469bd4d6aa3945b053e9ff7b90def7585623974041b20609dfd",
+        ),
+        (
+            48_129_640_000,
+            "f11db50070237bd026832b1fd09198599c48db827477623c2ddf7ce8b595eae3",
+        ),
+        (
+            48_129_640_000,
+            "4bf43867d04eafd64811334ff93700c14735c817b872211c4e28d9507fb72163",
+        ),
+        (
+            48_129_640_000,
+            "7ddf3f304582eded15d3e0a29fca9f0178f9ce05480278defd638c7ac86f2e19",
+        ),
+        (
+            208_902_215_392,
+            "0028dae06aef88321440d5177aee668f07075ab3b271984696aada010c3e0f02",
+        ),
+        (
+            9_165_923_392,
+            "236422663bfd974e31a8819ff16aa132ab80a94ad3dba19aa9989380501222ce",
+        ),
+    ];
+    for (member, (bytes, digest)) in set.members.iter().zip(expected) {
+        assert_eq!(member.bytes, bytes);
+        assert_eq!(member.sha256, digest);
+    }
     assert_ne!(set.identity_sha256, set.members[0].sha256);
     let exact = crate::model_spec::parse_repository_spec(&format!(
         "{B2_REPOSITORY}:{}",
@@ -150,8 +225,9 @@ fn locked_inventory_missing_and_extra_entries_never_reach_payload_metadata() {
         .keys()
         .cloned()
         .collect();
-    let member = "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00009-of-00009.gguf";
-    inventory.remove(member);
+    assert!(locked_catalog_records(B2_REPOSITORY, &"a".repeat(40), &inventory).is_err());
+    let member = "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00009-of-00009.gguf";
+    assert!(inventory.remove(member));
     assert!(matches!(
         locked_catalog_records(B2_REPOSITORY, B2_REVISION, &inventory)
             .unwrap_err()
@@ -159,9 +235,11 @@ fn locked_inventory_missing_and_extra_entries_never_reach_payload_metadata() {
         Some(SetError::LockMismatch(_))
     ));
     inventory.insert(member.into());
-    inventory.insert("UD-Q4_K_XL/foreign.gguf".into());
-    assert!(locked_catalog_records(B2_REPOSITORY, B2_REVISION, &inventory).is_err());
-    assert!(locked_catalog_records(B2_REPOSITORY, &"a".repeat(40), &inventory).is_err());
+    for extra in ["UD-Q4_K_XL/foreign.gguf", "foreign.GGUF"] {
+        inventory.insert(extra.into());
+        assert!(locked_catalog_records(B2_REPOSITORY, B2_REVISION, &inventory).is_err());
+        inventory.remove(extra);
+    }
 }
 
 #[test]

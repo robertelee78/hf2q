@@ -222,6 +222,10 @@ class Checkpoint:
         index = json.loads((self.directory / "model.safetensors.index.json").read_text())
         self.weight_map = index["weight_map"]
         kernels.require(self.weight_map, "empty checkpoint index")
+        # The published 1017 checkpoint uses official module paths. The
+        # synthetic HF export renames projections, bias and scale tensors.
+        # Bind the namespace once; never fill a missing key from the other.
+        self.official = "layers.0.attn.wq_a.weight" in self.weight_map
         for name, shard in self.weight_map.items():
             path = PurePosixPath(shard)
             kernels.require(len(path.parts) == 1 and path.suffix == ".safetensors" and not path.is_absolute(),
@@ -237,15 +241,18 @@ class Checkpoint:
         with safe_open(self.directory / self.weight_map[name], framework="pt", device="cpu") as source:
             return source.get_tensor(name)
 
+    def parameter(self, name):
+        return self.tensor(name if self.official else hf_name(name))
+
     def load(self, module, prefix="", skip_engram_table=False):
         with torch.no_grad():
             for name, target in module.named_parameters():
                 full = prefix + name
                 if skip_engram_table and name in ("engram.embed.weight", "engram.embed.scale"):
                     continue
-                source = self.tensor(hf_name(full))
+                source = self.parameter(full)
                 if full.endswith("wo_a.weight"):
-                    scale = self.tensor(hf_name(full.removesuffix("weight") + "scale")).float()
+                    scale = self.parameter(full.removesuffix("weight") + "scale").float()
                     kernels.require(source.dtype == torch.float8_e4m3fn and scale.shape == (source.size(0) // 32, source.size(1) // 32),
                                     "invalid FP8 wo_a encoding")
                     source = (source.float().unflatten(0, (-1, 32)).unflatten(-1, (-1, 32)) * scale[:, None, :, None]).flatten(2, 3).flatten(0, 1).to(torch.bfloat16)

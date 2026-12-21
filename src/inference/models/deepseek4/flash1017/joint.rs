@@ -1,0 +1,928 @@
+//! Flash cohorts share one Engram selection. Short verification can split
+//! the post-prefix commands by lane group, but must drain every command and
+//! check all validation flags before publishing any append.
+mod interleave;
+pub(crate) use interleave::Flight;
+mod packed;
+mod sweep;
+mod tails;
+mod verify;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static POISON_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SWAP_SEEDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static REJECT_PROJECTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DISABLE_PACKED_PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PACKED_LEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FAIL_AFTER_TAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPLIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DISABLE_TAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static EARLY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static HOLD_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static VERIFY_SUBMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static USED_FORECAST_SEED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static JOIN_NS: std::cell::Cell<Option<(bool, u128)>> = const { std::cell::Cell::new(None) };
+}
+use super::super::cache::flash1017::PendingAppend;
+use super::*;
+
+const MAX_SLOTS: usize = 4;
+
+fn join_rows(read: EngramPrefetch<'_>, _late: bool) -> Result<&[half::bf16]> {
+    #[cfg(test)]
+    let start = std::time::Instant::now();
+    let rows = read.wait()?;
+    #[cfg(test)]
+    JOIN_NS.set(Some((_late, start.elapsed().as_nanos())));
+    Ok(rows)
+}
+
+fn requests<'a>(
+    lanes: &'a [(usize, &'a [u32], &'a [ImageSpan], Option<usize>)],
+) -> impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)> {
+    lanes.iter().map(|&(slot, ids, images, remaining)| {
+        (
+            slot,
+            ids,
+            images,
+            remaining.map_or(Intent::All, |remaining| Intent::Prompt { remaining }),
+        )
+    })
+}
+
+pub(super) struct Slot {
+    arena: ForwardArena,
+    cache: Cache,
+}
+
+enum Next {
+    Encode([Option<(usize, usize)>; MAX_SLOTS]),
+    Verify { slot: usize, position: usize },
+}
+
+// Only settled GPU layer temporaries. Never holds a host upload, cache row
+// or output. Index by physical slot, not the caller's lane order.
+pub(super) struct EncodeScratch {
+    next: Next,
+    // Only a receipt. The sorted selection and rows stay in the reader.
+    pub(super) primed: bool,
+    // A settled read for the next solo verifier only. Never a draft guess.
+    pub(super) seed: Option<u32>,
+    // Solo full-width residual, completely overwritten by the next gather.
+    pub(super) residual: Option<MlxBuffer>,
+    pub(super) pool: MlxBufferPool,
+}
+
+struct Lane<'a> {
+    slot: usize,
+    order: usize,
+    tokens: &'a [u32],
+    image: Option<&'a ImageRows>,
+    start: usize,
+    selected: std::ops::Range<usize>,
+    step: Step,
+    replaying: bool,
+    cropped: Option<MlxBuffer>,
+    pass: Forward<'a>,
+    append: PendingAppend<'a>,
+}
+
+impl<'a> Encode<'a, '_> {
+    fn first_layer_independent(&self) -> bool {
+        matches!(self.shape, DeepSeek41Shape::Main)
+            && self.device.name() == "Apple M5 Ultra"
+            && matches!(
+                self.cfg.layer_plans.first(),
+                Some(LayerPlan::Flash1017 {
+                    engram_slot: None,
+                    ..
+                })
+            )
+    }
+
+    fn select_lane(&mut self, lane: &Lane<'_>, phases: &'a [Option<Rotary>; MAX_SLOTS]) {
+        self.floor = None;
+        self.start = lane.start;
+        self.rows = lane.tokens.len();
+        self.rotary = phases[lane.order].as_ref().expect("prepared lane");
+    }
+}
+
+impl Flash1017 {
+    pub(crate) fn slot_count(&self) -> usize {
+        self.extra_slots.len() + 1
+    }
+
+    pub(in super::super) fn encode_group(
+        &self,
+        available: usize,
+        remaining: usize,
+    ) -> Option<usize> {
+        // Only the wide single-lane profile can fold the final Encode
+        // steps into Replay. The cut and the last 128 rows do not move.
+        let offer = if available == self.max_rows {
+            self.solo_rows
+        } else {
+            available
+        };
+        let rows = if offer == 8192 && ced::wide_replay(remaining) {
+            remaining
+        } else {
+            ced::encode_group(offer, remaining)?
+        };
+        self.grouped_encode_enabled().then_some(rows)
+    }
+
+    // Called only after all four arenas have their measured physical capacity.
+    // Keep the normal lane budget for Last, verification and neighbours.
+    pub(in super::super) fn bind_wide_solo(&mut self) -> Result<usize> {
+        ensure!(self.max_rows == 8192, "unprovisioned wide solo arena");
+        self.max_rows = 2048;
+        ensure!(self.grouped_encode_enabled(), "ineligible wide solo profile");
+        Ok(self.max_rows)
+    }
+
+    fn grouped_encode_enabled(&self) -> bool {
+        self.max_rows == 2048
+            && self.slot_count() == MAX_SLOTS
+            && self.served.is_some()
+            && self.flash
+            && self.glp.is_none()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && self.ctx.device().name() == "Apple M5 Ultra"
+    }
+
+    pub(in super::super) fn release_encode_scratch(&mut self) {
+        self.encode_scratch = None;
+    }
+
+    pub(crate) fn provision_slots(&mut self, count: usize) -> Result<()> {
+        ensure!(
+            (1..=MAX_SLOTS).contains(&count)
+                && self.extra_slots.is_empty()
+                && self.cache.position() == 0,
+            "Flash-1017 requires a fresh verifier and one to four slots"
+        );
+        let device = self.ctx.device();
+        let context = self.cache.plan().context();
+        self.extra_slots = (1..count)
+            .map(|_| {
+                Ok(Slot {
+                    arena: ForwardArena::allocate(device, &self.cfg, self.max_rows, context)?,
+                    cache: Cache::allocate(device, self.cfg.clone(), context, self.identity)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    pub(crate) fn cache_at(&mut self, slot: usize) -> Result<&mut Cache> {
+        if slot == 0 {
+            return Ok(&mut self.cache);
+        }
+        self.extra_slots
+            .get_mut(slot - 1)
+            .map(|lane| &mut lane.cache)
+            .context("Flash-1017 slot is not provisioned")
+    }
+
+    pub(crate) fn forward_batch(&mut self, requests: &[(usize, &[u32])]) -> Result<Vec<MlxBuffer>> {
+        self.forward_lanes(
+            requests
+                .iter()
+                .map(|&(slot, ids)| (slot, ids, &[][..], Intent::All)),
+            None,
+            None,
+            &[],
+        )?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .context("missing Flash-1017 joint logits")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forward_batch_vision(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan])],
+    ) -> Result<Vec<MlxBuffer>> {
+        self.forward_lanes(
+            lanes
+                .iter()
+                .map(|&(slot, ids, images)| (slot, ids, images, Intent::All)),
+            None,
+            None,
+            &[],
+        )?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .context("missing Flash-1017 vision logits")
+    }
+
+    pub(crate) fn serve_batch(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.serve_cohort(lanes, None)
+    }
+
+    pub(crate) fn serve_cohort(
+        &mut self,
+        lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.forward_lanes(requests(lanes), draft, None, &[])
+    }
+
+    /// A nonterminal solo Encode group cannot draw tokens or capture draft taps.
+    /// The suffix is bounded by the current recovery anchor, not the request.
+    pub(in super::super) fn encode_solo(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        suffix: &[u32],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        let remaining = suffix.len();
+        let ahead = if remaining > tokens.len()
+            && self.encode_group(self.max_rows, remaining) == Some(tokens.len())
+        {
+            &suffix[..tokens.len()]
+        } else {
+            &[]
+        };
+        self.forward_lanes(
+            std::iter::once((slot, tokens, &[][..], Intent::Prompt { remaining })),
+            draft,
+            None,
+            ahead,
+        )
+    }
+
+    fn forward_lanes<'a>(
+        &mut self,
+        requests: impl ExactSizeIterator<Item = (usize, &'a [u32], &'a [ImageSpan], Intent)>,
+        draft: Option<&Draft>,
+        mut round: Option<verify::Round<'_>>,
+        ahead: &[u32],
+    ) -> Result<Vec<Option<MlxBuffer>>> {
+        let previous = self.encode_scratch.take();
+        let lane_budget = self.max_rows / self.slot_count();
+        let count = requests.len();
+        let mut order = [None; MAX_SLOTS];
+        let mut total = 0;
+        ensure!(count > 0, "empty Flash-1017 cohort");
+        ensure!(
+            self.identity.has_draft() == draft.is_some(),
+            "DSpark requires target capture"
+        );
+        if let Some(draft) = draft {
+            draft.check_target(self)?;
+        }
+        let mut seeds = draft.map(|_| [const { None }; MAX_SLOTS]);
+        let project = round.is_some()
+            && self.served.is_some()
+            && self.glp.is_none()
+            && super::super::submission::retained_reference_pipeline_enabled();
+        #[cfg(test)]
+        let project = project && !trace::capturing();
+        for (index, (slot, tokens, images, intent)) in requests.enumerate() {
+            ensure!(
+                slot <= self.extra_slots.len()
+                    && order[slot]
+                        .replace((index, tokens, images, intent))
+                        .is_none(),
+                "unavailable or duplicate Flash-1017 slot {slot}"
+            );
+            let wide = count == 1
+                && images.is_empty()
+                && self.solo_rows == 8192
+                && match intent {
+                    Intent::Prompt { remaining: 0 } => ced::wide_replay(tokens.len()),
+                    Intent::Prompt { remaining } => {
+                        remaining >= ced::MIN_SPAN && matches!(tokens.len(), 4096 | 8192)
+                    }
+                    Intent::All => false,
+                }
+                && self.grouped_encode_enabled();
+            ensure!(
+                !tokens.is_empty() && (wide || tokens.len() <= self.max_rows - total),
+                "invalid aggregate Flash-1017 rows"
+            );
+            total += tokens.len();
+        }
+        // verify_cohort checks text-only decoder widths 1..=6. The accepted
+        // prefix, not the number of guesses, determines the next cursor.
+        let mut verifier = None;
+        if project
+            && count == 1
+            && self.grouped_encode_enabled()
+            && self.cache.plan().context() <= 1_048_576
+        {
+            if let Some(slot) = order
+                .iter()
+                .position(|r| matches!(r, Some((_, _, _, Intent::All))))
+            {
+                verifier = Some((slot, self.cache_at(slot)?.position()));
+            }
+        }
+        let mut scratch = MlxBufferPool::new();
+        let mut residual = None;
+        let mut primed = false;
+        let mut seed = None;
+        if let Some(saved) = previous {
+            let same = match saved.next {
+                Next::Verify { slot, position } => verifier == Some((slot, position)),
+                Next::Encode(next) => {
+                    // Same widths, with a full replay span still available.
+                    let mut same = true;
+                    for (slot, request) in order.iter().enumerate() {
+                        let here = match request {
+                            None => None,
+                            Some((_, ids, images, Intent::Prompt { remaining }))
+                                if images.is_empty() && *remaining >= ced::MIN_SPAN =>
+                            {
+                                Some((self.cache_at(slot)?.position(), ids.len()))
+                            }
+                            _ => {
+                                same = false;
+                                break;
+                            }
+                        };
+                        if next[slot] != here {
+                            same = false;
+                            break;
+                        }
+                    }
+                    same
+                }
+            };
+            if same {
+                primed = saved.primed;
+                seed = saved.seed;
+                residual = saved.residual;
+                scratch = saved.pool;
+                // Exact buckets only. Retire untouched roots before growing
+                // a score plane so old and new high-water marks don't add.
+                scratch.carry_over()?;
+                #[cfg(test)]
+                CARRIED.set(CARRIED.get() + 1);
+            }
+        }
+        let grouped = total >= ced::MIN_SPAN && self.grouped_encode_enabled();
+        let retain = grouped;
+        #[cfg(test)]
+        let retain = retain && !trace::capturing();
+        let cfg = &self.cfg;
+        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+            unreachable!()
+        };
+        let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
+        let head = extra.engram_head_dim as usize;
+        let (executor, registry) = self.ctx.split();
+        let device = executor.device();
+        let independent_tails = project
+            && self.flash
+            && self.max_rows == 2048
+            && self.cache.plan().context() <= 1_048_576
+            && device.name() == "Apple M5 Ultra"
+            && matches!(self.shape, DeepSeek41Shape::Main);
+        #[cfg(test)]
+        let independent_tails = independent_tails && !EARLY_JOIN.get() && !DISABLE_TAILS.get();
+        let group = project
+            && count > 1
+            && total == count
+            && device.name() == "Apple M5 Ultra"
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && order
+                .iter()
+                .flatten()
+                .all(|(_, _, images, _)| images.is_empty());
+        // With one row each, a served prompt must be Last (or fail the
+        // stale-window check). It shares the target pass, not the draw.
+        #[cfg(test)]
+        let group = group
+            && (!DISABLE_PACKED_PROMPT.get()
+                || order
+                    .iter()
+                    .flatten()
+                    .all(|(_, _, _, intent)| matches!(intent, Intent::All)));
+        let mut bank = group
+            .then(|| draft::PackedTaps::new(device, cfg, count))
+            .transpose()?;
+        // Only regroup whole, independently verified text spans. The Engram
+        // reader needs each group's hashes contiguous in submission order.
+        let mut front = 0;
+        let mut offset = 0;
+        if independent_tails
+            && count >= 3
+            && total > packed::SHORT_ROWS
+            && order.iter().flatten().all(|r| matches!(r.3, Intent::All))
+        {
+            let mut widths = [0; MAX_SLOTS];
+            for (i, request) in order.iter().flatten().enumerate() {
+                widths[i] = request.1.len();
+            }
+            front = tails::first_lane(&widths[..count]);
+            if front != 0 {
+                offset = extra.engram.output_len(widths[front])?;
+            }
+        }
+        let mut phases = [const { None }; MAX_SLOTS];
+        let mut tails = [const { None }; MAX_SLOTS];
+        let mut chunks = [const { None }; MAX_SLOTS];
+        let mut lanes = Vec::with_capacity(count);
+        let slots = std::iter::once((&mut self.arena, &mut self.cache)).chain(
+            self.extra_slots
+                .iter_mut()
+                .map(|s| (&mut s.arena, &mut s.cache)),
+        );
+        let mut pools = round.as_mut().map(|r| r.pools.iter_mut());
+        for (slot, (((arena, cache), request), chunk)) in
+            slots.zip(order).zip(&mut chunks).enumerate()
+        {
+            let pool = pools.as_mut().and_then(Iterator::next);
+            let Some((index, tokens, images, intent)) = request else {
+                continue;
+            };
+            let rows = tokens.len();
+            let start = cache.position();
+            let step = Step::plan(cache, self.served.is_some(), rows, intent, lane_budget)?;
+            let capture = matches!(intent, Intent::Prompt { remaining: 0 }) && images.is_empty();
+            cache.prepare_cut(
+                device,
+                rows,
+                self.served.as_ref().filter(|_| capture).map(|s| s.split),
+            )?;
+            tracing::debug!(
+                slot,
+                start,
+                rows,
+                ?step,
+                served = self.served.is_some(),
+                "Flash-1017 joint route"
+            );
+            let tentative = pool.is_some() && matches!(intent, Intent::All);
+            let mut pass = arena.begin_forward(start, rows)?;
+            if tentative && rows > 1 {
+                pass.verified = pool;
+            }
+            *chunk = ImageRows::prepare(device, &self.weights, self.shape, cache, tokens, images)?;
+            let image = chunk.as_ref();
+            // Write the leading span directly into the reserved prefix. The
+            // physical slot still owns its append, rotary and draft state.
+            let begin = if lanes.len() == front { 0 } else { offset };
+            let end = begin + extra.engram.output_len(rows)?;
+            let mut draft_end = cache.progress().draft;
+            if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
+                if step != Step::Encode {
+                    seeds[slot] = Some(draft::Seed::prepare(
+                        device,
+                        draft,
+                        cache,
+                        slot,
+                        step,
+                        rows,
+                        self.served.is_some(),
+                        tentative,
+                        bank.as_ref().map(|b| (b, lanes.len())),
+                    )?);
+                    if !tentative {
+                        draft_end = start + rows;
+                    }
+                }
+            }
+            let append = cache.prepare_append(
+                tokens,
+                image.map(|input| input.text.as_slice()),
+                Progress {
+                    decoder: step.decoder(cache, start + rows),
+                    draft: draft_end,
+                },
+                &mut self.hashes[begin..end],
+            )?;
+            let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
+            tails[index] = step.tail(&rotary, rows)?;
+            phases[index] = Some(rotary);
+            lanes.push(Lane {
+                slot,
+                order: index,
+                step,
+                replaying: false,
+                cropped: None,
+                tokens,
+                image,
+                start,
+                selected: begin * head..end * head,
+                pass,
+                append,
+            });
+            offset = offset.max(end);
+        }
+        if front != 0 {
+            lanes[..=front].rotate_right(1);
+        }
+        #[cfg(test)]
+        if let Some(first) = SWAP_SEEDS.get() {
+            seeds.as_mut().expect("DSpark test").swap(first, first + 1);
+        }
+        let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
+        let hashes = &self.hashes[..offset];
+        let (ready, prefetch) = if primed {
+            // Recompute and compare every row in selection order, including
+            // duplicates. Slot and position alone cannot authenticate a read.
+            let rows = self
+                .reader
+                .prepared_rows(hashes)
+                .context("joint Engram lookahead mismatch")?;
+            (rows, None)
+        } else if verifier.is_some() && seed == Some(lanes[0].tokens[0]) {
+            // The slot and cursor matched above. Also authenticate the complete
+            // recomputed selection in order, including any repeated IDs.
+            #[cfg(test)]
+            USED_FORECAST_SEED.set(true);
+            let first = extra.engram.output_len(1)?;
+            (
+                &[][..],
+                Some(self.reader.prefetch_after_seed(hashes, first)?),
+            )
+        } else {
+            (&[][..], Some(self.reader.prefetch_flash1017(hashes, total)?))
+        };
+        let mut session = executor
+            .begin()
+            .map(crate::inference::native_observation::session)?;
+        let mut states: [Option<MlxBuffer>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
+        let mut first = None;
+        let mut prefix = None;
+        let mut split_tails = None;
+        // Outlive all command drains, including on a late read error.
+        let mut bindings: [gather::TailRows; MAX_SLOTS] = Default::default();
+        let solo_text = grouped && count == 1 && lanes[0].image.is_none();
+        // A full lane can use the compact stream and layer-zero lead
+        // without widening the replay window or splitting the router.
+        let full_replay = solo_text
+            && self.solo_rows == 8192
+            && total == 512
+            && lanes[0].step == Step::Replay;
+        let whole = solo_text
+            && match lanes[0].step {
+                Step::Encode => matches!(total, 2048 | 4096 | 8192),
+                Step::Replay => ced::wide_replay(total),
+                _ => false,
+            };
+        // Keep CPU uploads local to this submission, even across early drains.
+        let mut compact_ids = [const { None }; MAX_SLOTS];
+        let encoded = (|| -> Result<()> {
+            let mut graph = Encode {
+                session: &mut session,
+                split_router: whole,
+                registry,
+                device,
+                cfg,
+                weights: GraphWeights::Target(&self.weights),
+                served: self.served.as_ref(),
+                floor: None,
+                shape: self.shape,
+                start: lanes[0].start,
+                rows: lanes[0].tokens.len(),
+                invalid: &invalid,
+                rotary: phases[lanes[0].order].as_ref().expect("first lane"),
+            };
+            let decode = graph.served.is_some()
+                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && self.glp.is_none()
+                && lanes.iter().all(|lane| {
+                    lane.tokens.len() == 1
+                        && lane.image.is_none()
+                        && matches!(lane.step, Step::All | Step::Last)
+                });
+            #[cfg(test)]
+            let decode = decode && !trace::capturing();
+            let packed = count > 1 && decode && (draft.is_none() || bank.is_some());
+            // A split verifier builds its own embeddings in whole-lane groups.
+            // All singleton lanes still use the shared tap bank above.
+            let verify_lead = project && !decode && graph.verify_lead(&lanes);
+            let split = independent_tails
+                && count > 1
+                && verify_lead
+                && prefetch.is_some()
+                && extra.engram.layers().len() == 2;
+            let sweep = count == MAX_SLOTS
+                && lane_budget == 512
+                && graph.served.is_some()
+                && self.flash
+                && self.glp.is_none()
+                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && device.name() == "Apple M5 Ultra"
+                && lanes.iter().all(|lane| {
+                    lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
+                });
+            #[cfg(test)]
+            let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
+            // Only the wide four-slot profile includes the compact sweep
+            // in its measured reservation. Each lane owns its ID upload.
+            let compact = (whole || full_replay || (sweep && self.solo_rows == 8192))
+                && retain
+                && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
+                    == mlx_native::GgmlType::BF16;
+            #[cfg(test)]
+            let compact = compact && !DISABLE_DIRECT_GATHER.get();
+            for lane in &lanes {
+                graph.select_lane(lane, &phases);
+                graph.prepare_phases(graph.rotary, lane.start)?;
+                if compact {
+                    states[lane.order] = Some(graph.embed_compact(
+                        lane.tokens,
+                        &mut compact_ids[lane.order],
+                        residual.take(),
+                    )?);
+                } else if !packed && !split {
+                    states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
+                }
+            }
+            if packed {
+                graph.packed_decode(
+                    &mut lanes,
+                    &phases,
+                    prefetch.expect("packed decode starts a fresh gather"),
+                    width,
+                    &mut states,
+                    &mut prefix,
+                    bank.as_ref(),
+                )?;
+                if let (Some(draft), Some(seeds), Some(bank)) = (draft, &mut seeds, &mut bank) {
+                    for (i, lane) in lanes.iter().enumerate() {
+                        graph.select_lane(lane, &phases);
+                        let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
+                        bank.project(i, draft, lane.slot, seed, &mut graph)?;
+                    }
+                    #[cfg(test)]
+                    PACKED_VERIFY.set(PACKED_VERIFY.get() + 1);
+                }
+                return Ok(());
+            }
+            // One text encoder can submit layer zero while the two Engram
+            // tables are read. Join before encoding the first consumer.
+            let encode_lead = retain
+                && solo_text
+                && (lanes[0].step == Step::Encode || whole || full_replay)
+                && graph.first_layer_independent()
+                && super::super::submission::retained_reference_pipeline_enabled();
+            #[cfg(test)]
+            let encode_lead = encode_lead && !EARLY_JOIN.get();
+            if split {
+                return split_tails.insert(tails::Tails::new(count)).encode(
+                    &mut graph,
+                    &mut lanes,
+                    &phases,
+                    draft.context("missing verification draft")?,
+                    seeds.as_mut().context("missing DSpark seeds")?,
+                    &mut states,
+                    &mut bindings,
+                    width,
+                    prefetch.context("missing verification gather")?,
+                    &mut prefix,
+                    &mut scratch,
+                );
+            }
+            let (mut selected, mut pending) = match prefetch {
+                None => (ready, None),
+                Some(read) if encode_lead || verify_lead => (&[][..], Some(read)),
+                Some(read) => (read.wait()?, None),
+            };
+            // Encode both Engram layers during the read. Their uploads must
+            // be filled before submitting any command that consumes them.
+            let late = pending.is_some()
+                && (count > 1 || verifier.is_some())
+                && extra.engram.layers().len() == 2;
+            #[cfg(test)]
+            let late = late && !EARLY_JOIN.get();
+            let submit_verify = late && verifier.is_some() && extra.engram.layers() == [1, 14];
+            #[cfg(test)]
+            let submit_verify = submit_verify && !HOLD_VERIFY.get();
+            let mut mids = [const { None }; MAX_SLOTS];
+            let sweep_layers = if sweep {
+                for lane in &lanes {
+                    mids[lane.order] =
+                        Some(graph.hc_output(states[lane.order].as_ref().expect("embedding"))?);
+                }
+                graph.served.expect("served profile").split
+            } else {
+                0
+            };
+            for layer in 0..cfg.layer_plans.len() {
+                if layer < sweep_layers {
+                    graph.sweep_layer(
+                        layer,
+                        &mut lanes,
+                        &phases,
+                        &selected,
+                        width,
+                        &states,
+                        &mut mids,
+                        self.flash,
+                        &mut scratch,
+                    )?;
+                    #[cfg(test)]
+                    SWEPT.set(SWEPT.get() + 1);
+                    continue;
+                }
+                for lane in &mut lanes {
+                    graph.select_lane(lane, &phases);
+                    let state = &mut states[lane.order];
+                    if matches!(lane.step, Step::Encode | Step::Replay) {
+                        let split = graph.served.expect("CED profile").split;
+                        if layer == split {
+                            let input = state.take().expect("encoder output");
+                            graph.compress_split(
+                                layer,
+                                lane.append.storage(),
+                                &mut lane.pass,
+                                &input,
+                            )?;
+                            if lane.step == Step::Encode {
+                                if compact && whole {
+                                    residual = Some(input);
+                                }
+                                continue;
+                            }
+                            lane.cropped = ced::tail_mask(lane.image.map(|x| &x.mask), graph.rows)?;
+                            *state = Some(graph.replay_tail(
+                                &mut lane.pass,
+                                &input,
+                                tails[lane.order].as_ref().expect("decoder phases"),
+                            )?);
+                            lane.replaying = true;
+                        } else if layer > split {
+                            if lane.step == Step::Encode {
+                                continue;
+                            }
+                            graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+                        }
+                    }
+                    *state = Some(
+                        graph.layer(
+                            layer,
+                            &mut scratch,
+                            lane.append.storage(),
+                            &mut lane.pass,
+                            state.take().expect("embedded lane"),
+                            if late {
+                                LayerRows::Deferred(&mut bindings[lane.order])
+                            } else if pending.is_some() {
+                                LayerRows::Ready(&[])
+                            } else {
+                                LayerRows::Ready(&selected[lane.selected.clone()])
+                            },
+                            width,
+                            self.flash,
+                            self.glp.as_ref().map(steering::Hook::from_policy),
+                            seeds
+                                .as_ref()
+                                .and_then(|s| s[lane.slot].as_ref())
+                                .map(draft::Seed::taps),
+                            lane.cropped
+                                .as_ref()
+                                .or_else(|| lane.image.map(|input| &input.mask)),
+                            false,
+                        )?,
+                    );
+                }
+                if layer == 0 && (encode_lead || pending.is_some()) {
+                    // Even with primed rows, overlap layer zero with encoding
+                    // the tail. All Engram consumers stay in that tail.
+                    if whole && total == 8192 && lanes[0].step == Step::Encode {
+                        // Prepare the changed set before Metal schedules the
+                        // first command following a long, fully drained span.
+                        graph.device.prepare_pending_residency();
+                    }
+                    prefix = graph.submit_layer_prefix()?;
+                    if !late && !primed {
+                        selected = join_rows(pending.take().expect("lead read"), false)?;
+                    }
+                } else if submit_verify && layer == 14 {
+                    // Both bindings now exist. Run layers 1..=14 while the
+                    // host encodes the rest of this one verifier on the same queue.
+                    let rows = join_rows(pending.take().expect("verifier read"), true)?;
+                    let lane = &lanes[0];
+                    bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
+                    first = prefix.take();
+                    prefix = graph.submit_layer_prefix()?;
+                    #[cfg(test)]
+                    VERIFY_SUBMITS.set(VERIFY_SUBMITS.get() + 1);
+                } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
+                    debug_assert!(pending.is_none());
+                    prefix = graph.submit_layer_prefix()?;
+                }
+            }
+            for lane in &mut lanes {
+                graph.select_lane(lane, &phases);
+                let state = &mut states[lane.order];
+                if lane.step == Step::Encode {
+                    continue;
+                }
+                if lane.replaying {
+                    graph.enter_tail(tails[lane.order].as_ref().expect("decoder phases"));
+                }
+                if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
+                    let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
+                    lane.append.storage();
+                    seed.encode(draft, lane.slot, &mut graph, project)?;
+                }
+                *state = Some(graph.logits(
+                    state.as_ref().expect("last layer"),
+                    &lane.pass,
+                    lane.step,
+                )?);
+            }
+            if let Some(read) = pending {
+                // Fresh shared roots, never layer scratch. Their first GPU
+                // read is ordered after this upload by the remaining commit.
+                let rows = join_rows(read, true)?;
+                for lane in &lanes {
+                    bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
+                }
+            }
+            Ok(())
+        })();
+        let prime = retain && !ahead.is_empty();
+        if let Some(tails) = split_tails {
+            tails.finish(session, prefix, encoded)?;
+        } else if prime && encoded.is_ok() {
+            // Both Engram uploads now own their bytes. Reuse the same hash
+            // slab and reader under the GPU tail, without publishing history.
+            let submitted = session.commit();
+            let prepared = (|| -> Result<()> {
+                let ids = &mut self.hashes[..offset];
+                lanes[0].append.preview_text(ahead, ids)?;
+                self.reader.prefetch_flash1017(ids, total)?.wait()?;
+                Ok(())
+            })();
+            let tail = drain_prefix(Some(submitted));
+            drain_prefix(prefix)?;
+            tail?;
+            prepared?;
+        } else {
+            // Drain the original layer-zero command even if the second
+            // submission or its tail failed. No append can settle before both.
+            let body = finish_layers(session, prefix);
+            drain_prefix(first)?;
+            body?;
+            encoded?;
+        }
+        ensure!(
+            invalid.as_slice::<u32>()?[0] == 0,
+            "invalid Flash-1017 cohort activation, route or attention"
+        );
+        let mut next = (retain
+            && lanes.iter().all(|lane| lane.step == Step::Encode && lane.image.is_none()))
+        .then(|| {
+            let mut next = [None; MAX_SLOTS];
+            for lane in &lanes {
+                let rows = lane.tokens.len();
+                next[lane.slot] = Some((lane.start + rows, rows));
+            }
+            Next::Encode(next)
+        });
+        for lane in lanes {
+            lane.append.commit();
+        }
+        if let Some(round) = round {
+            #[cfg(test)]
+            if let Some(slot) = REJECT_PROJECTION.get() {
+                seeds.as_mut().unwrap()[slot]
+                    .as_mut()
+                    .unwrap()
+                    .reject_projection()?;
+            }
+            round.settle(
+                self,
+                draft.expect("verification draft"),
+                seeds.as_ref().expect("verification seeds"),
+                &mut states,
+            )?;
+            if let Some((slot, start)) = verifier {
+                let position = self.cache_at(slot)?.position();
+                if position > start {
+                    next = Some(Next::Verify { slot, position });
+                }
+            }
+        }
+        if let Some(next) = next {
+            self.encode_scratch = Some(EncodeScratch {
+                next,
+                primed: prime,
+                seed: None,
+                residual,
+                pool: scratch,
+            });
+        }
+        Ok(states.into_iter().take(count).collect())
+    }
+}

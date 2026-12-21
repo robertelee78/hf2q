@@ -101,7 +101,7 @@ fn text(arch: &str, hidden: u32) -> Value {
 }
 
 #[test]
-fn deepseek41_real_header_catalogs_loadable_but_not_forward_available() {
+fn deepseek41_real_header_catalogs_loadable_but_generic_dispatch_stays_closed() {
     for (dtype, expected) in [("BF16", GgmlType::BF16), ("F16", GgmlType::F16)] {
         let f = fixture(dtype);
         let (_file, gguf) = open(&f);

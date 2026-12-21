@@ -101,6 +101,7 @@ fn export_and_check(with_receipt: bool) {
         &checkpoint,
         GlpHookPoint::FfnOutPreResidual,
         "residual_stream_post_layer",
+        None,
     )
     .unwrap();
 
@@ -197,6 +198,7 @@ fn site_pair_round_trips_on_every_family_hook_set() {
                 &checkpoint,
                 hook,
                 derived_str,
+                None,
             )
             .unwrap();
             let vector = GlpVector::load(&path).unwrap();

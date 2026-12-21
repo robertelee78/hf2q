@@ -2,6 +2,8 @@
 //! `[window_0, ..., window_n, compressed]`. Sparse attention receives the
 //! entire slab and physical row indices, never an aliased writable view.
 
+pub(crate) mod cut;
+
 use std::ops::Range;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -31,6 +33,32 @@ pub enum Section {
 }
 
 impl Section {
+    // A tentative target block writes at most one turn of the ring. Pack
+    // its undo rows in token order, even when they straddle the wrap.
+    pub(super) fn backup_ranges(
+        self,
+        position: usize,
+        bytes: usize,
+        verify_rows: Option<usize>,
+    ) -> [Range<usize>; 2] {
+        match (self, verify_rows) {
+            (Self::Window(_), Some(rows)) => {
+                debug_assert!(rows <= WINDOW);
+                let first = position % WINDOW;
+                let tail = rows.min(WINDOW - first);
+                [
+                    first * ROW_BYTES..(first + tail) * ROW_BYTES,
+                    0..(rows - tail) * ROW_BYTES,
+                ]
+            }
+            // Draft rows publish only after settlement. Keep both small
+            // parity pools, since two adjacent inputs can overwrite both.
+            (Self::DraftWindow(_), Some(_)) => [0..0, 0..0],
+            (Self::Compressed(_) | Self::Index(_), _) => unreachable!("append-only section"),
+            _ => [0..bytes, 0..0],
+        }
+    }
+
     pub fn append_only(self) -> bool {
         matches!(self, Self::Compressed(_) | Self::Index(_))
     }
@@ -346,6 +374,7 @@ pub struct LayerBuffers<'a> {
     pub index: Option<&'a MlxBuffer>,
     /// Only exposed to the producer, in KV, score order.
     pub pending: Option<[&'a MlxBuffer; 2]>,
+    pub(crate) cut: Option<&'a cut::Cut>,
 }
 
 /// Owns every allocation exactly once. As with mlx-native CPU access,
@@ -353,6 +382,7 @@ pub struct LayerBuffers<'a> {
 pub struct Storage {
     plan: Plan,
     roots: Vec<MlxBuffer>,
+    pub(super) cut: Option<cut::Cut>,
 }
 
 impl Storage {
@@ -368,7 +398,7 @@ impl Storage {
             .iter()
             .map(|root| root.allocate(device))
             .collect::<Result<_>>()?;
-        Ok(Self { plan, roots })
+        Ok(Self { plan, roots, cut: None })
     }
 
     pub fn plan(&self) -> &Plan {
@@ -384,6 +414,7 @@ impl Storage {
         let g = self.plan.group(layer)?;
         let compressed_rows = g.compressed_rows(position);
         Ok(LayerBuffers {
+            cut: self.cut.as_ref().filter(|c| layer < c.split && c.end == position),
             attention_kv: &self.roots[g.slab],
             window_offset: g.window_offset(layer),
             compressed_offset: (compressed_rows != 0).then(|| g.compressed_offset()),

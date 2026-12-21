@@ -23,7 +23,7 @@ static TOKENIZER: LazyLock<Tokenizer> = LazyLock::new(|| {
     assert_eq!(
         hex::encode(Sha256::digest(&bytes)),
         "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
-        "official 08c8657f tokenizer bytes must match ADR-066's source lock",
+        "official 1214 tokenizer bytes must match ADR-066's source lock",
     );
     Tokenizer::from_bytes(bytes).unwrap()
 });

@@ -175,6 +175,12 @@ pub(super) fn print_report(report: &StaticInspection) {
         }
     }
     println!("Vision: {}", report.vision);
+    if let Some(glp) = &report.glp {
+        println!("GLP: {glp}");
+    }
+    if let Some(graft) = &report.graft {
+        println!("KV graft: {graft}");
+    }
     if let Some(path) = report.projector.as_deref() {
         println!("Projector: {}", path.display());
     }
@@ -193,7 +199,7 @@ pub(super) fn print_report(report: &StaticInspection) {
         );
     }
     println!(
-        "Validation: static preflight (tensor payloads not decoded or uploaded; Metal not initialized)"
+        "Validation: static preflight (model tensor payloads not decoded or uploaded; Metal not initialized)"
     );
     match &report.support {
         Ok(_) if report.projector.is_some() => println!("Serve support: ready (text + vision)"),

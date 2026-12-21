@@ -64,7 +64,7 @@ impl SplitContext {
             return Err(error("default conversion requires real vision_config and projector tensors; use --text-only only for intentional omission"));
         }
         let projector_source = paired
-            .then(|| HfModelSource::open_projector(&args.hf_dir))
+            .then(|| HfModelSource::open_projector(&args.hf_dir, &args.selector))
             .transpose()?;
         let projector_plan = projector_source
             .as_ref()
@@ -76,7 +76,7 @@ impl SplitContext {
             .map(RemoteConversionSource::source_sha256);
         let planned_generation = "00000000-0000-0000-0000-000000000000";
         let drafter = if source.excluded_mtp_tensor_count() > 0 {
-            let source = HfModelSource::open_dspark(&args.hf_dir)?;
+            let source = HfModelSource::open_dspark(&args.hf_dir, &args.selector)?;
             let plan = dspark::DrafterPlan::new(&source, args)?;
             Some((source, plan))
         } else {

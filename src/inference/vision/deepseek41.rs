@@ -1,4 +1,5 @@
-//! DeepSeek-V4.1 vision catalog/loading contract, not a forward or serving gate.
+//! DeepSeek-V4.1 vision catalog, bounded RGB preprocessing and encoder.
+//! Generic projector dispatch and multimodal serving are separately qualified.
 //!
 //! Authority: official 08c8657f02291e11b6f6b63e0e16014f8e748518
 //! inference/vision.py and image_processor.py; peer 74bca3950054eed1795f525cb9cf06bfe796492d
@@ -10,6 +11,12 @@ use mlx_native::gguf::{GgufFile, MetadataValue};
 use mlx_native::GgmlType;
 
 use super::mmproj::{MmprojConfig, ProjectorType};
+
+mod encoder;
+mod pixels;
+
+pub use encoder::VisionEncoder;
+pub use pixels::{prepare, PreparedImage};
 
 pub const PROJECTOR: &str = "deepseek41v";
 pub const TEXT_ARCHITECTURE: &str = "deepseek41";

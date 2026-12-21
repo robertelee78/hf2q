@@ -17,6 +17,32 @@ fn explicit_constraint_surface(request: &ChatCompletionRequest) -> Option<&'stat
     }
 }
 
+pub(super) fn native_tool_constraint(request: &ChatCompletionRequest) -> bool {
+    request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty())
+        && request
+            .tool_choice
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            != Some("none")
+}
+
+pub(super) fn unknown_parameters(request: &ChatCompletionRequest) -> ApiError {
+    let mut keys: Vec<&str> = request.extra.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    ApiError::invalid_request(
+        format!(
+            "unknown request parameter(s) [{}] with a grammar/structured-output \
+             constraint attached: the stack cannot honor undeclared parameters, \
+             and silently dropping them could detach the constraint",
+            keys.join(", ")
+        ),
+        Some(keys.join(",").into()),
+    )
+}
+
 fn locked_request_error(surface: &str, reason: &str) -> ApiError {
     ApiError::invalid_request(
         format!("--gcd-schema-locked: {reason}; request field `{surface}` is not allowed"),

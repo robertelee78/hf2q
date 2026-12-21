@@ -1,0 +1,2906 @@
+{
+  "schema": "hf2q.adr066-e6.v1",
+  "status": "pass",
+  "family": "0731",
+  "started_utc": "2026-12-12T09:01:54.020577+00:00",
+  "finished_utc": "2026-12-12T09:13:00.514039+00:00",
+  "binary_sha256": "dbc383209b0573203b18903b3d84d6b073086949f5c898efb8206e36b3d82180",
+  "collector_sources": {
+    "test_deepseek_omp.sh": "e9e6f68fe56cc9469a2b0eed453fa1612ff92113cf66046eb5d4c1fc3d22376f",
+    "deepseek_omp_task.py": "9e16a7209520c7516955d20aa05ac754008c91708ed2dff732e4f3d2c4fa7f49",
+    "deepseek_omp_compare.py": "0c9be62cbfbe4f9df1e04fb7d246996c1ffd88cf6292f16de2cb19205a4f5385",
+    "deepseek_omp.py": "722d582c2bbf862665ca58b7733016839f94a770147564c3f1f42c06c6ee8b37",
+    "deepseek_omp_wire.py": "adb99701e4ec58a292a99a7e30c8bace034e96bcfa66b01385d25cbcdffcf4b0",
+    "deepseek_omp_cache.py": "358ca3afc090bbf5b540814322be636072cff7487a54ea0c377ffff81afa2628",
+    "adr066_reference_task_client.py": "e3e5eb9d59f69228295d59e1fe6edca90adc37f731589083e217217581334f4a",
+    "adr066_reference_task_fixture.py": "14d0771e39ce005393482fbae8dea780462cfcd3910ff7e7ae4c17a510143bff",
+    "adr066_reference_task_proxy.py": "a7935d4b3450f945949de537039abe409f55a57215f6ea7773a712919518e67a",
+    "adr066_reference_task_validate.py": "ab8974894f8e4fed831b2781df1cee9517a9664db33bae3af4522678a5ae20ca",
+    "adr066_reference_wire.py": "8dbb83e496030797074125871a422d2a6ca3d2cff1d93309a26cf2b094391d54",
+    "capture_adr066_reference_tasks.py": "7088477c5f2cbbf78ba3924f53be43efec25023b8ff7c0367a7aaa64faaac5fa",
+    "capture_adr066_reference_baseline.py": "b6be9dd199ead4e4f328a9133921ce45ac50b75e4eb8c4ff3a81346252869e4e"
+  },
+  "thresholds_sha256": "4a35a19d9a91decd3a64fd20ad6d25ad5dd2e22dc5f051dcef0634f0132c4458",
+  "scope": "E6 agentic wire; not Q3/Q4 qualification or a speed claim",
+  "omp": {
+    "version": "19.4.10",
+    "size": 298318128,
+    "sha256": "d958bb3fa8719de2a32f58a62eb5403ac5a05fd77f90eb9dc14cb6d17bfd3539",
+    "url": "https://github.com/can1357/oh-my-pi/releases/download/v19.4.10/omp-darwin-arm64",
+    "source": "ef465a626f142ab7c31f812dae4a510193e31a6c"
+  },
+  "host": {
+    "memory_size": 549755813888,
+    "device_name": "Apple M5 Ultra",
+    "macos_build": "26B131",
+    "macos_version": "27.2.1"
+  },
+  "host_receipt_sha256": "4ef24ba0335203313394769206a51bb49890ac03048ba4a0c9431da338d46500",
+  "source": "ca1a15235ed786f7e487038651406baefe8038fa",
+  "summary_sha256": "b09656fb1042f8b0873bed74f5e4596282a5c92b11b379ca6cfd9be03373a96e",
+  "server": {
+    "architecture": "deepseek4",
+    "model_id": "DeepSeek V4 Flash 0731",
+    "template_sha256": "e9279537cc5ada3c6b323fd0fe8d5fe349ec7eeb859993e195004b8896728d60",
+    "tokenizer_sha256": "82d5ad28e79c8d29c32b2cbf1548db7df50dd05073493b779a5ea905bbc88e22",
+    "engine_config": {
+      "dwq_overlay": false,
+      "explicit_config": false,
+      "explicit_tokenizer": false,
+      "glp_active": false,
+      "glp_alpha_bits": null,
+      "kv_cache_budget_bytes": 8589934592,
+      "kv_metrics_sink": true,
+      "kv_persist_budget_bytes": 0,
+      "kv_persist_enabled": false,
+      "lcp_resume_budget_bytes": 8589934592,
+      "queue_capacity": 32,
+      "requested_context_tokens": 262144,
+      "scheduler": {
+        "max_slots": 4,
+        "mode": "slot_aware"
+      },
+      "slot_spill_budget_bytes": 17179869184,
+      "warmup_synchronously": true
+    }
+  },
+  "cohorts": {
+    "1": {
+      "thinking": "off",
+      "count": 1,
+      "config_pin": "d623ec0ad35b53996d2edde2b56d711943d494685a27824a986efc164f39cc16",
+      "sampling": {
+        "temperature": 0,
+        "seed": 0,
+        "top_p": 1,
+        "top_k": 0,
+        "min_p": 0,
+        "presence_penalty": 0,
+        "frequency_penalty": 0,
+        "max_tokens": 2048,
+        "hf2q_overflow_policy": "reject",
+        "repetition_penalty": 1
+      },
+      "task_makespan_ms": 43120.183958,
+      "clients": [
+        {
+          "config_sha256": {
+            "models.yml": "9aab630ca17c4a581a99ce57b3bfbe6e396198443a5feaa3c1c45327e056e7e3",
+            "config.yml": "b0a91a72b4708fd5161b32c7ac651fcbb052181f41a8f742964d9118f02700ff"
+          },
+          "env_sha256": "06d8f7e745a4802d9eaf79225a604e3610e2715a55efb22bea75ff5d101cfbb6",
+          "fixture_sha256": {
+            "Cargo.toml": "9932965b0295bd6c78e57ee7afc1cffe5cc5374b2bb7865bf7e6f48707a206e4",
+            "Cargo.lock": "1f3185654f90f6f023a287a1cf0ec6c7f9d22b13e3dea08aaf37e3000b6c31a3",
+            ".gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+            "sentinel.txt": "f387edbadb5504283b318e556d1f46e59890fbccc01992842c5415bab442e0b6",
+            "src/lib.rs": "649071c887e6f18b473a0a8acecefd1214513d6fe7ed3dd5d8938520b49c0cb6",
+            "tests/checked_total.rs": "d86c42e3af29a7535fb136d79eb1233acbfa4247532b44602681ba7547e9f73b"
+          },
+          "sandbox_sha256": "a0cfcc4191a3125418b79381745dc82533abfb76cdb807eabb257540efbb2d43",
+          "reasoning_streams": 0,
+          "diff_sha256": "317ca6b43fa2625e5ba3d54ba35ee406deae6eada5497ac8afa8928e22f8e283"
+        }
+      ],
+      "streams": [
+        {
+          "rank": 0,
+          "turn": -1,
+          "phase": "bootstrap",
+          "request_sha256": "39e856ef4896c60582a6448e7ac75c35a597b2fc8ce338b57e059b0248b9f566",
+          "response_sha256": "468daf76e0cf73b6b18621f541a06bded996affc4a514415380a0c064a59decf",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4420,
+            "completion_tokens": 18,
+            "total_tokens": 4438,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 543.6036599430893,
+            "decode_tokens_per_sec": 37.702197671575114,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 8573.718208,
+          "client_e2e_ms": 8636.813208,
+          "prefix": {
+            "action": "reset",
+            "policy": "cold",
+            "lcp": 0,
+            "cached_tokens": 0,
+            "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "previous_prompt_tokens": 0,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 8567.73575,
+          "semantic_events": 4,
+          "max_semantic_gap_ms": 26.246375,
+          "done_count": 1,
+          "unary_sha256": "2a7a820fc157b18309e6d06f16e4547f56decbba90b012efc2abf77d31371bd9"
+        },
+        {
+          "rank": 0,
+          "turn": 0,
+          "phase": "call",
+          "request_sha256": "80ba9497e1151a635d7703681d33ee88f1c91cdccd6cf368063d94c1ae743830",
+          "response_sha256": "8fc236ff92273f59d30f39aca960b1a83f5fa008c47ad5ea7468228417fd2c12",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 4624,
+            "completion_tokens": 91,
+            "total_tokens": 4715,
+            "prompt_tokens_details": {
+              "cached_tokens": 4438
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 273.92769780329365,
+            "decode_tokens_per_sec": 38.02863591638598,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 3079.215416,
+          "client_e2e_ms": 3089.872625,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4438,
+            "cached_tokens": 4438,
+            "restored_sha256": "f525340a22f0abde3a64f7f5903a74394244747ddcf7235e3943a519fba4f9e3",
+            "previous_prompt_tokens": 4420,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 3074.144458,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "73c443d2c2cec02e532d2128acde2aa56bd37f30490e2736a3a259a71bc1ee70"
+        },
+        {
+          "rank": 0,
+          "turn": 0,
+          "phase": "result",
+          "request_sha256": "6d70341a2e9b9d8d4b684d9d262823506959168d7cea66875bc97da240266ff2",
+          "response_sha256": "f665ddf972023967435defaf6a549af77d362360b48cd2db56606782cbae6b18",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4748,
+            "completion_tokens": 18,
+            "total_tokens": 4766,
+            "prompt_tokens_details": {
+              "cached_tokens": 4714
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 66.3138164405514,
+            "decode_tokens_per_sec": 37.64757063363999,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 969.020125,
+          "client_e2e_ms": 1006.936708,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4714,
+            "cached_tokens": 4714,
+            "restored_sha256": "5a2ecc685a5d7fc47c4e046338b2f52566c460b60427d116b9eec8c90c77773b",
+            "previous_prompt_tokens": 4624,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 964.5074999999999,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 26.284208,
+          "done_count": 1,
+          "unary_sha256": "57d59f35f40b4971fa079b65f9ebce497ff0565494e940a5d7ac01fd0f31b504"
+        },
+        {
+          "rank": 0,
+          "turn": 1,
+          "phase": "call",
+          "request_sha256": "f6bd5503945b5491dca966bbc325ba29384c6524e79301f0f17ec6abcc539a84",
+          "response_sha256": "f0ca63d6689e65f0d5782ec48e9bab53b446b993279ad7c54f17185a1646288c",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5004,
+            "completion_tokens": 148,
+            "total_tokens": 5152,
+            "prompt_tokens_details": {
+              "cached_tokens": 4766
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 306.33457740009806,
+            "decode_tokens_per_sec": 37.72157762381136,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 4708.389375,
+          "client_e2e_ms": 4719.441875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4766,
+            "cached_tokens": 4766,
+            "restored_sha256": "4671282abac001721523bded5d9a9a4860c918df2f7084a4ab3923dae145f92e",
+            "previous_prompt_tokens": 4748,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 4703.081042,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "0a0681252aae0f4f428161113161ac4e627d4725baffa2703316999ec0e10809"
+        },
+        {
+          "rank": 0,
+          "turn": 1,
+          "phase": "result",
+          "request_sha256": "db1586d0fb497822a2685ec59145a622be36494bd09eb12db46bef5c78c1803c",
+          "response_sha256": "f6a39a8c50bf1f0101a9512f17157dd317c96ddeecff5c2fc0b13ac5d5b77e24",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5202,
+            "completion_tokens": 18,
+            "total_tokens": 5220,
+            "prompt_tokens_details": {
+              "cached_tokens": 5151
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 127.62505915734299,
+            "decode_tokens_per_sec": 37.358782479105436,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 859.04975,
+          "client_e2e_ms": 897.9,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5151,
+            "cached_tokens": 5151,
+            "restored_sha256": "04edc92193047a352fd415e0723d45af7b583dbea8a08c81dc8772304003fa61",
+            "previous_prompt_tokens": 5004,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 854.209041,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 27.677583,
+          "done_count": 1,
+          "unary_sha256": "4caebf3e2f298628dd5d19561f864d286bb4d236bb13c2eebada79209db9e894"
+        },
+        {
+          "rank": 0,
+          "turn": 2,
+          "phase": "call",
+          "request_sha256": "f1c1819ccd47f940a5cdba59e0a7319a4851ce647bc747f5d010510bef07599d",
+          "response_sha256": "117fb254c080a9e913858db27a8ad3ff65bcbc330d084747678eb0689b9843a1",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5591,
+            "completion_tokens": 255,
+            "total_tokens": 5846,
+            "prompt_tokens_details": {
+              "cached_tokens": 5220
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 372.52382434950226,
+            "decode_tokens_per_sec": 37.42221247213626,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 7820.198875,
+          "client_e2e_ms": 7831.418084,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5220,
+            "cached_tokens": 5220,
+            "restored_sha256": "806a60d9e569361379be504e9d348b94912e95930041281ffcb615318ec59865",
+            "previous_prompt_tokens": 5202,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 7814.089833,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "f473b30f4e4bca5626113724e2f99223b4474061e70b7ffb9f76ddf046bb9045"
+        },
+        {
+          "rank": 0,
+          "turn": 2,
+          "phase": "result",
+          "request_sha256": "e7d8d312a32bb9a121d97b958e1c122151baaff851683e4a238dcdc7679bb285",
+          "response_sha256": "712d76b8b67b7a84ce18cd696c97adeec1b5da3b649169f935665e1d81c0bd41",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5899,
+            "completion_tokens": 18,
+            "total_tokens": 5917,
+            "prompt_tokens_details": {
+              "cached_tokens": 5845
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 131.6705325013092,
+            "decode_tokens_per_sec": 37.303170752105785,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 877.118083,
+          "client_e2e_ms": 914.399208,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5845,
+            "cached_tokens": 5845,
+            "restored_sha256": "9bc1f7e4268f4e16c3daeef490ec4a23262cf99e2d6550345b8a37229c2d23c7",
+            "previous_prompt_tokens": 5591,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 866.764291,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 26.487708,
+          "done_count": 1,
+          "unary_sha256": "67e36aa0009848b6e90d116c699d7d1afcd5b940d2608155154e2868c9b2cae0"
+        },
+        {
+          "rank": 0,
+          "turn": 3,
+          "phase": "call",
+          "request_sha256": "6f6f8eb76a1bee3a39946ad0f00cadf1e6c871e115c40f15985f00c6c4fa2e03",
+          "response_sha256": "b1bb16ab82faf6b515ee42f4905c391f210b4177235de47a961856005dc0057b",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6093,
+            "completion_tokens": 87,
+            "total_tokens": 6180,
+            "prompt_tokens_details": {
+              "cached_tokens": 5917
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 262.2941047164504,
+            "decode_tokens_per_sec": 37.73339814514325,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2984.943292,
+          "client_e2e_ms": 2995.721083,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5917,
+            "cached_tokens": 5917,
+            "restored_sha256": "1ae8dc41fd5f745743bf85fd1cfe1f39ab58f45beb87830a61b47f060b98d593",
+            "previous_prompt_tokens": 5899,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 2978.604667,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "7e20964c6c5891f7c6d8d6a4078468d04be2a5bfc3346321e623062ca43ffcaa"
+        },
+        {
+          "rank": 0,
+          "turn": 3,
+          "phase": "result",
+          "request_sha256": "a10656c57650cf645827d7359e39fa709eb85663bba7abb1fa775b4fd521890d",
+          "response_sha256": "74cd1fb363d627efcc075ee4f042db2a6be68ca4aac368c9fef20d9567875b42",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6310,
+            "completion_tokens": 18,
+            "total_tokens": 6328,
+            "prompt_tokens_details": {
+              "cached_tokens": 6179
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 234.52313279967993,
+            "decode_tokens_per_sec": 37.20798837402503,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 1025.961917,
+          "client_e2e_ms": 1065.372292,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6179,
+            "cached_tokens": 6179,
+            "restored_sha256": "7a28d1b13062583c55513f979f396b78c5f0a4ce4ec316c8754ce253c8aeeeff",
+            "previous_prompt_tokens": 6093,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 1016.089166,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 27.78175,
+          "done_count": 1,
+          "unary_sha256": "c50d7e226855e650e6b1513a122201d0bcd4ecb64cc353927697932a198b7035"
+        },
+        {
+          "rank": 0,
+          "turn": 4,
+          "phase": "call",
+          "request_sha256": "30634d92320b1d34113ca49364f48db8457275c47662332ec20d73829844fc02",
+          "response_sha256": "65218f2d058ebcf722e0309ba25d292748ca32cca18ab7d24301626c0dede4cf",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6522,
+            "completion_tokens": 104,
+            "total_tokens": 6626,
+            "prompt_tokens_details": {
+              "cached_tokens": 6328
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 281.52841632102945,
+            "decode_tokens_per_sec": 37.61991290718865,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 3462.740125,
+          "client_e2e_ms": 3474.017709,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6328,
+            "cached_tokens": 6328,
+            "restored_sha256": "20986451a6cc594ae1bfe143d37765dea9729cca3eb200be85014fef29da0c0a",
+            "previous_prompt_tokens": 6310,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 3456.1434169999998,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "2d58448cbb58349256ee18325308efaa60334df25c69d81938d4875897ea53dc"
+        },
+        {
+          "rank": 0,
+          "turn": 4,
+          "phase": "result",
+          "request_sha256": "9c519458a2306666150d80d33398d09c0a0a7e8a17b3507af851764c61651b0f",
+          "response_sha256": "dfda9de426962326fc70ccf582a15c4e3131c598d4e504ac83b735b43a6f0e29",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6996,
+            "completion_tokens": 18,
+            "total_tokens": 7014,
+            "prompt_tokens_details": {
+              "cached_tokens": 6625
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 363.0846340700889,
+            "decode_tokens_per_sec": 36.957349311484684,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 1489.930416,
+          "client_e2e_ms": 1530.934541,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6625,
+            "cached_tokens": 6625,
+            "restored_sha256": "a26d6486a430d1e295d9b9ea7290bf03f91ca2b15047612d84ad6f31484a5529",
+            "previous_prompt_tokens": 6522,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 1483.384708,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 26.603417,
+          "done_count": 1,
+          "unary_sha256": "008a80a6982d9f21f94e001b5fdbb5ca4a8ee0d54757ad742cf95e6a4323e5c6"
+        },
+        {
+          "rank": 0,
+          "turn": 5,
+          "phase": "call",
+          "request_sha256": "3f185cdb163b0b283c5703fee15108875e753ac9e76a0b18b9ac0d0f71e96065",
+          "response_sha256": "e33b290cd781327a72a43543cbcc2b1ebd500d4f52d87012b94935cb055a240d",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 7205,
+            "completion_tokens": 93,
+            "total_tokens": 7298,
+            "prompt_tokens_details": {
+              "cached_tokens": 7014
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 273.12670916456295,
+            "decode_tokens_per_sec": 37.38564152844914,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 3196.300208,
+          "client_e2e_ms": 3209.299333,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7014,
+            "cached_tokens": 7014,
+            "restored_sha256": "c23f197ef9dec000f211cb8eb43bae9fe01d2edb1c25f5d6854f7df92c38d2c5",
+            "previous_prompt_tokens": 6996,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 3189.202375,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "9cc372561c8e5097aec9ec0fe83268a2598f62c49cc2b908cb843ef39f63c937"
+        },
+        {
+          "rank": 0,
+          "turn": 5,
+          "phase": "result",
+          "request_sha256": "2449a345196e08856d0571f33c5bc5c1bb6ec1b7da3dadf954e3157a8491aefa",
+          "response_sha256": "cf30cd18372122355d96fcea3013fe4e6d571aae09613c9623658f26a150a110",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7320,
+            "completion_tokens": 18,
+            "total_tokens": 7338,
+            "prompt_tokens_details": {
+              "cached_tokens": 7297
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 66.2548701794584,
+            "decode_tokens_per_sec": 37.11770373585894,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 812.583917,
+          "client_e2e_ms": 851.119042,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7297,
+            "cached_tokens": 7297,
+            "restored_sha256": "176057b6ddc31e8c0e178dd3c56c9c7462f3b8bba122038e06c7436d4800aad0",
+            "previous_prompt_tokens": 7205,
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393"
+          },
+          "server_ttft_ms": 805.398167,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 26.663166,
+          "done_count": 1,
+          "unary_sha256": "ae8def96125efe2a29138344ec1a1c9be9a1ec0674346a7d920a9bffcfd6008c"
+        }
+      ],
+      "replay_count": 13,
+      "structured": {
+        "sum": 42,
+        "parity": "even"
+      },
+      "recovery": [
+        {
+          "counter_before": 0,
+          "counter_after": 1,
+          "transactions_at_disconnect": 3,
+          "transactions_after_rollback": 4,
+          "recovery_transactions": 10,
+          "usage": {
+            "prompt_tokens": 23767,
+            "completion_tokens": 14,
+            "total_tokens": 23781,
+            "prompt_tokens_details": {
+              "cached_tokens": 7312
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 533.9946487312684,
+            "decode_tokens_per_sec": 33.957456507338215,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 31254.593958,
+          "client_e2e_ms": 31266.919583,
+          "recovery_prefix": {
+            "prompt_sha256": "786d7b1796738af20620032ddab9a421507a6493725efb6bcb111ad888006727",
+            "committed_sha256": "de5a7d14d15f8223253a78b57e62a77742c673387e00f3a95fbae4e6a49e4f1f",
+            "restored_sha256": "a2eafd1b6ede427fc7634762e6babd692149350b6e7f8612a3d1ea3a07d2779f",
+            "fingerprint": "c199d575a4971fd6cb505f4ceb5c74f9e030b38d46d4a4c92c5b539f621c0393",
+            "action": "live",
+            "policy": "0731-native-anchor",
+            "previous_prompt_tokens": 7320,
+            "lcp": 7338,
+            "cached_tokens": 7312
+          }
+        }
+      ],
+      "unary_retries": [
+        {
+          "source": "proxy-0/000001",
+          "usage": {
+            "prompt_tokens": 4624,
+            "completion_tokens": 91,
+            "total_tokens": 4715,
+            "prompt_tokens_details": {
+              "cached_tokens": 4616
+            }
+          },
+          "timings": {
+            "prefill_time_secs": 0.119921208,
+            "decode_time_secs": 2.4004181669999998,
+            "total_time_secs": 2.531353167,
+            "time_to_first_token_ms": 119.92120800000001,
+            "prefill_tokens_per_sec": 66.71046876045477,
+            "decode_tokens_per_sec": 37.91006135973808,
+            "gpu_sync_count": 91,
+            "gpu_dispatch_count": 202342
+          },
+          "client_e2e_ms": 2535.524
+        }
+      ]
+    },
+    "4": {
+      "thinking": "high",
+      "count": 4,
+      "config_pin": "633539b58efe6c11db411104ceaa1c4acc2e1372e3aaca374f1babd9cab73783",
+      "sampling": {
+        "temperature": 0,
+        "seed": 0,
+        "top_p": 1,
+        "top_k": 0,
+        "min_p": 0,
+        "presence_penalty": 0,
+        "frequency_penalty": 0,
+        "max_tokens": 2048,
+        "hf2q_overflow_policy": "reject",
+        "repetition_penalty": 1
+      },
+      "task_makespan_ms": 114432.673834,
+      "clients": [
+        {
+          "config_sha256": {
+            "models.yml": "d4dec1f56017f8f9844e2ef972675335fd963c67d9ab1160bcdc5b889e4e2771",
+            "config.yml": "2a0774e51f3067d1380844bba96521850ed1dd06aad6305075053337b099c016"
+          },
+          "env_sha256": "605f82f9f9f141720473c1816641e814d500cf79a6cb67a4fed623cd0b6ef4ac",
+          "fixture_sha256": {
+            "Cargo.toml": "9932965b0295bd6c78e57ee7afc1cffe5cc5374b2bb7865bf7e6f48707a206e4",
+            "Cargo.lock": "1f3185654f90f6f023a287a1cf0ec6c7f9d22b13e3dea08aaf37e3000b6c31a3",
+            ".gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+            "sentinel.txt": "e9633d34cf600c0069e25a6b114a6181db915b0a0839897b1e2afc40c2411241",
+            "src/lib.rs": "649071c887e6f18b473a0a8acecefd1214513d6fe7ed3dd5d8938520b49c0cb6",
+            "tests/checked_total.rs": "d86c42e3af29a7535fb136d79eb1233acbfa4247532b44602681ba7547e9f73b"
+          },
+          "sandbox_sha256": "332a8a100d08bfb623db516773ef794db658c8e6be29bc2d930a878b341bfff9",
+          "reasoning_streams": 1,
+          "diff_sha256": "317ca6b43fa2625e5ba3d54ba35ee406deae6eada5497ac8afa8928e22f8e283"
+        },
+        {
+          "config_sha256": {
+            "models.yml": "c26f58931b6aa052d713881d176c0c1329d85c5244386f032f607133947aaad2",
+            "config.yml": "2a0774e51f3067d1380844bba96521850ed1dd06aad6305075053337b099c016"
+          },
+          "env_sha256": "8c0dd5a423d89eedb4f6db2d66f4a5aeeca7c51e7e1d917eb011e06ee1dab2a8",
+          "fixture_sha256": {
+            "Cargo.toml": "9932965b0295bd6c78e57ee7afc1cffe5cc5374b2bb7865bf7e6f48707a206e4",
+            "Cargo.lock": "1f3185654f90f6f023a287a1cf0ec6c7f9d22b13e3dea08aaf37e3000b6c31a3",
+            ".gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+            "sentinel.txt": "e38c7bea3bbfbf1817c0696ebd8f358851d363b9d40e6f08778afa7778e6108f",
+            "src/lib.rs": "649071c887e6f18b473a0a8acecefd1214513d6fe7ed3dd5d8938520b49c0cb6",
+            "tests/checked_total.rs": "d86c42e3af29a7535fb136d79eb1233acbfa4247532b44602681ba7547e9f73b"
+          },
+          "sandbox_sha256": "d23701bfc1faeaeaf181353324fad328b0db601adc9e759fcd28b5afee40b03b",
+          "reasoning_streams": 1,
+          "diff_sha256": "317ca6b43fa2625e5ba3d54ba35ee406deae6eada5497ac8afa8928e22f8e283"
+        },
+        {
+          "config_sha256": {
+            "models.yml": "957ab677417f7f26bfa956486d6ed372a47cbb880d581209bbd7428b4e05c48a",
+            "config.yml": "2a0774e51f3067d1380844bba96521850ed1dd06aad6305075053337b099c016"
+          },
+          "env_sha256": "1b7a8af442460fc187bf48041a8e56d2cf8c87ec3de24726626f44e71b00f1bd",
+          "fixture_sha256": {
+            "Cargo.toml": "9932965b0295bd6c78e57ee7afc1cffe5cc5374b2bb7865bf7e6f48707a206e4",
+            "Cargo.lock": "1f3185654f90f6f023a287a1cf0ec6c7f9d22b13e3dea08aaf37e3000b6c31a3",
+            ".gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+            "sentinel.txt": "fbd8bbc503878e6cf556bb0575148c5c07db79f0cde859471bd19b13d1afa190",
+            "src/lib.rs": "649071c887e6f18b473a0a8acecefd1214513d6fe7ed3dd5d8938520b49c0cb6",
+            "tests/checked_total.rs": "d86c42e3af29a7535fb136d79eb1233acbfa4247532b44602681ba7547e9f73b"
+          },
+          "sandbox_sha256": "7177165784d092d9d27411629025f8e4dd3df093faa2570a29c7cbf6a91e22c0",
+          "reasoning_streams": 4,
+          "diff_sha256": "317ca6b43fa2625e5ba3d54ba35ee406deae6eada5497ac8afa8928e22f8e283"
+        },
+        {
+          "config_sha256": {
+            "models.yml": "e64555a7b57c8e111a1b723c6b5b0278c411112fbf92e171815503edaf579919",
+            "config.yml": "2a0774e51f3067d1380844bba96521850ed1dd06aad6305075053337b099c016"
+          },
+          "env_sha256": "1fec904cc1f8ad0dc0382241e13627ff2f366cf84763388026fbc79ce96e9b0f",
+          "fixture_sha256": {
+            "Cargo.toml": "9932965b0295bd6c78e57ee7afc1cffe5cc5374b2bb7865bf7e6f48707a206e4",
+            "Cargo.lock": "1f3185654f90f6f023a287a1cf0ec6c7f9d22b13e3dea08aaf37e3000b6c31a3",
+            ".gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+            "sentinel.txt": "cbe105d100065031f5a85843d3def06105847c464fbce767b373370ac1d87eb7",
+            "src/lib.rs": "649071c887e6f18b473a0a8acecefd1214513d6fe7ed3dd5d8938520b49c0cb6",
+            "tests/checked_total.rs": "d86c42e3af29a7535fb136d79eb1233acbfa4247532b44602681ba7547e9f73b"
+          },
+          "sandbox_sha256": "2df59aff6030aee2f0b8ef05f11ab6757b63eb6834dbe85068e0b32aa4924599",
+          "reasoning_streams": 1,
+          "diff_sha256": "317ca6b43fa2625e5ba3d54ba35ee406deae6eada5497ac8afa8928e22f8e283"
+        }
+      ],
+      "streams": [
+        {
+          "rank": 0,
+          "turn": -1,
+          "phase": "bootstrap",
+          "request_sha256": "aa07abf7c69bbc06dda5f227f9c4158c2fd8217818e61f38ab66c428bf6d2e2a",
+          "response_sha256": "cdd13b29742f9332728ddb47c30bcddfccda328f3257419e35dc03afd5060c87",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4523,
+            "completion_tokens": 157,
+            "total_tokens": 4680,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 131.3416008902291,
+            "decode_tokens_per_sec": 18.910729818626837,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 34634.951708,
+          "client_e2e_ms": 42745.729792,
+          "prefix": {
+            "action": "reset",
+            "policy": "cold",
+            "lcp": 0,
+            "cached_tokens": 0,
+            "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "previous_prompt_tokens": 0,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 34628.898792,
+          "semantic_events": 137,
+          "max_semantic_gap_ms": 2187.159333,
+          "done_count": 1,
+          "unary_sha256": "2463cbb1216287b2a6fe5e7ff8d82ecb0fdcabc61a53e43e5f9a5a27aa7bf93e"
+        },
+        {
+          "rank": 0,
+          "turn": 0,
+          "phase": "call",
+          "request_sha256": "1721d06f6d1b2325afc4d7885c39a08a122a132e02a63b592d1bb5faeace5d39",
+          "response_sha256": "6cc15953625a7b9aa4ca72ed643d308552b087e57a7073292bfc8fdb6f97102f",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 4864,
+            "completion_tokens": 92,
+            "total_tokens": 4956,
+            "prompt_tokens_details": {
+              "cached_tokens": 4680
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 82.75324232442966,
+            "decode_tokens_per_sec": 25.809933658926433,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5796.199834,
+          "client_e2e_ms": 5808.668875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4680,
+            "cached_tokens": 4680,
+            "restored_sha256": "ea47cee11679bd5aaa20a43b162287845160a52a059de68a500204040998fe23",
+            "previous_prompt_tokens": 4523,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5788.055333,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "eeddf9cb2dfe0787419427ef94db9b208afed4ef26ee4f86d95a3969825021b4"
+        },
+        {
+          "rank": 0,
+          "turn": 0,
+          "phase": "result",
+          "request_sha256": "5e198e0e901d2f55be7b017ae0d8bc9d791bd21f6146033637594f5f4f58fc92",
+          "response_sha256": "a8c23afd812b48ec6ae3dbbe2a207c0601a8a0cea4238c00fe27639b5ee5231c",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4989,
+            "completion_tokens": 18,
+            "total_tokens": 5007,
+            "prompt_tokens_details": {
+              "cached_tokens": 4955
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 17.71584180534849,
+            "decode_tokens_per_sec": 17.593550850137138,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2730.992291,
+          "client_e2e_ms": 2962.261625,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4955,
+            "cached_tokens": 4955,
+            "restored_sha256": "9042d2161728d3c7d37c7a5e36e2050ef8f23c4ba51e75c30aad586a77bda982",
+            "previous_prompt_tokens": 4864,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2724.873084,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 217.390959,
+          "done_count": 1,
+          "unary_sha256": "a4b66d9c2da6efb04107a988031a3a8c4dd6c1b69859d66611d73e09fc93eedb"
+        },
+        {
+          "rank": 0,
+          "turn": 1,
+          "phase": "call",
+          "request_sha256": "d2751d8b46ea2e06d5a52b6bb44465fec81ff838bba0ea886eb20b0288b7f98c",
+          "response_sha256": "616dd9c5a31a1c24e2152ce7d686ca90776d0b384dd01aa5eb0758b941be404f",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5243,
+            "completion_tokens": 149,
+            "total_tokens": 5392,
+            "prompt_tokens_details": {
+              "cached_tokens": 5007
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 91.51256651028638,
+            "decode_tokens_per_sec": 24.07904828083329,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 8776.269625,
+          "client_e2e_ms": 8788.733542,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5007,
+            "cached_tokens": 5007,
+            "restored_sha256": "993c894fc4bd0c822908486b575239957a1f7dc793f20590d8c089e6c59463d3",
+            "previous_prompt_tokens": 4989,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 8766.937457999999,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "f1e2f8427bc8146c83ef7dad24305646f9b793e5283fb15195d289eb3e12a30f"
+        },
+        {
+          "rank": 0,
+          "turn": 1,
+          "phase": "result",
+          "request_sha256": "f1804d42c5570268d23fdc751cf8b639c6d4b1b9bb1ff11c8e6d483ef579f693",
+          "response_sha256": "5fe8d34b4b8d526500ea652a19c5e5c45f3a197ef6550a85a2e69f8a31de18ae",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5442,
+            "completion_tokens": 18,
+            "total_tokens": 5460,
+            "prompt_tokens_details": {
+              "cached_tokens": 5391
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 41.082354917109804,
+            "decode_tokens_per_sec": 20.244434678379196,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2037.122,
+          "client_e2e_ms": 2152.2405,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5391,
+            "cached_tokens": 5391,
+            "restored_sha256": "842d0ae89303cb39c65eff5b114bc0eb0b8246b1f7533c61b61178a24efa2928",
+            "previous_prompt_tokens": 5243,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2030.302208,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 100.216625,
+          "done_count": 1,
+          "unary_sha256": "a626928086617660f67f3f56a24f00ee063282ddeb0191ef278da820a0ada55d"
+        },
+        {
+          "rank": 0,
+          "turn": 2,
+          "phase": "call",
+          "request_sha256": "23d54e0826c90e95e729845014b0d652c9d413e90ece0543c3968590e1047b16",
+          "response_sha256": "c145e32b830d7910c6fc21255958d4c50326f9c7fc53b5f66cea14e520b6cc97",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5829,
+            "completion_tokens": 256,
+            "total_tokens": 6085,
+            "prompt_tokens_details": {
+              "cached_tokens": 5460
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 104.49031805257427,
+            "decode_tokens_per_sec": 23.784140345009394,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 14304.88675,
+          "client_e2e_ms": 14317.237041,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5460,
+            "cached_tokens": 5460,
+            "restored_sha256": "68b22691367a12de38fd1328915054b2f18f341032217950f080debf0bbe07f5",
+            "previous_prompt_tokens": 5442,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 14294.871958,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "e90453b6ddcbc0d3ee456ef31667b6f8e3c6024d14ffe6e1068b3f5e5f02b54b"
+        },
+        {
+          "rank": 0,
+          "turn": 2,
+          "phase": "result",
+          "request_sha256": "68bd48c76444836b822dc3bf9f368de6748e0242b068e92ebc980ebcd0e723d1",
+          "response_sha256": "1c2f85702586a2ff240e25c6124a2ec9d8aac14651f5efcfd1104a95e72ba833",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6138,
+            "completion_tokens": 18,
+            "total_tokens": 6156,
+            "prompt_tokens_details": {
+              "cached_tokens": 6084
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 42.58247601850367,
+            "decode_tokens_per_sec": 19.743366400272897,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2086.173458,
+          "client_e2e_ms": 2203.032625,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6084,
+            "cached_tokens": 6084,
+            "restored_sha256": "60fbf8565899226ea5b2f0f478dbc04e0e6e86ef2f7d5986193f64a93b327f5f",
+            "previous_prompt_tokens": 5829,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2076.527959,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 103.256375,
+          "done_count": 1,
+          "unary_sha256": "ead1aca19dc92b26af8a1981e992cd2e56c81ca5f0083af9ee7e47ce838cb137"
+        },
+        {
+          "rank": 0,
+          "turn": 3,
+          "phase": "call",
+          "request_sha256": "b4ccfb84c51d5424bee4280677f84b3a83be9392ebfe52f7f2f0da0a9d2ac824",
+          "response_sha256": "b0537f444a54215a3dce12312d68446589dd028a7a99143b72f3efb223443c18",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6330,
+            "completion_tokens": 88,
+            "total_tokens": 6418,
+            "prompt_tokens_details": {
+              "cached_tokens": 6156
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 81.16105554383942,
+            "decode_tokens_per_sec": 23.47958069902243,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5900.431792,
+          "client_e2e_ms": 5912.726167,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6156,
+            "cached_tokens": 6156,
+            "restored_sha256": "10b0361b1719510166067a23225e9fd1366cfb7ec70f3616130f8dc727ec01f8",
+            "previous_prompt_tokens": 6138,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5891.901416,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "bc0c4327b72cb753e268bc35c18333eb1ffb8fa890b45af71b1eb34b2688cb1b"
+        },
+        {
+          "rank": 0,
+          "turn": 3,
+          "phase": "result",
+          "request_sha256": "893ce0163ed7a220d6fb5859df8dd2684eb2411eea4aeffe79d244d4e5257718",
+          "response_sha256": "5f4f2c63caafd592c2391e8f95d22f0b76778f80f3f21fb93c619e36193e8a44",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6548,
+            "completion_tokens": 18,
+            "total_tokens": 6566,
+            "prompt_tokens_details": {
+              "cached_tokens": 6417
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 71.4788758761856,
+            "decode_tokens_per_sec": 20.438309006391915,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2629.708125,
+          "client_e2e_ms": 2738.07125,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6417,
+            "cached_tokens": 6417,
+            "restored_sha256": "a10b0363936a761546382e5490d5202c771ab4b8ba2785c5c2068bd6f85097da",
+            "previous_prompt_tokens": 6330,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2618.29075,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 95.106209,
+          "done_count": 1,
+          "unary_sha256": "825821a2cf8e4adb34f4268a3f3b6085a29513fde85218cff0aebeb18c28f7d4"
+        },
+        {
+          "rank": 0,
+          "turn": 4,
+          "phase": "call",
+          "request_sha256": "b3b16f8838dcafed6a8f1981365a27da4ba09c8a9a8f93955d4d1f538483211d",
+          "response_sha256": "776a3b4dc33b104e6da528dfe0d545d95a333e44039c714d52c730225916d03a",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6758,
+            "completion_tokens": 105,
+            "total_tokens": 6863,
+            "prompt_tokens_details": {
+              "cached_tokens": 6566
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 83.9863922360267,
+            "decode_tokens_per_sec": 24.397441056875067,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6601.258084,
+          "client_e2e_ms": 6613.72775,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6566,
+            "cached_tokens": 6566,
+            "restored_sha256": "6050b0eaa613ee8635f48b1f4dbcca73a8113fcab90e70e859f472698e179ee9",
+            "previous_prompt_tokens": 6548,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6589.801915999999,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "50e0e0aabb29126124b321c3b2ccf37d9bee7b823a1e228dc8fcaf62473a281c"
+        },
+        {
+          "rank": 0,
+          "turn": 4,
+          "phase": "result",
+          "request_sha256": "7e7be3bb040966ea113e49a689157787d28127410128b556d83da7df9582e637",
+          "response_sha256": "dd79e56a899dea92cea8ca516d4211ea5a6c88d0f1d785490075a2ca97c8e261",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7233,
+            "completion_tokens": 18,
+            "total_tokens": 7251,
+            "prompt_tokens_details": {
+              "cached_tokens": 6862
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 97.99081950635966,
+            "decode_tokens_per_sec": 14.068050747254293,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 4855.233667,
+          "client_e2e_ms": 5089.849292,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6862,
+            "cached_tokens": 6862,
+            "restored_sha256": "e0d3c820033ac59ad2976de175c0c5d2bb7f627cb9804a2a557f9c0890dd79cc",
+            "previous_prompt_tokens": 6758,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 4848.353875,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 221.09125,
+          "done_count": 1,
+          "unary_sha256": "c2f817e1ae64d26b471ea0c3159397e2d2ae19ffe5de4e412362a1419035f2dc"
+        },
+        {
+          "rank": 0,
+          "turn": 5,
+          "phase": "call",
+          "request_sha256": "d6a78d69d35105a593e46a52bc954ac3c01a887ee6ba46a7836cc3e32c1dfdda",
+          "response_sha256": "70a85573a3123e9c4fba1f73ac648027a65750ad063d4ca85748b2b9779fc6c0",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 7440,
+            "completion_tokens": 94,
+            "total_tokens": 7534,
+            "prompt_tokens_details": {
+              "cached_tokens": 7251
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 93.00644823153864,
+            "decode_tokens_per_sec": 22.20480592731272,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6278.944292,
+          "client_e2e_ms": 6291.54175,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7251,
+            "cached_tokens": 7251,
+            "restored_sha256": "3e2dbda95986193e28cd684f21401fcd5ac50eb68b71edfd270e3aa7ef8b40db",
+            "previous_prompt_tokens": 7233,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6266.615792,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "f5d42fc4b3789952cfe1045716d5caed2d77079c274cc738b1303aa6957bbe51"
+        },
+        {
+          "rank": 0,
+          "turn": 5,
+          "phase": "result",
+          "request_sha256": "ef26df098ae75962514a89a9ef66a94c80f3c51958aed525cbb7dba810296628",
+          "response_sha256": "8e585f856104534a8b887bc5771df9678f8455036044f636feb0d5711b77104c",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7555,
+            "completion_tokens": 18,
+            "total_tokens": 7573,
+            "prompt_tokens_details": {
+              "cached_tokens": 7533
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 20.149969204939453,
+            "decode_tokens_per_sec": 14.01226884055455,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2156.571583,
+          "client_e2e_ms": 2398.989875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7533,
+            "cached_tokens": 7533,
+            "restored_sha256": "3258800f20b1944e34ae796dbdee341dda67719c5bb96d9f6d39ca8db20f10dd",
+            "previous_prompt_tokens": 7440,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2147.800958,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 228.549375,
+          "done_count": 1,
+          "unary_sha256": "f86899abe0ab03852aba768e9ad919039a995a1e127bef91d26de14394eed1be"
+        },
+        {
+          "rank": 1,
+          "turn": -1,
+          "phase": "bootstrap",
+          "request_sha256": "c2483496da8343852bc25f2c1c52cfa70cc95d9ddd9be237f5065cd77e9e4aaf",
+          "response_sha256": "f31429048612f2d321cafddfed361a6ba07ce8661cc1c26cfd526d76b654c3bb",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4521,
+            "completion_tokens": 188,
+            "total_tokens": 4709,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 131.71318236625444,
+            "decode_tokens_per_sec": 22.36550542629977,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 34638.476959,
+          "client_e2e_ms": 42748.923125,
+          "prefix": {
+            "action": "reset",
+            "policy": "cold",
+            "lcp": 0,
+            "cached_tokens": 0,
+            "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "previous_prompt_tokens": 0,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 34633.430833,
+          "semantic_events": 169,
+          "max_semantic_gap_ms": 1096.867791,
+          "done_count": 1,
+          "unary_sha256": "bc12e5ede12199a68ed7172e6f139a54fe72c59c498913d7618dc46ce5a216df"
+        },
+        {
+          "rank": 1,
+          "turn": 0,
+          "phase": "call",
+          "request_sha256": "38906daeb1e4d216877d8961cfc7d705a5cd5f21eeb56979fbe13323ec99299e",
+          "response_sha256": "a1dfd972e608c0e57eb496302b34657ba12761b91b283ea29b6047918f1a94ab",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 4891,
+            "completion_tokens": 92,
+            "total_tokens": 4983,
+            "prompt_tokens_details": {
+              "cached_tokens": 4709
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 86.7892857932374,
+            "decode_tokens_per_sec": 24.87287824071647,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5808.462583,
+          "client_e2e_ms": 5808.936458,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4709,
+            "cached_tokens": 4709,
+            "restored_sha256": "4925ab8ba0b836dde8e7ea34ecec6a728d74db2cb015eb95e12f07beb6a15d0e",
+            "previous_prompt_tokens": 4521,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5795.819542,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "42eed34352371ea2a6837fef1c47abb2db1af3b502ec3a01867cccb9fbf8581b"
+        },
+        {
+          "rank": 1,
+          "turn": 0,
+          "phase": "result",
+          "request_sha256": "4967a9a75f0e59efdcc4d309cb0b017cf6565c37ed569a1d75f6c013d902288b",
+          "response_sha256": "ded331958eafa15355f387ac57538f04a6e6472f59b3d2d03380283821045341",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5016,
+            "completion_tokens": 17,
+            "total_tokens": 5033,
+            "prompt_tokens_details": {
+              "cached_tokens": 4982
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 18.884797182832607,
+            "decode_tokens_per_sec": 14.732104798560673,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2687.884,
+          "client_e2e_ms": 2962.082291,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4982,
+            "cached_tokens": 4982,
+            "restored_sha256": "c321230dfdece3e4495cd8ea7a0724c2b0c961d6fe954edc2d3261a4f8644d41",
+            "previous_prompt_tokens": 4891,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2680.9716249999997,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 273.452,
+          "done_count": 1,
+          "unary_sha256": "6ecf46e396567e7a4098c76259df93f094c099b30d95ddaf85c3db0ecd3da5ec"
+        },
+        {
+          "rank": 1,
+          "turn": 1,
+          "phase": "call",
+          "request_sha256": "0ded49f370205e49b637cd6e8f2bad319a6dfffff3ea6d202d4253a4f385fc89",
+          "response_sha256": "e4cab1584375c506004e7f77822ac8367659ab086530c30d14900f3174f68325",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5267,
+            "completion_tokens": 149,
+            "total_tokens": 5416,
+            "prompt_tokens_details": {
+              "cached_tokens": 5033
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 95.17483256175402,
+            "decode_tokens_per_sec": 23.579721995754994,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 8788.42575,
+          "client_e2e_ms": 8788.936875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5033,
+            "cached_tokens": 5033,
+            "restored_sha256": "9fa2586faf6b0fd7c5d6f492e2c42baeeb8305add98398dc63b7329a69e1fb24",
+            "previous_prompt_tokens": 5016,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 8777.652542,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "f5dfcb70cccce380904c536618bf540dbd918a46352d8f35724cbfa71e477325"
+        },
+        {
+          "rank": 1,
+          "turn": 1,
+          "phase": "result",
+          "request_sha256": "33b43315f0cc3712b833229d75ee3966ef72067487f27c1526f8a3d2bb8ef32c",
+          "response_sha256": "ca7fa7cd60f8e8bea1d67f2ca8f9fe61b96270494e233b380090b1c00af561c5",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5466,
+            "completion_tokens": 17,
+            "total_tokens": 5483,
+            "prompt_tokens_details": {
+              "cached_tokens": 5415
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 45.44707892883488,
+            "decode_tokens_per_sec": 16.636855558200565,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 1995.280625,
+          "client_e2e_ms": 2152.24225,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5415,
+            "cached_tokens": 5415,
+            "restored_sha256": "593799463c4f25d0470d44e34c0159c69d970dce0b8a0c4112fccbe6d421397c",
+            "previous_prompt_tokens": 5267,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 1987.774625,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 156.244458,
+          "done_count": 1,
+          "unary_sha256": "c1e74ed8d24a897496ca7d56b22d2bc62a8e8fa6b857f48fffb48f0e1ada8067"
+        },
+        {
+          "rank": 1,
+          "turn": 2,
+          "phase": "call",
+          "request_sha256": "6b173d96d35724ee4905def785e428f21cff55bf0fe80076bf02a78277e777bf",
+          "response_sha256": "f2d10a98cc09cc754a653502ba3eebac1263509971b9a04717df4757b071bb27",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5850,
+            "completion_tokens": 256,
+            "total_tokens": 6106,
+            "prompt_tokens_details": {
+              "cached_tokens": 5483
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 107.5862223417402,
+            "decode_tokens_per_sec": 23.49766876397263,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 14317.4065,
+          "client_e2e_ms": 14317.99025,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5483,
+            "cached_tokens": 5483,
+            "restored_sha256": "c6204cb27b8cab5356d8b197861fb534a34d573d6c74f49f316fbb2e792fc300",
+            "previous_prompt_tokens": 5466,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 14305.940208,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "20d14f7de7a4591b312c59439d826fa2272f206d116de1b0ade8f320419acfcb"
+        },
+        {
+          "rank": 1,
+          "turn": 2,
+          "phase": "result",
+          "request_sha256": "dd6fbcdc9e5d27acdba18cc977875f610afc5f6df430d8af8199309b898a94d6",
+          "response_sha256": "8b4f2ad5126153b5a17734c15c342bb8eef07f8631a7ea80c3757f0f2c9e4eb1",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6159,
+            "completion_tokens": 17,
+            "total_tokens": 6176,
+            "prompt_tokens_details": {
+              "cached_tokens": 6105
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 46.97898312628633,
+            "decode_tokens_per_sec": 16.286530517901113,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2044.044709,
+          "client_e2e_ms": 2203.345959,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6105,
+            "cached_tokens": 6105,
+            "restored_sha256": "da036016b6abd4b68bde99c6889abfa2d9a3d1baf24aabb134a3588166d0372f",
+            "previous_prompt_tokens": 5850,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2034.9051249999998,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 158.346,
+          "done_count": 1,
+          "unary_sha256": "f38712e893b36442f4de80fc9b445c993543357bcd9d85191ef03b3a07c1ac0f"
+        },
+        {
+          "rank": 1,
+          "turn": 3,
+          "phase": "call",
+          "request_sha256": "87b3e2fb05455af99441e0efc39fb23cb557f5ee8b754ce1c68d3f5c35592079",
+          "response_sha256": "0a6baca8ba5c184130d154bdb29f10138468b3ad1f143f8af28f400debce615b",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6348,
+            "completion_tokens": 88,
+            "total_tokens": 6436,
+            "prompt_tokens_details": {
+              "cached_tokens": 6176
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 85.03047365371584,
+            "decode_tokens_per_sec": 22.68304679071136,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5913.03925,
+          "client_e2e_ms": 5913.479417,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6176,
+            "cached_tokens": 6176,
+            "restored_sha256": "3e15152a7eaab1ede6f146d71199f339ad1b357d91ea99d6c8a202bd51281449",
+            "previous_prompt_tokens": 6159,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5902.397084,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "4d1e02c3cc9cbf47967b8ad0a8d0c09cce36c93f5a1398ed829208483afb927b"
+        },
+        {
+          "rank": 1,
+          "turn": 3,
+          "phase": "result",
+          "request_sha256": "3bf87d7df34cf833be978a0b9f342a402eb6f17e0dcd88f6049205e3abd32e44",
+          "response_sha256": "ebf7b3c0d700e39ab93a5c7604ebf83745e0fb9e2e41cb7a535a02e80bc2cac2",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6566,
+            "completion_tokens": 17,
+            "total_tokens": 6583,
+            "prompt_tokens_details": {
+              "cached_tokens": 6435
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 76.50331942647038,
+            "decode_tokens_per_sec": 16.78872094776896,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2591.216291,
+          "client_e2e_ms": 2739.799458,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6435,
+            "cached_tokens": 6435,
+            "restored_sha256": "54d5979ca02ba4f82ba068e31bb719c6bd5de941032e57c862b6f337e3a18c6a",
+            "previous_prompt_tokens": 6348,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2577.193417,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 147.715667,
+          "done_count": 1,
+          "unary_sha256": "f6d770f62263de6d36cc7ddcc960ffc358d4f4080124a220ce921af38e8a786e"
+        },
+        {
+          "rank": 1,
+          "turn": 4,
+          "phase": "call",
+          "request_sha256": "f03ed3105e622aa083263af9818a9cddd27241734591732ec8b2c862de8d0f92",
+          "response_sha256": "26a7835fd860c1019c16b221b553a3aa454850c4e27d9ed7c8a87509fc6d37f2",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6773,
+            "completion_tokens": 105,
+            "total_tokens": 6878,
+            "prompt_tokens_details": {
+              "cached_tokens": 6583
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 87.7687627104297,
+            "decode_tokens_per_sec": 23.670831165642213,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6613.719875,
+          "client_e2e_ms": 6614.55875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6583,
+            "cached_tokens": 6583,
+            "restored_sha256": "1de573d75e7e4a37a9dd1e5d6deb35a82b9b27079c3e07f932cb3706332893a7",
+            "previous_prompt_tokens": 6566,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6600.560375,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "33e00e42b42d12234653b32e07974c78128455418dc8d8173a1726e6619a0594"
+        },
+        {
+          "rank": 1,
+          "turn": 4,
+          "phase": "result",
+          "request_sha256": "b093ab6963d32d6b7d3e2051f4d54f7fe9389125e128675bd5c393a82f7a9331",
+          "response_sha256": "c6b7628461d49dc1598cfe46ca76e523d277a4ecb3d87c3ce92867e5a6243813",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7248,
+            "completion_tokens": 17,
+            "total_tokens": 7265,
+            "prompt_tokens_details": {
+              "cached_tokens": 6877
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 114.67464844421758,
+            "decode_tokens_per_sec": 18.260072023180598,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 4794.779583,
+          "client_e2e_ms": 5071.19875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6877,
+            "cached_tokens": 6877,
+            "restored_sha256": "571190f8a3e6555c0af257222ab2b72b52dce9ea28979f992590dcde823deb47",
+            "previous_prompt_tokens": 6773,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 3890.4834579999997,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 275.744292,
+          "done_count": 1,
+          "unary_sha256": "b9113ecade1c67b8c18b0482c618179b8f17e87a18d487c9d2401952fba0ae24"
+        },
+        {
+          "rank": 1,
+          "turn": 5,
+          "phase": "call",
+          "request_sha256": "0dea5436e4ca5e13b4969a4966f2e3331697699d41f56fa05ce1cf3bcd83dac3",
+          "response_sha256": "7abc1e4729a2d0a88b281634235044cf22bb94eb68ce5ff6acb8a834870e2ff3",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 7452,
+            "completion_tokens": 94,
+            "total_tokens": 7546,
+            "prompt_tokens_details": {
+              "cached_tokens": 7265
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 78.13882919515282,
+            "decode_tokens_per_sec": 24.200515945268254,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6291.714833,
+          "client_e2e_ms": 6292.064083,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7265,
+            "cached_tokens": 7265,
+            "restored_sha256": "1c53cdee3196085274d9516251480a13d0db5e3b249066cedbf5e705fa002512",
+            "previous_prompt_tokens": 7248,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6277.405083,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "f2c14ad6f2d701a1fea514f418ef68c7f07f6a825ef11ce2b42d6bb858d91ee2"
+        },
+        {
+          "rank": 1,
+          "turn": 5,
+          "phase": "result",
+          "request_sha256": "fc4a3b9f4236684fdbfd16188b92b7470c85e35133c8e6e64dc38db915de988b",
+          "response_sha256": "255b9a9e39e4f492a75f2020004548593e728b48efbc7b771c14b119df591eb9",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7566,
+            "completion_tokens": 17,
+            "total_tokens": 7583,
+            "prompt_tokens_details": {
+              "cached_tokens": 7545
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 14.470155035818118,
+            "decode_tokens_per_sec": 18.13928222461173,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2113.519625,
+          "client_e2e_ms": 2399.130875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7545,
+            "cached_tokens": 7545,
+            "restored_sha256": "aa6bab5f8264de361a25fb27cd55020fb212fe0ac466735ee26bfbb5922eaff5",
+            "previous_prompt_tokens": 7452,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2103.4765,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 284.975417,
+          "done_count": 1,
+          "unary_sha256": "ca7b67cad6d0015ed535e62436533042cd48238e8f10d84a5ab054e8d33ff301"
+        },
+        {
+          "rank": 2,
+          "turn": -1,
+          "phase": "bootstrap",
+          "request_sha256": "82e187cc5730241356db819fd10d3087b9df040775354a85653dedd191a15bd2",
+          "response_sha256": "8c19325e9fa8749fee72de9da5c8fe51b80907dcc00ab207ca7dcb5e6094be5f",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4527,
+            "completion_tokens": 215,
+            "total_tokens": 4742,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 132.387143962531,
+            "decode_tokens_per_sec": 25.181456674952187,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 34630.627958,
+          "client_e2e_ms": 42742.013791,
+          "prefix": {
+            "action": "reset",
+            "policy": "cold",
+            "lcp": 0,
+            "cached_tokens": 0,
+            "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "previous_prompt_tokens": 0,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 34625.618582999996,
+          "semantic_events": 189,
+          "max_semantic_gap_ms": 548.981791,
+          "done_count": 1,
+          "unary_sha256": "1f3c3fc859a108eba61d5cdb1e29b51c0a0d67cb12a045a1f82cadd1993d8e9b"
+        },
+        {
+          "rank": 2,
+          "turn": 0,
+          "phase": "call",
+          "request_sha256": "e25c975cc0925e803594432c345f058a77ebaf7cdf81601aa2fb504cd9d0df6b",
+          "response_sha256": "179157396a1a3b966b2e5e60d5fad4e37fa2a7ac5c71eba8ca2a0798676aff46",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 4930,
+            "completion_tokens": 92,
+            "total_tokens": 5022,
+            "prompt_tokens_details": {
+              "cached_tokens": 4742
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 95.1595970066992,
+            "decode_tokens_per_sec": 24.10126776590144,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5808.400083,
+          "client_e2e_ms": 5809.205792,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4742,
+            "cached_tokens": 4742,
+            "restored_sha256": "c85a55dbf676a656d784050d30ef473f246cb1add3af1ce09ca065d855723f1a",
+            "previous_prompt_tokens": 4527,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5793.9725419999995,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "bbc354ee3ea251b609444a9cf17ef55108574f151a42ba85f06351e5dd24dd2e"
+        },
+        {
+          "rank": 2,
+          "turn": 0,
+          "phase": "result",
+          "request_sha256": "9f54c59c751ea0fb62d35bc676300a31cc5f1546456f68e97d8bfdcd49a4bdc7",
+          "response_sha256": "54a38d3750d0e61272a4b950ecf3f1b69959ae6a546d55eda7fa47a0de998dd4",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5055,
+            "completion_tokens": 63,
+            "total_tokens": 5118,
+            "prompt_tokens_details": {
+              "cached_tokens": 5021
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 20.19541039899209,
+            "decode_tokens_per_sec": 27.211590521107127,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2117.634833,
+          "client_e2e_ms": 4006.673833,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5021,
+            "cached_tokens": 5021,
+            "restored_sha256": "73b8630c0e1dcf1c2d89a08b4d12994b1b2564243bdb7b911ebbb98a2821e080",
+            "previous_prompt_tokens": 4930,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2109.877208,
+          "semantic_events": 45,
+          "max_semantic_gap_ms": 506.61475,
+          "done_count": 1,
+          "unary_sha256": "49825339cd0928301562b08faba7f19c6adcb8543c40ee85e2d1c2b2872c983f"
+        },
+        {
+          "rank": 2,
+          "turn": 1,
+          "phase": "call",
+          "request_sha256": "17ff934a471ffc5dc3d01e4a1707e03b1fd56e2a4e8821c3fe83a16cc366642c",
+          "response_sha256": "2071e91b8ceda719613b03d01771c4a7012ec39b5e04f9cf04d6c47fb16464e1",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5358,
+            "completion_tokens": 149,
+            "total_tokens": 5507,
+            "prompt_tokens_details": {
+              "cached_tokens": 5118
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 102.7087525235043,
+            "decode_tokens_per_sec": 23.140361356155633,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 8788.509542,
+          "client_e2e_ms": 8789.466875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5118,
+            "cached_tokens": 5118,
+            "restored_sha256": "5e08e8283a16a00275261a228a41795316dfa02d3e847b33a4bd3bcc1ab15a6b",
+            "previous_prompt_tokens": 5055,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 8777.633458,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "c05fc067a711d9f1252bc4bee3172e48ff12677b50cc85207acd6bdf7afa4127"
+        },
+        {
+          "rank": 2,
+          "turn": 1,
+          "phase": "result",
+          "request_sha256": "51e81c6be8be925852da370054cdeaf6ba1c8d69d2629327d238298ed5a52a5c",
+          "response_sha256": "c733fc411a65be7f23a8d481d11487fc01c751edc3fe008000aa34bbfc4d842c",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5557,
+            "completion_tokens": 20,
+            "total_tokens": 5577,
+            "prompt_tokens_details": {
+              "cached_tokens": 5506
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 50.75007910394928,
+            "decode_tokens_per_sec": 17.55476015424929,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2105.857625,
+          "client_e2e_ms": 2152.191583,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5506,
+            "cached_tokens": 5506,
+            "restored_sha256": "a4062c24474e7669566a6a6f804549354a1c26377b164e885ac1ef8820d176a2",
+            "previous_prompt_tokens": 5358,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2099.535625,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 45.624333,
+          "done_count": 1,
+          "unary_sha256": "efeffb77dd543332fad5be8435ab6aaa3ab781df10a4b913756fbb6a342a5d34"
+        },
+        {
+          "rank": 2,
+          "turn": 2,
+          "phase": "call",
+          "request_sha256": "c8e04d384198c60ba404a4492c737fc0ebe579d8e53f040f88386a15ba037ce5",
+          "response_sha256": "7154061e02482894bf124e43a3ba936dace92ad60edb37e57eab7ec4a5e98286",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5950,
+            "completion_tokens": 256,
+            "total_tokens": 6206,
+            "prompt_tokens_details": {
+              "cached_tokens": 5577
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 113.41137383817002,
+            "decode_tokens_per_sec": 23.239887110788604,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 14317.042167,
+          "client_e2e_ms": 14317.868,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5577,
+            "cached_tokens": 5577,
+            "restored_sha256": "61efa3ef229bbbc4995d3e5383315d84ed9e9a0ab1103fe4778a1b58b67b8fd5",
+            "previous_prompt_tokens": 5557,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 14307.304375,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "ad78ef455f49661f6646a1e0cd2a26cd64304c61ea07051bc5cbeda0b4efb146"
+        },
+        {
+          "rank": 2,
+          "turn": 2,
+          "phase": "result",
+          "request_sha256": "72dbdf6f2aafaf89a42bedf294e36294e7f1f0aac63819d12050c125201d66c7",
+          "response_sha256": "a86e35e7f5276a0a053e00f77d25f7349cc866d17e5bc867f1e4409ebdb87218",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6259,
+            "completion_tokens": 20,
+            "total_tokens": 6279,
+            "prompt_tokens_details": {
+              "cached_tokens": 6205
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 52.351547915299555,
+            "decode_tokens_per_sec": 17.204463870195763,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2157.178208,
+          "client_e2e_ms": 2202.943833,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6205,
+            "cached_tokens": 6205,
+            "restored_sha256": "5ae9a00b5ab78f07db1349123c9aaf23b66d7bfcdc7fa179e5e8e5adb409bf8f",
+            "previous_prompt_tokens": 5950,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2149.5744999999997,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 45.210459,
+          "done_count": 1,
+          "unary_sha256": "cf7930529baf07ea067d408081bc7449784f7122a851a2e1f62049c5eb08315c"
+        },
+        {
+          "rank": 2,
+          "turn": 3,
+          "phase": "call",
+          "request_sha256": "a4047f178067b477fb75b3c25199fe9e43e345702740026b2b9cf44b4304b213",
+          "response_sha256": "43337fb34f0432632cf3ea89042f64e1531b2bd7b405404654efe5ed24097bdf",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6457,
+            "completion_tokens": 88,
+            "total_tokens": 6545,
+            "prompt_tokens_details": {
+              "cached_tokens": 6279
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 93.76424121782163,
+            "decode_tokens_per_sec": 21.98470414209314,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5913.301958,
+          "client_e2e_ms": 5914.110458,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6279,
+            "cached_tokens": 6279,
+            "restored_sha256": "843b5db3fa69ced86423c4267dabfb85b37699daa39b4735c04037a8f0eadb8c",
+            "previous_prompt_tokens": 6259,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5902.419542,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "d2050e45c729d516bcc5a8b2da2c859dc670286f8dda603dad4f304955c2d2cc"
+        },
+        {
+          "rank": 2,
+          "turn": 3,
+          "phase": "result",
+          "request_sha256": "f1ce60f096b51aa16f8d04366c05d3a5b009f8e310f98a718887c4ddf2b81f5e",
+          "response_sha256": "3a801024a7a07c5524252cd0dbdaf0cdaac816005ffe816d00ade6ca4e8a9771",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6675,
+            "completion_tokens": 20,
+            "total_tokens": 6695,
+            "prompt_tokens_details": {
+              "cached_tokens": 6544
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 82.26880622409966,
+            "decode_tokens_per_sec": 17.67714180945654,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2695.993917,
+          "client_e2e_ms": 2739.759,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6544,
+            "cached_tokens": 6544,
+            "restored_sha256": "5740c11f8f6247a3cda2e227a75c4ed6ca43def71fb5478b2b52cde3267edecd",
+            "previous_prompt_tokens": 6457,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2682.0957500000004,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 42.727708,
+          "done_count": 1,
+          "unary_sha256": "b5a6529a32e48446bde34d637664f032778517004a62ba3fd557fb920e0d3632"
+        },
+        {
+          "rank": 2,
+          "turn": 4,
+          "phase": "call",
+          "request_sha256": "657ea96c586291f70a31ddc1c4f3d39a963eada74e5d3d2806cbeffa7d6b979e",
+          "response_sha256": "09f27fdc0dfbf5b2ec9e29a1bf7dd36972a115fc187bf4f0291941129cb483e9",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6891,
+            "completion_tokens": 105,
+            "total_tokens": 6996,
+            "prompt_tokens_details": {
+              "cached_tokens": 6695
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 95.938288201259,
+            "decode_tokens_per_sec": 23.04466581719595,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6613.701083,
+          "client_e2e_ms": 6614.532416,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6695,
+            "cached_tokens": 6695,
+            "restored_sha256": "6d54224dca71e9112c982928785c520daa4cb4bfbadd1ec4c90358d9fda81e5a",
+            "previous_prompt_tokens": 6675,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6600.543958,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "090d24c7911240848c1f802132fb789224c0ec21d739aa960adfafbe2ee73cbe"
+        },
+        {
+          "rank": 2,
+          "turn": 4,
+          "phase": "result",
+          "request_sha256": "99ac0764d46f6012a007f9119afc14d78b24dfadb01589d1530e7b2d608223fa",
+          "response_sha256": "4fcad36d082ee3d9b88c14c4e0b5839b706a61e10f56ccc49bdb81a20f5337cb",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7366,
+            "completion_tokens": 57,
+            "total_tokens": 7423,
+            "prompt_tokens_details": {
+              "cached_tokens": 6995
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 119.05505903373982,
+            "decode_tokens_per_sec": 29.32041578555302,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 4215.411958,
+          "client_e2e_ms": 5963.225708,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6995,
+            "cached_tokens": 6995,
+            "restored_sha256": "7e0aa66c556f09075095e8f59877836d39c8a7d1a8a66c6c73c2b374abc31efa",
+            "previous_prompt_tokens": 6891,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 3312.7086249999998,
+          "semantic_events": 38,
+          "max_semantic_gap_ms": 512.397916,
+          "done_count": 1,
+          "unary_sha256": "8a76dd024888368e0cf0e846b37f7cc46a88b01e3064ee45cce1ecbea728b5e6"
+        },
+        {
+          "rank": 2,
+          "turn": 5,
+          "phase": "call",
+          "request_sha256": "eb84a7ee53474e0397c94a35eba78b838229d5ed2b9caab4e853a9757fc8a918",
+          "response_sha256": "0396145d4b5fcecd152d22b6655090583cb39ecf5a9f54540ffa30ee5d9fb863",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 7616,
+            "completion_tokens": 94,
+            "total_tokens": 7710,
+            "prompt_tokens_details": {
+              "cached_tokens": 7423
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 84.8938986509595,
+            "decode_tokens_per_sec": 23.477300625599952,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6291.175375,
+          "client_e2e_ms": 6291.62675,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7423,
+            "cached_tokens": 7423,
+            "restored_sha256": "c4d2f8b003e4b936c670586ed3e7afb5b51fa10ef5fd503fd25e8c719df85bc6",
+            "previous_prompt_tokens": 7366,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6277.361083,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "aeae8aee4fe9be0acc4f7c8074d9e5abbd25c07b5e950b8e9eb2b2e035686fd3"
+        },
+        {
+          "rank": 2,
+          "turn": 5,
+          "phase": "result",
+          "request_sha256": "922e830903759d056ab4e13bfd83276540f671eee07c1d5b92f1c191e0bb9a59",
+          "response_sha256": "c9e10fb803f74dc877ff28a9430d68b2a964bacce4d3582680ea0822238b1dba",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7733,
+            "completion_tokens": 55,
+            "total_tokens": 7788,
+            "prompt_tokens_details": {
+              "cached_tokens": 7709
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 18.02176804758592,
+            "decode_tokens_per_sec": 28.916166857338204,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 1540.02225,
+          "client_e2e_ms": 3244.187959,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7709,
+            "cached_tokens": 7709,
+            "restored_sha256": "b282c2f74f04141b2406a6fd8f894e42bcf666a93f2c3a698fee1b2023ac2108",
+            "previous_prompt_tokens": 7616,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 1529.855125,
+          "semantic_events": 36,
+          "max_semantic_gap_ms": 512.604375,
+          "done_count": 1,
+          "unary_sha256": "0d37c2f342b91ad6220a7fab7a6fc03150dafa55d89839442bf9f4150ccdb426"
+        },
+        {
+          "rank": 3,
+          "turn": -1,
+          "phase": "bootstrap",
+          "request_sha256": "7a273e756a02dd61065eed072bc451a5564f7d4ceaaa806bbc40be3b03015bcf",
+          "response_sha256": "9f81daea9c97ab8d72b101dbd3c77794cd4a9adf1cd555dcefe2bf92d72b5afa",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 4527,
+            "completion_tokens": 224,
+            "total_tokens": 4751,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 131.02715917389546,
+            "decode_tokens_per_sec": 27.364133222832322,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 34633.090167,
+          "client_e2e_ms": 42744.351542,
+          "prefix": {
+            "action": "reset",
+            "policy": "cold",
+            "lcp": 0,
+            "cached_tokens": 0,
+            "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "previous_prompt_tokens": 0,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 34625.770584,
+          "semantic_events": 178,
+          "max_semantic_gap_ms": 525.342291,
+          "done_count": 1,
+          "unary_sha256": "8abf65e37b07093d122819c0f696d53402fb0587c6cafed651dfb658d64528c2"
+        },
+        {
+          "rank": 3,
+          "turn": 0,
+          "phase": "call",
+          "request_sha256": "dabcb8d08db1715c9f772f7ca1468de481501435e54971325270139180353355",
+          "response_sha256": "9aba641ea1c8b565b50aad83dd9d7675728437acd3b3ff4fb7e3c7e40d413db2",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 4939,
+            "completion_tokens": 92,
+            "total_tokens": 5031,
+            "prompt_tokens_details": {
+              "cached_tokens": 4751
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 80.53495629159302,
+            "decode_tokens_per_sec": 26.59377947650362,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5808.513959,
+          "client_e2e_ms": 5808.747667,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 4751,
+            "cached_tokens": 4751,
+            "restored_sha256": "2cb089a00a190e4ba859e7506960d5e6b569ab4e41af63887dd52bc414e01d75",
+            "previous_prompt_tokens": 4527,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5793.916625,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "036e6c0ba9533fb15dc9dade079e5b719a6b7d441d311b035751232ad40c06f0"
+        },
+        {
+          "rank": 3,
+          "turn": 0,
+          "phase": "result",
+          "request_sha256": "15127717c55a909196d264f893e53f7a9004a687a25343f03cbbd153d0019623",
+          "response_sha256": "401d47aa2379637e03b6bacd3f77470d265034cb12f3fe6502d485c05af09616",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5064,
+            "completion_tokens": 20,
+            "total_tokens": 5084,
+            "prompt_tokens_details": {
+              "cached_tokens": 5030
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 16.714123717206366,
+            "decode_tokens_per_sec": 21.737544421011673,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2799.682083,
+          "client_e2e_ms": 2962.286875,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5030,
+            "cached_tokens": 5030,
+            "restored_sha256": "e2584ee2202ec122f80b5c5e448239df3f2c232cc1462c08c302b6b7f36cbce7",
+            "previous_prompt_tokens": 4939,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2792.05075,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 162.237375,
+          "done_count": 1,
+          "unary_sha256": "b7498c402c29ff863cf928ca054a9ffb2f4e70a381eb6819e5172b424af2371e"
+        },
+        {
+          "rank": 3,
+          "turn": 1,
+          "phase": "call",
+          "request_sha256": "a14a52947c43a8f621d9c01515717af0efb5e3cd855c0a61be38cfc7845b5c43",
+          "response_sha256": "c8d27035675d5cf522427322c0fc55174d512c529370244f7979ffaa616d8576",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5324,
+            "completion_tokens": 149,
+            "total_tokens": 5473,
+            "prompt_tokens_details": {
+              "cached_tokens": 5084
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 88.88862689789154,
+            "decode_tokens_per_sec": 24.49743337455775,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 8789.321208,
+          "client_e2e_ms": 8789.851333,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5084,
+            "cached_tokens": 5084,
+            "restored_sha256": "66d499b3e3203c74dcf019df39afbc046fe7c2614194cf95e35af60b786012c4",
+            "previous_prompt_tokens": 5064,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 8782.309291000001,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "86028890087f4594e900723ffb0fb53ecefc5332bb3db27d090938e705bc450f"
+        },
+        {
+          "rank": 3,
+          "turn": 1,
+          "phase": "result",
+          "request_sha256": "7c9bd0b466859ee78498f889ad24d825cc100f02f96ad0173a97243bea419eea",
+          "response_sha256": "ec3e1946ea02b71f4bf37d29f4b137a02000c3231281c5473b86073f7c88df9b",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 5523,
+            "completion_tokens": 20,
+            "total_tokens": 5543,
+            "prompt_tokens_details": {
+              "cached_tokens": 5472
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 37.560753137289524,
+            "decode_tokens_per_sec": 25.446271946216758,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2105.813667,
+          "client_e2e_ms": 2152.021834,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5472,
+            "cached_tokens": 5472,
+            "restored_sha256": "dd899224bfc5fac1a391e3e508d58cba81365780c52d9c5b92c7641022aa2392",
+            "previous_prompt_tokens": 5324,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2098.3393330000004,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 45.416542,
+          "done_count": 1,
+          "unary_sha256": "111b296da526f92d0c9f379b4687ea9aa2b59c9013ebef428390c4d2f27ae7c7"
+        },
+        {
+          "rank": 3,
+          "turn": 2,
+          "phase": "call",
+          "request_sha256": "ddba60c273c4d2890fddea7d3c209073836b6c069af437a602eb0f3beb1efd04",
+          "response_sha256": "a24d1bcf84a561ffefc20130ee689ffdf7247e4552dc010f3c6c8dedc4a89b4b",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 5916,
+            "completion_tokens": 256,
+            "total_tokens": 6172,
+            "prompt_tokens_details": {
+              "cached_tokens": 5543
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 102.28043671984953,
+            "decode_tokens_per_sec": 24.02169102323492,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 14316.848041,
+          "client_e2e_ms": 14317.2955,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 5543,
+            "cached_tokens": 5543,
+            "restored_sha256": "06615e77a1b4dbf03a7e3bc8143c4e1b66a643faa798e4a0f327b58401a2d316",
+            "previous_prompt_tokens": 5523,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 14303.892125,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "25defbb275c5c9be835336ce132899286bffcae45a90f75b35997a40cd81766a"
+        },
+        {
+          "rank": 3,
+          "turn": 2,
+          "phase": "result",
+          "request_sha256": "0e621b244ecb450a662a1533136fd292b7515bf8daa985557367a4abe4132434",
+          "response_sha256": "0fee0e6c24b89e48f3aeb26dc226415ca9c5d794f18cd775eeb8ab8ce6de9170",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6225,
+            "completion_tokens": 20,
+            "total_tokens": 6245,
+            "prompt_tokens_details": {
+              "cached_tokens": 6171
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 38.89532942723386,
+            "decode_tokens_per_sec": 24.80331489060945,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2157.476333,
+          "client_e2e_ms": 2203.079291,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6171,
+            "cached_tokens": 6171,
+            "restored_sha256": "4266cda047dc050ba69aa9aa517e13689b55ec62e05c5bca0d499c9506f20e6e",
+            "previous_prompt_tokens": 5916,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2149.588209,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 45.072958,
+          "done_count": 1,
+          "unary_sha256": "40d89fa31ab516be9a3a6f1a8626a31f958ae3d1acfb71096073a56692f86e3b"
+        },
+        {
+          "rank": 3,
+          "turn": 3,
+          "phase": "call",
+          "request_sha256": "000713073ab53487e8120c746809bad067bf24b39a6540e09dc75c509ad60702",
+          "response_sha256": "b541c05f1d343b09159fa23f970644c8c6b0b2c375b7691096a6eefa50c448c5",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6423,
+            "completion_tokens": 88,
+            "total_tokens": 6511,
+            "prompt_tokens_details": {
+              "cached_tokens": 6245
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 78.7195716124076,
+            "decode_tokens_per_sec": 24.169522835941947,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 5912.475708,
+          "client_e2e_ms": 5913.108375,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6245,
+            "cached_tokens": 6245,
+            "restored_sha256": "60c0b0b11e3e91ed4db1bf618f344fbcc4ca0c0b69ee0d236a091d471c94b3b2",
+            "previous_prompt_tokens": 6225,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 5902.143209,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "38c7a872280a9b389aba47b06c36a6c77798ca49acef8283aeaa4cb0912e7e57"
+        },
+        {
+          "rank": 3,
+          "turn": 3,
+          "phase": "result",
+          "request_sha256": "dbb14c38151a88ea807db99b943506c3758a5068c6177a9fcfdfae45a2568700",
+          "response_sha256": "98e4ad2f6f1d23021b27bfd7a9b3942757c67151978b5ce8cb125b42b4ea8890",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 6641,
+            "completion_tokens": 20,
+            "total_tokens": 6661,
+            "prompt_tokens_details": {
+              "cached_tokens": 6510
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 67.2071296787152,
+            "decode_tokens_per_sec": 25.79175447281412,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2696.022958,
+          "client_e2e_ms": 2738.872375,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6510,
+            "cached_tokens": 6510,
+            "restored_sha256": "231512bd67e9ba48bab95940cde84c594e64167ab8ca219d4dd0ac5b8af9f96c",
+            "previous_prompt_tokens": 6423,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2681.979584,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 42.642958,
+          "done_count": 1,
+          "unary_sha256": "52d3429a77229833d54756e6a9a01cf3b379fee18f3c8ba4b8de6bef74c7ae8d"
+        },
+        {
+          "rank": 3,
+          "turn": 4,
+          "phase": "call",
+          "request_sha256": "d84a6c11258fd320cf9f0e0cc78a9edfd23e1c66a00ef66bf4aeede5b7564dc4",
+          "response_sha256": "fb49014631e7125b387291d37f77b4a35cd8f2aaaf3ea8aea63137f37cc76fa1",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 6857,
+            "completion_tokens": 105,
+            "total_tokens": 6962,
+            "prompt_tokens_details": {
+              "cached_tokens": 6661
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 81.55403995980772,
+            "decode_tokens_per_sec": 25.017903687505406,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6613.476,
+          "client_e2e_ms": 6614.31475,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6661,
+            "cached_tokens": 6661,
+            "restored_sha256": "3bdd68cb334ba97ace9052c79d6ef2b39beff531a9eac45fd2d4520654df235d",
+            "previous_prompt_tokens": 6641,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6600.303,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "4a91e3fcfbd2c589f0a547a281bc3d9dcff439dbca4db276b088117360e53236"
+        },
+        {
+          "rank": 3,
+          "turn": 4,
+          "phase": "result",
+          "request_sha256": "9442acf0a8292716dbbb5217a29ddeb9d7ab9a3cb36602eb203289b4efe10e7a",
+          "response_sha256": "4f87b93145f37c19badb52e256b55b1ad4667c9f2fec5af913b4c24e1fa9ec5c",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7332,
+            "completion_tokens": 20,
+            "total_tokens": 7352,
+            "prompt_tokens_details": {
+              "cached_tokens": 6961
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 123.84823164200434,
+            "decode_tokens_per_sec": 17.086486991576898,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 4906.487792,
+          "client_e2e_ms": 5070.061333,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 6961,
+            "cached_tokens": 6961,
+            "restored_sha256": "e04fc0ae1ed228ec1e78edf3c86a1deba8c347cc96510f102efa6adfb4d5b603",
+            "previous_prompt_tokens": 6857,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 4002.861375,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 163.229166,
+          "done_count": 1,
+          "unary_sha256": "cc15ef5810a9a36ab009cb69160bb4210e424b0904ae218cfb30e792226fddc3"
+        },
+        {
+          "rank": 3,
+          "turn": 5,
+          "phase": "call",
+          "request_sha256": "404b4de340ffd466c1400e7e8321a283c51c82c99c96444ed48b6ac615c60a9d",
+          "response_sha256": "a32391cac53f4cb6246b6cbb5f86641d9c03a03a68d2464b24bd25d0fb52b98f",
+          "finish_reason": "tool_calls",
+          "usage": {
+            "prompt_tokens": 7545,
+            "completion_tokens": 94,
+            "total_tokens": 7639,
+            "prompt_tokens_details": {
+              "cached_tokens": 7352
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 89.56903948079209,
+            "decode_tokens_per_sec": 22.793257538029792,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 6291.335916,
+          "client_e2e_ms": 6292.044041,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7352,
+            "cached_tokens": 7352,
+            "restored_sha256": "cf1229dc8a724f87fe8ac6e3e524e1920bdeb08971ea9f188860285e039b1646",
+            "previous_prompt_tokens": 7332,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 6278.784583000001,
+          "semantic_events": 1,
+          "max_semantic_gap_ms": null,
+          "done_count": 1,
+          "unary_sha256": "74b8cc3fefd636387e85692afec173989725156e498e96ab8f4b1f5db8f51c70"
+        },
+        {
+          "rank": 3,
+          "turn": 5,
+          "phase": "result",
+          "request_sha256": "914e99449279b772e0ace8ca24fa62168376320c097b4def98422ab5989b9f32",
+          "response_sha256": "3a56cf48d8463bc8bf3ab1846d427c2047097cd19c19e4868cb1e8f6d8d40825",
+          "finish_reason": "stop",
+          "usage": {
+            "prompt_tokens": 7662,
+            "completion_tokens": 20,
+            "total_tokens": 7682,
+            "prompt_tokens_details": {
+              "cached_tokens": 7638
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 19.81036936640042,
+            "decode_tokens_per_sec": 16.994238285347702,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 2235.350792,
+          "client_e2e_ms": 2398.813625,
+          "prefix": {
+            "action": "live",
+            "policy": "B6-append",
+            "lcp": 7638,
+            "cached_tokens": 7638,
+            "restored_sha256": "8815cf7dbf345d5a06d5c7a0d3531935efd97669ba5bec73f29678c167422a9c",
+            "previous_prompt_tokens": 7545,
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8"
+          },
+          "server_ttft_ms": 2225.202625,
+          "semantic_events": 3,
+          "max_semantic_gap_ms": 163.115541,
+          "done_count": 1,
+          "unary_sha256": "1da8cc83f6b66e8738542616d166d3c87fec92ec9110bfd4f9e47f6f0d9f5970"
+        }
+      ],
+      "replay_count": 52,
+      "structured": {
+        "sum": 42,
+        "parity": "even"
+      },
+      "recovery": [
+        {
+          "counter_before": 1,
+          "counter_after": 2,
+          "transactions_at_disconnect": 3,
+          "transactions_after_rollback": 4,
+          "recovery_transactions": 10,
+          "usage": {
+            "prompt_tokens": 24001,
+            "completion_tokens": 75,
+            "total_tokens": 24076,
+            "prompt_tokens_details": {
+              "cached_tokens": 7547
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 510.0314957337342,
+            "decode_tokens_per_sec": 33.84268517849152,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 32346.46425,
+          "client_e2e_ms": 34514.956792,
+          "recovery_prefix": {
+            "prompt_sha256": "4605dfb2a5362588de46e4cc9202489858043740807f3cc247b7e86f8a83d9dd",
+            "committed_sha256": "dacf041685571d09ababc8731397a981d1f81474c98c84f72c840d0083dd9acf",
+            "restored_sha256": "f0e109742740fb8628cd3eff8a7fa71a683474e9e26a43a1768146289476e8a0",
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8",
+            "action": "live",
+            "policy": "0731-native-anchor",
+            "previous_prompt_tokens": 7555,
+            "lcp": 7573,
+            "cached_tokens": 7547
+          }
+        },
+        {
+          "counter_before": 2,
+          "counter_after": 3,
+          "transactions_at_disconnect": 3,
+          "transactions_after_rollback": 4,
+          "recovery_transactions": 10,
+          "usage": {
+            "prompt_tokens": 24010,
+            "completion_tokens": 78,
+            "total_tokens": 24088,
+            "prompt_tokens_details": {
+              "cached_tokens": 7558
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 507.62028884950627,
+            "decode_tokens_per_sec": 33.81879135956346,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 32495.574667,
+          "client_e2e_ms": 34753.667292,
+          "recovery_prefix": {
+            "prompt_sha256": "985bfbe03fd380e3a2eadd3235770b48ad93aac252be980b235000c1e5f5f5e3",
+            "committed_sha256": "4145f8c1e897e422f952f3586d6baafc9412d49486d906224973cf5eb186cd8e",
+            "restored_sha256": "017ac0ef6eb3cc54e157bed67b58c9049c5ad448527cc4172eb1b815fbfa6c45",
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8",
+            "action": "live",
+            "policy": "0731-native-anchor",
+            "previous_prompt_tokens": 7566,
+            "lcp": 7583,
+            "cached_tokens": 7558
+          }
+        },
+        {
+          "counter_before": 3,
+          "counter_after": 4,
+          "transactions_at_disconnect": 3,
+          "transactions_after_rollback": 4,
+          "recovery_transactions": 10,
+          "usage": {
+            "prompt_tokens": 24218,
+            "completion_tokens": 84,
+            "total_tokens": 24302,
+            "prompt_tokens_details": {
+              "cached_tokens": 7725
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 506.94788525733276,
+            "decode_tokens_per_sec": 34.00749020801687,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 32619.9235,
+          "client_e2e_ms": 35041.802541,
+          "recovery_prefix": {
+            "prompt_sha256": "92b07363da4f1686de66f2482a82c1668d8634b9845ceff49be736847bf550bb",
+            "committed_sha256": "8a3a390321d194ef9df794c96996750ac24c5af2da12509a44b80d18494e21ad",
+            "restored_sha256": "32ae77c2dae9d58b26f0d33e0ac2b6552b16f7b170175180be03317d385a98ce",
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8",
+            "action": "live",
+            "policy": "0731-native-anchor",
+            "previous_prompt_tokens": 7733,
+            "lcp": 7788,
+            "cached_tokens": 7725
+          }
+        },
+        {
+          "counter_before": 4,
+          "counter_after": 5,
+          "transactions_at_disconnect": 3,
+          "transactions_after_rollback": 4,
+          "recovery_transactions": 10,
+          "usage": {
+            "prompt_tokens": 24112,
+            "completion_tokens": 85,
+            "total_tokens": 24197,
+            "prompt_tokens_details": {
+              "cached_tokens": 7654
+            }
+          },
+          "rates": {
+            "prefill_tokens_per_sec": 509.241978936575,
+            "decode_tokens_per_sec": 33.83012540827489,
+            "source": "hf2q per-request server durations, not additive across slots"
+          },
+          "semantic_ttft_ms": 32404.526292,
+          "client_e2e_ms": 34869.795667,
+          "recovery_prefix": {
+            "prompt_sha256": "59dd92ba712cd5f411030c8fa1863eceb12884ee920ad32252b2412145fc4e77",
+            "committed_sha256": "f896658edc551f825157d264ce10cf500b1b179439d680f4cec44728eb719d28",
+            "restored_sha256": "5f34486b13b7aaaed2a9977fd44c92062776cd634f2dea2bc1ad1cb76c6d2413",
+            "fingerprint": "f8aceaa31ba1e1fe2388100d49934c912c590ae0cda41822adfa657d2d9ca1c8",
+            "action": "live",
+            "policy": "0731-native-anchor",
+            "previous_prompt_tokens": 7662,
+            "lcp": 7682,
+            "cached_tokens": 7654
+          }
+        }
+      ],
+      "unary_retries": [
+        {
+          "source": "proxy-0/000001",
+          "usage": {
+            "prompt_tokens": 4864,
+            "completion_tokens": 92,
+            "total_tokens": 4956,
+            "prompt_tokens_details": {
+              "cached_tokens": 4856
+            }
+          },
+          "timings": {
+            "prefill_time_secs": 0.124444417,
+            "decode_time_secs": 2.431152833,
+            "total_time_secs": 2.566537042,
+            "time_to_first_token_ms": 124.444417,
+            "prefill_tokens_per_sec": 64.28572846301333,
+            "decode_tokens_per_sec": 37.84212935986982,
+            "gpu_sync_count": 92,
+            "gpu_dispatch_count": 204547
+          },
+          "client_e2e_ms": 2570.588959
+        },
+        {
+          "source": "proxy-1/000001",
+          "usage": {
+            "prompt_tokens": 4891,
+            "completion_tokens": 92,
+            "total_tokens": 4983,
+            "prompt_tokens_details": {
+              "cached_tokens": 4883
+            }
+          },
+          "timings": {
+            "prefill_time_secs": 0.119783333,
+            "decode_time_secs": 2.430529375,
+            "total_time_secs": 2.561303333,
+            "time_to_first_token_ms": 119.783333,
+            "prefill_tokens_per_sec": 66.78725495140463,
+            "decode_tokens_per_sec": 37.85183628977946,
+            "gpu_sync_count": 92,
+            "gpu_dispatch_count": 204613
+          },
+          "client_e2e_ms": 2565.344125
+        },
+        {
+          "source": "proxy-2/000001",
+          "usage": {
+            "prompt_tokens": 4930,
+            "completion_tokens": 92,
+            "total_tokens": 5022,
+            "prompt_tokens_details": {
+              "cached_tokens": 4922
+            }
+          },
+          "timings": {
+            "prefill_time_secs": 0.119811625,
+            "decode_time_secs": 2.434225334,
+            "total_time_secs": 2.565086292,
+            "time_to_first_token_ms": 119.811625,
+            "prefill_tokens_per_sec": 66.77148398579854,
+            "decode_tokens_per_sec": 37.79436468554969,
+            "gpu_sync_count": 92,
+            "gpu_dispatch_count": 204673
+          },
+          "client_e2e_ms": 2569.16125
+        },
+        {
+          "source": "proxy-3/000001",
+          "usage": {
+            "prompt_tokens": 4939,
+            "completion_tokens": 92,
+            "total_tokens": 5031,
+            "prompt_tokens_details": {
+              "cached_tokens": 4931
+            }
+          },
+          "timings": {
+            "prefill_time_secs": 0.119882917,
+            "decode_time_secs": 2.434480833,
+            "total_time_secs": 2.56531975,
+            "time_to_first_token_ms": 119.882917,
+            "prefill_tokens_per_sec": 66.73177630470903,
+            "decode_tokens_per_sec": 37.79039816330319,
+            "gpu_sync_count": 92,
+            "gpu_dispatch_count": 204673
+          },
+          "client_e2e_ms": 2569.378209
+        }
+      ]
+    }
+  },
+  "model": {
+    "sha256": "90c9954d671535eda2a4cd4cf138a52f7491593beea5eab3e47fa277c9871147",
+    "bytes": 107431343264
+  },
+  "trace_sha256": "1c2ba41f5fd14b8e51378610122ce5babb6508c86e72478fe15ea420a4904df8"
+}

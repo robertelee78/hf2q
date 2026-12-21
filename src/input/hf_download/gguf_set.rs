@@ -9,9 +9,11 @@ use crate::model_spec::RepositoryModelSpec;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
-pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
-pub(crate) const B2_REVISION: &str = "8a6ec9cf118e785a362ea94ee123c61c70553be6";
-const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
+pub(super) mod admission;
+
+pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF";
+pub(crate) const B2_REVISION: &str = "d84dcdef7b153330554f89c54070152486b12b8f";
+pub(crate) const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +162,16 @@ impl HubGgufSet {
 
     /// Authenticate every complete member through the native downloader's retained
     /// exact-byte proof. No first-shard/concatenated digest is accepted here.
+    #[cfg(test)]
     pub(crate) fn verify_paths(&self, paths: &[PathBuf]) -> Result<VerifiedHubSet> {
+        self.verify_prefetched_paths(paths, &[])
+    }
+
+    fn verify_prefetched_paths(
+        &self,
+        paths: &[PathBuf],
+        prefixes: &[admission::Prefix],
+    ) -> Result<VerifiedHubSet> {
         self.validate()?;
         ensure!(
             paths.len() == self.members.len(),
@@ -174,6 +185,9 @@ impl HubGgufSet {
                 return Err(SetError::Payload(member.filename.clone()).into());
             }
             retained.push(file);
+        }
+        for (prefix, file) in prefixes.iter().zip(&retained) {
+            prefix.verify(file)?;
         }
         verify_native_members(&self.members, paths, &retained)?;
         Ok(VerifiedHubSet {
@@ -315,14 +329,15 @@ pub(super) fn locked_catalog_records(
         SetError::LockMismatch("revision".into())
     );
     let locked = locked_files()?;
-    let actual: BTreeSet<_> = inventory
-        .iter()
-        .filter(|name| name.ends_with(".gguf"))
-        .map(String::as_str)
-        .collect();
-    let expected: BTreeSet<_> = locked.keys().map(String::as_str).collect();
+    // Match the resolver's case-insensitive extension filter before any HEAD.
+    // Both collections are ordered; repository-relative paths remain exact.
+    let actual = inventory.iter().filter(|name| {
+        name.as_bytes()
+            .last_chunk::<5>()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(b".gguf"))
+    });
     ensure!(
-        actual == expected,
+        actual.eq(locked.keys()),
         SetError::LockMismatch("repository GGUF inventory".into())
     );
     Ok(Some(locked))
@@ -508,7 +523,7 @@ pub(crate) fn download_set(
     set: &HubGgufSet,
     progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<VerifiedHubSet> {
-    set.validate()?;
+    let prefixes = admission::preflight(set)?;
     let cache_dir = resolve_hf_cache_dir();
     let uncached = set.members.iter().try_fold(0_u64, |sum, member| {
         let bytes = if cached_hub_file_path(
@@ -542,7 +557,7 @@ pub(crate) fn download_set(
         };
         paths.push(path);
     }
-    set.verify_paths(&paths)
+    set.verify_prefetched_paths(&paths, &prefixes)
 }
 
 #[cfg(test)]

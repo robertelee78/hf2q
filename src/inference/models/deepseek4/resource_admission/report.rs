@@ -86,9 +86,11 @@ impl ResourcePlan {
         }
         if let Some(budget) = kv_cache_budget_bytes {
             let one_slot = self.planned_kv_bytes / u64::from(self.envelope.slots);
-            if one_slot > budget {
+            if self.shared_kv.is_some() && budget > 0 && self.planned_kv_bytes > budget {
+                writeln!(text, "Insufficient KV-cache budget: V4.1 reserves all {} slots at load ({} bytes)", self.envelope.slots, self.planned_kv_bytes)?;
+            } else if budget > 0 && one_slot > budget {
                 writeln!(text, "Warning: one full-context slot is estimated to exceed the shared KV-cache budget")?;
-            } else if self.planned_kv_bytes > budget {
+            } else if budget > 0 && self.planned_kv_bytes > budget {
                 writeln!(text, "Warning: all {} slots at full context are estimated to exceed the shared KV-cache budget; admission remains demand-based", self.envelope.slots)?;
             }
         }
@@ -145,7 +147,7 @@ impl ResourcePlan {
             )?;
         }
         if self.architecture == "deepseek41" {
-            writeln!(text, "Serving remains unsupported: resource fit does not qualify the V4.1 inference graph")?;
+            writeln!(text, "V4.1 capacity estimate only: resource fit does not authorize serving")?;
         }
         writeln!(text, "Static load accounting does not bound arbitrary accumulated logprob results or grammar/container complexity")?;
         writeln!(text, "No iogpu/sysctl writes or implicit changes to context, slots, numerical profile or quality")?;

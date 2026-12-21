@@ -1,0 +1,1217 @@
+//! Exact Flash-1017 graph. The verifier and executor are shared; each active
+//! slot owns its cache, history and cross-layer arena.
+
+mod attention;
+mod ced;
+mod compressor;
+mod draft;
+mod draft_heads;
+#[cfg(test)]
+pub(crate) mod draft_tests;
+mod ffn;
+mod gather;
+pub(crate) mod graft;
+mod hc;
+ mod image;
+pub(crate) mod imatrix;
+ mod index;
+mod joint;
+pub(crate) use joint::Flight;
+#[cfg(test)]
+mod joint_tests;
+mod linear;
+mod served;
+pub(crate) mod steering;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod trace;
+
+use super::cache::flash1017::{
+    arena::{Forward, ForwardArena},
+    identity::*,
+    storage::Storage,
+    Cache, Progress, VerifiedPools,
+};
+use super::engram::{
+    reader::{EngramPrefetch, EngramReader, EngramReaderConfig, ENGRAM_TABLE_NAME},
+    MAX_ENGRAM_CHUNK_TOKENS,
+};
+use super::forward::EmbeddingArena;
+use super::forward_support::{alloc, alloc_persistent, LayerScratch};
+use super::layer_plan::LayerPlan;
+use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
+use crate::inference::glp::flash1017::{BoundPolicy, BoundStandard, Policy};
+use crate::inference::glp::{BoundGlp, GlpHookPoint};
+use crate::serve::gpu::GpuContext;
+use anyhow::{ensure, Context, Result};
+use attention::Rotary;
+use ced::{Intent, Step};
+use draft::GraphWeights;
+pub use draft::{Draft, DraftBlock, MainTaps};
+use gather::LayerRows;
+use half::slice::HalfFloatSliceExt;
+use image::ImageRows;
+pub(crate) use image::ImageSpan;
+use mlx_native::gguf::GgufFile;
+use mlx_native::graph::GraphSession;
+use mlx_native::ops::deepseek41::DeepSeek41Shape;
+use mlx_native::ops::deepseek41_activation_quant::DeepSeek41ActivationFormat;
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxBufferPool, MlxDevice};
+use served::Served;
+use std::sync::Arc;
+
+const SPAN: usize = 256;
+// Three layers cover the host time to encode the rest of a decode tick.
+const DECODE_PREFIX_LAYERS: usize = 3;
+
+/// One prompt or serial decode, one working set. A smaller final replay
+/// can reuse exact buckets from the settled text encoder.
+#[derive(Default)]
+pub(crate) struct PromptScratch<'a> {
+    calibration: Option<steering::Hook<'a>>,
+    pub(crate) scheduled_rows: usize,
+    pub(crate) next: &'a [u32],
+    primed: bool,
+    primed_seed: bool,
+    verification: Option<(&'a Draft, &'a mut Option<draft::Projected>)>,
+    wide_lead: bool,
+    #[cfg(test)]
+    disable_wide_lead: bool,
+    rows: usize,
+    embedding: Option<EmbeddingArena>,
+    compact_ids: Option<MlxBuffer>,
+    compact_state: Option<MlxBuffer>,
+    pool: MlxBufferPool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISABLE_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_DIRECT_GATHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEAD_SUBMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+enum HeadOutput {
+    Owned,
+    ProposalScratch,
+}
+
+enum Gather<'a> {
+    Reading(EngramPrefetch<'a>),
+    Staged(EngramPrefetch<'a>, &'a [u64], usize),
+    Verifying(EngramPrefetch<'a>),
+    Ready(&'a [half::bf16]),
+    AfterFirst(&'a mut EngramReader, &'a [u64]),
+}
+
+#[derive(Default)]
+pub struct Modifiers {
+    pub(crate) glp: Option<Policy>,
+    pub(crate) graft: Option<graft::Bank>,
+}
+
+pub struct Flash1017 {
+    cfg: Arc<Deepseek4Config>,
+    shape: DeepSeek41Shape,
+    weights: Deepseek4Weights,
+    served: Option<Served>,
+    ctx: GpuContext,
+    reader: EngramReader,
+    hashes: Vec<u64>,
+    arena: ForwardArena,
+    proposal_pool: Option<MlxBufferPool>,
+    cache: Cache,
+    extra_slots: Vec<joint::Slot>,
+    encode_scratch: Option<joint::EncodeScratch>,
+    identity: CacheIdentity,
+    glp: Option<BoundPolicy>,
+    max_rows: usize,
+    // Physical capacity before restricting joint work to its normal budget.
+    solo_rows: usize,
+    flash: bool,
+}
+
+struct Encode<'a, 'g> {
+    session: &'a mut GraphSession<'g>,
+    registry: &'a mut KernelRegistry,
+    device: &'a MlxDevice,
+    cfg: &'a Deepseek4Config,
+    weights: GraphWeights<'a>,
+    served: Option<&'a Served>,
+    split_router: bool,
+    floor: Option<usize>,
+    shape: DeepSeek41Shape,
+    start: usize,
+    rows: usize,
+    invalid: &'a MlxBuffer,
+    rotary: &'a Rotary,
+}
+
+impl Flash1017 {
+    /// The caller has authenticated the ordered shard set, its excluded table
+    /// member, and reserved the requested context and scratch envelope.
+    pub fn load(
+        gguf: GgufFile,
+        ctx: GpuContext,
+        identity: CacheIdentity,
+        context: usize,
+        max_rows: usize,
+        modifiers: Modifiers,
+    ) -> Result<Self> {
+        let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
+        Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)
+    }
+
+    pub(crate) fn load_dspark(
+        gguf: GgufFile,
+        companion: &GgufFile,
+        ctx: GpuContext,
+        identity: CacheIdentity,
+        context: usize,
+        max_rows: usize,
+        modifiers: Modifiers,
+    ) -> Result<(Self, Draft)> {
+        use super::dspark::{DsparkTargetWeights, DsparkWeights};
+        let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
+        let mut model = Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)?;
+        let device = model.ctx.device().clone();
+        let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
+        let mut weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
+        if model.served.is_some()
+            && matches!(model.shape, DeepSeek41Shape::Main)
+            && model.ctx.device().name() == "Apple M5 Ultra"
+            && weights.storage() == super::dspark::DsparkStorage::Bf16
+        {
+            weights.pack_projections(model.ctx.split().1)?;
+        }
+        let draft = Draft::new(&model, Arc::new(weights))?;
+        ensure!(
+            draft.block_size() == 5 && max_rows >= 6,
+            "DSpark requires five proposals and six verification rows"
+        );
+        Ok((model, draft))
+    }
+
+    fn load_graph(
+        gguf: &GgufFile,
+        mut ctx: GpuContext,
+        identity: CacheIdentity,
+        context: usize,
+        max_rows: usize,
+        modifiers: Modifiers,
+    ) -> Result<Self> {
+        let Modifiers { glp, graft } = modifiers;
+        ensure!(
+            identity.graft_sha256 == graft.as_ref().map(graft::Bank::digest)
+                && (graft.is_none() || identity.is_approximate()),
+            "Flash-1214 graft and served cache identity disagree"
+        );
+        ensure!(
+            identity.glp_sha256.as_ref() == glp.as_ref().map(Policy::cache_identity),
+            "Flash-1017 GLP and cache identity disagree"
+        );
+        let served = identity.replay == ReplayPolicy::CedLastWindow;
+        ensure!(
+            if served {
+                identity.attention == AttentionPrecision::F16
+                    && identity.flash_attention
+                    && identity.output_head == OutputHead::Q8Group64
+            } else {
+                identity.attention == AttentionPrecision::Bf16
+                    && identity.output_head == OutputHead::AsLoaded
+            } && match identity.draft {
+                DraftPolicy::Disabled => true,
+                DraftPolicy::Dspark {
+                    exact_rows,
+                    adaptive,
+                    depth: 1..=5,
+                    ..
+                } => exact_rows != served && adaptive == served,
+                _ => false,
+            },
+            "inconsistent Flash-1017 execution profile"
+        );
+        ensure!(
+            (1..=MAX_ENGRAM_CHUNK_TOKENS.min(context)).contains(&max_rows),
+            "invalid V4.1 query capacity"
+        );
+        ensure!(
+            gguf.metadata_string("hf2q.quantization.profile")
+                == Some(crate::convert::quant_selector::Deepseek41Profile::Lossless.name()),
+            "V4.1 full forward requires lossless weights"
+        );
+        let cfg = Arc::new(Deepseek4Config::from_gguf(gguf)?);
+        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+            anyhow::bail!("expected DeepSeek-V4.1")
+        };
+        let shape = [DeepSeek41Shape::Main, DeepSeek41Shape::SyntheticMain]
+            .into_iter()
+            .find(|s| {
+                cfg.hidden_size as usize == s.hidden_dim()
+                    && cfg.num_experts as usize == s.experts()
+                    && cfg.expert_intermediate_size as usize == s.intermediate_dim()
+                    && cfg.num_experts_per_tok as usize == s.top_k()
+            })
+            .context("unsupported V4.1 verifier geometry")?;
+        let glp = glp
+            .map(|policy| {
+                ensure!(
+                    cfg.hidden_size == 5120 && cfg.num_hidden_layers == 40,
+                    "Flash-1017 GLP requires the full checkpoint geometry"
+                );
+                let report = policy.report();
+                let alpha = policy.alpha();
+                let bound = policy.bind(ctx.device())?;
+                match &bound {
+                    BoundPolicy::Native(native) => tracing::info!(
+                        hook = native.vector.hook_point.as_str(),
+                        mode = ?native.mode(),
+                        alpha,
+                        layers = ?native.vector.layers.keys(),
+                        cache_identity = %hex::encode(identity.glp_sha256.expect("checked GLP key")),
+                        "bound Flash-1017 GLP"
+                    ),
+                    BoundPolicy::Standard(_) => tracing::info!(
+                        alpha,
+                        policy = %report,
+                        cache_identity = %hex::encode(identity.glp_sha256.expect("checked GLP key")),
+                        "bound Flash-1214 standard GLP"
+                    ),
+                }
+                Ok::<_, anyhow::Error>(bound)
+            })
+            .transpose()?;
+        ensure!(
+            cfg.num_attention_heads == 64
+                && cfg.sliding_window == 128
+                && cfg.rope_head_dim == 64
+                && cfg.hyper_connection_sinkhorn_iterations == 20
+                && cfg.hyper_connection_epsilon == 1e-6,
+            "unsupported V4.1 attention or HC geometry"
+        );
+        let max_selected_rows = extra.engram.output_len(max_rows)?;
+        let reader = EngramReader::new(
+            gguf,
+            EngramReaderConfig {
+                max_selected_rows,
+                workers: max_selected_rows.min(EngramReaderConfig::FLASH1017_WORKERS),
+                ..Default::default()
+            },
+        )?;
+        let device = ctx.device();
+        let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
+        let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
+        let mut weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
+        if served && matches!(shape, DeepSeek41Shape::Main) {
+            weights.compact_served(cfg.layer_plans.len())?;
+        }
+        let served = served
+            .then(|| Served::load(&cfg, &weights, &mut ctx, graft, context))
+            .transpose()?;
+        Ok(Self {
+            cfg,
+            proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
+            served,
+            shape,
+            weights,
+            ctx,
+            reader,
+            hashes: vec![0; max_selected_rows],
+            arena,
+            cache,
+            extra_slots: Vec::new(),
+            encode_scratch: None,
+            identity,
+            glp,
+            max_rows,
+            solo_rows: max_rows,
+            flash: identity.flash_attention,
+        })
+    }
+
+    pub fn cache(&mut self) -> &mut Cache {
+        &mut self.cache
+    }
+
+    /// A single token uses the same layer loop and cache as a matrix append.
+    /// Publish neither hashes nor cursors until all GPU work has completed.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        self.forward_vision(tokens, &[], &mut PromptScratch::default())
+    }
+
+    pub(crate) fn forward_vision(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+        scratch: &mut PromptScratch<'static>,
+    ) -> Result<MlxBuffer> {
+        ensure!(!self.identity.has_draft(), "DSpark requires target capture");
+        self.forward_inner(tokens, images, None, Step::All, None, scratch)?
+            .context("missing target logits")
+    }
+
+    /// Retain the three attention inputs only when a drafter consumes them.
+    pub fn forward_with_taps(&mut self, tokens: &[u32]) -> Result<(MlxBuffer, MainTaps)> {
+        self.forward_vision_with_taps(tokens, &[])
+    }
+
+    pub(crate) fn forward_vision_with_taps(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+    ) -> Result<(MlxBuffer, MainTaps)> {
+        let taps = MainTaps::allocate(self, tokens.len())?;
+        let logits = self
+            .forward_inner(
+                tokens,
+                images,
+                Some(&taps),
+                Step::All,
+                None,
+                &mut PromptScratch::default(),
+            )?
+            .context("missing verification logits")?;
+        Ok((logits, taps))
+    }
+
+    pub(crate) fn verify_block(
+        &mut self,
+        tokens: &[u32],
+        predicted: bool,
+        draft: Option<&Draft>,
+    ) -> Result<(MlxBuffer, MainTaps, VerifiedPools)> {
+        ensure!(
+            tokens.len() <= ced::WINDOW,
+            "verification exceeds attention ring"
+        );
+        let mut taps = MainTaps::allocate(self, tokens.len())?;
+        let mut projected = None;
+        let mut pools = VerifiedPools::new();
+        let logits = self
+            .forward_inner(
+                tokens,
+                &[],
+                Some(&taps),
+                Step::All,
+                (tokens.len() > 1).then_some(&mut pools),
+                &mut PromptScratch {
+                    primed_seed: predicted && self.served.is_some(),
+                    verification: draft.map(|d| (d, &mut projected)),
+                    ..Default::default()
+                },
+            )?
+            .context("missing verification logits")?;
+        taps.projected = projected;
+        Ok((logits, taps, pools))
+    }
+
+    pub(crate) fn prompt_chunk(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+        remaining: usize,
+        draft: Option<&Draft>,
+        scratch: &mut PromptScratch<'_>,
+    ) -> Result<Option<MlxBuffer>> {
+        ensure!(
+            self.identity.has_draft() == draft.is_some(),
+            "V4.1 prompt draft mismatch"
+        );
+        let step = Step::plan(
+            &self.cache,
+            self.served.is_some(),
+            tokens.len(),
+            Intent::Prompt { remaining },
+            self.max_rows,
+        )?;
+        if scratch.rows != tokens.len() || step != Step::Encode || !images.is_empty() {
+            scratch.embedding = None;
+            scratch.compact_ids = None;
+            scratch.compact_state = None;
+        }
+        let capture = remaining == 0 && images.is_empty();
+        self.cache.prepare_cut(
+            self.ctx.device(),
+            tokens.len(),
+            self.served.as_ref().filter(|_| capture).map(|s| s.split),
+        )?;
+        tracing::debug!(
+            start = self.cache.position(),
+            rows = tokens.len(),
+            remaining,
+            ?step,
+            draft = draft.is_some(),
+            "Flash-1017 prompt route"
+        );
+        let mut taps = None;
+        let rows = if step == Step::Replay {
+            ced::WINDOW
+        } else {
+            tokens.len()
+        };
+        if draft.is_some() && step != Step::Encode {
+            taps = Some(MainTaps::for_suffix(self, tokens.len(), rows)?);
+        }
+        if scratch.rows != tokens.len() {
+            // Only carry a settled, primed lead into its exact planned growth.
+            // A supervisor split or a different route starts with an empty pool.
+            let grow = scratch.wide_lead
+                && scratch.primed
+                && scratch.rows == 4096
+                && tokens.len() == 8192
+                && tokens.len() == scratch.scheduled_rows
+                && step == Step::Encode
+                && images.is_empty();
+            let replay = step == Step::Replay
+                && remaining == 0
+                && tokens.len() >= 2048
+                && tokens.len() < scratch.rows
+                && self.served.is_some()
+                && images.is_empty()
+                && (draft.is_none() || self.ctx.device().name() == "Apple M5 Ultra")
+                && self.glp.is_none()
+                && scratch.calibration.is_none()
+                && matches!(self.shape, DeepSeek41Shape::Main);
+            if grow || replay {
+                scratch.pool.carry_over()?;
+            } else {
+                scratch.pool.clear();
+            }
+            scratch.rows = tokens.len();
+        }
+        // Only GPU-written layer temporaries enter this pool. forward_inner
+        // settles the submission before the next chunk can borrow it.
+        // A supervisor may subdivide a scheduled chunk. Its first subspan
+        // neither consumes the full gather nor precedes the planned successor.
+        if tokens.len() != scratch.scheduled_rows {
+            scratch.primed = false;
+            scratch.next = &[];
+        }
+        // Replay consumes the full text gather before narrowing to its
+        // decoder window. Only the producer needs to be an Encode step.
+        if step != Step::Encode {
+            scratch.next = &[];
+        }
+        // Encode does not capture draft taps. Reserve only for a second
+        // full-width Encode, never for the Replay that seeds draft windows.
+        scratch.wide_lead = tokens.len() == 4096
+            && scratch.next.len() == 8192
+            && remaining >= scratch.next.len() + ced::MIN_SPAN
+            && self.cache.position() == 0;
+        #[cfg(test)]
+        if scratch.disable_wide_lead {
+            scratch.wide_lead = false;
+        }
+        let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None, scratch)?;
+        if let (Some(draft), Some(taps)) = (draft, taps) {
+            draft.capture(self, &taps, 0..rows)?;
+        }
+        Ok(logits)
+    }
+
+    fn forward_inner(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageSpan],
+        taps: Option<&MainTaps>,
+        step: Step,
+        verified: Option<&mut VerifiedPools>,
+        scratch: &mut PromptScratch<'_>,
+    ) -> Result<Option<MlxBuffer>> {
+        let rows = tokens.len();
+        let start = self.cache.position();
+        ensure!(
+            step != Step::All || self.cache.progress().decoder == start,
+            "decode or verify on stale V4.1 decoder"
+        );
+        let mut pass = self.arena.begin_forward(start, rows)?;
+        pass.verified = verified;
+        let cfg = &self.cfg;
+        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+            unreachable!()
+        };
+        let (hashes, spare) = self.hashes.split_at_mut(extra.engram.output_len(rows)?);
+        let (executor, registry) = self.ctx.split();
+        let device = executor.device();
+        let image = ImageRows::prepare(device, &self.weights, self.shape, &self.cache, tokens, images)?;
+        let text_mask = image.as_ref().map(|input| &input.mask);
+        #[cfg(test)]
+        if !images.is_empty() {
+            trace::image_mask(device, rows, text_mask)?;
+        }
+        let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
+        let tail = step.tail(&rotary, rows)?;
+        let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
+        let mut append = self.cache.prepare_append(
+            tokens,
+            image.as_ref().map(|input| input.text.as_slice()),
+            Progress {
+                decoder: step.decoder(&self.cache, start + rows),
+                draft: self.cache.progress().draft,
+            },
+            hashes,
+        )?;
+        let storage = append.storage();
+        // Submit only work independent of the lookup. Sampling and
+        // cache publication stay outside the submitted prefix.
+        let overlap_first = self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && self.glp.is_none()
+            && scratch.calibration.is_none()
+            && text_mask.is_none()
+            && super::submission::retained_reference_pipeline_enabled()
+            && matches!(
+                cfg.layer_plans.first(),
+                Some(LayerPlan::Flash1017 {
+                    engram_slot: None,
+                    ..
+                })
+            );
+        #[cfg(test)]
+        let overlap_first = overlap_first && !trace::capturing();
+        let overlap_decode = overlap_first
+            && step == Step::All
+            && (rows == 1 || (taps.is_some() && rows <= 6))
+            && scratch.next.is_empty();
+        // A warm continuation has no previous chunk to prime either table.
+        // Use the same staged uploads as the wide lead, preserving draft taps.
+        let suffix = start > 0
+            && matches!(step, Step::Last | Step::Replay)
+            && (32..2048).contains(&rows)
+            && device.name() == "Apple M5 Ultra";
+        let stage = overlap_first
+            && (suffix || (step == Step::Encode && rows >= 2048 && taps.is_none()))
+            && spare.len() >= hashes.len();
+        #[cfg(test)]
+        let stage = stage && !DISABLE_LEAD.get();
+        let staged_layer = match (stage, &self.served, extra.engram.layers()) {
+            (true, Some(served), &[1, later]) if (2..served.split).contains(&(later as usize)) => {
+                Some(later as usize)
+            }
+            _ => None,
+        };
+        let prefetch = if std::mem::take(&mut scratch.primed) {
+            Gather::Ready(
+                self.reader
+                    .prepared_rows(hashes)
+                    .context("Engram lookahead mismatch")?,
+            )
+        } else if scratch.primed_seed {
+            let job = self
+                .reader
+                .prefetch_after_seed(hashes, extra.engram.output_len(1)?)?;
+            if overlap_decode {
+                Gather::Verifying(job)
+            } else {
+                Gather::Reading(job)
+            }
+        } else if overlap_decode && taps.is_some() {
+            // Start the longer block read before encoding layer zero.
+            // Plain decode still submits that layer before waking readers.
+            Gather::Verifying(self.reader.prefetch_decode(hashes)?)
+        } else if overlap_decode {
+            Gather::AfterFirst(&mut self.reader, hashes)
+        } else if let Some(later) = staged_layer {
+            // Use the spare half of the hash arena for a layer-major permutation.
+            // The next chunk recomputes its own hashes after both uploads.
+            let cols = extra.engram.columns_per_layer();
+            let (early, late) = spare[..hashes.len()].split_at_mut(rows * cols);
+            for ((pair, a), b) in hashes
+                .chunks_exact(cols * 2)
+                .zip(early.chunks_exact_mut(cols))
+                .zip(late.chunks_exact_mut(cols))
+            {
+                a.copy_from_slice(&pair[..cols]);
+                b.copy_from_slice(&pair[cols..]);
+            }
+            Gather::Staged(self.reader.prefetch_lead(early)?, late, later)
+        } else {
+            Gather::Reading(self.reader.prefetch_flash1017(hashes, rows)?)
+        };
+        let mut session = executor
+            .begin()
+            .map(crate::inference::native_observation::session)?;
+        let mut graph = Encode {
+            session: &mut session,
+            split_router: false,
+            registry,
+            device,
+            cfg,
+            weights: GraphWeights::Target(&self.weights),
+            served: self.served.as_ref(),
+            floor: None,
+            shape: self.shape,
+            start,
+            rows,
+            invalid: &invalid,
+            rotary: &rotary,
+        };
+        #[cfg(test)]
+        if step == Step::Slice {
+            graph.floor = Some(start);
+            pass.replay_committed = true;
+        }
+        let mut prefix = None;
+        let mut first = None;
+        let encoded = (|| {
+            graph.prepare_phases(&rotary, start)?;
+            // Plain committed tokens and text chunks overwrite every ID,
+            // gathered row and residual after the previous submission drained.
+            // Draft taps, validation status and logits never share this arena.
+            let reuse = (step == Step::Encode && images.is_empty())
+                || (overlap_decode && taps.is_none());
+            // The wide text encoder consumes four identical BF16 streams.
+            // Keep the F32 path for image fusion, steering, tracing and decode.
+            let direct = overlap_first
+                && matches!(step, Step::Encode | Step::Replay)
+                && rows >= 2048
+                && device.name() == "Apple M5 Ultra"
+                && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
+                    == mlx_native::GgmlType::BF16;
+            #[cfg(test)]
+            let direct = direct && !DISABLE_DIRECT_GATHER.get();
+            let state = if direct {
+                graph.embed_compact(
+                    tokens,
+                    &mut scratch.compact_ids,
+                    scratch.compact_state.take(),
+                )?
+            } else if reuse {
+                let previous = scratch.embedding.take().filter(|a| a.ids.element_count() == rows);
+                let arena = graph.embed_into(tokens, previous)?;
+                let state = arena
+                    .state
+                    .slice_view(0, arena.state.element_count())
+                    .with_shape(arena.state.shape().to_vec())?;
+                scratch.embedding = Some(arena);
+                state
+            } else {
+                graph.embed_target(tokens, image.as_ref())?
+            };
+            let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
+            scratch.wide_lead = scratch.wide_lead
+                && matches!(&prefetch, Gather::Staged(..))
+                && device.name() == "Apple M5 Ultra";
+            let _lead = scratch
+                .wide_lead
+                .then(super::forward_support::WideLead::enter);
+            // Join the reader at the first layer that depends on its rows.
+            let logits = graph.layers(
+                storage,
+                &mut pass,
+                state,
+                prefetch,
+                &mut first,
+                width,
+                self.flash,
+                self.glp
+                    .as_ref()
+                    .map(steering::Hook::from_policy)
+                    .or(scratch.calibration),
+                taps,
+                text_mask,
+                step,
+                tail.as_ref(),
+                scratch,
+                &mut prefix,
+            )?;
+            // The target and its taps are complete in this command. No
+            // window is visible until the draw and any rollback succeed.
+            if overlap_decode {
+                if let (Some(taps), Some((draft, dst))) = (taps, scratch.verification.take()) {
+                    *dst = draft.project_verified(&mut graph, taps)?;
+                }
+            }
+            Ok::<_, anyhow::Error>(logits)
+        })();
+        let next = std::mem::take(&mut scratch.next);
+        if encoded.is_ok() && !next.is_empty() {
+            // Layer uploads own their bytes. Drain every command even when
+            // a gather or GPU command fails before publication.
+            let submitted = session.commit();
+            tracing::debug!(start, rows, next = next.len(), "Flash-1017 Engram read-ahead");
+            let prepared = (|| -> Result<()> {
+                let ids = &mut self.hashes[..extra.engram.output_len(next.len())?];
+                append.preview_text(next, ids)?;
+                self.reader.prefetch_flash1017(ids, next.len())?.wait()?;
+                Ok(())
+            })();
+            let tail = submitted.wait_until_completed();
+            let lead = drain_prefix(first);
+            drain_prefix(prefix)?;
+            lead?;
+            tail?;
+            prepared?;
+        } else {
+            // A failed gather still owns the first command. Drain all
+            // submitted work before the poisoned append can be restored.
+            let body = finish_layers(session, prefix);
+            drain_prefix(first)?;
+            body?;
+        }
+        let logits = encoded?;
+        ensure!(
+            invalid.as_slice::<u32>()?[0] == 0,
+            "invalid V4.1 activation, route or attention"
+        );
+        append.commit();
+        scratch.primed = !next.is_empty();
+        Ok(logits)
+    }
+}
+
+fn finish_layers(
+    session: GraphSession<'_>,
+    prefix: Option<mlx_native::CommandEncoder>,
+) -> Result<()> {
+    // Drain even a partially encoded tail before rollback. Same-queue
+    // ordering covers dependencies, not the earlier command's status.
+    let tail = session.finish();
+    drain_prefix(prefix)?;
+    tail?;
+    Ok(())
+}
+
+fn drain_prefix(prefix: Option<mlx_native::CommandEncoder>) -> Result<()> {
+    if let Some(first) = prefix {
+        first.wait_until_completed()?;
+        first.accumulate_gpu_busy();
+    }
+    Ok(())
+}
+
+impl<'a> Encode<'a, '_> {
+    fn submit_layer_prefix(&mut self) -> Result<Option<mlx_native::CommandEncoder>> {
+        let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
+        let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
+        prefix.commit();
+        // GPU reuse is queue-ordered. The hostile-fill test writes on the
+        // CPU, so it must not recycle a root still owned by this prefix.
+        #[cfg(test)]
+        if super::forward_support::POISON_SCRATCH.get() {
+            drain_prefix(Some(prefix))?;
+            return Ok(None);
+        }
+        Ok(Some(prefix))
+    }
+
+    fn embed(&mut self, tokens: &[u32]) -> Result<MlxBuffer> {
+        Ok(self.embed_into(tokens, None)?.state)
+    }
+
+    fn embed_compact(
+        &mut self,
+        tokens: &[u32],
+        ids: &mut Option<MlxBuffer>,
+        previous: Option<MlxBuffer>,
+    ) -> Result<MlxBuffer> {
+        use mlx_native::ops::embedding_dense::{embedding_gather_bf16_hc4, EmbeddingDenseParams};
+        let table = self.weights.raw_matrix_ref("token_embd.weight")?;
+        let hidden = self.shape.hidden_dim();
+        let vocab = self.cfg.vocab_size as usize;
+        ensure!(
+            table.shape == [vocab, hidden],
+            "V4.1 token embedding shape drift"
+        );
+        let ids = match ids {
+            Some(ids) => ids,
+            slot => slot.insert(alloc(
+                self.device,
+                DType::U32,
+                vec![self.rows],
+                "token IDs",
+            )?),
+        };
+        ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
+        let state = match previous {
+            Some(state) => state,
+            None => alloc(
+                self.device,
+                DType::BF16,
+                vec![self.rows, 4, hidden],
+                "BF16 HC embeddings",
+            )?,
+        };
+        self.session
+            .barrier_between(&[table.buffer, ids], &[&state]);
+        embedding_gather_bf16_hc4(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            table.buffer,
+            ids,
+            &state,
+            &EmbeddingDenseParams {
+                vocab_size: vocab,
+                embed_dim: hidden,
+                n_tokens: self.rows,
+            },
+        )
+        .context("encode Flash-1214 BF16 HC embedding gather")?;
+        Ok(state)
+    }
+
+    fn embed_into(
+        &mut self,
+        tokens: &[u32],
+        previous: Option<EmbeddingArena>,
+    ) -> Result<EmbeddingArena> {
+        let embedding = self.weights.raw_matrix_ref("token_embd.weight")?;
+        let hidden = self.shape.hidden_dim();
+        let mut arena = match previous {
+            Some(arena) => arena,
+            None => EmbeddingArena {
+                ids: alloc(self.device, DType::U32, vec![self.rows], "token IDs")?,
+                gathered: alloc(
+                    self.device,
+                    DType::F32,
+                    vec![self.rows, 1, hidden],
+                    "gathered embeddings",
+                )?,
+                state: alloc(
+                    self.device,
+                    DType::F32,
+                    vec![self.rows, 4, hidden],
+                    "HC embeddings",
+                )?,
+            },
+        };
+        arena.ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
+        Deepseek4Model::encode_embedding_hyper_state(
+            self.session,
+            self.registry,
+            self.device,
+            embedding.buffer,
+            embedding.ggml_type,
+            embedding.shape,
+            &arena,
+            self.rows,
+            self.cfg.vocab_size as usize,
+            hidden,
+            4,
+        )?;
+        Ok(arena)
+    }
+
+    fn fuse_singleton_hc(&self) -> bool {
+        self.rows == 1 && self.floor.is_none() && self.device.name() == "Apple M5 Ultra"
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layers(
+        &mut self,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        mut state: MlxBuffer,
+        gather: Gather<'_>,
+        first: &mut Option<mlx_native::CommandEncoder>,
+        width: usize,
+        flash: bool,
+        glp: Option<steering::Hook<'_>>,
+        taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
+        step: Step,
+        tail: Option<&'a Rotary>,
+        scratch: &mut PromptScratch<'_>,
+        prefix: &mut Option<mlx_native::CommandEncoder>,
+    ) -> Result<Option<MlxBuffer>> {
+        // One wide layer covers the remaining host encode. Never pipeline
+        // transient prompt buffers with unretained Metal references.
+        let wide = matches!(step, Step::Encode | Step::Replay) && self.rows >= 2048;
+        // Replay records the draft window in the last three layers. Layer zero
+        // can start while the host encodes the remaining layers and the taps.
+        let prompt = wide
+            && (taps.is_none() || (step == Step::Replay && self.device.name() == "Apple M5 Ultra"))
+            && super::submission::retained_reference_pipeline_enabled();
+        #[cfg(test)]
+        let prompt = prompt && (taps.is_none() || !scratch.disable_wide_lead);
+        let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
+        let served_main = self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && text_mask.is_none()
+            && glp.is_none();
+        #[cfg(test)]
+        let served_main = served_main && !trace::capturing();
+        let overlap = served_main && (prompt || decode);
+        // The fused producers keep the same rounded update. Steering and
+        // traces must see the update before expansion, so use served_main.
+        let fuse = served_main
+            && matches!(step, Step::All | Step::Last)
+            && taps.is_none()
+            && self.fuse_singleton_hc();
+        let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
+        // HC expansion already rounds to BF16. Keep that representation
+        // between layers only when the initial embedding is exact too.
+        let compact = wide
+            && served_main
+            && self.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
+                == mlx_native::GgmlType::BF16;
+        if compact && state.dtype() != DType::BF16 {
+            // The prior Encode drained before this same-width chunk. Overwrite
+            // its entire residual before any layer can consume it.
+            state = match scratch.compact_state.take() {
+                Some(out) => {
+                    self.cast_into(&state, &out)?;
+                    out
+                }
+                None => self.bf16(&state)?,
+            };
+        }
+        // The leading text chunk has no predecessor to prime its read. Its
+        // first layer needs no Engram data: submit the same prefix as usual
+        // before joining the pending read. Later chunks are already primed.
+        let lead = prompt
+            && served_main
+            && matches!(&gather, Gather::Reading(_))
+            && self.served.is_some_and(|s| s.split > 0)
+            && matches!(
+                self.cfg.layer_plans.first(),
+                Some(LayerPlan::Flash1017 {
+                    engram_slot: None,
+                    ..
+                })
+            );
+        #[cfg(test)]
+        let lead = lead && !DISABLE_LEAD.get();
+        let early = lead
+            || matches!(
+                &gather,
+                Gather::AfterFirst(..) | Gather::Verifying(_) | Gather::Staged(..)
+            );
+        if early {
+            state = self.layer(
+                0,
+                &mut scratch.pool,
+                storage,
+                pass,
+                state,
+                LayerRows::Ready(&[]),
+                width,
+                flash,
+                None,
+                taps,
+                None,
+                fuse,
+            )?;
+            // Decode and verification also submit a second prefix at
+            // the normal decode boundary. Drain both before rollback.
+            let command = self.submit_layer_prefix()?;
+            #[cfg(test)]
+            LEAD_SUBMITTED.set(LEAD_SUBMITTED.get() + 1);
+            if lead {
+                *prefix = command;
+            } else {
+                *first = command;
+            }
+        }
+        let mut start_layer = usize::from(early);
+        let mut pending = None;
+        let mut selected: &[half::bf16] = match gather {
+            Gather::Staged(job, ids, later) => {
+                let (next, read) = job.wait_then(ids, |rows| {
+                    self.layer(
+                        1,
+                        &mut scratch.pool,
+                        storage,
+                        pass,
+                        state,
+                        LayerRows::Ready(rows),
+                        width,
+                        flash,
+                        None,
+                        taps,
+                        None,
+                        false,
+                    )
+                })?;
+                state = next;
+                start_layer = 2;
+                pending = Some((later, read));
+                &[]
+            }
+            Gather::Reading(job) | Gather::Verifying(job) => job.wait()?,
+            Gather::Ready(rows) => rows,
+            Gather::AfterFirst(reader, ids) => reader.prefetch_flash1017(ids, 1)?.wait()?,
+        };
+        let mut cropped = None;
+        for layer in start_layer..self.cfg.layer_plans.len() {
+            if pending.as_ref().is_some_and(|(later, _)| *later == layer) {
+                *prefix = self.submit_layer_prefix()?;
+                selected = pending.take().unwrap().1.wait()?;
+            }
+            if matches!(step, Step::Encode | Step::Replay)
+                && self.served.is_some_and(|s| layer == s.split)
+            {
+                self.compress_split(layer, storage, pass, &state)?;
+                if step == Step::Encode {
+                    if compact {
+                        scratch.compact_state = Some(state);
+                    }
+                    return Ok(None);
+                }
+                cropped = ced::tail_mask(text_mask, self.rows)?;
+                state = self.replay_tail(pass, &state, tail.context("missing CED phases")?)?;
+                if compact {
+                    // Only the replay window enters the F32 decoder and draft taps.
+                    state = self.f32(&state)?;
+                }
+            }
+            state = self.layer(
+                layer,
+                &mut scratch.pool,
+                storage,
+                pass,
+                state,
+                LayerRows::Ready(selected),
+                width,
+                flash,
+                glp,
+                taps,
+                cropped.as_ref().or(text_mask),
+                fuse,
+            )?;
+            if overlap && layer + 1 == prefix_layers {
+                *prefix = self.submit_layer_prefix()?;
+            }
+        }
+        #[cfg(test)]
+        if step == Step::Slice {
+            return Ok(None);
+        }
+        self.logits(&state, pass, step).map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_residual(
+        &mut self,
+        layer: usize,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        input: &MlxBuffer,
+        selected: LayerRows<'_>,
+        width: usize,
+        flash: bool,
+        glp: Option<steering::Hook<'_>>,
+        glp_coefficients: Option<&MlxBuffer>,
+        taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
+        fuse: bool,
+        reuse: Option<MlxBuffer>,
+    ) -> Result<MlxBuffer> {
+        // Standard projection steers completed output-B before HC expansion.
+        let fuse = fuse && !matches!(glp, Some(steering::Hook::Standard(_)));
+        let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
+        let state = injected.as_ref().unwrap_or(input);
+        if let Some(taps) = taps {
+            taps.record(self, layer, state)?;
+        }
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_in"), state)?;
+        let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
+            self.hc_pre(layer, "attn", state, prev, next)
+        })?;
+        let buffers = storage.layer(layer, self.start + self.rows)?;
+        // Joint Encode supplies a persistent residual because its attention
+        // scratch is recycled before the grouped FFN. Do not offer that
+        // buffer to a fused kernel on the ordinary standalone path.
+        let mid = if fuse {
+            Some(self.hc_output(state)?)
+        } else {
+            reuse
+        };
+        let mut expansion = mid.as_ref().filter(|_| fuse).map(|stream| hc::Expansion {
+            residual: state,
+            post: &post,
+            comb: &comb,
+            stream,
+        });
+        let y = self
+            .attention(layer, &x, pass, &buffers, flash, &mut expansion)
+            .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+        self.steer_standard(layer, glp, glp_coefficients, &y, false)?;
+        // Only a packed producer takes the offer. Dense projections still
+        // run the standalone HC kernel, even on the same device.
+        if let Some(out) = mid.as_ref().filter(|_| !fuse || expansion.is_some()) {
+            self.hc_post_into(state, &y, &post, &comb, out)?;
+        }
+        let state = match mid {
+            Some(stream) => stream,
+            None => self.hc_post(state, &y, &post, &comb)?,
+        };
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
+        Ok(state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &mut self,
+        layer: usize,
+        scratch: &mut MlxBufferPool,
+        storage: &Storage,
+        pass: &mut Forward<'_>,
+        input: MlxBuffer,
+        selected: LayerRows<'_>,
+        width: usize,
+        flash: bool,
+        glp: Option<steering::Hook<'_>>,
+        taps: Option<&MainTaps>,
+        text_mask: Option<&MlxBuffer>,
+        fuse: bool,
+    ) -> Result<MlxBuffer> {
+        // Verification owns its pending projections outside layer scratch.
+        // Only B3 holds immutable views until the whole submission finishes.
+        let recycle = self.served.is_some();
+        #[cfg(test)]
+        let recycle = recycle && !trace::capturing();
+        let _layer = recycle.then(|| LayerScratch::enter(scratch));
+        let glp_coefficients = self.standard_coefficients(layer, glp)?;
+        let state = self.attention_residual(
+            layer, storage, pass, &input, selected, width, flash, glp,
+            glp_coefficients.as_ref(), taps, text_mask, fuse, None,
+        )?;
+        let mut queued = None;
+        let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
+            self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, input| {
+                if fuse && text_mask.is_none() {
+                    queued = graph.queue_shared_first(layer, input)?;
+                    if queued.is_some() {
+                        return Ok(());
+                    }
+                }
+                graph.decode_input(input)
+            })
+        })?;
+        let mut expansion = fuse.then_some(hc::Expansion {
+            residual: &state,
+            post: &post,
+            comb: &comb,
+            stream: &input,
+        });
+        let y = match queued {
+            Some(ready) => self.finish_shared_first(&x, ready, &mut expansion),
+            None => self.ffn(layer, &x, text_mask, &mut expansion, glp),
+        }
+            .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
+        self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.ffn"), &y)?;
+        // Attention has consumed the old residual. Only this lane's own
+        // embedding (or CED tail view) carries state across layer boundaries.
+        let state = if recycle {
+            if !fuse || expansion.is_some() {
+                self.hc_post_into(&state, &y, &post, &comb, &input)?;
+            }
+            self.session.barrier();
+            input
+        } else {
+            self.hc_post(&state, &y, &post, &comb)?
+        };
+        self.steer(layer, glp, GlpHookPoint::ResidualStreamPostLayer, &state)?;
+        self.steer_standard(layer, glp, glp_coefficients.as_ref(), &state, true)?;
+        #[cfg(test)]
+        trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
+        Ok(state)
+    }
+}

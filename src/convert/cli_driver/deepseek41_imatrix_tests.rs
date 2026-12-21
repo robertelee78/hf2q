@@ -185,6 +185,8 @@ fn c7a_local_remote_conversion_preserves_member_calibration_bytes_and_provenance
         assert!(receipt.peak_chunk_bound.max_working_vec_bytes <= 4 * 1024 * 1024);
         assert_eq!(receipt.source.as_remote().is_some(), remote);
         let provenance = receipt.imatrix.as_ref().unwrap();
+        assert!(!provenance.interim);
+        assert!(gguf.metadata("hf2q.quantization.interim").is_none());
         assert_eq!(provenance.sha256, sha);
         assert_eq!(provenance.bytes, bytes);
         assert_eq!(
@@ -309,8 +311,41 @@ fn c7a_fail_closed_inputs_preserve_existing_publication() {
     std::fs::write(input.path(), corrupt).unwrap();
     assert!(convert(original.clone(), &hash, size).is_err());
     assert_eq!(std::fs::read(&original.output).unwrap(), descriptor);
-    // A valid tiny fixture can never bypass the production B2 trust anchor.
+    // A tiny fixture cannot bypass either production trust anchor.
     assert!(run_convert(original).is_err());
+}
+
+#[test]
+#[ignore = "requires the audited Flash-1214 cdv3 imatrix"]
+fn c10_native_iq_admission_rejects_another_source_before_publication() {
+    let path = PathBuf::from(std::env::var_os("HF2Q_C7B_IMATRIX_INPUT").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    source(dir.path());
+    for (profile, dry_run) in [("deepseek41-iq2", true), ("deepseek41-iq3", false)] {
+        let mut request = args(dir.path(), Some(&path), false, profile);
+        request.selector = QuantSelector::from_name(profile).unwrap();
+        request.dry_run = dry_run;
+        let copy = dir.path().join("copy.gguf");
+        request.imatrix_out = Some(copy.clone());
+        let (data, receipt) =
+            imatrix_input::resolve(&request, ArchName::Deepseek41, third_party::load).unwrap();
+        let data = data.unwrap();
+        assert_eq!(data.tensor_pair_count(), 120);
+        assert_eq!((data.loaded.chunk_count, data.loaded.chunk_size), (250, 256));
+        drop(data);
+        let mut receipt = receipt.unwrap();
+        assert!(receipt.is_native_1214() && !receipt.interim);
+        assert_eq!(receipt.datasets, ["cdv3"]);
+        assert!(receipt
+            .origin_url
+            .ends_with("/docs/research/ADR-066-c7b-1214-results.json"));
+        receipt.sha256.pop();
+        assert!(!receipt.is_native_1214());
+        let output = request.output.clone();
+        let err = run_convert(request).unwrap_err().to_string();
+        assert!(err.contains("Flash-1214 source shard"), "{err}");
+        assert!(!output.exists() && !copy.exists());
+    }
 }
 
 #[test]

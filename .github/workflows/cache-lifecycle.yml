@@ -17,6 +17,11 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      flash1214_only:
+        description: Run the Q1 Flash-1214 production and structured panel instead of the four-family lifecycle
+        type: boolean
+        required: false
+        default: false
       commit_sha:
         description: Exact main-branch commit and signed candidate to qualify
         required: true
@@ -40,7 +45,7 @@ concurrency:
 
 jobs:
   exact-artifact-cache-lifecycle:
-    name: exact signed artifact · DeepSeek + Gemma + Qwen + Qwen3.8
+    name: ${{ inputs.flash1214_only && 'exact signed artifact · Flash-1214' || 'exact signed artifact · DeepSeek + Gemma + Qwen + Qwen3.8' }}
     runs-on: [self-hosted, macOS, ARM64, hf2q-gates]
     timeout-minutes: 300
     env:
@@ -61,6 +66,7 @@ jobs:
       - name: Verify immutable main identity and model paths
         shell: bash
         env:
+          FLASH1214_ONLY: ${{ inputs.flash1214_only }}
           DEEPSEEK_MODEL_PATH: ${{ vars.DEEPSEEK4_MODEL_PATH }}
           GEMMA_MODEL_PATH: ${{ vars.GEMMA4_MODEL_PATH }}
           QWEN_MODEL_PATH: ${{ vars.QWEN36_MODEL_PATH }}
@@ -78,6 +84,9 @@ jobs:
           git fetch origin main
           git merge-base --is-ancestor "$actual_sha" origin/main
           git diff --exit-code
+          if [[ "$FLASH1214_ONLY" == true ]]; then
+            exit 0
+          fi
 
           test -n "$CACHE_RELEASE_HOSTQ"
           test -x "$CACHE_RELEASE_HOSTQ"
@@ -104,6 +113,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Toolchain
+        if: ${{ !inputs.flash1214_only }}
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: "1.89.0"
@@ -230,6 +240,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run guarded cross-family cache lifecycle gate
+        if: ${{ !inputs.flash1214_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -256,8 +267,38 @@ jobs:
             OUT_ROOT="$OUT_ROOT" \
             scripts/run_agentic_cache_release_gate.sh run
 
+      - name: Qualify Flash-1214 production and structured outputs on the Q1 host
+        if: ${{ inputs.flash1214_only }}
+        shell: bash
+        env:
+          DEEPSEEK41_MODEL_PATH: ${{ vars.DEEPSEEK41_MODEL_PATH }}
+          DEEPSEEK41_PROFILE: ${{ vars.DEEPSEEK41_PROFILE }}
+          DEEPSEEK41_GENERATION: ${{ vars.DEEPSEEK41_GENERATION }}
+          DEEPSEEK41_MODEL_SHA256: ${{ vars.DEEPSEEK41_MODEL_SHA256 }}
+          DEEPSEEK41_MANIFEST_SHA256: ${{ vars.DEEPSEEK41_MANIFEST_SHA256 }}
+          DEEPSEEK41_TEXT_SHA256: ${{ vars.DEEPSEEK41_TEXT_SHA256 }}
+          DEEPSEEK41_MMPROJ_SHA256: ${{ vars.DEEPSEEK41_MMPROJ_SHA256 }}
+          DEEPSEEK41_DSPARK_SHA256: ${{ vars.DEEPSEEK41_DSPARK_SHA256 }}
+        run: |
+          set -euo pipefail
+          cd "$PACKAGE_ROOT"
+          private=$(mktemp -d "$RUNNER_TEMP/flash1214.XXXXXXXX")
+          uv run --offline --no-project --python 3.13 --with numpy==2.5.5 \
+            python -EsB scripts/deepseek41_release_gate.py --output "$private/panel"
+          # Do not publish raw model output, token witnesses or host paths.
+          printf 'FLASH1214_SUMMARY=%s\n' "$private/panel/summary.json" >> "$GITHUB_ENV"
+
+      - name: Upload Flash-1214 qualification summary
+        if: ${{ inputs.flash1214_only }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: flash1214-${{ inputs.commit_sha }}
+          path: ${{ env.FLASH1214_SUMMARY }}
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload exact-artifact receipts and signed binary
-        if: always()
+        if: ${{ always() && !inputs.flash1214_only }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cache-lifecycle-${{ inputs.commit_sha }}

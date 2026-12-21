@@ -9,7 +9,7 @@ pub(crate) mod dspark;
 
 use super::qwen35moe::MappedTensor;
 
-/// Official template at checkpoint 08c8657f02291e11b6f6b63e0e16014f8e748518.
+/// Flash-1214 template at checkpoint 1589ebaad349c28fa53ee02584ff0b48c1728522.
 /// Embedded for external GGUF consumers only; never evaluated by conversion.
 pub const CHAT_TEMPLATE: &str = include_str!("deepseek41/chat_template.jinja");
 

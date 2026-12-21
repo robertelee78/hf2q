@@ -424,14 +424,27 @@ impl HfModelSource {
         )
     }
 
-    /// Index only the official V4.1 projector namespace. The experimental
-    /// conversion acknowledgement is identical to the text reader's gate.
-    pub(crate) fn open_projector(model_dir: &Path) -> Result<Self, SourceError> {
-        Self::open_namespace(
-            model_dir,
+    /// Conversion admission belongs to the selected whole-model profile,
+    /// never to the architecture alone.
+    pub(crate) fn open_for_conversion(
+        model_dir: &Path,
+        selector: &super::quant_selector::QuantSelector,
+    ) -> Result<Self, SourceError> {
+        Self::open_conversion_namespace(
+            model_dir, selector, false, false,
             std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-            true,
-            false,
+        )
+    }
+
+    /// Index only the official V4.1 projector namespace under the selected
+    /// conversion profile's acknowledgement policy.
+    pub(crate) fn open_projector(
+        model_dir: &Path,
+        selector: &super::quant_selector::QuantSelector,
+    ) -> Result<Self, SourceError> {
+        Self::open_conversion_namespace(
+            model_dir, selector, true, false,
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
         )
     }
 
@@ -440,12 +453,32 @@ impl HfModelSource {
     }
 
     /// Index the separate drafter namespace without admitting it into the base.
-    pub(crate) fn open_dspark(model_dir: &Path) -> Result<Self, SourceError> {
+    pub(crate) fn open_dspark(
+        model_dir: &Path,
+        selector: &super::quant_selector::QuantSelector,
+    ) -> Result<Self, SourceError> {
+        Self::open_conversion_namespace(
+            model_dir, selector, false, true,
+            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
+        )
+    }
+
+    fn open_conversion_namespace(
+        model_dir: &Path,
+        selector: &super::quant_selector::QuantSelector,
+        projector_only: bool,
+        dspark_only: bool,
+        acknowledged: bool,
+    ) -> Result<Self, SourceError> {
+        let qualified = matches!(
+            selector,
+            super::quant_selector::QuantSelector::Deepseek41(profile) if profile.is_qualified()
+        );
         Self::open_namespace(
             model_dir,
-            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-            false,
-            true,
+            qualified || acknowledged,
+            projector_only,
+            dspark_only,
         )
     }
 
@@ -464,9 +497,8 @@ impl HfModelSource {
             ))
         })?;
         let config: serde_json::Value = serde_json::from_str(&config_raw)?;
-        let deepseek_v41 = config.get("model_type").and_then(|value| value.as_str()) == Some("deepseek_v41")
-            || config.get("architectures").and_then(|value| value.as_array())
-                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("DeepseekV41ForCausalLM")));
+        let deepseek_v41 = crate::core::model_arch::deepseek41_target(&config)
+            .map_err(|(_, reason)| SourceError::InvalidDeepseek41(reason.into()))?;
         if deepseek_v41 && !unsafe_experiments {
             return Err(SourceError::UnsafeExperimentsRequired { architecture: "deepseek_v41" });
         }
@@ -476,9 +508,6 @@ impl HfModelSource {
             ));
         }
         if deepseek_v41 {
-            if config.get("model_type").and_then(|value| value.as_str()).is_some_and(|model_type| model_type != "deepseek_v41") {
-                return Err(SourceError::InvalidDeepseek41("DeepseekV41ForCausalLM conflicts with model_type".into()));
-            }
             super::arch::deepseek41::metadata::text_config(&config).map_err(SourceError::InvalidDeepseek41)?;
             if !projector_only && config["quantization_config"].get("scale_fmt").and_then(|value| value.as_str()).unwrap_or("ue8m0") != "ue8m0" {
                 return Err(SourceError::InvalidDeepseek41("unsupported FP8 scale_fmt (expected ue8m0)".into()));
@@ -1048,6 +1077,69 @@ mod tests {
 
     fn collect_tensors(src: &HfModelSource) -> Vec<HfTensor> {
         src.iter_tensors().map(|r| r.expect("stream")).collect()
+    }
+
+    #[test]
+    fn deepseek41_conversion_namespaces_lift_only_the_lossless_profile() {
+        use crate::convert::quant_selector::{Deepseek41Profile, QuantSelector};
+
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_single_file(
+            dir.path(),
+            &[
+                ("norm.weight", Dtype::F32, vec![1], 1.25_f32.to_le_bytes().to_vec()),
+                ("vision.norm.weight", Dtype::F32, vec![1], 2.5_f32.to_le_bytes().to_vec()),
+                ("mtp.norm.weight", Dtype::F32, vec![1], 3.75_f32.to_le_bytes().to_vec()),
+            ],
+            &serde_json::json!({
+                "model_type": "deepseek_v41",
+                "text_config": {"model_type": "deepseek_v41_text"}
+            }),
+        );
+        for (projector, draft, name, value) in [
+            (false, false, "norm.weight", 1.25),
+            (true, false, "vision.norm.weight", 2.5),
+            (false, true, "mtp.norm.weight", 3.75),
+        ] {
+            let lossless = QuantSelector::Deepseek41(Deepseek41Profile::Lossless);
+            let source = HfModelSource::open_conversion_namespace(
+                dir.path(), &lossless, projector, draft, false,
+            ).unwrap();
+            let tensors = collect_tensors(&source);
+            assert_eq!(tensors.len(), 1);
+            assert_eq!(tensors[0].name, name);
+            assert_eq!(tensors[0].data, [value]);
+            for selector in [
+                "deepseek41-mxfp4", "deepseek41-iq3", "deepseek41-iq2",
+                "mxfp4_moe-engram-mxfp8", "q8_0",
+            ] {
+                let selector = QuantSelector::from_name(selector).unwrap();
+                assert!(matches!(
+                    HfModelSource::open_conversion_namespace(
+                        dir.path(), &selector, projector, draft, false,
+                    ),
+                    Err(SourceError::UnsafeExperimentsRequired { architecture: "deepseek_v41" })
+                ));
+                let acknowledged = HfModelSource::open_conversion_namespace(
+                    dir.path(), &selector, projector, draft, true,
+                ).unwrap();
+                assert_eq!(acknowledged.materialize_tensor(name).unwrap().data, [value]);
+            }
+        }
+        // Selecting the qualified profile still validates source architecture
+        // and names; it is not permission to treat a draft as the verifier.
+        fs::write(dir.path().join("config.json"), serde_json::json!({
+            "model_type": "deepseek_v41",
+            "architectures": ["DFlyDeepseekV41DraftModel"],
+            "text_config": {"model_type": "deepseek_v41_text"}
+        }).to_string()).unwrap();
+        assert!(matches!(
+            HfModelSource::open_conversion_namespace(
+                dir.path(), &QuantSelector::Deepseek41(Deepseek41Profile::Lossless),
+                false, false, false,
+            ),
+            Err(SourceError::InvalidDeepseek41(_))
+        ));
     }
 
     #[test]

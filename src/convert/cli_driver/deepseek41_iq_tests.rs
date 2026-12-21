@@ -82,6 +82,11 @@ impl Calibration {
 
     fn check_receipt(&self, file: &GgufFile, receipt: &ConversionReceipt) {
         let input = receipt.imatrix.as_ref().unwrap();
+        assert!(input.interim);
+        assert!(matches!(
+            file.metadata("hf2q.quantization.interim"),
+            Some(MetadataValue::Bool(true))
+        ));
         assert_eq!(input.sha256, self.sha256);
         assert_eq!(input.bytes, self.bytes);
         assert_eq!(input.origin_url, "fixture://c7a");

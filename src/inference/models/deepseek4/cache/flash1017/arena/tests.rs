@@ -172,7 +172,7 @@ fn hostile_fill_survives_layer_pool_resets_and_interleaved_slots() -> Result<()>
 fn first_source(arena: &mut ForwardArena, start: usize, rows: usize) -> Result<Forward<'_>> {
     let mut pass = arena.begin_forward(start, rows)?;
     assert!(pass.head_pre_mix().is_err());
-    assert!(pass.attention_pre_mix(1, |_, _| unreachable!()).is_err());
+    assert!(pass.attention_pre_mix::<()>(1, |_, _| unreachable!()).is_err());
     for layer in 0..=2 {
         pass.attention_pre_mix(layer, |previous, next| {
             if layer == 0 {
@@ -216,7 +216,7 @@ fn failed_or_stale_publications_are_inaccessible() -> Result<()> {
             })
             .is_err());
         assert!(pass.top_k(2).is_err());
-        assert!(pass.ffn_pre_mix(2, |_, _| unreachable!()).is_err());
+        assert!(pass.ffn_pre_mix::<()>(2, |_, _| unreachable!()).is_err());
         pass.publish_index(2, |step| {
             assert_eq!(step.top_k.data_byte_len(), n * 512 * 4);
             overwrite(step.top_k, 402)

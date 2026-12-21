@@ -1,7 +1,7 @@
 //! Native DeepSeek-V4.1 conversation encoding, independent of the 0731 protocol.
 //!
 //! Behavioral source: official `encoding/encoding.py` at
-//! `08c8657f02291e11b6f6b63e0e16014f8e748518` (ADR-066 reference lock).
+//! `1589ebaad349c28fa53ee02584ff0b48c1728522` (Flash-1214).
 //! No Python, embedded Jinja, image loading or serving policy runs here. In particular,
 //! `developer` is not a native role: adapters must explicitly apply their own role rules.
 
@@ -38,7 +38,7 @@ pub const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 pub const CALLS_START: &str = "<｜DSML｜ calls>";
 pub const CALLS_END: &str = "</｜DSML｜ calls>";
 
-// Each DSML fragment below is inserted explicitly; schema/name/value text is always plain.
+// Each DSML fragment below is inserted explicitly; tool schemas are always plain.
 const TOOLS_HEAD_PARTS: &[&str] = &[
     "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<",
     " calls>\" block like the following:\n\n<",
@@ -88,14 +88,19 @@ impl EncodeOptions {
 pub fn messages_from_json(json: &str) -> Result<Vec<Message>, EncodingError> {
     Ok(serde_json::from_str(json)?)
 }
+
+/// Text-only rendering for display or comparison, not for tokenization.
 pub fn encode_json(json: &str, options: EncodeOptions) -> Result<String, EncodingError> {
-    encode_messages(&messages_from_json(json)?, options)
+    Ok(encode_messages(&messages_from_json(json)?, options)?.into_text())
 }
+
+/// Preserve control boundaries for `V41PromptTokenizer::encode`. To collect
+/// image records as well, use `encode_messages_with_context`.
 pub fn encode_messages(
     messages: &[Message],
     options: EncodeOptions,
-) -> Result<String, EncodingError> {
-    Ok(encode_impl(messages, &[], options, false)?.into_text())
+) -> Result<EncodedPrompt, EncodingError> {
+    encode_impl(messages, &[], options, false)
 }
 
 /// Context contributes protocol state but neither prompt bytes nor returned image records.
@@ -356,8 +361,8 @@ fn render_content(out: &mut EncodedPrompt, message: &Message, assistant: bool) {
     }
 }
 
-// Recipe's assistant-only grounding whitelist is recognized on source content DURING
-// rendering, never by rescanning a completed prompt. Other control-looking text is plain.
+// Flash-1214 applies this whitelist to assistant content, reasoning and DSML
+// argument keys/values, never to invoke names, schemas or a completed prompt.
 fn render_assistant_text(out: &mut EncodedPrompt, text: &str) {
     const GROUNDING: &[&str] = &[
         "<｜ref｜>",
@@ -528,19 +533,14 @@ fn render_tool_calls(out: &mut EncodedPrompt, calls: &[ToolCall]) -> Result<(), 
 fn render_parameter(out: &mut EncodedPrompt, key: &str, value: &OrderedValue) {
     out.push('<');
     out.push_special(DSML);
-    let _ = write!(
-        out,
-        " parameter name=\"{key}\" string=\"{}\">",
-        if matches!(value, OrderedValue::String(_)) {
-            "true"
-        } else {
-            "false"
-        }
-    );
+    out.push_str(" parameter name=\"");
+    render_assistant_text(out, key);
     if let Some(text) = value.text() {
-        out.push_str(text);
+        out.push_str("\" string=\"true\">");
+        render_assistant_text(out, text);
     } else {
-        out.push_str(&value.python_json());
+        out.push_str("\" string=\"false\">");
+        render_assistant_text(out, &value.python_json());
     }
     out.push_str("</");
     out.push_special(DSML);

@@ -8877,7 +8877,7 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
                 }
                 ToolCallEvent::ToolCallText(t) => {
                     let prefix = registration.and_then(|r| r.tool_open).unwrap_or("");
-                    let fallback = format!("{prefix}{t}");
+                    let fallback = format!("{prefix}{tool_call_body}{t}");
                     if !fallback.is_empty()
                         && events
                             .blocking_send(GenerationEvent::Delta {
@@ -10750,7 +10750,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                     // mirrors the Gemma Auto-no-grammar drain at
                     // engine.rs:2335-2351.
                     let prefix = registration.and_then(|r| r.tool_open).unwrap_or("");
-                    let fallback = format!("{prefix}{t}");
+                    let fallback = format!("{prefix}{tool_call_body}{t}");
                     if !fallback.is_empty()
                         && events
                             .blocking_send(GenerationEvent::Delta {

@@ -1,0 +1,52 @@
+{
+  "answer": {
+    "action": "live",
+    "cached_tokens": 340,
+    "calls": [],
+    "committed_sha256": "d3985f8e27fa01ce88cb7bb46a05394e131452373057439b018659753ee55ca0",
+    "completion_tokens": 2,
+    "content": "8173",
+    "finish": "stop",
+    "lcp": 340,
+    "policy": "B6-append",
+    "previous_prompt_tokens": 302,
+    "prompt_sha256": "ed78846ab556f82d0b018587758c815c09e2b4ee4df49d03dcc305c9f10e4d1c",
+    "prompt_tokens": 364,
+    "restored_sha256": "b7c68a0a78dc8bc30ed4aca14df0db6ab8ce193980919a446bcd4681cb967986"
+  },
+  "read": {
+    "action": "reset",
+    "cached_tokens": 0,
+    "calls": [
+      {
+        "arguments": "{\"path\": \"src/config.rs\"}",
+        "name": "read_file"
+      }
+    ],
+    "committed_sha256": "b7c68a0a78dc8bc30ed4aca14df0db6ab8ce193980919a446bcd4681cb967986",
+    "completion_tokens": 39,
+    "content": "",
+    "finish": "tool_calls",
+    "lcp": 0,
+    "policy": "cold",
+    "previous_prompt_tokens": 0,
+    "prompt_sha256": "11dfc55c80010ee6c7346caf73213e15cba9a30bf317c0e9f767871fa9c17426",
+    "prompt_tokens": 302,
+    "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "vision": {
+    "action": "reset",
+    "cached_tokens": 0,
+    "calls": [],
+    "committed_sha256": "1159a01a986217217f17dd6714ae1000eb50a15b9776eb35675b897b18fee4a7",
+    "completion_tokens": 2,
+    "content": "red blue",
+    "finish": "stop",
+    "lcp": 0,
+    "policy": "cold",
+    "previous_prompt_tokens": 0,
+    "prompt_sha256": "63926f527a66425f3f3fbbb8d1412331415fcc4e895750b63da9b21fc70d192c",
+    "prompt_tokens": 244,
+    "restored_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

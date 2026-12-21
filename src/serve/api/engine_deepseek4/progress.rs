@@ -15,6 +15,7 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct RequestProgress {
+    pub(super) trace: Option<std::sync::Arc<super::super::omp_trace::Witness>>,
     id: u64,
     started: Instant,
     prompt_tokens: usize,
@@ -43,6 +44,7 @@ impl RequestProgress {
         operator_ui::request_started("deepseek4", id, None, mode, prompt_tokens, max_tokens);
         Self {
             id,
+            trace: None,
             started: Instant::now(),
             prompt_tokens,
             max_tokens,
@@ -114,7 +116,10 @@ impl RequestProgress {
         );
     }
 
-    pub(super) fn advance_prefill(&mut self, tokens: usize) {
+    pub(super) fn advance_prefill(&mut self, tokens: usize, cursor: usize) {
+        if let Some(trace) = &self.trace {
+            trace.prefill(cursor, self.prompt_tokens);
+        }
         self.prefill_completed_tokens = self
             .prefill_completed_tokens
             .saturating_add(tokens)

@@ -16,7 +16,7 @@ import os
 import re
 
 import f2_demand
-from qwen38_n1_verdict import (SSE, Invalid, loads, qualify, require, test_harness,
+from qwen38_n1_verdict import (SSE, Invalid, loads, qualify, require, streamed, test_harness,
                               unary, wire)
 import qwen38_n1_tools as tool_source
 import qwen_n4_live_smoke as coordinator
@@ -237,7 +237,8 @@ def audit_agent(reader, agent, expected, name):
         require(set(refs) == {"request", "response", "receipt", "assembled"}, "closed raw turn")
         request_raw = reader.raw(refs["request"])
         request = loads(request_raw)
-        require(request["model"] == expected["model"] and request.get("stream") is (turn % 2 == 1),
+        require(request["model"] == expected["model"] and
+                request.get("stream") is streamed(expected["family"], turn),
                 "actual model/transport")
         # Actual builder enforces family + peer-only reasoning controls; no mirrored policy.
         from qwen38_n1_smoke import build_request
@@ -294,7 +295,7 @@ def audit_agent(reader, agent, expected, name):
     source = reader.raw(agent["fixture_files"]["src/ports.rs"])
     source_hash = hashlib.sha256(source).hexdigest()
     require(source != tool_source.INITIAL.encode(), "unchanged broken patch")
-    require(qualify(receipts, tools, summary.get("cleanup"), source_hash, source_hash)
+    require(qualify(receipts, tools, summary.get("cleanup"), source_hash, source_hash, family=expected["family"])
             == summary.get("status"), "real protocol/source scorer")
     require(summary.get("final_source_sha256") == source_hash, "actual final patch identity")
     if expected["required_cardinality"] == 4:

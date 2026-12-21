@@ -52,6 +52,10 @@ pub enum DraftPolicy {
 pub struct CacheIdentity {
     pub model_sha256: [u8; 32],
     pub engram_sha256: [u8; 32],
+    /// F1s binds raw vector bytes, target geometry, hook and effective dose.
+    pub glp_sha256: Option<[u8; 32]>,
+    /// Whole-file digest, including region topology and donor coordinates.
+    pub graft_sha256: Option<[u8; 32]>,
     pub replay: ReplayPolicy,
     pub attention: AttentionPrecision,
     pub flash_attention: bool,
@@ -72,7 +76,13 @@ impl CacheIdentity {
     /// to encoding or to graph semantics not represented by a field below.
     pub fn fingerprint(&self, config: &Deepseek4Config) -> Result<[u8; 32]> {
         let mut hash = Sha256::new();
-        hash.update(b"hf2q\0deepseek41\0flash1017\0cache-identity\0v1\0");
+        // Prior served images contain width-dependent verification and draft
+        // rows. Full-forward arithmetic and its persisted images are unchanged.
+        if self.is_approximate() {
+            hash.update(b"hf2q\0deepseek41\0flash1017\0cache-identity\0v2\0");
+        } else {
+            hash.update(b"hf2q\0deepseek41\0flash1017\0cache-identity\0v1\0");
+        }
         hash.update(self.model_sha256);
         hash.update(self.engram_sha256);
         hash.update([
@@ -95,6 +105,14 @@ impl CacheIdentity {
             }
         }
         hash_topology(&mut hash, config)?;
+        if let Some(key) = self.glp_sha256 {
+            hash.update(b"\0glp\0v1\0");
+            hash.update(key);
+        }
+        if let Some(key) = self.graft_sha256 {
+            hash.update(b"\0graft\0flash1214\0v1\0");
+            hash.update(key);
+        }
         Ok(hash.finalize().into())
     }
 }

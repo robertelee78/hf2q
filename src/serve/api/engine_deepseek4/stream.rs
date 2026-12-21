@@ -68,8 +68,9 @@ fn send_visible(
 }
 
 fn emit_or_buffer_content(
-    text: String,
-    pending_whitespace: &mut String,
+    mut text: String,
+    pending_whitespace: &mut Option<String>,
+    registration: Option<&ModelRegistration>,
     events: &mpsc::Sender<GenerationEvent>,
     request_started: Instant,
     first_visible_at: &mut Option<Duration>,
@@ -77,34 +78,31 @@ fn emit_or_buffer_content(
     if text.is_empty() {
         return Ok(());
     }
-    if text.trim().is_empty() {
-        pending_whitespace.push_str(&text);
-        return Ok(());
+    if let Some(held) = pending_whitespace {
+        if text.trim().is_empty() {
+            held.push_str(&text);
+            return Ok(());
+        }
+        if !held.is_empty() {
+            held.push_str(&text);
+            text = std::mem::take(held);
+        }
+        // A pure tool turn has no content. Once Flash-1017 emits prose,
+        // the splitter removes only the native separator; all remaining
+        // whitespace belongs to that prose, even in a separate delta.
+        if registration.is_some_and(|reg| reg.family == registry::DEEPSEEK41.family) {
+            *pending_whitespace = None;
+        }
     }
-
-    if pending_whitespace.is_empty() {
-        send_visible(
-            events,
-            GenerationEvent::Delta {
-                kind: DeltaKind::Content,
-                text,
-            },
-            request_started,
-            first_visible_at,
-        )
-    } else {
-        let mut visible = std::mem::take(pending_whitespace);
-        visible.push_str(&text);
-        send_visible(
-            events,
-            GenerationEvent::Delta {
-                kind: DeltaKind::Content,
-                text: visible,
-            },
-            request_started,
-            first_visible_at,
-        )
-    }
+    send_visible(
+        events,
+        GenerationEvent::Delta {
+            kind: DeltaKind::Content,
+            text,
+        },
+        request_started,
+        first_visible_at,
+    )
 }
 
 fn emit_tool_block(
@@ -170,7 +168,7 @@ fn route_tool_content(
     text: String,
     tools: &mut Option<ToolCallSplitter>,
     body: &mut String,
-    pending_whitespace: &mut String,
+    pending_whitespace: &mut Option<String>,
     index: &mut usize,
     saw: &mut bool,
     runtime: &mut Option<GrammarRuntime>,
@@ -199,6 +197,7 @@ fn route_tool_content(
             ToolCallEvent::Content(text) => emit_or_buffer_content(
                 text,
                 pending_whitespace,
+                registration,
                 events,
                 request_started,
                 first_visible_at,
@@ -207,7 +206,9 @@ fn route_tool_content(
                 // DSML commonly begins with formatting newlines. They are not
                 // semantic assistant content on a pure tool turn and OpenAI-
                 // compatible clients expect content to be null/empty.
-                pending_whitespace.clear();
+                if let Some(held) = pending_whitespace {
+                    held.clear();
+                }
                 body.clear();
                 if let Some(runtime) = runtime.as_mut() {
                     runtime.trigger();
@@ -237,7 +238,7 @@ fn route_stream_fragment(
     reasoning: &mut Option<ReasoningSplitter>,
     tools: &mut Option<ToolCallSplitter>,
     body: &mut String,
-    pending_whitespace: &mut String,
+    pending_whitespace: &mut Option<String>,
     index: &mut usize,
     saw: &mut bool,
     runtime: &mut Option<GrammarRuntime>,
@@ -294,11 +295,11 @@ fn route_stream_fragment(
 /// Per-request DeepSeek stream protocol state, separated from the verifier
 /// loop so SlotAware can interleave several generations without losing DSML
 /// tool-call framing, reasoning boundaries, or semantic-TTFT accounting.
-pub(super) struct StreamRouter {
+pub(in crate::serve::api) struct StreamRouter {
     reasoning: Option<ReasoningSplitter>,
     tools: Option<ToolCallSplitter>,
     tool_body: String,
-    pending_content_whitespace: String,
+    pending_content_whitespace: Option<String>,
     tool_index: usize,
     saw_tool: bool,
     request_started: Instant,
@@ -306,7 +307,15 @@ pub(super) struct StreamRouter {
 }
 
 impl StreamRouter {
-    pub(super) fn new(
+    /// Only settled fragments pass through this splitter. A partial opening
+    /// marker still belongs to the visible stream, not a deferred tool body.
+    pub(in crate::serve::api) fn in_tool_call(&self) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(ToolCallSplitter::in_tool_call)
+    }
+
+    pub(in crate::serve::api) fn new(
         registration: Option<&ModelRegistration>,
         reasoning_forced_open: bool,
         request_started: Instant,
@@ -317,7 +326,7 @@ impl StreamRouter {
             }),
             tools: registration.and_then(ToolCallSplitter::from_registration),
             tool_body: String::new(),
-            pending_content_whitespace: String::new(),
+            pending_content_whitespace: Some(String::new()),
             tool_index: 0,
             saw_tool: false,
             request_started,
@@ -325,7 +334,7 @@ impl StreamRouter {
         }
     }
 
-    pub(super) fn push(
+    pub(in crate::serve::api) fn push(
         &mut self,
         fragment: &str,
         decoded_running: &str,
@@ -350,11 +359,21 @@ impl StreamRouter {
         )
     }
 
-    pub(super) fn finish(
+    pub(in crate::serve::api) fn finish(
         &mut self,
         runtime: &mut Option<GrammarRuntime>,
         registration: Option<&ModelRegistration>,
         events: &mpsc::Sender<GenerationEvent>,
+    ) -> Result<bool> {
+        self.finish_with_length_cut(runtime, registration, events, false)
+    }
+
+    pub(in crate::serve::api) fn finish_with_length_cut(
+        &mut self,
+        runtime: &mut Option<GrammarRuntime>,
+        registration: Option<&ModelRegistration>,
+        events: &mpsc::Sender<GenerationEvent>,
+        length_cut: bool,
     ) -> Result<bool> {
         if let Some(splitter) = self.reasoning.as_mut() {
             if let Some((slot, text)) = splitter.finish() {
@@ -388,24 +407,30 @@ impl StreamRouter {
             // A complete parameter delimiter can leave no buffered tail
             // even though the outer calls block is still unfinished.
             if splitter.in_tool_call() {
-                anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
-            }
-            if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
+                if !length_cut {
+                    anyhow::bail!("DeepSeek-V4 generation ended inside a DSML tool block");
+                }
+            } else if let Some(ToolCallEvent::Content(text)) = splitter.finish() {
                 emit_or_buffer_content(
                     text,
                     &mut self.pending_content_whitespace,
+                    registration,
                     events,
                     self.request_started,
                     &mut self.first_visible_at,
                 )?;
             }
         }
-        if !self.saw_tool && !self.pending_content_whitespace.is_empty() {
+        if let Some(text) = self
+            .pending_content_whitespace
+            .take()
+            .filter(|text| !self.saw_tool && !text.is_empty())
+        {
             send_visible(
                 events,
                 GenerationEvent::Delta {
                     kind: DeltaKind::Content,
-                    text: std::mem::take(&mut self.pending_content_whitespace),
+                    text,
                 },
                 self.request_started,
                 &mut self.first_visible_at,
@@ -414,7 +439,7 @@ impl StreamRouter {
         Ok(self.saw_tool)
     }
 
-    pub(super) fn first_visible_at(&self) -> Option<Duration> {
+    pub(in crate::serve::api) fn first_visible_at(&self) -> Option<Duration> {
         self.first_visible_at
     }
 }
@@ -431,6 +456,7 @@ pub(in crate::serve::api) fn generate_stream(
 ) -> SerialStreamResult {
     let scratch_guard = RequestScratchGuard::new();
     let mut progress = RequestProgress::start("stream", prompt_tokens.len(), params.max_tokens);
+    progress.trace = params.omp_trace.clone();
     let run = (|| -> Result<()> {
         let request_started = Instant::now();
         let prefill_started = request_started;
@@ -518,6 +544,9 @@ pub(in crate::serve::api) fn generate_stream(
             finish_reason = "tool_calls";
         }
         validate_grammar_terminal(runtime.as_ref(), params.grammar_kind, finish_reason)?;
+        if let Some(trace) = &params.omp_trace {
+            trace.complete(prompt_tokens, &loaded.committed_tokens, cached_tokens)?;
+        }
         let decode_duration = decode_started.elapsed();
         let semantic_ttft = router.first_visible_at().unwrap_or_else(|| request_started.elapsed());
         events
@@ -706,7 +735,7 @@ mod tests {
             registry::find_for("DeepSeek-V4-Flash-0731").expect("DeepSeek-V4 registration");
         let mut tools = ToolCallSplitter::from_registration(&registration);
         let mut body = String::new();
-        let mut pending_whitespace = String::new();
+        let mut pending_whitespace = Some(String::new());
         let mut index = 0;
         let mut saw = false;
         let mut runtime = None;
@@ -729,7 +758,7 @@ mod tests {
         )
         .expect("route DSML tool call");
 
-        assert!(pending_whitespace.is_empty());
+        assert_eq!(pending_whitespace.as_deref(), Some(""));
         assert!(saw);
         assert!(matches!(
             receiver.try_recv(),

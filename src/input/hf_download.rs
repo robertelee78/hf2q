@@ -1409,11 +1409,11 @@ fn validate_probed_gguf_header(
 ) -> Result<(), DownloadError> {
     let arch = header.architecture.as_str();
     if crate::inference::gguf_contract::runtime_contract(arch)
-        .is_none_or(|contract| !contract.supports_hosted())
+        .is_none_or(|contract| !contract.supports_hosted() || contract.requires_hosted_set())
     {
         return Err(DownloadError::IncompatibleHostedGguf {
             reason: format!(
-                "selected GGUF `{}` architecture {arch:?} has no complete hosted tensor-layout admission contract in this build",
+                "selected GGUF `{}` architecture {arch:?} has no complete hosted tensor-layout admission contract for a single file in this build",
                 artifact.filename
             ),
         });
@@ -1500,13 +1500,32 @@ pub fn download_hub_gguf(artifact: &HubGgufArtifact) -> Result<PathBuf, Download
             reason: format!("GGUF artifact `{}` is not selectable", artifact.filename),
         });
     }
+    // Explicit file retrieval bypasses the managed resolver; it still must
+    // not let an unbound monolith impersonate a locked split architecture.
+    validate_repo_filename(&artifact.filename)?;
+    if !hosted_gguf_identity_valid_for_role(artifact, "text_model") {
+        return Err(DownloadError::InvalidRepositoryInventory {
+            reason: "hosted GGUF identity is incomplete or malformed".to_owned(),
+        });
+    }
+    HfModelReference::parse(&artifact.repository, Some(&artifact.revision))?
+        .resolve(&artifact.revision)?;
+    let prefix = gguf_set::admission::check_single(&AuthenticatedHubFile {
+        repository: &artifact.repository,
+        revision: &artifact.revision,
+        filename: &artifact.filename,
+        bytes: artifact.bytes,
+        sha256: &artifact.sha256,
+        kind: "GGUF",
+    })?;
     let transfer_progress = ProgressReporter::new();
-    download_hub_artifact(
+    let download = download_hub_artifact(
         artifact,
         "text_model",
         Some(transfer_progress.hub_download("Downloading hosted GGUF")),
-    )
-    .map(|download| download.snapshot_path)
+    )?;
+    prefix.verify(&download.retained).map_err(download_failed)?;
+    Ok(download.snapshot_path)
 }
 
 /// Foreground-safe progress from one hosted Hub payload transfer.
@@ -4548,6 +4567,11 @@ pub(crate) mod tests {
             Err(DownloadError::IncompatibleHostedGguf { .. })
         ));
         deepseek.token_embedding_type = Some(10);
+        assert!(matches!(
+            validate_probed_gguf_header(&deepseek, &artifact),
+            Err(DownloadError::IncompatibleHostedGguf { .. })
+        ));
+        deepseek.architecture = "deepseek41".into();
         assert!(matches!(
             validate_probed_gguf_header(&deepseek, &artifact),
             Err(DownloadError::IncompatibleHostedGguf { .. })

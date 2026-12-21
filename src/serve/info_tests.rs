@@ -16,6 +16,24 @@ fn write(path: &Path, metadata: &[(String, MetaValue)], names: &[&str]) {
 }
 
 #[test]
+fn deepseek41_lossless_profile_does_not_bypass_family_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    write(&path, &[
+        ("general.architecture".into(), MetaValue::String("deepseek41".into())),
+        ("hf2q.quantization.profile".into(),
+            MetaValue::String(crate::convert::quant_selector::Deepseek41Profile::Lossless.name().into())),
+    ], &["token_embd.weight"]);
+    let gguf = crate::inference::gguf_storage::open(&path).unwrap();
+    let error = match super::super::api::engine_deepseek41::preflight(&gguf, &path, 8192, None) {
+        Ok(_) => panic!("a profile label must not admit an invalid verifier"),
+        Err(error) => error,
+    };
+    assert!(!error.is::<crate::serve::deepseek_encoding::V41AcknowledgementRequired>());
+    assert!(format!("{error:#}").contains("DeepSeek-V4.1 metadata"), "{error:#}");
+}
+
+#[test]
 fn deepseek_info_uses_only_the_selected_architectures_window() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.gguf");

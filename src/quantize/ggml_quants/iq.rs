@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use half::f16;
+use rayon::prelude::*;
 
 use super::common::{make_qp_quants, nearest_int, GROUP_MAX_EPS};
 use super::{iq_tables, GgmlType};
@@ -380,13 +381,18 @@ pub(super) fn quantize(
 ) -> Vec<u8> {
     let grid = grid(ty);
     let block_bytes = ty.type_size();
+    let row_bytes = n_per_row / 256 * block_bytes;
     let mut out = vec![0; src.len() / 256 * block_bytes];
-    for (row_index, row) in src.chunks_exact(n_per_row).enumerate() {
-        for (block_index, block) in row.chunks_exact(256).enumerate() {
-            let offset = (row_index * n_per_row / 256 + block_index) * block_bytes;
-            let qw = imatrix.map(|values| &values[block_index * 256..(block_index + 1) * 256]);
-            quantize_block(ty, grid, block, qw, &mut out[offset..offset + block_bytes]);
-        }
-    }
+    // The caller already sliced the importance vector for this expert.
+    // Each row restarts at column zero; keep the search order within a block.
+    out.par_chunks_exact_mut(row_bytes)
+        .zip(src.par_chunks_exact(n_per_row))
+        .for_each(|(dst, row)| {
+            let blocks = row.chunks_exact(256).zip(dst.chunks_exact_mut(block_bytes));
+            for (i, (block, encoded)) in blocks.enumerate() {
+                let qw = imatrix.map(|values| &values[i * 256..(i + 1) * 256]);
+                quantize_block(ty, grid, block, qw, encoded);
+            }
+        });
     out
 }

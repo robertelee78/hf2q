@@ -40,8 +40,9 @@ and local loading to each implemented runtime's admission callback. The bounded
 network reader checks format and extents; it does not define kernel support.
 
 mlx-native owns GGUF storage loading, Metal buffers, operation capabilities,
-kernels, and command submission. The locked published 0.15.4 dependency supplies
-native BF16 dense matmul and F32/F16/BF16 expert-ID matmul. hf2q's shared dense
+kernels, and command submission. The exact published pin is authoritative in
+`Cargo.toml`; v0.1.37 uses 0.29.49, including the FP32 raw-bank standard-GLP
+projection primitive, native BF16 dense matmul and F32/F16/BF16 expert-ID matmul. hf2q's shared dense
 and expert dispatchers select those operations from actual tensor storage.
 Block-quantized tensors retain their quantized routes. No publisher label is
 translated into an invented tensor type. Native 0.15.2 also retains mapped-file
@@ -49,10 +50,10 @@ backing through independent Metal resource owners; the [dated adoption
 record](research/adr063-native-0152-registry-adoption-2026-10-24.md) binds its
 published identity and narrow validation scope. The [0.15.3 adoption
 record](research/adr063-native-0153-registry-adoption-2026-10-25.md) preserves its
-primitive and operator evidence. The current [0.15.4 adoption
+primitive and operator evidence. The historical [0.15.4 adoption
 record](research/adr063-native-0154-registry-adoption-2026-10-25.md) binds the
-successor package and bounded public controls. This dependency update does not
-install the optional root-creation authority or change existing hf2q dispatch.
+successor package and bounded public controls. Those historical adoption
+records do not authorize an optional root-creation authority or new hf2q routes.
 
 Gemma's `native_matrix`, `native_storage`, and shared mapped-storage helpers
 admit and retain original embedding/head, projection, router, and expert bytes.
@@ -61,6 +62,26 @@ produces only requested F32 activation rows; all head paths use the artifact's
 actual tied or explicit output representation. Prefill layout adaptation changes
 activations, never matrix storage. See ADR-008's 2026-09-08 amendment and the
 Gemma chat RCA for the former F32 embedding/F16-shadow behavior and its removal.
+
+### Flash-1214 serving and GLP
+
+`src/serve/api/engine_deepseek41/` owns generation-bound artifact admission,
+default route selection and the shared info/load capacity profile.
+The historical `flash1017` model/cache directory also contains the explicit
+Flash-1214 implementation; it is not a 0731 fallback.
+`src/inference/glp/flash1017/` keeps native envelopes and upstream standard
+policies distinct, including checkpoint and reusable-state identities.
+The standard fold projects the unweighted mean of four carried copies after
+FFN HC expansion, with a separately computed paired attention writer before
+attention HC expansion. Arithmetic remains FP32; vector bytes are not normalized.
+
+The minimum v0.1.37 boundary is vanilla and verified L40 GLP native serving
+at four slots × 1M on the source-bound 512 GiB M5 Ultra plan. GLP's capacity
+profile is separate from the plain G6 measurement. Native DSpark and the
+audited L40 GLP run together on the generic 2,048-row graph, with the full
+draft model, KV, taps and recovery state charged separately. Neither GLP
+nor speculation is dropped to satisfy the minimum release check.
+Extended composition/performance qualification and DFlash2 remain in v0.1.38.
 
 ### Sovereignty rule (`docs/arch-onboarding.md`)
 

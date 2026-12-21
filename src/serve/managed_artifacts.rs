@@ -928,6 +928,8 @@ fn quant_quality(quant: QuantType) -> u8 {
         QuantType::Q5_K_M => 4,
         QuantType::Q6_K => 5,
         QuantType::Q8_0 => 6,
+        // Explicit split models only; never selected by quality_descending.
+        QuantType::MXFP4_MOE => 7,
     }
 }
 

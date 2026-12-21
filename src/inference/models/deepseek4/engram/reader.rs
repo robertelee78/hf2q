@@ -15,6 +15,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+mod singleton;
+use singleton::Lane;
+
+// A single contiguous range can leave a few readers doing all the disk I/O.
+// Give each worker a sorted slice of every band. Scatter visits the same
+// slices in selection order, so duplicate rows still cost one physical read.
+#[derive(Clone, Copy)]
+struct Bands {
+    capacity: usize,
+    step: usize,
+}
+
+impl Bands {
+    fn ranges(self) -> impl Iterator<Item = Range<usize>> {
+        (0..self.capacity)
+            .step_by(self.step)
+            .map(move |start| start..(start + self.step).min(self.capacity))
+    }
+}
 pub const ENGRAM_TABLE_NAME: &str = "per_layer_token_embd.weight";
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 const MAX_WORKERS: usize = 32;
@@ -31,6 +50,11 @@ pub struct EngramReaderConfig {
     pub max_selected_rows: usize,
     pub workers: usize,
     pub io_policy: EngramIoPolicy,
+}
+
+impl EngramReaderConfig {
+    // Prompt gathers and parked decode share the same partition budget.
+    pub(crate) const FLASH1017_WORKERS: usize = 16;
 }
 
 impl Default for EngramReaderConfig {
@@ -186,9 +210,9 @@ fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<()> {
 }
 
 /// Owns only a retained FD and capacity-bounded staging, never a table mapping,
-/// cache, pathname, or device object. Each batch starts at most `workers`
-/// dedicated threads, using disjoint sorted contiguous unique-row partitions.
-/// Every completion path joins all of those threads before exposing the reader.
+/// cache, pathname, or device object. Partitions are disjoint, sorted and
+/// bounded by `workers`. Flash singleton lanes may park between successful
+/// reads. A failed or cancelled job joins all readers before returning.
 pub struct EngramReader {
     file: Arc<File>,
     decoder: GgufRowDecoder,
@@ -199,8 +223,22 @@ pub struct EngramReader {
     output: Box<[bf16]>,
     workers: Box<[Arc<Mutex<WorkerStaging>>]>,
     handles: Box<[Option<JoinHandle<Result<()>>>]>,
+    lanes: Box<[Lane]>,
+    pending: bool,
     cancellation: Arc<Cancellation>,
     selected_rows: usize,
+}
+
+pub(in crate::inference::models::deepseek4) fn table_decoder(gguf: &GgufFile) -> Result<GgufRowDecoder> {
+    let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
+    let info = source.tensor_info();
+    let &[rows, width] = info.shape.as_slice() else {
+        return Err(EngramReadError::InvalidConfig("expected a two-dimensional Engram table"));
+    };
+    let range = source.range();
+    Ok(GgufRowDecoder::with_width(
+        info.ggml_type, rows as u64, width, range.start, range.end - range.start,
+    )?)
 }
 
 impl EngramReader {
@@ -243,6 +281,7 @@ impl EngramReader {
                     config.workers,
                     size_of::<Arc<Mutex<WorkerStaging>>>()
                         + size_of::<Option<JoinHandle<Result<()>>>>()
+                        + Lane::BYTES
                         + size_of::<Mutex<WorkerStaging>>()
                         - size_of::<GgufRowWorkspace>(),
                 )?)
@@ -278,7 +317,7 @@ impl EngramReader {
         }
         let allocation = Self::planned_staging(config)?;
         let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
-        let decoder = source.row_decoder()?;
+        let decoder = table_decoder(gguf)?;
         let source_range = source.range();
         let file = source.try_clone_file()?;
         apply_policy(&file, config.io_policy)?;
@@ -315,6 +354,8 @@ impl EngramReader {
                 .map(|_| None)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            lanes: (0..config.workers).map(|_| Lane::default()).collect(),
+            pending: false,
             cancellation: Arc::new(Cancellation {
                 cancelled: AtomicBool::new(false),
                 #[cfg(test)]
@@ -346,13 +387,89 @@ impl EngramReader {
         self.prefetch(rows)?.wait()
     }
 
+    /// Only for the immediate consumer of a successfully joined read-ahead.
+    /// Compare in selection order, including duplicate occurrences.
+    pub(in crate::inference::models::deepseek4) fn prepared_rows(
+        &self,
+        rows: &[u64],
+    ) -> Option<&[bf16]> {
+        if rows.len() != self.selected_rows
+            || self.selection[..rows.len()]
+                .iter()
+                .any(|item| rows[item.output_index] != item.row)
+        {
+            return None;
+        }
+        Some(&self.output[..rows.len() * self.decoder.width()])
+    }
+
     /// Copies only the bounded selection; the caller's slice need not outlive
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
     pub fn prefetch<'a>(&'a mut self, rows: &[u64]) -> Result<EngramPrefetch<'a>> {
+        self.prefetch_partitions::<false>(rows, 0, false)
+    }
+
+    pub(in crate::inference::models::deepseek4) fn prefetch_lead(
+        &mut self,
+        rows: &[u64],
+    ) -> Result<EngramPrefetch<'_>> {
+        self.prefetch_partitions::<false>(rows, 0, true)
+    }
+
+    pub(in crate::inference::models::deepseek4) fn prefetch_flash1017(
+        &mut self,
+        rows: &[u64],
+        tokens: usize,
+    ) -> Result<EngramPrefetch<'_>> {
+        if tokens == 1 {
+            self.prefetch_decode(rows)
+        } else {
+            // Tool-result suffixes also wait for all partitions before use.
+            self.prefetch(rows)
+        }
+    }
+
+    /// Keep the admitted workers, not their data. A verification block
+    /// partitions all selected rows together, never one team per token.
+    pub(in crate::inference::models::deepseek4) fn prefetch_decode(
+        &mut self,
+        rows: &[u64],
+    ) -> Result<EngramPrefetch<'_>> {
+        self.prefetch_partitions::<true>(rows, 0, false)
+    }
+
+    /// Extend this round's settled seed, never a previous block or request.
+    pub(in crate::inference::models::deepseek4) fn prefetch_after_seed(
+        &mut self,
+        rows: &[u64],
+        seed: usize,
+    ) -> anyhow::Result<EngramPrefetch<'_>> {
+        anyhow::ensure!(
+            rows.get(..seed)
+                .and_then(|ids| self.prepared_rows(ids))
+                .is_some(),
+            "Engram verification seed mismatch"
+        );
+        Ok(self.prefetch_partitions::<true>(rows, seed, false)?)
+    }
+
+    fn prefetch_partitions<const PARKED: bool>(
+        &mut self,
+        rows: &[u64],
+        seed: usize,
+        lead: bool,
+    ) -> Result<EngramPrefetch<'_>> {
         // Handles can remain only if a caller deliberately forgot its guard.
         // Reclaim those before touching any staging or starting another job.
-        self.cancel_jobs()?;
+        self.selected_rows = 0;
+        if self.pending {
+            self.cancel_jobs()?;
+        }
+        // Never charge two reader stacks to one admitted partition.
+        if !PARKED {
+            self.shutdown_lanes();
+        }
         if rows.len() > self.config.max_selected_rows {
             return Err(EngramReadError::Capacity {
                 selected: rows.len(),
@@ -369,11 +486,30 @@ impl EngramReader {
             }
         }
         // Whole-selection validation above precedes all staging/output writes.
-        self.selected_rows = rows.len();
-        let selection = &mut self.selection[..rows.len()];
-        for (output_index, (&row, item)) in rows.iter().zip(selection.iter_mut()).enumerate() {
-            *item = Selection { row, output_index };
+        let (ready, selection) = self.selection[..rows.len()].split_at_mut(seed);
+        for (i, (&row, item)) in rows[seed..].iter().zip(selection.iter_mut()).enumerate() {
+            *item = Selection {
+                row,
+                output_index: seed + i,
+            };
         }
+        // The singleton selection is sorted. Move any repeats of its rows
+        // ahead of the pending range without changing the output layout.
+        let mut reused = 0;
+        if seed != 0 {
+            let width = self.decoder.width();
+            for i in 0..selection.len() {
+                let item = selection[i];
+                if let Ok(hit) = ready.binary_search_by_key(&item.row, |s| s.row) {
+                    let from = ready[hit].output_index * width;
+                    self.output
+                        .copy_within(from..from + width, item.output_index * width);
+                    selection.swap(reused, i);
+                    reused += 1;
+                }
+            }
+        }
+        let selection = &mut selection[reused..];
         selection.sort_unstable_by_key(|item| item.row);
         let unique_count = selection
             .iter()
@@ -381,17 +517,33 @@ impl EngramReader {
             .filter(|&(i, item)| i == 0 || selection[i - 1].row != item.row)
             .count();
         let partition = unique_count.div_ceil(self.config.workers).max(1);
+        let stripe = lead
+            && self.config.workers == EngramReaderConfig::FLASH1017_WORKERS
+            && partition >= 1024;
+        let bands = Bands {
+            capacity: partition,
+            step: if stripe {
+                partition.div_ceil(8)
+            } else {
+                partition
+            },
+        };
         let mut selection_index = 0;
-        for worker in self.workers.iter() {
-            let mut staging = lock(worker);
-            staging.row_count = 0;
-            while selection_index < selection.len() && staging.row_count < partition {
-                let row = selection[selection_index].row;
-                let index = staging.row_count;
-                staging.rows[index] = row;
-                staging.row_count += 1;
-                while selection_index < selection.len() && selection[selection_index].row == row {
-                    selection_index += 1;
+        for range in bands.ranges() {
+            for worker in self.workers.iter() {
+                let mut staging = lock(worker);
+                if range.start == 0 {
+                    staging.row_count = 0;
+                }
+                while selection_index < selection.len() && staging.row_count < range.end {
+                    let row = selection[selection_index].row;
+                    let index = staging.row_count;
+                    staging.rows[index] = row;
+                    staging.row_count += 1;
+                    while selection_index < selection.len() && selection[selection_index].row == row
+                    {
+                        selection_index += 1;
+                    }
                 }
             }
         }
@@ -400,18 +552,32 @@ impl EngramReader {
         self.cancellation
             .completed_reads
             .store(0, Ordering::Release);
-        for worker_index in 0..self.workers.len() {
-            if lock(&self.workers[worker_index]).row_count == 0 {
+        self.pending = true;
+        for (worker_index, worker) in self.workers.iter().enumerate() {
+            if lock(worker).row_count == 0 {
+                break;
+            }
+            if PARKED {
+                if let Err(err) = self.lanes[worker_index].start(
+                    worker,
+                    &self.file,
+                    self.decoder,
+                    self.source_range.clone(),
+                    &self.cancellation,
+                ) {
+                    let _ = self.cancel_jobs();
+                    return Err(err);
+                }
                 continue;
             }
-            let worker = Arc::clone(&self.workers[worker_index]);
+            let worker = Arc::clone(worker);
             let file = Arc::clone(&self.file);
             let cancellation = Arc::clone(&self.cancellation);
             let decoder = self.decoder;
             let source_range = self.source_range.clone();
             let handle = thread::Builder::new()
                 .stack_size(WORKER_STACK_BYTES)
-                .spawn(move || read_partition(worker, file, decoder, source_range, cancellation));
+                .spawn(move || read_partition(worker, &file, decoder, source_range, &cancellation));
             match handle {
                 Ok(handle) => self.handles[worker_index] = Some(handle),
                 Err(error) => {
@@ -422,7 +588,18 @@ impl EngramReader {
                 }
             }
         }
-        Ok(EngramPrefetch { reader: Some(self) })
+        Ok(EngramPrefetch {
+            reader: Some(self),
+            rows: rows.len(),
+            ready: seed + reused,
+            bands,
+        })
+    }
+
+    fn shutdown_lanes(&mut self) {
+        for lane in &mut self.lanes {
+            lane.shutdown();
+        }
     }
 
     fn join_jobs(&mut self, cancel: bool) -> Result<()> {
@@ -431,13 +608,10 @@ impl EngramReader {
         }
         let mut failure = None;
         let mut cancelled = false;
-        for slot in self.handles.iter_mut() {
-            let Some(handle) = slot.take() else {
-                continue;
-            };
-            let result = match handle.join() {
-                Ok(result) => result,
-                Err(_) => Err(EngramReadError::WorkerPanicked),
+        for (slot, lane) in self.handles.iter_mut().zip(&self.lanes) {
+            let result = match slot.take() {
+                Some(handle) => handle.join().unwrap_or(Err(EngramReadError::WorkerPanicked)),
+                None => lane.settle(),
             };
             match result {
                 Ok(()) => {}
@@ -449,6 +623,10 @@ impl EngramReader {
                     }
                 }
             }
+        }
+        self.pending = false;
+        if cancel || failure.is_some() || cancelled {
+            self.shutdown_lanes();
         }
         if let Some(error) = failure {
             Err(error)
@@ -466,25 +644,28 @@ impl EngramReader {
         }
     }
 
-    fn finish(&mut self) -> Result<&[bf16]> {
+    fn finish(&mut self, rows: usize, mut index: usize, bands: Bands) -> Result<&[bf16]> {
         self.join_jobs(false)?;
+        let width = self.decoder.width();
         // Each unique row is read exactly once. Scatter its BF16 bits to every
         // original selection position, preserving duplicates without decoding.
-        let mut index = 0;
-        for worker in self.workers.iter() {
-            let staging = lock(worker);
-            for row_index in 0..staging.row_count {
-                let row = staging.rows[row_index];
-                let values = &staging.values
-                    [row_index * ENGRAM_ROW_WIDTH..(row_index + 1) * ENGRAM_ROW_WIDTH];
-                while index < self.selected_rows && self.selection[index].row == row {
-                    let start = self.selection[index].output_index * ENGRAM_ROW_WIDTH;
-                    self.output[start..start + ENGRAM_ROW_WIDTH].copy_from_slice(values);
-                    index += 1;
+        for range in bands.ranges() {
+            for worker in self.workers.iter() {
+                let staging = lock(worker);
+                for row_index in range.start..range.end.min(staging.row_count) {
+                    let row = staging.rows[row_index];
+                    let values = &staging.values[row_index * width..(row_index + 1) * width];
+                    while index < rows && self.selection[index].row == row {
+                        let start = self.selection[index].output_index * width;
+                        self.output[start..start + width].copy_from_slice(values);
+                        index += 1;
+                    }
                 }
             }
         }
-        Ok(&self.output[..self.selected_rows * ENGRAM_ROW_WIDTH])
+        debug_assert_eq!(index, rows);
+        self.selected_rows = rows;
+        Ok(&self.output[..rows * width])
     }
 }
 
@@ -498,6 +679,9 @@ impl Drop for EngramReader {
 #[must_use = "dropping the prefetch cancels and joins its readers"]
 pub struct EngramPrefetch<'a> {
     reader: Option<&'a mut EngramReader>,
+    rows: usize,
+    ready: usize,
+    bands: Bands,
 }
 
 impl<'a> EngramPrefetch<'a> {
@@ -511,12 +695,28 @@ impl<'a> EngramPrefetch<'a> {
             reader
                 .handles
                 .iter()
-                .all(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished)),
+                .all(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished))
+                && reader.lanes.iter().all(Lane::finished),
         )
     }
 
     pub fn wait(mut self) -> Result<&'a [bf16]> {
-        self.reader.take().expect("owned prefetch reader").finish()
+        self.reader
+            .take()
+            .expect("owned prefetch reader")
+            .finish(self.rows, self.ready, self.bands)
+    }
+
+    /// The first upload must own its bytes before the same staging can
+    /// serve a second layer. Never start the next job on a failed upload.
+    pub(in crate::inference::models::deepseek4) fn wait_then<T>(
+        mut self,
+        next: &[u64],
+        consume: impl FnOnce(&[bf16]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, Self)> {
+        let reader = self.reader.take().expect("owned prefetch reader");
+        let value = consume(reader.finish(self.rows, self.ready, self.bands)?)?;
+        Ok((value, reader.prefetch(next)?))
     }
 
     pub fn cancel(mut self) -> Result<()> {
@@ -537,13 +737,13 @@ impl Drop for EngramPrefetch<'_> {
 
 fn read_partition(
     worker: Arc<Mutex<WorkerStaging>>,
-    file: Arc<File>,
+    file: &File,
     decoder: GgufRowDecoder,
     source: Range<u64>,
-    cancellation: Arc<Cancellation>,
+    cancellation: &Cancellation,
 ) -> Result<()> {
     let mut on_failure = CancelOnFailure {
-        cancellation: &cancellation,
+        cancellation,
         succeeded: false,
     };
     let mut staging = lock(&worker);
@@ -553,6 +753,7 @@ fn read_partition(
         row_count,
         workspace,
     } = &mut *staging;
+    let width = decoder.width();
     for index in 0..*row_count {
         if cancellation.is_cancelled() {
             return Err(EngramReadError::Cancelled);
@@ -563,7 +764,7 @@ fn read_partition(
             |offset, bytes| {
                 #[cfg(test)]
                 if let Some(hook) = &cancellation.hook {
-                    hook.boundary(offset, &cancellation)?;
+                    hook.boundary(offset, cancellation)?;
                 }
                 if cancellation.is_cancelled() {
                     cancelled_at_boundary = true;
@@ -578,7 +779,7 @@ fn read_partition(
                 Ok(())
             },
             &rows[index..index + 1],
-            &mut values[index * ENGRAM_ROW_WIDTH..(index + 1) * ENGRAM_ROW_WIDTH],
+            &mut values[index * width..(index + 1) * width],
             workspace,
         );
         if cancelled_at_boundary {
@@ -601,6 +802,7 @@ struct ReadHook {
 #[derive(Default)]
 struct ReadHookState {
     gate: bool,
+    spawns_left: Option<usize>,
     entered: usize,
     offsets: Vec<u64>,
     fail_next: bool,
@@ -609,6 +811,24 @@ struct ReadHookState {
 
 #[cfg(test)]
 impl ReadHook {
+    fn before_spawn(&self) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        match state.spawns_left {
+            Some(0) => {
+                state.spawns_left = None;
+                while state.entered == 0 {
+                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                Err(io::Error::other("injected singleton reader spawn failure"))
+            }
+            Some(n) => {
+                state.spawns_left = Some(n - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     fn boundary(&self, offset: u64, cancellation: &Cancellation) -> io::Result<()> {
         let mut state = lock(&self.state);
         state.entered += 1;
@@ -635,6 +855,15 @@ impl ReadHook {
         }
         state.offsets.push(offset);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl EngramReader {
+    pub(in crate::inference::models::deepseek4) fn fail_next_read(&mut self) {
+        let hook = Arc::new(ReadHook::default());
+        lock(&hook.state).fail_next = true;
+        Arc::get_mut(&mut self.cancellation).unwrap().hook = Some(hook);
     }
 }
 

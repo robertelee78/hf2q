@@ -142,7 +142,30 @@ pub const CPU_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Re-reviewed 0.28.1 -> 0.28.2 (`43e4ddb` -> `e6cb27c`): the new V4.1
 /// candidate and Engram kernels leave both witness ops and all four selection
 /// shaders byte-identical.
-pub const WITNESS_NATIVE_VERSION: &str = "0.28.2";
+/// Re-reviewed 0.28.2 -> 0.28.4 (`e6cb27c` -> `1e00ee1`): the V4.1
+/// diagnostic, indexer and compact Engram changes leave both witness ops
+/// and all four selection shaders byte-identical.
+/// Re-reviewed 0.28.4 -> 0.28.5: the precision change is limited to
+/// DeepSeek V4.1 routing, not the Gemma witness or selection kernels.
+/// Re-reviewed 0.28.5 -> 0.28.7: V4.1 attention, matrix projections and a
+/// separate GPU-ID embedding path leave Gemma selection kernels unchanged.
+/// Re-reviewed 0.28.7 -> 0.28.21: V4.1 served projections, normalization,
+/// routing and reduction leave Gemma witness and selection kernels unchanged.
+/// Re-reviewed 0.28.21 -> 0.29.3: Gemma witness operations and selection
+/// shaders remain byte-identical. This does not qualify model performance.
+/// Re-reviewed 0.29.3 -> 0.29.5: Inkling primitives and Flash-1017
+/// attention changes leave Gemma witness operations and shaders unchanged.
+/// Re-reviewed 0.29.5 -> 0.29.8: ordered math, Inkling and Flash-1017
+/// scheduling leave the Gemma witness operations and selection shaders unchanged.
+/// Re-reviewed 0.29.8 -> 0.29.9: live barrier reuse, affine registration
+/// and Flash-1017 changes leave Gemma witness ops and selection shaders unchanged.
+/// Re-reviewed 0.29.9 -> 0.29.10: Flash-1017 projection, expert and indexer
+/// changes leave Gemma witness operations and selection shaders unchanged.
+/// Re-reviewed 0.29.10 -> 0.29.11: Flash-1017 scheduling and opt-in pool
+/// changes leave Gemma witness operations and selection shaders unchanged.
+/// Re-reviewed 0.29.11 -> 0.29.12: the Flash-1017 Engram projection
+/// leaves Gemma witness operations and selection shaders unchanged.
+pub const WITNESS_NATIVE_VERSION: &str = "0.29.12";
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {

@@ -98,7 +98,7 @@
     {%- endif -%}
     {%- set prev = mns.list[-1] if mns.list else none -%}
     {%- if msg.role == "tool" -%}
-        {%- set tblock = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": joined_text(content) if is_blocks else (content or "")} -%}
+        {%- set tblock = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content if is_blocks else (content or "")} -%}
         {%- if prev is not none and prev.role == "user" -%}
             {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + [tblock])] -%}
         {%- else -%}
@@ -187,6 +187,7 @@
 {%- for m in msgs -%}
     {%- set idx = loop.index0 -%}
     {%- set content = m.get("content") -%}
+    {%- if m.role != "user" and content is not string and m.get("content_blocks") -%}{%- set content = m.content_blocks -%}{%- endif -%}
     {%- if content is iterable and content is not string and content is not mapping -%}{%- set content = joined_text(content) -%}{%- endif -%}
 
     {%- if idx == 0 -%}
@@ -216,7 +217,9 @@
                 {%- if tc is iterable and tc is not string and tc is not mapping -%}
                     {%- set sub = namespace(parts=[]) -%}
                     {%- for s in tc -%}
-                        {%- if s.type == "text" -%}{%- set sub.parts = sub.parts + [s.get("text", "")] -%}
+                        {%- if s.type == "text" -%}
+                            {%- if IMG in (s.get("text") or "") -%}{{- raise_exception("Text block contains image placeholder " ~ IMG ~ ". Images should be separate content blocks.") -}}{%- endif -%}
+                            {%- set sub.parts = sub.parts + [s.get("text") or ""] -%}
                         {%- elif s.type in ["image", "image_url"] -%}{%- set sub.parts = sub.parts + [IMG] -%}
                         {%- else -%}{%- set sub.parts = sub.parts + ["[Unsupported " ~ s.type ~ "]"] -%}
                         {%- endif -%}

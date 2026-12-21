@@ -1,7 +1,7 @@
 //! ADR-066 F3s: GGUF v3, `graft.spec_version = 2`. **Not** runtime admission.
 //!
 //! Compare the bank with a separately frozen family contract, never a plan
-//! inferred from the bank itself. No family contracts live here. A family
+//! inferred from the bank itself. Family contracts live in submodules. A family
 //! must still bind the served checkpoint through ADR-059's CheckpointIdentity
 //! and prove its own write, visibility, selection and history semantics.
 //!
@@ -221,7 +221,16 @@ fn validate_catalog(regions: &[Region<'_>]) -> Result<()> {
 /// Reject extra metadata, tensors and aliased payload extents. Index state
 /// must be present in the bank itself, never derived from ordinary KV.
 pub fn read<'a>(bytes: &'a [u8], contract: &Contract<'_>) -> Result<Vec<Payload<'a>>> {
-    let (metadata, tensors, data_offset) = parse_gguf(bytes, Schema::Regions)?;
+    read_parsed(bytes, contract, parse_gguf(bytes, Schema::Regions)?)
+}
+
+type Parsed = (BTreeMap<String, MetaValue>, Vec<super::TensorInfo>, u64);
+
+fn read_parsed<'a>(
+    bytes: &'a [u8],
+    contract: &Contract<'_>,
+    (metadata, tensors, data_offset): Parsed,
+) -> Result<Vec<Payload<'a>>> {
     let mut fields = Fields(metadata);
     fields.header(contract)?;
     validate_catalog(contract.regions)?;
@@ -297,6 +306,8 @@ pub fn read<'a>(bytes: &'a [u8], contract: &Contract<'_>) -> Result<Vec<Payload<
     }
     Ok(payloads)
 }
+
+pub mod flash1214;
 
 #[cfg(test)]
 mod tests;

@@ -150,7 +150,6 @@ impl FrontendTiming {
         })))
     }
 
-    #[cfg(test)]
     pub(super) fn disabled() -> Self {
         Self(None)
     }

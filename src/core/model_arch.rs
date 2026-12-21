@@ -12,7 +12,51 @@ pub struct UnsupportedModelArch {
     pub observed: String,
 }
 
+/// DFly2 reuses the target's `model_type`. A declared architecture must
+/// designate the verifier alone, never a draft or a mixed export.
+pub(crate) fn deepseek41_target(
+    config: &serde_json::Value,
+) -> Result<bool, (&'static str, &'static str)> {
+    const TARGET: &str = "DeepseekV41ForCausalLM";
+    let kind = config.get("model_type");
+    let architectures = config.get("architectures");
+    let labels = architectures.and_then(serde_json::Value::as_array);
+    if kind.and_then(serde_json::Value::as_str) != Some("deepseek_v41")
+        && !labels.is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| matches!(v.as_str(), Some(TARGET | "DFlyDeepseekV41DraftModel")))
+        })
+    {
+        return Ok(false);
+    }
+    if kind.is_some_and(|value| value.as_str() != Some("deepseek_v41")) {
+        return Err(("model_type", "V4.1 architecture conflicts with model_type"));
+    }
+    if architectures.is_some()
+        && !labels.is_some_and(|items| items.len() == 1 && items[0].as_str() == Some(TARGET))
+    {
+        return Err(("architectures", "deepseek_v41 requires DeepseekV41ForCausalLM alone; draft and mixed exports are unsupported"));
+    }
+    if config
+        .get("text_config")
+        .and_then(|text| text.get("model_type"))
+        .is_some_and(|value| value.as_str() != Some("deepseek_v41_text"))
+    {
+        return Err((
+            "text_config.model_type",
+            "deepseek_v41 requires deepseek_v41_text in text_config.model_type",
+        ));
+    }
+    Ok(true)
+}
+
 pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, UnsupportedModelArch> {
+    if deepseek41_target(config).map_err(|(_, reason)| UnsupportedModelArch {
+        observed: reason.to_owned(),
+    })? {
+        return Ok(ArchName::Deepseek41);
+    }
     let model_type = config.get("model_type").and_then(|value| value.as_str());
     let architectures: Vec<&str> = config
         .get("architectures")
@@ -32,7 +76,6 @@ pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, Unsuppo
             "qwen3_vl" | "qwen3_vl_moe" | "qwen3_vl_text" => Some(ArchName::Qwen3VlText),
             "minimax_m2" => Some(ArchName::MiniMaxM2),
             "deepseek_v4" => Some(ArchName::Deepseek4),
-            "deepseek_v41" => Some(ArchName::Deepseek41),
             _ => None,
         };
         if let Some(arch) = arch {
@@ -62,7 +105,6 @@ pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, Unsuppo
             | "Qwen3VLTextForCausalLM" => Some(ArchName::Qwen3VlText),
             "MiniMaxM2ForCausalLM" => Some(ArchName::MiniMaxM2),
             "DeepseekV4ForCausalLM" => Some(ArchName::Deepseek4),
-            "DeepseekV41ForCausalLM" => Some(ArchName::Deepseek41),
             _ => None,
         };
         if let Some(arch) = arch {

@@ -1,0 +1,563 @@
+//! Header-only eligibility for the two verifier shapes supported by G4.
+//! A descriptor, portable manifest or canonical first shard must select the
+//! same complete C5 generation. A local declaration is not authentication.
+
+use std::path::Path;
+
+use anyhow::{bail, ensure, Context, Result};
+use mlx_native::{
+    gguf::{GgufFile, GgufHeaderLimits},
+    ops::deepseek41::DeepSeek41Shape,
+    GgmlType,
+};
+use tokenizers::Tokenizer;
+
+use super::routes::Routes;
+use super::vision_admission::{self, Projector};
+use crate::convert::quant_selector::Deepseek41Profile;
+use crate::core::{
+    bounded_file::StableRegularFile,
+    deepseek_v41_encoding as v41,
+    paired_artifact::{
+        path_entry_exists, KEY_PAIR_GENERATION, KEY_PAIR_SCHEMA_VERSION, PAIR_METADATA_SCHEMA_VERSION,
+    },
+    provenance::{self, KEY_MMPROJ_SHA256, KEY_SOURCE_SHA256},
+    split_artifact::{
+        is_split_document_path, resolve_split_bundle, ResolvedSplitBundle, SplitCompanionRole,
+        SPLIT_MANIFEST_FILE,
+    },
+};
+use crate::inference::{
+    models::deepseek4::{
+        cache::flash1017::{prefix::Execution, storage::Plan},
+        dspark,
+        engram::reader::ENGRAM_TABLE_NAME,
+        tokenizer::build_tokenizer_from_gguf,
+        weights::validate_tensor_catalog,
+        Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
+    },
+    vision::deepseek41::{ValidatedProjector, PROJECTOR},
+};
+
+const PROFILE: &str = Deepseek41Profile::Lossless.name();
+const PROFILE_KEY: &str = "hf2q.quantization.profile";
+
+pub(super) struct Companion {
+    pub header: GgufFile,
+    pub digest: String,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct Companions {
+    draft: Option<Companion>,
+    vision: Option<Projector>,
+    // Active vision owns and checks its own retained descriptor at preflight.
+    pending: Vec<(usize, StableRegularFile)>,
+}
+
+pub(crate) struct Prepared {
+    pub(super) routes: Routes,
+    pub(crate) graft: Option<crate::inference::models::deepseek4::flash1017::graft::Bank>,
+    pub(super) draft: Option<Companion>,
+    pub(super) vision: Option<Projector>,
+    pub cfg: Deepseek4Config,
+    pub context: u32,
+    pub cache_bytes: u64,
+    pub resident_weight_bytes: u64,
+    pub tokenizer: Tokenizer,
+    pub eos: u32,
+    pub bundle: ResolvedSplitBundle,
+    pending: Vec<(usize, StableRegularFile)>,
+}
+
+impl Prepared {
+    pub(crate) fn with_graft(mut self, path: Option<&Path>, gguf: &GgufFile) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(self);
+        };
+        ensure!(
+            self.routes.execution.value == Execution::Served,
+            "Flash-1214 --kv-graft requires HF2Q_DEEPSEEK41_EXECUTION=served"
+        );
+        crate::inference::glp::flash1017::VerifiedTarget::new(&self.bundle, gguf)
+            .context("Flash-1214 graft checkpoint mismatch")?;
+        let bank = crate::inference::models::deepseek4::flash1017::graft::Bank::read(
+            path, self.context,
+        )?;
+        self.resident_weight_bytes = self.resident_weight_bytes.checked_add(bank.bytes())
+            .context("Flash-1214 graft resident size overflow")?;
+        self.graft = Some(bank);
+        Ok(self)
+    }
+
+    pub(crate) fn route_summary(&self) -> String {
+        crate::inference::models::route_default::audit_text(&self.routes.audit())
+    }
+
+    pub(super) fn without_draft(&mut self, reason: &'static str) -> Result<()> {
+        self.routes.fallback(reason);
+        self.draft = None;
+        self.cache_bytes = u64::try_from(Plan::new(&self.cfg, self.context as usize, false)?.bytes())?;
+        Ok(())
+    }
+
+    /// Keep a plain alternative only for automatic drafts. Both plans start
+    /// from the same uncharged base; only the selected one may be reserved.
+    pub(crate) fn plan_companions(
+        &mut self,
+        plan: &mut super::ResourcePlan,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
+        persistent: bool,
+        kv_budget: Option<u64>,
+    ) -> Result<Option<super::ResourcePlan>> {
+        let glp_qualified = glp.map(|_| {
+            self.scratch_basis(plan.envelope, glp, self.draft.as_ref(), persistent).is_some()
+        });
+        if let Some(reason) = self.routes.exclusion(
+            plan.envelope, self.vision.is_some(), glp_qualified, self.graft.is_some(), persistent,
+        ) {
+            self.without_draft(reason)?;
+        }
+        let plain = self.routes.automatic_draft().then(|| plan.clone());
+        self.charge(plan, glp, self.draft.as_ref(), persistent)?;
+        let Some(mut plain) = plain else { return Ok(None) };
+        self.charge(&mut plain, glp, None, persistent)?;
+        let reason = if kv_budget.is_some_and(|b| b != 0 && b < plan.planned_kv_bytes) {
+            Some("kv-budget")
+        } else if plan.assess(&super::CapacitySnapshot::for_info())?.violates_physical {
+            Some("physical-capacity")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.without_draft(reason)?;
+            *plan = plain;
+            return Ok(None);
+        }
+        Ok(Some(plain))
+    }
+
+    // One eligibility authority for info, load and automatic modifier selection.
+    fn scratch_basis(
+        &self,
+        envelope: crate::inference::models::deepseek4::resource_admission::ScratchEnvelope,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
+        draft: Option<&Companion>,
+        persistent: bool,
+    ) -> Option<crate::inference::models::deepseek4::resource_admission::ScratchBasis> {
+        if self.routes.execution.value != Execution::Served || self.graft.is_some()
+            || (glp.is_some() && (self.vision.is_some() || persistent))
+        {
+            return None;
+        }
+        let manifest = self.bundle.manifest();
+        // Text-only DSpark still requires the audited projector in the same
+        // generation. Its retained FD is verified even while vision is inactive.
+        let projector = match (&self.vision, draft) {
+            (Some(vision), _) => Some(vision.digest()),
+            (None, Some(_)) => manifest.companions.iter()
+                .find(|c| c.role == SplitCompanionRole::VisionProjector)
+                .map(|c| c.file.sha256.as_str()),
+            (None, None) => None,
+        };
+        super::g6::basis(
+            envelope,
+            &manifest.text.identity_sha256,
+            projector,
+            draft.map(|d| d.digest.as_str()),
+            glp,
+        )
+    }
+
+    fn charge(
+        &self,
+        plan: &mut super::ResourcePlan,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
+        draft: Option<&Companion>,
+        persistent: bool,
+    ) -> Result<()> {
+        let execution = self.routes.execution.value;
+        let basis = self.scratch_basis(plan.envelope, glp, draft, persistent);
+        super::g6::plan(plan, &self.cfg, basis)?;
+        if let Some(vision) = &self.vision {
+            vision.plan(plan)?;
+        }
+        if let Some(bank) = &self.graft {
+            // The immutable owner planes are shared across all slots and snapshots.
+            plan.resident_body_bytes = plan.resident_body_bytes.checked_add(bank.bytes())
+                .context("Flash-1214 graft resident size overflow")?;
+        }
+        if execution == Execution::Served {
+            use crate::inference::models::deepseek4::cache::flash1017::storage::cut;
+            let kv = plan
+                .shared_kv
+                .as_ref()
+                .context("missing served target cache plan")?;
+            let bytes = cut::scratch_per_slot(kv.window_bytes, kv.compressor_state_bytes);
+            let scratch = plan
+                .prefill_scratch_bytes
+                .as_mut()
+                .context("missing served scratch plan")?;
+            *scratch = bytes
+                .checked_mul(u64::from(plan.envelope.slots))
+                .and_then(|delta| scratch.checked_add(delta))
+                .context("Flash-1017 encoder recovery scratch overflow")?;
+        }
+        plan.resident_body_bytes = plan
+            .resident_body_bytes
+            .checked_add(execution.served_bytes(&self.cfg)?)
+            .context("V4.1 served weights overflow")?;
+        if let Some(draft) = draft {
+            ensure!(
+                plan.envelope.slots == 1 || execution == Execution::Served,
+                "joint DSpark requires HF2Q_DEEPSEEK41_EXECUTION=served"
+            );
+            plan.include_dspark(self.cache_bytes, draft.bytes, self.cfg.hidden_size)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
+        let vision = self.vision.as_ref()?;
+        let path = self.bundle.projector_path().expect("selected vision companion");
+        Some(format!(
+            "deepseek41v enabled; generation-bound projector {} ({} resident bytes; {} scratch bytes)",
+            path.display(),
+            vision.resident_bytes,
+            vision_admission::scratch_bytes(slots)
+        ))
+    }
+
+    pub(super) fn resident_bytes(&self) -> Result<u64> {
+        self.resident_weight_bytes.checked_add(self.draft.as_ref().map_or(0, |d| d.bytes))
+            .context("DeepSeek-V4.1 resident weights overflow")
+    }
+
+    pub(crate) fn check_draft_path(&self, path: &Path) -> Result<()> {
+        if self.draft.is_some() {
+            ensure!(
+                path.canonicalize()?
+                    == self
+                        .bundle
+                        .generation_dir()
+                        .join("dspark.gguf")
+                        .canonicalize()?,
+                "DSpark must use the selected generation's companion"
+            );
+        }
+        Ok(())
+    }
+
+    /// Activation checks remaining companion bytes on the header FDs.
+    pub fn verify_companions(&mut self) -> Result<()> {
+        for (index, file) in &mut self.pending {
+            let companion = &self.bundle.manifest().companions[*index];
+            ensure!(
+                file.sha256()?.as_deref() == Some(companion.file.sha256.as_str()),
+                "DeepSeek-V4.1 companion {} changed or failed its SHA-256 binding",
+                companion.file.name
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn inspect(
+    gguf: &GgufFile,
+    path: &Path,
+    context: Option<u32>,
+    mmproj: Option<&Path>,
+    serving: bool,
+) -> Result<Prepared> {
+    let enable_vision = vision_admission::validate_vision_request(path, mmproj)?;
+    ensure!(
+        gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41),
+        "expected the deepseek41 text verifier"
+    );
+    ensure!(
+        gguf.metadata_string(PROFILE_KEY) == Some(PROFILE),
+        "DeepSeek-V4.1 serving requires the lossless {PROFILE} profile"
+    );
+    let cfg = Deepseek4Config::from_gguf(gguf).context("DeepSeek-V4.1 metadata")?;
+    let context = context.unwrap_or(cfg.max_position_embeddings);
+    ensure!(
+        (cfg.sliding_window..=cfg.max_position_embeddings).contains(&context),
+        "DeepSeek-V4.1 serving context {context} must be in {}..={}",
+        cfg.sliding_window, cfg.max_position_embeddings
+    );
+    validate_geometry(&cfg)?;
+    let resident_weight_bytes = validate_weights(gguf, &cfg)?;
+    let bundle = selected_bundle(gguf, path, &cfg)?;
+    let manifest = bundle.manifest();
+    let drafter = manifest.companions.iter()
+        .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
+        .map(|c| c.file.sha256.as_str());
+    let routes = Routes::resolve(
+        cfg.num_hidden_layers, &manifest.text.identity_sha256, drafter, serving,
+    )?;
+    let speculate = routes.speculation.value;
+    let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
+    let Companions { mut draft, vision, pending } =
+        inspect_companions(gguf, &bundle, speculate, enable_vision)?;
+    // Info cannot probe Metal. Reserve the worst case for served DSpark;
+    // the plain plan and automatic fallback both drop the entire companion.
+    if routes.execution.value == Execution::Served {
+        if let Some(draft) = &mut draft {
+            draft.bytes = draft
+                .bytes
+                .checked_add(dspark::PACKED_DRAFT_BYTES)
+                .context("DSpark packed projections overflow")?;
+        }
+    }
+    let resident_weight_bytes = resident_weight_bytes
+        .checked_add(routes.execution.value.served_bytes(&cfg)?)
+        .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))
+        .context("DeepSeek-V4.1 resident weights overflow")?;
+    let tokenizer = build_tokenizer_from_gguf(gguf).context("embedded DeepSeek-V4.1 tokenizer")?;
+    let controls = tokenizer.get_added_vocabulary().get_vocab();
+    for atom in [
+        v41::BOS, v41::EOS, v41::SYSTEM, v41::USER, v41::ASSISTANT,
+        v41::THINK_START, v41::THINK_END, v41::DSML,
+    ] {
+        ensure!(
+            controls.contains_key(atom),
+            "DeepSeek-V4.1 tokenizer lacks the native control {atom:?}"
+        );
+    }
+    let eos = controls[v41::EOS];
+    ensure!(
+        gguf.metadata_u32("tokenizer.ggml.bos_token_id") == Some(controls[v41::BOS])
+            && gguf.metadata_u32("tokenizer.ggml.eos_token_id") == Some(eos),
+        "DeepSeek-V4.1 BOS/EOS IDs disagree with the embedded tokenizer"
+    );
+    Ok(Prepared {
+        routes,
+        graft: None,
+        cfg,
+        context,
+        cache_bytes,
+        resident_weight_bytes,
+        tokenizer,
+        eos,
+        bundle,
+        pending,
+        vision,
+        draft,
+    })
+}
+
+fn validate_geometry(cfg: &Deepseek4Config) -> Result<()> {
+    let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+        bail!("DeepSeek-V4.1 requires Flash-1017 geometry");
+    };
+    let shape = [DeepSeek41Shape::Main, DeepSeek41Shape::SyntheticMain]
+        .into_iter()
+        .find(|shape| {
+            cfg.hidden_size as usize == shape.hidden_dim()
+                && cfg.num_experts as usize == shape.experts()
+                && cfg.expert_intermediate_size as usize == shape.intermediate_dim()
+                && cfg.num_experts_per_tok as usize == shape.top_k()
+        })
+        .context("unsupported DeepSeek-V4.1 verifier geometry")?;
+    ensure!(
+        cfg.num_attention_heads == 64
+            && cfg.rope_head_dim == 64
+            && cfg.output_groups == 8
+            && cfg.index_num_heads == 32
+            && cfg.index_top_k == 512,
+        "unsupported DeepSeek-V4.1 attention or indexer geometry"
+    );
+    let hash = &extra.engram;
+    let compatible = match shape {
+        DeepSeek41Shape::Main => {
+            cfg.num_hidden_layers == 40
+                && cfg.vocab_size == 129_280
+                && cfg.q_lora_rank == 1280
+                && cfg.o_lora_rank == 1024
+                && extra.candidate_block_size == 8
+                && extra.candidate_top_k_blocks == 2048
+                && extra.engram_head_dim == 256
+                && hash.layers() == [1, 14]
+                && hash.ngram_size() == 4
+                && hash.heads_per_ngram() == 8
+                && hash.total_table_rows() == 768_022_850
+        }
+        DeepSeek41Shape::SyntheticMain => {
+            cfg.num_hidden_layers == 8
+                && cfg.q_lora_rank == 128
+                && cfg.o_lora_rank == 64
+                && extra.candidate_block_size == 2
+                && extra.candidate_top_k_blocks == 1
+                && extra.engram_head_dim == 32
+                && hash.layers() == [1, 5]
+                && hash.ngram_size() == 3
+                && hash.heads_per_ngram() == 2
+        }
+        _ => false,
+    };
+    ensure!(compatible, "incompatible Flash-1017 projection, candidate or Engram layout");
+    Ok(())
+}
+
+fn validate_weights(gguf: &GgufFile, cfg: &Deepseek4Config) -> Result<u64> {
+    // Native has checked canonical split names, indices, count and uniqueness.
+    // C5 additionally reserves the metadata and off-GPU table members.
+    ensure!(gguf.shard_count() >= 3, "expected a split Flash-1017 verifier");
+    let last = gguf.shard_count() - 1;
+    let mut occupied = vec![false; gguf.shard_count()];
+    let mut resident = 0u64;
+    // With the exact selector checked above, the catalog verifies every
+    // role's shape AND storage (including MXFP4 experts and MXFP8 Engram).
+    for spec in validate_tensor_catalog(gguf, cfg)? {
+        let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");
+        let table = spec.name == ENGRAM_TABLE_NAME;
+        ensure!(
+            info.shard_index > 0 && (info.shard_index == last) == table
+                && gguf.is_tensor_excluded(&spec.name) == table,
+            "DeepSeek-V4.1 {} violates metadata/body/excluded final Engram shard ownership",
+            spec.name
+        );
+        occupied[info.shard_index] = true;
+        if !table {
+            // G4 rounds only the grouped output-A projection to BF16 on
+            // load. All lossless elementwise operands are already F32.
+            let bytes = if info.ggml_type == GgmlType::F32 && spec.name.ends_with(".attn_output_a.weight") {
+                info.byte_len / 2
+            } else {
+                info.byte_len
+            };
+            resident = resident.checked_add(u64::try_from(bytes)?)
+                .context("DeepSeek-V4.1 resident weight size overflow")?;
+        }
+    }
+    ensure!(occupied[1..].iter().all(|&used| used), "empty Flash-1017 body shard");
+    Ok(resident)
+}
+
+pub(super) fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Result<ResolvedSplitBundle> {
+    // Anchor to the opened member, never re-resolve a public descriptor that
+    // a later conversion may already have replaced with a newer generation.
+    let first = if is_split_document_path(path) {
+        gguf.shard_info(0).and_then(|s| s.path.as_deref())
+            .context("Flash-1017 requires a file-backed shard set")?
+    } else {
+        path
+    };
+    let manifest_path = first.with_file_name(SPLIT_MANIFEST_FILE);
+    let bundle = resolve_split_bundle(&manifest_path)
+        .with_context(|| format!("resolve Flash-1017 generation {}", manifest_path.display()))?
+        .context("missing Flash-1017 split manifest")?;
+    let manifest = bundle.manifest();
+    ensure!(
+        manifest.profile == PROFILE
+            && manifest.text.architecture == ARCH_DEEPSEEK41
+            && manifest.text.embedding_length == u64::from(cfg.hidden_size)
+            && manifest.text.shards.len() == gguf.shard_count()
+            && gguf.metadata_string(KEY_PAIR_GENERATION) == Some(manifest.generation.as_str())
+            && gguf.metadata_string(KEY_PAIR_SCHEMA_VERSION) == Some(PAIR_METADATA_SCHEMA_VERSION),
+        "Flash-1017 manifest does not match the selected text generation"
+    );
+    if cfg.num_hidden_layers == 40 {
+        let receipt = super::super::local_artifacts::split_conversion_receipt(&bundle)?
+            .context("Flash-1214 requires a source receipt; reconvert from the pinned checkpoint")?;
+        receipt.source.verify_flash1214()?;
+    }
+    for (index, record) in manifest.text.shards.iter().enumerate() {
+        let shard = gguf.shard_info(index).context("missing Flash-1017 shard")?;
+        let member = bundle.generation_dir().join(&record.name);
+        let retained = StableRegularFile::from_open_file(gguf.try_clone_shard_file(index)?, &member, record.bytes)?
+            .context("Flash-1017 member length differs from its manifest")?;
+        ensure!(
+            shard.file_len == record.bytes && retained.is_stable()?
+                && (index + 1 == gguf.shard_count() || record.bytes <= 50_000_000_000),
+            "invalid or changed Flash-1017 member {}", record.name
+        );
+    }
+    Ok(bundle)
+}
+
+fn inspect_companions(
+    text: &GgufFile,
+    bundle: &ResolvedSplitBundle,
+    speculate: bool,
+    enable_vision: bool,
+) -> Result<Companions> {
+    let mut result = Companions::default();
+    let manifest = bundle.manifest();
+    let has_projector = bundle.projector_path().is_some();
+    ensure!(
+        !enable_vision || has_projector,
+        "HF2Q_DEEPSEEK41_VISION=on requires a generation-bound deepseek41v mmproj"
+    );
+    let has_drafter = manifest.companions.iter().any(|c| c.role == SplitCompanionRole::DsparkDrafter);
+    ensure!(
+        has_projector == text.metadata(KEY_MMPROJ_SHA256).is_some()
+            && has_projector == path_entry_exists(&bundle.generation_dir().join("mmproj.gguf"))?
+            && has_drafter == path_entry_exists(&bundle.generation_dir().join("dspark.gguf"))?,
+        "DeepSeek-V4.1 mmproj or DSpark companion membership disagrees with the selected generation"
+    );
+    if has_drafter {
+        // Both D1 inspectors pin the same token map and target geometry.
+        dspark::inspect_target(text).context("DSpark target compatibility")?;
+    } else {
+        dspark::validate_ranges(text, dspark::ArtifactRole::Target)?;
+    }
+    for (index, companion) in manifest.companions.iter().enumerate() {
+        let path = bundle.generation_dir().join(&companion.file.name);
+        let file = StableRegularFile::open_exact(&path, companion.file.bytes)?
+            .with_context(|| format!("invalid DeepSeek-V4.1 companion {}", path.display()))?;
+        let header = GgufFile::from_file_with_limits(
+            file.try_clone()?,
+            GgufHeaderLimits {
+                max_read_bytes: 64 * 1024 * 1024,
+                max_declared_allocation_bytes: 64 * 1024 * 1024,
+                max_metadata_entries: 4096,
+                max_tensors: 16_384,
+                max_string_bytes: 1024 * 1024,
+                max_total_array_elements: 1_000_000,
+                max_nesting_depth: 4,
+            },
+        ).with_context(|| format!("read companion header {}", path.display()))?;
+        ensure!(
+            header.metadata_string(KEY_PAIR_GENERATION) == Some(manifest.generation.as_str())
+                && file.is_stable()?,
+            "changed or foreign DeepSeek-V4.1 companion {}", companion.file.name
+        );
+        match companion.role {
+            SplitCompanionRole::VisionProjector => {
+                ensure!(
+                    companion.architecture == PROJECTOR
+                        && text.metadata_string(KEY_MMPROJ_SHA256) == Some(companion.file.sha256.as_str())
+                        && header.metadata_string(KEY_PAIR_SCHEMA_VERSION) == Some(PAIR_METADATA_SCHEMA_VERSION)
+                        && header.metadata_string(KEY_SOURCE_SHA256) == text.metadata_string(KEY_SOURCE_SHA256),
+                    "DeepSeek-V4.1 mmproj binding does not match its text generation"
+                );
+                provenance::artifact_identity::require_file_authority(&header)?;
+                ValidatedProjector::new(&header)?.validate_text(text)?;
+                dspark::validate_ranges(&header, dspark::ArtifactRole::Target)?;
+                if enable_vision {
+                    result.vision = Some(Projector::new(header, file, &path, &companion.file.sha256)?);
+                    continue;
+                }
+            }
+            SplitCompanionRole::DsparkDrafter => {
+                let (_, storage) = dspark::inspect_drafter(&header).context("DSpark companion")?;
+                ensure!(
+                    storage == dspark::DsparkStorage::Bf16
+                        && header.metadata_string(PROFILE_KEY) == Some("dspark-bf16-mxfp4-lossless"),
+                    "expected the lossless DeepSeek-V4.1 DSpark companion"
+                );
+                if speculate {
+                    result.draft = Some(Companion {
+                        header,
+                        digest: companion.file.sha256.clone(),
+                        bytes: companion.file.bytes,
+                    });
+                }
+            }
+        }
+        result.pending.push((index, file));
+    }
+    Ok(result)
+}

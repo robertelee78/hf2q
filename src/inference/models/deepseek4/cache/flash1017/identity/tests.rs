@@ -14,6 +14,8 @@ use crate::inference::models::deepseek4::{
 
 fn identity() -> CacheIdentity {
     CacheIdentity {
+        glp_sha256: None,
+        graft_sha256: None,
         model_sha256: [1; 32],
         engram_sha256: [2; 32],
         replay: ReplayPolicy::Exact,
@@ -48,6 +50,30 @@ fn effective_modes_and_each_artifact_have_distinct_keys() {
     for mode in [
         base,
         ced,
+        CacheIdentity {
+            graft_sha256: Some([0; 32]),
+            ..ced
+        },
+        CacheIdentity {
+            graft_sha256: Some([1; 32]),
+            ..ced
+        },
+        CacheIdentity {
+            glp_sha256: Some([1; 32]),
+            ..ced
+        },
+        CacheIdentity {
+            glp_sha256: Some([0; 32]),
+            ..base
+        },
+        CacheIdentity {
+            glp_sha256: Some([1; 32]),
+            ..base
+        },
+        CacheIdentity {
+            glp_sha256: Some([1; 32]),
+            ..draft(3, false, true, 6)
+        },
         CacheIdentity {
             model_sha256: [9; 32],
             ..base

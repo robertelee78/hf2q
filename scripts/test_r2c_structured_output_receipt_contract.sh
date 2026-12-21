@@ -171,12 +171,17 @@ build_receipt "$good"
 "$verifier" "$good" "$family" "$source_sha" "$version" \
   "$crate_sha" "$binary_sha" "$model_sha" >/dev/null
 
-for producer_family in deepseek gemma qwen; do
+for producer_family in deepseek deepseek41 gemma qwen; do
   (
     family=$producer_family
     build_receipt "$tmp/producer-$family"
   )
 done
+
+# Even with identical fixture payloads and digest arguments, a 0731 receipt
+# cannot qualify Flash-1214, or vice versa.
+(family=deepseek41; expect_failure "$tmp/producer-deepseek")
+(family=deepseek; expect_failure "$tmp/producer-deepseek41")
 
 for diagnostic in harness-summary.json stderr.log; do
   extra_diagnostic="$tmp/extra-root-$diagnostic"
