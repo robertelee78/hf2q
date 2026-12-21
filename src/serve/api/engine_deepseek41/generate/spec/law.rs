@@ -57,6 +57,7 @@ fn masked_greedy_tie_and_terminal_match_or_replacement() -> Result<()> {
             assert_eq!(result.accepted, if last == 3 { 3 } else { 2 });
             assert_eq!((result.consumed, result.next), (3, None));
             sampler.finish("stop")?;
+            assert_eq!(sampler.into_state().masked_draws(), 3);
         }
     }
     Ok(())
@@ -166,7 +167,11 @@ fn forced_close_crosses_rejection_then_arms_answer_mask() -> Result<()> {
         (2, 2, None)
     );
     assert_eq!(generated, [0, 1, 2, answer, 5]);
-    sampler.finish("stop")
+    sampler.finish("stop")?;
+    // Initial reasoning is boundary-masked, two forced close pieces are not
+    // draws, and the answer plus EOS use the active answer grammar.
+    assert_eq!(sampler.into_state().masked_draws(), 3);
+    Ok(())
 }
 
 // Independent SplitMix64 counter oracle. Invert the permutation to put the

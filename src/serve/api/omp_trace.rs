@@ -11,10 +11,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 
+mod f5;
+pub(in crate::serve::api) use f5::{F5Counters, F5Response, F5};
+
 static OUTPUT: LazyLock<Result<Option<Mutex<File>>>> = LazyLock::new(open);
 // E6 deliberately replays unary requests outside its stream ledger.
-static UNARY: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE_UNARY").as_deref() == Some("1".as_ref()));
+static UNARY: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE_UNARY").as_deref() == Some("1".as_ref())
+});
 
 fn open() -> Result<Option<Mutex<File>>> {
     let Some(path) = std::env::var_os("HF2Q_DEEPSEEK_OMP_TRACE") else {
@@ -68,6 +72,8 @@ struct Completion<'a> {
     cache_action: &'static str,
     restored_sha256: &'a str,
     fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    f5: Option<F5<'a>>,
 }
 
 pub(super) fn start(
@@ -165,6 +171,26 @@ impl Witness {
     }
 
     pub(super) fn complete(&self, prompt: &[u32], ledger: &[u32], cached: usize) -> Result<()> {
+        self.complete_response(prompt, ledger, cached, None)
+    }
+
+    pub(super) fn complete_f5(
+        &self,
+        prompt: &[u32],
+        ledger: &[u32],
+        cached: usize,
+        f5: F5<'_>,
+    ) -> Result<()> {
+        self.complete_response(prompt, ledger, cached, Some(f5))
+    }
+
+    fn complete_response(
+        &self,
+        prompt: &[u32],
+        ledger: &[u32],
+        cached: usize,
+        f5: Option<F5<'_>>,
+    ) -> Result<()> {
         let mut state = self.restore.lock().expect("E6 restore lock");
         ensure!(
             !state.complete
@@ -182,6 +208,7 @@ impl Witness {
             cache_action: state.action,
             restored_sha256: &state.digest,
             fingerprint: &self.fingerprint,
+            f5,
         })?;
         state.complete = true;
         Ok(())

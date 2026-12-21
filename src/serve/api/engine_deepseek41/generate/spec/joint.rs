@@ -24,12 +24,6 @@ impl Block {
 #[derive(Default)]
 pub(in crate::serve::api) struct JointSpec {
     policy: Policy,
-    predicted: usize,
-    proposed: usize,
-    accepted: usize,
-    copied: usize,
-    copy_hits: usize,
-    plain: usize,
     incremental: usize,
 }
 
@@ -135,15 +129,10 @@ impl JointSpec {
                 self.policy
                     .observe(block.depth, verified.accepted, verified.consumed);
             }
-            self.predicted += 1;
-            self.proposed += block.depth;
-            self.accepted += verified.accepted;
-        } else if block.depth > 0 {
-            self.copied += 1;
-            self.copy_hits += verified.accepted;
-        } else {
-            self.plain += 1;
         }
+        decode
+            .activity
+            .record(block.predicted, block.depth, verified.accepted);
         Ok((verified.consumed, verified.next))
     }
 
@@ -152,12 +141,12 @@ impl JointSpec {
             slot,
             prompt = decode.prompt_tokens,
             delivered = decode.generated.len(),
-            predicted = self.predicted,
-            proposed = self.proposed,
-            accepted = self.accepted,
-            copied = self.copied,
-            copy_hits = self.copy_hits,
-            plain = self.plain,
+            predicted = decode.activity.predicted,
+            proposed = decode.activity.proposed,
+            accepted = decode.activity.accepted,
+            copied = decode.activity.copied,
+            copy_hits = decode.activity.copy_hits,
+            plain = decode.activity.plain,
             incremental_stream = self.incremental,
             "Flash-1017 joint DSpark target-draw matching"
         );

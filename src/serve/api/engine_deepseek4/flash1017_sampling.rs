@@ -29,6 +29,7 @@ pub(in crate::serve::api) struct Flash1017State {
     // Only these pieces can complete a native marker and carry a suffix.
     merged: Vec<usize>,
     counts: HashMap<u32, usize>,
+    masked_draws: usize,
 }
 
 /// The registered close has exactly one '<', at byte zero, so a mismatch
@@ -99,6 +100,7 @@ impl Flash1017State {
             thinking,
             merged,
             counts: HashMap::new(),
+            masked_draws: 0,
         })
     }
 
@@ -116,14 +118,16 @@ impl Flash1017State {
         suffix.is_empty() || runtime.accept_token(id, suffix)
     }
 
-    fn mask_boundary(&self, params: &SamplingParams, eog: &[u32], logits: &mut [f32]) {
+    fn mask_boundary(&self, params: &SamplingParams, eog: &[u32], logits: &mut [f32]) -> bool {
         let Some(runtime) = self.runtime.as_ref().filter(|rt| rt.is_awaiting_trigger()) else {
-            return;
+            return false;
         };
+        let mut masked = false;
         let table = params.token_bytes.as_ref().unwrap();
         if self.thinking.is_some() {
             for &id in eog {
                 logits[id as usize] = f32::NEG_INFINITY;
+                masked = true;
             }
         }
         for &id in &self.merged {
@@ -140,8 +144,10 @@ impl Flash1017State {
             };
             if !legal {
                 logits[id] = f32::NEG_INFINITY;
+                masked = true;
             }
         }
+        masked
     }
 
     fn accept(&mut self, params: &SamplingParams, eog: &[u32], id: u32) -> Result<()> {
@@ -214,16 +220,42 @@ impl Flash1017State {
             logits[id as usize] -=
                 params.presence_penalty + params.frequency_penalty * count as f32;
         }
-        self.mask_boundary(params, eog, logits);
-        let (id, record) =
-            sample_cpu_logits(logits, params, &self.sampler, previous, self.runtime.as_ref(), eog)?;
+        let boundary_masked = self.mask_boundary(params, eog, logits);
+        let grammar_masked = self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| !rt.is_awaiting_trigger());
+        let (id, record) = sample_cpu_logits(
+            logits,
+            params,
+            &self.sampler,
+            previous,
+            self.runtime.as_ref(),
+            eog,
+        )?;
         // The shared sampler's all-minus-infinity fallback is not a token.
         ensure!(
             logits.get(id as usize).is_some_and(|v| v.is_finite()),
             "no finite V4.1 grammar candidate"
         );
         self.accept(params, eog, id)?;
+        self.masked_draws += usize::from(boundary_masked || grammar_masked);
         Ok((id, record))
+    }
+
+    pub(in crate::serve::api) fn masked_draws(&self) -> usize {
+        self.masked_draws
+    }
+
+    pub(in crate::serve::api) fn grammar_label(&self, params: &SamplingParams) -> &'static str {
+        if self.runtime.is_none() {
+            "none"
+        } else {
+            match params.grammar_kind {
+                GrammarKind::ResponseFormat => "response_format",
+                GrammarKind::ToolCallBodyAuto | GrammarKind::ToolCallBodyRequired => "tools",
+            }
+        }
     }
 
     pub(in crate::serve::api) fn tool_complete(&self, params: &SamplingParams) -> bool {
