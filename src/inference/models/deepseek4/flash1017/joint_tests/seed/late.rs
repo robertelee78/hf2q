@@ -398,6 +398,12 @@ fn trained_mixed_verification_bands() -> Result<()> {
         ([6, 1, 2, 3], 2),
         ([6, 3, 3, 4], 3),
         ([4, 5, 3, 5], 4),
+        // Move a cancelled, fully accepted or partially accepted span to
+        // the front, including a cohort with physical slot zero absent.
+        ([3, 5, 3, 5], 3),
+        ([4, 3, 1, 3], 2),
+        ([3, 1, 5, 3], 2),
+        ([0, 3, 4, 3], 2),
     ] {
         let req = order.map(|s| {
             (
@@ -416,7 +422,8 @@ fn trained_mixed_verification_bands() -> Result<()> {
             joint::SPLIT_COUNT.set(0);
             let mut draws = [const { None }; 4];
             let keep = [Some(1), None, Some(widths[2]), Some(1)];
-            model.verify_cohort(&req, &draft, |slot, logits| {
+            let active = if widths[0] == 0 { 3 } else { 4 };
+            model.verify_cohort(&req[..active], &draft, |slot, logits| {
                 assert!(draws[slot].replace(logits).is_none());
                 keep[slot]
             })?;
@@ -424,6 +431,12 @@ fn trained_mixed_verification_bands() -> Result<()> {
             assert_eq!(joint::SPLIT_COUNT.get(), if grouped { commands } else { 0 });
             let mut receipt = Sha256::new();
             for s in order {
+                if widths[s] == 0 {
+                    assert!(draws[s].is_none());
+                    assert_eq!(model.cache_at(s)?.position(), ends[s]);
+                    model.cache_at(s)?.write_image(&mut receipt)?;
+                    continue;
+                }
                 assert_eq!(
                     model.cache_at(s)?.position(),
                     ends[s] + keep[s].unwrap_or(0)

@@ -392,6 +392,8 @@ impl Flash1017 {
             && self.cache.plan().context() <= 1_048_576
             && device.name() == "Apple M5 Ultra"
             && matches!(self.shape, DeepSeek41Shape::Main);
+        #[cfg(test)]
+        let independent_tails = independent_tails && !EARLY_JOIN.get() && !DISABLE_TAILS.get();
         let group = project
             && count > 1
             && total == count
@@ -413,7 +415,24 @@ impl Flash1017 {
         let mut bank = group
             .then(|| draft::PackedTaps::new(device, cfg, count))
             .transpose()?;
+        // Only regroup whole, independently verified text spans. The Engram
+        // reader needs each group's hashes contiguous in submission order.
+        let mut front = 0;
         let mut offset = 0;
+        if independent_tails
+            && count >= 3
+            && total > packed::SHORT_ROWS
+            && order.iter().flatten().all(|r| matches!(r.3, Intent::All))
+        {
+            let mut widths = [0; MAX_SLOTS];
+            for (i, request) in order.iter().flatten().enumerate() {
+                widths[i] = request.1.len();
+            }
+            front = tails::first_lane(&widths[..count]);
+            if front != 0 {
+                offset = extra.engram.output_len(widths[front])?;
+            }
+        }
         let mut phases = [const { None }; MAX_SLOTS];
         let mut tails = [const { None }; MAX_SLOTS];
         let mut chunks = [const { None }; MAX_SLOTS];
@@ -455,7 +474,10 @@ impl Flash1017 {
             }
             *chunk = ImageRows::prepare(device, &self.weights, self.shape, cache, tokens, images)?;
             let image = chunk.as_ref();
-            let end = offset + extra.engram.output_len(rows)?;
+            // Write the leading span directly into the reserved prefix. The
+            // physical slot still owns its append, rotary and draft state.
+            let begin = if lanes.len() == front { 0 } else { offset };
+            let end = begin + extra.engram.output_len(rows)?;
             let mut draft_end = cache.progress().draft;
             if let (Some(draft), Some(seeds)) = (draft, &mut seeds) {
                 if step != Step::Encode {
@@ -482,7 +504,7 @@ impl Flash1017 {
                     decoder: step.decoder(cache, start + rows),
                     draft: draft_end,
                 },
-                &mut self.hashes[offset..end],
+                &mut self.hashes[begin..end],
             )?;
             let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
             tails[index] = step.tail(&rotary, rows)?;
@@ -496,11 +518,14 @@ impl Flash1017 {
                 tokens,
                 image,
                 start,
-                selected: offset * head..end * head,
+                selected: begin * head..end * head,
                 pass,
                 append,
             });
-            offset = end;
+            offset = offset.max(end);
+        }
+        if front != 0 {
+            lanes[..=front].rotate_right(1);
         }
         #[cfg(test)]
         if let Some(first) = SWAP_SEEDS.get() {
@@ -588,8 +613,6 @@ impl Flash1017 {
                 && verify_lead
                 && prefetch.is_some()
                 && extra.engram.layers().len() == 2;
-            #[cfg(test)]
-            let split = split && !EARLY_JOIN.get() && !DISABLE_TAILS.get();
             let sweep = count == MAX_SLOTS
                 && lane_budget == 512
                 && graph.served.is_some()

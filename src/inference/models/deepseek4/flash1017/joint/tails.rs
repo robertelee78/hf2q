@@ -2,6 +2,28 @@
 //! Engram inputs for *every* group before submitting any consumer.
 use super::*;
 
+// Try each of at most four lanes first, packing the rest in physical
+// order. Keep the original order unless it saves a whole command.
+pub(super) fn first_lane(widths: &[usize]) -> usize {
+    (0..widths.len())
+        .min_by_key(|&first| {
+            let mut groups = 1;
+            let mut rows = widths[first];
+            for (i, &width) in widths.iter().enumerate() {
+                if i == first {
+                    continue;
+                }
+                if rows + width > packed::SHORT_ROWS {
+                    groups += 1;
+                    rows = 0;
+                }
+                rows += width;
+            }
+            groups
+        })
+        .unwrap()
+}
+
 enum Residual {
     Single(MlxBuffer),
     Shared(packed::Batch),
@@ -26,7 +48,7 @@ impl Tails {
         }
     }
 
-    // Preserve physical slot order and the gather's contiguous row ranges.
+    // Lane order matches the contiguous ranges in the Engram gather.
     // Never split a causal verification span to fill the last few rows.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode<'a>(

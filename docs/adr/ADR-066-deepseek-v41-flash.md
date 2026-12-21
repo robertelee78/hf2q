@@ -1184,8 +1184,11 @@ and [replication](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7
 showed inconsistent whole-round gains there. The reduction order, cache
 layout and speculation policy are unchanged.
 
-For short text-only DSpark verification on this profile, group adjacent
-physical slots up to six rows without splitting a slot. Reuse the short
+For short text-only DSpark verification on this profile, group up to six
+rows without splitting a slot. With three or four verifiers, try each
+slot first and keep the rest in physical order. Change the lead only when
+it [removes a group](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7897134912). Write Engram hashes directly in that
+order before the shared read. Reuse the short
 projection and expert kernels, not the wider reduction paths. Positions,
 attention, capture, cancellation and rollback remain per slot. Submit layer
 zero while reading Engram, and fill every group's two uploads before any
