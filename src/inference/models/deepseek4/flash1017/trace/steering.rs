@@ -20,7 +20,7 @@ impl Flash1017 {
             let out = values(&format!("blk.{layer}.residual_out"))?;
             let input = values(&format!("blk.{next}.residual_in"))?;
             ensure!((out == input) == (layer == 36), "wrong Engram boundary at {next}");
-            if let Some(glp) = &self.glp {
+            if let Some(BoundPolicy::Native(glp)) = &self.glp {
                 let before = values(&format!("blk.{layer}.glp_input"))?;
                 let (after, streams) = match glp.vector.hook_point {
                     GlpHookPoint::FfnOutPreResidual => (values(&format!("blk.{layer}.ffn"))?, 1),

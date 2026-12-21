@@ -10,7 +10,8 @@
 # HF2Q_DEEPSEEK41_EXECUTION=diagnostic keeps full forward. Joint DSpark needs served.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
 # MMPROJ or --mmproj may assert its path but never enable image serving.
-# GLP or --glp PATH binds a local steering vector. GLP_ALPHA or --glp-alpha
+# GLP=auto or bare --glp selects the pinned checkpoint-bound standard vector;
+# GLP=PATH or --glp PATH overrides it. GLP_ALPHA or --glp-alpha
 # overrides its dose. CHECK_ONLY validates the same binding without activation.
 # KV_GRAFT or --kv-graft PATH requires served execution and matching --ctx.
 # KV_PERSIST or --kv-persist DIR enables private text prompt checkpoints.
@@ -60,9 +61,13 @@ while (( $# )); do
             [[ -n $MMPROJ ]] || fail 3 '--mmproj requires a path'
             shift ;;
         --glp)
-            (( $# >= 2 )) || fail 3 '--glp requires a path'
-            GLP=$2
-            shift 2 ;;
+            if (( $# >= 2 )) && [[ $2 != --* ]]; then
+                GLP=$2
+                shift 2
+            else
+                GLP=auto
+                shift
+            fi ;;
         --glp=*) GLP=${1#*=}; shift ;;
         --glp-alpha)
             (( $# >= 2 )) || fail 3 '--glp-alpha requires a dose'
@@ -84,7 +89,7 @@ while (( $# )); do
             KV_PERSIST_BUDGET=$2
             shift 2 ;;
         --kv-persist-budget=*) KV_PERSIST_BUDGET=${1#*=}; shift ;;
-        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp PATH [--glp-alpha DOSE]] [--kv-graft PATH] [--kv-persist DIR [--kv-persist-budget SIZE]]" ;;
+        *) fail 3 "unsupported launcher argument: $1; usage: $0 [--ctx TOKENS] [--scheduler POLICY] [--max-slots N] [--mmproj PATH] [--glp [PATH|auto] [--glp-alpha DOSE]] [--kv-graft PATH] [--kv-persist DIR [--kv-persist-budget SIZE]]" ;;
     esac
 done
 case "${HF2Q_DEEPSEEK41_EXECUTION+x}:${HF2Q_DEEPSEEK41_EXECUTION-}" in
@@ -133,8 +138,10 @@ if [[ -n ${MMPROJ:-} ]]; then
     PLAN+=(--mmproj "$MMPROJ")
 fi
 if [[ ${GLP+x} ]]; then
-    [[ -n $GLP && $GLP != auto ]] || fail 3 'GLP requires an explicit local path'
-    [[ -f $GLP && -r $GLP ]] || fail 3 "GLP GGUF not readable: $GLP"
+    [[ -n $GLP ]] || fail 3 'GLP requires auto or a local path'
+    if [[ $GLP != auto ]]; then
+        [[ -f $GLP && -r $GLP ]] || fail 3 "GLP GGUF not readable: $GLP"
+    fi
     PLAN+=("--glp=$GLP")
 fi
 if [[ ${GLP_ALPHA+x} ]]; then

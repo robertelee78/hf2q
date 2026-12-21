@@ -191,15 +191,13 @@ fn inspect(
             "--kv-graft inspection requires an explicit local GGUF file"
         );
     }
-    if let Some(path) = &args.glp {
+    if args.glp.is_some() {
         anyhow::ensure!(
             architecture == "deepseek41",
             "capability_unsupported: --glp inspection requires a deepseek41 target"
         );
-        anyhow::ensure!(
-            path != Path::new("auto") && path.is_file(),
-            "--glp inspection requires an explicit local GGUF file"
-        );
+        // Resolution below shares serve's auto/explicit reference rules,
+        // after the selected generation has passed source admission.
     }
     if let Some(path) = &args.dspark {
         use crate::inference::models::deepseek4::dspark;
@@ -309,8 +307,13 @@ fn inspect(
             let glp = args
                 .glp
                 .as_deref()
-                .map(|path| {
-                    crate::inference::glp::flash1017::read(path, &prepared.bundle, args.glp_alpha, &gguf)
+                .map(|reference| {
+                    let path = crate::inference::glp::resolve_glp_for_load(
+                        reference, &args.model, &architecture,
+                    )?;
+                    crate::inference::glp::flash1017::read_policy(
+                        &path, &prepared.bundle, args.glp_alpha, &gguf,
+                    )
                 })
                 .transpose()
                 .map_err(|error| {
@@ -341,8 +344,10 @@ fn inspect(
                 prepared.plan_companions(
                     &mut plan, glp.is_some(), args.planning.kv_persist_path.is_some(), kv_budget.bytes,
                 )?;
-                if let Some(envelope) = glp {
-                    crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
+                if let Some(policy) = glp {
+                    let rows = plan.envelope.prefill_rows.min(u64::from(prepared.context));
+                    let slots = plan.envelope.slots;
+                    crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;
                 }
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
             }
@@ -448,23 +453,20 @@ fn inspect(
         }
         "deepseek41" => {
             support = (|| -> Result<&'static str> {
-                let (prepared, envelope) = v41.context("missing deepseek41 preflight")??;
+                let (prepared, policy) = v41.context("missing deepseek41 preflight")??;
                 if let Some(bank) = &prepared.graft {
                     graft = Some(format!(
                         "owners=4 rows={} context={} shared_bytes={} sha256={} (inspection only)",
                         bank.rows(), prepared.context, bank.bytes(), hex::encode(bank.digest())
                     ));
                 }
-                if let Some(envelope) = envelope {
-                    let vector = envelope.vector();
-                    // Never interpolate free-form GGUF metadata into the launcher report.
+                if let Some(policy) = policy {
+                    // JSON escapes metadata controls: launcher verdicts stay
+                    // one line, and inspection does not authorize execution.
                     glp = Some(format!(
-                        "hook={} mode={:?} alpha={} layers={:?} cache_identity={} (inspection only)",
-                        vector.hook_point.as_str(),
-                        vector.mode,
-                        envelope.alpha(),
-                        vector.layers.keys(),
-                        hex::encode(envelope.cache_identity()),
+                        "{} cache_identity={} (inspection only)",
+                        policy.report(),
+                        hex::encode(policy.cache_identity()),
                     ));
                 }
                 if let Some(path) = &args.dspark {

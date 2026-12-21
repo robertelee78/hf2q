@@ -12,7 +12,7 @@ fn digest(logits: &MlxBuffer) -> Result<String> {
 }
 
 #[test]
-#[ignore = "requires C9a, exclusive Studio, served policy and F1 canaries"]
+#[ignore = "requires C9a, exclusive Studio, served policy and F1/F7 vectors"]
 fn trained_steering_routes() -> Result<()> {
     let control = PathBuf::from(env::var_os("HF2Q_F1_CONTROL").context("set HF2Q_F1_CONTROL")?);
     let glp_path = env::var_os("GLP").map(PathBuf::from);
@@ -33,13 +33,25 @@ fn trained_steering_routes() -> Result<()> {
         kv_graft_path: None,
         lcp_resume_budget: LcpResumeBudget::DEFAULT,
     };
+    let standard = if env::var_os("HF2Q_F7_STANDARD").is_some() {
+        let reference = opts.glp_path.as_deref().context("F7 standard oracle needs GLP")?;
+        let path = crate::inference::glp::resolve_glp_for_load(reference, &opts.model_path, "deepseek41")?;
+        let bytes = crate::inference::glp::standard::read_bytes(&path)?;
+        Some(crate::inference::glp::standard::StandardGlp::from_bytes(&bytes)?)
+    } else {
+        None
+    };
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut loaded = Deepseek41LoadedModel::load_with_context(&opts, Some(2048), None)?;
     let model = &mut loaded.session.model;
     let ids = [0, 370, 840, 91, 173, 45];
     model.provision_slots(2)?;
     let empty = model.cache().snapshot()?;
-    let result = digest(&model.capture_steering(&ids)?)?;
+    let captured = match &standard {
+        Some(policy) => model.capture_standard_steering(&ids, policy, glp_alpha.context("missing F7 dose")?)?,
+        None => model.capture_steering(&ids)?,
+    };
+    let result = digest(&captured)?;
     let key = model.cache().identity.glp_sha256;
     ensure!(key.is_some() == glp_alpha.is_some());
     println!("F1 logits={result} policy={:?}", key.map(hex::encode));

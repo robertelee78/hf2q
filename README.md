@@ -220,8 +220,9 @@ stream and clamp policy, probes, biases, payload digests, provenance and warning
 With `--model` pointing to a local GGUF, it reports whether the existing static
 family/checkpoint/site rules support or refuse that binding; without it, binding
 is not evaluated. Inspection never grants execution authority. Recognized v2–v4
-features and standard Flash-1214 vectors remain refused by the current runtime
-binding rules until separately implemented and qualified.
+features are not automatically executable: Flash-1214 admits only source-bound
+v3/v4 `project` at `hc_fold_pre_engram`, with arithmetic-mean fold and paired
+attention-writer projection. Other standard operation/site combinations fail closed.
 
 An undeclared project dose stays `alpha_default: null` (`not declared` in
 human output); it is not silently replaced by 1.0. Legacy additive multipliers
@@ -592,7 +593,8 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # full forward; changing execution can change outputs and invalidates prefixes.
 # Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
 # per chat request). Requires mmproj.gguf in this exact split generation.
-# Optional: GLP=./flash-vector.gguf GLP_ALPHA=1.0 (explicit F1 envelope).
+# Optional: GLP=auto selects the pinned standard 1214 vector.
+# GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
 HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
   ./scripts/serve_deepseek41_opencode.sh --ctx 8192
 
@@ -1177,15 +1179,49 @@ not identify the checkpoint being served; converted models use an output-bound
 conversion receipt when available. A declared revision that cannot be verified
 is rejected.
 
-Experimental DeepSeek-V4.1-Flash-1017 requires an **explicit** checkpoint-bound
-`hf2q.glp.envelope` v1 artifact, not a 0731 vector or bare `--glp`. It supports
-projection on the 5,120-wide FFN writer before residual injection, or four
-independent 5,120-wide directions after the layer. Inspect a local vector with
-`HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model MODEL --glp VECTOR --glp-alpha 1`.
-Inspection checks the declared generation; activation hashes the retained
-text shards before mapping weights. The audited lossless text set or a matching
-Hub conversion receipt is required. Zero dose disables the arithmetic but
-still validates the vector. Changing the vector, site or dose isolates cached state.
+Flash-1214 standard GLP follows the current
+[Weightless specification](https://github.com/msuiche/weightless/blob/4d3ff2216c83cd5fb1aece33a50ed742fcb1417c/docs/spec/GLP.md),
+not a reinterpretation as a native envelope. Bare `--glp` (or `--glp auto`)
+selects the pinned
+[1214 L40 artifact](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40);
+its actual coverage is layers **1–30**, width 5,120, rank 1 and default dose 1.
+The fold projects the unweighted mean of four carried copies after that layer's
+FFN expansion and subtracts the same update from all copies. Its paired writer
+projects completed attention output-B before attention expansion. Raw directions
+and probes are never normalized. Supported v4 policies retain rank/scales,
+asymmetric probes, affine biases and optional ReLU; other tuples are refused.
+Standard project policies require a declared or explicit finite dose.
+
+```bash
+# Default fast native routes on the qualified Flash-1214 host/artifact:
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve "$MODEL"
+
+# Add checkpoint-correct GLP; use the context qualified for your modifier workload:
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve "$MODEL" --ctx 8192 --glp
+
+# Explicit artifact and dose; zero dose validates but disables arithmetic:
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve "$MODEL" --ctx 8192 --glp ./vector.gguf --glp-alpha 0.5
+
+# Static policy/selection inspection, without loading weights:
+hf2q glp-inspect ./vector.gguf --model "$MODEL" --json
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model "$MODEL" --ctx 8192 --glp
+```
+
+Omit `--glp` to turn steering off. Automatic selection uses authenticated
+Hugging Face cache/downloads at an immutable revision; the gated artifact
+requires existing access and credentials. hf2q never accepts third-party terms
+automatically. Missing, changed or incompatible required bytes abort startup,
+not silently unsteered serving. Descriptor, manifest and canonical first-shard
+operands select the same checkpoint-bound generation. The audited lossless
+text set or a matching Hub conversion receipt is required; activation hashes
+the retained text shards before mapping weights. Changing vector bytes,
+layers, stream policy or effective dose isolates reusable state. Inspection
+never authorizes execution, and unmodified near-1M capacity is not a GLP
+capacity guarantee.
+
+Explicit checkpoint-bound `hf2q.glp.envelope` v1 files retain their original
+FFN-writer or independent post-layer-copy semantics and calibration reader.
+They are not the standard mean-fold policy.
 `hf2q chat --model MODEL --glp VECTOR` starts a private server and applies
 that policy when activating the local model. Do not combine `--glp` with
 `--url`; configure steering on the remote server instead.
@@ -1193,8 +1229,10 @@ that policy when activating the local model. Do not combine `--glp` with
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
 URLs resolve to immutable revisions. Bare `--glp` uses convention-based Hub
 discovery and rejects ambiguous repositories or files; select an explicit
-artifact when discovery cannot choose uniquely. `--glp-alpha` overrides the artifact's
-`glp.alpha_default`, falling back to 1.0 when that metadata is absent.
+artifact when discovery cannot choose uniquely. Flash-1214 instead uses the exact
+pinned selection above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
+standard project policies never invent a missing dose. Legacy native defaults
+are unchanged.
 Strength needs validation for the actual checkpoint and application site.
 Reset inference state when comparing steered and unsteered computation,
 since existing KV or recurrent state can retain earlier steering effects.

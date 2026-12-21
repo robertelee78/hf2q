@@ -782,7 +782,7 @@ impl Flash1017 {
                             },
                             width,
                             self.flash,
-                            self.glp.as_ref().map(steering::Hook::Apply),
+                            self.glp.as_ref().map(steering::Hook::from_policy),
                             seeds
                                 .as_ref()
                                 .and_then(|s| s[lane.slot].as_ref())

@@ -886,9 +886,16 @@ pub struct InfoArgs {
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub dspark: Option<PathBuf>,
 
-    /// Validate a local GLP vector against DeepSeek V4.1 Flash 1017 without
-    /// activating it. Inspection does not discover or download vectors.
-    #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+    /// Inspect a checkpoint-bound Flash-1214 GLP policy without activating it.
+    /// Bare --glp selects the pinned standard artifact, using the authenticated
+    /// Hub cache/download flow; an explicit path overrides selection.
+    #[arg(
+        long,
+        value_name = "GLP_GGUF",
+        value_hint = clap::ValueHint::FilePath,
+        num_args = 0..=1,
+        default_missing_value = "auto",
+    )]
     pub glp: Option<PathBuf>,
 
     /// Inspect a local shared-source graft for the served Flash-1214 target and context.
@@ -1495,9 +1502,9 @@ pub struct ServeArgs {
     )]
     pub glp: Option<PathBuf>,
 
-    /// ADR-053: steering dose override. Defaults to the vector's
-    /// `glp.alpha_default` when present, else 1.0. Projection is quadratic
-    /// in the direction norm, so alpha is never folded into the file.
+    /// Steering dose override. Standard Flash-1214 project policies require
+    /// a declared or explicit dose; legacy native policies retain their
+    /// existing defaults. Raw projection banks are never normalized.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 
@@ -1702,11 +1709,11 @@ pub enum OverflowPolicyArg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SchedulerArg {
     /// ADR-005 Decision #2 + #19 production path. One mpsc channel, one
-    /// worker thread, serialized FIFO dispatch. Default; byte-equivalent
-    /// to pre-ADR-040 (per ADR-040 §3.6).
+    /// worker thread, serialized FIFO dispatch; byte-equivalent to
+    /// pre-ADR-040 (per ADR-040 §3.6). Explicit serial alternative.
     FifoSerial,
-    /// ADR-040 slot-aware path: independent full-context sessions with a
-    /// shared physical KV residency ceiling.
+    /// Default slot-aware path: independent full-context sessions with a
+    /// shared physical KV residency ceiling (unless setup overrides it).
     InflightBatched,
 }
 

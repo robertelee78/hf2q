@@ -5,6 +5,8 @@ struct MockHub {
     filenames: Vec<String>,
     downloads: Vec<(String, String, String)>,
     inventories: usize,
+    cached: Option<PathBuf>,
+    download_path: PathBuf,
 }
 
 impl MockHub {
@@ -14,11 +16,17 @@ impl MockHub {
             filenames: filenames.iter().map(|name| name.to_string()).collect(),
             downloads: Vec::new(),
             inventories: 0,
+            cached: None,
+            download_path: PathBuf::from("mock-cache/vector.gguf"),
         }
     }
 }
 
 impl GlpHub for MockHub {
+    fn cached(&mut self, _: &ResolvedHfModelReference, _: &str) -> Option<PathBuf> {
+        self.cached.clone()
+    }
+
     fn search(&mut self, _: &str, _: &str, _: usize) -> Result<Vec<String>> {
         bail!("unexpected Hub search")
     }
@@ -41,7 +49,7 @@ impl GlpHub for MockHub {
             reference.revision().into(),
             filename.into(),
         ));
-        Ok(PathBuf::from("mock-cache/vector.gguf"))
+        Ok(self.download_path.clone())
     }
 }
 
@@ -295,6 +303,9 @@ fn discovery_filters_author_and_full_convention_and_rejects_incomplete_search() 
 fn transport_failure_is_fatal_without_selecting_cached_or_other_files() {
     struct Unavailable;
     impl GlpHub for Unavailable {
+        fn cached(&mut self, _: &ResolvedHfModelReference, _: &str) -> Option<PathBuf> {
+            None
+        }
         fn search(&mut self, _: &str, _: &str, _: usize) -> Result<Vec<String>> {
             bail!("offline")
         }
@@ -356,4 +367,83 @@ fn load_resolution_fails_closed_for_a_supported_architecture() {
         format!("{error:#}").contains("/missing/vector.gguf"),
         "{error:#}"
     );
+}
+
+// Tiny independent transport fixture; production uses FLASH1214_GLP, not these
+// bytes. Exercise the same pinned resolver without networking or model loading.
+const PINNED_FIXTURE: PinnedArtifact = PinnedArtifact {
+    repository: "example/vector",
+    revision: "0123456789abcdef0123456789abcdef01234567",
+    filename: "nested/vector.gguf",
+    sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    bytes: 3,
+};
+
+#[test]
+fn pinned_auto_asset_is_local_first_and_consumer_rechecks_original_pin() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"abc").unwrap();
+    let mut hub = MockHub::new(&[]);
+    hub.cached = Some(file.path().into());
+    let resolved = resolve_pinned_with(&PINNED_FIXTURE, &mut hub).unwrap();
+    assert_eq!(resolved.path, file.path());
+    assert_eq!(resolved.source_revision.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+    assert_eq!(hub.inventories, 0);
+    assert!(hub.downloads.is_empty());
+    validate_resolved_policy_bytes(file.path(), b"abc").unwrap();
+    // The path still exists and is the same size, but it no longer owns the
+    // bytes selected by automatic policy. The final consumer must refuse.
+    std::fs::write(file.path(), b"bad").unwrap();
+    assert!(validate_resolved_policy_bytes(file.path(), b"bad").is_err());
+}
+
+#[test]
+fn pinned_asset_download_never_searches_or_resolves_a_mutable_inventory() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"abc").unwrap();
+    let mut hub = MockHub::new(&["unrelated.gguf"]);
+    hub.download_path = file.path().into();
+    let resolved = resolve_pinned_with(&PINNED_FIXTURE, &mut hub).unwrap();
+    assert_eq!(hub.inventories, 0);
+    assert_eq!(hub.downloads, vec![(
+        "example/vector".into(),
+        "0123456789abcdef0123456789abcdef01234567".into(),
+        "nested/vector.gguf".into(),
+    )]);
+    assert_eq!(resolved.source_filename.as_deref(), Some("nested/vector.gguf"));
+}
+
+#[test]
+fn corrupt_or_wrong_length_pinned_cache_is_fatal_without_replacement_download() {
+    for bytes in [b"bad".as_slice(), b"too long".as_slice()] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut hub = MockHub::new(&[]);
+        hub.cached = Some(file.path().into());
+        assert!(resolve_pinned_with(&PINNED_FIXTURE, &mut hub).is_err());
+        assert_eq!(hub.inventories, 0);
+        assert!(hub.downloads.is_empty());
+    }
+}
+
+#[test]
+fn corrupt_download_is_fatal_and_never_selects_another_artifact() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"bad").unwrap();
+    let mut hub = MockHub::new(&["other.gguf"]);
+    hub.download_path = file.path().into();
+    assert!(resolve_pinned_with(&PINNED_FIXTURE, &mut hub).is_err());
+    assert_eq!(hub.downloads, vec![(
+        "example/vector".into(),
+        "0123456789abcdef0123456789abcdef01234567".into(),
+        "nested/vector.gguf".into(),
+    )]);
+    assert_eq!(hub.inventories, 0);
+}
+
+#[test]
+fn unverified_flash_target_refuses_auto_before_artifact_resolution() {
+    let model = tempfile::NamedTempFile::new().unwrap();
+    let error = resolve_glp_for_load(Path::new("auto"), model.path(), "deepseek41").unwrap_err();
+    assert!(matches!(error, GlpLoadError::Unusable(_)));
 }

@@ -108,7 +108,6 @@ fn info_help_matches_the_serve_planning_surface() {
         .stdout(predicate::str::contains("--model"))
         .stdout(predicate::str::contains("--mmproj"))
         .stdout(predicate::str::contains("--dspark"))
-        .stdout(predicate::str::contains("--glp <PATH>"))
         .stdout(predicate::str::contains("--glp-alpha"))
         .stdout(predicate::str::contains("--ctx"))
         .stdout(predicate::str::contains("--scheduler"))
@@ -140,16 +139,13 @@ fn info_modifiers_require_an_explicit_file_and_a_deepseek41_target() {
         cmd.arg("--state-root").arg(state.path()).args(["info", "--model"]).arg(&model);
         cmd
     };
-    for args in [&["--glp"][..], &["--glp-alpha", "0"]] {
-        inspect().args(args).assert().code(2).stderr(predicate::str::contains("--glp"));
-    }
-    for option in ["--glp", "--kv-graft"] {
-        inspect()
-            .args([option, "auto"])
-            .assert()
-            .failure()
-            .stdout(predicate::str::contains("requires an explicit local GGUF file"));
-    }
+    inspect().args(["--glp-alpha", "0"]).assert()
+        .code(2).stderr(predicate::str::contains("--glp"));
+    inspect()
+        .args(["--kv-graft", "auto"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("requires an explicit local GGUF file"));
 
     // Keep the header offsets intact while changing only the architecture.
     let mut bytes = std::fs::read(&model).unwrap();
@@ -330,7 +326,7 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         ("MAX_SLOTS", "0", "--max-slots 1 through 4"),
         ("MAX_SLOTS", "5", "--max-slots 1 through 4"),
         ("SCHEDULER", "auto", "--scheduler must be"),
-        ("GLP", "auto", "GLP requires an explicit local path"),
+        ("GLP", "", "GLP requires auto or a local path"),
         ("GLP", "/definitely/missing", "GLP GGUF not readable"),
         ("GLP_ALPHA", "0", "GLP_ALPHA requires GLP"),
         ("KV_GRAFT", "auto", "KV_GRAFT requires an explicit local path"),
@@ -368,11 +364,6 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         .assert()
         .code(3)
         .stderr(predicate::str::contains("fifo-serial requires --max-slots 1"));
-    launcher()
-        .arg("--glp")
-        .assert()
-        .code(3)
-        .stderr(predicate::str::contains("--glp requires a path"));
     launcher()
         .env("GLP", "auto")
         .arg("--glp")

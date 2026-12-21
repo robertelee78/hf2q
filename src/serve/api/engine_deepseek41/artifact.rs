@@ -411,7 +411,7 @@ fn validate_weights(gguf: &GgufFile, cfg: &Deepseek4Config) -> Result<u64> {
     Ok(resident)
 }
 
-fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Result<ResolvedSplitBundle> {
+pub(super) fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Result<ResolvedSplitBundle> {
     // Anchor to the opened member, never re-resolve a public descriptor that
     // a later conversion may already have replaced with a newer generation.
     let first = if is_split_document_path(path) {

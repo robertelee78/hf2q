@@ -8,8 +8,18 @@ use crate::inference::glp::{apply_layer_gpu_in_session, apply_layer_gpu_mhc_in_s
 #[derive(Clone, Copy)]
 pub(crate) enum Hook<'a> {
     Apply(&'a BoundGlp),
+    Standard(&'a BoundStandard),
     Capture(&'a Capture),
     Imatrix(&'a imatrix::Tap),
+}
+
+impl<'a> Hook<'a> {
+    pub(super) fn from_policy(policy: &'a BoundPolicy) -> Self {
+        match policy {
+            BoundPolicy::Native(bound) => Self::Apply(bound),
+            BoundPolicy::Standard(bound) => Self::Standard(bound),
+        }
+    }
 }
 
 pub(crate) struct Capture {
@@ -75,6 +85,96 @@ impl Flash1017 {
 }
 
 impl Encode<'_, '_> {
+    pub(super) fn standard_coefficients(
+        &self,
+        layer: usize,
+        glp: Option<Hook<'_>>,
+    ) -> Result<Option<MlxBuffer>> {
+        let Some(Hook::Standard(bound)) = glp else {
+            return Ok(None);
+        };
+        let layer = u32::try_from(layer)?;
+        let Some(rank) = bound.rank(layer) else {
+            return Ok(None);
+        };
+        if bound.is_identity(layer) {
+            return Ok(None);
+        }
+        // One layer-owned bank is reused by ordered writer/fold stages.
+        // Independently submitted groups never share mutable coefficients.
+        Ok(Some(alloc(
+            self.device,
+            DType::F32,
+            vec![self.rows, rank],
+            "Flash-1214 GLP coefficients",
+        )?))
+    }
+
+    pub(super) fn steer_standard(
+        &mut self,
+        layer: usize,
+        glp: Option<Hook<'_>>,
+        coefficients: Option<&MlxBuffer>,
+        activation: &MlxBuffer,
+        fold: bool,
+    ) -> Result<()> {
+        let Some(Hook::Standard(bound)) = glp else {
+            return Ok(());
+        };
+        let layer = u32::try_from(layer)?;
+        if bound.rank(layer).is_none() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let label = format!(
+            "blk.{layer}.glp_standard.{}",
+            if fold { "fold" } else { "writer" }
+        );
+        #[cfg(test)]
+        if trace::capturing() {
+            self.session.barrier();
+            trace::snapshot(self, &format!("{label}.before"), activation)?;
+        }
+        if bound.is_identity(layer) {
+            #[cfg(test)]
+            if trace::capturing() {
+                self.session.barrier();
+                trace::snapshot(self, &format!("{label}.after"), activation)?;
+            }
+            return Ok(());
+        }
+        let coefficients = coefficients.context("missing layer-owned GLP coefficients")?;
+        self.session.barrier();
+        let rows = u32::try_from(self.rows)?;
+        if fold {
+            bound.apply_fold(
+                self.session,
+                self.registry,
+                activation,
+                coefficients,
+                layer,
+                rows,
+                self.cfg.hidden_size,
+            )?;
+        } else {
+            bound.apply_writer(
+                self.session,
+                self.registry,
+                activation,
+                coefficients,
+                layer,
+                rows,
+                self.cfg.hidden_size,
+            )?;
+        }
+        self.session.barrier();
+        #[cfg(test)]
+        if trace::capturing() {
+            trace::snapshot(self, &format!("{label}.after"), activation)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn steer(
         &mut self,
         layer: usize,

@@ -1,0 +1,201 @@
+//! Immutable banks are model-owned; coefficient scratch is encode-owned.
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Context, Result};
+use mlx_native::{DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice};
+
+use super::AdmittedStandard;
+use crate::inference::glp::standard::{Clamp, Coordinate, Row};
+
+struct LayerBank {
+    directions: MlxBuffer,
+    probes: Option<MlxBuffer>,
+    biases: MlxBuffer,
+    strengths: MlxBuffer,
+    identity: bool,
+}
+
+pub(crate) struct BoundStandard {
+    banks: BTreeMap<u32, LayerBank>,
+    rank: u32,
+    width: u32,
+    relu: bool,
+}
+
+fn upload(device: &MlxDevice, values: &[f32]) -> Result<MlxBuffer> {
+    let mut buffer = device.alloc_buffer(
+        std::mem::size_of_val(values),
+        DType::F32,
+        vec![values.len()],
+    )?;
+    buffer
+        .as_logical_mut_slice::<f32>()?
+        .copy_from_slice(values);
+    Ok(buffer)
+}
+
+fn upload_bank(device: &MlxDevice, rows: &[Row], rank: usize, width: usize) -> Result<MlxBuffer> {
+    let elements = rank
+        .checked_mul(width)
+        .context("GLP device bank size overflow")?;
+    let mut buffer = device.alloc_buffer(
+        elements
+            .checked_mul(4)
+            .context("GLP device bank bytes overflow")?,
+        DType::F32,
+        vec![rank, width],
+    )?;
+    let output = buffer.as_logical_mut_slice::<f32>()?;
+    for (source, destination) in rows.iter().zip(output.chunks_exact_mut(width)) {
+        destination.copy_from_slice(&source.values);
+    }
+    Ok(buffer)
+}
+
+impl BoundStandard {
+    pub(super) fn bind(admitted: AdmittedStandard, device: &MlxDevice) -> Result<Self> {
+        let standard = &admitted.standard;
+        let rank = standard.rank as usize;
+        let mut banks = BTreeMap::new();
+        for (index, rows) in standard.directions.chunks_exact(rank).enumerate() {
+            let layer = rows[0].coordinate.layer;
+            let directions = upload_bank(device, rows, rank, standard.width)?;
+            let probes = if standard.probes.is_empty() {
+                None
+            } else {
+                Some(upload_bank(
+                    device,
+                    &standard.probes[index * rank..(index + 1) * rank],
+                    rank,
+                    standard.width,
+                )?)
+            };
+            let bias_values = (0..standard.rank)
+                .map(|direction| {
+                    standard
+                        .layer_biases
+                        .get(&Coordinate { layer, direction })
+                        .copied()
+                        .unwrap_or(0.0)
+                })
+                .collect::<Vec<_>>();
+            let values = &admitted.strengths[&layer];
+            banks.insert(
+                layer,
+                LayerBank {
+                    directions,
+                    probes,
+                    biases: upload(device, &bias_values)?,
+                    strengths: upload(device, values)?,
+                    identity: values.iter().all(|value| *value == 0.0),
+                },
+            );
+        }
+        Ok(Self {
+            banks,
+            rank: standard.rank,
+            width: u32::try_from(standard.width)?,
+            relu: standard.clamp == Clamp::Relu,
+        })
+    }
+
+    pub(crate) fn rank(&self, layer: u32) -> Option<usize> {
+        self.banks
+            .contains_key(&layer)
+            .then_some(self.rank as usize)
+    }
+
+    /// Host-known exact zero is safe to skip, but only after full admission.
+    pub(crate) fn is_identity(&self, layer: u32) -> bool {
+        self.banks.get(&layer).is_none_or(|bank| bank.identity)
+    }
+
+    /// All coefficients read the same unmodified arithmetic four-copy mean.
+    /// Scratch belongs to this encode/group and must survive submission.
+    pub(crate) fn apply_fold(
+        &self,
+        session: &mut GraphSession<'_>,
+        registry: &mut KernelRegistry,
+        state: &MlxBuffer,
+        coefficients: &MlxBuffer,
+        layer: u32,
+        rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        self.apply(
+            session,
+            registry,
+            state,
+            coefficients,
+            layer,
+            rows,
+            width,
+            4,
+        )
+    }
+
+    /// Recompute coefficients from the completed attention output-B, before
+    /// attention HC expansion. Never reuse the fold's coefficients as input.
+    pub(crate) fn apply_writer(
+        &self,
+        session: &mut GraphSession<'_>,
+        registry: &mut KernelRegistry,
+        state: &MlxBuffer,
+        coefficients: &MlxBuffer,
+        layer: u32,
+        rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        self.apply(
+            session,
+            registry,
+            state,
+            coefficients,
+            layer,
+            rows,
+            width,
+            1,
+        )
+    }
+
+    fn apply(
+        &self,
+        session: &mut GraphSession<'_>,
+        registry: &mut KernelRegistry,
+        state: &MlxBuffer,
+        coefficients: &MlxBuffer,
+        layer: u32,
+        rows: u32,
+        width: u32,
+        streams: u32,
+    ) -> Result<()> {
+        ensure!(
+            layer < 40 && width == self.width,
+            "Flash-1214 standard GLP layer/width differs from admitted geometry"
+        );
+        let Some(bank) = self.banks.get(&layer) else {
+            return Ok(());
+        };
+        if bank.identity {
+            return Ok(());
+        }
+        let device = session.device().clone();
+        mlx_native::ops::glp_projection::dispatch_glp_projection(
+            session,
+            registry,
+            &device,
+            state,
+            &bank.directions,
+            bank.probes.as_ref().unwrap_or(&bank.directions),
+            &bank.biases,
+            &bank.strengths,
+            coefficients,
+            rows,
+            width,
+            streams,
+            self.rank,
+            self.relu,
+        )
+        .context("Flash-1214 standard GLP projection")
+    }
+}

@@ -1,16 +1,17 @@
-//! Format inspection and optional unchanged static binding, without a device.
+//! Format inspection and source-bound static admission, without a device.
 use crate::cli::GlpInspectArgs;
 use crate::inference::glp::envelope::Target;
-use crate::inference::glp::standard::{read_bytes, BindingReport, StandardGlp};
+use crate::inference::glp::standard::{
+    read_bytes, BindingReport, BindingVerdict, StandardGlp, Stream,
+};
 use crate::inference::glp::CheckpointIdentity;
 use anyhow::{Context, Result};
-use mlx_native::gguf::GgufFile;
 use std::path::Path;
 
 fn binding_for_model(bytes: &[u8], path: &Path, vector: &StandardGlp) -> Result<BindingReport> {
     // Same metadata/config readers as `info`; no tensor decoding, model
     // construction, tokenizer construction, or Metal initialization.
-    let gguf = GgufFile::open(path).context("open target model metadata")?;
+    let gguf = crate::inference::gguf_storage::open(path).context("open target model metadata")?;
     let architecture = gguf
         .metadata_string("general.architecture")
         .context("target model is missing general.architecture")?;
@@ -48,7 +49,7 @@ fn binding_for_model(bytes: &[u8], path: &Path, vector: &StandardGlp) -> Result<
     };
     let checkpoint =
         CheckpointIdentity::for_model_path(path, &gguf).context("target checkpoint identity")?;
-    Ok(BindingReport::evaluate(
+    let mut report = BindingReport::evaluate(
         bytes,
         &Target {
             architecture,
@@ -58,7 +59,37 @@ fn binding_for_model(bytes: &[u8], path: &Path, vector: &StandardGlp) -> Result<
             residual_streams: streams,
         },
         vector,
-    ))
+    );
+    if architecture == "deepseek41" {
+        // Preserve the legacy native verdict separately. The Flash standard
+        // route authenticates the source inventory and binds the original
+        // retained vector bytes, never a reopened pathname.
+        let admitted = crate::inference::glp::flash1017::VerifiedTarget::for_model_path(path)
+            .and_then(|target| target.bind_policy_bytes(bytes, None));
+        match admitted {
+            Ok(crate::inference::glp::flash1017::Policy::Standard(policy)) => {
+                report.verdict = BindingVerdict::Supported;
+                report.reason = "source-bound Flash-1214 standard fold and paired attention writer policy admitted statically; model readiness and execution are not evaluated".into();
+                report.resolved_stream_convention = Some(Stream::Mean);
+                report.identity =
+                    Some(crate::inference::glp::flash1017::Policy::Standard(policy).report());
+            }
+            Ok(crate::inference::glp::flash1017::Policy::Native(_)) => {
+                report.verdict = BindingVerdict::Refused;
+                report.reason =
+                    "native namespace cannot be inspected as an upstream standard policy".into();
+                report.resolved_stream_convention = None;
+                report.identity = None;
+            }
+            Err(error) => {
+                report.verdict = BindingVerdict::Refused;
+                report.reason = format!("{error:#}");
+                report.resolved_stream_convention = None;
+                report.identity = None;
+            }
+        }
+    }
+    Ok(report)
 }
 
 pub fn run(args: GlpInspectArgs) -> Result<()> {

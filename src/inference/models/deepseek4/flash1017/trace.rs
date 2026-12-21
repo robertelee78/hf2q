@@ -8,6 +8,7 @@ use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use std::{cell::RefCell, collections::BTreeMap, path::Path};
 
 mod steering;
+mod standard;
 
 type Capture = BTreeMap<String, MlxBuffer>;
 thread_local! {

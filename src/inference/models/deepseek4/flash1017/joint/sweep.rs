@@ -33,6 +33,8 @@ impl<'a> Encode<'a, '_> {
                 flash,
                 None,
                 None,
+                None,
+                None,
                 false,
                 Some(mid.take().expect("attention output")),
             )?);

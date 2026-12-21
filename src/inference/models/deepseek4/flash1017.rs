@@ -41,7 +41,8 @@ use super::forward::EmbeddingArena;
 use super::forward_support::{alloc, alloc_persistent, LayerScratch};
 use super::layer_plan::LayerPlan;
 use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
-use crate::inference::glp::{envelope::Envelope, BoundGlp, GlpHookPoint};
+use crate::inference::glp::flash1017::{BoundPolicy, BoundStandard, Policy};
+use crate::inference::glp::{BoundGlp, GlpHookPoint};
 use crate::serve::gpu::GpuContext;
 use anyhow::{ensure, Context, Result};
 use attention::Rotary;
@@ -106,7 +107,7 @@ enum Gather<'a> {
 
 #[derive(Default)]
 pub struct Modifiers {
-    pub(crate) glp: Option<Envelope>,
+    pub(crate) glp: Option<Policy>,
     pub(crate) graft: Option<graft::Bank>,
 }
 
@@ -124,7 +125,7 @@ pub struct Flash1017 {
     extra_slots: Vec<joint::Slot>,
     encode_scratch: Option<joint::EncodeScratch>,
     identity: CacheIdentity,
-    glp: Option<BoundGlp>,
+    glp: Option<BoundPolicy>,
     max_rows: usize,
     // Physical capacity before restricting joint work to its normal budget.
     solo_rows: usize,
@@ -207,7 +208,7 @@ impl Flash1017 {
             "Flash-1214 graft and served cache identity disagree"
         );
         ensure!(
-            identity.glp_sha256.as_ref() == glp.as_ref().map(Envelope::cache_identity),
+            identity.glp_sha256.as_ref() == glp.as_ref().map(Policy::cache_identity),
             "Flash-1017 GLP and cache identity disagree"
         );
         let served = identity.replay == ReplayPolicy::CedLastWindow;
@@ -254,20 +255,30 @@ impl Flash1017 {
             })
             .context("unsupported V4.1 verifier geometry")?;
         let glp = glp
-            .map(|envelope| {
+            .map(|policy| {
                 ensure!(
                     cfg.hidden_size == 5120 && cfg.num_hidden_layers == 40,
                     "Flash-1017 GLP requires the full checkpoint geometry"
                 );
-                let bound = envelope.bind_flash1017(ctx.device())?;
-                tracing::info!(
-                    hook = bound.vector.hook_point.as_str(),
-                    mode = ?bound.mode(),
-                    alpha = bound.alpha,
-                    layers = ?bound.vector.layers.keys(),
-                    cache_identity = %hex::encode(identity.glp_sha256.expect("checked GLP key")),
-                    "bound Flash-1017 GLP"
-                );
+                let report = policy.report();
+                let alpha = policy.alpha();
+                let bound = policy.bind(ctx.device())?;
+                match &bound {
+                    BoundPolicy::Native(native) => tracing::info!(
+                        hook = native.vector.hook_point.as_str(),
+                        mode = ?native.mode(),
+                        alpha,
+                        layers = ?native.vector.layers.keys(),
+                        cache_identity = %hex::encode(identity.glp_sha256.expect("checked GLP key")),
+                        "bound Flash-1017 GLP"
+                    ),
+                    BoundPolicy::Standard(_) => tracing::info!(
+                        alpha,
+                        policy = %report,
+                        cache_identity = %hex::encode(identity.glp_sha256.expect("checked GLP key")),
+                        "bound Flash-1214 standard GLP"
+                    ),
+                }
                 Ok::<_, anyhow::Error>(bound)
             })
             .transpose()?;
@@ -696,7 +707,7 @@ impl Flash1017 {
                 self.flash,
                 self.glp
                     .as_ref()
-                    .map(steering::Hook::Apply)
+                    .map(steering::Hook::from_policy)
                     .or(scratch.calibration),
                 taps,
                 text_mask,
@@ -1081,11 +1092,15 @@ impl<'a> Encode<'a, '_> {
         selected: LayerRows<'_>,
         width: usize,
         flash: bool,
+        glp: Option<steering::Hook<'_>>,
+        glp_coefficients: Option<&MlxBuffer>,
         taps: Option<&MainTaps>,
         text_mask: Option<&MlxBuffer>,
         fuse: bool,
         reuse: Option<MlxBuffer>,
     ) -> Result<MlxBuffer> {
+        // Standard projection steers completed output-B before HC expansion.
+        let fuse = fuse && !matches!(glp, Some(steering::Hook::Standard(_)));
         let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
         let state = injected.as_ref().unwrap_or(input);
         if let Some(taps) = taps {
@@ -1114,6 +1129,7 @@ impl<'a> Encode<'a, '_> {
         let y = self
             .attention(layer, &x, pass, &buffers, flash, &mut expansion)
             .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+        self.steer_standard(layer, glp, glp_coefficients, &y, false)?;
         // Only a packed producer takes the offer. Dense projections still
         // run the standalone HC kernel, even on the same device.
         if let Some(out) = mid.as_ref().filter(|_| !fuse || expansion.is_some()) {
@@ -1150,8 +1166,10 @@ impl<'a> Encode<'a, '_> {
         #[cfg(test)]
         let recycle = recycle && !trace::capturing();
         let _layer = recycle.then(|| LayerScratch::enter(scratch));
+        let glp_coefficients = self.standard_coefficients(layer, glp)?;
         let state = self.attention_residual(
-            layer, storage, pass, &input, selected, width, flash, taps, text_mask, fuse, None,
+            layer, storage, pass, &input, selected, width, flash, glp,
+            glp_coefficients.as_ref(), taps, text_mask, fuse, None,
         )?;
         let mut queued = None;
         let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
@@ -1191,6 +1209,7 @@ impl<'a> Encode<'a, '_> {
             self.hc_post(&state, &y, &post, &comb)?
         };
         self.steer(layer, glp, GlpHookPoint::ResidualStreamPostLayer, &state)?;
+        self.steer_standard(layer, glp, glp_coefficients.as_ref(), &state, true)?;
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         Ok(state)

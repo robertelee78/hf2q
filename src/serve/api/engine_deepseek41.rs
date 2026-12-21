@@ -40,6 +40,23 @@ use crate::serve::{
     load_resource_admission::{self, AllocationProfile, ServingAdmission},
 };
 
+/// The same retained-generation selection serves descriptors, manifests and
+/// canonical first shards. Static GLP admission never maps weight tensors.
+pub(crate) fn glp_target(
+    path: &Path,
+) -> Result<crate::inference::glp::flash1017::VerifiedTarget> {
+    let gguf = gguf_storage::open(path).context("open Flash-1214 GLP target headers")?;
+    let cfg = Deepseek4Config::from_gguf(&gguf)?;
+    ensure!(
+        gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41)
+            && cfg.num_hidden_layers == 40 && cfg.hidden_size == 5120
+            && cfg.hyper_connection_count == 4,
+        "GLP auto selection requires the full Flash-1214 checkpoint geometry"
+    );
+    let bundle = artifact::selected_bundle(&gguf, path, &cfg)?;
+    crate::inference::glp::flash1017::VerifiedTarget::new(&bundle, &gguf)
+}
+
 /// Check the reservation before HTTP stream gates and again at worker
 /// admission. A one-slot draft still uses the configured inflight policy.
 pub(super) fn check_inflight_context(
@@ -158,7 +175,7 @@ impl Deepseek41LoadedModel {
             &gguf, &opts.model_path, effective_context, None, admission.is_some(),
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
-            .map(|path| crate::inference::glp::flash1017::read(path, &prepared.bundle, opts.glp_alpha, &gguf))
+            .map(|path| crate::inference::glp::flash1017::read_policy(path, &prepared.bundle, opts.glp_alpha, &gguf))
             .transpose()
             .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
         let mut loaded = Self::load_prepared(
@@ -195,7 +212,7 @@ impl Deepseek41LoadedModel {
         path: &Path,
         gguf: GgufFile,
         mut prepared: artifact::Prepared,
-        glp: Option<crate::inference::glp::envelope::Envelope>,
+        glp: Option<crate::inference::glp::flash1017::Policy>,
         slots: u32,
         admission: Option<(ServingAdmission<'_>, &LoadOptions)>,
         started: Instant,
@@ -213,9 +230,14 @@ impl Deepseek41LoadedModel {
         };
         let limit = admission.as_ref().and_then(|(a, _)| a.config.kv_cache_budget_bytes);
         let persistent = admission.as_ref().is_some_and(|(_, o)| o.kv_persist_dir.is_some());
-        let plain = prepared.plan_companions(&mut plan, glp.is_some(), persistent, limit)?;
-        if let Some(envelope) = &glp {
-            crate::inference::glp::flash1017::plan(envelope, &mut plan)?;
+        let mut plain = prepared.plan_companions(&mut plan, glp.is_some(), persistent, limit)?;
+        if let Some(policy) = &glp {
+            let rows = plan.envelope.prefill_rows.min(u64::from(context));
+            crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;
+            if let Some(plain) = &mut plain {
+                let rows = plain.envelope.prefill_rows.min(u64::from(context));
+                crate::inference::glp::flash1017::plan(policy, plain, rows, slots)?;
+            }
         }
         if let Some(limit) = limit {
             ensure!(
