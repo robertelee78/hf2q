@@ -1,0 +1,43 @@
+{
+  "schema": "hf2q.adr066.f7-glp-capacity.v1",
+  "scope": "Guarded memory and retrieval calibration, not a performance or whole-release qualification",
+  "hf2q_runtime_base": "446b02eb0f01f6c88ebc06f5e42faef1982ab10a",
+  "mlx_native_version": "0.29.49",
+  "mlx_native_base": "6b9fdee5af64b36124bdb0942b68abcba99ec5ac",
+  "private_calibration_binary_sha256": "c5d3774e7c3fd284174d4bfb213960e5dbcc5858ece6d4112beaeb519d59d292",
+  "private_build_receipt_sha256": "3b8e9e54e69b2acfa9fd2b4fd9bf2806ed424def74a6a1a6655a4c5a28fc8549",
+  "private_summary_sha256": "d7924958b333b476f53487d6fb1bdc06aacb19020ed145de012ecceef4b6f268",
+  "server_log_sha256": "978a2b61d9f78d770d76a959ee1a08168e984b096fab3e11e04f9c8775d1cebe",
+  "model_descriptor_sha256": "bfdb4edace277538f1f9772aa6b08ffcb51a94d4dfe9e1b03497c30b63e5f483",
+  "text_identity_sha256": "5371cf1051b889895dcae2ef1abea55d74336289daee7ac4daf7b90dfb574dbd",
+  "glp_file_sha256": "8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633",
+  "host": {"chip": "Apple M5 Ultra", "physical_bytes": 549755813888, "os": "macOS 27.2.1", "build": "26B131"},
+  "envelope": {"slots": 4, "context_per_slot": 1048576, "max_aggregate_prefill_rows": 2048, "execution": "served", "speculation": "off", "vision": false, "graft": false, "retained_references": true, "residency": true},
+  "allowances": {"load_extra_bytes": 25769803776, "fresh_transaction_bytes": 25769803776, "carried_transaction_bytes": 25769803776, "kv_sized_margin": true, "separate_glp_banks_coefficients_cuts_staging_runtime_os_and_device_charges": true},
+  "accounting": {
+    "required": 426289412069,
+    "min_recommended": 515396075520,
+    "loads": 1,
+    "load_roots": 1616,
+    "load_bytes": 354056716288,
+    "load_excess": 20777499488,
+    "steps": 8303,
+    "txn_roots": 770315,
+    "peak": 357220483072,
+    "entry_over_load": 1736916992,
+    "close_over_load": 1806647296,
+    "rounded_fresh": 3191078912
+  },
+  "retrieval": {
+    "solo_cold_prompt_tokens": 1048512,
+    "solo_result_sha256": "2c4e0ffab27221107d0e5311c084c3ebc50ad0400520b0b8bb36bcd495b51467",
+    "four_cold_prompt_tokens_each": 1048512,
+    "four_warm_prompt_tokens_each": 1048550,
+    "four_warm_cached_tokens_each": 1048523,
+    "four_result_sha256": "40145e6c4a4c4d3432f86ee6932d7de430c61eada571c93a564c01e45f90750a",
+    "live_and_offline_replay": "pass"
+  },
+  "production_eligibility": "Exact C9a text and standard L40 file; served text-only, no draft/graft, four slots x1048576, 2048 rows, retained references/residency, M5 Ultra 512 GiB. Finite admitted dose overrides do not expand allocation geometry. No other vector or composition inherits this receipt.",
+  "guard_scope": "Private history-only root-accounting instrumentation covers load, request, prune and tick windows, using pre-constructor rounded cumulative charges without within-window drop refunds. Production preserves admission allowances; it does not install this private runtime guard.",
+  "independent_review": "Accepted narrow source/allocation profile; ordinary published-dependency production smoke remains separate from this calibration receipt."
+}

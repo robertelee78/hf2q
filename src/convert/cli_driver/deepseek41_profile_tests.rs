@@ -335,6 +335,27 @@ fn check_experts(
 }
 
 #[test]
+fn deepseek41_lossless_conversion_uses_normal_profile_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = profile_source();
+    write_source(dir.path(), &profile_config(), &tensors);
+    write_tokenizer(dir.path());
+    let args = args(dir.path(), LOSSLESS, true);
+    let output = args.output.clone();
+    run_convert(args).unwrap();
+    let (bundle, file) = open_split(&output);
+    let cfg = Deepseek4Model::load_config_only(&file).unwrap();
+    weights::validate_tensor_catalog(&file, &cfg).unwrap();
+    assert_eq!(file.metadata_string("hf2q.quantization.profile"), Some(LOSSLESS));
+    assert_eq!(canonical_receipt(&bundle).quant_selector, LOSSLESS);
+    check_body(&file, &tensors, false);
+    check_fp8(&bundle, &file, &tensors, false);
+    for layer in 0..2 {
+        check_experts(&bundle, &file, &tensors, layer);
+    }
+}
+
+#[test]
 fn deepseek41_profiles_reopen_with_declared_storage_and_source_values() {
     let dir = tempfile::tempdir().unwrap();
     let tensors = profile_source();

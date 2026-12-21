@@ -178,7 +178,7 @@ fn inspect(
         "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"
     ) {
         anyhow::bail!(
-            "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and experimental deepseek41"
+            "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and profile-qualified deepseek41"
         );
     }
     if let Some(path) = &args.kv_graft {
@@ -342,7 +342,7 @@ fn inspect(
             )?;
             if let Some(Ok((prepared, glp))) = &mut v41 {
                 prepared.plan_companions(
-                    &mut plan, glp.is_some(), args.planning.kv_persist_path.is_some(), kv_budget.bytes,
+                    &mut plan, glp.as_ref(), args.planning.kv_persist_path.is_some(), kv_budget.bytes,
                 )?;
                 if let Some(policy) = glp {
                     let rows = plan.envelope.prefill_rows.min(u64::from(prepared.context));
@@ -494,9 +494,9 @@ fn inspect(
                     );
                 }
                 if v41_vision.is_some() {
-                    Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text + vision; Metal admission pending)")
+                    Ok("ready (deepseek41-mxfp4-lossless; text + vision; Metal admission pending)")
                 } else {
-                    Ok("experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
+                    Ok("ready (deepseek41-mxfp4-lossless; text-only; Metal admission pending)")
                 }
             })();
             // The exact shared-source plan owns sizing, including the partial
@@ -517,14 +517,14 @@ fn inspect(
         }
         other => {
             support = Err(anyhow::anyhow!(
-                "unsupported GGUF general.architecture={other:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and experimental deepseek41"
+                "unsupported GGUF general.architecture={other:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and profile-qualified deepseek41"
             ));
             ("Unsupported", 0, 0, None)
         }
     };
 
     // Flash-1017 has a generation-bound encoder, not a generic mmproj
-    // contract. Keep the experimental admission verdict even when enabled.
+    // contract. Its family preflight owns the admission verdict.
     let projector = if architecture == "deepseek41" {
         None
     } else if let Some(path) = args.mmproj.as_deref() {

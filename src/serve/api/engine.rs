@@ -2576,9 +2576,13 @@ impl LoadedModel {
     /// header-only dispatch contract before context metadata is interpreted.
     /// An unknown family has no trustworthy family-specific context key, so
     /// its architecture rejection must remain the primary diagnostic.
-    pub(crate) fn validate_architecture_for_load(arch: &str, model_path: &Path) -> Result<()> {
+    pub(crate) fn validate_architecture_for_load(
+        gguf: &mlx_native::gguf::GgufFile,
+        model_path: &Path,
+    ) -> Result<()> {
         use crate::inference::models::qwen35::{is_qwen3_vl_arch, is_qwen3_vl_moe_arch};
 
+        let arch = gguf.metadata_string("general.architecture").unwrap_or_default();
         if is_qwen3_vl_arch(arch) {
             if is_qwen3_vl_moe_arch(arch) {
                 anyhow::bail!(
@@ -2603,7 +2607,7 @@ impl LoadedModel {
         }
 
         match arch {
-            "deepseek41" => crate::serve::deepseek_encoding::require_v41_serving(),
+            "deepseek41" => crate::serve::deepseek_encoding::require_v41_serving(gguf),
             supported if crate::inference::gguf_contract::runtime_contract(supported).is_some() => {
                 Ok(())
             }
@@ -2614,7 +2618,7 @@ impl LoadedModel {
             ),
             other => anyhow::bail!(
                 "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and experimental deepseek41. Model: {}",
+                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and profile-qualified deepseek41. Model: {}",
                 model_path.display()
             ),
         }
@@ -3458,7 +3462,7 @@ impl LoadedModel {
             .metadata_string("general.architecture")
             .map(|s| s.to_string())
             .unwrap_or_default();
-        Self::validate_architecture_for_load(&arch, model_path)?;
+        Self::validate_architecture_for_load(&gguf, model_path)?;
         if let Some(contract) = crate::inference::gguf_contract::runtime_contract(&arch) {
             contract.validate_before_load(&gguf)?;
         }
@@ -3497,7 +3501,7 @@ impl LoadedModel {
             ),
             other => anyhow::bail!(
                 "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and experimental deepseek41. Model: {}",
+                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and profile-qualified deepseek41. Model: {}",
                 model_path.display()
             ),
         }

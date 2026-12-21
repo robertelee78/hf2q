@@ -560,7 +560,10 @@ pub(super) fn plan_projector_output_bytes_for_source(
     })?;
     match paired::projector_emitter(detect_arch(&config)?)? {
         paired::ProjectorEmitter::Deepseek41Mapper => {
-            let source = HfModelSource::open_projector(hf_dir)?;
+            let source = HfModelSource::open_projector(
+                hf_dir,
+                &QuantSelector::Deepseek41(super::quant_selector::Deepseek41Profile::Lossless),
+            )?;
             deepseek41_projector::ProjectorPlan::new(&source)?.planned_output_bytes(
                 remote_source.as_ref().map(RemoteConversionSource::source_sha256),
                 pair_generation,
@@ -677,7 +680,7 @@ fn run_convert_internal_with_imatrix_loader(
             &std::fs::read(args.hf_dir.join("config.json"))?,
         ).map_err(|error| ConvertError::Source(SourceError::ConfigParse(error)))?;
         if detect_arch(&config)? == ArchName::Deepseek41 {
-            let source = HfModelSource::open_projector(&args.hf_dir)?;
+            let source = HfModelSource::open_projector(&args.hf_dir, &args.selector)?;
             return deepseek41_projector::run(&source, &args, pair_binding, emit_dry_run_summary);
         }
     }
@@ -686,7 +689,7 @@ fn run_convert_internal_with_imatrix_loader(
     // source reader does NOT load every safetensors shard into RAM. It
     // mmaps each shard and records a flat tensor index. Payload bytes are
     // read one tensor at a time in the streaming stage below.
-    let src = HfModelSource::open(&args.hf_dir)?;
+    let src = HfModelSource::open_for_conversion(&args.hf_dir, &args.selector)?;
     let evidence_source = evidence_request
         .as_ref()
         .map(|request| {

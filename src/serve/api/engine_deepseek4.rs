@@ -808,7 +808,7 @@ impl Deepseek4LoadedModel {
             .require_graph()?;
         let template = Self::serving_chat_template(architecture)
             .context("expected a DeepSeek-V4 text architecture")?;
-        super::engine::LoadedModel::validate_architecture_for_load(architecture, &opts.model_path)?;
+        super::engine::LoadedModel::validate_architecture_for_load(&gguf, &opts.model_path)?;
         let tokenizer = if let Some(path) = opts.tokenizer_path.as_deref() {
             Tokenizer::from_file(path)
                 .map_err(|error| anyhow::anyhow!("load tokenizer {}: {error}", path.display()))?

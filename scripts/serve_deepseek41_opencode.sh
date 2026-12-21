@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Experimental DeepSeek-V4.1-Flash-1214, lossless text by default. Supply MODEL
-# (local GGUF, first shard or split document) and HF2Q_UNSAFE_EXPERIMENTS=1.
+# Qualified DeepSeek-V4.1-Flash-1214, lossless text by default. Supply MODEL
+# (local GGUF, first shard or split document). Native info owns profile admission.
 # CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
 # Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
@@ -25,9 +25,6 @@ fail() {
     echo "$2" >&2
     exit "$1"
 }
-
-[[ ${HF2Q_UNSAFE_EXPERIMENTS:-} == 1 ]] ||
-    fail 3 'deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1'
 
 HF2Q_BIN=${HF2Q_BIN:-/opt/hf2q/target/release/hf2q}
 HOST=${HOST:-127.0.0.1}
@@ -207,8 +204,8 @@ support=text-only
 if [[ $VISION_MODE == on ]]; then
     support='text + vision'
 fi
-[[ ${report##*$'\n'} == "Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; $support; Metal admission pending)" ]] ||
-    fail 3 "expected acknowledged experimental deepseek41 $support support from hf2q info"
+[[ ${report##*$'\n'} == "Serve support: ready (deepseek41-mxfp4-lossless; $support; Metal admission pending)" ]] ||
+    fail 3 "expected qualified deepseek41-mxfp4-lossless $support support from hf2q info"
 if ! awk '
     /^Model storage bytes: [1-9][0-9]*$/ { storage++ }
     /^Resident body bytes: [1-9][0-9]*$/ { body++ }

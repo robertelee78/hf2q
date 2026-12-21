@@ -2,10 +2,10 @@
 
 > Terminology: "the peer" = llama.cpp, the pinned upstream GGUF engine (see NOTICE, data/llama_cpp_pin.txt).
 
-Release line described by this checkout: `v0.1.36`. Treat it as a release
+Release line described by this checkout: `v0.1.37`. Treat it as a release
 candidate until exact-artifact release proof establishes public availability.
 
-This document defines the public hf2q product surface for `v0.1.36`. It also defines
+This document defines the public hf2q product surface for `v0.1.37`. It also defines
 the policy each environment variable is classified under. Per-variable
 effects live in `docs/operator-env-vars.md`; this document sits one level above
 and defines *what is supported*.
@@ -34,6 +34,16 @@ thinking limits and cache policy are unchanged. Frozen exact gates remain
 mandatory; this scoped correction neither qualifies unfinished campaigns nor
 extends DeepSeek serving support.
 
+The owner-approved v0.1.37 minimum release adds the audited
+`deepseek41-mxfp4-lossless` Flash-1214 native serving profile, vanilla and with
+the verified standard L40 GLP. Four slots × 1,048,576 context tokens per slot
+requires the source-bound plan on the 512 GiB M5 Ultra. Ordinary default routes
+need no performance opt-in or experimental acknowledgement. GLP retains
+target-only execution when automatic DSpark composition is unqualified;
+a requested policy never silently disappears. Extended modifier, agentic,
+matched-performance and hardware qualification moves to v0.1.38; this release
+does not claim those campaigns passed.
+
 **Anything not listed in Category 1, its explicitly named appendices, or
 Categories 2–3 below may be removed or relocated without notice** — it is not
 part of the supported surface. Support is per operation; conversion support
@@ -57,12 +67,41 @@ family's graph, cache, or scheduler contract by approximation.
 | Legacy Qwen 3 MoE (`qwen3moe`) | Supported | None | Conversion-only. It is not silently routed through the `qwen35moe` runtime. |
 | Standalone Qwen3-VL dense (`qwen3vl` / `qwen3_vl`) | Supported | None | CLI generation and server startup fail closed before loading weights pending the ADR-041 engine seam. Qwen3-VL MoE conversion/runtime is unsupported. This is distinct from the qualified Qwen3.8 text/projector pair. |
 | DeepSeek-V4 (`deepseek4`) | Supported | CLI generation and OpenAI-compatible chat, SSE, tools, and retained-prefix reuse | Uses the DeepSeek-V4 graph and compressed-cache contract only. No embedding path: `/v1/embeddings` against a DeepSeek-V4 serve returns 400 `embeddings_unsupported` (ADR-062 D2) until an embedding path lands. |
+| DeepSeek-V4.1-Flash-1214 (`deepseek41`) | Audited `deepseek41-mxfp4-lossless` profile | Native OpenAI-compatible chat, SSE, tools, retained-prefix reuse and checkpoint-bound standard GLP | Four-slot 1M capacity is source/artifact/hardware-bound. No 0731 fallback, standalone generation or embeddings. Other profiles keep their existing gates. |
 | BERT / Nomic-BERT (`bert`, `nomic-bert`) | Supported | OpenAI-compatible `/v1/embeddings` when loaded with `--embedding-model` | Embeddings-only; no chat generation. |
 | Llama 3 / MiniMax M2.7 (`llama`, `minimax_m2`) | Supported | None | Conversion-only; no native generation or serving graph. |
 
 Variants and operations absent from this matrix are unsupported and must fail
 closed rather than entering an approximately compatible loader, template,
 cache, or forward graph.
+
+### Flash-1214 minimum release boundary (ADR-066)
+
+Use the complete owned lossless split generation, including its Engram shard.
+`hf2q serve MODEL --ctx 1048576 --max-slots 4` keeps the ordinary native
+defaults; add `--glp` to select the pinned checkpoint-correct L40 vector.
+An explicit `--glp PATH --glp-alpha DOSE` preserves the chosen artifact and
+finite dose. Omit GLP to disable steering. Required missing, corrupt or
+incompatible GLP bytes fail before weight allocation, not as unsteered serving.
+The L40 capacity profile does not qualify arbitrary standard or native vectors.
+
+`hf2q info` and the canonical `scripts/serve_deepseek41_opencode.sh` use the
+same static plan as loading. `CHECK_ONLY=1` inspects without loading; actual
+device capacity and the serving ledger are still checked before mapping.
+Each configured slot has its own full logical context; four slots do not divide
+a single 1M grant. Default route selection and fallback reasons appear under
+`measurement_snapshot.active_controls.default_routes` in `/hf2q/v1/runtime`.
+Plain eligible serving retains automatic DSpark. GLP keeps its requested
+target policy and reports target-only fallback; the full composition matrix
+is deferred, not passed.
+
+Optional vision retains its independent generation-bound projector checks
+and explicit activation (`VISION_MODE=on` in the launcher or
+`HF2Q_DEEPSEEK41_VISION=on`). A projector path cannot substitute bytes from
+another generation; image spans count against context and oversized requests
+are rejected. This minimum release does not claim the extended vision,
+graft, persistence or speculation combinations were requalified.
+Standalone Flash-1214 generation remains unsupported.
 
 ### Default route of a DFlash2 target (ADR-067 D6)
 
@@ -403,23 +442,11 @@ good operator UX merely because a release script exports it.
 Documented knobs for controlled measurement. Activating them requires
 an explicit acknowledgment: `HF2Q_UNSAFE_EXPERIMENTS=1`.
 
-DeepSeek-V4.1 source conversion (`deepseek_v41` → `deepseek41`) and
-experimental serving both require this acknowledgment. The
-`scripts/serve_deepseek41_opencode.sh` launcher accepts a complete lossless
-split generation with its Engram shard. Use `CHECK_ONLY=1` for static
-inspection; loading also requires actual Metal capacity. The default
-`--scheduler inflight-batched --max-slots 4` reserves the full cache for
-each configured slot (1–4) at load. Use `--scheduler fifo-serial --max-slots 1`
-for serial execution. Both routes support in-memory prefix reuse.
-Companion validation alone does not activate DSpark or vision. To enable
-OpenAI chat images, set `VISION_MODE=on` on the launcher or
-`HF2Q_DEEPSEEK41_VISION=on` on the server. The projector must belong to
-the selected generation; `--mmproj` may assert its path, not substitute
-another file. Each request accepts up to four `image_url` parts. Expanded
-images count against the context limit. An oversized multimodal request
-returns HTTP 400 rather than truncating or summarizing across an image.
-GLP, KV grafts, disk persistence and standalone generation remain unsupported.
-No path falls back to the 0731 graph.
+Unqualified DeepSeek-V4.1 conversion and serving profiles retain this
+acknowledgement and their existing refusal checks. The qualified lossless
+Flash-1214 profile is described in Category 1; catalog membership or an
+experimental acknowledgement never selects the 0731 graph as a fallback.
+Standalone Flash-1214 generation remains unsupported.
 
 | Var | Unsafe-ack | Purpose |
 |---|---|---|

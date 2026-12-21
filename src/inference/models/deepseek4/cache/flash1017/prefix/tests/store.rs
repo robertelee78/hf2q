@@ -108,6 +108,45 @@ fn prompt_store_evicts_only_owned_images_and_rejects_wrong_geometry() -> Result<
 }
 
 #[test]
+fn restart_keeps_identical_glp_and_rejects_changed_policy_with_a_graft() -> Result<()> {
+    let _gpu = crate::inference::hf2q_gpu_test_lock();
+    let dir = tempfile::tempdir()?;
+    let gguf = table(&dir.path().join("model.gguf"), GgmlType::F16)?;
+    let mut identity = disk::identity(&gguf, Execution::Diagnostic { flash: false })?;
+    // Policy admission separately proves raw bytes/dose/layers change this
+    // key. Exercise the actual persisted-state consumer with distinct keys.
+    identity.glp_sha256 = Some([11; 32]);
+    identity.graft_sha256 = Some([7; 32]);
+    let device = MlxDevice::new()?;
+    let cfg = Arc::new(test_config());
+    let options = EncodeOptions::new(ThinkingMode::Chat);
+    let schedule = disk::Schedule::Inflight { rows: 8, slots: 4 };
+    let ids = [7, 17, 19, 3, 21, 23, 8, 9, 11, 29, 2];
+    let mut cache = Cache::allocate(&device, cfg.clone(), 32, identity)?;
+    let key = Key::new(&cache, &options);
+    append(&mut cache, &ids[..9])?;
+    let mut turn = None;
+    Turn::publish(&mut turn, &mut cache, key, None)?;
+    let mut store = disk::Store::open(dir.path(), 0)?;
+    store.save(&cache, turn.as_ref().unwrap(), schedule)?;
+    drop(store);
+    let store = disk::Store::open(dir.path(), 0)?;
+    for policy in [None, Some([12; 32])] {
+        let mut foreign = identity;
+        foreign.glp_sha256 = policy;
+        let mut target = Cache::allocate(&device, cfg.clone(), 32, foreign)?;
+        let key = Key::new(&target, &options);
+        assert_eq!(store.resume(&mut target, &ids, key, schedule)?, None);
+        assert_eq!(target.position(), 0);
+    }
+    let mut target = Cache::allocate(&device, cfg, 32, identity)?;
+    let key = Key::new(&target, &options);
+    assert_eq!(store.resume(&mut target, &ids, key, schedule)?, Some(PrefixSource::Disk));
+    assert_eq!(image(&target)?, image(&cache)?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Metal and converted 128-position B3 main (HF2Q_E8_REPLAY)"]
 fn converted_restart_preserves_slot_independence_and_rejects_serial() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();

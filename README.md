@@ -30,7 +30,7 @@ Metal kernels we own end-to-end.
 | **Rust** | 1.89+ |
 | **Inference backend** | Exact [`mlx-native`](https://crates.io/crates/mlx-native) registry pin in `Cargo.toml` (Apple Metal) — ADR-008 |
 | **Output formats** | GGUF; full-model MLX-affine safetensors output is planned under [ADR-046](docs/adr/ADR-046-evidence-driven-apple-auto-quant.md). |
-| **Status** | This checkout describes the hf2q 0.1.36 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.36` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match the exact release source and proofs. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
+| **Status** | This checkout describes the hf2q 0.1.37 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.37` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match the exact release source and proofs. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
 
 ```bash
 curl -fsSL https://hf2q.us/install.sh | sh
@@ -71,8 +71,10 @@ hf2q doctor
 
 Native generation and chat serving support **Gemma 4 (dense + MoE)**,
 **Qwen 3.5 / 3.6 (`qwen35` / `qwen35moe`)**, **Qwen 3.8-27B through the
-`qwen35` graph**, and **DeepSeek-V4-Flash-0731**. **BERT / Nomic-BERT** are
-embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
+`qwen35` graph**, and **DeepSeek-V4-Flash-0731**. The audited
+**DeepSeek-V4.1-Flash-1214 lossless** profile supports native chat serving,
+including checkpoint-bound GLP; standalone generation remains unsupported.
+**BERT / Nomic-BERT** are embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
 Qwen3-VL, Llama 3, and MiniMax M2.7 artifacts.
 Standalone Qwen3-VL generation and serving fail closed before model load
 pending ADR-041; it must not be confused with the qualified Qwen3.8
@@ -584,7 +586,7 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
-# Experimental DeepSeek-V4.1-Flash-1214: lossless split set, text by default.
+# DeepSeek-V4.1-Flash-1214: audited lossless split set, text by default.
 # Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
 # On the qualified M5 Ultra, the launcher uses served execution and DSpark.
 # HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
@@ -595,8 +597,8 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # per chat request). Requires mmproj.gguf in this exact split generation.
 # Optional: GLP=auto selects the pinned standard 1214 vector.
 # GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
-HF2Q_UNSAFE_EXPERIMENTS=1 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
-  ./scripts/serve_deepseek41_opencode.sh --ctx 8192
+MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
+  ./scripts/serve_deepseek41_opencode.sh --ctx 1048576 --max-slots 4
 
 curl http://127.0.0.1:8081/v1/models
 ```
@@ -1193,18 +1195,19 @@ asymmetric probes, affine biases and optional ReLU; other tuples are refused.
 Standard project policies require a declared or explicit finite dose.
 
 ```bash
-# Default fast native routes on the qualified Flash-1214 host/artifact:
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve "$MODEL"
+# Native default routes; no performance opt-in or experimental acknowledgement:
+hf2q serve "$MODEL"
 
-# Add checkpoint-correct GLP; use the context qualified for your modifier workload:
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve "$MODEL" --ctx 8192 --glp
+# Four independent 1M contexts, with the checkpoint-correct GLP selected:
+hf2q serve "$MODEL" --ctx 1048576 --max-slots 4 --glp
 
-# Explicit artifact and dose; zero dose validates but disables arithmetic:
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve "$MODEL" --ctx 8192 --glp ./vector.gguf --glp-alpha 0.5
+# Explicit copy of the verified L40 artifact and a dose override:
+GLP=./glp.dsv41-flash-1214-GLP-40-L1-30.gguf
+hf2q serve "$MODEL" --ctx 1048576 --max-slots 4 --glp "$GLP" --glp-alpha 0.5
 
 # Static policy/selection inspection, without loading weights:
-hf2q glp-inspect ./vector.gguf --model "$MODEL" --json
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model "$MODEL" --ctx 8192 --glp
+hf2q glp-inspect "$GLP" --model "$MODEL" --json
+hf2q info --model "$MODEL" --ctx 1048576 --max-slots 4 --glp
 ```
 
 Omit `--glp` to turn steering off. Automatic selection uses authenticated
@@ -1216,8 +1219,13 @@ operands select the same checkpoint-bound generation. The audited lossless
 text set or a matching Hub conversion receipt is required; activation hashes
 the retained text shards before mapping weights. Changing vector bytes,
 layers, stream policy or effective dose isolates reusable state. Inspection
-never authorizes execution, and unmodified near-1M capacity is not a GLP
-capacity guarantee.
+never authorizes execution. The four-slot 1M GLP memory profile is scoped to
+the verified L40 bytes on the 512 GiB M5 Ultra; a different conformant policy
+does not inherit that measurement. Capacity checks still apply, and context
+is never silently reduced. Automatic DSpark with GLP is not yet qualified,
+so its reported fallback is target-only, with GLP retained. Full modifier,
+matched-performance and extended qualification campaigns remain in v0.1.38.
+Minimum interoperability proof is not a beneficial-steering or matched-speed claim.
 
 Explicit checkpoint-bound `hf2q.glp.envelope` v1 files retain their original
 FFN-writer or independent post-layer-copy semantics and calibration reader.

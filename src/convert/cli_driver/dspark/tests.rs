@@ -830,7 +830,9 @@ fn drafter_source_storage_and_destination_failures_preserve_unknown_recovery_fil
     let (path, offset) = &locations["mtp.0.attn.wkv.scale"];
     let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     file.write_all_at(&[255], *offset).unwrap();
-    let source = HfModelSource::open_dspark(dir.path()).unwrap();
+    let source = HfModelSource::open_dspark(
+        dir.path(), &QuantSelector::from_name("deepseek41-mxfp4-lossless").unwrap(),
+    ).unwrap();
     assert!(source
         .decode_dspark_rows("mtp.0.attn.wkv.weight", 0..32)
         .is_err());
@@ -865,7 +867,9 @@ fn bounded_fp8_rows_preserve_global_scale_tiles_across_unaligned_chunks() {
         &[record(name, "F8_E4M3", vec![65, 64]), scales],
         false,
     );
-    let source = HfModelSource::open_dspark(dir.path()).unwrap();
+    let source = HfModelSource::open_dspark(
+        dir.path(), &QuantSelector::from_name("deepseek41-mxfp4-lossless").unwrap(),
+    ).unwrap();
     let mut decoded = Vec::new();
     for rows in [0..2, 2..31, 31..33, 33..64, 64..65] {
         decoded.extend(source.decode_dspark_rows(name, rows).unwrap());

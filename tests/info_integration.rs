@@ -230,7 +230,7 @@ fn info_reports_all_local_shards_without_activating_experimental_serving() {
 fn assert_missing_ack(report: &str) {
     assert_eq!(
         report.trim_end().lines().last(),
-        Some("Serve support: rejected — deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1"),
+        Some("Serve support: rejected — unqualified deepseek41 serving requires HF2Q_UNSAFE_EXPERIMENTS=1"),
         "{report}"
     );
 }
@@ -313,7 +313,6 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
             .env("HF2Q_BIN", env!("CARGO_BIN_EXE_hf2q"))
             .env("MODEL", &paths[0])
             .env("CHECK_ONLY", "1")
-            .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/scripts/serve_deepseek41_opencode.sh"
@@ -321,7 +320,6 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
         cmd
     };
     for (setting, value, reason) in [
-        ("HF2Q_UNSAFE_EXPERIMENTS", "true", "requires HF2Q_UNSAFE_EXPERIMENTS=1"),
         ("PORT", "65536", "PORT must be"),
         ("MAX_SLOTS", "0", "--max-slots 1 through 4"),
         ("MAX_SLOTS", "5", "--max-slots 1 through 4"),
@@ -685,24 +683,13 @@ fn info_charges_verified_donor_once_and_preserves_real_kv() {
 }
 
 #[test]
-#[ignore = "requires MODEL pointing to a serving-compatible lossless 1017 GGUF or split document"]
-fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
+#[ignore = "requires MODEL pointing to a serving-compatible lossless GGUF or split document"]
+fn qualified_info_checks_exact_slot_budgets_without_metal() {
     let state = tempfile::tempdir().unwrap();
-    let model = std::env::var_os("MODEL").expect("set MODEL to the local 1017 artifact");
-    // The same descriptor must reach the serving gate, not a raw GGUF magic check.
-    Command::cargo_bin("hf2q")
-        .unwrap()
-        .env_remove("HF2Q_UNSAFE_EXPERIMENTS")
-        .arg("--state-root")
-        .arg(state.path())
-        .args(["serve", "--model"])
-        .arg(&model)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("deepseek41 experimental serving requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    let model = std::env::var_os("MODEL").expect("set MODEL to the local qualified lossless artifact");
     let inspect = |options: &[&str]| {
         let mut cmd = Command::cargo_bin("hf2q").unwrap();
-        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        cmd.env_remove("HF2Q_UNSAFE_EXPERIMENTS")
             .env_remove("HF2Q_DEEPSEEK41_VISION")
             .arg("--state-root")
             .arg(state.path())
@@ -723,7 +710,7 @@ fn acknowledged_info_checks_exact_slot_budgets_without_metal() {
     assert!(report.contains("V4.1 shared-source KV bytes per slot:"), "{report}");
     assert_eq!(
         report.trim_end().lines().last(),
-        Some("Serve support: experimental (deepseek41; HF2Q_UNSAFE_EXPERIMENTS=1 acknowledged; text-only; Metal admission pending)")
+        Some("Serve support: ready (deepseek41-mxfp4-lossless; text-only; Metal admission pending)")
     );
     let per_slot: u64 = report
         .lines()

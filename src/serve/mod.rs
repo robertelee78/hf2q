@@ -4135,7 +4135,7 @@ fn load_and_spawn_on_route(
             .metadata_string("general.architecture")
             .map(|s| s.to_string())
             .unwrap_or_default();
-        api::engine::LoadedModel::validate_architecture_for_load(&arch, path)?;
+        api::engine::LoadedModel::validate_architecture_for_load(&gguf, path)?;
         if arch == "deepseek41" {
             deepseek41_slots(config.engine_mode)?;
         }
@@ -4656,12 +4656,15 @@ pub fn cmd_serve(
         .map_err(anyhow::Error::msg)?;
     let flash1017 = if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
         let header = crate::inference::gguf_storage::open(path)?;
-        header.metadata_string("general.architecture") == Some("deepseek41")
+        let flash1017 = header.metadata_string("general.architecture") == Some("deepseek41");
+        if flash1017 {
+            deepseek_encoding::require_v41_serving(&header)?;
+        }
+        flash1017
     } else {
         false
     };
     if flash1017 {
-        deepseek_encoding::require_v41_serving()?;
         // The family loader resolves the pinned companion, never the
         // operator's path. Consume this assertion before generic discovery.
         api::engine_deepseek41::validate_vision_request(
@@ -8187,7 +8190,8 @@ mod tests {
         );
         let v41 = write_minimal_gguf_with_arch("deepseek41");
         let error = super::load_engine(v41.path(), &cfg).err().unwrap();
-        if super::deepseek_encoding::require_v41_serving().is_err() {
+        let header = crate::inference::gguf_storage::open(v41.path()).unwrap();
+        if super::deepseek_encoding::require_v41_serving(&header).is_err() {
             assert!(error.is::<super::deepseek_encoding::V41AcknowledgementRequired>(), "{error:#}");
         } else {
             assert!(!format!("{error:#}").contains(super::deepseek_encoding::V41_REFUSAL));

@@ -42,7 +42,7 @@ pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
 
     // This metadata-only source index proves that vision_config is backed by
     // actual vision tensors before either output is touched.
-    let source = HfModelSource::open(&args.hf_dir)?;
+    let source = HfModelSource::open_for_conversion(&args.hf_dir, &args.selector)?;
     let has_vision_config = source.config.get("vision_config").is_some();
     let has_vision_tensors = source.excluded_vision_tensor_count() > 0
         || source.tensor_metas().any(|tensor| is_vision_tensor_pattern(&tensor.name));
@@ -72,7 +72,7 @@ pub(super) fn run(mut args: ConvertArgs) -> Result<(), ConvertError> {
     }
     let emitter = projector_emitter(arch)?;
     let projector_quant = if emitter == ProjectorEmitter::Deepseek41Mapper {
-        let projector_source = HfModelSource::open_projector(&args.hf_dir)?;
+        let projector_source = HfModelSource::open_projector(&args.hf_dir, &args.selector)?;
         super::deepseek41_projector::ProjectorPlan::new(&projector_source)?.receipt_name()
     } else {
         "f16-mmproj"

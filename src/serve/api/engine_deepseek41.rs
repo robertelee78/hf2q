@@ -1,4 +1,4 @@
-//! Experimental DeepSeek-V4.1-Flash-1017 serving.
+//! Profile-qualified DeepSeek-V4.1 serving.
 //! Explicit execution profile, optional generation-bound vision and slot-local DSpark.
 
 mod artifact;
@@ -138,7 +138,7 @@ pub(crate) fn preflight(
     context: u32,
     mmproj: Option<&Path>,
 ) -> Result<artifact::Prepared> {
-    require_v41_serving()?;
+    require_v41_serving(gguf)?;
     artifact::inspect(gguf, path, Some(context), mmproj, true)
 }
 
@@ -153,7 +153,8 @@ impl Deepseek41LoadedModel {
         admission: Option<ServingAdmission<'_>>,
     ) -> Result<Self> {
         let started = Instant::now();
-        require_v41_serving()?;
+        let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
+        require_v41_serving(&gguf)?;
         ensure!(
             opts.glp_path.is_some() || opts.glp_alpha.is_none(),
             "DeepSeek-V4.1 --glp-alpha requires --glp"
@@ -170,7 +171,6 @@ impl Deepseek41LoadedModel {
             admission.as_ref().map_or(EngineMode::SerialFifo, |load| load.config.engine_mode),
         )?;
 
-        let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
         let prepared = artifact::inspect(
             &gguf, &opts.model_path, effective_context, None, admission.is_some(),
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
@@ -198,7 +198,7 @@ impl Deepseek41LoadedModel {
         gguf: GgufFile,
     ) -> Result<(Self, crate::inference::glp::flash1017::VerifiedTarget)> {
         let started = Instant::now();
-        require_v41_serving()?;
+        require_v41_serving(&gguf)?;
         let prepared = artifact::inspect(&gguf, path, Some(4096), None, false)?;
         ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
@@ -230,7 +230,7 @@ impl Deepseek41LoadedModel {
         };
         let limit = admission.as_ref().and_then(|(a, _)| a.config.kv_cache_budget_bytes);
         let persistent = admission.as_ref().is_some_and(|(_, o)| o.kv_persist_dir.is_some());
-        let mut plain = prepared.plan_companions(&mut plan, glp.is_some(), persistent, limit)?;
+        let mut plain = prepared.plan_companions(&mut plan, glp.as_ref(), persistent, limit)?;
         if let Some(policy) = &glp {
             let rows = plan.envelope.prefill_rows.min(u64::from(context));
             crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;

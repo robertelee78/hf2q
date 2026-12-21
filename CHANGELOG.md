@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.37]
+
+### Added
+
+- Rust-owned DeepSeek-V4.1-Flash-1214 lossless conversion and native OpenAI-compatible serving, including tools, unary/SSE continuations and prefix reuse. The audited 512 GiB M5 Ultra operating boundary is four slots with 1,048,576 context tokens per slot.
+- Checkpoint-bound standard GLP with automatic selection of the pinned Flash-1214 L40 artifact, explicit artifact/dose overrides and an off control. The paired attention writer and four-copy residual fold follow the current Weightless specification.
+
+### Fixed
+
+- GLP memory admission uses its own source-bound profile instead of the unrelated provisional synthetic scratch estimate. Capacity checks remain active; context and requested steering are never silently reduced.
+
+### Changed
+
+- The qualified lossless Flash-1214 profile no longer requires the experimental acknowledgement. Other profiles retain their existing gates.
+- Ordinary serving keeps its native default routes; GLP retains target-only fallback where automatic DSpark composition is unqualified. Extended modifier, agentic, matched-performance and hardware qualification moves to v0.1.38 without a passing claim.
+
 ## [0.1.36]
 
 ### Added

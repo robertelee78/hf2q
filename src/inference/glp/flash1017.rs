@@ -32,6 +32,13 @@ pub(crate) enum BoundPolicy {
 }
 
 impl Policy {
+    pub(crate) fn standard_file_sha256(&self) -> Option<&str> {
+        match self {
+            Self::Standard(standard) => Some(&standard.standard.file_sha256),
+            Self::Native(_) => None,
+        }
+    }
+
     pub(crate) fn cache_identity(&self) -> &[u8; 32] {
         match self {
             Self::Native(envelope) => envelope.cache_identity(),

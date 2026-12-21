@@ -107,12 +107,12 @@ impl Prepared {
     pub(crate) fn plan_companions(
         &mut self,
         plan: &mut super::ResourcePlan,
-        glp: bool,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
         persistent: bool,
         kv_budget: Option<u64>,
     ) -> Result<Option<super::ResourcePlan>> {
         if let Some(reason) = self.routes.exclusion(
-            plan.envelope, self.vision.is_some(), glp || self.graft.is_some(), persistent,
+            plan.envelope, self.vision.is_some(), glp.is_some() || self.graft.is_some(), persistent,
         ) {
             self.without_draft(reason)?;
         }
@@ -135,9 +135,14 @@ impl Prepared {
         Ok(Some(plain))
     }
 
-    fn charge(&self, plan: &mut super::ResourcePlan, glp: bool, draft: Option<&Companion>) -> Result<()> {
+    fn charge(
+        &self,
+        plan: &mut super::ResourcePlan,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
+        draft: Option<&Companion>,
+    ) -> Result<()> {
         let execution = self.routes.execution.value;
-        if execution == Execution::Served && self.graft.is_none() && !glp {
+        if execution == Execution::Served && self.graft.is_none() {
             let manifest = self.bundle.manifest();
             // Text-only DSpark still requires the audited projector in the
             // same generation. Its FD is checked before mapping, even inactive.
@@ -154,6 +159,7 @@ impl Prepared {
                 &manifest.text.identity_sha256,
                 projector,
                 draft.map(|d| d.digest.as_str()),
+                glp,
             )?;
         }
         if let Some(vision) = &self.vision {
