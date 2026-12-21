@@ -13,6 +13,8 @@
 
 ## Validated ADR-066 implementation boundaries
 
+- [Owner-approved v0.1.37 scope](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7919609551): accept G6's documented Flash-1214 four-slot 1M functionality and retain unfinished performance, comparison coverage, submission-tail and robustness work under G6p–G6s in v0.1.38. This is an accepted shortfall, not a B6 speed pass. Numerical, state-lineage, tool and release-gate obligations remain. [Automatic checkpoint-correct GLP selection](https://github.com/robertelee78/hf2q/issues/1334#issuecomment-7919611884) and F6–F8 remain v0.1.37 requirements.
+
 - Flash-1214 [whole-slot verification](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7897134912), M5 Ultra `1b0039ef7f99e62b76865c0f67a3ca380e9cb277` plus private schedule: moving one lane saved a group on 16/107 recorded multi-client widths. Trained 6K anchors, 32/32 eligible pairs faster (median 7.693 ms verification), exact target and draft fingerprints. Concatenating commands without removing work was slower. Not a 1M speed claim.
 
 - Flash-1214 [trained verifier overlap](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7895883768) on M5 Ultra, base `441b259ba48cd103a466a0c59cb9497498267c49` with the isolated variant: three or four groups saved a median 0.913 ms per paired verification (124/154), not a GPU arithmetic gain. Two groups did not transfer. Width replay is not end-to-end 1M evidence.

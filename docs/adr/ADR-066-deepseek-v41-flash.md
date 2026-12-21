@@ -2,7 +2,7 @@
 
 - **Status:** Accepted; the 2026-12-11 feature-continuity and 2026-12-20 external GLP amendments are design decisions. Implementation, hardware qualification and release acceptance remain open; existing accepted tasks and evidence retain their identity.
 - **Date:** 2026-11-02
-- **Updated:** 2026-12-20 — F6–F8 add upstream GLP interoperability to v0.1.37.
+- **Updated:** 2026-12-21 — owner accepts the G6 release boundary, defers unfinished performance work to v0.1.38, and requires automatic checkpoint-correct Flash-1214 GLP selection.
 - **Priorities (2026-12-16):** owner priority: latest full-quality V4.1-Flash-1214, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
 - **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
 - **Amendment (2026-12-12):** [Owner decision](https://github.com/robertelee78/hf2q/issues/563#issuecomment-7640633166): the full B1 comparison is an ad hoc diagnostic, not a development, CI, merge or release requirement. References to the B1/S4 invariance gate mean the change-specific 0731 regression checks below.
@@ -152,6 +152,16 @@ intact, independent of token or stream boundaries.
 ### Global acceptance and exclusions
 
 The first release MUST deliver the latest full-quality `deepseek41-mxfp4-lossless` profile from owned conversion, text, DSpark and vision, four-agent execution, 1M-token context per slot, and an omp multi-turn gate with OpenAI unary/SSE compatibility, native tools, tool-result continuation, structured output and prefix reuse. Q3 and Q4 MUST establish quality and served performance against the working mlx-serve Lossless baseline. The broader program still qualifies every other admissible Unsloth quant, the reduced C8a/C8b profiles and section M; none is advertised before its own gates pass, and none substitutes for or blocks the first full-quality target.
+
+**Owner-approved G6 release exception (2026-12-21).** For v0.1.37, accept the
+proven Flash-1214 four-slot 1M admission, retrieval and cache-recovery capability
+without claiming that every B6 performance target or measurement cell passed.
+Move unfinished G6 performance, measurement and robustness work to G6p–G6s in v0.1.38
+(milestone 17); it MUST NOT block this release. Q4 MUST publish the measured
+shortfalls, missing cells and retained failures rather than convert them to
+passes. This exception changes only the release boundary for unfinished G6
+work, not numerical limits, memory safety, isolation, tool correctness, Q3
+agentic outcomes or the remaining F1–F8 and Q5 qualification obligations.
 
 The first full-quality release additionally MUST pass F1–F8's feature-continuity contract. Existing 0731/Qwen/Gemma feature support and controls remain intact. A GLP vector or graft bank changes the target policy intentionally; speculative verification must follow that modified target, not silently bypass the modifier to match an unmodified baseline.
 
@@ -1068,7 +1078,7 @@ Delivery boundary: Merged to main.
 
 ### G6. Serve 1M-token context
 
-Outcome: Four 1M-token slots of the primary lossless profile are admitted, correct and within B6 bounds on the Q1-qualified host.
+Outcome: Four 1M-token slots of the primary lossless profile are admitted and correct within the documented envelope on the Q1-qualified host. The owner accepts the current G6 capability for v0.1.37; unfinished performance, measurement and robustness work is retained under G6p–G6s for v0.1.38.
 
 Requirement: hf2q MUST support 1,048,576 tokens per slot with four slots, including YaRN at full length, cache growth to 1M and indexer prefill tiled for long context.
 
@@ -1076,7 +1086,7 @@ Acceptance:
 
 - L4 admits four 1M slots for `deepseek41-mxfp4-lossless`, using its measured scratch high-water. Additional profiles repeat resource/context qualification before being offered; they do not delay this proof.
 - Long-context retrieval tests at 512K and 1M pass.
-- Cold 1M time to first semantic token, cached-suffix time to first token and decode rate meet the B6 bounds.
+- Report measured cold 1M time to first semantic token, cached-suffix time to first token and decode rate with their source-bound outcomes. Under the owner-approved v0.1.37 exception, unmet bounds and missing measurements remain open in G6p/G6q, not passing G6 results.
 
 `scripts/adr066_replay/long_retrieval.py` defaults to streaming. For a
 separate block-verification control, set `HF2Q_DEEPSEEK_OMP_TRACE_UNARY=1`
@@ -1244,6 +1254,156 @@ Predecessors: G5, L4, Q1, B6, C9a.
 Priority: High.
 
 Delivery boundary: Merged to main with receipts.
+
+### G6p. Complete deferred Flash-1214 long-context performance
+
+Outcome: The unfinished G6 performance goals have a measured, independently
+reviewed result after the accepted v0.1.37 functionality ships.
+
+Requirement: In v0.1.38, close the retained prefill, first-semantic-token,
+cached-suffix and decode gaps on the same lossless Flash-1214 model and
+qualified M5 Ultra. Include one/four-client cold and cached 8K/128K/1M
+workloads carried by G6 and the sustained 66K coding target of 110 delivered
+decode tokens/s with a correct finished task. Preserve the original results;
+an owner-approved release exception is not a performance pass.
+
+Acceptance:
+
+- Meet the original matched B6 throughput and latency criteria with the same
+  prompts, policy, concurrency, cache lineage and independently proven source
+  weights. Retain per-client fairness and full-task outcomes; different output
+  lengths cannot establish a fixed-work speedup.
+- Explain and reduce remaining prefill and multi-client verification/host
+  delays only through measured, correct changes. G6r owns residency/submission
+  tails. Keep successful target-only acceleration and explicit speculation-off
+  control.
+- Retain the historical 1214 live OMP successes above 110 delivered decode
+  tokens/s as bounded results, and requalify that objective on the current
+  production route rather than claim it was never reached or applies to every
+  concurrency/context.
+- Preserve exact same-policy verification, rollback, prefix reuse, tools and
+  memory admission. A wider speculative block or another unqualified route is
+  not required and cannot replace outcome proof.
+
+Repository ownership: hf2q.
+
+Validation: Use the checked-in context-pair and real omp consumers under B6/Q4,
+with exact model/binary/settings/host receipts, paired warmed runs and
+independent review. Report gaps rather than normalizing failed observations.
+
+Predecessors: G6, B6, Q2a.
+
+Priority: High.
+
+Delivery boundary: Reviewed receipts and any required implementation merged to main for v0.1.38.
+
+### G6q. Complete deferred long-context comparison coverage
+
+Outcome: Every unfinished G6 measurement has an auditable result, distinct from
+performance acceptance.
+
+Requirement: In v0.1.38, complete the six outstanding near-1M reference cells
+and any remaining paired G6 cold/cached one/four-client observations. Use the
+approved 32 GiB RAM-only near-1M reference cache budget and the separately frozen
+smaller-context settings. Retain original plans, deadlines, raw outcomes and
+collection identities; no retroactive rescore.
+
+Acceptance:
+
+- Inventory required cells against source-bound receipts, fill missing cells
+  with the checked-in collectors and validate complete coverage independently.
+  A consistent aggregate proves collection, not a B6 performance pass.
+- Report cache-hit ledgers, semantic TTFT, prefill/decode, per-client rates,
+  fairness, task outcomes, memory/swap and thermal/ownership telemetry.
+  Missing, failed, truncated or ambiguous results remain visible.
+- Preserve original failed resource/cache observations and their collection
+  settings; the approved near-1M cache-budget change cannot retroactively pass
+  an earlier failed run. G6s owns unresolved retrieval robustness outcomes.
+- Existing hardware/profile restrictions remain explicit. Additional profiles
+  or devices use their own existing qualification tasks, not borrowed 1M
+  evidence.
+
+Repository ownership: hf2q.
+
+Validation: Replay context-pair/reference-matrix and long-retrieval receipts
+through their independent consumers; review the coverage and unresolved-outcome
+inventory separately from G6p's speed verdict.
+
+Predecessors: G6, B6.
+
+Priority: High.
+
+Delivery boundary: Independently reviewed comparison receipts merged to main for v0.1.38.
+
+### G6r. Reduce long-context residency and submission tails
+
+Outcome: Remaining intermittent long-context submission stalls have a measured
+cause and a safe, reproducible improvement.
+
+Requirement: In v0.1.38, attribute and reduce the residual stalls retained after
+the published 0.29.47 preparation hint. Separate CPU preparation, residency,
+queue delay and actual GPU work. Do not remove idle protection, reference
+retention, deadlines or submission drains to make a faster observation.
+
+Acceptance:
+
+- Reproduce a source-bound control and candidate with the same trained
+  Flash-1214 workload, reversed/interleaved orders and all outliers retained.
+- Preserve allocation ceilings, pending-command lifetimes, failure/cancellation
+  drains, cache/logit outcomes and idle safety. Retain failed refresh-suppression
+  experiments rather than promote them as solutions.
+- Demonstrate transfer to real cold/cached serving and a held-out long-context
+  workload; a device-timestamp or synthetic-only gain is not a served improvement.
+
+Repository ownership: hf2q and mlx-native for owned native changes.
+
+Validation: Use controlled trained traces and uninstrumented served holdouts
+with source/binary/native/host identities and independent review. Publish and
+pin any required native change before consumer acceptance.
+
+Predecessors: G6.
+
+Priority: High.
+
+Delivery boundary: Reviewed implementation and evidence merged to main for v0.1.38.
+
+### G6s. Extend long-context robustness evidence
+
+Outcome: Unfinished G6 robustness questions have explicit, independently
+reviewed outcomes without borrowing admission evidence from another envelope.
+
+Requirement: In v0.1.38, adjudicate the original distractor-copy result and
+extend asymmetric continuation, cancellation and restart stress evidence.
+The original request scored 3/4 in both plain and DSpark modes; the separately
+passing explicit-copy control does not replace it. This retained model-quality
+question is not evidence of cache corruption and is not an all-quality pass.
+
+Acceptance:
+
+- Replay the original request and its explicit control with independent token,
+  answer and restored-prefix witnesses. Distinguish ambiguity/model behavior
+  from retrieval, isolation or cache errors; retain every material outcome.
+- Exercise unequal depths, cancelled peers, eviction/restart and repeated
+  restores in the supported envelope. Any demonstrated safety or state-lineage
+  defect remains a correctness blocker, not a waived performance shortfall.
+- Keep unsupported devices, artifacts, modifiers and seven/eight-row verifier
+  experiments unqualified. A proposed expansion needs independent measurement
+  before admission; it is not required to close this task. Existing additional
+  device/profile tasks retain ownership, and F7/F8 GLP work stays in v0.1.37.
+- Preserve the optional unretained-reference Invalid Resource failure and its
+  exclusion from qualified G6 evidence. Do not promote it as an acceleration.
+
+Repository ownership: hf2q.
+
+Validation: Replay original long-retrieval and real multi-turn wire consumers,
+including negative controls, with exact artifacts, policies, cache lineages and
+independent quality/state review.
+
+Predecessors: G6.
+
+Priority: High.
+
+Delivery boundary: Reviewed robustness receipts and any required fixes merged to main for v0.1.38.
 
 ### G7. Match mlx-serve's fast served execution
 
@@ -2604,13 +2764,14 @@ Delivery boundary: Receipts merged to main.
 
 ### Q4. Measure performance against matched peers
 
-Outcome: Full-quality V4.1 meets the matched mlx-serve performance and quality bar on the same host.
+Outcome: Full-quality V4.1 has a source-bound matched mlx-serve quality and performance verdict on the same host, with the explicit v0.1.37 G6 release exception above. Unfinished G6p–G6s work remains v0.1.38 work, not an inferred passing comparison.
 
 Requirement: Compare hf2q's primary lossless profile with mlx-serve on the pinned Lossless pack at 8K, 128K and 1M contexts, cold and cached, with one and four agents. Different containers require independently proven equality of the source weights, not identical file SHA-256s. Match prompts, sampling, context, numerical modes, device clock/thermal conditions and concurrency. Upstream/fork comparisons remain additional-artifact evidence; ds4 on its own file is unmatched context.
 
 Acceptance:
 
 - At least five warmed runs per cell, checked-in commands and exact binary/weight/settings/host receipts; large engines never co-resident.
+- For v0.1.37 only, apply the owner-approved G6 exception to unfinished G6 performance and measurement cells. Publish their actual status and G6p–G6s follow-ups. Other quality, feature-policy, safety and agentic acceptance criteria remain unchanged.
 - Prefill/decode medians match or exceed the working reference; first-semantic-token and cached-turn latency do not regress beyond the predeclared B6 noise envelope. Record cached tokens, stage costs, quality, memory/swap, fairness and full coding-task outcomes/makespan with the rates.
 - Sustained-load admission accepts Nominal/Fair throughout settle, start and measurement under the operator's 2026-12-10 correction. Preserve real thermal states and power/ownership telemetry; Serious/Critical and invalid evidence remain outside qualification. Fair is not incorrect inference, and equal categorical thermal maxima alone do not prove clock-matched comparison. Warmed paired/interleaved controls and the B6 noise rule still govern performance; no prior failed run is retroactively accepted.
 - An empty SSE role event, lower-quality/pruned model, disabled reference fast path or primitive microbenchmark cannot satisfy the gate. Failures remain failures unless the owner explicitly amends the requirement.
@@ -2981,10 +3142,20 @@ Outcome: A supported standard vector reaches the exact trained Flash-1214 state 
 
 Requirement: Require verified artifact digest, checkpoint/revision, architecture, width, layer mapping and stream convention before admission. Implement the v3 fold and paired writer and the v4 operations applicable to those declared Flash sites. Publish an explicit version × operation × site matrix; reject unsupported combinations before model allocation.
 
+For the verified Flash-1214 checkpoint, native serving and the canonical
+launcher/info preflight MUST automatically select the qualified, pinned 1214
+GLP artifact. Resolve the same bytes, declared hook, layer coverage, stream
+convention and effective dose before weight allocation. Never select by a
+filename or model-name approximation, borrow a 1017 vector, or silently continue
+without the selected policy when required bytes cannot be verified. Preserve
+explicit vector/dose overrides and an off control. Downloading source vector
+bytes is allowed; external conversion or inference is not.
+
 Acceptance:
 - Compare per-layer activations with an independent numerical oracle, including nonidentical copies, layer boundaries, rank/scales, clamp boundaries, asymmetric probes and biases. No FFN-only or independent-slice substitute for the fold.
 - Prove zero-strength identity and nonzero expected movement across prefill, decode, joint lanes and speculative verification. Target policy must not disappear on fallback.
 - Bind prefix, restart, graft and speculative state to artifact bytes and effective semantics including strengths and layer selection. Changed policy cannot restore incompatible state; identical policy retains reuse. Preserve native callers.
+- Prove automatic Flash-1214 selection, cached-local resolution, explicit overrides and off control through info, the canonical launcher and native serve. Corrupt, mismatched or unavailable required artifacts fail actionably before weights are allocated; other families retain their existing behavior.
 
 Repository ownership: hf2q.
 
@@ -3005,7 +3176,7 @@ Requirement: Verify the nominated 1214 L40 artifact from authorized bytes agains
 Acceptance:
 - Record revision, file SHA-256, metadata, actual covered layers, effective policy, checkpoint and hardware. Unavailable bytes or a mismatched contract block that verdict; no renamed or synthetic replacement.
 - Use benign multi-turn coding tasks, unary and SSE tools and follow-ups, cold and cached one/four-agent runs, DSpark automatic versus off, GCD and graft controls. Verify exact greedy decisions, sampled policy, cancellation, restart and isolation under F5.
-- Report quality, acceptance, semantic TTFT, cached tokens, prefill/decode, task wall time and peak memory. Retain unsupported cases and regressions. Publish operator selection, diagnostics and the verified compatibility matrix before sign-off.
+- Report quality, acceptance, semantic TTFT, cached tokens, prefill/decode, task wall time and peak memory. Retain unsupported cases and regressions. Prove the automatically selected 1214 policy as well as override/off controls; publish selection, diagnostics and the verified compatibility matrix before sign-off.
 
 Repository ownership: hf2q.
 
