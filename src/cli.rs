@@ -127,6 +127,9 @@ pub enum Command {
     /// Preview how a local GGUF would be served without loading tensor data
     Info(InfoArgs),
 
+    /// Inspect an upstream GLP v1–v4 file without loading a model or enabling steering.
+    GlpInspect(GlpInspectArgs),
+
     /// Run the pinned Qwen3.8 source-teacher evidence canary.
     ///
     /// This command is intentionally hidden while the official 27B Apple
@@ -842,6 +845,22 @@ pub struct SmokeArgs {
     /// mock stub emitting a deterministic transcript.
     #[arg(long)]
     pub llama_cli_override: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct GlpInspectArgs {
+    /// Local upstream GLP GGUF v3 file; no discovery or downloads.
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    pub path: PathBuf,
+
+    /// Emit the complete format report as JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Evaluate the unchanged shipped GLP binding rules against this local
+    /// model's metadata. Does not load weights, initialize Metal or serve.
+    #[arg(long, value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
+    pub model: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]

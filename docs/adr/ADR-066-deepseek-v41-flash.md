@@ -3135,6 +3135,16 @@ Acceptance:
 
 Repository ownership: hf2q.
 
+`glp-inspect` keeps an absent project dose unknown and exposes the unchanged
+native binder verdict separately from standard-compatible support. A native
+success is refused by inspection when its effective semantics differ: the
+legacy H-wide multi-copy residual defaults to `mean`, whereas the existing
+DeepSeek-V4 native residual kernel projects `per_stream`. Static identities
+cross-check operation, site, dose, coordinates and raw tensor bytes; they do not
+grant execution authority. Policy digests exclude diagnostic norms and encode
+semantic floats by their exact F32 bits. F7/F8 still own Flash-1214 execution
+and automatic selection qualification.
+
 Validation: Run the reader, inspect CLI and family binders on the same corpus; compare decoded metadata, tensor identities and rejections with an independent spec consumer.
 
 Predecessors: F1s, F1.
