@@ -13,6 +13,8 @@
 
 ## Validated ADR-066 implementation boundaries
 
+- Flash-1214 [whole-slot verification](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7897134912), M5 Ultra `1b0039ef7f99e62b76865c0f67a3ca380e9cb277` plus private schedule: moving one lane saved a group on 16/107 recorded multi-client widths. Trained 6K anchors, 32/32 eligible pairs faster (median 7.693 ms verification), exact target and draft fingerprints. Concatenating commands without removing work was slower. Not a 1M speed claim.
+
 - Flash-1214 [trained verifier overlap](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7895883768) on M5 Ultra, base `441b259ba48cd103a466a0c59cb9497498267c49` with the isolated variant: three or four groups saved a median 0.913 ms per paired verification (124/154), not a GPU arithmetic gain. Two groups did not transfer. Width replay is not end-to-end 1M evidence.
 
 - G6 on `integrate/v0.1.37`: [#1327](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7894756173) reviewed tree `b8be6f7a63d31575b8469aa754ce84ccb736b7aa` integrated as `b3a73b203ee4f2118c7a0b20ea423e9165789e40`; [mlx-native 0.29.47](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893997535) pins `742a532b59101aded363d26815ef143ce3ff800486131926792dc292dfd18b51`. Flash-1214 C9a lossless, M5 Ultra 512 GiB, four 1M slots, automatic DSpark, greedy seed 0, thinking off, 256 cap. Early dirty-set preparation before 8192-row text Encode reduced occasional stalls in the paired probe but did not eliminate them. The 1M repeat-0 control saw two large wired drops vs one prepared. All 28 coding responses, usage and recovery matched. The warm 8K four-client wave still trailed; these are diagnostics, not B6 or release qualification.
