@@ -1079,7 +1079,7 @@
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
-        "deepseek4": "supported",
+        "deepseek4": "refused",
         "deepseek41": "refused"
       },
       "binding_identities": {
@@ -1143,26 +1143,7 @@
             }
           ]
         },
-        "deepseek4": {
-          "mode": "project",
-          "hook": "residual_stream_post_layer",
-          "derived_at": null,
-          "rank": 1,
-          "width": 4,
-          "alpha_default": 1.0,
-          "coverage": [
-            2
-          ],
-          "alpha": 1.0,
-          "stream_convention": "mean",
-          "directions": [
-            {
-              "layer": 2,
-              "direction": 0,
-              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
-            }
-          ]
-        },
+        "deepseek4": null,
         "deepseek41": null
       }
     },
@@ -1228,7 +1209,7 @@
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
-        "deepseek4": "supported",
+        "deepseek4": "refused",
         "deepseek41": "refused"
       },
       "binding_identities": {
@@ -1292,26 +1273,7 @@
             }
           ]
         },
-        "deepseek4": {
-          "mode": "project",
-          "hook": "residual_stream_post_layer",
-          "derived_at": null,
-          "rank": 1,
-          "width": 4,
-          "alpha_default": 0.0,
-          "coverage": [
-            2
-          ],
-          "alpha": 0.0,
-          "stream_convention": "mean",
-          "directions": [
-            {
-              "layer": 2,
-              "direction": 0,
-              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
-            }
-          ]
-        },
+        "deepseek4": null,
         "deepseek41": null
       }
     },
@@ -1377,7 +1339,7 @@
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
-        "deepseek4": "supported",
+        "deepseek4": "refused",
         "deepseek41": "refused"
       },
       "binding_identities": {
@@ -1441,26 +1403,7 @@
             }
           ]
         },
-        "deepseek4": {
-          "mode": "project",
-          "hook": "residual_stream_post_layer",
-          "derived_at": null,
-          "rank": 1,
-          "width": 4,
-          "alpha_default": -0.0,
-          "coverage": [
-            2
-          ],
-          "alpha": -0.0,
-          "stream_convention": "mean",
-          "directions": [
-            {
-              "layer": 2,
-              "direction": 0,
-              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
-            }
-          ]
-        },
+        "deepseek4": null,
         "deepseek41": null
       }
     },
@@ -1658,7 +1601,7 @@
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
-        "deepseek4": "supported",
+        "deepseek4": "refused",
         "deepseek41": "refused"
       },
       "binding_identities": {
@@ -1722,26 +1665,7 @@
             }
           ]
         },
-        "deepseek4": {
-          "mode": "project",
-          "hook": "residual_stream_post_layer",
-          "derived_at": "ffn_out_pre_residual",
-          "rank": 1,
-          "width": 4,
-          "alpha_default": 0.5,
-          "coverage": [
-            2
-          ],
-          "alpha": 0.5,
-          "stream_convention": "mean",
-          "directions": [
-            {
-              "layer": 2,
-              "direction": 0,
-              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
-            }
-          ]
-        },
+        "deepseek4": null,
         "deepseek41": null
       }
     },
@@ -1815,7 +1739,7 @@
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
-        "deepseek4": "supported",
+        "deepseek4": "refused",
         "deepseek41": "refused"
       },
       "binding_identities": {
@@ -1897,32 +1821,7 @@
             }
           ]
         },
-        "deepseek4": {
-          "mode": "project",
-          "hook": "residual_stream_post_layer",
-          "derived_at": null,
-          "rank": 1,
-          "width": 4,
-          "alpha_default": 0.25,
-          "coverage": [
-            2,
-            10
-          ],
-          "alpha": 0.25,
-          "stream_convention": "mean",
-          "directions": [
-            {
-              "layer": 2,
-              "direction": 0,
-              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
-            },
-            {
-              "layer": 10,
-              "direction": 0,
-              "sha256": "7472a1a3ade1c12f2ffe2837ae401d69022dc0504bcf8274b4f49b9ad8b248c4"
-            }
-          ]
-        },
+        "deepseek4": null,
         "deepseek41": null
       }
     },
@@ -1995,7 +1894,7 @@
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
-        "deepseek4": "supported",
+        "deepseek4": "refused",
         "deepseek41": "refused"
       },
       "binding_identities": {
@@ -2077,32 +1976,7 @@
             }
           ]
         },
-        "deepseek4": {
-          "mode": "project",
-          "hook": "residual_stream_post_layer",
-          "derived_at": null,
-          "rank": 1,
-          "width": 4,
-          "alpha_default": 0.10000000149011612,
-          "coverage": [
-            2,
-            10
-          ],
-          "alpha": 0.10000000149011612,
-          "stream_convention": "mean",
-          "directions": [
-            {
-              "layer": 2,
-              "direction": 0,
-              "sha256": "9d68c7d321a24e71423e3b93a2fc5ce2ca26018d91954eb4ada6853f9fed5a5d"
-            },
-            {
-              "layer": 10,
-              "direction": 0,
-              "sha256": "8e5ca3ba8ca8bb5b78665d83d22643df2fef1094b997a4b3185f9d3ba0e91a3f"
-            }
-          ]
-        },
+        "deepseek4": null,
         "deepseek41": null
       }
     },
@@ -3550,6 +3424,85 @@
           "unresolved_stream"
         ],
         "policy_sha256": "5d4fbf59fa27880cf6ce48aba3a5cb5ef088c5d4751e60202addc55749267148"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "orientation-margin-outside-coverage",
+      "wire_hex": "4747554603000000010000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000030000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721600000000000000676c702e6f7269656e746174696f6e5f6d617267696e080000000300000000000000333a310b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": false,
+      "expected": {
+        "spec_version": 3,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": null,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [
+          {
+            "layer": 3,
+            "direction": 0,
+            "value": 1.0
+          }
+        ],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "763b47ebb49d6e94a1214752f5bb882fc7551e7b5bd30e4b46f66ae817f2ed23",
+        "provenance": {
+          "glp.spec_version": 3,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.orientation_margin": "3:1"
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "aae67165aeb124e7f7e4a4629a69a05f139fa8a042b639551b1fc96a426ecbdc"
       },
       "native_binding_verdicts": {
         "qwen35": "refused",

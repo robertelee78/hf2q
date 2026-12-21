@@ -34,7 +34,8 @@ pub struct BindingReport {
     pub execution_admitted: bool,
     pub reason: String,
     pub resolved_stream_convention: Option<Stream>,
-    /// Actual native decode, included only after exact semantic/raw equality.
+    /// Static native fields and cross-checked stream policy, included only
+    /// after semantic/raw equality; this is not device execution evidence.
     pub identity: Option<serde_json::Value>,
 }
 
@@ -105,56 +106,115 @@ fn checked_identity(
         GlpMode::Project => Mode::Project,
     };
     ensure!(mode == standard.mode, "operation differs");
-    ensure!(native.hook_point.as_str() == standard.hook.as_str(), "apply hook differs");
-    ensure!(native.derived_at == standard.derived_at, "capture site differs");
-    ensure!(native.rank == standard.rank && native.width == standard.width, "rank/width differs");
-    let alpha = standard.alpha_default.context("glp.alpha_default is not declared; refusing the native reader's invented project dose")?;
-    ensure!(native.alpha_default.to_bits() == alpha.to_bits()
-        && envelope.alpha().to_bits() == alpha.to_bits(), "dose differs");
-    ensure!(envelope.coordinates().is_none(), "standard layer coordinates became native envelope coordinates");
-    ensure!(standard.rank == 1 && standard.clamp == Clamp::None
-        && standard.probes.is_empty() && standard.layer_biases.is_empty()
-        && standard.dir_scales.iter().all(|&scale| scale == 1.0)
-        && standard.layer_scales.values().all(|&scale| scale == 1.0),
-        "native binder does not preserve extended standard policy");
-    // Reader-conformance item 12: a legacy H-wide multi-copy residual
-    // resolves to mean, not per_stream. Writers are dense single streams.
-    ensure!(standard.width == target.hidden as usize,
-        "non-H-wide standard directions require an explicit supported stream convention");
+    ensure!(
+        native.hook_point.as_str() == standard.hook.as_str(),
+        "apply hook differs"
+    );
+    ensure!(
+        native.derived_at == standard.derived_at,
+        "capture site differs"
+    );
+    ensure!(
+        native.rank == standard.rank && native.width == standard.width,
+        "rank/width differs"
+    );
+    let alpha = standard.alpha_default.context(
+        "glp.alpha_default is not declared; refusing the native reader's invented project dose",
+    )?;
+    ensure!(
+        native.alpha_default.to_bits() == alpha.to_bits()
+            && envelope.alpha().to_bits() == alpha.to_bits(),
+        "dose differs"
+    );
+    ensure!(
+        envelope.coordinates().is_none(),
+        "standard layer coordinates became native envelope coordinates"
+    );
+    ensure!(
+        standard.rank == 1
+            && standard.clamp == Clamp::None
+            && standard.probes.is_empty()
+            && standard.layer_biases.is_empty()
+            && standard.dir_scales.iter().all(|&scale| scale == 1.0)
+            && standard.layer_scales.values().all(|&scale| scale == 1.0),
+        "native binder does not preserve extended standard policy"
+    );
+    // Reader-conformance item 12 defaults a legacy H-wide multi-copy
+    // residual to mean. The unchanged native mHC binder implements a
+    // per-stream projection (bind.rs::BoundGlp::preflight); sharing a
+    // direction does not make those interventions equivalent.
+    ensure!(
+        standard.width == target.hidden as usize,
+        "non-H-wide standard directions require an explicit supported stream convention"
+    );
     let streams = if standard.hook == super::Hook::ResidualStreamPostLayer {
         target.residual_streams
     } else {
         1
     };
-    let stream = if streams > 1 { Stream::Mean } else { Stream::Single };
-    ensure!(standard.stream_convention.is_none_or(|declared| declared == stream),
-        "stream convention differs");
-    ensure!(native.layers.len() == standard.directions.len(), "direction inventory differs");
+    let stream = if streams > 1 {
+        Stream::PerStream
+    } else {
+        Stream::Single
+    };
+    let declared_stream = standard.stream_convention.unwrap_or(if streams > 1 {
+        Stream::Mean
+    } else {
+        Stream::Single
+    });
+    ensure!(
+        declared_stream == stream,
+        "standard {declared_stream:?} stream convention differs from native {stream:?}; legacy mean and per_stream projections are different interventions"
+    );
+    ensure!(
+        native.layers.len() == standard.directions.len(),
+        "direction inventory differs"
+    );
     let mut rows = Vec::with_capacity(native.layers.len());
     for ((&layer, values), row) in native.layers.iter().zip(&standard.directions) {
-        ensure!(row.coordinate.layer == layer && row.coordinate.direction == 0,
-            "direction coordinate differs at native layer {layer}");
-        ensure!(values.len() == row.values.len()
-            && values.iter().zip(&row.values).all(|(a, b)| a.to_bits() == b.to_bits()),
-            "raw direction bytes differ at layer {layer}");
+        ensure!(
+            row.coordinate.layer == layer && row.coordinate.direction == 0,
+            "direction coordinate differs at native layer {layer}"
+        );
+        ensure!(
+            values.len() == row.values.len()
+                && values
+                    .iter()
+                    .zip(&row.values)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "raw direction bytes differ at layer {layer}"
+        );
         for index in 0..streams {
-            let resolved = envelope.direction(layer, index).context("bound layer/stream coordinate is missing")?;
-            ensure!(resolved.len() == values.len()
-                && resolved.iter().zip(values).all(|(a, b)| a.to_bits() == b.to_bits()),
-                "bound direction mapping differs at layer {layer}, stream {index}");
+            let resolved = envelope
+                .direction(layer, index)
+                .context("bound layer/stream coordinate is missing")?;
+            ensure!(
+                resolved.len() == values.len()
+                    && resolved
+                        .iter()
+                        .zip(values)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "bound direction mapping differs at layer {layer}, stream {index}"
+            );
         }
         let mut hash = Sha256::new();
         for value in values {
             hash.update(value.to_le_bytes());
         }
         let digest = hex::encode(hash.finalize());
-        ensure!(digest == row.sha256, "raw tensor digest differs at layer {layer}");
+        ensure!(
+            digest == row.sha256,
+            "raw tensor digest differs at layer {layer}"
+        );
         rows.push(serde_json::json!({"layer": layer, "direction": 0, "sha256": digest}));
     }
-    Ok((stream, serde_json::json!({
-        "mode": mode, "hook": native.hook_point.as_str(), "derived_at": native.derived_at,
-        "rank": native.rank, "width": native.width, "alpha_default": native.alpha_default,
-        "alpha": envelope.alpha(), "coverage": native.layers.keys().collect::<Vec<_>>(),
-        "stream_convention": stream, "directions": rows,
-    })))
+    Ok((
+        stream,
+        serde_json::json!({
+            "mode": mode, "hook": native.hook_point.as_str(), "derived_at": native.derived_at,
+            "rank": native.rank, "width": native.width, "alpha_default": native.alpha_default,
+            "alpha": envelope.alpha(), "coverage": native.layers.keys().collect::<Vec<_>>(),
+            "stream_convention": stream, "directions": rows,
+        }),
+    ))
 }

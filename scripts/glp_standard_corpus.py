@@ -192,7 +192,7 @@ def inspect(data):
     layers = sorted({layer for layer, _ in directions})
     require(all((layer, row) in directions for layer in layers for row in range(rank)), 'incomplete rank')
     require(not probes or probes.keys() == directions.keys(), 'probe inventory')
-    require(set(biases) <= set(directions) and set(margins) <= set(directions), 'absent bias/margin coordinate')
+    require(set(biases) <= set(directions), 'absent bias coordinate')
     require(all(all((layer, row) in biases for row in range(rank)) for layer in {key[0] for key in biases}), 'incomplete bias layer')
     width = next(iter(widths))
     require(not (rank > 1 or probes) or len(layers) * rank * rank * width <= 32_000_000, 'basis work budget')
@@ -464,6 +464,7 @@ def corpus():
     add('wrong-coordinate-rank',base(2)+rank2,[('direction.2',e0),('direction.2.2',e1)],error='invalid')
     add('v1-rank2',base()+rank2,rows,error='requires')
     add('v3-orientation-margin',base(3)+[('glp.orientation_margin',8,'2:1')],native=False)
+    add('orientation-margin-outside-coverage',base(3)+[('glp.orientation_margin',8,'3:1')],native=False)
     add('absent-scale-layer',[entry for entry in base() if entry[0] != 'glp.spec_version']+
         [('glp.spec_version',4,2),('glp.layer_scales',8,'3:1')],native=False)
     add('escaped-tensor-coordinate',base(),[('direction.2' + chr(10) + 'INJECTED',e0)],error='canonical')
@@ -514,7 +515,10 @@ def corpus():
                 family: 'supported' if case['name'] in names else 'refused'
                 for family, names in native_supported.items()}
             case['binding_verdicts'] = {
-                family: 'supported' if native == 'supported' and expected['alpha_default'] is not None else 'refused'
+                family: 'supported' if native == 'supported'
+                and expected['alpha_default'] is not None
+                and not (family == 'deepseek4' and expected['hook'] == 'residual_stream_post_layer')
+                else 'refused'
                 for family, native in case['native_binding_verdicts'].items()}
             case['binding_identities'] = {}
             for family, verdict in case['binding_verdicts'].items():
@@ -522,7 +526,7 @@ def corpus():
                 if verdict == 'supported':
                     # Independent coordinates and raw hashes derive directly
                     # from the byte consumer, not the Rust binding report.
-                    stream = 'mean' if family == 'deepseek4' and expected['hook'] == 'residual_stream_post_layer' else 'single'
+                    stream = 'single'
                     identity = {key: expected[key] for key in
                                 ('mode', 'hook', 'derived_at', 'rank', 'width', 'alpha_default', 'coverage')}
                     identity.update(alpha=expected['alpha_default'], stream_convention=stream,

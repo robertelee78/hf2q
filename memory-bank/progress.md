@@ -13,6 +13,8 @@
 
 ## Validated ADR-066 implementation boundaries
 
+- F6 inspection follows the pinned upstream GLP contract, not the unchanged native parser's inferred defaults. Missing project dose stays unknown; a native `per_stream` residual binding cannot be reported as standard `mean` support. Raw tensor identities and exact semantic F32 bits are distinct from diagnostic norms. Reader/CLI conformance is not Flash-1214 runtime or automatic-selection qualification; F7/F8 retain those obligations.
+
 - Flash-1214 [whole-slot verification](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7897134912), M5 Ultra `1b0039ef7f99e62b76865c0f67a3ca380e9cb277` plus private schedule: moving one lane saved a group on 16/107 recorded multi-client widths. Trained 6K anchors, 32/32 eligible pairs faster (median 7.693 ms verification), exact target and draft fingerprints. Concatenating commands without removing work was slower. Not a 1M speed claim.
 
 - Flash-1214 [trained verifier overlap](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7895883768) on M5 Ultra, base `441b259ba48cd103a466a0c59cb9497498267c49` with the isolated variant: three or four groups saved a median 0.913 ms per paired verification (124/154), not a GPU arithmetic gain. Two groups did not transfer. Width replay is not end-to-end 1M evidence.

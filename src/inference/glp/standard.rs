@@ -223,8 +223,12 @@ impl StandardGlp {
             }
         }
         let bits = |value: f32| serde_json::Value::String(format!("{:08x}", value.to_bits()));
-        policy["alpha_default"] = self.alpha_default.map(bits).unwrap_or(serde_json::Value::Null);
-        policy["dir_scales"] = serde_json::Value::Array(self.dir_scales.iter().copied().map(bits).collect());
+        policy["alpha_default"] = self
+            .alpha_default
+            .map(bits)
+            .unwrap_or(serde_json::Value::Null);
+        policy["dir_scales"] =
+            serde_json::Value::Array(self.dir_scales.iter().copied().map(bits).collect());
         for (&layer, &value) in &self.layer_scales {
             policy["layer_scales"][layer.to_string()] = bits(value);
         }
@@ -232,8 +236,11 @@ impl StandardGlp {
             ("layer_biases", &self.layer_biases),
             ("orientation_margins", &self.orientation_margins),
         ] {
-            for (row, &value) in policy[key].as_array_mut().expect("coordinate array")
-                .iter_mut().zip(values.values())
+            for (row, &value) in policy[key]
+                .as_array_mut()
+                .expect("coordinate array")
+                .iter_mut()
+                .zip(values.values())
             {
                 row["value"] = bits(value);
             }

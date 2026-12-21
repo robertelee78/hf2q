@@ -176,8 +176,8 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
     if derived_at.as_deref() == Some("") {
         return fail("glp.derived_at must not be empty");
     }
-    let alpha_default = float(metadata, "glp.alpha_default")?
-        .or_else(|| (mode == Mode::Add).then_some(1.0));
+    let alpha_default =
+        float(metadata, "glp.alpha_default")?.or_else(|| (mode == Mode::Add).then_some(1.0));
     let rank = uint(metadata, "glp.rank")?.unwrap_or(1);
     if rank == 0 || rank > 4096 {
         return fail("glp.rank must be in 1..=4096");
@@ -330,7 +330,7 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
     ] {
         let mut counts = BTreeMap::<u32, usize>::new();
         for coordinate in values.keys() {
-            if !directions.contains_key(coordinate) {
+            if key == "glp.layer_biases" && !directions.contains_key(coordinate) {
                 return fail(format!("{key} names an absent direction"));
             }
             *counts.entry(coordinate.layer).or_default() += 1;

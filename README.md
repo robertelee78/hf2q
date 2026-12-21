@@ -228,11 +228,13 @@ human output); it is not silently replaced by 1.0. Legacy additive multipliers
 still default to 1.0, and an explicit zero remains zero. Static binding reports
 the unchanged `native_verdict` separately from the standard-compatible
 `verdict`: a native success that invents a project dose is refused by inspection.
-A supported binding includes its actual decoded `identity` (operation, hook,
-capture site, dose, coordinates and raw F32 tensor digests), checked against the
-standard decode, and its `resolved_stream_convention`. Legacy H-wide multi-copy
-residual vectors resolve to `mean`; dense writers resolve to `single`. Missing,
-unreadable or invalid `--model` metadata is a command error, not a family refusal.
+A supported static binding includes its cross-checked `identity` (operation,
+hook, capture site, dose, coordinates and raw F32 tensor digests) and its
+`resolved_stream_convention`. Legacy H-wide multi-copy residual vectors require
+`mean`, but the existing native DeepSeek-V4 residual kernel applies a
+`per_stream` projection. Inspection refuses that mismatch without changing
+native runtime admission. Dense writers resolve to `single`. Missing, unreadable
+or invalid `--model` metadata is a command error, not a family refusal.
 
 Inspection follows the pinned specification's Apply parameters and Reader
 conformance items 12–13: orientation margins have no extra version gate, and

@@ -46,8 +46,8 @@ fn binding_for_model(bytes: &[u8], path: &Path, vector: &StandardGlp) -> Result<
             )))
         }
     };
-    let checkpoint = CheckpointIdentity::for_model_path(path, &gguf)
-        .context("target checkpoint identity")?;
+    let checkpoint =
+        CheckpointIdentity::for_model_path(path, &gguf).context("target checkpoint identity")?;
     Ok(BindingReport::evaluate(
         bytes,
         &Target {
@@ -90,8 +90,12 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         println!("Coverage: {}", report["coverage"]);
         println!(
             "Width: {}; rank: {}; alpha: {}",
-            vector.width, vector.rank,
-            vector.alpha_default.map(|alpha| alpha.to_string()).unwrap_or_else(|| "not declared".into())
+            vector.width,
+            vector.rank,
+            vector
+                .alpha_default
+                .map(|alpha| alpha.to_string())
+                .unwrap_or_else(|| "not declared".into())
         );
         println!(
             "Clamp: {}; stream convention: {}",
