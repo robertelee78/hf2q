@@ -166,6 +166,31 @@ agentic outcomes or the remaining F1–F8 and Q5 qualification obligations.
 
 The first full-quality release additionally MUST pass F1–F8's feature-continuity contract. Existing 0731/Qwen/Gemma feature support and controls remain intact. A GLP vector or graft bank changes the target policy intentionally; speculative verification must follow that modified target, not silently bypass the modifier to match an unmodified baseline.
 
+**Owner-approved minimum shipping scope (2026-12-21).** The operator directs:
+"we need to get this milestone landed and release published asap -- we should
+be doing the bare minimum to ensure it actually works, vanilla, and with glp
+-- can skip anything else/punt them to next milestone".
+For v0.1.37 this amendment overrides the earlier first-release qualification
+requirements above and the broader F5/F8/Q3/Q4/Q5 release dependencies below.
+The required boundary is working native Flash-1214 lossless serving, vanilla
+and with the verified checkpoint-bound GLP, at four slots × 1,048,576 context
+tokens per slot. Keep real unary/SSE tool calls, tool-result continuation,
+prefix reuse and isolation smoke proof; shared info/load memory admission;
+ordinary default execution; explicit GLP auto/override/dose/off controls;
+and accurate operating documentation. Preserve the published dependency,
+artifact/source identity, capacity and unsupported-profile guards.
+No silent context reduction or dropped requested GLP is permitted.
+
+Move unfinished F5 combined-modifier qualification, F8 extended external
+GLP qualification and Q4 matched performance work to v0.1.38 (milestone 17).
+Q3p and Q5p retain the extended agentic and release-qualification campaigns.
+Those tasks MUST NOT block v0.1.37 and MUST NOT be described as passed.
+Do not start another benchmark, reference campaign or exhaustive feature
+matrix for this release. The normal CI, source/package integrity, signed and
+notarized artifact checks and publication verification remain unchanged.
+Q3, Q5, E7b and Q6 close only their explicitly reduced v0.1.37 boundaries.
+Unqualified additional artifacts remain experimental.
+
 The program MUST preserve every product boundary in AGENTS.md: Rust-owned conversion, quantization and inference; no Python, peer engine or vendor converter at runtime; hosted GGUF bytes never satisfy `convert`; downloads only through `hf-hub` or operator scripts. Python and peer engines appear only in developer parity harnesses. The program MUST NOT regress DeepSeek-V4-Flash-0731 serving.
 
 Out of scope: UD-IQ1_M and any IQ1 output from `hf2q convert`; ds4's private tensor and row layouts and any ds4-produced V4.1 file (the standard-ggml ds4 DeepSeek-V4-Flash-0731 GGUF, IQ2_XXS/Q2_K/Q8_0/F16, is served under ADR-063 Q4-DS4-RACE using N-IQ2XXS, not by this ADR's V4.1 work); GPU-resident Engram tables; SSD expert streaming for 128 GiB hosts (successor watchlist); tool namespaces; executing a GGUF's embedded Jinja template; a hosted admission contract for `deepseek4` (0731); substituting untrained or cross-family draft weights. Compatible alternative drafters are in scope through D5, not silently treated as DSpark.
@@ -1673,7 +1698,7 @@ Delivery boundary: Merged to main.
 
 Outcome: Qualified V4.1 artifacts serve and convert without the experimental acknowledgement.
 
-Requirement: hf2q MUST lift serving/conversion gates for `deepseek41-mxfp4-lossless` only after Q2a, Q3, Q4 and Q5 qualify it. Additional Unsloth artifacts and reduced profiles are lifted only after their Q2b/Q2c qualification and applicable served gates; they do not block the first profile. Artifacts already lifted by M5 stay lifted.
+Requirement: For the owner-approved minimum v0.1.37 boundary, hf2q MUST lift serving/conversion gates for the qualified `deepseek41-mxfp4-lossless` profile after Q2a, minimum Q3 and minimum Q5 pass. Deferred Q4/F5/F8 campaigns do not block that activation. Additional Unsloth artifacts and reduced profiles are lifted only after their Q2b/Q2c qualification and applicable served gates; they do not block the first profile. Artifacts already lifted by M5 stay lifted.
 
 Acceptance:
 
@@ -1683,7 +1708,7 @@ Repository ownership: hf2q.
 
 Validation: hf2q implementation closure.
 
-Predecessors: E7a, Q2a, Q3, Q4, Q5.
+Predecessors: E7a, Q2a, Q3, Q5.
 
 Priority: High.
 
@@ -2748,30 +2773,54 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
-### Q3. Pass the omp agentic gate on V4.1
+### Q3. Prove minimum vanilla and GLP agentic serving
 
-Outcome: Real multi-turn agent work succeeds on V4.1.
+Outcome: The v0.1.37 lossless profile actually works for agentic clients, vanilla and with GLP.
 
-Requirement: Pass E6 with the primary lossless profile and its owned drafter/projector, with 1 and 4 clients, DSpark on and off, structured output and image turns, plus the F5 GLP/GCD/graft/speculation combinations. Run the same real omp task on the pinned working mlx-serve Lossless configuration as the primary matched reference. A peer lacking a modifier is not a same-policy comparator; use the corresponding hf2q non-speculative modified-target control and report peer coverage honestly. Additional Unsloth/reduced arms qualify separately before their gates are lifted.
+Requirement: Apply the owner-approved minimum shipping scope. Prove ordinary native serving with four slots × 1,048,576 configured context per slot, vanilla and with the verified Flash-1214 GLP. Exercise one and four clients, unary/SSE tools, tool-result continuation, prefix reuse and conversation isolation. Reuse exact source-bound functional observations when their graph, policy and inputs are unchanged. Keep capacity and incompatible-policy refusal proof. Full E6/reference, modifier, image and performance campaigns belong to Q3p/F5/F8/Q4, not this release boundary.
 
 Acceptance:
-
-- All E6 assertions and B6 bounds; cached-token counts, prefill and decode rates, time to first semantic token, exact prompts and settings, and the agent task outcome recorded.
-- Record the reference's actual tools, final code/test outcome, per-turn prefix reuse and semantic TTFT. Preserve successful reference fast paths; protocol adapters must not copy its invalid-effort handling or weaken hf2q's request validation.
+- Actual responses perform the requested tools and correct continuation; unary/SSE framing and completion semantics remain valid.
+- Cached tokens demonstrate prefix reuse; independent conversations and changed GLP policies cannot share incompatible state.
+- Record exact candidate/dependency/model/GLP identities, context, slots, prompts, settings, observed outcomes and remaining limitations. A private calibration does not replace an ordinary production launch.
+- Both vanilla and GLP production launches retain the required four-slot 1M capacity without silently lowering context or bypassing memory checks.
 
 Repository ownership: hf2q.
 
-Validation: Hardware qualification closure.
+Validation: Focused real-model production smoke and retained functional receipts; no new benchmark or matched-reference campaign.
 
-Predecessors: Q2a, E5, E6, E7a, E8, D4, V3, G6, G7, F5, F8.
+Predecessors: Q2a, E5, E6, E7a, E8, D4, V3, G6, G7, F7.
 
 Priority: High.
 
-Delivery boundary: Receipts merged to main.
+Delivery boundary: Minimum smoke receipts merged to main for v0.1.37.
+
+### Q3p. Complete extended Flash-1214 agentic qualification
+
+Outcome: Full real-agent and matched-reference coverage is independently qualified after the minimum release.
+
+Requirement: In v0.1.38, complete E6 with the primary lossless profile and its owned drafter/projector, with 1 and 4 clients, DSpark on and off, structured output and image turns, plus the F5 GLP/GCD/graft/speculation combinations. Run the same real omp task on the pinned working mlx-serve Lossless configuration as the primary matched reference. A peer lacking a modifier is not a same-policy comparator; use the corresponding hf2q non-speculative modified-target control and report peer coverage honestly. Additional Unsloth/reduced arms qualify separately before their gates are lifted.
+
+Acceptance:
+- All E6 assertions and B6 bounds; cached-token counts, prefill and decode rates, time to first semantic token, exact prompts and settings, and the agent task outcome recorded.
+- Record the reference's actual tools, final code/test outcome, per-turn prefix reuse and semantic TTFT. Preserve successful reference fast paths; protocol adapters must not copy its invalid-effort handling or weaken hf2q's request validation.
+- Preserve the v0.1.37 minimum smoke evidence at its original scope; do not turn deferred or failed cases into passes.
+
+Repository ownership: hf2q.
+
+Validation: Full source-bound E6/reference and modifier consumers with independent quality and state-lineage review.
+
+Predecessors: Q3, F5, F8.
+
+Priority: High.
+
+Delivery boundary: Extended qualification receipts merged for v0.1.38; not a v0.1.37 prerequisite.
 
 ### Q4. Measure performance against matched peers
 
-Outcome: Full-quality V4.1 meets the matched mlx-serve performance and quality bar on the same host. For v0.1.37 only, the explicit G6 release exception applies to unfinished G6 performance and measurement cells retained under G6p/G6q. G6r/G6s retain related improvements without an inferred pass; all other Q4 obligations remain unchanged.
+Outcome: Full-quality V4.1 meets the matched mlx-serve performance and quality bar on the same host.
+
+Release scope: The owner-approved minimum shipping amendment moves unfinished Q4 to v0.1.38 (milestone 17). It is not a v0.1.37 prerequisite. Keep actual shortfalls, missing cells and G6p–G6s follow-ups; no deferred measurement becomes a pass or a published performance claim.
 
 Requirement: Compare hf2q's primary lossless profile with mlx-serve on the pinned Lossless pack at 8K, 128K and 1M contexts, cold and cached, with one and four agents. Different containers require independently proven equality of the source weights, not identical file SHA-256s. Match prompts, sampling, context, numerical modes, device clock/thermal conditions and concurrency. Upstream/fork comparisons remain additional-artifact evidence; ds4 on its own file is unmatched context.
 
@@ -2797,15 +2846,17 @@ Priority: High.
 
 Delivery boundary: Receipts merged to main.
 
-### Q5. Add V4.1 to the release gates
+### Q5. Verify the minimum release candidate and publication artifacts
 
-Outcome: Every release is checked against the qualified full-quality V4.1 profile on the reference-capable runner.
+Outcome: The v0.1.37 candidate keeps the normal release trust checks and the minimum Flash-1214 functional proof.
 
-Requirement: The integration owner MUST add the qualified lossless `deepseek41` profile to production/r2c gates on the reference-capable runner, with complete artifact identity in Actions variables and a production-route golden. Additional quants/profiles are added only after their own qualification; this amendment alone does not change the current shipping matrix.
+Requirement: Apply the owner-approved minimum shipping scope. Use the ordinary locked build/package and signed/notarized standalone publication workflow for the exact source, version and published native dependency. Bind the Q3 vanilla/GLP smoke to the candidate. Do not weaken normal CI, dependency provenance, artifact integrity, signing, notarization or publication verification. The extended Flash-1214 hardware campaign below is retained for Q5p, not a new v0.1.37 blocker.
 
 Acceptance:
+- Normal release candidate and publication artifact checks pass for the exact source/version; package and installed binary identities are verified.
+- Minimum Q3 vanilla/GLP smoke passes; unsupported artifacts remain excluded and no extended qualification is claimed.
 
-- A passing release-gate run on the Q1-qualified runner for the exact supported artifacts and numerical modes. F8 evidence is required before final qualification, not to prepare the gate.
+Extended qualification procedure retained for Q5p (v0.1.38):
 
 Dispatch `cache-lifecycle.yml` with `flash1214_only=true` for each signed
 candidate on the Q1 host. This records a separate `flash1214-<commit>`
@@ -2833,19 +2884,39 @@ evidence or add a dependency to the publication workflow.
 
 Repository ownership: hf2q; integration owner.
 
-Validation: Hardware qualification closure.
+Validation: Ordinary locked candidate/package/signing checks plus minimum Q3 production smoke; verify the exact published identities.
 
-Predecessors: Q2a, B4.
+Predecessors: Q2a, B4, Q3, F7.
 
 Priority: High.
 
-Delivery boundary: Merged to main with the gate receipt.
+Delivery boundary: Minimum candidate and artifact receipts retained for v0.1.37 publication.
+
+### Q5p. Complete extended Flash-1214 release qualification
+
+Outcome: The full Flash-1214 hardware release campaign is source-bound and independently accepted.
+
+Requirement: In v0.1.38, complete Q5's retained extended qualification procedure on the Q1 runner, including the exact artifact pins, production golden, independent DSpark/off lifetimes, vision, cache and structured-output checks. Add additional profiles only after their own qualification. This task does not weaken the normal publication workflow or block the owner-approved minimum v0.1.37 release.
+
+Acceptance:
+- A passing signed-candidate Flash-1214 gate on the Q1 runner binds the exact supported artifacts, numerical modes and production golden.
+- F8 and extended Q3p evidence are accepted before claiming this full qualification; retain failures and unsupported cases.
+
+Repository ownership: hf2q.
+
+Validation: Replay the retained Q5 hardware gate and source-bound artifact receipts with independent review.
+
+Predecessors: Q5, Q3p, F8.
+
+Priority: High.
+
+Delivery boundary: Extended release-gate receipts merged for v0.1.38; not a v0.1.37 prerequisite.
 
 ### Q6. Document and release
 
 Outcome: V4.1 support is documented and released.
 
-Requirement: The program MUST update README, `docs/ARCHITECTURE.md`, `docs/arch-onboarding.md`, ADR-017 per-family status, `docs/shipping-contract.md`, ADR-042 (variant relationship), the QE playbook journeys (ADR-061) and the reference lock, and release.
+Requirement: For minimum v0.1.37, document the actual ordinary vanilla/GLP commands, automatic selection and override/dose/off controls, four-slot 1M hardware/capacity boundary, default route/fallback and remaining limitations. Update README and the affected architecture/shipping status without claiming deferred qualification. Publish through the normal GitHub/crates.io/standalone/website workflow and verify the published artifacts. The comprehensive onboarding, QE journey and extended reference/performance documentation follows Q3p/Q4/Q5p/F5/F8 in v0.1.38.
 
 Acceptance:
 
@@ -2855,7 +2926,7 @@ Repository ownership: hf2q.
 
 Validation: Independent review.
 
-Predecessors: Q2a, Q3, Q4, Q5, E7b.
+Predecessors: Q2a, Q3, Q5, E7b, F7.
 
 Priority: High.
 
@@ -3097,6 +3168,8 @@ Delivery boundary: Merged to main with native publication and source-bound consu
 
 ### F5. Qualify speculation, GLP, GCD and grafts together
 
+Release scope: Unfinished combined-modifier qualification moves to v0.1.38 (milestone 17) under the owner-approved minimum shipping amendment. It does not block v0.1.37 vanilla/GLP serving and is not claimed as passed. Keep unsupported combinations explicit; never silently drop requested GLP.
+
 Outcome: Required modifiers remain available and coherent with the fastest qualified V4.1 decoder.
 
 Requirement: The program MUST qualify GLP and grafts separately and together, GCD/structured tools on and off, and native speculation and alternatives D5 has independently verdicted compatible at qualification time versus the corresponding modified-target control, in cold/cached one- and four-agent execution. An unavailable/incompatible external drafter gets an explicit compatibility verdict, not invented weights. A compatible slower route remains selectable but is not made automatic. D5 is not a blanket release prerequisite: a later compatible verdict re-runs affected F5/Q4 cells before admission/default promotion; an unverdicted alternative is not in the qualified set.
@@ -3114,13 +3187,13 @@ Predecessors: F1, F2, F4, E8, D4, V3.
 
 Priority: High.
 
-Delivery boundary: Qualification receipts merged to main before Q3/Q4/E7b/Q6 completion.
+Delivery boundary: Combined-modifier qualification receipts merged for v0.1.38; not a v0.1.37 prerequisite.
 
 ### External GLP compatibility for v0.1.37
 
 F1/F2 qualify the native envelope. Neither those results nor a successful F5 native run proves support for the [upstream GLP contract](https://github.com/msuiche/weightless/blob/b262569eb3b7d6cc89887f5358b3231e894927a2/docs/spec/GLP.md) (2026-12-16). GGUF container version 3 is not GLP spec version 3. The [nominated L40 vector](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40) is catalogued as v3, layers 1–30, `hc_fold_pre_engram`; verify the file, not the suffix. It is not a v4 test. The website renders a moving upstream document; use the pinned revision above for these decisions.
 
-F6–F8 extend ADR-053/054 for this release without changing historical acceptance or automatically enabling new sites on other families. F8 complements F5 and is required before Q3/Q4 sign-off and Q5 release qualification. Existing preparation can proceed. Only rerun cells affected by a change of policy, source or inputs under the applicable evidence rules.
+F6–F8 extend ADR-053/054 without changing historical acceptance or automatically enabling new sites on other families. Under the owner-approved minimum shipping amendment, F6/F7 and minimum Q3 cover v0.1.37 vanilla/GLP functionality; unfinished F5/F8 and extended Q3p/Q4/Q5p move to v0.1.38. Existing evidence remains valid only at its actual scope. Only rerun cells affected by a change of policy, source or inputs under the applicable evidence rules.
 
 ### F6. Read and validate upstream GLP v1–v4 without widening family admission
 
@@ -3167,8 +3240,9 @@ filename or model-name approximation, borrow a 1017 vector, or silently continue
 without the selected policy when required bytes cannot be verified. Preserve
 explicit vector/dose overrides and an off control. Downloading source vector
 bytes is allowed; external conversion or inference is not.
-Automatic selection is not accepted until F7/F8 numerical, state-lineage and
-real agent-session proofs pass; pinning alone is not qualification.
+For minimum v0.1.37, automatic selection requires F7 numerical and
+state-lineage proof plus minimum Q3 real-client smoke; pinning alone is not
+qualification. Extended F8 qualification remains in v0.1.38.
 
 Acceptance:
 - Compare per-layer activations with an independent numerical oracle, including nonidentical copies, layer boundaries, rank/scales, clamp boundaries, asymmetric probes and biases. No FFN-only or independent-slice substitute for the fold.
@@ -3180,6 +3254,52 @@ Repository ownership: hf2q.
 
 Validation: Run small oracle cases and trained Flash-1214 replay including mixed lanes, rejected tails and cache hit/miss controls. Publish and pin any new mlx-native dependency before acceptance.
 
+Implementation evidence (2026-12-21, runtime source
+`446b02eb0f01f6c88ebc06f5e42faef1982ab10a`; not F8 or release qualification):
+
+| Standard version | Operation/site | Stream policy | Execution boundary |
+|---|---|---|---|
+| v3 | `project` / `hc_fold_pre_engram`, including paired attention writer | Arithmetic mean of four H-wide copies; writer uses its own H-wide activation | Exact checkpoint/source binding; raw rank/scales, declared or explicit dose |
+| v4 | Same fold/writer tuple | Same mean; optional asymmetric probes, affine biases and none/ReLU clamp | Other operation/site/stream tuples fail before weight allocation |
+| Native envelope | Existing FFN writer or independent post-layer copies | Existing native semantics | Calibration and native identities unchanged; not converted to standard |
+
+Published `mlx-native 0.29.49`, archive
+`323d1ccac7f789668813941b77cc530f5ebdf2d6aed6fc96247b9d80d17e7ac8`,
+supplies the two-stage raw-bank operation. Its source and extracted archive
+passed the independent scalar oracle in both precompiled/runtime modes.
+Latest `weightle.ss` HEAD `e9f5c759107f12e3091b06a96cf2231116e48e59`
+still nominates the pinned 1214 artifact; canonical GLP at
+`4d3ff2216c83cd5fb1aece33a50ed742fcb1417c` is byte-identical to the
+approved `b262569e` specification.
+
+Five exclusive trained runs passed: plain, actual L40 at doses zero/one,
+and a separate rank-two v4 probe/bias/ReLU fixture at doses zero/one.
+The fixture covers layers 1, 13 and 39, including a zero-scaled layer and
+the last layer. Per-layer scalar-F64 checks cover both writer and fold;
+zero-dose logits match plain exactly. Cold, decode, cooperative/mixed,
+verification and nonzero-offset CED replay agree within each target policy.
+These observations do not establish a behavioral benefit.
+
+Cached-local automatic selection works without network access through info
+and the launcher. Real native serve selected the same policy; one/four
+isolated OMP clients completed 65 streamed responses and 30 actual tool calls,
+with unary replays, structured output, prefix witnesses and cancellation
+recovery at 262,144 configured tokens per slot on the Q1 512 GiB M5 Ultra.
+Binary SHA-256 is `dce1d71b4b01aba4f721cc513c08c3caaefc465a65b696b3bd3598fcf0e564f6`;
+private summary SHA-256 is
+`d21278d10f82435790236c2bb56976605255c454ff59f69c548393601dc1740f`.
+The harness retains its historical `1017` family-argument spelling; the
+observed model, source receipt and all weights are Flash-1214.
+
+Four-slot 1M GLP failed unchanged memory admission (756,000,346,495 required
+physical bytes). The explicit 262K run is not a silent context fallback.
+Default served execution remains active; automatic DSpark reports its
+unqualified-modifier fallback and retains GLP. F5/F8 composition, GLP+DSpark
+default promotion and matched B6 performance remain separate and unpassed;
+the minimum shipping amendment defers those campaigns to v0.1.38. The
+required ordinary four-slot 1M GLP planner correction and production smoke
+are not waived by this historical 262K observation.
+
 Predecessors: F6.
 
 Priority: High.
@@ -3187,6 +3307,8 @@ Priority: High.
 Delivery boundary: Merge to main with reviewed evidence as part of v0.1.37.
 
 ### F8. Qualify external GLP on Flash-1214 in real agent sessions
+
+Release scope: Unfinished extended external-GLP qualification moves to v0.1.38 (milestone 17) under the owner-approved minimum shipping amendment. F7 and minimum Q3 still prove actual v0.1.37 GLP interoperability; this deferred matrix is not claimed as passed and does not block that release.
 
 Outcome: Release evidence distinguishes genuine external interoperability from native calibration, synthetic vectors and model-quality claims.
 
@@ -3205,7 +3327,7 @@ Predecessors: F5, F7.
 
 Priority: High.
 
-Delivery boundary: Merge to main with reviewed evidence as part of v0.1.37.
+Delivery boundary: Extended external-GLP qualification receipts merged for v0.1.38; not a v0.1.37 prerequisite.
 
 ## Coverage and sequencing
 
