@@ -856,6 +856,11 @@ pub struct GlpInspectArgs {
     /// Emit the complete format report as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Evaluate the unchanged shipped GLP binding rules against this local
+    /// model's metadata. Does not load weights, initialize Metal or serve.
+    #[arg(long, value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
+    pub model: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]

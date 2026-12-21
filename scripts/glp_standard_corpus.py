@@ -103,9 +103,17 @@ def inspect(data):
         require(math.isfinite(value), 'nonfinite parameter')
         return value
 
+    def parameter_float(text):
+        require(re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?',
+                             text.strip()) is not None, 'invalid float32')
+        try:
+            return finite(struct.unpack('<f', struct.pack('<f', float(text)))[0])
+        except OverflowError as error:
+            raise ValueError('float32 overflow') from error
+
     def csv_floats(key):
         value = get(key, 8)
-        return None if value is None else [finite(float(item.strip())) for item in value.split(',')]
+        return None if value is None else [parameter_float(item) for item in value.split(',')]
 
     def coordinates(value, rank, tensor=False):
         pattern = r'(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?'
@@ -129,7 +137,7 @@ def inspect(data):
                 else:
                     coord = coordinates(keytext.strip(), rank)
                 require(coord not in result, 'duplicate scale/bias/margin')
-                result[coord] = finite(float(number))
+                result[coord] = parameter_float(number)
         return result
 
     legacy = not any(key.startswith('glp.') for key in metadata)
@@ -204,12 +212,46 @@ def inspect(data):
     for key, actual in [('glp.content_sha256', content), ('glp.probe_sha256', probe_hash)]:
         declared = get(key, 8)
         require(declared is None or re.fullmatch('[0-9a-fA-F]{64}', declared) and declared.lower() == actual, 'digest mismatch/orphan')
-    return {'spec_version': version, 'legacy': legacy, 'mode': mode, 'hook': hook, 'rank': rank, 'width': width,
-            'coverage': layers, 'content_sha256': content, 'probe_sha256': probe_hash,
-            'file_sha256': hashlib.sha256(data).hexdigest()}
+    def row_reports(rows):
+        return [{'layer': layer, 'direction': direction,
+                 'sha256': hashlib.sha256(rows[layer, direction][0]).hexdigest(),
+                 'norm': math.sqrt(sum(value * value for value in rows[layer, direction][1]))}
+                for layer, direction in sorted(rows)]
+
+    def coordinate_reports(values):
+        return [{'layer': layer, 'direction': direction, 'value': values[layer, direction]}
+                for layer, direction in sorted(values)]
+
+    warnings = []
+    if derived is not None and derived != hook:
+        warnings.append('site_transfer')
+    if clamp == 'relu' and 'glp.orientation_margin' not in metadata:
+        warnings.append('orientation_unattested')
+    if any(sum(value * value for value in row[1]) > 16 for row in probes.values()):
+        warnings.append('high_probe_gain')
+    if hook == 'hc_fold_pre_engram':
+        warnings.append('paired_fold_writer')
+    if stream is None:
+        warnings.append('unresolved_stream')
+    provenance = {key: bool(value) if kind == 7 else value
+                  for key, (kind, value) in metadata.items()
+                  if kind in (4, 6, 7, 8) and (kind != 6 or math.isfinite(value))}
+    declared_content = get('glp.content_sha256', 8)
+    return {'spec_version': version, 'legacy': legacy, 'mode': mode, 'hook': hook,
+            'rank': rank, 'width': width, 'coverage': layers, 'derived_at': derived,
+            'alpha_default': alpha, 'orthonormal': None if orthonormal is None else bool(orthonormal),
+            'dir_scales': scales, 'layer_scales': {str(key): value for key, value in layer_scales.items()},
+            'clamp': clamp, 'stream_convention': stream,
+            'layer_biases': coordinate_reports(biases), 'orientation_margins': coordinate_reports(margins),
+            'directions': row_reports(directions), 'probes': row_reports(probes),
+            'content_sha256': content, 'declared_content_sha256': declared_content.lower() if declared_content else None,
+            'content_digest_verified': declared_content is not None, 'probe_sha256': probe_hash,
+            'file_sha256': hashlib.sha256(data).hexdigest(), 'provenance': provenance,
+            'warning_codes': warnings}
 
 
-def gguf(metadata, tensors, *, gguf_version=3, offsets=None, dimensions=1, dtype=0, array_type=4):
+def gguf(metadata, tensors, *, gguf_version=3, offsets=None, dimensions=1, dtype=0,
+         array_type=4, tensor_shapes=None):
     def string(value):
         raw = value.encode()
         return struct.pack('<Q', len(raw)) + raw
@@ -219,7 +261,11 @@ def gguf(metadata, tensors, *, gguf_version=3, offsets=None, dimensions=1, dtype
         if kind == 8:
             out += string(value)
         elif kind == 9:
-            out += struct.pack('<IQ', array_type, len(value)) + b''.join(struct.pack('<I', item) for item in value)
+            element = value['element_type'] if isinstance(value, dict) else array_type
+            items = value['items'] if isinstance(value, dict) else value
+            fmt = {4: 'I', 5: 'i', 6: 'f', 10: 'Q'}[element] if items else 'I'
+            out += struct.pack('<IQ', element, len(items))
+            out += b''.join(struct.pack('<' + fmt, item) for item in items)
         else:
             out += struct.pack('<' + {0:'B',1:'b',2:'H',3:'h',4:'I',5:'i',6:'f',7:'B',10:'Q',11:'q',12:'d'}[kind], value)
     payload = bytearray()
@@ -227,8 +273,9 @@ def gguf(metadata, tensors, *, gguf_version=3, offsets=None, dimensions=1, dtype
         offset = (len(payload) + 31) // 32 * 32
         payload += bytes(offset - len(payload))
         payload += struct.pack('<' + 'f' * len(values), *values)
-        out += string(name) + struct.pack('<I', dimensions)
-        out += struct.pack('<Q', len(values)) * dimensions
+        shape = tensor_shapes[name] if tensor_shapes is not None else [len(values)] * dimensions
+        out += string(name) + struct.pack('<I', len(shape))
+        out += struct.pack('<' + 'Q' * len(shape), *shape)
         out += struct.pack('<IQ', dtype, offsets[n] if offsets is not None else offset)
     out += bytes((-len(out)) % 32)
     return bytes(out + payload)
@@ -236,6 +283,8 @@ def gguf(metadata, tensors, *, gguf_version=3, offsets=None, dimensions=1, dtype
 
 def corpus():
     cases = []
+    from glp_standard_models import binding_targets
+    targets = binding_targets(gguf)
     e0, e1 = [1.,0.,0.,0.], [0.,1.,0.,0.]
     def base(version=1, hook='residual_stream_post_layer', mode='project'):
         return [('glp.spec_version',4,version),('glp.mode',8,mode),('glp.hook_point',8,hook)]
@@ -263,21 +312,37 @@ def corpus():
     add('v1-transfer-provenance', base()+[('glp.derived_at',8,'ffn_out_pre_residual'),('general.license',8,'apache-2.0')], native=True)
     add('v1-ignorable-metadata', base()+[('glp.dose_cos',8,'2:0.2'),('producer.array',9,[1,2]),('producer.u64',10,2**40),('producer.f64',12,0.25)], native=False)
     rank2 = [('glp.rank',4,2),('glp.orthonormal',7,1)]
-    rows = [('direction.10.1',e1),('direction.2',e0),('direction.10',e0),('direction.2.1',e1)]
+    e2, negative_e3 = [0.,0.,1.,0.], [0.,0.,0.,-1.]
+    rows = [('direction.10.1',negative_e3),('direction.2',e0),
+            ('direction.10',e2),('direction.2.1',e1)]
     add('v2-rank-strengths', base(2)+rank2+[('glp.dir_scales',8,'1,0.5'),('glp.layer_scales',8,'10:2,2:-1')], rows, native=False)
     add('v3-fold', base(3,'hc_fold_pre_engram')+[('glp.derived_at',8,'hc_fold_pre_engram')], native=False)
     add('v3-fold-rank-strengths', base(3,'hc_fold_pre_engram')+rank2+[('glp.dir_scales',8,'1,2')], rows, native=False)
+    packed = lambda values: struct.pack('<' + 'f' * len(values), *values)
+    v1_digest = hashlib.sha256(packed(e0 + e2)).hexdigest()
+    v2_digest = hashlib.sha256(packed(e0 + e1 + e2 + negative_e3)).hexdigest()
+    add('v1-declared-digest',base()+[('glp.content_sha256',8,v1_digest)],
+        [('direction.10',e2),('direction.2',e0)],native=True)
+    add('v2-declared-digest',base(2)+rank2+[('glp.content_sha256',8,v2_digest)],rows,native=False)
+    add('v3-declared-digest',base(3,'hc_fold_pre_engram')+rank2+
+        [('glp.content_sha256',8,v2_digest)],rows,native=False)
+    add('v2-nondefault-alpha',base(2)+rank2+[('glp.alpha_default',6,0.75),
+        ('glp.dir_scales',8,'2,0.5'),('glp.layer_scales',8,'10:2,2:-1')],rows,native=False)
     for stream in ('single','mean','per_stream','concat'):
         add('v4-stream-'+stream, base(4)+[('glp.stream_convention',8,stream)], native=False)
     add('v4-clamp-unattested',base(4)+[('glp.clamp',8,'relu')],native=False)
     add('v4-affine-without-probes',base(4)+[('glp.layer_biases',8,'2:-0.5')],native=False)
-    oblique = [('probe.10.1',[0.,1.,0.,-3.]),('direction.10.1',e1),('probe.2',[1.,0.,2.,0.]),
-               ('direction.2',e0),('direction.10',e0),('probe.2.1',[0.,1.,0.,-3.]),
-               ('probe.10',[1.,0.,2.,0.]),('direction.2.1',e1)]
+    p20, p21 = [1.,0.,2.,0.], [0.,1.,0.,-3.]
+    p100, p101 = [2.,0.,1.,0.], [0.,-3.,0.,-1.]
+    oblique = [('probe.10.1',p101),('direction.10.1',negative_e3),('probe.2',p20),
+               ('direction.2',e0),('direction.10',e2),('probe.2.1',p21),
+               ('probe.10',p100),('direction.2.1',e1)]
     v4 = base(4)+rank2+[('glp.clamp',8,'relu'),('glp.stream_convention',8,'concat'),
           ('glp.layer_biases',8,'2.0:0.25,2.1:-0.5'),('glp.orientation_margin',8,'2.0:0.5,2.1:1,10.0:1,10.1:1')]
-    info = inspect(gguf(v4,oblique))
-    add('v4-oblique-grouped-digest',v4+[('glp.content_sha256',8,info['content_sha256']),('glp.probe_sha256',8,info['probe_sha256'])],oblique,native=False)
+    probe_digest = hashlib.sha256(packed(p20 + p21 + p100 + p101)).hexdigest()
+    full_digest = hashlib.sha256(packed(e0 + e1 + e2 + negative_e3 + p20 + p21 + p100 + p101)).hexdigest()
+    add('v4-oblique-grouped-digest',v4+[('glp.content_sha256',8,full_digest),
+        ('glp.probe_sha256',8,probe_digest)],oblique,native=False)
     add('v4-probe-high-gain',base(4),[('direction.2',e0),('probe.2',[1.,0.,5.,0.])],native=False)
     negatives = [
         ('unknown-mode', [('glp.mode',8,'erase')], 'glp.mode'),
@@ -353,6 +418,20 @@ def corpus():
     add('nonfinite-probe',base(4),[('direction.2',e0),('probe.2',[1.,0.,float('nan'),0.])],error='nonfinite')
     add('wrong-probe-digest',base(4)+[('glp.probe_sha256',8,'0'*64)],[('direction.2',e0),('probe.2',e0)],error='probe_sha256 mismatch')
     add('wrong-coordinate-rank',base(2)+rank2,[('direction.2',e0),('direction.2.2',e1)],error='invalid')
+    add('v1-rank2',base()+rank2,rows,error='requires')
+    add('v3-orientation-margin',base(3)+[('glp.orientation_margin',8,'2:1')],error='requires')
+    add('v3-probe-digest-with-probes',base(3)+[('glp.probe_sha256',8,
+        hashlib.sha256(packed(e0)).hexdigest())],[('direction.2',e0),('probe.2',e0)],error='requires')
+    add('off-diagonal-orthonormality',base(2)+rank2,
+        [('direction.2',e0),('direction.2.1',[0.6,0.8,0.,0.])],error='orthonormal')
+    add('off-diagonal-biorthogonality',base(4)+rank2,
+        [('direction.2',e0),('direction.2.1',e1),
+         ('probe.2',[1.,0.01,2.,0.]),('probe.2.1',p21)],error='biorthogonality')
+    add('swapped-layer-content-digest',base(2)+rank2+[('glp.content_sha256',8,v2_digest)],
+        [('direction.10.1',e1),('direction.2',e2),
+         ('direction.10',e0),('direction.2.1',negative_e3)],error='does not match')
+    add('underscore-scale-float',base(2)+[('glp.dir_scales',8,'1_0')],error='invalid float32')
+    add('out-of-float32-scale',base(2)+[('glp.dir_scales',8,'1e39')],error='nonfinite')
     add('wrong-alignment-type',base()+[('general.alignment',10,32)],error='general.alignment')
     add('zero-alignment',base()+[('general.alignment',4,0)],error='general.alignment')
     add('ignorable-empty-array',base()+[('producer.array',9,[])])
@@ -368,7 +447,20 @@ def corpus():
     cases.append({'name':'truncated-payload','wire_hex':truncated.hex(),'error':'payload exceeds'})
     excessive = b'GGUF' + struct.pack('<IQQ',3,4097,0)
     cases.append({'name':'excessive-count','wire_hex':excessive.hex(),'error':'count'})
-    return {'schema':'hf2q.glp.independent-corpus.v1','specification_revision':SPEC,'cases':cases}
+    # These are independent, named expectations from the unchanged family
+    # contracts, never inferred from the parser object being checked.
+    qwen_supported = {'v1-project', 'v1-absent-mode-additive', 'v1-writer',
+                      'v1-transfer-provenance', 'ignorable-empty-array', 'v1-declared-digest'}
+    supported = {'qwen35': qwen_supported, 'qwen35moe': qwen_supported,
+                 'gemma4': qwen_supported - {'v1-writer'},
+                 'deepseek4': qwen_supported - {'v1-absent-mode-additive'},
+                 'deepseek41': set()}
+    for case in cases:
+        if case['error'] is None:
+            case['binding_verdicts'] = {family: 'supported' if case['name'] in names else 'refused'
+                                        for family, names in supported.items()}
+    return {'schema':'hf2q.glp.independent-corpus.v1', 'specification_revision':SPEC,
+            'binding_targets':targets, 'cases':cases}
 
 
 def main():

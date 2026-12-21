@@ -1,5 +1,5 @@
 use super::*;
-use crate::inference::glp::{BoundGlp, GlpHookPoint, GlpMode, GlpResidualSite, GlpVector};
+use crate::inference::glp::{envelope::Target, CheckpointIdentity, GlpVector};
 
 fn corpus() -> serde_json::Value {
     serde_json::from_str(include_str!(
@@ -36,50 +36,50 @@ fn independent_standard_corpus_decodes_metadata_payload_identities_and_refusals(
 #[test]
 fn recognized_standard_formats_do_not_widen_existing_runtime_or_family_admission() {
     let corpus = corpus();
-    for case in corpus["cases"].as_array().unwrap() {
-        let Some(expected) = case["native_load"].as_bool() else {
-            continue;
-        };
+    let targets = corpus["binding_targets"]
+        .as_object()
+        .expect("independently pinned binding targets");
+    for case in corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["error"].is_null())
+    {
         let name = case["name"].as_str().unwrap();
         let bytes = hex::decode(case["wire_hex"].as_str().unwrap()).unwrap();
-        let native = GlpVector::from_bytes(&bytes);
-        assert_eq!(
-            native.is_ok(),
-            expected,
-            "{name}: legacy runtime reader verdict changed"
-        );
-        if let Ok(vector) = native {
-            let qwen = BoundGlp::preflight(
-                &vector,
-                None,
-                &[GlpHookPoint::ResidualStreamPostLayer],
-                16,
-                4,
-                GlpResidualSite::Dense,
-            );
-            let deepseek = BoundGlp::preflight(
-                &vector,
-                None,
-                &[
-                    GlpHookPoint::FfnOutPreResidual,
-                    GlpHookPoint::ResidualStreamPostLayer,
-                ],
-                16,
-                4,
-                GlpResidualSite::MhcStreams { hc: 4 },
-            );
+        if let Some(expected) = case["native_load"].as_bool() {
             assert_eq!(
-                qwen.is_ok(),
-                vector.hook_point == GlpHookPoint::ResidualStreamPostLayer,
-                "{name}: dense family"
+                GlpVector::from_bytes(&bytes).is_ok(),
+                expected,
+                "{name}: legacy runtime reader verdict changed"
             );
+        }
+        let bindings = case["binding_verdicts"]
+            .as_object()
+            .expect("every positive has pinned family verdicts");
+        for (architecture, target) in targets {
+            let checkpoint = CheckpointIdentity::default();
+            let report = BindingReport::evaluate(
+                &bytes,
+                &Target {
+                    architecture,
+                    checkpoint: &checkpoint,
+                    layers: u32::try_from(target["layers"].as_u64().unwrap()).unwrap(),
+                    hidden: u32::try_from(target["hidden"].as_u64().unwrap()).unwrap(),
+                    residual_streams: u32::try_from(target["residual_streams"].as_u64().unwrap())
+                        .unwrap(),
+                },
+            );
+            let expected = bindings
+                .get(architecture)
+                .expect("pinned verdict for every target");
             assert_eq!(
-                deepseek.is_ok(),
-                vector.hook_point == GlpHookPoint::FfnOutPreResidual
-                    || vector.hook_point == GlpHookPoint::ResidualStreamPostLayer
-                        && vector.mode == GlpMode::Project,
-                "{name}: DeepSeek family"
+                report.verdict.as_str(),
+                expected.as_str().unwrap(),
+                "{name}: {architecture} binding: {}",
+                report.reason
             );
+            assert!(!report.execution_admitted, "{name}: {architecture}");
         }
     }
 }

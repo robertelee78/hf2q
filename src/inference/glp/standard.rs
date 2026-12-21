@@ -11,8 +11,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub use super::reader::GlpError as Error;
+mod binding;
 mod semantics;
 mod wire;
+pub use binding::{BindingReport, BindingVerdict};
 
 pub const MAX_FILE_BYTES: usize = 72 * 1024 * 1024;
 pub const SPECIFICATION: &str = "https://github.com/msuiche/weightless/blob/b262569eb3b7d6cc89887f5358b3231e894927a2/docs/spec/GLP.md";
@@ -79,6 +81,34 @@ pub struct Row {
     pub norm: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningCode {
+    SiteTransfer,
+    OrientationUnattested,
+    HighProbeGain,
+    PairedFoldWriter,
+    UnresolvedStream,
+}
+
+/// Read one bounded local file through a single descriptor. This is also the
+/// byte authority for optional static binding; callers never reopen the vector
+/// or reconstruct its policy in another container.
+pub fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    if length > MAX_FILE_BYTES as u64 {
+        return fail("standard GLP file exceeds 72 MiB");
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return fail("standard GLP file exceeds 72 MiB");
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug)]
 pub struct StandardGlp {
     pub spec_version: u32,
@@ -112,21 +142,14 @@ pub struct StandardGlp {
     pub policy_sha256: String,
     pub provenance: BTreeMap<String, serde_json::Value>,
     pub warnings: Vec<String>,
+    pub warning_codes: Vec<WarningCode>,
 }
 
 impl StandardGlp {
     /// Read one bounded local file. The same descriptor owns size checking and
     /// bytes; growth beyond the cap is rejected before semantic decoding.
     pub fn inspect(path: &Path) -> Result<Self, Error> {
-        let file = File::open(path)?;
-        let length = file.metadata()?.len();
-        if length > MAX_FILE_BYTES as u64 {
-            return fail("standard GLP file exceeds 72 MiB");
-        }
-        let mut bytes = Vec::with_capacity(length as usize);
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes(&read_bytes(path)?)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
@@ -166,9 +189,8 @@ impl StandardGlp {
             "content_sha256": self.content_sha256, "declared_content_sha256": self.declared_content_sha256,
             "content_digest_verified": self.declared_content_sha256.is_some(), "probe_sha256": self.probe_sha256,
             "file_sha256": self.file_sha256, "policy_sha256": self.policy_sha256,
-            "binding": {"verdict": "not_evaluated", "execution_admitted": false,
-                "reason": "format inspection does not bind a model or enable a runtime"},
-            "provenance": self.provenance, "warnings": self.warnings,
+            "binding": BindingReport::not_evaluated(),
+            "provenance": self.provenance, "warnings": self.warnings, "warning_codes": self.warning_codes,
         })
     }
 
@@ -183,6 +205,7 @@ impl StandardGlp {
             "policy_sha256",
             "provenance",
             "warnings",
+            "warning_codes",
             "binding",
             "declared_content_sha256",
             "content_digest_verified",
