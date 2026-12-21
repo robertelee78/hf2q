@@ -341,6 +341,7 @@ mod tests {
             "chat_parent_lifeline_fd",
             "no_clobber",
             "experimental_qwen4_ple",
+            "experimental_qwen4_images",
         ] {
             assert!(
                 !rendered.contains(hidden),

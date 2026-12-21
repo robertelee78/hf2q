@@ -150,8 +150,14 @@ impl<T: AsRef<[u8]>> ImagePlan<T> {
 
     pub(crate) fn prepare(self, check: impl Fn() -> Result<()>) -> Result<Prepared> {
         check()?;
-        let rgb =
-            image::load_from_memory_with_format(self.encoded.as_ref(), self.format)?.into_rgb8();
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(self.encoded.as_ref()),
+            self.format,
+        );
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(256 << 20);
+        reader.limits(limits);
+        let rgb = reader.decode()?.into_rgb8();
         prepare(
             self.size,
             self.grid,

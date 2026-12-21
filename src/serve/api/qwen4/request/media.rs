@@ -25,6 +25,8 @@ pub(crate) struct Source {
 pub(crate) struct Media {
     pub sources: Vec<Source>,
     pub spans: Vec<Span>,
+    // Drop pixels before releasing their slot and ledger pin.
+    _lease: Option<super::super::worker::Lease>,
 }
 
 impl Media {
@@ -89,9 +91,10 @@ impl Media {
     }
 }
 
-pub(super) struct Admission<'a> {
+pub(in crate::serve::api::qwen4) struct Admission<'a> {
     pub staging_bytes: usize,
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
+    pub video: bool,
 }
 
 enum Input {
@@ -142,22 +145,18 @@ fn image(part: &Part<'_>) -> Result<Input, ApiError> {
     Ok(Input::Image(plan, digest))
 }
 
-pub(super) struct Plans<'a> {
-    inputs: Vec<Option<(&'a str, Input)>>,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
+pub(super) struct Plans {
+    inputs: Vec<Option<(String, Input)>>,
 }
 
-impl<'a> Plans<'a> {
+impl Plans {
     pub fn inspect(
         body: usize,
-        parts: &'a [Part<'_>],
-        admission: Option<&Admission<'a>>,
+        parts: Vec<Part<'_>>,
+        admission: Option<&Admission<'_>>,
     ) -> Result<Self, ApiError> {
         if parts.is_empty() {
-            return Ok(Self {
-                inputs: Vec::new(),
-                cancelled: &|| false,
-            });
+            return Ok(Self { inputs: Vec::new() });
         }
         let videos: Vec<_> = parts.iter().filter(|p| p.video).collect();
         let mut data = video::Inputs::default();
@@ -167,6 +166,7 @@ impl<'a> Plans<'a> {
         let Some(Admission {
             staging_bytes,
             cancelled,
+            video,
         }) = admission
         else {
             return Err(if let Some(v) = videos.first() {
@@ -176,6 +176,11 @@ impl<'a> Plans<'a> {
             });
         };
 
+        if !*video {
+            if let Some(v) = videos.first() {
+                return Err(refused(&v.param, Refusal::Unsupported));
+            }
+        }
         let batch = video::inspect(body, data, *cancelled)
             .map_err(|(i, e)| refused(&videos[i].param, e))?;
         if batch.bytes > *staging_bytes {
@@ -191,7 +196,7 @@ impl<'a> Plans<'a> {
             let input = if part.video {
                 Input::Video(clips.next().expect("one plan per accepted clip"))
             } else {
-                let input = image(part)?;
+                let input = image(&part)?;
                 let g = input.grid();
                 // Two temporal F32 stem slices, one resized RGB copy and F32 projections.
                 // Source decoding and resize scratch are separate L2 reservations.
@@ -201,12 +206,9 @@ impl<'a> Plans<'a> {
                     .ok_or_else(ApiError::queue_full)?;
                 input
             };
-            inputs.push(Some((part.param.as_str(), input)));
+            inputs.push(Some((part.param, input)));
         }
-        Ok(Self {
-            inputs,
-            cancelled: *cancelled,
-        })
+        Ok(Self { inputs })
     }
     pub fn layouts(&self) -> Vec<Layout<'_>> {
         self.inputs
@@ -215,7 +217,12 @@ impl<'a> Plans<'a> {
             .map(|(_, p)| p.layout())
             .collect()
     }
-    pub fn decode(mut self, mut spans: Vec<Span>) -> Result<Media, ApiError> {
+    pub fn decode(
+        mut self,
+        mut spans: Vec<Span>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        lease: Option<super::super::worker::Lease>,
+    ) -> Result<Media, ApiError> {
         let mut sources = Vec::with_capacity(self.inputs.len());
         for span in &mut spans {
             if span.rows.start == 0 {
@@ -226,10 +233,10 @@ impl<'a> Plans<'a> {
                     Input::Image(plan, digest) => {
                         let pixels = plan
                             .prepare(|| {
-                                anyhow::ensure!(!(self.cancelled)(), "cancelled");
+                                anyhow::ensure!(!cancelled(), "cancelled");
                                 Ok(())
                             })
-                            .map_err(|_| invalid(param, "invalid Qwen4 image"))?;
+                            .map_err(|_| invalid(&param, "invalid Qwen4 image"))?;
                         Source {
                             digest,
                             clock: None,
@@ -239,7 +246,7 @@ impl<'a> Plans<'a> {
                     Input::Video(clip) => Source {
                         digest: clip.digest,
                         clock: Some(clip.clock()),
-                        pixels: clip.decode(self.cancelled).map_err(|e| refused(param, e))?,
+                        pixels: clip.decode(cancelled).map_err(|e| refused(&param, e))?,
                     },
                 };
                 sources.push(source);
@@ -249,6 +256,10 @@ impl<'a> Plans<'a> {
         if sources.len() != self.inputs.len() {
             return Err(ApiError::internal_error());
         }
-        Ok(Media { sources, spans })
+        Ok(Media {
+            sources,
+            spans,
+            _lease: lease,
+        })
     }
 }

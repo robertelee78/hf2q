@@ -60,7 +60,9 @@ impl Compute {
         right_t: &MlxBuffer,
         [batches, m, n, k]: [usize; 4],
         reduction: Reduction,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<MlxBuffer> {
+        ensure!(!cancelled(), super::Cancelled);
         let out = self.alloc(batches * m, n)?;
         let mut session = self.executor.begin()?;
         match self.mode {
@@ -123,7 +125,12 @@ impl PatchEmbed {
         })
     }
 
-    pub fn apply(&self, ctx: &mut Compute, patches: &[f32]) -> Result<MlxBuffer> {
+    pub fn apply(
+        &self,
+        ctx: &mut Compute,
+        patches: &[f32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MlxBuffer> {
         let hidden = self.bias.len();
         let rows = patches.len() / PATCH_WIDTH;
         let mut packed = ctx.alloc(rows, PATCH_WIDTH)?;
@@ -135,6 +142,7 @@ impl PatchEmbed {
             &self.weights,
             [1, rows, hidden, PATCH_WIDTH],
             Reduction::Four,
+            cancelled,
         )?;
         for row in out.as_mut_slice::<f32>()?.chunks_exact_mut(hidden) {
             for (value, bias) in row.iter_mut().zip(&self.bias) {
@@ -186,7 +194,12 @@ impl Linear {
         })
     }
 
-    pub fn apply(&self, ctx: &mut Compute, x: &MlxBuffer) -> Result<MlxBuffer> {
+    pub fn apply(
+        &self,
+        ctx: &mut Compute,
+        x: &MlxBuffer,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MlxBuffer> {
         let n = self.bias.len();
         let rows = x.as_slice::<f32>()?.len() / self.input;
         let padded;
@@ -212,6 +225,7 @@ impl Linear {
             &self.weights,
             [1, rows, n, self.input.max(32)],
             Reduction::ThirtyTwo,
+            cancelled,
         )?;
         for row in out.as_mut_slice::<f32>()?.chunks_exact_mut(n) {
             for (v, bias) in row.iter_mut().zip(&self.bias) {

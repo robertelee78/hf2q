@@ -1,7 +1,7 @@
 //! ADR-069 V1. Only the verified C1/C2 pair can enter the visual graph.
 //! The CLIP merger wire name alone does not identify the family or processor.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{bail, ensure, Context, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue as V};
@@ -66,7 +66,7 @@ fn string<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str> {
 /// catalog, shape and extent checks. Keep its open descriptors, never reopen
 /// the projector by name after checking a different file.
 pub struct Pair {
-    set: VerifiedSet,
+    set: Arc<VerifiedSet>,
     pub(crate) profile: Profile,
 }
 
@@ -76,7 +76,10 @@ impl Pair {
     }
 
     pub fn open(manifest: &Path, expected: Profile) -> Result<Self> {
-        let set = VerifiedSet::open(manifest)?;
+        Self::from_verified(Arc::new(VerifiedSet::open(manifest)?), expected)
+    }
+
+    pub(crate) fn from_verified(set: Arc<VerifiedSet>, expected: Profile) -> Result<Self> {
         let text = set.text();
         let projector = set.projector().context("missing Qwen4 paired projector")?;
         let dims = expected.dimensions();

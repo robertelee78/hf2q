@@ -27,6 +27,7 @@ pub(in crate::serve) struct Model {
     pub context: usize,
     pub peak: u64,
     pub projector: String,
+    pub images: bool,
 }
 
 impl Model {
@@ -49,6 +50,7 @@ impl Model {
             "architecture":ENTRY.arch, "profile":"qwen4exp-bf16", "loaded":loaded,
             "context_length":self.context, "peak_bytes":self.peak,
             "candidate_id":self.candidate(), "projector_sha256":self.projector,
+            "inline_images": self.images,
             "request_model":self.id, "selectable":true, "qualified":false,
             "repository":crate::input::hf_download::qwen4::REPOSITORY,
             "revision":crate::input::hf_download::qwen4::REVISION,
@@ -61,7 +63,7 @@ struct Service {
     catalog: Vec<Model>,
     vocab: Arc<Vocabulary>,
     pool: Arc<Mutex<Pool>>,
-    pending: Semaphore,
+    pending: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -200,34 +202,85 @@ async fn deferred(
         metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
         ApiError::queue_full()
     };
-    let _permit = service.pending.try_acquire().map_err(|_| queue_full())?;
+    let pending = service
+        .pending
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| queue_full())?;
     let source = service.clone();
-    let (index, namespace, req) = tokio::task::spawn_blocking(move || {
+    // Dropping the HTTP future closes the receiver even if a blocking task
+    // is still running. Keep its permit with the task until it actually exits.
+    let (client, _connected) = tokio::sync::oneshot::channel::<()>();
+    let timeout = state.config.request_timeout_seconds;
+    let shutdown = service.shutdown.clone();
+    let cancelled = move || {
+        client.is_closed()
+            || shutdown.load(std::sync::atomic::Ordering::Acquire)
+            || timeout != 0 && start.elapsed().as_secs() >= timeout
+    };
+    let (index, namespace, plan, pending, cancelled) = tokio::task::spawn_blocking(move || {
         let choice: Selection = serde_json::from_slice(&body)
             .map_err(|e| ApiError::invalid_request(e.to_string(), Some("body".into())))?;
         let index = source.index(&choice.model)?;
-        let req = request::prepare(
+        let model = &source.catalog[index];
+        let admission = model.images.then_some(request::Admission {
+            staging_bytes: crate::serve::qwen4_admission::image_staging(model.context),
+            cancelled: &cancelled,
+            video: false,
+        });
+        let plan = request::inspect(
             &body,
             &choice.model,
-            source.catalog[index].context,
+            model.context,
             &source.state.config,
             &source.vocab,
+            admission.as_ref(),
         )?;
-        Ok::<_, ApiError>((index, namespace(&choice, &headers), req))
+        Ok::<_, ApiError>((
+            index,
+            namespace(&choice, &headers),
+            plan,
+            pending,
+            cancelled,
+        ))
     })
     .await
     .map_err(|_| ApiError::internal_error())?
     .inspect_err(|_| {
         metrics.requests_rejected_total.fetch_add(1, Relaxed);
     })?;
+    if cancelled() {
+        return Err(ApiError::internal_error());
+    }
     // No native mapping until after E1 rendering, schema and context checks.
-    let queue = service
+    let (queue, ready) = service
         .transaction(move |pool, s| pool.load(s, &s.catalog[index]))
         .await?;
     let permit = queue.try_reserve().map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => queue_full(),
         mpsc::error::TrySendError::Closed(_) => ApiError::engine_failed("Qwen4 worker unavailable"),
     })?;
+    drop(pending);
+    let req = if plan.has_media() {
+        let lease = ready.reserve().inspect_err(|_| {
+            metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
+        })?;
+        tokio::task::spawn_blocking(move || {
+            let req = plan.finish(Some(lease), &cancelled)?;
+            if cancelled() {
+                return Err(ApiError::internal_error());
+            }
+            Ok(req)
+        })
+        .await
+        .map_err(|_| ApiError::internal_error())?
+        .inspect_err(|_| {
+            metrics.requests_rejected_total.fetch_add(1, Relaxed);
+        })?
+    } else {
+        drop(ready);
+        plan.finish(None, &cancelled)?
+    };
     respond(
         state,
         &service.catalog[index].id,
@@ -250,7 +303,7 @@ pub(in crate::serve) fn serve(
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let service = Arc::new(Service {
-        pending: Semaphore::new(config.queue_capacity),
+        pending: Arc::new(Semaphore::new(config.queue_capacity)),
         state: state.clone(),
         catalog: models,
         vocab: Arc::new(Vocabulary::new(tokenizer)?),

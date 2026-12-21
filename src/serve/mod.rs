@@ -9529,6 +9529,7 @@ mod tests {
         let configured = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
                 experimental_qwen4_ple: None,
+                experimental_qwen4_images: false,
                 ctx: None,
                 scheduler: None,
                 max_slots: None,
@@ -9548,6 +9549,7 @@ mod tests {
         let cli_override = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
                 experimental_qwen4_ple: None,
+                experimental_qwen4_images: false,
                 ctx: None,
                 scheduler: Some(cli::SchedulerArg::InflightBatched),
                 max_slots: Some(3),
@@ -9567,6 +9569,7 @@ mod tests {
         let fifo_override = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
                 experimental_qwen4_ple: None,
+                experimental_qwen4_images: false,
                 ctx: None,
                 scheduler: Some(cli::SchedulerArg::FifoSerial),
                 max_slots: None,

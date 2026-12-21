@@ -22,6 +22,7 @@ struct Owner {
     generation: u64,
     queue: mpsc::Sender<Job>,
     thread: JoinHandle<Result<()>>,
+    ready: worker::Ready,
 }
 
 fn join(thread: JoinHandle<Result<()>>) -> Result<()> {
@@ -79,6 +80,7 @@ impl Pool {
     pub(super) fn stop(&mut self) -> Result<()> {
         if let Some(owner) = self.owner.take() {
             drop(owner.queue);
+            drop(owner.ready);
             let result = join(owner.thread);
             self.entries.remove(&owner.model);
             result?;
@@ -141,7 +143,11 @@ impl Pool {
         Ok(json!({"candidate":model.json(self.ready(&model.id)),"pool":self.status()}))
     }
 
-    pub(super) fn load(&mut self, service: &Service, model: &Model) -> Result<mpsc::Sender<Job>> {
+    pub(super) fn load(
+        &mut self,
+        service: &Service,
+        model: &Model,
+    ) -> Result<(mpsc::Sender<Job>, worker::Ready)> {
         ensure!(!service.shutdown.load(Acquire), "Qwen4 shutting down");
         if let Some(owner) = self.owner.as_ref() {
             ensure!(
@@ -153,22 +159,23 @@ impl Pool {
                 "Qwen4 worker failed; evict before reload"
             );
             self.entries.touch(&owner.model);
-            return Ok(owner.queue.clone());
+            return Ok((owner.queue.clone(), owner.ready.clone()));
         }
         let config = self.config.clone();
         let budget = self.entries.memory_budget_bytes();
         let expected = model.identity;
         let path = model.path.clone();
+        let images = model.images;
         let shutdown = service.shutdown.clone();
         let (queue, jobs) = mpsc::channel(config.queue_capacity);
         let (send, recv) = sync_channel(1);
         let thread = thread::Builder::new()
             .name("qwen4exp".into())
             .spawn(move || {
-                let runtime = qwen4_admission::activate(&path, &config, expected, budget)?;
+                let runtime = qwen4_admission::activate(&path, &config, expected, budget, images)?;
                 worker::run(runtime, jobs, send, shutdown)
             })?;
-        let Ok(peak) = recv.recv() else {
+        let Ok(ready) = recv.recv() else {
             join(thread)?;
             anyhow::bail!("Qwen4 worker closed during load");
         };
@@ -179,7 +186,7 @@ impl Pool {
             );
             ensure!(self.entries.is_empty(), "unexpected Qwen4 resident");
             self.entries
-                .insert(LoadedHandle::new(&model.id, "BF16", peak))?;
+                .insert(LoadedHandle::new(&model.id, "BF16", ready.peak))?;
             Ok(())
         })();
         if let Err(error) = publish {
@@ -193,8 +200,9 @@ impl Pool {
             generation: self.generation,
             queue: queue.clone(),
             thread,
+            ready: ready.clone(),
         });
-        Ok(queue)
+        Ok((queue, ready))
     }
 }
 

@@ -41,6 +41,7 @@ pub(super) fn resolve(
     output: Option<&Path>,
     config: &EngineConfig,
     preflight: bool,
+    images: bool,
 ) -> Result<PathBuf> {
     let path = destination(repo, output)?;
     if path.try_exists()? {
@@ -74,7 +75,7 @@ pub(super) fn resolve(
             None,
             config.kv_cache_budget_bytes.filter(|n| *n != 0),
         );
-        let peak = plan::before_transfer(source.total_weight_bytes, config, &limits)?;
+        let peak = plan::before_transfer(source.total_weight_bytes, config, &limits, images)?;
         Ok::<_, anyhow::Error>((
             (),
             Commitment {
@@ -142,17 +143,19 @@ mod tests {
         let live = super::super::tests::capacity();
         let mut limits = Limits::new(live, 0, Some(u64::MAX), None);
         let weights = 64 << 30;
-        let peak = plan::before_transfer(weights, &config, &limits)?;
+        let peak = plan::before_transfer(weights, &config, &limits, false)?;
+        limits.effective_peak_limit = peak;
+        assert!(plan::before_transfer(weights, &config, &limits, true).is_err());
         // Another 256 pages of BF16 require one more page of tags, even
         // before conversion provides an exact projection inventory.
         let page = live.page as u64;
         let extra = 256 * page;
         limits.effective_peak_limit = peak + extra + page - 1;
-        assert!(plan::before_transfer(weights + extra, &config, &limits).is_err());
+        assert!(plan::before_transfer(weights + extra, &config, &limits, false).is_err());
         limits.effective_peak_limit += 1;
-        plan::before_transfer(weights + extra, &config, &limits)?;
+        plan::before_transfer(weights + extra, &config, &limits, false)?;
         config.engine_mode = EngineMode::SlotAware { max_slots: 4 };
-        assert!(plan::before_transfer(weights, &config, &limits).is_err());
+        assert!(plan::before_transfer(weights, &config, &limits, false).is_err());
         Ok(())
     }
 
@@ -165,7 +168,7 @@ mod tests {
         for bad in ["other/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B:Q4_K_M"] {
             assert!(destination(&parse_repository_spec(bad)?, output).is_err());
         }
-        let error = resolve(&valid, output, &EngineConfig::default(), true).unwrap_err();
+        let error = resolve(&valid, output, &EngineConfig::default(), true, false).unwrap_err();
         assert!(error.to_string().contains("will not download"));
         Ok(())
     }

@@ -197,7 +197,8 @@ fn paired_vision_capture() -> Result<()> {
         for (name, (grid, patches)) in &inputs {
             let mut trace =
                 BufWriter::new(File::create_new(out.join(format!("{name}.{label}.trace")))?);
-            let features = tower.run(*grid, patches, Some(&mut trace))?;
+            let mut features = Vec::new();
+            tower.run(*grid, patches, &mut features, Some(&mut trace), &|| false)?;
             trace.flush()?;
             fs::write(
                 out.join(format!("{name}.{label}.features")),

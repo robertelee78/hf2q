@@ -211,6 +211,44 @@ impl Slot {
     }
 }
 
+/// The V1 projector runs one temporal pair at a time, with a single tower
+/// shared by the worker. CPU decode and per-turn pixels can overlap across
+/// slots, but the number of *media* requests is bounded across queue + slots.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct Images {
+    pub widened: u64,
+    pub workspace: u64,
+    pub decoder_per_slot: u64,
+    pub staging_per_slot: u64,
+}
+
+impl Images {
+    pub(super) fn new(widened: u64, context: usize, page: usize) -> Self {
+        // A still image is bounded at 16 Mi pixels, four patches per pad.
+        // Attention dominates: state + fused QKV + keys + transposed values
+        // + result + query/weighted tiles, one rotary pair table and at most
+        // 64 MiB of scores. Also cover the widest FFN and load-time conversion.
+        let patches = (4 * context.min(16_384)).max(32);
+        let plane = |width: usize| (patches * width * 4).next_multiple_of(page) as u64;
+        let workspace = 9 * plane(1152) + plane(72) + (64 << 20);
+        Self {
+            widened,
+            workspace: workspace.max(512 << 20),
+            // Decoder allocation limit plus RGB conversion, intermediate
+            // resize plane, filters and encoded bytes. No concurrent sources
+            // within a single turn.
+            decoder_per_slot: 512 << 20,
+            staging_per_slot: image_staging(context) as u64,
+        }
+    }
+}
+
+pub(in crate::serve) fn image_staging(context: usize) -> usize {
+    // 27 bytes/resized pixel including duplicated temporal F32 stem slices,
+    // then 2048 F32 values per merged pad. Do not charge up to nominal 1M.
+    (35 * 1024 * context.min(16_384 * 2)).min(640 << 20)
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct Provisional {
     pub graph_scratch: u64,
@@ -228,6 +266,7 @@ pub(super) struct Terms {
     pub ple: ple::Charge,
     pub per_slot: Slot,
     pub provisional: Provisional,
+    pub images: Option<Images>,
     pub all_slots_committed: u64,
     pub extra_kv_promise: u64,
     pub all_slots_pending_except_reader: u64,
@@ -240,6 +279,7 @@ pub(super) struct Terms {
 pub(super) struct Profile<'a> {
     pub weights: Weights,
     pub table: &'a ple::Descriptor,
+    pub images: Option<Images>,
     pub cache: &'a cache::Plan,
     pub placement: ple::Placement,
     pub context: usize,
@@ -300,7 +340,7 @@ impl Profile<'_> {
         let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            media_workspace: 512 << 20,
+            media_workspace: self.images.map_or(512 << 20, |i| i.workspace),
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             slot_spill: self.spill,
@@ -308,6 +348,9 @@ impl Profile<'_> {
             codecs_per_slot: extensions(),
         };
         let weights = self.weights;
+        let (widened, staging) = self.images.map_or((0, 0), |i| {
+            (i.widened, slots * (i.decoder_per_slot + i.staging_per_slot))
+        });
         let model_file_bytes = sum(&[
             weights.body,
             weights.shared_embedding_and_head,
@@ -320,6 +363,7 @@ impl Profile<'_> {
             all_slots_anchors,
             provisional.graph_scratch,
             provisional.media_workspace,
+            staging,
             provisional.decode_staging,
             provisional.allocator_driver_and_metadata,
             provisional.slot_spill,
@@ -328,7 +372,7 @@ impl Profile<'_> {
         let commitment = Commitment {
             model_file_bytes,
             drafter_bytes: weights.native_mtp,
-            plane_bytes: weights.prepared_planes,
+            plane_bytes: sum(&[weights.prepared_planes, widened])?,
             kv_budget_bytes: all_slots_committed + extra_kv_promise,
             scratch_bytes,
             ..Default::default()
@@ -345,7 +389,7 @@ impl Profile<'_> {
             weights.shared_embedding_and_head,
             weights.native_mtp,
             weights.projector,
-            weights.prepared_planes,
+            commitment.plane_bytes,
             ple.metal_bytes as u64,
             per_slot.metal * slots,
             provisional.graph_scratch,
@@ -357,7 +401,6 @@ impl Profile<'_> {
             .max(ple.max_buffer_bytes as u64)
             .max(per_slot.largest_buffer)
             .max(provisional.graph_scratch)
-            .max(provisional.media_workspace)
             .max(logits);
         Ok((
             Terms {
@@ -365,6 +408,7 @@ impl Profile<'_> {
                 ple,
                 per_slot,
                 provisional,
+                images: self.images,
                 all_slots_committed,
                 extra_kv_promise,
                 all_slots_pending_except_reader,
@@ -385,6 +429,7 @@ pub(super) fn before_transfer(
     weights: u64,
     config: &super::EngineConfig,
     limits: &super::Limits,
+    images: bool,
 ) -> Result<u64> {
     use crate::input::config_parser::qwen4::{PART_ROWS, TABLE_PARTS};
     let context =
@@ -422,7 +467,16 @@ pub(super) fn before_transfer(
     // and three 128-row logits windows. Preserve the remaining reader and
     // stack allowance when widening the serial window.
     let extra_rows = envelope.tokens.saturating_sub(WINDOW);
+    // The official 334 BF16 tensors widen to <2 GiB including root
+    // rounding. The first 512 MiB of workspace is already in the 4 GiB.
+    let vision = if images {
+        let i = Images::new(2 << 30, context, page);
+        i.widened + (i.workspace - (512 << 20)) + slots * (i.decoder_per_slot + i.staging_per_slot)
+    } else {
+        0
+    };
     let peak = sum(&[
+        vision,
         resident,
         2 * root_padding,
         non_table.div_ceil(256) + root_padding,

@@ -65,6 +65,7 @@ fn catalog(
             args.output.as_deref(),
             config,
             args.experimental_qwen4_preflight,
+            args.planning.experimental_qwen4_images,
         )?;
         entries.insert(repo.repository.clone(), path);
     }
@@ -127,7 +128,8 @@ pub(in crate::serve) fn serve(
         let mut tokenizer = None;
         let mut receipts = Vec::new();
         for (id, path) in catalog(args, repo, &config)? {
-            let (mut report, _reservation, set) = admit(&path, &config, None)?;
+            let images = args.planning.experimental_qwen4_images;
+            let (mut report, _reservation, set) = admit(&path, &config, None, images)?;
             let decision = report.decision.as_ref().context("no Qwen4 decision")?;
             ensure!(
                 decision.profile == PROFILE,
@@ -144,8 +146,13 @@ pub(in crate::serve) fn serve(
                 context: decision.context_per_slot,
                 peak: decision.bytes.peak,
                 projector: decision.projector_sha256.clone(),
+                images,
             });
-            report.runtime = "experimental; deferred; text-only; speculation off";
+            report.runtime = if images {
+                "experimental; deferred; text and images; speculation off"
+            } else {
+                "experimental; deferred; text-only; speculation off"
+            };
             receipts.push(report);
         }
         for (model, report) in models.iter().zip(receipts) {
@@ -219,10 +226,12 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         .map(model_spec::parse_model_spec)
         .transpose()?
     {
-        Some(ModelSpec::Repository(repo)) => super::hub::resolve(&repo, None, &config, false)?,
+        Some(ModelSpec::Repository(repo)) => {
+            super::hub::resolve(&repo, None, &config, false, false)?
+        }
         _ => args.model,
     };
-    let (report, reservation, set) = admit(&path, &config, None)?;
+    let (report, reservation, set) = admit(&path, &config, None, false)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(set.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],
@@ -243,14 +252,55 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn only_paired_launches_default_to_reject() -> Result<()> {
+        for (extra, reject) in [
+            (&[][..], false),
+            (&["--experimental-qwen4-ple", "cpu"][..], true),
+            (
+                &[
+                    "--experimental-qwen4-ple",
+                    "cpu",
+                    "--experimental-qwen4-images",
+                ][..],
+                true,
+            ),
+        ] {
+            let args = cli::Cli::try_parse_from(
+                ["hf2q", "serve", "--model", "native.hf2q.json"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )?;
+            let cli::Command::Serve(args) = args.command else {
+                unreachable!()
+            };
+            if reject {
+                assert!(matches!(
+                    args.overflow_policy,
+                    cli::OverflowPolicyArg::Reject
+                ));
+            } else {
+                assert!(matches!(
+                    args.overflow_policy,
+                    cli::OverflowPolicyArg::Summarize
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preflight_requires_opt_in_and_does_not_inherit_summarization() -> Result<()> {
         assert!(
             cli::Cli::try_parse_from(["hf2q", "serve", "--experimental-qwen4-preflight"]).is_err()
+        );
+        assert!(
+            cli::Cli::try_parse_from(["hf2q", "serve", "--experimental-qwen4-images"]).is_err()
         );
         let args = cli::Cli::try_parse_from([
             "hf2q",
             "serve",
             "--experimental-qwen4-preflight",
+            "--experimental-qwen4-images",
             "--experimental-qwen4-ple",
             "ssd-prefetch",
             "--scheduler",

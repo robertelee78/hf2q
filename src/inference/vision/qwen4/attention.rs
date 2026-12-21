@@ -65,6 +65,7 @@ pub(super) fn attend(
     fused: &MlxBuffer,
     positions: &Positions,
     heads: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<MlxBuffer> {
     let d = positions.head;
     let hidden = heads * d;
@@ -103,6 +104,7 @@ pub(super) fn attend(
     let dst = result.as_mut_slice::<f32>()?;
     let tile = (64 * 1024 * 1024 / (heads * n * 4)).min(rows);
     for start in (0..rows).step_by(tile) {
+        anyhow::ensure!(!cancelled(), super::Cancelled);
         let m = (rows - start).min(tile);
         let mut queries = ctx.alloc(heads * m, k)?;
         for (idx, query) in queries
@@ -119,11 +121,18 @@ pub(super) fn attend(
             &keys,
             [heads, m, n, k],
             Reduction::ThirtyTwo,
+            cancelled,
         )?;
         for row in scores.as_mut_slice::<f32>()?.chunks_exact_mut(n) {
             softmax(row, rows, scale, ctx.mode);
         }
-        let weighted = ctx.product(&scores, &values_t, [heads, m, d, n], Reduction::Four)?;
+        let weighted = ctx.product(
+            &scores,
+            &values_t,
+            [heads, m, d, n],
+            Reduction::Four,
+            cancelled,
+        )?;
         for (idx, head) in weighted.as_slice::<f32>()?.chunks_exact(d).enumerate() {
             let base = (start + idx % m) * hidden + (idx / m) * d;
             for (x, y) in head.iter().zip(&mut dst[base..base + d]) {

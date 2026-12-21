@@ -1422,6 +1422,10 @@ impl DiagnosticQuantArg {
 }
 
 #[derive(clap::Args, Debug)]
+// Public defaults must not retain individual hidden option IDs in shell
+// completion. Both paired launch options select the reject-only policy.
+#[command(group(clap::ArgGroup::new("paired_serve")
+    .args(["experimental_qwen4_ple", "experimental_qwen4_images"]).multiple(true)))]
 pub struct ServeArgs {
     /// Verify the full launch including the listener without mapping weights.
     #[arg(long, requires = "experimental_qwen4_ple", hide = true)]
@@ -1546,7 +1550,7 @@ pub struct ServeArgs {
     /// Default context-overflow policy (Decision #23). Per-request
     /// `hf2q_overflow_policy` overrides this.
     #[arg(long, value_enum, default_value = "summarize",
-        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
+        default_value_if("paired_serve", clap::builder::ArgPredicate::IsPresent, "reject"))]
     pub overflow_policy: OverflowPolicyArg,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
@@ -1704,6 +1708,11 @@ pub struct ServePlanningArgs {
     /// HF2Q_UNSAFE_EXPERIMENTS=1. `info` only plans; `serve` loads on demand.
     #[arg(long, value_enum, hide = true)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
+
+    /// Admit the paired Qwen4 image tower and inline image staging.
+    /// Video remains unavailable pending decoder qualification.
+    #[arg(long, hide = true, requires = "experimental_qwen4_ple")]
+    pub experimental_qwen4_images: bool,
 
     /// Logical context limit for every conversation slot. Overrides
     /// `[serve] ctx`; when neither is set, hf2q uses the maximum declared by

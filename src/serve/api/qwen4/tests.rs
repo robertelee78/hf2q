@@ -527,7 +527,7 @@ fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
     let expected = hex::decode("3f4a5a6ee7c64b8981f673425568ad5ed9ee445d4901151b10d6e2ad8f21ace3")?
         .try_into()
         .unwrap();
-    let mut runtime = qwen4_admission::activate(&path, &config, expected, u64::MAX)?;
+    let mut runtime = qwen4_admission::activate(&path, &config, expected, u64::MAX, false)?;
     // Force a real cache-transaction failure after the joined native head.
     // This is not a production fault switch and does not change any kernel.
     runtime.pending = 0;
@@ -560,7 +560,7 @@ fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
     }
     let (send, ready) = std::sync::mpsc::sync_channel(1);
     let error = worker::run(runtime, receiver, send, shutdown).unwrap_err();
-    assert_eq!(ready.recv()?, peak);
+    assert_eq!(ready.recv()?.peak, peak);
     assert!(error.to_string().contains("pending payload"), "{error:#}");
     assert!(jobs.is_closed());
     for mut reply in replies {

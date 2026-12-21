@@ -6,7 +6,6 @@ use crate::{
     inference::models::qwen4exp::{
         cache::Token,
         forward::{self, Demand},
-        ple,
     },
     serve::qwen4_admission::Runtime,
 };
@@ -32,10 +31,17 @@ struct Seat {
     turn: Option<Turn>,
     cursor: usize,
     tokens: Vec<Token>,
+    projected: super::request::Projected,
 }
 
 impl Seat {
-    fn accept(&mut self, job: Job, device: &MlxDevice, runtime: &Runtime) -> Result<()> {
+    fn accept(
+        &mut self,
+        job: Job,
+        device: &MlxDevice,
+        runtime: &Runtime,
+        backend: &mut worker::Device<'_>,
+    ) -> Result<()> {
         let namespace = job.namespace;
         let Ok(mut turn) = job.begin() else {
             return Ok(());
@@ -52,6 +58,14 @@ impl Seat {
             &turn.decoder.req,
         ) {
             Ok(cached) => {
+                let result = backend.project(&turn.decoder.req, cached, &|| turn.cancelled());
+                let Ok(Some(rows)) = result else {
+                    self.slot.finish(false)?;
+                    self.owner = None;
+                    turn.end(None);
+                    return result.map(|_| ());
+                };
+                self.projected = rows;
                 self.cursor = cached;
                 turn.cached = cached;
                 self.owner = Some(namespace);
@@ -69,6 +83,7 @@ impl Seat {
 
     fn finish(&mut self, event: Option<GenerationEvent>, trace: &mut Option<File>) -> Result<()> {
         let turn = self.turn.take().context("idle Qwen4 finish")?;
+        self.projected = Default::default();
         let commit = event.is_some() && !turn.cancelled();
         self.slot.finish(commit)?;
         if !commit {
@@ -124,8 +139,7 @@ impl Seat {
 
 struct Cohort<'a, 'd> {
     seats: Vec<Seat>,
-    graph: &'a mut forward::Graph<'d>,
-    table: &'a mut ple::Reader<'d>,
+    backend: &'a mut worker::Device<'d>,
     trace: Option<File>,
     shutdown: &'a AtomicBool,
     pending: usize,
@@ -140,7 +154,7 @@ impl Cohort<'_, '_> {
             }
             demand[i] = seat.demand();
         }
-        let grants = forward::allot(&demand, self.table.charge().envelope.tokens)?;
+        let grants = forward::allot(&demand, self.backend.table.charge().envelope.tokens)?;
         let mut lanes = Vec::with_capacity(self.seats.len());
         for (i, seat) in self.seats.iter_mut().enumerate() {
             if grants[i] == 0 {
@@ -157,7 +171,7 @@ impl Cohort<'_, '_> {
                     slot: seat.slot.cache()?,
                     window: forward::Window {
                         tokens: &seat.tokens,
-                        media: Default::default(),
+                        media: seat.projected.window(seat.cursor, grants[i]),
                         pending_limit: self.pending,
                         cancel: self.shutdown,
                     },
@@ -178,7 +192,10 @@ impl Cohort<'_, '_> {
                 lane
             })
             .collect();
-        let mut out = self.graph.joint(&mut windows, self.table, self.shutdown)?;
+        let mut out =
+            self.backend
+                .graph
+                .joint(&mut windows, &mut self.backend.table, self.shutdown)?;
         drop(windows);
         if let Some(log) = &mut self.trace {
             let lanes = order.iter().map(|&i| {
@@ -245,7 +262,7 @@ impl Cohort<'_, '_> {
                     .filter(|s| s.turn.is_none())
                     .min_by_key(|s| (s.owner != Some(job.namespace), s.owner.is_some(), s.last))
                     .context("Qwen4 vacancy disappeared")?;
-                seat.accept(job, device, runtime)?;
+                seat.accept(job, device, runtime, self.backend)?;
             }
             self.step()?;
         }
@@ -257,10 +274,9 @@ pub(super) fn run<'d>(
     device: &'d MlxDevice,
     runtime: &'d Runtime,
     shutdown: &AtomicBool,
-    graph: &mut forward::Graph<'d>,
-    table: &mut ple::Reader<'d>,
+    backend: &mut worker::Device<'d>,
     mut jobs: mpsc::Receiver<Job>,
-    ready: SyncSender<u64>,
+    ready: SyncSender<worker::Ready>,
 ) -> Result<()> {
     ensure!(
         runtime.slots <= runtime.ple.envelope.boundaries,
@@ -288,22 +304,23 @@ pub(super) fn run<'d>(
             turn: None,
             cursor: 0,
             tokens: Vec::new(),
+            projected: Default::default(),
         })
         .collect();
     let mut cohort = Cohort {
         seats,
-        graph,
-        table,
+        backend,
         trace,
         shutdown,
         pending: runtime.pending,
     };
-    ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
+    worker::Ready::publish(runtime, ready)?;
     let result = cohort.drive(device, runtime, &mut jobs);
     // Fail-stop on any shared error. Close admission first, fail every
     // outstanding response and discard this entire device generation.
     jobs.close();
     for seat in &mut cohort.seats {
+        seat.projected = Default::default();
         if let Some(turn) = seat.turn.take() {
             turn.end(None);
         }

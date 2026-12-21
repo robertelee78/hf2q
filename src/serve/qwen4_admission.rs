@@ -7,7 +7,7 @@ mod plan;
 mod tests;
 
 pub(super) use launch::{generate, serve};
-pub(super) use plan::ancestor_cut;
+pub(super) use plan::{ancestor_cut, image_staging};
 
 use super::api::engine::EngineMode;
 use super::multi_model::{EngineConfig, LoadedPool};
@@ -16,6 +16,7 @@ use super::{dflash2_policy, operator_settings};
 use crate::cli;
 use crate::convert::arch::qwen4exp::VerifiedSet;
 use crate::inference::models::qwen4exp::{cache, mtp, ple};
+use crate::models::vit::qwen4::{Pair, Profile as VisionProfile};
 use crate::setup::ServeDefaultsV2;
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxDevice;
@@ -283,8 +284,8 @@ fn validate_options(config: &EngineConfig) -> Result<()> {
     Ok(())
 }
 
-fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Report> {
-    let (report, _, _) = admit(path, config, pool)?;
+fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>, images: bool) -> Result<Report> {
+    let (report, _, _) = admit(path, config, pool, images)?;
     Ok(report)
 }
 
@@ -299,6 +300,7 @@ fn admit(
     path: &Path,
     config: &EngineConfig,
     pool: Option<u64>,
+    images: bool,
 ) -> Result<(Report, Reservation, Arc<VerifiedSet>)> {
     let placement = validate(path, config)?;
     let set = Arc::new(VerifiedSet::open(path)?);
@@ -321,6 +323,29 @@ fn admit(
         projector,
         profile: Profile {
             weights: Weights::from_set(&set, &draft, page)?,
+            images: if images {
+                let file = set.projector().context("missing Qwen4 image projector")?;
+                // V1 stores every BF16 tensor widened to F32. Rounding each
+                // stem half separately also covers the single combined plane.
+                let mut widened = 0u64;
+                for name in file.tensor_names() {
+                    let info = file
+                        .tensor_info(name)
+                        .context("missing Qwen4 visual weight")?;
+                    widened += (2 * info.byte_len).next_multiple_of(page) as u64;
+                }
+                ensure!(
+                    widened <= 2 << 30,
+                    "Qwen4 vision planes exceed transfer plan"
+                );
+                Some(plan::Images::new(
+                    widened,
+                    context.effective_tokens as usize,
+                    page,
+                ))
+            } else {
+                None
+            },
             table: &table,
             cache: &cache,
             placement,
@@ -342,7 +367,7 @@ fn admit(
 }
 
 pub(super) fn withhold(path: &Path, config: &EngineConfig, pool: Option<u64>) -> anyhow::Error {
-    evaluate(path, config, pool)
+    evaluate(path, config, pool, false)
         .unwrap_or_else(Report::rejected)
         .into()
 }
@@ -393,7 +418,12 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
             "Qwen4 C2 owns its paired projector; omit --mmproj"
         );
         let config = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
-        evaluate(&args.model, &config, None)
+        evaluate(
+            &args.model,
+            &config,
+            None,
+            args.planning.experimental_qwen4_images,
+        )
     })();
     result.unwrap_or_else(Report::rejected).print()
 }
@@ -403,6 +433,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 pub(super) struct Runtime {
     pub archive: Option<cache::Archive>,
     pub projector: [u8; 32],
+    pub images: Option<Pair>,
     pub source: crate::inference::models::qwen4exp::forward::Source,
     pub context: usize,
     pub slots: usize,
@@ -413,7 +444,7 @@ pub(super) struct Runtime {
     /// Per live mark; admission reserves their combined size per slot.
     pub anchor: usize,
     pub peak: u64,
-    pub reservation: Reservation,
+    pub reservation: Arc<Reservation>,
 }
 
 #[cfg(target_os = "macos")]
@@ -432,8 +463,9 @@ pub(super) fn activate(
     config: &EngineConfig,
     expected: [u8; 32],
     pool: u64,
+    images: bool,
 ) -> Result<Runtime> {
-    let (report, reservation, set) = admit(path, config, Some(pool))?;
+    let (report, reservation, set) = admit(path, config, Some(pool), images)?;
     ensure!(
         set.identity() == expected,
         "Qwen4 catalog generation changed; restart and re-admit"
@@ -467,6 +499,10 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
         archive: None,
         projector: hex::FromHex::from_hex(&decision.projector_sha256)
             .context("malformed Qwen4 projector digest")?,
+        images: terms
+            .images
+            .map(|_| Pair::from_verified(Arc::clone(&set), VisionProfile::Official))
+            .transpose()?,
         source: crate::inference::models::qwen4exp::forward::Source::from_verified(set)?,
         context: decision.context_per_slot,
         slots: decision.slots as usize,
@@ -478,6 +514,6 @@ fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> R
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,
         anchor: slot.anchor as usize / plan::mark_count(decision.context_per_slot),
         peak: terms.peak,
-        reservation,
+        reservation: Arc::new(reservation),
     })
 }

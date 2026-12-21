@@ -52,7 +52,7 @@ fn parity_before_projector_or_decode() {
     for (data, code) in [("Zh==", "invalid_video"), ("Zg==", "unsupported_video")] {
         let body=serde_json::to_vec(&json!({"messages":[{"role":"user","content":[{"type":"hf2q_video_v1","data":data,"media_type":"video/mp4"}]}]})).unwrap();
         let wire = wire::scan(&body).unwrap();
-        let error = media::Plans::inspect(body.len(), &wire.parts, None)
+        let error = media::Plans::inspect(body.len(), wire.parts, None)
             .err()
             .unwrap();
         assert_eq!(error.error.code.as_deref(), Some(code));
@@ -79,10 +79,11 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
     let plan: Value = serde_json::from_slice(&plan)?;
     let admission = media::Admission {
         staging_bytes: 640 << 20,
+        video: true,
         cancelled: &|| false,
     };
     let prepare = |body: &[u8], context| {
-        prepare_inner(body, "qwen4", context, &cfg, &vocab, Some(&admission))
+        inspect(body, "qwen4", context, &cfg, &vocab, Some(&admission))?.finish(None, &|| false)
     };
     let mut order = Vec::new();
     for case in plan["requests"].as_array().unwrap() {
@@ -166,11 +167,20 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
         prepare(&video, 2047).err().unwrap().error.code.as_deref(),
         Some("context_length_exceeded")
     );
+    let images = media::Admission {
+        video: false,
+        ..admission
+    };
+    let error = inspect(&video, "qwen4", 2048, &cfg, &vocab, Some(&images))
+        .err()
+        .unwrap();
+    assert_eq!(error.error.code.as_deref(), Some("unsupported_video"));
     let limited = media::Admission {
         staging_bytes: 1024,
+        video: true,
         cancelled: &|| false,
     };
-    let error = prepare_inner(&video, "qwen4", 2048, &cfg, &vocab, Some(&limited))
+    let error = inspect(&video, "qwen4", 2048, &cfg, &vocab, Some(&limited))
         .err()
         .unwrap();
     assert_eq!(error.status, 503);

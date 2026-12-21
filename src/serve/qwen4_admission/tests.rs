@@ -40,6 +40,7 @@ fn synthetic<'a>(table: &'a ple::Descriptor, cache: &'a cache::Plan) -> Candidat
                 prepared_planes: 0,
                 largest_root: 1 << 30,
             },
+            images: None,
             table,
             cache,
             placement: ple::Placement::SsdPrefetch,
@@ -66,6 +67,36 @@ fn refused(error: anyhow::Error) -> Result<Report> {
     assert!(!report.admitted);
     assert!(report.decision.is_some());
     Ok(report)
+}
+
+#[test]
+fn image_tower_is_shared_but_the_queue_cannot_multiply_staging() -> Result<()> {
+    let table = ple::tests::tiny()?;
+    let cache = geometry(true)?;
+    let mut candidate = synthetic(&table, &cache);
+    let ledger = Ledger::new();
+    let live = capacity();
+    for slots in [1, 4] {
+        candidate.profile.slots = slots;
+        candidate.profile.images = None;
+        let (report, reservation) = attempt(&candidate, &ledger, live, u64::MAX)?;
+        let base = report.decision.unwrap().bytes;
+        drop(reservation);
+        let images = plan::Images::new(1_789_000_000, candidate.profile.context, live.page);
+        candidate.profile.images = Some(images);
+        let shared = images.widened + images.workspace - base.provisional.media_workspace;
+        let staging = (images.staging_per_slot + images.decoder_per_slot) * u64::from(slots);
+        let limit = base.peak + shared + staging;
+        refused(attempt(&candidate, &ledger, live, limit - 1).unwrap_err())?;
+        assert_eq!(ledger.total(), 0);
+        let (report, reservation) = attempt(&candidate, &ledger, live, limit)?;
+        let full = report.decision.unwrap().bytes;
+        assert_eq!(full.metal_subset, base.metal_subset + shared);
+        assert_eq!(ledger.total(), limit);
+        drop(reservation);
+        assert_eq!(ledger.total(), 0);
+    }
+    Ok(())
 }
 
 #[test]

@@ -32,7 +32,7 @@ args=(serve --model "$MODEL" --host "${HOST:-127.0.0.1}" --port "$port" --ctx "$
 while (( $# )); do
     case $1 in
         --preflight) args+=(--experimental-qwen4-preflight) ;;
-        --gcd|--gcd-schema-locked|--quiet) args+=("$1") ;;
+        --experimental-qwen4-images|--gcd|--gcd-schema-locked|--quiet) args+=("$1") ;;
         --gcd-schema|--queue-capacity|--kv-cache-budget|--kv-persist|--kv-persist-budget|--default-thinking-token-budget|--default-tool-thinking-token-budget|--default-repetition-penalty)
             (( $# >= 2 )) || fail "$1 requires a value"
             args+=("$1" "$2"); shift ;;

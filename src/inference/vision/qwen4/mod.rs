@@ -24,6 +24,10 @@ pub(crate) use processor::ImagePlan;
 use processor::PATCH_WIDTH;
 pub use processor::{prepare_image, FrameIdentity, Grid, Prepared, VideoPlan};
 
+#[derive(Debug, thiserror::Error)]
+#[error("cancelled Qwen4 vision operation")]
+pub(crate) struct Cancelled;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Arithmetic {
     Bf16,
@@ -77,17 +81,18 @@ impl Block {
         state: &mut MlxBuffer,
         positions: &Positions,
         heads: usize,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         {
             let norm = self.norm1.apply(ctx, state)?;
-            let qkv = self.qkv.apply(ctx, &norm)?;
+            let qkv = self.qkv.apply(ctx, &norm, cancelled)?;
             drop(norm);
-            let weighted = attend(ctx, &qkv, positions, heads)?;
+            let weighted = attend(ctx, &qkv, positions, heads, cancelled)?;
             drop(qkv);
-            residual(state, self.proj.apply(ctx, &weighted)?, ctx.mode)?;
+            residual(state, self.proj.apply(ctx, &weighted, cancelled)?, ctx.mode)?;
         }
         let norm = self.norm2.apply(ctx, state)?;
-        let mut up = self.up.apply(ctx, &norm)?;
+        let mut up = self.up.apply(ctx, &norm, cancelled)?;
         drop(norm);
         let data = up.as_mut_slice::<f32>()?;
         match ctx.mode {
@@ -107,7 +112,7 @@ impl Block {
                 }
             }
         }
-        residual(state, self.down.apply(ctx, &up)?, ctx.mode)
+        residual(state, self.down.apply(ctx, &up, cancelled)?, ctx.mode)
     }
 }
 
@@ -188,15 +193,29 @@ impl Tower {
     /// Temporal pair, then block-row, block-column, then text features. The
     /// companion's trained merger is the only source of text embeddings.
     pub fn forward(&mut self, input: &Prepared) -> Result<Vec<f32>> {
-        self.run(input.grid(), input.patches(), None)
+        let mut features = Vec::new();
+        self.append(input, &mut features, &|| false)?;
+        Ok(features)
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        input: &Prepared,
+        features: &mut Vec<f32>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        self.run(input.grid(), input.patches(), features, None, cancelled)
     }
 
     fn run(
         &mut self,
         grid: Grid,
         patches: &[f32],
+        features: &mut Vec<f32>,
         mut trace: Option<&mut dyn std::io::Write>,
-    ) -> Result<Vec<f32>> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        ensure!(!cancelled(), Cancelled);
         let rows = grid.rows()?;
         ensure!(
             patches.len() == rows * PATCH_WIDTH && patches.iter().all(|x| (-1.0..=1.0).contains(x)),
@@ -206,9 +225,10 @@ impl Tower {
         let ctx = &mut self.ctx;
         let positions = Positions::new(grid, d.hidden / d.heads);
         let frame = grid.width * grid.height;
-        let mut features = Vec::with_capacity(rows / 4 * d.projected);
+        features.try_reserve_exact(rows / 4 * d.projected)?;
         for pair in patches.chunks_exact(frame * PATCH_WIDTH) {
-            let mut state = self.stem.apply(ctx, pair)?;
+            ensure!(!cancelled(), Cancelled);
+            let mut state = self.stem.apply(ctx, pair, cancelled)?;
             add_positions(
                 ctx.mode,
                 grid,
@@ -221,7 +241,8 @@ impl Tower {
                 out.write_all(bytemuck::cast_slice(state.as_slice::<f32>()?))?;
             }
             for block in &self.blocks {
-                block.apply(ctx, &mut state, &positions, d.heads)?;
+                ensure!(!cancelled(), Cancelled);
+                block.apply(ctx, &mut state, &positions, d.heads, cancelled)?;
                 if let Some(out) = trace.as_mut() {
                     out.write_all(bytemuck::cast_slice(state.as_slice::<f32>()?))?;
                 }
@@ -230,16 +251,17 @@ impl Tower {
             // rows. They are already block-major, so the reshape is free.
             let normalized = self.post.apply(ctx, &state)?;
             drop(state);
-            let merged = self.merger[0].apply(ctx, &normalized)?;
+            let merged = self.merger[0].apply(ctx, &normalized, cancelled)?;
             let activated = ctx.merger_gelu(merged)?;
-            let projected = self.merger[1].apply(ctx, &activated)?;
+            let projected = self.merger[1].apply(ctx, &activated, cancelled)?;
             let values = projected.as_slice::<f32>()?;
             ensure!(
                 values.len() == frame / 4 * d.projected && values.iter().all(|v| v.is_finite()),
                 "invalid Qwen4 projected embeddings"
             );
+            ensure!(!cancelled(), Cancelled);
             features.extend_from_slice(values);
         }
-        Ok(features)
+        Ok(())
     }
 }

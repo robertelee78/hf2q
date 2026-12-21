@@ -1,4 +1,7 @@
 mod media;
+mod projection;
+pub(super) use media::Admission;
+pub(super) use projection::Projected;
 #[cfg(test)]
 mod media_tests;
 mod wire;
@@ -212,17 +215,40 @@ pub(super) fn prepare(
     config: &ServerConfig,
     vocab: &Vocabulary,
 ) -> Result<Request, ApiError> {
-    prepare_inner(body, model, context, config, vocab, None)
+    inspect(body, model, context, config, vocab, None)?.finish(None, &|| false)
 }
 
-fn prepare_inner(
+/// E1 rendering, expanded context and sampler validation precede model
+/// admission. Only the on-demand worker can authorize pixel allocation.
+pub(super) struct Pending {
+    req: Request,
+    plans: media::Plans,
+    spans: Vec<crate::core::qwen4_encoding::Span>,
+}
+
+impl Pending {
+    pub(super) fn has_media(&self) -> bool {
+        !self.spans.is_empty()
+    }
+
+    pub(super) fn finish(
+        mut self,
+        lease: Option<super::worker::Lease>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Request, ApiError> {
+        self.req.media = self.plans.decode(self.spans, cancelled, lease)?;
+        Ok(self.req)
+    }
+}
+
+pub(super) fn inspect(
     body: &[u8],
     model: &str,
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
     admission: Option<&media::Admission<'_>>,
-) -> Result<Request, ApiError> {
+) -> Result<Pending, ApiError> {
     let wire = wire::scan(body)?;
     let mut req: ChatCompletionRequest =
         serde_json::from_slice(&wire.body).map_err(|e| invalid("body", e))?;
@@ -299,7 +325,7 @@ fn prepare_inner(
         add_generation_prompt: true,
     };
     let thinking = chat.effort().map_err(|e| invalid("reasoning_effort", e))? != Effort::Off;
-    let plans = media::Plans::inspect(body.len(), &wire.parts, admission)?;
+    let plans = media::Plans::inspect(body.len(), wire.parts, admission)?;
     let (prompt, spans) = vocab
         .tokenizer
         .render_media(&chat, &plans.layouts())
@@ -366,23 +392,27 @@ fn prepare_inner(
         }
         bias.push((id as usize, value));
     }
-    Ok(Request {
-        prompt,
-        media: plans.decode(spans)?,
-        stream: req.stream.unwrap_or(false),
-        usage: req
-            .stream_options
-            .and_then(|o| o.include_usage)
-            .unwrap_or(false),
-        thinking,
-        budget,
-        sampling,
-        bias,
-        frequency,
-        presence,
-        stop,
-        output,
-        tools,
+    Ok(Pending {
+        plans,
+        spans,
+        req: Request {
+            prompt,
+            media: Default::default(),
+            stream: req.stream.unwrap_or(false),
+            usage: req
+                .stream_options
+                .and_then(|o| o.include_usage)
+                .unwrap_or(false),
+            thinking,
+            budget,
+            sampling,
+            bias,
+            frequency,
+            presence,
+            stop,
+            output,
+            tools,
+        },
     })
 }
 
