@@ -120,7 +120,9 @@ pub struct StandardGlp {
     pub derived_at: Option<String>,
     pub width: usize,
     pub rank: u32,
-    pub alpha_default: f32,
+    /// Project dose has no specification default. Additive control vectors
+    /// retain their legacy unit multiplier; explicit zero is never replaced.
+    pub alpha_default: Option<f32>,
     pub orthonormal: Option<bool>,
     pub dir_scales: Vec<f32>,
     pub layer_scales: BTreeMap<u32, f32>,
@@ -212,8 +214,49 @@ impl StandardGlp {
         ] {
             object.remove(key);
         }
+        // Diagnostic f64 norms are not semantic identities. Every semantic
+        // float is an exact eight-hex-digit F32 bit pattern, not a JSON number:
+        // independent consumers need neither matching sqrt nor float printers.
+        for key in ["directions", "probes"] {
+            for row in policy[key].as_array_mut().expect("row array") {
+                row.as_object_mut().expect("row object").remove("norm");
+            }
+        }
+        let bits = |value: f32| serde_json::Value::String(format!("{:08x}", value.to_bits()));
+        policy["alpha_default"] = self.alpha_default.map(bits).unwrap_or(serde_json::Value::Null);
+        policy["dir_scales"] = serde_json::Value::Array(self.dir_scales.iter().copied().map(bits).collect());
+        for (&layer, &value) in &self.layer_scales {
+            policy["layer_scales"][layer.to_string()] = bits(value);
+        }
+        for (key, values) in [
+            ("layer_biases", &self.layer_biases),
+            ("orientation_margins", &self.orientation_margins),
+        ] {
+            for (row, &value) in policy[key].as_array_mut().expect("coordinate array")
+                .iter_mut().zip(values.values())
+            {
+                row["value"] = bits(value);
+            }
+        }
+        fn sort_keys(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    object.sort_keys();
+                    for value in object.values_mut() {
+                        sort_keys(value);
+                    }
+                }
+                serde_json::Value::Array(array) => {
+                    for value in array {
+                        sort_keys(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        sort_keys(&mut policy);
         self.policy_sha256 = hex::encode(Sha256::digest(
-            serde_json::to_vec(&policy).expect("finite validated GLP report"),
+            serde_json::to_vec(&policy).expect("canonical GLP policy"),
         ));
     }
 }

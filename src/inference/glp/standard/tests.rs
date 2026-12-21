@@ -1,5 +1,5 @@
 use super::*;
-use crate::inference::glp::{envelope::Target, CheckpointIdentity, GlpVector};
+use crate::inference::glp::{envelope::{Envelope, Target}, CheckpointIdentity, GlpMode, GlpVector};
 
 fn corpus() -> serde_json::Value {
     serde_json::from_str(include_str!(
@@ -54,22 +54,55 @@ fn recognized_standard_formats_do_not_widen_existing_runtime_or_family_admission
                 "{name}: legacy runtime reader verdict changed"
             );
         }
+        let standard = StandardGlp::from_bytes(&bytes).unwrap();
         let bindings = case["binding_verdicts"]
             .as_object()
             .expect("every positive has pinned family verdicts");
         for (architecture, target) in targets {
             let checkpoint = CheckpointIdentity::default();
-            let report = BindingReport::evaluate(
-                &bytes,
-                &Target {
-                    architecture,
-                    checkpoint: &checkpoint,
-                    layers: u32::try_from(target["layers"].as_u64().unwrap()).unwrap(),
-                    hidden: u32::try_from(target["hidden"].as_u64().unwrap()).unwrap(),
-                    residual_streams: u32::try_from(target["residual_streams"].as_u64().unwrap())
-                        .unwrap(),
-                },
-            );
+            let target = Target {
+                architecture,
+                checkpoint: &checkpoint,
+                layers: u32::try_from(target["layers"].as_u64().unwrap()).unwrap(),
+                hidden: u32::try_from(target["hidden"].as_u64().unwrap()).unwrap(),
+                residual_streams: u32::try_from(target["residual_streams"].as_u64().unwrap())
+                    .unwrap(),
+            };
+            let native = Envelope::read(&bytes, &target, None);
+            assert_eq!(native.is_ok(),
+                case["native_binding_verdicts"][architecture] == "supported",
+                "{name}: {architecture}: actual native binder");
+            if let Ok(envelope) = native {
+                let bound = envelope.vector();
+                assert_eq!(bound.mode == GlpMode::Project, standard.mode == Mode::Project);
+                assert_eq!(bound.hook_point.as_str(), standard.hook.as_str());
+                assert_eq!(bound.derived_at, standard.derived_at);
+                assert_eq!(bound.rank, standard.rank);
+                assert_eq!(bound.width, standard.width);
+                assert_eq!(bound.layers.len(), standard.directions.len());
+                for ((&layer, values), row) in bound.layers.iter().zip(&standard.directions) {
+                    assert_eq!(row.coordinate, Coordinate { layer, direction: 0 });
+                    assert_eq!(values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                        row.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                        "{name}: {architecture}: actual bound raw F32 bytes");
+                    let streams = if standard.hook == Hook::ResidualStreamPostLayer {
+                        target.residual_streams
+                    } else {
+                        1
+                    };
+                    for stream in 0..streams {
+                        assert_eq!(envelope.direction(layer, stream).unwrap()
+                            .iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                            row.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                            "{name}: {architecture}: actual bound layer/stream coordinates");
+                    }
+                }
+                if let Some(alpha) = standard.alpha_default {
+                    assert_eq!(bound.alpha_default.to_bits(), alpha.to_bits());
+                    assert_eq!(envelope.alpha().to_bits(), alpha.to_bits());
+                }
+            }
+            let report = BindingReport::evaluate(&bytes, &target, &standard);
             let expected = bindings
                 .get(architecture)
                 .expect("pinned verdict for every target");
@@ -80,6 +113,14 @@ fn recognized_standard_formats_do_not_widen_existing_runtime_or_family_admission
                 report.reason
             );
             assert!(!report.execution_admitted, "{name}: {architecture}");
+            assert_eq!(report.native_verdict.as_str(),
+                case["native_binding_verdicts"][architecture].as_str().unwrap(),
+                "{name}: {architecture}: unchanged native binding");
+            assert_eq!(serde_json::to_value(&report.identity).unwrap(),
+                case["binding_identities"][architecture], "{name}: {architecture}: bound identity");
+            assert_eq!(serde_json::to_value(report.resolved_stream_convention).unwrap(),
+                case["binding_identities"][architecture]["stream_convention"],
+                "{name}: {architecture}: stream resolution");
         }
     }
 }
@@ -121,6 +162,69 @@ fn asymmetric_oblique_rows_are_not_normalized_or_reinterpreted() {
             .collect::<Vec<_>>(),
         [2, 2, 10, 10]
     );
+}
+
+#[test]
+fn semantic_crosscheck_refuses_disagreement_after_native_success() {
+    let corpus = corpus();
+    let case = corpus["cases"].as_array().unwrap().iter()
+        .find(|case| case["name"] == "v1-project-explicit-dose").unwrap();
+    let bytes = hex::decode(case["wire_hex"].as_str().unwrap()).unwrap();
+    let checkpoint = CheckpointIdentity::default();
+    let target = Target {
+        architecture: "qwen35", checkpoint: &checkpoint, layers: 16, hidden: 4, residual_streams: 1,
+    };
+    let mutations: &[fn(&mut StandardGlp)] = &[
+        |v| v.mode = Mode::Add,
+        |v| v.hook = Hook::FfnOutPreResidual,
+        |v| v.derived_at = Some("different".into()),
+        |v| v.alpha_default = None,
+        |v| v.alpha_default = Some(0.0),
+        |v| v.rank = 2,
+        |v| v.width = 8,
+        |v| v.clamp = Clamp::Relu,
+        |v| v.stream_convention = Some(Stream::PerStream),
+        |v| v.dir_scales[0] = 2.0,
+        |v| { v.layer_scales.insert(2, 2.0); },
+        |v| v.directions[0].coordinate.layer = 3,
+        |v| v.directions[0].coordinate.direction = 1,
+        |v| v.directions[0].values[1] = -0.0,
+        |v| v.directions[0].sha256 = "0".repeat(64),
+        |v| v.directions.clear(),
+    ];
+    for mutate in mutations {
+        let mut vector = StandardGlp::from_bytes(&bytes).unwrap();
+        mutate(&mut vector);
+        let report = BindingReport::evaluate(&bytes, &target, &vector);
+        assert_eq!(report.native_verdict, BindingVerdict::Supported);
+        assert_eq!(report.verdict, BindingVerdict::Refused, "{}", report.reason);
+        assert!(report.identity.is_none());
+    }
+}
+
+#[test]
+fn policy_identity_ignores_diagnostic_norms_but_preserves_exact_f32_bits() {
+    let corpus = corpus();
+    let read = |name| {
+        let case = corpus["cases"].as_array().unwrap().iter()
+            .find(|case| case["name"] == name).unwrap();
+        StandardGlp::from_bytes(&hex::decode(case["wire_hex"].as_str().unwrap()).unwrap()).unwrap()
+    };
+    let mut absent = read("v1-project");
+    let declared = read("v1-project-explicit-dose");
+    let zero = read("v1-project-zero-dose");
+    let negative_zero = read("v1-project-negative-zero-dose");
+    assert_eq!(absent.alpha_default, None);
+    assert_eq!(declared.alpha_default, Some(1.0));
+    assert_eq!(zero.alpha_default.unwrap().to_bits(), 0.0f32.to_bits());
+    assert_eq!(negative_zero.alpha_default.unwrap().to_bits(), (-0.0f32).to_bits());
+    assert_eq!(absent.content_sha256, declared.content_sha256);
+    assert_ne!(absent.policy_sha256, declared.policy_sha256);
+    assert_ne!(zero.policy_sha256, negative_zero.policy_sha256);
+    let original = absent.policy_sha256.clone();
+    absent.directions[0].norm = 12345.0;
+    absent.seal_policy();
+    assert_eq!(absent.policy_sha256, original);
 }
 
 #[test]

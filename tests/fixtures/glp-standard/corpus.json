@@ -79,7 +79,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "b800ea298b95c1209f09a3c78b8be5b51fb59ab3706c7793ea271456236ba92e"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -87,6 +95,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -105,7 +120,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -136,14 +151,29 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "7c1deaafc6b6f9aebd93a8951adcb5475a981c6223e1ddfd2e0557fd6b062f20"
       },
-      "binding_verdicts": {
+      "native_binding_verdicts": {
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
         "deepseek4": "supported",
         "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -192,7 +222,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "2c4a5e46f0dfa314853fbff2718f3193f3b37bc6811d2ecfa2632f2a18777baf"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "supported",
@@ -200,6 +238,70 @@
         "gemma4": "supported",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "add",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "add",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "add",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -218,7 +320,7 @@
           0
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -249,7 +351,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "019d9372b3cc70a45482e0afef5bbe8e8451bcf2dbfeedd25fbac29f8c031c1d"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -257,6 +367,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -275,7 +392,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -306,14 +423,29 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "907c09e14a07121ed7100c8cb5830cc4559b1366540798ec6895101a4c7456df"
       },
-      "binding_verdicts": {
+      "native_binding_verdicts": {
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "refused",
         "deepseek4": "supported",
         "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -332,7 +464,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -363,7 +495,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "26c3f47f41e54464e2b8bc65ba573ca959cfec97badc0c3cc1a1078685fc1ee3"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -371,6 +511,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -389,7 +536,7 @@
           2
         ],
         "derived_at": "ffn_out_pre_residual",
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -423,14 +570,29 @@
         "warning_codes": [
           "site_transfer",
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "aebf81863d74e72a42724a632a93a37e0619932ef62b734cb8d5c2ef65f09456"
       },
-      "binding_verdicts": {
+      "native_binding_verdicts": {
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
         "deepseek4": "supported",
         "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -449,7 +611,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -481,7 +643,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "7c1deaafc6b6f9aebd93a8951adcb5475a981c6223e1ddfd2e0557fd6b062f20"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -489,6 +659,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -508,7 +685,7 @@
           10
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": true,
         "dir_scales": [
           1.0,
@@ -565,7 +742,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "8778643e327a439419a768b32ead5bbad1ee48a9c58c3a942b940e10c1288e6c"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -573,6 +758,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -591,7 +783,7 @@
           2
         ],
         "derived_at": "hc_fold_pre_engram",
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -624,7 +816,15 @@
         "warning_codes": [
           "paired_fold_writer",
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "d43d243b07ce7f4311e31673bfe4e99b726c46a5b6db6dc40bd5b85ac57359dc"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -632,6 +832,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -651,7 +858,7 @@
           10
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": true,
         "dir_scales": [
           1.0,
@@ -705,7 +912,15 @@
         "warning_codes": [
           "paired_fold_writer",
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "b97edc04137a27e29ae6140d29f57903f251f45b665ea098ecba8d305cca0eed"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -713,6 +928,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -732,7 +954,7 @@
           10
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -770,7 +992,88 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "1395e1aecb7ecc48bdcdc52cda956e2913283a5a5b5716b91b7bb43a5599dc29"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-project-explicit-dose",
+      "wire_hex": "4747554603000000010000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c74060000000000803f0b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": 1.0,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "c60160e3244289635aa57827d7239828e0e3b53dcd115d0fccae34fe89bb2772",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": 1.0
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "404d3f3c13653fd7b2e54aa1435171f44144ae1062e5e236653ae5d695f50050"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "supported",
@@ -778,6 +1081,1109 @@
         "gemma4": "supported",
         "deepseek4": "supported",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 1.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 1.0,
+          "stream_convention": "mean",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-project-zero-dose",
+      "wire_hex": "4747554603000000010000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c7406000000000000000b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": 0.0,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "392d60b03b10c5a5296af8b47246fec9ab80641a8793c01b43883017d12ac910",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": 0.0
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "90bff60ebec339ce524810f2f1eeafd75528c05ab27d1261dd76aa3dbdbce95a"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.0,
+          "stream_convention": "mean",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-project-negative-zero-dose",
+      "wire_hex": "4747554603000000010000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c7406000000000000800b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": -0.0,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "1ab35da958bb01efecb3344227a06152cb417c8f9be958bc5aa2bbc8580faadc",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": -0.0
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "9122c8ce0ba9165eaad44d610f1f70a17f41deb4c8675cf54bacd21599b4b379"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": -0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": -0.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": -0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": -0.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": -0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": -0.0,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": -0.0,
+          "coverage": [
+            2
+          ],
+          "alpha": -0.0,
+          "stream_convention": "mean",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-writer-explicit-dose",
+      "wire_hex": "4747554603000000010000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e7408000000140000000000000066666e5f6f75745f7072655f726573696475616c1100000000000000676c702e616c7068615f64656661756c74060000000000403f0b00000000000000646972656374696f6e2e320100000004000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "ffn_out_pre_residual",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": 0.75,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "d99f286e6cdf40e783f73e353ab6c387eca38417b023d75b06c2f2b13ff19c9c",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "ffn_out_pre_residual",
+          "glp.alpha_default": 0.75
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "3383e56e507240a102ab2e360e113265d496a71437f14507cd49cb51f85bebb8"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "refused",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "refused",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "ffn_out_pre_residual",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.75,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.75,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "ffn_out_pre_residual",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.75,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.75,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "gemma4": null,
+        "deepseek4": {
+          "mode": "project",
+          "hook": "ffn_out_pre_residual",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.75,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.75,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-transfer-explicit-dose",
+      "wire_hex": "4747554603000000010000000000000005000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c74060000000000003f0e00000000000000676c702e646572697665645f617408000000140000000000000066666e5f6f75745f7072655f726573696475616c0b00000000000000646972656374696f6e2e32010000000400000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": "ffn_out_pre_residual",
+        "alpha_default": 0.5,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "e5aa6ec292e5767f431f4107b6b761a70020c17a36d5b13d8806e04dd2263ba1",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": 0.5,
+          "glp.derived_at": "ffn_out_pre_residual"
+        },
+        "warning_codes": [
+          "site_transfer",
+          "unresolved_stream"
+        ],
+        "policy_sha256": "6e4808ace0e37fb70d45e66bedb9f558e9e1e9b6688fe1c6a14c162c4e2be6e1"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": "ffn_out_pre_residual",
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.5,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.5,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": "ffn_out_pre_residual",
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.5,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.5,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": "ffn_out_pre_residual",
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.5,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.5,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": "ffn_out_pre_residual",
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.5,
+          "coverage": [
+            2
+          ],
+          "alpha": 0.5,
+          "stream_convention": "mean",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-declared-digest-explicit-dose",
+      "wire_hex": "4747554603000000020000000000000005000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c74060000000000803e1200000000000000676c702e636f6e74656e745f736861323536080000004000000000000000373264356631313033353239633935393564626266393465356131666162303337356630303064613261316538323336613532393631623965393065643163620c00000000000000646972656374696f6e2e31300100000004000000000000000000000000000000000000000b00000000000000646972656374696f6e2e32010000000400000000000000000000002000000000000000000000000000000000000000000000000000000000803f00000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2,
+          10
+        ],
+        "derived_at": null,
+        "alpha_default": 0.25,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          },
+          {
+            "layer": 10,
+            "direction": 0,
+            "sha256": "7472a1a3ade1c12f2ffe2837ae401d69022dc0504bcf8274b4f49b9ad8b248c4",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "72d5f1103529c9595dbbf94e5a1fab0375f000da2a1e8236a52961b9e90ed1cb",
+        "declared_content_sha256": "72d5f1103529c9595dbbf94e5a1fab0375f000da2a1e8236a52961b9e90ed1cb",
+        "content_digest_verified": true,
+        "probe_sha256": null,
+        "file_sha256": "e58dd8081ae66d29c53b743641f5a5ff3c7e08a7f63e66ff6da5ac92720d5a8d",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": 0.25,
+          "glp.content_sha256": "72d5f1103529c9595dbbf94e5a1fab0375f000da2a1e8236a52961b9e90ed1cb"
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "250b5f7a6f55d4c277cb027dc1dd6c480a337e84bbf9b953ac8004eec46c27db"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.25,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.25,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "7472a1a3ade1c12f2ffe2837ae401d69022dc0504bcf8274b4f49b9ad8b248c4"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.25,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.25,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "7472a1a3ade1c12f2ffe2837ae401d69022dc0504bcf8274b4f49b9ad8b248c4"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.25,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.25,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "7472a1a3ade1c12f2ffe2837ae401d69022dc0504bcf8274b4f49b9ad8b248c4"
+            }
+          ]
+        },
+        "deepseek4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.25,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.25,
+          "stream_convention": "mean",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "7472a1a3ade1c12f2ffe2837ae401d69022dc0504bcf8274b4f49b9ad8b248c4"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v1-byte-identities-explicit-dose",
+      "wire_hex": "4747554603000000020000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c7406000000cdcccc3d0c00000000000000646972656374696f6e2e31300100000004000000000000000000000000000000000000000b00000000000000646972656374696f6e2e32010000000400000000000000000000002000000000000000000000000000000000000000000000000000000000000000009a9919bfcdcc4c3f000000000000000000000000000000009a99193fcdcc4c3f0000008000000000",
+      "error": null,
+      "native_load": true,
+      "expected": {
+        "spec_version": 1,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2,
+          10
+        ],
+        "derived_at": null,
+        "alpha_default": 0.10000000149011612,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "9d68c7d321a24e71423e3b93a2fc5ce2ca26018d91954eb4ada6853f9fed5a5d",
+            "norm": 1.000000023841858
+          },
+          {
+            "layer": 10,
+            "direction": 0,
+            "sha256": "8e5ca3ba8ca8bb5b78665d83d22643df2fef1094b997a4b3185f9d3ba0e91a3f",
+            "norm": 1.000000023841858
+          }
+        ],
+        "probes": [],
+        "content_sha256": "3401d69eec4a3ca973b7c2335afa651a19359d482a2d05014309d6299acb68ce",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "f51f9de0ede00ba87957c9975d35d8759a455cff269a81794b80de25693ea96f",
+        "provenance": {
+          "glp.spec_version": 1,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": 0.10000000149011612
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "45445b59eee97943dcd2136f79b2ee352088aed22a7aa259c9e11c58f3a5d74b"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "supported",
+        "qwen35moe": "supported",
+        "gemma4": "supported",
+        "deepseek4": "supported",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.10000000149011612,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.10000000149011612,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "9d68c7d321a24e71423e3b93a2fc5ce2ca26018d91954eb4ada6853f9fed5a5d"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "8e5ca3ba8ca8bb5b78665d83d22643df2fef1094b997a4b3185f9d3ba0e91a3f"
+            }
+          ]
+        },
+        "qwen35moe": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.10000000149011612,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.10000000149011612,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "9d68c7d321a24e71423e3b93a2fc5ce2ca26018d91954eb4ada6853f9fed5a5d"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "8e5ca3ba8ca8bb5b78665d83d22643df2fef1094b997a4b3185f9d3ba0e91a3f"
+            }
+          ]
+        },
+        "gemma4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.10000000149011612,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.10000000149011612,
+          "stream_convention": "single",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "9d68c7d321a24e71423e3b93a2fc5ce2ca26018d91954eb4ada6853f9fed5a5d"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "8e5ca3ba8ca8bb5b78665d83d22643df2fef1094b997a4b3185f9d3ba0e91a3f"
+            }
+          ]
+        },
+        "deepseek4": {
+          "mode": "project",
+          "hook": "residual_stream_post_layer",
+          "derived_at": null,
+          "rank": 1,
+          "width": 4,
+          "alpha_default": 0.10000000149011612,
+          "coverage": [
+            2,
+            10
+          ],
+          "alpha": 0.10000000149011612,
+          "stream_convention": "mean",
+          "directions": [
+            {
+              "layer": 2,
+              "direction": 0,
+              "sha256": "9d68c7d321a24e71423e3b93a2fc5ce2ca26018d91954eb4ada6853f9fed5a5d"
+            },
+            {
+              "layer": 10,
+              "direction": 0,
+              "sha256": "8e5ca3ba8ca8bb5b78665d83d22643df2fef1094b997a4b3185f9d3ba0e91a3f"
+            }
+          ]
+        },
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "v2-canonical-f32-policy",
+      "wire_hex": "4747554603000000010000000000000007000000000000001000000000000000676c702e737065635f76657273696f6e04000000020000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721100000000000000676c702e616c7068615f64656661756c7406000000cdcccc3d0e00000000000000676c702e6469725f7363616c6573080000000300000000000000302e321000000000000000676c702e6c617965725f7363616c6573080000000d00000000000000323a2d302e302c31303a302e330e00000000000000676c702e646572697665645f617408000000100000000000000070726f647563657220c3a90a736974650b00000000000000646972656374696f6e2e320100000004000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": false,
+      "expected": {
+        "spec_version": 2,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": "producer \u00e9\nsite",
+        "alpha_default": 0.10000000149011612,
+        "orthonormal": null,
+        "dir_scales": [
+          0.20000000298023224
+        ],
+        "layer_scales": {
+          "2": -0.0,
+          "10": 0.30000001192092896
+        },
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "2ac8eaaccddbed2f35c892ed3428ffde3dbae622693f889d427b11cc9cc5b07d",
+        "provenance": {
+          "glp.spec_version": 2,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.alpha_default": 0.10000000149011612,
+          "glp.dir_scales": "0.2",
+          "glp.layer_scales": "2:-0.0,10:0.3",
+          "glp.derived_at": "producer \u00e9\nsite"
+        },
+        "warning_codes": [
+          "site_transfer",
+          "unresolved_stream"
+        ],
+        "policy_sha256": "56f887e08100e50f9d5b04cd9150737a77ee9a5e75d86347c7f2aea43f5f0da3"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -797,7 +2203,7 @@
           10
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": true,
         "dir_scales": [
           1.0,
@@ -850,7 +2256,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "4b1dc962f3d555096f8b4292088a5b57521f5b7018cee4311b92cdbd625f557e"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -858,6 +2272,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -877,7 +2298,7 @@
           10
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": true,
         "dir_scales": [
           1.0,
@@ -931,7 +2352,15 @@
         "warning_codes": [
           "paired_fold_writer",
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "031fb83017f83a5b9cd727982fea9d2fa98df5f49359af5e9bfd1ef5d9de87c2"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -939,6 +2368,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1016,7 +2452,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "0b4940c6ac0ac16978ed7e8e44ce684b342e05c6e14816e83beaa783e4b5923c"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1024,6 +2468,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1042,7 +2493,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1072,7 +2523,15 @@
           "glp.hook_point": "residual_stream_post_layer",
           "glp.stream_convention": "single"
         },
-        "warning_codes": []
+        "warning_codes": [],
+        "policy_sha256": "3799baab8ef3f49c7c2ef451fde59932dac2690b820654f3a8191e2b49303fb2"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1080,6 +2539,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1098,7 +2564,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1128,7 +2594,15 @@
           "glp.hook_point": "residual_stream_post_layer",
           "glp.stream_convention": "mean"
         },
-        "warning_codes": []
+        "warning_codes": [],
+        "policy_sha256": "6361409708a1a6eb62319a58fb44103a26ad4416d603801aa4376937128a8b1e"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1136,6 +2610,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1154,7 +2635,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1184,7 +2665,15 @@
           "glp.hook_point": "residual_stream_post_layer",
           "glp.stream_convention": "per_stream"
         },
-        "warning_codes": []
+        "warning_codes": [],
+        "policy_sha256": "54f460a7b716b17b1c288fab19095bbbe0332ecdc4335536be9217e019849cb9"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1192,6 +2681,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1210,7 +2706,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1240,7 +2736,15 @@
           "glp.hook_point": "residual_stream_post_layer",
           "glp.stream_convention": "concat"
         },
-        "warning_codes": []
+        "warning_codes": [],
+        "policy_sha256": "42a8a5ace70d3cccfd1c8f21cb3885cee8caafece2c649ced69ba2c1a3472352"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1248,6 +2752,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1266,7 +2777,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1299,7 +2810,15 @@
         "warning_codes": [
           "orientation_unattested",
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "d37767ef9136dbdad5f10a639c27136912a6e2a0e758cc2b9ba0f8e8575688f0"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1307,6 +2826,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1325,7 +2851,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1363,7 +2889,15 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "57bd93e367993f91fa664a9ea82112ed21e03066cd771dfe39410d9dc03ad6af"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1371,6 +2905,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1390,7 +2931,7 @@
           10
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": true,
         "dir_scales": [
           1.0,
@@ -1503,7 +3044,15 @@
           "glp.content_sha256": "2e3eba8f12c7f264dd1af8f0f959b790b2cb38ea98839f9df1bc8770a6a10d05",
           "glp.probe_sha256": "c69edd20d5b9d219f98d55635191761d1584211ca532bbbd2b9d2bd22b4a7f2d"
         },
-        "warning_codes": []
+        "warning_codes": [],
+        "policy_sha256": "d120bfc97ea1935e6fda3335a9d66f2b4eff0dafc63a7a16f13daecb95fdcc90"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1511,6 +3060,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1529,7 +3085,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -1568,7 +3124,15 @@
         "warning_codes": [
           "high_probe_gain",
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "35b6ceaeceb4741e8f6201541106814a243e0b195bf2f3983276f0e8e32d5e8b"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
       },
       "binding_verdicts": {
         "qwen35": "refused",
@@ -1576,6 +3140,13 @@
         "gemma4": "refused",
         "deepseek4": "refused",
         "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {
@@ -1682,11 +3253,6 @@
       "name": "experimental-threshold",
       "wire_hex": "4747554603000000010000000000000004000000000000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721000000000000000676c702e737065635f76657273696f6e04000000040000000d00000000000000676c702e636c616d705f74617506000000cdcccc3d0b00000000000000646972656374696f6e2e32010000000400000000000000000000000000000000000000000000803f000000000000000000000000",
       "error": "experimental"
-    },
-    {
-      "name": "absent-scale-layer",
-      "wire_hex": "4747554603000000010000000000000004000000000000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721000000000000000676c702e737065635f76657273696f6e04000000020000001000000000000000676c702e6c617965725f7363616c6573080000000300000000000000333a310b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
-      "error": "absent"
     },
     {
       "name": "duplicate-scale-layer",
@@ -1931,7 +3497,166 @@
     {
       "name": "v3-orientation-margin",
       "wire_hex": "4747554603000000010000000000000004000000000000001000000000000000676c702e737065635f76657273696f6e04000000030000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721600000000000000676c702e6f7269656e746174696f6e5f6d617267696e080000000300000000000000323a310b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
-      "error": "requires"
+      "error": null,
+      "native_load": false,
+      "expected": {
+        "spec_version": 3,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": null,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {},
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "value": 1.0
+          }
+        ],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "d0bc8059343cc4e631b25b289a1e1801ca75042ac2f4b42e34fb32f58c314304",
+        "provenance": {
+          "glp.spec_version": 3,
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.orientation_margin": "2:1"
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "5d4fbf59fa27880cf6ce48aba3a5cb5ef088c5d4751e60202addc55749267148"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "absent-scale-layer",
+      "wire_hex": "4747554603000000010000000000000004000000000000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721000000000000000676c702e737065635f76657273696f6e04000000020000001000000000000000676c702e6c617965725f7363616c6573080000000300000000000000333a310b00000000000000646972656374696f6e2e3201000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": null,
+      "native_load": false,
+      "expected": {
+        "spec_version": 2,
+        "legacy": false,
+        "mode": "project",
+        "hook": "residual_stream_post_layer",
+        "rank": 1,
+        "width": 4,
+        "coverage": [
+          2
+        ],
+        "derived_at": null,
+        "alpha_default": null,
+        "orthonormal": null,
+        "dir_scales": [
+          1.0
+        ],
+        "layer_scales": {
+          "3": 1.0
+        },
+        "clamp": "none",
+        "stream_convention": null,
+        "layer_biases": [],
+        "orientation_margins": [],
+        "directions": [
+          {
+            "layer": 2,
+            "direction": 0,
+            "sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+            "norm": 1.0
+          }
+        ],
+        "probes": [],
+        "content_sha256": "ccaf6f183579497e8bfcd71045c04286fd3c2e60f3641e3eea164b761a4494b7",
+        "declared_content_sha256": null,
+        "content_digest_verified": false,
+        "probe_sha256": null,
+        "file_sha256": "2b31bbedb47623a10e6ae12e3f60fddcce24ae37436ee5beab872106b1e6ce8d",
+        "provenance": {
+          "glp.mode": "project",
+          "glp.hook_point": "residual_stream_post_layer",
+          "glp.spec_version": 2,
+          "glp.layer_scales": "3:1"
+        },
+        "warning_codes": [
+          "unresolved_stream"
+        ],
+        "policy_sha256": "52bde45adccde19bb26f5c424996369db933b520969a34296eb5a0923b6a9239"
+      },
+      "native_binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
+      }
+    },
+    {
+      "name": "escaped-tensor-coordinate",
+      "wire_hex": "4747554603000000010000000000000003000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c617965721400000000000000646972656374696f6e2e320a494e4a45435445440100000004000000000000000000000000000000000000000000000000000000000000000000000000000000000000803f000000000000000000000000",
+      "error": "canonical"
+    },
+    {
+      "name": "zero-tensor-count",
+      "wire_hex": "4747554603000000000000000000000003000000000000001000000000000000676c702e737065635f76657273696f6e04000000010000000800000000000000676c702e6d6f646508000000070000000000000070726f6a6563740e00000000000000676c702e686f6f6b5f706f696e74080000001a00000000000000726573696475616c5f73747265616d5f706f73745f6c61796572000000000000000000",
+      "error": "contains no tensors"
     },
     {
       "name": "v3-probe-digest-with-probes",
@@ -1988,7 +3713,7 @@
           2
         ],
         "derived_at": null,
-        "alpha_default": 1.0,
+        "alpha_default": null,
         "orthonormal": null,
         "dir_scales": [
           1.0
@@ -2019,14 +3744,29 @@
         },
         "warning_codes": [
           "unresolved_stream"
-        ]
+        ],
+        "policy_sha256": "7c1deaafc6b6f9aebd93a8951adcb5475a981c6223e1ddfd2e0557fd6b062f20"
       },
-      "binding_verdicts": {
+      "native_binding_verdicts": {
         "qwen35": "supported",
         "qwen35moe": "supported",
         "gemma4": "supported",
         "deepseek4": "supported",
         "deepseek41": "refused"
+      },
+      "binding_verdicts": {
+        "qwen35": "refused",
+        "qwen35moe": "refused",
+        "gemma4": "refused",
+        "deepseek4": "refused",
+        "deepseek41": "refused"
+      },
+      "binding_identities": {
+        "qwen35": null,
+        "qwen35moe": null,
+        "gemma4": null,
+        "deepseek4": null,
+        "deepseek41": null
       }
     },
     {

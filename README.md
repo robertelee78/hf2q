@@ -223,6 +223,34 @@ is not evaluated. Inspection never grants execution authority. Recognized v2–v
 features and standard Flash-1214 vectors remain refused by the current runtime
 binding rules until separately implemented and qualified.
 
+An undeclared project dose stays `alpha_default: null` (`not declared` in
+human output); it is not silently replaced by 1.0. Legacy additive multipliers
+still default to 1.0, and an explicit zero remains zero. Static binding reports
+the unchanged `native_verdict` separately from the standard-compatible
+`verdict`: a native success that invents a project dose is refused by inspection.
+A supported binding includes its actual decoded `identity` (operation, hook,
+capture site, dose, coordinates and raw F32 tensor digests), checked against the
+standard decode, and its `resolved_stream_convention`. Legacy H-wide multi-copy
+residual vectors resolve to `mean`; dense writers resolve to `single`. Missing,
+unreadable or invalid `--model` metadata is a command error, not a family refusal.
+
+Inspection follows the pinned specification's Apply parameters and Reader
+conformance items 12–13: orientation margins have no extra version gate, and
+layer-scale entries outside sparse coverage are preserved rather than rejected
+(the existing-layer requirement applies to biases). This does not widen runtime
+admission.
+
+`policy_sha256` hashes compact UTF-8 JSON with recursively sorted object keys.
+Start with the inspection report, omit `file_sha256`, `policy_sha256`,
+`provenance`, `warnings`, `warning_codes`, `binding`,
+`declared_content_sha256` and `content_digest_verified`, and remove each
+direction/probe's diagnostic `norm`. Replace every semantic float (`alpha_default`,
+direction/layer scales, biases and orientation margins) with its eight lowercase
+hex F32 bits; an unknown dose remains null. Row SHA-256 values identify exact
+little-endian tensor bytes. This excludes platform-dependent F64 diagnostics
+and float-printing differences; the independent Python consumer reproduces and
+checks the policy digest.
+
 Interactive human commands show the exact hf2q.us rabbit mark once on stderr.
 The bare `hf2q` command is the branded interactive overview; explicit
 `--help` and `--version` requests remain protocol-clean.

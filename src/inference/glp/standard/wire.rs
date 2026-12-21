@@ -100,7 +100,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Wire, Error> {
     }
     let tensors = reader.u64()?;
     let metadata = reader.u64()?;
-    if tensors == 0 || tensors > MAX_ITEMS || metadata > MAX_ITEMS {
+    if tensors == 0 {
+        return fail("standard GLP contains no tensors; at least one direction is required");
+    }
+    if tensors > MAX_ITEMS || metadata > MAX_ITEMS {
         return fail("GGUF metadata/tensor count exceeds standard GLP budget");
     }
     let mut values = BTreeMap::new();

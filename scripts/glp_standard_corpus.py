@@ -150,14 +150,16 @@ def inspect(data):
     require(hook != 'hc_fold_pre_engram' or version >= 3, 'fold version')
     derived = get('glp.derived_at', 8)
     require(derived != '', 'empty derived_at')
-    alpha = finite(get('glp.alpha_default', 6, 1.0))
+    alpha = get('glp.alpha_default', 6, 1.0 if mode == 'add' else None)
+    if alpha is not None:
+        finite(alpha)
     rank = get('glp.rank', 4, 1)
     require(1 <= rank <= 4096 and (rank == 1 or version >= 2), 'rank version/range')
     orthonormal = get('glp.orthonormal', 7)
     require(rank == 1 or orthonormal == 1, 'orthonormal claim')
     for key in ('glp.dir_scales', 'glp.layer_scales'):
         require(key not in metadata or version >= 2, 'strength version')
-    for key in ('glp.clamp', 'glp.stream_convention', 'glp.layer_biases', 'glp.orientation_margin', 'glp.probe_sha256'):
+    for key in ('glp.clamp', 'glp.stream_convention', 'glp.layer_biases', 'glp.probe_sha256'):
         require(key not in metadata or version >= 4, 'v4 field on older version')
     require(not any(key in metadata for key in ('glp.clamp_tau', 'glp.layer_taus')), 'experimental threshold')
     scales = csv_floats('glp.dir_scales') or [1.0] * rank
@@ -190,15 +192,21 @@ def inspect(data):
     layers = sorted({layer for layer, _ in directions})
     require(all((layer, row) in directions for layer in layers for row in range(rank)), 'incomplete rank')
     require(not probes or probes.keys() == directions.keys(), 'probe inventory')
-    require(set(layer_scales) <= set(layers), 'absent scale layer')
     require(set(biases) <= set(directions) and set(margins) <= set(directions), 'absent bias/margin coordinate')
     require(all(all((layer, row) in biases for row in range(rank)) for layer in {key[0] for key in biases}), 'incomplete bias layer')
     width = next(iter(widths))
     require(not (rank > 1 or probes) or len(layers) * rank * rank * width <= 32_000_000, 'basis work budget')
     for layer in layers:
         for i in range(rank):
-            effective = alpha * scales[i] * layer_scales.get(layer, 1)
-            require(abs(effective) <= 3.4028234663852886e38, 'effective alpha overflow')
+            if alpha is not None:
+                try:
+                    # The specified alpha computation uses sequential F32
+                    # multiplications, including intermediate overflow.
+                    effective = struct.unpack('<f', struct.pack('<f', alpha * scales[i]))[0]
+                    effective = struct.unpack('<f', struct.pack('<f', effective * layer_scales.get(layer, 1)))[0]
+                except OverflowError as error:
+                    raise ValueError('effective alpha overflow') from error
+                require(math.isfinite(effective), 'effective alpha overflow')
             for j in range(rank):
                 write = directions[layer, j][1]
                 if rank > 1:
@@ -237,7 +245,7 @@ def inspect(data):
                   for key, (kind, value) in metadata.items()
                   if kind in (4, 6, 7, 8) and (kind != 6 or math.isfinite(value))}
     declared_content = get('glp.content_sha256', 8)
-    return {'spec_version': version, 'legacy': legacy, 'mode': mode, 'hook': hook,
+    report = {'spec_version': version, 'legacy': legacy, 'mode': mode, 'hook': hook,
             'rank': rank, 'width': width, 'coverage': layers, 'derived_at': derived,
             'alpha_default': alpha, 'orthonormal': None if orthonormal is None else bool(orthonormal),
             'dir_scales': scales, 'layer_scales': {str(key): value for key, value in layer_scales.items()},
@@ -248,6 +256,29 @@ def inspect(data):
             'content_digest_verified': declared_content is not None, 'probe_sha256': probe_hash,
             'file_sha256': hashlib.sha256(data).hexdigest(), 'provenance': provenance,
             'warning_codes': warnings}
+    report['policy_sha256'] = policy_digest(report)
+    return report
+
+
+def policy_digest(report):
+    """Exact F32 bits and raw tensor hashes; never diagnostic F64 norms."""
+    excluded = {'file_sha256', 'policy_sha256', 'provenance', 'warnings',
+                'warning_codes', 'binding', 'declared_content_sha256',
+                'content_digest_verified'}
+    policy = {key: value for key, value in report.items() if key not in excluded}
+    policy.update(schema='hf2q.glp.standard-inspection.v1', format='upstream', gguf_version=3,
+                  specification=f'https://github.com/msuiche/weightless/blob/{SPEC}/docs/spec/GLP.md')
+    for key in ('directions', 'probes'):
+        policy[key] = [{key: value for key, value in row.items() if key != 'norm'}
+                       for row in report[key]]
+    bits = lambda value: struct.pack('>f', value).hex()
+    policy['alpha_default'] = None if report['alpha_default'] is None else bits(report['alpha_default'])
+    policy['dir_scales'] = [bits(value) for value in report['dir_scales']]
+    policy['layer_scales'] = {key: bits(value) for key, value in report['layer_scales'].items()}
+    for key in ('layer_biases', 'orientation_margins'):
+        policy[key] = [dict(row, value=bits(row['value'])) for row in report[key]]
+    canonical = json.dumps(policy, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
 def gguf(metadata, tensors, *, gguf_version=3, offsets=None, dimensions=1, dtype=0,
@@ -323,6 +354,20 @@ def corpus():
     v2_digest = hashlib.sha256(packed(e0 + e1 + e2 + negative_e3)).hexdigest()
     add('v1-declared-digest',base()+[('glp.content_sha256',8,v1_digest)],
         [('direction.10',e2),('direction.2',e0)],native=True)
+    add('v1-project-explicit-dose',base()+[('glp.alpha_default',6,1.0)],native=True)
+    add('v1-project-zero-dose',base()+[('glp.alpha_default',6,0.0)],native=True)
+    add('v1-project-negative-zero-dose',base()+[('glp.alpha_default',6,-0.0)],native=True)
+    add('v1-writer-explicit-dose',base(hook='ffn_out_pre_residual')+
+        [('glp.alpha_default',6,0.75)],native=True)
+    add('v1-transfer-explicit-dose',base()+[('glp.alpha_default',6,0.5),
+        ('glp.derived_at',8,'ffn_out_pre_residual')],native=True)
+    add('v1-declared-digest-explicit-dose',base()+[('glp.alpha_default',6,0.25),
+        ('glp.content_sha256',8,v1_digest)],[('direction.10',e2),('direction.2',e0)],native=True)
+    add('v1-byte-identities-explicit-dose',base()+[('glp.alpha_default',6,0.1)],
+        [('direction.10',[0.,0.,-0.6,0.8]),('direction.2',[0.6,0.8,-0.,0.])],native=True)
+    add('v2-canonical-f32-policy',base(2)+[('glp.alpha_default',6,0.1),
+        ('glp.dir_scales',8,'0.2'),('glp.layer_scales',8,'2:-0.0,10:0.3'),
+        ('glp.derived_at',8,'producer é' + chr(10) + 'site')],native=False)
     add('v2-declared-digest',base(2)+rank2+[('glp.content_sha256',8,v2_digest)],rows,native=False)
     add('v3-declared-digest',base(3,'hc_fold_pre_engram')+rank2+
         [('glp.content_sha256',8,v2_digest)],rows,native=False)
@@ -366,7 +411,6 @@ def corpus():
         ('v4-add-bias', [('glp.spec_version',4,4),('glp.mode',8,'add'),('glp.layer_biases',8,'2:0')], 'requires'),
         ('orphan-probe-digest', [('glp.spec_version',4,4),('glp.probe_sha256',8,'0'*64)], 'orphan'),
         ('experimental-threshold', [('glp.spec_version',4,4),('glp.clamp_tau',6,0.1)], 'experimental'),
-        ('absent-scale-layer', [('glp.spec_version',4,2),('glp.layer_scales',8,'3:1')], 'absent'),
         ('duplicate-scale-layer', [('glp.spec_version',4,2),('glp.layer_scales',8,'2:1,2:2')], 'duplicate'),
         ('invalid-scale', [('glp.spec_version',4,2),('glp.dir_scales',8,'nan')], 'nonfinite'),
         ('wrong-scale-count', [('glp.spec_version',4,2),('glp.dir_scales',8,'1,2')], 'exactly'),
@@ -419,7 +463,11 @@ def corpus():
     add('wrong-probe-digest',base(4)+[('glp.probe_sha256',8,'0'*64)],[('direction.2',e0),('probe.2',e0)],error='probe_sha256 mismatch')
     add('wrong-coordinate-rank',base(2)+rank2,[('direction.2',e0),('direction.2.2',e1)],error='invalid')
     add('v1-rank2',base()+rank2,rows,error='requires')
-    add('v3-orientation-margin',base(3)+[('glp.orientation_margin',8,'2:1')],error='requires')
+    add('v3-orientation-margin',base(3)+[('glp.orientation_margin',8,'2:1')],native=False)
+    add('absent-scale-layer',[entry for entry in base() if entry[0] != 'glp.spec_version']+
+        [('glp.spec_version',4,2),('glp.layer_scales',8,'3:1')],native=False)
+    add('escaped-tensor-coordinate',base(),[('direction.2' + chr(10) + 'INJECTED',e0)],error='canonical')
+    add('zero-tensor-count',base(),[],error='contains no tensors')
     add('v3-probe-digest-with-probes',base(3)+[('glp.probe_sha256',8,
         hashlib.sha256(packed(e0)).hexdigest())],[('direction.2',e0),('probe.2',e0)],error='requires')
     add('off-diagonal-orthonormality',base(2)+rank2,
@@ -449,16 +497,38 @@ def corpus():
     cases.append({'name':'excessive-count','wire_hex':excessive.hex(),'error':'count'})
     # These are independent, named expectations from the unchanged family
     # contracts, never inferred from the parser object being checked.
-    qwen_supported = {'v1-project', 'v1-absent-mode-additive', 'v1-writer',
-                      'v1-transfer-provenance', 'ignorable-empty-array', 'v1-declared-digest'}
-    supported = {'qwen35': qwen_supported, 'qwen35moe': qwen_supported,
-                 'gemma4': qwen_supported - {'v1-writer'},
-                 'deepseek4': qwen_supported - {'v1-absent-mode-additive'},
-                 'deepseek41': set()}
+    qwen_native = {'v1-project', 'v1-absent-mode-additive', 'v1-writer',
+                   'v1-transfer-provenance', 'ignorable-empty-array', 'v1-declared-digest',
+                   'v1-project-explicit-dose', 'v1-project-zero-dose',
+                   'v1-project-negative-zero-dose', 'v1-writer-explicit-dose',
+                   'v1-transfer-explicit-dose', 'v1-declared-digest-explicit-dose',
+                   'v1-byte-identities-explicit-dose'}
+    native_supported = {'qwen35': qwen_native, 'qwen35moe': qwen_native,
+                        'gemma4': qwen_native - {'v1-writer', 'v1-writer-explicit-dose'},
+                        'deepseek4': qwen_native - {'v1-absent-mode-additive'},
+                        'deepseek41': set()}
     for case in cases:
         if case['error'] is None:
-            case['binding_verdicts'] = {family: 'supported' if case['name'] in names else 'refused'
-                                        for family, names in supported.items()}
+            expected = case['expected']
+            case['native_binding_verdicts'] = {
+                family: 'supported' if case['name'] in names else 'refused'
+                for family, names in native_supported.items()}
+            case['binding_verdicts'] = {
+                family: 'supported' if native == 'supported' and expected['alpha_default'] is not None else 'refused'
+                for family, native in case['native_binding_verdicts'].items()}
+            case['binding_identities'] = {}
+            for family, verdict in case['binding_verdicts'].items():
+                identity = None
+                if verdict == 'supported':
+                    # Independent coordinates and raw hashes derive directly
+                    # from the byte consumer, not the Rust binding report.
+                    stream = 'mean' if family == 'deepseek4' and expected['hook'] == 'residual_stream_post_layer' else 'single'
+                    identity = {key: expected[key] for key in
+                                ('mode', 'hook', 'derived_at', 'rank', 'width', 'alpha_default', 'coverage')}
+                    identity.update(alpha=expected['alpha_default'], stream_convention=stream,
+                                    directions=[{key: row[key] for key in ('layer', 'direction', 'sha256')}
+                                                for row in expected['directions']])
+                case['binding_identities'][family] = identity
     return {'schema':'hf2q.glp.independent-corpus.v1', 'specification_revision':SPEC,
             'binding_targets':targets, 'cases':cases}
 

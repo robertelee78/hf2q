@@ -57,12 +57,12 @@ fn index(value: &str, key: &str) -> Result<u32, Error> {
         || !value.bytes().all(|byte| byte.is_ascii_digit())
     {
         return fail(format!(
-            "{key} requires canonical unsigned decimal coordinates"
+            "{key:?} requires canonical unsigned decimal coordinates"
         ));
     }
     value
         .parse()
-        .map_err(|_| Error::Conformance(format!("{key} coordinate exceeds uint32")))
+        .map_err(|_| Error::Conformance(format!("{key:?} coordinate exceeds uint32")))
 }
 fn coordinate(value: &str, rank: u32, key: &str, tensor: bool) -> Result<Coordinate, Error> {
     let mut parts = value.split('.');
@@ -78,7 +78,7 @@ fn coordinate(value: &str, rank: u32, key: &str, tensor: bool) -> Result<Coordin
         || (!tensor && ((rank > 1) != suffix.is_some()))
     {
         return fail(format!(
-            "{key} has an invalid rank-{rank} coordinate {value:?}"
+            "{key:?} has an invalid rank-{rank} coordinate {value:?}"
         ));
     }
     Ok(Coordinate { layer, direction })
@@ -176,7 +176,8 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
     if derived_at.as_deref() == Some("") {
         return fail("glp.derived_at must not be empty");
     }
-    let alpha_default = float(metadata, "glp.alpha_default")?.unwrap_or(1.0);
+    let alpha_default = float(metadata, "glp.alpha_default")?
+        .or_else(|| (mode == Mode::Add).then_some(1.0));
     let rank = uint(metadata, "glp.rank")?.unwrap_or(1);
     if rank == 0 || rank > 4096 {
         return fail("glp.rank must be in 1..=4096");
@@ -195,7 +196,6 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
         "glp.clamp",
         "glp.stream_convention",
         "glp.layer_biases",
-        "glp.orientation_margin",
         "glp.probe_sha256",
     ] {
         minimum(metadata, key, version, 4)?;
@@ -324,11 +324,6 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
     if probes.is_empty() && declared_probe_sha256.is_some() {
         return fail("orphan glp.probe_sha256 without probe tensors");
     }
-    for layer in layer_scales.keys() {
-        if !layers.contains_key(layer) {
-            return fail(format!("glp.layer_scales names absent layer {layer}"));
-        }
-    }
     for (key, values) in [
         ("glp.layer_biases", &layer_biases),
         ("glp.orientation_margin", &orientation_margins),
@@ -344,13 +339,15 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
             return fail("glp.layer_biases must cover every row of each listed layer");
         }
     }
-    for &layer in layers.keys() {
-        let scale = layer_scales.get(&layer).copied().unwrap_or(1.0);
-        if dir_scales
-            .iter()
-            .any(|direction| !(alpha_default * *direction * scale).is_finite())
-        {
-            return fail("effective GLP alpha overflows float32");
+    if let Some(alpha) = alpha_default {
+        for &layer in layers.keys() {
+            let scale = layer_scales.get(&layer).copied().unwrap_or(1.0);
+            if dir_scales
+                .iter()
+                .any(|direction| !(alpha * *direction * scale).is_finite())
+            {
+                return fail("effective GLP alpha overflows float32");
+            }
         }
     }
     let work = (layers.len() as u64)
@@ -457,7 +454,7 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
         warning_codes.push(super::WarningCode::PairedFoldWriter);
     }
     if stream_convention.is_none() {
-        warnings.push("stream convention requires model binding; v1–v3 H-wide multi-copy defaults are mean, not per_stream".into());
+        warnings.push("stream convention is undeclared; model binding must resolve it (v1–v3 H-wide multi-copy defaults are mean, not per_stream)".into());
         warning_codes.push(super::WarningCode::UnresolvedStream);
     }
     let mut provenance = BTreeMap::new();

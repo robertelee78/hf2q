@@ -101,6 +101,60 @@ fn human_inspection_distinguishes_format_from_runtime_permission() {
 }
 
 #[test]
+fn inspect_model_io_errors_are_command_errors_but_unknown_families_are_reports() {
+    let cases = cases();
+    let root = tempfile::tempdir().unwrap();
+    let case = cases["cases"].as_array().unwrap().iter()
+        .find(|case| case["name"] == "v1-project-explicit-dose").unwrap();
+    let vector = root.path().join("vector.gguf");
+    std::fs::write(&vector, hex::decode(case["wire_hex"].as_str().unwrap()).unwrap()).unwrap();
+    let invalid = root.path().join("invalid.gguf");
+    std::fs::write(&invalid, b"not GGUF").unwrap();
+    let missing = root.path().join("missing.gguf");
+    for model in [&missing, &invalid] {
+        Command::cargo_bin("hf2q").unwrap()
+            .args(["glp-inspect", "--json", "--model"]).arg(model).arg(&vector)
+            .assert().code(3)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("target model inspection failed"));
+    }
+    let incomplete = root.path().join("incomplete.gguf");
+    // Valid GGUF container without required model configuration.
+    std::fs::write(&incomplete, hex::decode(case["wire_hex"].as_str().unwrap()).unwrap()).unwrap();
+    Command::cargo_bin("hf2q").unwrap()
+        .args(["glp-inspect", "--json", "--model"]).arg(&incomplete).arg(&vector)
+        .assert().code(3).stderr(predicate::str::contains("general.architecture"));
+    let model = root.path().join("unknown-family.gguf");
+    let mut bytes = hex::decode(cases["binding_targets"]["gemma4"]["model_wire_hex"].as_str().unwrap()).unwrap();
+    let offset = bytes.windows(6).position(|window| window == b"gemma4").unwrap();
+    bytes[offset..offset + 6].copy_from_slice(b"other4");
+    std::fs::write(&model, bytes).unwrap();
+    Command::cargo_bin("hf2q").unwrap()
+        .args(["glp-inspect", "--json", "--model"]).arg(&model).arg(&vector)
+        .assert().success()
+        .stdout(predicate::str::contains(r#""verdict": "refused""#)
+            .and(predicate::str::contains("no existing GLP family contract")));
+}
+
+#[test]
+fn inspect_diagnostics_escape_tensor_names_and_distinguish_unknown_dose() {
+    let cases = cases();
+    let root = tempfile::tempdir().unwrap();
+    let case = |name| cases["cases"].as_array().unwrap().iter()
+        .find(|case| case["name"] == name).unwrap();
+    let escaped = root.path().join("escaped.gguf");
+    std::fs::write(&escaped, hex::decode(case("escaped-tensor-coordinate")["wire_hex"].as_str().unwrap()).unwrap()).unwrap();
+    Command::cargo_bin("hf2q").unwrap().arg("glp-inspect").arg(escaped)
+        .assert().code(3)
+        .stderr(predicate::str::contains(r"direction.2\nINJECTED")
+            .and(predicate::str::contains(format!("{}INJECTED", char::from(10))).not()));
+    let vector = root.path().join("unspecified.gguf");
+    std::fs::write(&vector, hex::decode(case("v1-project")["wire_hex"].as_str().unwrap()).unwrap()).unwrap();
+    Command::cargo_bin("hf2q").unwrap().arg("glp-inspect").arg(vector)
+        .assert().success().stdout(predicate::str::contains("alpha: not declared"));
+}
+
+#[test]
 fn inspect_evaluates_every_positive_against_each_pinned_model_without_enabling_execution() {
     let cases = cases();
     let root = tempfile::tempdir().unwrap();
@@ -155,6 +209,14 @@ fn inspect_evaluates_every_positive_against_each_pinned_model_without_enabling_e
                 report["binding"]["execution_admitted"], false,
                 "{name}: {architecture}"
             );
+            assert_eq!(report["binding"]["native_verdict"],
+                case["native_binding_verdicts"][architecture],
+                "{name}: {architecture}: native verdict");
+            assert_eq!(report["binding"]["identity"], case["binding_identities"][architecture],
+                "{name}: {architecture}: bound metadata and raw tensor identity");
+            assert_eq!(report["binding"]["resolved_stream_convention"],
+                case["binding_identities"][architecture]["stream_convention"],
+                "{name}: {architecture}: resolved stream");
         }
     }
 }
