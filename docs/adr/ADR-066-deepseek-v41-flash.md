@@ -2981,7 +2981,8 @@ Outcome: The ordinary published Flash-1214 native DSpark + verified checkpoint-b
 Requirement: Generation correctness is the blocking priority for corrective v0.1.38. The source cause of the published v0.1.37 failure is unresolved; diagnose and fix it without presupposing a tokenizer, reasoning-placement, kernel or packaging cause. Preserve the ordinary default native DSpark + GLP composition and existing capacity and artifact guards; disabling a required feature is not acceptance.
 
 Acceptance:
-- The exact same shipping binary, identified by SHA-256 and distribution provenance, correctly answers the plain `HF2Q_OK` instruction, France/capital and arithmetic prompts, including the retained structured sum-42 request. Structurally valid output with a wrong answer fails.
+- Establish the causal chain from the observed published failure to the defect and repair with retained discriminating evidence; a plausible hypothesis is not a completed root-cause analysis.
+- Before publication, the exact same shipping binary, identified by SHA-256 and distribution provenance, correctly answers the plain `HF2Q_OK` instruction, France/capital and arithmetic prompts, including the retained structured sum-42 request. Structurally valid output with a wrong answer fails.
 - Ordinary default-thinking and thinking-off requests both produce correct semantic answers; unary and SSE replies remain meaningful and nonempty.
 - Native tools and tool-result continuation work through unary/SSE on that same binary. Response-linked evidence proves native DSpark and the requested verified GLP are active together, with correct prefix reuse and conversation isolation.
 - Retain exact requests, raw responses, binary/dependency/model/GLP identities and effective settings. Source-tree, local-binary or historical v0.1.37 proof cannot substitute for proof on the actual shipping artifact.
