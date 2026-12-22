@@ -364,13 +364,13 @@ impl PrefixSession {
         context: usize,
         max_rows: usize,
         execution: Execution,
-        text_digest: &str,
+        text_digest: Option<&str>,
         modifiers: Modifiers,
         draft: Option<(&GgufFile, &str)>,
     ) -> Result<(Self, Option<Draft>)> {
         let mut identity = disk::identity(&gguf, execution)?;
         ensure!(
-            hex::encode(identity.model_sha256) == text_digest,
+            text_digest.is_none_or(|digest| hex::encode(identity.model_sha256) == digest),
             "Flash-1017 target identity mismatch: retained shards differ from the selected manifest"
         );
         identity.glp_sha256 = modifiers.glp.as_ref().map(|e| *e.cache_identity());

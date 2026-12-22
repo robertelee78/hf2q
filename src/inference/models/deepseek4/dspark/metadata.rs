@@ -286,24 +286,14 @@ pub(super) fn validate_drafter(
     }
     for (key, expected) in [
         ("general.architecture", "dflash"),
-        ("general.type", "model"),
-        ("general.version", "1214"),
     ] {
         expect_string(gguf, role, key, expected)?;
     }
-    let storage = match gguf.metadata_u32("general.file_type") {
-        Some(38) => DsparkStorage::Bf16,
-        Some(7) => DsparkStorage::Q8_0,
-        actual => {
-            return Err(mismatch(
-                role,
-                "general.file_type",
-                "38 (BF16/MXFP4) or 7 (Q8_0/MXFP4)",
-                format!("{actual:?}"),
-            ))
-        }
+    // Read the stored type, not the label. The catalog then checks every tensor.
+    let storage = match gguf.tensor_info("fc.weight").map(|info| info.ggml_type) {
+        Some(mlx_native::GgmlType::Q8_0) => DsparkStorage::Q8_0,
+        _ => DsparkStorage::Bf16,
     };
-    expect_u32(gguf, role, "general.quantization_version", 2)?;
     for (key, expected) in [
         ("block_count", c.stages),
         ("context_length", c.context_length),

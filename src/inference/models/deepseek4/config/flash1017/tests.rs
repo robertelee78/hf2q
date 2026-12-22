@@ -304,11 +304,6 @@ fn exact_source_owners_and_projection_storage() {
         if lossless {
             // A label alone cannot turn all-F32 matrices into an MXFP4 artifact.
             assert!(matches!(result, Err(WeightCatalogError::ProfileStorage { .. })));
-        } else if matches!(storage, GgmlType::F16 | GgmlType::F32) {
-            assert!(matches!(
-                result,
-                Err(WeightCatalogError::ProjectionStorage { .. })
-            ));
         } else {
             assert_eq!(result.unwrap().len(), 227);
         }

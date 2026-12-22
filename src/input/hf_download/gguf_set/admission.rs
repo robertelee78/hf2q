@@ -7,14 +7,13 @@ use super::super::{
     cached_pinned_file, ensure_sparse_planning_file, fetch_authenticated_file_range,
     gguf_probe::split, AuthenticatedHubFile, DownloadError,
 };
-use super::{HubGgufSet, SetError, SetMember, StableRegularFile, B2_REPOSITORY};
+use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
 use crate::inference::{gguf_contract, gguf_storage};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 
-const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
-// 1,043 descriptors of at most 176 bytes, three split keys and up to 4 KiB of reflink padding.
-const DIRECTORY_LIMIT: u64 = 192 * 1024;
+const FIRST_READ: u64 = 256 * 1024;
+const HEADER_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Keep a commitment to what was actually admitted, including when reading a
 /// partial local Hub cache. L5 still authenticates every complete payload.
@@ -66,29 +65,19 @@ fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8
     }
 }
 
-/// Non-B2 transfers may still retrieve unrelated split artifacts. A mirror,
-/// renamed set or monolithic file cannot substitute for a locked profile.
-fn unlocked(file: &AuthenticatedHubFile<'_>) -> Result<Prefix> {
-    let limit = file.bytes.min(64 * 1024 * 1024);
-    let mut end = limit.min(1024 * 1024);
+/// Read as much of one member as its header needs, and no tensor data.
+fn header(file: &AuthenticatedHubFile<'_>) -> Result<Vec<u8>> {
+    let limit = file.bytes.min(HEADER_LIMIT);
+    let mut end = limit.min(FIRST_READ);
     let mut bytes = fetch(file, 0, end)?;
     loop {
-        match split::architecture(&bytes) {
-            Ok(arch) => {
-                if let Some(contract) = gguf_contract::runtime_contract(arch) {
-                    ensure!(
-                        contract.supports_hosted(),
-                        "no hosted admission contract for {arch}"
-                    );
-                    ensure!(
-                        !contract.requires_hosted_set(),
-                        "{arch} requires the complete B2-locked hosted set"
-                    );
-                }
-                return Ok(Prefix::new(&bytes));
+        match split::header_len(&bytes) {
+            Ok(length) => {
+                bytes.truncate(length);
+                return Ok(bytes);
             }
             Err(error) if end == limit || error != super::super::gguf_probe::INCOMPLETE => {
-                anyhow::bail!("invalid bounded GGUF metadata: {error}");
+                anyhow::bail!("invalid GGUF header in {}: {error}", file.filename);
             }
             Err(_) => {
                 let next = (end * 2).min(limit);
@@ -99,10 +88,17 @@ fn unlocked(file: &AuthenticatedHubFile<'_>) -> Result<Prefix> {
     }
 }
 
+/// Explicit retrieval of one file may fetch a model this build cannot run.
+fn single(file: &AuthenticatedHubFile<'_>) -> Result<Prefix> {
+    let bytes = header(file)?;
+    split::architecture(&bytes).map_err(anyhow::Error::msg)?;
+    Ok(Prefix::new(&bytes))
+}
+
 pub(in crate::input::hf_download) fn check_single(
     file: &AuthenticatedHubFile<'_>,
 ) -> Result<Prefix, DownloadError> {
-    unlocked(file).map_err(|error| {
+    single(file).map_err(|error| {
         error.downcast::<DownloadError>().unwrap_or_else(|error| {
             DownloadError::IncompatibleHostedGguf {
                 reason: format!("{error:#}"),
@@ -122,63 +118,30 @@ fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFil
     }
 }
 
+/// Judge the complete set from its headers before any bulk transfer. Only the
+/// contents matter: never the publisher, revision, filename or label.
 pub(super) fn preflight(set: &HubGgufSet) -> Result<Vec<Prefix>> {
     set.validate()?;
-    if set.repository != B2_REPOSITORY {
-        return Ok(vec![unlocked(&source(set, &set.members[0]))?]);
-    }
-    ensure!(
-        set.selector != "UD-IQ1_M",
-        "UD-IQ1_M is excluded from hosted admission"
-    );
-    let count = set.members.len();
-    ensure!(count <= 9, "unexpected B2 shard count");
     let directory = tempfile::tempdir()?;
-    let mut prefixes = Vec::with_capacity(count);
-    let mut tensors = 0;
+    let mut prefixes = Vec::with_capacity(set.members.len());
     for (index, member) in set.members.iter().enumerate() {
-        let read = if index == 0 {
-            ensure!(
-                member.bytes <= METADATA_LIMIT,
-                "B2 metadata exceeds preflight limit"
-            );
-            member.bytes
-        } else {
-            member.bytes.min(DIRECTORY_LIMIT)
-        };
-        let bytes = fetch(&source(set, member), 0, read)
-            .with_context(|| format!("fetch bounded header for {}", member.filename))?;
-        let (entries, length) = split::b2_header(&bytes, member.bytes, index, count)
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("invalid hosted directory for {}", member.filename))?;
-        tensors += entries;
-        ensure!(
-            tensors <= split::B2_TENSORS,
-            "too many B2 tensor descriptors"
-        );
-        let header = &bytes[..length];
-        let prefix = Prefix::new(header);
+        let bytes = header(&source(set, member))?;
         if index == 0 {
-            // This shard is *all* metadata. Bind every key, including tokenizer
-            // arrays and any unknown producer extensions, to the reviewed bytes.
-            ensure!(
-                hex::encode(prefix.digest) == member.sha256,
-                SetError::Payload(member.filename.clone())
-            );
+            let architecture = split::architecture(&bytes).map_err(anyhow::Error::msg)?;
+            if gguf_contract::runtime_contract(architecture).is_none() {
+                // An explicit transfer of something hf2q does not run.
+                return Ok(vec![Prefix::new(&bytes)]);
+            }
         }
         let path = directory.path().join(leaf(member));
         let mut file = std::fs::File::create_new(&path)?;
-        std::io::Write::write_all(&mut file, header)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
         file.set_len(member.bytes)?;
-        ensure_sparse_planning_file(&path, length as u64, member.bytes)?;
-        prefixes.push(prefix);
+        ensure_sparse_planning_file(&path, bytes.len() as u64, member.bytes)?;
+        prefixes.push(Prefix::new(&bytes));
     }
-    ensure!(
-        tensors == split::B2_TENSORS,
-        "incomplete B2 tensor directory"
-    );
     let merged = gguf_storage::open(&directory.path().join(leaf(&set.members[0])))?;
-    gguf_contract::validate_hosted_set(&merged, set)?;
+    gguf_contract::validate_hosted(&merged)?;
     Ok(prefixes)
 }
 

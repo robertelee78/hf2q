@@ -2607,7 +2607,6 @@ impl LoadedModel {
         }
 
         match arch {
-            "deepseek41" => crate::serve::deepseek_encoding::require_v41_serving(gguf),
             supported if crate::inference::gguf_contract::runtime_contract(supported).is_some() => {
                 Ok(())
             }
@@ -2618,7 +2617,7 @@ impl LoadedModel {
             ),
             other => anyhow::bail!(
                 "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and profile-qualified deepseek41. Model: {}",
+                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4 and deepseek41. Model: {}",
                 model_path.display()
             ),
         }
@@ -3501,7 +3500,7 @@ impl LoadedModel {
             ),
             other => anyhow::bail!(
                 "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4, and profile-qualified deepseek41. Model: {}",
+                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4 and deepseek41. Model: {}",
                 model_path.display()
             ),
         }

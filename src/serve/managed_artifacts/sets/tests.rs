@@ -139,15 +139,12 @@ fn actual_operand_resolver_materializes_restarts_then_refuses_unqualified_runtim
         panic!("restart lost whole-set type");
     };
     assert_eq!(restarted.pool_identity(), identity);
-    let error = ResolvedRepositoryArtifact::Set(restarted)
-        .into_runtime()
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("4 ordered members") && error.contains("not qualified"));
+    let runtime = ResolvedRepositoryArtifact::Set(restarted).into_runtime().unwrap();
+    assert_eq!(runtime.pool_identity, identity);
+    assert!(runtime.gguf_path.starts_with(&directory));
     assert!(
         directory.join(BINDING).is_file(),
-        "resolution publishes completely before runtime refusal"
+        "resolution publishes completely before serving"
     );
 }
 
@@ -645,11 +642,7 @@ fn actual_b2_operand_persists_catalog_offline_and_refuses_before_bulk_payload_wo
         .err()
         .unwrap()
         .to_string();
-    assert!(
-        error.contains("9 ordered members")
-            && error.contains("no bulk transfer")
-            && error.contains(&selected.members[8].filename)
-    );
+    assert!(error.contains("not downloaded"), "{error}");
     crate::serve::cmd_cache_clear(
         &mut cache,
         Some(format!("{repository}:UD-Q4_K_XL")),
@@ -1190,12 +1183,9 @@ fn official_metadata_first_set_materializes_restarts_and_remains_unqualified() {
         panic!("lost complete payload type");
     };
     assert_eq!(resolved.member_count(), count);
-    let error = ResolvedRepositoryArtifact::Set(resolved)
-        .into_runtime()
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("not qualified") && error.contains(&format!("{count} ordered members")));
+    let first = resolved.first_shard.clone();
+    let runtime = ResolvedRepositoryArtifact::Set(resolved).into_runtime().unwrap();
+    assert_eq!(runtime.gguf_path, first);
 }
 
 #[test]

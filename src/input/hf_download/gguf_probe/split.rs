@@ -3,8 +3,12 @@
 
 use std::collections::HashSet;
 
-use super::{align_up, tensor_bytes, Reader, GGUF_MAGIC, GGUF_VERSION, MAX_METADATA};
+use super::{Reader, GGUF_MAGIC, GGUF_VERSION, MAX_METADATA};
+#[cfg(test)]
+use super::{align_up, tensor_bytes};
+#[cfg(test)]
 use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
+#[cfg(test)]
 use crate::quantize::ggml_quants::GgmlType;
 
 // B2's full verifier includes the VL biases, not the separate draft/projector.
@@ -101,7 +105,30 @@ pub(in crate::input::hf_download) fn architecture(bytes: &[u8]) -> Result<&str, 
         .ok_or_else(|| "missing general.architecture".into())
 }
 
+/// Bytes of one member's header, or `INCOMPLETE` when the prefix is short.
+pub(in crate::input::hf_download) fn header_len(bytes: &[u8]) -> Result<usize, String> {
+    let mut reader = Reader::new(bytes);
+    let (_, tensors) = metadata(&mut reader, None)?;
+    if tensors > super::MAX_TENSORS {
+        return Err(format!("tensor count {tensors} exceeds {}", super::MAX_TENSORS));
+    }
+    for _ in 0..tensors {
+        reader.string()?;
+        let rank = reader.u32()?;
+        if !(1..=8).contains(&rank) {
+            return Err(format!("invalid tensor rank {rank}"));
+        }
+        for _ in 0..rank {
+            reader.u64()?;
+        }
+        reader.u32()?;
+        reader.u64()?;
+    }
+    Ok(reader.position())
+}
+
 /// Number of tensors and authenticated bytes needed for native header parsing.
+#[cfg(test)]
 pub(in crate::input::hf_download) fn b2_header(
     bytes: &[u8],
     logical: u64,

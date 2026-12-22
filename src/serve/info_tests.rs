@@ -29,7 +29,6 @@ fn deepseek41_lossless_profile_does_not_bypass_family_preflight() {
         Ok(_) => panic!("a profile label must not admit an invalid verifier"),
         Err(error) => error,
     };
-    assert!(!error.is::<crate::serve::deepseek_encoding::V41AcknowledgementRequired>());
     assert!(format!("{error:#}").contains("DeepSeek-V4.1 metadata"), "{error:#}");
 }
 

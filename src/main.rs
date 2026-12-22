@@ -516,7 +516,7 @@ fn fetch_hub_gguf_with_io(
         let catalog: input::hf_download::gguf_set::HubGgufSet = serde_json::from_slice(&bytes)
             .map_err(|error| AppError::Input(error.into()))?;
         catalog.validate().map_err(AppError::Input)?;
-        if catalog.repository != input::hf_download::gguf_set::B2_REPOSITORY {
+        {
             let reference = input::hf_reference::HfModelReference::parse(&catalog.repository, Some(&catalog.revision))
                 .map_err(|error| AppError::Input(error.into()))?;
             let authenticated = resolve_catalog(reference)

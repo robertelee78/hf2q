@@ -5,6 +5,9 @@ use std::io::Write;
 
 use super::super::weights::required_tensor_specs;
 use super::*;
+use super::super::resource_admission::CapacitySnapshot;
+use crate::serve::{api::engine::EngineMode, load_resource_admission};
+use mlx_native::MlxDevice;
 use crate::quantize::ggml_quants::GgmlType as Wire;
 
 const FIRST: &[u8] = include_bytes!(concat!(
@@ -128,7 +131,6 @@ fn hosted_b2_merged_catalog_includes_late_experts_but_excludes_table_from_ram() 
     validate_catalog(
         &gguf,
         &cfg,
-        "UD-Q4_K_XL",
         plan.envelope.prefill_rows.try_into().unwrap(),
     )
     .unwrap();
@@ -137,10 +139,8 @@ fn hosted_b2_merged_catalog_includes_late_experts_but_excludes_table_from_ram() 
     assert!(plan
         .require_admission(&CapacitySnapshot::for_info())
         .is_err());
-    let old_table = validate_catalog(&gguf, &cfg, "UD-Q8_K_XL", 32).unwrap_err();
-    assert!(old_table.to_string().contains("MXFP8"));
-    let wrong_table = validate_catalog(&gguf, &cfg, "UD-IQ3_S", 32).unwrap_err();
-    assert!(wrong_table.to_string().contains("Q6_K"));
+    // The complete public check: no publisher, selector or label is involved.
+    validate_catalog(&gguf, &cfg, 32).unwrap();
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn hosted_b2_short_context_fits_on_studio() -> Result<()> {
         load_resource_admission::AllocationProfile::default(),
         capacity.physical_memory_bytes()?,
     )?;
-    validate_catalog(&gguf, &cfg, "UD-Q4_K_XL", plan.envelope.prefill_rows.try_into()?)?;
+    validate_catalog(&gguf, &cfg, plan.envelope.prefill_rows.try_into()?)?;
     eprintln!("{}", plan.report(&capacity, None)?);
     plan.require_admission(&capacity)
 }
@@ -168,6 +168,6 @@ fn hosted_b2_short_context_fits_on_studio() -> Result<()> {
 fn hosted_b2_rejects_one_incompatible_routed_matrix_after_the_table() {
     let dir = tempfile::tempdir().unwrap();
     let gguf = sparse_set(dir.path(), Wire::BF16);
-    let error = validate_catalog(&gguf, &config(&gguf).unwrap(), "UD-Q4_K_XL", 32).unwrap_err();
+    let error = validate_catalog(&gguf, &config(&gguf).unwrap(), 32).unwrap_err();
     assert!(error.to_string().contains("blk.39.ffn_down_exps.weight"));
 }

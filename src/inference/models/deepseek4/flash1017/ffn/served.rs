@@ -7,6 +7,16 @@ use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     served_expert_input_dtype, SharedWeights,
 };
 impl<'a> Encode<'a, '_> {
+    /// Whether the fused MXFP4 kernels cover this layer. Other expert formats
+    /// take the general indexed product.
+    pub(in super::super) fn packed_experts(&self, prefix: &str) -> bool {
+        ["gate", "up", "down"].iter().all(|op| {
+            self.weights
+                .raw_matrix_ref(&format!("{prefix}.ffn_{op}_exps.weight"))
+                .is_ok_and(|w| w.ggml_type == mlx_native::GgmlType::MXFP4)
+        })
+    }
+
     pub(super) fn expert_banks(&self, prefix: &str) -> Result<[&'a MlxBuffer; 3]> {
         let hidden = self.shape.hidden_dim();
         let inter = self.shape.intermediate_dim();

@@ -39,7 +39,7 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
         8192,
         2048,
         super::super::Execution::Served,
-        &bundle.manifest().text.identity_sha256,
+        Some(bundle.manifest().text.identity_sha256.as_str()),
         Default::default(),
         None,
     )?;
@@ -176,7 +176,7 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
         32768,
         8192,
         super::super::Execution::Served,
-        &bundle.manifest().text.identity_sha256,
+        Some(bundle.manifest().text.identity_sha256.as_str()),
         Default::default(),
         None,
     )?;
@@ -283,7 +283,7 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
         16,
         8,
         super::super::Execution::Diagnostic { flash: false },
-        &bundle.manifest().text.identity_sha256,
+        Some(bundle.manifest().text.identity_sha256.as_str()),
         Default::default(),
         None,
     )?;

@@ -18,9 +18,19 @@ fn recorded_catalog() -> HubGgufCatalog {
     )
     .unwrap();
     let (reference, inventory) = resolved.into_download_parts();
-    let records = locked_catalog_records(reference.repo_id(), reference.revision(), &inventory)
-        .unwrap()
-        .unwrap();
+    let _ = inventory;
+    let records: BTreeMap<String, SetMember> = files
+        .iter()
+        .filter(|(name, _)| name.ends_with(".gguf"))
+        .map(|(name, file)| {
+            let member = SetMember {
+                filename: name.clone(),
+                bytes: file["size"].as_u64().unwrap(),
+                sha256: file["lfs_sha256"].as_str().unwrap().into(),
+            };
+            (name.clone(), member)
+        })
+        .collect();
     HubGgufCatalog {
         schema_version: "hf2q.hub-gguf-catalog.v2".into(),
         repository: reference.repo_id().into(),
@@ -47,16 +57,6 @@ fn recorded_catalog() -> HubGgufCatalog {
             })
             .collect(),
     }
-}
-
-#[test]
-fn hosted_b2_refuses_relabelled_inventory_before_any_range_request() {
-    let catalog = recorded_catalog();
-    let spec =
-        crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:UD-Q4_K_XL")).unwrap();
-    let mut set = select_set(&catalog, &spec).unwrap().unwrap();
-    set.selector = "UD-Q8_K_XL".into();
-    assert!(admission::preflight(&set).is_err());
 }
 
 fn live_set() -> HubGgufSet {
@@ -130,10 +130,7 @@ fn locked_profiles_keep_shared_payloads_distinct_and_exclude_iq1_m_before_transf
         }
     }
     assert_eq!(select("UD-Q4_K_XL").members[7].sha256, q8.members[7].sha256);
-    let Err(error) = admission::preflight(&select("ud-iq1_m")) else {
-        panic!("excluded comparison admitted");
-    };
-    assert!(error.to_string().contains("UD-IQ1_M is excluded"));
+    select("ud-iq1_m").validate().unwrap();
 }
 
 #[test]
@@ -201,45 +198,18 @@ fn recorded_hub_response_resolves_exact_b2_nine_member_selector() {
     ))
     .unwrap();
     assert_eq!(select_set(&catalog, &exact).unwrap(), Some(set.clone()));
+    // A publisher may update a file. New bytes are a new, equally valid set.
     let mut changed = set.clone();
     changed.members[8].sha256 = "f".repeat(64);
+    assert!(changed.validate().is_err(), "the commitment covers every member");
     changed.identity_sha256 = hub_set_digest(&changed.members).unwrap();
-    assert!(matches!(
-        changed.validate().unwrap_err().downcast_ref::<SetError>(),
-        Some(SetError::LockMismatch(_))
-    ));
+    changed.validate().unwrap();
     let mut reordered = set;
     reordered.members.swap(1, 2);
     assert!(matches!(
         reordered.validate().unwrap_err().downcast_ref::<SetError>(),
         Some(SetError::Order(_))
     ));
-}
-
-#[test]
-fn locked_inventory_missing_and_extra_entries_never_reach_payload_metadata() {
-    let lock: serde_json::Value = serde_json::from_str(B2_LOCK).unwrap();
-    let mut inventory: BTreeSet<String> = lock["hub"]["unsloth"]["files"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    assert!(locked_catalog_records(B2_REPOSITORY, &"a".repeat(40), &inventory).is_err());
-    let member = "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00009-of-00009.gguf";
-    assert!(inventory.remove(member));
-    assert!(matches!(
-        locked_catalog_records(B2_REPOSITORY, B2_REVISION, &inventory)
-            .unwrap_err()
-            .downcast_ref::<SetError>(),
-        Some(SetError::LockMismatch(_))
-    ));
-    inventory.insert(member.into());
-    for extra in ["UD-Q4_K_XL/foreign.gguf", "foreign.GGUF"] {
-        inventory.insert(extra.into());
-        assert!(locked_catalog_records(B2_REPOSITORY, B2_REVISION, &inventory).is_err());
-        inventory.remove(extra);
-    }
 }
 
 #[test]
@@ -267,12 +237,7 @@ fn set_membership_failures_are_typed_before_any_transfer() {
     missing
         .artifacts
         .retain(|artifact| artifact.filename != selected.members[8].filename);
-    assert!(matches!(
-        select_set(&missing, &spec)
-            .unwrap_err()
-            .downcast_ref::<SetError>(),
-        Some(SetError::LockMismatch(_))
-    ));
+    assert!(select_set(&missing, &spec).is_err());
 }
 
 #[test]
@@ -535,14 +500,14 @@ fn official_metadata_only_first_member_authenticates_the_entire_native_set() {
 }
 
 #[test]
-fn locked_catalog_selector_cannot_be_relabelled_by_a_transfer_descriptor() {
+fn any_publisher_and_selector_is_accepted() {
     let catalog = recorded_catalog();
     let spec =
         crate::model_spec::parse_repository_spec(&format!("{B2_REPOSITORY}:UD-Q4_K_XL")).unwrap();
     let mut set = select_set(&catalog, &spec).unwrap().unwrap();
-    set.selector = "UD-Q4_K_M".into();
-    assert!(matches!(
-        set.validate().unwrap_err().downcast_ref::<SetError>(),
-        Some(SetError::LockMismatch(_))
-    ));
+    for (repository, selector) in [("someone/else", "UD-Q4_K_XL"), ("a/b", "Q4_K_S")] {
+        set.repository = repository.into();
+        set.selector = selector.into();
+        set.validate().unwrap();
+    }
 }

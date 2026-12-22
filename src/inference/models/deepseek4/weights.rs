@@ -41,11 +41,6 @@ pub enum WeightCatalogError {
         profile: &'static str,
         actual: mlx_native::GgmlType,
     },
-    #[error("tensor '{name}' requires Q8_0 or BF16 compressor/indexer storage, got {actual:?}")]
-    ProjectionStorage {
-        name: String,
-        actual: mlx_native::GgmlType,
-    },
     #[error("tensor '{name}' has shape {actual:?}, expected {expected:?}")]
     Shape {
         name: String,
@@ -331,6 +326,12 @@ pub fn validate_tensor_catalog(
     ) && gguf.metadata("hf2q.mmproj_sha256").is_none() {
         specs.retain(|entry| !entry.name.ends_with(".exp_probs_b_vl.bias"));
     }
+    // Text-only publications may omit the image router biases.
+    if v41 && !specs.iter().any(|entry| {
+        entry.name.ends_with(".exp_probs_b_vl.bias") && gguf.tensor_info(&entry.name).is_some()
+    }) {
+        specs.retain(|entry| !entry.name.ends_with(".exp_probs_b_vl.bias"));
+    }
     let expected: HashSet<&str> = specs.iter().map(|entry| entry.name.as_str()).collect();
     for entry in &specs {
         let info = gguf
@@ -386,15 +387,6 @@ pub fn validate_tensor_catalog(
                     actual: ty,
                 });
             }
-        } else if v41
-            && entry.role == TensorRole::RawMatrix
-            && (entry.name.contains(".attn_compressor_") || entry.name.contains(".indexer."))
-            && !matches!(info.ggml_type, GgmlType::Q8_0 | GgmlType::BF16)
-        {
-            return Err(WeightCatalogError::ProjectionStorage {
-                name: entry.name.clone(),
-                actual: info.ggml_type,
-            });
         }
     }
     if let Some(name) = gguf

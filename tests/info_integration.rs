@@ -710,7 +710,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
     assert!(report.contains("V4.1 shared-source KV bytes per slot:"), "{report}");
     assert_eq!(
         report.trim_end().lines().last(),
-        Some("Serve support: ready (deepseek41-mxfp4-lossless; text-only; Metal admission pending)")
+        Some("Serve support: ready (text-only; Metal admission pending)")
     );
     let per_slot: u64 = report
         .lines()

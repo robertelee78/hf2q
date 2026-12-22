@@ -180,20 +180,29 @@ impl ResolvedRepositoryArtifact {
         }
     }
 
-    /// Resolution and payload authentication are not architecture admission.
-    /// L6/M5, not selector support, own V4.1 serving qualification.
+    /// The family loader decides from the file's own contents whether it can
+    /// run. A split set needs only its first shard's path.
     pub(crate) fn into_runtime(self) -> Result<ResolvedManagedModel> {
         match self {
             Self::Single(model) => Ok(model),
             Self::CatalogSet(set) => bail!(
-                "resolved complete catalog {}:{}@{} ({} ordered members, catalog membership SHA-256 {}): [{}]; catalog-only resolution, no payload verification/materialization performed; split-set runtime admission is not qualified in this build (no bulk transfer)",
-                set.repository, set.selector, set.revision, set.members.len(), set.identity_sha256,
-                set.members.iter().map(|member| member.filename.as_str()).collect::<Vec<_>>().join(", ")
+                "{}:{} was selected but not downloaded",
+                set.repository, set.selector
             ),
-            Self::Set(set) => bail!(
-                "resolved complete artifact {} ({} ordered members, pool identity {}, KV namespace {}, at {}); split-set runtime admission is not qualified in this build",
-                set.selector, set.member_count(), set.pool_identity(), set.kv_fingerprint().short_hex(), set.first_shard.display()
-            ),
+            Self::Set(set) => Ok(ResolvedManagedModel {
+                quant: super::quant_select::quant_type_from_gguf_path(&set.first_shard)?,
+                pool_identity: set.pool_identity(),
+                gguf_path: set.first_shard,
+                mmproj_path: None,
+                repository: set.repository,
+                revision: set.revision,
+                origin: format!("split set {}", set.selector),
+                warnings: Vec::new(),
+                track_success_history: false,
+                activation_authority: None,
+                mmproj_sha256: None,
+                mmproj_activation_authority: None,
+            }),
         }
     }
 }
@@ -921,7 +930,7 @@ fn quant_quality(quant: QuantType) -> u8 {
     match quant {
         // External DeepSeek-V4 identity only (no hosted or converted
         // artifact uses it); 2.06 bpw ranks below Q2_K.
-        QuantType::IQ2_XXS => 0,
+        QuantType::IQ2_XXS | QuantType::OTHER => 0,
         QuantType::Q2_K => 1,
         QuantType::Q3_K_M => 2,
         QuantType::Q4_K_M => 3,

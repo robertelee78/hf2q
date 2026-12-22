@@ -21,7 +21,8 @@ const MAX_ALIGNMENT: u64 = 1024 * 1024;
 pub(super) struct ProbedGgufHeader {
     pub(super) architecture: String,
     pub(super) requires_projector: bool,
-    pub(super) file_type: u32,
+    /// A display label; absent or unknown values do not block a file.
+    pub(super) file_type: Option<u32>,
     pub(super) tensor_count: u64,
     pub(super) tensor_data_offset: u64,
     pub(super) token_embedding_type: Option<u32>,
@@ -83,12 +84,7 @@ pub(super) fn parse_bounded_header(
                         .to_owned(),
                 );
             }
-            b"general.file_type" => {
-                if file_type.is_some() || value_type != 4 {
-                    return Err("general.file_type must be one unique u32".into());
-                }
-                file_type = Some(reader.u32()?);
-            }
+            b"general.file_type" if value_type == 4 => file_type = Some(reader.u32()?),
             b"general.alignment" => {
                 if value_type != 4 {
                     return Err("general.alignment must be u32".into());
@@ -118,7 +114,6 @@ pub(super) fn parse_bounded_header(
         return Err(format!("invalid GGUF alignment {alignment}"));
     }
     let architecture = architecture.ok_or("GGUF has no general.architecture")?;
-    let file_type = file_type.ok_or("GGUF has no general.file_type")?;
 
     let mut maximum_relative_end = 0_u64;
     let mut token_embedding_type = None;
@@ -402,7 +397,6 @@ mod tests {
         let header = parse_bounded_header(&bytes, logical_bytes).unwrap();
         assert_eq!(header.architecture, "qwen35");
         assert!(!header.requires_projector);
-        assert_eq!(header.file_type, 15);
         assert_eq!(header.token_embedding_type, Some(12));
         assert!(!header.has_output_norm);
         assert!(!header.has_block_tensor);

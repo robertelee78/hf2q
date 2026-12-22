@@ -211,7 +211,39 @@ impl Deepseek4Weights {
                     name: spec.name.clone(),
                 }
             })?;
+            // Every publisher's dense matrices reach the same packed kernels.
+            let layout = served_type(&spec).filter(|_| flash);
+            let expand = layout.is_some_and(|ty| ty != info.ggml_type)
+                && !(info.ggml_type == GgmlType::F32
+                    && spec.name.ends_with(".attn_output_a.weight"));
+            let restored = expand
+                .then(|| gguf.load_tensor_f32(&spec.name, &device))
+                .transpose()
+                .and_then(|wide| match wide {
+                    Some(mut wide) if source_quantized(&spec.name, info.ggml_type) => {
+                        Ok(restore(wide.as_mut_slice()?).then_some(wide))
+                    }
+                    wide => Ok(wide),
+                })
+                .map_err(|source| WeightResidencyError::Load {
+                    name: spec.name.clone(),
+                    source,
+                })?;
+            // A fine-tuned matrix has left the checkpoint's grid. Keep the
+            // publisher's own quantization, which the general kernels read.
+            let expand = restored.is_some();
             let buffer = match spec.role {
+                TensorRole::RawMatrix if expand => {
+                    let wide = restored.expect("expanded matrix");
+                    let result = match layout {
+                        Some(GgmlType::BF16) => narrow(&device, &wide),
+                        _ => Ok(wide),
+                    };
+                    result.map_err(|source| WeightResidencyError::Load {
+                        name: spec.name.clone(),
+                        source,
+                    })?
+                }
                 TensorRole::RawMatrix | TensorRole::IntegerLookupI32 if map_raw_weights => {
                     mapped_tensor_data
                         .as_ref()
@@ -236,7 +268,9 @@ impl Deepseek4Weights {
                         })?
                 }
             };
-            validate_loaded_buffer(&spec.name, spec.role, info.byte_len, &buffer)?;
+            if !expand {
+                validate_loaded_buffer(&spec.name, spec.role, info.byte_len, &buffer)?;
+            }
             // convert.py rounds the FP8 grouped projection to BF16 on load.
             // The lossless file keeps all F32 values, including subnormals.
             let (buffer, ggml_type) = if flash
@@ -250,6 +284,8 @@ impl Deepseek4Weights {
                     }
                 })?;
                 (rounded, GgmlType::BF16)
+            } else if let Some(ty) = layout.filter(|_| expand) {
+                (buffer, ty)
             } else {
                 (buffer, info.ggml_type)
             };
@@ -276,11 +312,17 @@ impl Deepseek4Weights {
                     }
                 })?;
             }
+            let encoded_type = if expand && spec.name.ends_with(".attn_output_a.weight") {
+                GgmlType::F32
+            } else {
+                info.ggml_type
+            };
             tensors.insert(
                 spec.name,
                 ResidentTensor {
                     role: spec.role,
-                    encoded_type: info.ggml_type,
+                    // Restored source values, whatever the file stored.
+                    encoded_type,
                     ggml_type,
                     projection_type: ggml_type,
                     shape: info.shape.clone(),
@@ -421,6 +463,137 @@ fn output_a_bf16(device: &MlxDevice, weight: &MlxBuffer) -> Result<MlxBuffer, Ml
     out.as_mut_slice::<u16>()?
         .reinterpret_cast_mut::<half::bf16>()
         .convert_from_f32_slice(weight.as_slice::<f32>()?);
+    Ok(out)
+}
+
+/// Dense storage the served graph needs, by source operation. The packed
+/// kernels read the checkpoint's own MXFP8 projections, held here as F32.
+fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
+    if spec.role != TensorRole::RawMatrix || spec.name.ends_with("_exps.weight") {
+        return None;
+    }
+    let narrow = [
+        "output.weight",
+        "token_embd.weight",
+        ".ffn_gate_inp.weight",
+        ".attn_compressor_kv.weight",
+        ".attn_compressor_gate.weight",
+        ".indexer.proj.weight",
+        ".indexer.attn_k.weight",
+        ".attn_output_a.weight",
+    ];
+    if narrow.iter().any(|name| match name.strip_prefix('.') {
+        Some(_) => spec.name.ends_with(name),
+        None => spec.name == *name,
+    }) {
+        return Some(GgmlType::BF16);
+    }
+    Some(GgmlType::F32)
+}
+
+/// Matrices the checkpoint publishes as MXFP8. The remaining dense ones are BF16.
+fn from_mxfp8(name: &str) -> bool {
+    [
+        ".attn_q_a.weight",
+        ".attn_q_b.weight",
+        ".attn_kv.weight",
+        ".attn_output_a.weight",
+        ".attn_output_b.weight",
+        ".engram_kv.weight",
+        ".ffn_gate_shexp.weight",
+        ".ffn_up_shexp.weight",
+        ".ffn_down_shexp.weight",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
+fn source_quantized(name: &str, stored: GgmlType) -> bool {
+    from_mxfp8(name)
+        && !matches!(stored, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16)
+}
+
+/// Snap in place if these values came from the grid. A requantized source
+/// value sits within half a step of it; an unrelated one is anywhere between.
+fn restore(values: &mut [f32]) -> bool {
+    let (mut offset, mut count) = (0f64, 0u32);
+    for block in values.chunks(32).step_by(997) {
+        let max = block.iter().fold(0f32, |max, x| max.max(x.abs()));
+        for x in block.iter().filter(|x| max > 0. && x.abs() * 2. >= max) {
+            let bits = (x.to_bits() + (1 << 19)) & !((1 << 20) - 1);
+            offset += f64::from((f32::from_bits(bits) - x).abs() / max);
+            count += 1;
+        }
+    }
+    // Unrelated values average 0.012 or more. Q8_0 of the source gives 0.002
+    // and Q5_K about 0.008.
+    if count > 0 && offset / f64::from(count) > 0.0105 {
+        return false;
+    }
+    snap_mxfp8(values);
+    true
+}
+
+/// One requantized MXFP8 matrix as BF16, which holds every E4M3 value exactly.
+pub(super) fn restore_mxfp8(
+    gguf: &GgufFile,
+    name: &str,
+    device: &MlxDevice,
+) -> mlx_native::Result<MlxBuffer> {
+    let mut wide = gguf.load_tensor_f32(name, device)?;
+    snap_mxfp8(wide.as_mut_slice()?);
+    narrow(device, &wide)
+}
+
+/// Return requantized values to the checkpoint's E4M3 grid. A value large in
+/// its block lands exactly on its source; a small one moves by at most a
+/// sixteenth of itself, below the error its requantization already had.
+fn snap_mxfp8(values: &mut [f32]) {
+    use rayon::prelude::*;
+    const HALF: u32 = 1 << 19;
+    values.par_chunks_mut(1 << 16).for_each(|part| {
+        for block in part.chunks_mut(32) {
+            // E4M3 normals span fourteen octaves below a block's largest.
+            let least = block.iter().fold(0f32, |max, x| max.max(x.abs())) / 8192.;
+            for x in block {
+                *x = if x.abs() < least {
+                    0.
+                } else {
+                    f32::from_bits((x.to_bits() + HALF) & !(2 * HALF - 1))
+                };
+            }
+        }
+    });
+}
+
+/// Logical bytes of one tensor after loading.
+pub(crate) fn served_bytes(
+    spec: &super::weights::TensorSpec,
+    info: &mlx_native::gguf::TensorInfo,
+) -> usize {
+    let elements: usize = info.shape.iter().product();
+    match (spec.role, served_type(spec)) {
+        (TensorRole::ElementwiseF32, _) | (_, Some(GgmlType::F32)) => elements * 4,
+        // A restored grouped projection also keeps its packed decode plane.
+        (_, Some(_))
+            if info.ggml_type != GgmlType::F32 && spec.name.ends_with(".attn_output_a.weight") =>
+        {
+            elements * 4
+        }
+        (_, Some(_)) => elements * 2,
+        _ => info.byte_len,
+    }
+}
+
+fn narrow(device: &MlxDevice, wide: &MlxBuffer) -> mlx_native::Result<MlxBuffer> {
+    let mut out = device.alloc_buffer(
+        wide.element_count() * 2,
+        DType::BF16,
+        wide.shape().to_vec(),
+    )?;
+    for (dst, &src) in out.as_mut_slice::<u16>()?.iter_mut().zip(wide.as_slice::<f32>()?) {
+        *dst = half::bf16::from_f32(src).to_bits();
+    }
     Ok(out)
 }
 
