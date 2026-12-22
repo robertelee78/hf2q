@@ -10,7 +10,8 @@ use anyhow::{ensure, Result};
 
 /// Openings are client boilerplate. Later boundaries belong to one document.
 const DEEPEST: usize = 40_960;
-const ENTRIES: usize = 8;
+const SHALLOWEST: usize = 4096;
+const ENTRIES: usize = 16;
 
 struct Opening {
     key: Key,
@@ -27,9 +28,11 @@ pub(super) struct Shelf {
 }
 
 impl Shelf {
+    /// Space one prompt's copies by a quarter of their depth. Narrow chunks
+    /// then leave at most eight, and cannot evict every other opening.
     pub(super) fn save(&mut self, cache: &Cache, key: Key) -> Result<()> {
         let position = cache.position();
-        if key.vision.is_some() || cache.poisoned || position == 0 || position > DEEPEST {
+        if key.vision.is_some() || cache.poisoned || !(SHALLOWEST..=DEEPEST).contains(&position) {
             return Ok(());
         }
         self.clock += 1;
@@ -40,6 +43,15 @@ impl Shelf {
             .find(|e| e.key == key && e.tokens == tokens)
         {
             entry.used = self.clock;
+            return Ok(());
+        }
+        let previous = self
+            .entries
+            .iter()
+            .filter(|e| e.key == key && tokens.starts_with(&e.tokens))
+            .map(|e| e.tokens.len())
+            .max();
+        if previous.is_some_and(|n| position - n < position / 4) {
             return Ok(());
         }
         let mut total = 0;

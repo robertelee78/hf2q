@@ -136,7 +136,13 @@ impl Turn {
         let prompt = match source {
             PrefixSource::Live | PrefixSource::Prompt => turn.prompt,
             // Resume dropped every later boundary; the last one was restored.
-            PrefixSource::Kept => kept.pop()?,
+            PrefixSource::Kept => {
+                let restored = kept.pop()?;
+                if turn.prompt.position < restored.position {
+                    Self::keep(&mut kept, turn.prompt);
+                }
+                restored
+            }
             // Restoring the shorter checkpoint invalidated the old prompt.
             PrefixSource::Recovery | PrefixSource::EncoderCut => turn.recovery?,
             PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => return None,
@@ -216,32 +222,33 @@ impl Turn {
         if !self.restore_only && !cache.poisoned && matches(cache.position()) {
             return Some((PrefixSource::Live, cache.position()));
         }
+        // Several boundaries can survive. Restore the deepest one: a shorter
+        // hit would silently encode everything between them again.
+        let prompt = self.prompt.position;
         // A cancelled continuation may leave a suspended, encoder-only
         // rollback point. It must never be selected for a short suffix.
-        if matches(self.prompt.position)
-            && (self.prompt.progress.decoder == self.prompt.position
-                || Cut::can_replay(self.prompt.position, input.len()))
-        {
-            return Some((PrefixSource::Prompt, self.prompt.position));
-        }
+        let prompt = (matches(prompt)
+            && (self.prompt.progress.decoder == prompt || Cut::can_replay(prompt, input.len())))
+        .then_some((PrefixSource::Prompt, prompt));
         let kept = self.kept.iter().rev().map(|k| k.position).find(|&n| matches(n));
-        if let Some(anchor) = self.recovery.as_ref() {
-            if matches(anchor.position) && kept.is_none_or(|n| n <= anchor.position) {
-                return Some((PrefixSource::Recovery, anchor.position));
-            }
-        }
-        if let Some(position) = kept {
-            return Some((PrefixSource::Kept, position));
-        }
-        let anchor = self.recovery.as_ref()?;
-        if key.vision.is_some() {
-            return None;
-        }
-        let end = anchor.cut.as_ref()?.end;
-        (end - EXTRA..end)
-            .rev()
-            .find(|&pos| Cut::can_replay(pos, input.len()) && matches(pos))
-            .map(|pos| (PrefixSource::EncoderCut, pos))
+        let anchor = self.recovery.as_ref();
+        let recovery = anchor.map(|a| a.position).filter(|&n| matches(n));
+        let cut = || {
+            let end = anchor.filter(|_| key.vision.is_none())?.cut.as_ref()?.end;
+            (end - EXTRA..end)
+                .rev()
+                .find(|&pos| Cut::can_replay(pos, input.len()) && matches(pos))
+        };
+        // The last of equal positions wins, so list the cheapest restore last.
+        [
+            recovery.is_none().then(cut).flatten().map(|n| (PrefixSource::EncoderCut, n)),
+            recovery.map(|n| (PrefixSource::Recovery, n)),
+            kept.map(|n| (PrefixSource::Kept, n)),
+            prompt,
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|&(_, position)| position)
     }
 
     fn resume(&mut self, cache: &mut Cache, input: &[u32], key: Key) -> Result<Option<PrefixSource>> {

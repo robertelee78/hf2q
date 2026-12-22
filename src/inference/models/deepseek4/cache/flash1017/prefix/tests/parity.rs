@@ -58,7 +58,7 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
     let start = m.cache().snapshot()?;
     let proposals = [989, 20811, 28, 73615, 20255, 14];
     let before = digest(m)?;
-    draft.predict(m, proposals[0])?;
+    draft.predict(m, proposals[0], None)?;
     assert_eq!(digest(m)?, before);
     let err = m
         .verify_block(&proposals[1..], true, Some(&draft))
@@ -83,7 +83,7 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
         for keep in 1..=width {
             m.cache().restore(&start)?;
             if predicted {
-                draft.predict(m, proposals[0])?;
+                draft.predict(m, proposals[0], None)?;
             }
             let (y, taps, pools) = m.verify_block(&proposals[..width], predicted, Some(&draft))?;
             let logits = y.as_logical_slice::<f32>()?;
@@ -140,7 +140,7 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
                     }
                     m.cache().restore(&anchor)?;
                     if predicted {
-                        draft.predict(m, proposals[0])?;
+                        draft.predict(m, proposals[0], None)?;
                     }
                     let (_, mut taps, pools) =
                         m.verify_block(&proposals[..width], predicted, Some(&draft))?;

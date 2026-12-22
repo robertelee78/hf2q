@@ -263,15 +263,17 @@ impl Cohort {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
         };
-        let memory = match memory {
-            None if self.shelf.resume(cache, input, key)? => Some(PrefixSource::Shared),
-            memory => memory,
-        };
         let source = match (memory, &self.store) {
             (None, Some(store)) if previous.as_ref().is_none_or(|turn| turn.key == key) => {
                 store.resume(cache, input, key, schedule)?
             }
             _ => memory,
+        };
+        // A slot or disk checkpoint is this conversation's own, so it reaches
+        // past the opening it shares with others.
+        let source = match source {
+            None if self.shelf.resume(cache, input, key)? => Some(PrefixSource::Shared),
+            source => source,
         };
         let source = match source {
             Some(hit) => hit,
