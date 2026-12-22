@@ -173,7 +173,7 @@ impl Deepseek41LoadedModel {
         );
         let slots = crate::serve::deepseek41_slots(
             admission.as_ref().map_or(EngineMode::SerialFifo, |load| load.config.engine_mode),
-        )?;
+        );
 
         let prepared = artifact::inspect(
             &gguf, &opts.model_path, effective_context, None, admission.is_some(),

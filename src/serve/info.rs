@@ -218,8 +218,11 @@ fn inspect(
     let context = operator_settings::resolve_context_for_gguf(&gguf, requested)
         .map_err(anyhow::Error::msg)?;
     validate_family_context_floor(&gguf, context).map_err(anyhow::Error::msg)?;
-    let engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
+    let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
+    if gguf.metadata_string("general.architecture") == Some("deepseek41") {
+        engine_mode = super::deepseek41_mode(engine_mode);
+    }
     // ADR-062 D1 — report the effective scheduler/slot values and sampling
     // defaults with the origin of each value. `info` has no behavior flags,
     // so this previews the matching bare serve; its CLI `--default-*`
@@ -472,7 +475,7 @@ fn inspect(
                 if let Some(path) = &args.dspark {
                     prepared.check_draft_path(path)?;
                 }
-                let slots = super::deepseek41_slots(engine_mode)?;
+                let slots = super::deepseek41_slots(engine_mode);
                 let (kv_bytes, insufficient) = v41_admission
                     .context("resource_admission_failed: deepseek41 host plan unavailable")?;
                 anyhow::ensure!(
