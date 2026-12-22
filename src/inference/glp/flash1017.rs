@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use mlx_native::gguf::GgufFile;
 
 use super::envelope::{flash1017_checkpoint, Envelope, Target};
-use crate::core::{bounded_file::StableRegularFile, split_artifact::ResolvedSplitBundle};
+use crate::core::bounded_file::StableRegularFile;
 use crate::inference::models::deepseek4::{resource_admission::ResourcePlan, ARCH_DEEPSEEK41};
 
 // ADR-066-c9a-1214-lossless-results.json: the ordered text set, not a
@@ -83,20 +83,44 @@ impl Policy {
     }
 }
 
-pub(crate) fn read_policy(
-    path: &Path,
-    bundle: Option<&ResolvedSplitBundle>,
-    alpha: Option<f32>,
-    gguf: &GgufFile,
-) -> Result<Policy> {
-    let bundle = bundle.context(
-        "--glp cannot yet confirm which checkpoint this GGUF came from; run it without --glp",
-    )?;
-    VerifiedTarget::new(bundle, gguf)?.read_policy(path, alpha)
+pub(crate) fn read_policy(path: &Path, alpha: Option<f32>, gguf: &GgufFile) -> Result<Policy> {
+    VerifiedTarget::new(gguf)?.read_policy(path, alpha)
 }
 
-/// Bound to the retained generation before loading its tensors. Calibration
-/// must use the same checkpoint checks before capture as serving uses on read.
+/// SHA-256 over `output_norm.weight` and then every layer's expert bias, as
+/// little-endian F32. Publishers leave these small tensors unquantized, so they
+/// name the checkpoint whoever made the file and however it is quantized.
+const FLASH_1214_WEIGHTS: &str =
+    "a2099d55909070dfe72146e91eb4799d2747de99831593845006e33be1dcce8c";
+
+fn weights_digest(gguf: &GgufFile) -> Result<String> {
+    use mlx_native::GgmlType;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::FileExt;
+    let mut digest = Sha256::new();
+    let names = std::iter::once("output_norm.weight".to_owned())
+        .chain((0..40).map(|layer| format!("blk.{layer}.exp_probs_b.bias")));
+    for name in names {
+        let info = gguf.tensor_info(&name).with_context(|| format!("missing {name}"))?;
+        let shard = gguf.shard_info(info.shard_index).context("missing shard")?;
+        let mut bytes = vec![0; info.byte_len];
+        gguf.try_clone_shard_file(info.shard_index)?
+            .read_exact_at(&mut bytes, shard.tensor_data_offset + info.offset as u64)?;
+        match info.ggml_type {
+            GgmlType::F32 => digest.update(&bytes),
+            GgmlType::BF16 => {
+                for value in bytes.chunks_exact(2) {
+                    digest.update([0, 0, value[0], value[1]]);
+                }
+            }
+            other => anyhow::bail!("{name} is stored as {other:?}, which hides its exact values"),
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+/// Calibration must use the same checkpoint check before capture as serving
+/// uses on read.
 pub(crate) struct VerifiedTarget {
     checkpoint: super::CheckpointIdentity,
     hidden: u32,
@@ -108,25 +132,14 @@ impl VerifiedTarget {
         crate::serve::api::engine_deepseek41::glp_target(path)
     }
 
-    pub(crate) fn new(bundle: &ResolvedSplitBundle, gguf: &GgufFile) -> Result<Self> {
-        let text = &bundle.manifest().text;
-        let checkpoint = flash1017_checkpoint();
-        let receipt = crate::serve::api::local_artifacts::split_conversion_receipt(bundle)?
-            .context("Flash-1214 GLP needs a checkpoint-bound conversion receipt")?;
-        receipt.source.verify_flash1214()?;
-        if let Some(source) = receipt.source.as_remote() {
-            let declared = super::source_identity::remote_checkpoint(source, gguf)?;
-            checkpoint.validate_for(&declared)?;
-        } else {
-            ensure!(
-                text.identity_sha256 == AUDITED_TEXT,
-                "Flash-1214 GLP on a local snapshot requires the audited C9a text set"
-            );
-        }
-        Ok(Self {
-            checkpoint,
-            hidden: u32::try_from(text.embedding_length)?,
-        })
+    /// The checkpoint is a property of the weights. Any publisher's vanilla
+    /// file, in any quantization, can take the steering made for it.
+    pub(crate) fn new(gguf: &GgufFile) -> Result<Self> {
+        ensure!(
+            weights_digest(gguf).context("identify this model for GLP")? == FLASH_1214_WEIGHTS,
+            "these weights are not DeepSeek-V4.1-Flash-1214, so its GLP vector would not fit them"
+        );
+        Ok(Self { checkpoint: flash1017_checkpoint(), hidden: 5120 })
     }
 
     pub(crate) fn checkpoint(&self) -> &super::CheckpointIdentity {

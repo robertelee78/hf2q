@@ -53,8 +53,7 @@ pub(crate) fn glp_target(
             && cfg.hyper_connection_count == 4,
         "GLP auto selection requires the full Flash-1214 checkpoint geometry"
     );
-    let bundle = artifact::selected_bundle(&gguf, path, &cfg)?;
-    crate::inference::glp::flash1017::VerifiedTarget::new(&bundle, &gguf)
+    crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)
 }
 
 /// Check the reservation before HTTP stream gates and again at worker
@@ -173,7 +172,7 @@ impl Deepseek41LoadedModel {
             &gguf, &opts.model_path, effective_context, None, admission.is_some(),
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
-            .map(|path| crate::inference::glp::flash1017::read_policy(path, prepared.bundle.as_ref(), opts.glp_alpha, &gguf))
+            .map(|path| crate::inference::glp::flash1017::read_policy(path, opts.glp_alpha, &gguf))
             .transpose()
             .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
         let mut loaded = Self::load_prepared(
@@ -200,10 +199,7 @@ impl Deepseek41LoadedModel {
         ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
         let target =
-            crate::inference::glp::flash1017::VerifiedTarget::new(
-                prepared.bundle.as_ref().context("calibration needs a model converted by hf2q")?,
-                &gguf,
-            )?;
+            crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)?;
         let model = Self::load_prepared(path, gguf, prepared, None, 1, None, started)?;
         Ok((model, target))
     }

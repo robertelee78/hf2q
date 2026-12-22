@@ -85,8 +85,7 @@ impl Prepared {
             self.routes.execution.value == Execution::Served,
             "Flash-1214 --kv-graft requires HF2Q_DEEPSEEK41_EXECUTION=served"
         );
-        let bundle = self.bundle.as_ref().context("--kv-graft needs a model converted by hf2q")?;
-        crate::inference::glp::flash1017::VerifiedTarget::new(bundle, gguf)
+        crate::inference::glp::flash1017::VerifiedTarget::new(gguf)
             .context("Flash-1214 graft checkpoint mismatch")?;
         let bank = crate::inference::models::deepseek4::flash1017::graft::Bank::read(
             path, self.context,
@@ -444,7 +443,7 @@ fn validate_weights(gguf: &GgufFile, cfg: &Deepseek4Config) -> Result<(u64, u64)
     Ok((resident, expanded))
 }
 
-pub(super) fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Result<ResolvedSplitBundle> {
+fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Result<ResolvedSplitBundle> {
     // Anchor to the opened member, never re-resolve a public descriptor that
     // a later conversion may already have replaced with a newer generation.
     let first = if is_split_document_path(path) {

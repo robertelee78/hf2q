@@ -312,7 +312,7 @@ fn inspect(
                         reference, &args.model, &architecture,
                     )?;
                     crate::inference::glp::flash1017::read_policy(
-                        &path, prepared.bundle.as_ref(), args.glp_alpha, &gguf,
+                        &path, args.glp_alpha, &gguf,
                     )
                 })
                 .transpose()

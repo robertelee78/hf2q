@@ -48,6 +48,30 @@ manifests, lockfiles, ADRs, and final commits. Machine-managed Claude/Codex
 dual-host guidance belongs in machine-scoped configuration and MUST NOT be
 copied into this checked-in file.
 
+## What hf2q is for
+
+hf2q has two roles:
+
+1. Take safetensors files and, if the user wants, quantize them while
+   converting to GGUF.
+2. Load any GGUF, in any quantization hf2q can parse, for the models it
+   supports, at top speed, and apply the correct GLP to it.
+
+GLP exists so that users can steer the vanilla file they already have, without
+downloading or storing another large one. Therefore:
+
+- Loading, speed, drafting and GLP MUST NOT depend on who made a file, its
+  name, its quantization label, its repository or revision, or hf2q's own
+  metadata and receipts. Decide from the tensors.
+- A checkpoint MUST be identified by its weights, never by paperwork.
+- hf2q MUST refuse a file only when it is damaged or incomplete, uses a storage
+  type hf2q cannot read, is a model hf2q does not implement, or does not fit in
+  memory. The error MUST name the reason.
+- A missing extra, such as a drafter, MUST NOT block a file. Say so in one line.
+- Release approval MUST be preceded by a plain list of everything users would
+  expect to work that is refused, slower, or needs a special setting. Deferred
+  qualification is not an explanation.
+
 ## Non-negotiable product boundaries
 
 - hf2q owns conversion and quantization. Production code MUST NOT shell out
