@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.38]
+
+### Fixed
+
+- Corrective Flash-1214 standalone delivery uses the working Studio build. The final signed executable must pass meaningful-answer and tool-continuation checks before those exact bytes are published; publication no longer rebuilds it.
+- Flash-1214 requests now show real slot, cached/new prefill, decode and terminal activity, including cancellation and errors.
+- Direct serving and owned chat show real loading stages, completed work and the age of the last actual progress update. Unknown work and ETA remain explicit, and startup output hands off safely to the dashboard.
+
 ## [0.1.37]
 
 ### Added
