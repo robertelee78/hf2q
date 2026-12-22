@@ -3,6 +3,7 @@
 //! well as a recovery point inside or before the assistant header. Neither is a
 //! speculative checkpoint or an HTTP admission path.
 
+mod shelf;
 pub(crate) mod cohort;
 mod disk;
 #[cfg(test)]
@@ -74,6 +75,8 @@ pub enum PrefixSource {
     Recovery,
     EncoderCut,
     Disk,
+    /// Copied from another conversation with the same opening.
+    Shared,
 }
 
 pub struct Prefill {
@@ -123,6 +126,8 @@ struct Turn {
 }
 
 const KEPT: usize = 2;
+// A restored encoder-only state must still replay one full decoder span.
+const WINDOW_REPLAY: usize = 512;
 
 impl Turn {
     fn suspend(previous: Option<Self>, source: PrefixSource) -> Option<Self> {
@@ -134,7 +139,7 @@ impl Turn {
             PrefixSource::Kept => kept.pop()?,
             // Restoring the shorter checkpoint invalidated the old prompt.
             PrefixSource::Recovery | PrefixSource::EncoderCut => turn.recovery?,
-            PrefixSource::Cold | PrefixSource::Disk => return None,
+            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => return None,
         };
         Some(Self {
             key: turn.key,
@@ -267,7 +272,7 @@ impl Turn {
                 }
                 cache.restore(anchor)?;
             }
-            PrefixSource::Cold | PrefixSource::Disk => unreachable!(),
+            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => unreachable!(),
         }
         // Anything past the restored cursor is about to be overwritten.
         self.kept.retain(|k| k.position <= position);

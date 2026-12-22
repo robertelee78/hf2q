@@ -136,6 +136,7 @@ pub(super) fn action(
         | PrefixSource::EncoderCut
         | PrefixSource::Prompt
         | PrefixSource::Kept
+        | PrefixSource::Shared
         | PrefixSource::Disk => "recovery-anchor",
     }
 }

@@ -8,7 +8,7 @@ use crate::inference::models::deepseek4::flash1017::{Draft, Flight, ImageSpan};
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    disk, next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
+    disk, next_chunk, shelf, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
     PrefixSource, Snapshot, Turn,
 };
 
@@ -20,6 +20,7 @@ pub(crate) struct Cohort {
     max_rows: usize,
     slots: Vec<Slot>,
     clock: u64,
+    shelf: shelf::Shelf,
     store: Option<disk::Store>,
 }
 
@@ -136,6 +137,7 @@ impl Cohort {
             max_rows,
             slots: (0..count).map(|_| Slot::default()).collect(),
             clock: 0,
+            shelf: Default::default(),
             store,
         })
     }
@@ -260,6 +262,10 @@ impl Cohort {
         let memory = match &mut previous {
             Some(turn) => turn.resume(cache, input, key)?,
             None => None,
+        };
+        let memory = match memory {
+            None if self.shelf.resume(cache, input, key)? => Some(PrefixSource::Shared),
+            memory => memory,
         };
         let source = match (memory, &self.store) {
             (None, Some(store)) if previous.as_ref().is_none_or(|turn| turn.key == key) => {
@@ -399,6 +405,10 @@ impl Cohort {
             !cache.poisoned && position > pending.cursor && position <= pending.boundary(),
             "invalid Flash-1017 prefill progress"
         );
+        let opening = matches!(pending.source, PrefixSource::Cold | PrefixSource::Shared);
+        if opening && position < pending.split {
+            self.shelf.save(cache, pending.key)?;
+        }
         if position == pending.split {
             pending.recovery = Turn::checkpoint(cache, &state.turn)?;
         }

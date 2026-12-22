@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Streamed Flash-1214 replies with tools available, the normal coding-client request, keep DSpark speculation while writing text. The multi-slot scheduler previously fell back to one token per step until a tool call began.
 - Sampled Flash-1214 replies no longer sort the whole vocabulary for each token, and DSpark proposals share the target's randomness, so more of them are accepted. Token probabilities are unchanged; a fixed `seed` gives different text than earlier versions.
 - Flash-1214 conversations keep their cache when a client sends side requests such as titles, recaps or predicted input between turns. When every slot is in use, a new conversation replaces the least recently used one.
+- New Flash-1214 conversations reuse a shared opening, such as a coding client's system prompt, from earlier conversations without taking over their slots.
 - `--glp` keeps the wide Flash-1214 prefill and decode paths, for one or several conversations, instead of disabling them. Steering remains opt-in.
 - Flash-1214 startup remembers verified model file digests and reads a file again only when it changes. New or changed files are checked in parallel with completed bytes and an estimate of the time left.
 - Corrective Flash-1214 standalone delivery uses the working Studio build. The final signed executable must pass meaningful-answer and tool-continuation checks before those exact bytes are published; publication no longer rebuilds it.
