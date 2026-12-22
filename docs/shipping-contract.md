@@ -41,7 +41,7 @@ requires the source-bound plan on the 512 GiB M5 Ultra. Ordinary default routes
 need no performance opt-in or experimental acknowledgement. Native DSpark
 and the verified L40 GLP remain active together at this operating boundary;
 a requested policy never silently disappears. Extended modifier, agentic,
-matched-performance and hardware qualification moves to v0.1.38; this release
+matched-performance and hardware qualification moves to v0.1.39; this release
 does not claim those campaigns passed.
 
 **Anything not listed in Category 1, its explicitly named appendices, or

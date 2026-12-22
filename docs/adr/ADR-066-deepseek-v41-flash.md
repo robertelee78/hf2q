@@ -2,8 +2,8 @@
 
 - **Status:** Accepted; the 2026-12-11 feature-continuity and 2026-12-20 external GLP amendments are design decisions. Implementation, hardware qualification and release acceptance remain open; existing accepted tasks and evidence retain their identity.
 - **Date:** 2026-11-02
-- **Updated:** 2026-12-21 — owner prioritizes corrective v0.1.38 for published Flash-1214 generation, request activity and startup visibility; historical release proof is retained.
-- **Corrective scheduling (2026-12-21):** The operator assigns Q7, E9 and L7 to v0.1.38 (milestone 18). Previously deferred v0.1.38 work is now v0.1.39 (milestone 17); previously planned v0.1.39 work is now v0.1.40 (milestone 16). Earlier release-specific scheduling below is historical, not authority to restore those assignments. The published v0.1.37 generation failure requires a correction; earlier acceptance evidence does not establish that the failing shipping artifact works. This amendment grants neither implementation acceptance nor release closure.
+- **Updated:** 2026-12-22 — corrective v0.1.38 RCA and execution design; cross-family review is required before the corrective tasks become Ready. Historical acceptance does not prove the shipping binary's generation.
+- **Corrective scheduling (2026-12-21; refined 2026-12-22):** The operator assigns Q7, Q8, E9 and L7 to v0.1.38 (milestone 18). Previously deferred v0.1.38 work is now v0.1.39 (milestone 17); previously planned v0.1.39 work is now v0.1.40 (milestone 16). Earlier release-specific scheduling below is historical, not authority to restore those assignments. The published v0.1.37 generation failure requires a correction; earlier acceptance evidence does not establish that the failing shipping artifact works. This amendment grants neither implementation acceptance nor release closure. Q7, E9 and L7 deliver when their implementations and evidence merge to main; Q8's interlock implementation has no predecessor and lands independently, then its final acceptance owns exact-candidate proof and promotion after all four are merged.
 - **Amendment (2026-12-21):** [Owner-approved G6 boundary](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7919609551) retains unfinished G6p–G6s work in v0.1.38 without a B6 pass. [Automatic checkpoint-correct GLP selection](https://github.com/robertelee78/hf2q/issues/1334#issuecomment-7919611884) remains v0.1.37 F7/F8 work.
 - **Priorities (2026-12-16):** owner priority: latest full-quality V4.1-Flash-1214, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
 - **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
@@ -981,16 +981,16 @@ Outcome: The operator can distinguish actual startup work from an opaque elapsed
 Requirement: For corrective v0.1.38, replace the reported 2m41s opaque wait with the actual current stage, completed work where measurable, and age of the last real progress update. Unknown work totals or remaining time MUST be identified honestly; elapsed time, heartbeats and invented percentages MUST NOT masquerade as completed work.
 
 Acceptance:
-- Direct serve and owned-chat startup show real stage transitions and measured completed work when available, including loading and warmup.
+- Direct serve and owned-chat startup show real stage transitions and measured completed work when available, including loading and warmup, and never drop the real Flash-1214 `TextLoad` event because its quant is `MXFP4_MOE`.
 - Work without measurable progress remains explicitly unknown and exposes the age of the last real progress event; readiness is not announced before the actual ready event.
 
 Repository ownership: hf2q.
 
-Validation: Observe the actual startup interface through stage changes and a period without new measurable work; bind displayed stage/count/age to producer events. `src/serve/startup_progress.rs` is the existing structured telemetry contract. Use focused checks and the operator-authorized startup window, not a new benchmark or model campaign.
+Validation: Observe the actual direct-serve and owned-chat startup interfaces with the real Flash-1214 artifact through stage changes and a period without new measurable work; bind displayed stage/count/age to producer events. `src/serve/startup_progress.rs` is the existing structured telemetry contract. Use focused checks and the operator-authorized startup window, not a new benchmark or model campaign.
 
 Priority: Medium; parallel but secondary to Q7.
 
-Delivery boundary: Included in published corrective v0.1.38.
+Delivery boundary: Reviewed implementation and focused evidence merged to main; Q8's final candidate acceptance establishes shipping inclusion.
 
 ## G. V4.1 graph and cache
 
@@ -1761,19 +1761,20 @@ Delivery boundary: Merged to main.
 
 Outcome: Flash-1214 requests show their real slot, prefill/decode progress and terminal activity at ordinary verbosity.
 
-Requirement: For corrective v0.1.38, connect both inflight and serial unary/SSE execution to the existing operator UI lifecycle. Independent source tracing found no `operator_ui` lifecycle producers in `src/serve/api/engine/deepseek41.rs` or `src/serve/api/engine_deepseek41/generate.rs`; logging verbosity or changing a family label alone cannot repair that omission.
+Requirement: For corrective v0.1.38, connect both inflight and serial unary/SSE execution to the existing operator UI lifecycle. Independent source tracing found no `operator_ui` lifecycle producers in `src/serve/api/engine/deepseek41.rs` or `src/serve/api/engine_deepseek41/generate.rs`; logging verbosity or changing a family label alone cannot repair that omission. Make bounded lifecycle state authoritative to the renderer and use the existing channel only as a wake-up, so a full queue cannot drop admission or terminal reconciliation.
 
 Acceptance:
 - Active requests show their physical slot where applicable, cached/new prefill and decode progress independently of tracing verbosity.
 - Completion, cancellation/disconnection and errors produce truthful terminal activity without leaving stale active rows; serial and inflight unary/SSE paths are covered.
+- A full event queue and slow terminal still reconcile each admitted request to a terminal state exactly once without delaying inference.
 
 Repository ownership: hf2q.
 
-Validation: Exercise the normal dashboard during unary/SSE requests and completion/cancel/error flows; compare visible lifecycle with actual request outcomes. Reuse `src/serve/operator_ui.rs` and existing V4.1 finalization checks; do not infer lifecycle activity from log text alone.
+Validation: Exercise the normal dashboard during unary/SSE requests and completion/cancel/error flows, including a full queue and slow terminal; compare visible lifecycle with actual request outcomes. Reuse `src/serve/operator_ui.rs` and existing V4.1 finalization checks; do not infer lifecycle activity from log text alone.
 
 Priority: Medium; parallel but secondary to Q7.
 
-Delivery boundary: Included in published corrective v0.1.38.
+Delivery boundary: Reviewed implementation and focused evidence merged to main; Q8's final candidate acceptance establishes shipping inclusion.
 
 ## C. Conversion
 
@@ -2974,26 +2975,148 @@ Priority: High.
 
 Delivery boundary: Included in a published hf2q release.
 
+### Corrective v0.1.38 RCA and execution decision (2026-12-22)
+
+The [retained RCA](https://github.com/robertelee78/hf2q/issues/1349#issuecomment-7932860368)
+establishes three independent defects, not one generic startup failure:
+
+1. The published embedded GPU library computes incorrect results on the
+   incident M5 Ultra. A fresh matched model request returns sum 80 on the
+   shipping binary and sum 42 on the retained local binary. The same shipping
+   executable returns 42, Paris and HF2Q_OK when only precompiled-library use
+   is disabled. An equal-input 32×32×16 `deepseek41_served_dense_float` probe
+   yields 76 incorrect elements from the published library, zero from the local
+   library and zero from runtime compilation, against an exact integer oracle.
+2. V4.1 serial and inflight request paths omit the operator dashboard's
+   lifecycle producers, leaving real requests invisible.
+3. TextLoad/TextReady surround the whole synchronous load/warmup; spinner ticks
+   and elapsed time do not represent loader progress.
+
+The passing local binary and the published binary had different hashes despite
+identical source trees and native dependency versions. Publication checked
+installation, provenance and signing but did not check generation on the
+shipping executable. The published Metal library also lacks 33 expert exports
+present locally; this is a separate inventory finding, not proof those missing
+exports caused the wrong dense-kernel arithmetic. No evidence yet identifies
+the first divergent operation of the complete model or proves an Apple
+compiler defect.
+
+Execution order is RCA → corrective design → governing ADR updates →
+independent cross-family review → AWA Ready → implementation. All three
+user-visible corrections are mandatory for milestone 18, v0.1.38. Existing Q7,
+E9 and L7 identities remain; Q8 owns the distinct publication boundary. No
+extended benchmark, whole modifier matrix or replacement agent harness is added.
+
+- **Q7 / native numerical correction:** audit every cooperative-tensor kernel
+  reachable from Flash-1214 text, DSpark and GLP (including operands,
+  destinations and lane reductions), and replace every unsupported fixed-layout
+  assumption with the documented capacity, valid-element and
+  multidimensional-coordinate APIs. The audit MUST include
+  `deepseek41_served_dense.metal`, `deepseek41_served_experts.metal`,
+  `deepseek41_served_index.metal` (`served_index_decode`),
+  `deepseek41_decode.metal` (`Lane`, `scores`, `draft_product`, `ds41_split`)
+  and `deepseek41_prefill.metal` (`pf41_row`, `pf41_col`), plus any other
+  reachable served/vision consumer found by call-site analysis. Do not use the
+  newer `linear` layout, which requires deployment target 27.3. Preserve BF16
+  conversion, descriptor, K16 boundaries, partition/fold order, interleaved
+  scheduling, output rounding and launch geometry. Before publishing the
+  native crate, build the precompiled library from the exact native source
+  with the release toolchain (Xcode 26.6 build 17F113, Metal SDK 26.5), run the
+  exact-input kernel oracle on the M5 Ultra, and capture the compiler
+  diagnostic for the served-experts shader. Either make every required AOT
+  export fatal when missing or explicitly declare that shader runtime-compiled
+  and validate that path; retain the compiler/SDK/library identities and the
+  required emitted-function inventory. Repeat the oracle on the library
+  embedded in the signed candidate because the hosted runner image may change.
+  A pass only on the current runtime compiler is insufficient: the original
+  source already passes there. Publish the native change and pin the registry
+  version before accepting the hf2q consumer.
+- **E9 / request activity:** add request-local lifecycle tracking to the shared
+  V4.1 decode state and wire serial/inflight admission, cached/new prefill,
+  physical slot, decoding, completion, cancellation/disconnection and failure.
+  Lifecycle state MUST be bounded and authoritative to the renderer; the
+  existing bounded channel is a wake-up only, because a full queue's
+  `try_send` currently drops `Started` or `Finished` events. The renderer
+  reconciles against that state independently of log verbosity, and a slow
+  terminal or full queue must not lose completion or block inference.
+- **L7 / loading visibility:** extend the existing structured startup events
+  with actual stage/work snapshots from the loader, transfer/residency preparation,
+  companion loading and kernel warmup boundaries that perform the work.
+  Fix the existing rejection of the supported `MXFP4_MOE` quant in
+  `startup_progress::valid_quant` and the owned-chat `wire_valid` filter, which
+  currently drops this model's `TextLoad` event; accept every supported
+  `QuantType`. Show measured completed/total work only when meaningful,
+  otherwise explicit unknown work/remaining time and age since the last real
+  update. Keep liveness separate from completed work; final readiness retains
+  its existing authority. No guessed percentages or arbitrary stall timeout.
+  Accept the change through direct serve and owned chat with the real
+  Flash-1214 artifact.
+- **Q8 / exact-artifact promotion:** separate candidate build/sign from
+  publication. Download and exercise the sealed signed candidate, record its
+  exact hash and semantic outcomes, obtain independent acceptance, then promote
+  those same bytes without rebuilding. This same-executable guarantee applies
+  to the standalone, `install.sh` and `hf2q update` channels; crates.io users
+  compile their own executable and receive source identity plus the
+  layout-independent native fix, not acceptance of their binary. Apply the
+  bounded acceptance to every standalone release from v0.1.38 onward,
+  exercising the affected model or the release's named default model when no
+  specific model is affected. Reuse existing artifact verification, functional
+  harnesses, `test_standalone_release_signing_contract.sh` coverage and AWA
+  evidence references; keep the crates.io credential preflight in the Release
+  workflow. A missing, failed or mismatched acceptance receipt refuses
+  promotion in `release.yml` itself. Ordinary push CI stays lightweight; this
+  is bounded release acceptance, not the deferred QE campaign.
+
+One integration owner owns Cargo pins, release controls and final consumer
+qualification. Native work and the two non-overlapping UI slices may run in
+parallel only after review and AWA readiness; one full-model runtime owns the
+host at a time. Every native change must have its own published dependency proof.
+The final combined candidate is checked through the ordinary operator command,
+not a private diagnostic override.
+
 ### Q7. Correct published Flash-1214 generation on the shipping binary
 
 Outcome: The ordinary published Flash-1214 native DSpark + verified checkpoint-bound GLP path returns meaningful, correct answers rather than garbage or empty completions.
 
-Requirement: Generation correctness is the blocking priority for corrective v0.1.38. The source cause of the published v0.1.37 failure is unresolved; diagnose and fix it without presupposing a tokenizer, reasoning-placement, kernel or packaging cause. Preserve the ordinary default native DSpark + GLP composition and existing capacity and artifact guards; disabling a required feature is not acceptance.
+Requirement: Generation correctness is the blocking priority for corrective v0.1.38. Correct the proven published GPU numerical defect under the execution decision above without claiming the unproven internal compiler/layout mechanism is established. Preserve the ordinary default native DSpark + GLP composition and existing capacity and artifact guards; disabling a required feature or forcing all kernels to runtime compilation is not the permanent repair.
 
 Acceptance:
-- Establish the causal chain from the observed published failure to the defect and repair with retained discriminating evidence; a plausible hypothesis is not a completed root-cause analysis.
-- Before publication, the exact same shipping binary, identified by SHA-256 and distribution provenance, correctly answers the plain `HF2Q_OK` instruction, France/capital and arithmetic prompts, including the retained structured sum-42 request. Structurally valid output with a wrong answer fails.
+- The proven published GPU numerical defect is repaired with retained discriminating evidence. The audit covers every Flash-1214-reachable cooperative-tensor kernel above; a pass on one kernel or one compiler does not close the task.
+- The repaired hf2q implementation correctly answers the plain `HF2Q_OK` instruction, France/capital and arithmetic prompts, including the retained structured sum-42 request, under the ordinary operator launch. Structurally valid output with a wrong answer fails.
 - Ordinary default-thinking and thinking-off requests both produce correct semantic answers; unary and SSE replies remain meaningful and nonempty.
-- Native tools and tool-result continuation work through unary/SSE on that same binary. Response-linked evidence proves native DSpark and the requested verified GLP are active together, with correct prefix reuse and conversation isolation.
-- Retain exact requests, raw responses, binary/dependency/model/GLP identities and effective settings. Source-tree, local-binary or historical v0.1.37 proof cannot substitute for proof on the actual shipping artifact.
+- Native tools and tool-result continuation work through unary/SSE, and response-linked evidence proves native DSpark and the requested verified GLP are active together, with correct prefix reuse and conversation isolation.
+- Retain exact requests, raw responses, binary/dependency/model/GLP identities and effective settings. Source-tree or historical v0.1.37 proof cannot substitute for proof on the tested executable. Q8 owns acceptance of the sealed shipping candidate.
 
-Repository ownership: hf2q; mlx-native only if diagnosis establishes a native cause.
+Repository ownership: hf2q integration owner; mlx-native for the proven GPU defect.
 
-Validation: Use the ordinary operator launch and exact shipping artifact for the bounded semantic and tool/continuation checks above. Compare answers with the instruction, Paris, arithmetic and the requested tool/result contract, not merely HTTP success or JSON validity. Retain the published failures and local/published divergence. No broad modifier matrix, performance campaign or new automatic release gate is required.
+Validation: Use the ordinary operator launch for the bounded semantic and tool/continuation checks above, and retain the published failures, local/published/origin controls and exact-kernel oracle. Compare answers with the instruction, Paris, arithmetic and the requested tool/result contract, not merely HTTP success or JSON validity. Native validation includes the exact release AOT toolchain and compiled-library oracle, required export inventory, and masked tail/production shapes; runtime-local compilation alone is insufficient. No broad modifier matrix or performance campaign is required.
 
-Priority: High; blocking generation correction. E9 and L7 may proceed independently in parallel.
+Priority: High; blocking generation correction. E9 and L7 may proceed independently in parallel after reviewed design and AWA readiness.
 
-Delivery boundary: Included in published corrective v0.1.38 after exact-shipping-binary semantic proof.
+Delivery boundary: Reviewed implementation, published native pin and focused evidence merged to main; Q8's final accepted-candidate promotion establishes shipping inclusion.
+
+### Q8. Promote only the functionally accepted sealed executable
+
+Outcome: The executable users install is the executable whose inference was accepted before publication.
+
+Requirement: For every standalone release from v0.1.38 onward, use the existing standalone candidate build/sign workflow to produce one sealed signed candidate. The release driver obtains bounded semantic proof and independent acceptance for its exact SHA-256, source, native dependency and model/GLP identities before promotion, exercising the affected model or the release's named default model when no specific model is affected. The publication workflow consumes that candidate and verified evidence rather than rebuilding it. The same-executable guarantee covers the standalone, `install.sh` and `hf2q update` channels; crates.io users compile their own binary and receive source identity plus the layout-independent native fix, not functional acceptance of their build. ADR-061's general ad hoc QE playbook remains separate.
+
+Acceptance:
+- A successful bounded semantic and tool/continuation receipt identifies the actual signed candidate; an independent verdict names the same artifact and required cases. HTTP success, version output, schema validity and source equality alone cannot satisfy it.
+- Promotion rejects absent/failed evidence and any candidate hash, source, version or provenance mismatch before publishing either the crate or standalone release.
+- Signing, notarization, package provenance, immutable release assets, fresh installation and public-byte verification retain their existing checks.
+- An unchanged accepted candidate may resume infrastructure-only publication failures; a new build invalidates its functional acceptance and requires new proof.
+- No ordinary push/PR model load, exhaustive QE or benchmark campaign is introduced.
+
+Repository ownership: hf2q integration/release owner.
+
+Validation: Focused release-driver/verifier refusal checks plus a staged candidate → semantic acceptance → same-byte promotion walkthrough; the final v0.1.38 candidate supplies the real-model proof.
+
+Predecessors: none for interlock implementation; final candidate acceptance requires Q7, E9 and L7 merged.
+
+Priority: High.
+
+Delivery boundary: Publication controls merged to main; final accepted-candidate promotion and exact-artifact semantic proof for corrective v0.1.38.
 
 ## Shared schema integration contract
 
