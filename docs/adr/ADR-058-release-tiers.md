@@ -61,13 +61,13 @@ mechanical:
 The historical tier and optional full-qualification rules do not authorize
 publishing a different executable from the one whose generation was accepted.
 For every standalone release from v0.1.38 onward, ADR-061 and ADR-066 Q8
-require a bounded semantic check of the sealed signed candidate and independent
-acceptance before promotion of those exact bytes; exercise the affected model
-or the default model named in `docs/RELEASING.md` when no specific model is affected. A
-rebuilt candidate must be retested. The crates.io channel carries source
-identity and the layout-independent native fix, not acceptance of a
-user-compiled binary. This does not add a whole-family campaign, ordinary
-push/PR model load or performance benchmark.
+require a short functional smoke on the finished signed executable and
+publication of those same bytes. A successful smoke writes a small record;
+publication compares candidate ID, binary checksum, source and version.
+A rebuild requires another test. Normal independent task review remains
+unchanged. There is no comment-certificate or kernel-inventory protocol,
+whole-family campaign or ordinary-push model load. Source builds remain
+separate executables and are not qualified by standalone test results.
 
 ## Consequences
 

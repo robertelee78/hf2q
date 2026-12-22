@@ -2,7 +2,7 @@
 
 - **Status:** Accepted; the 2026-12-11 feature-continuity and 2026-12-20 external GLP amendments are design decisions. Implementation, hardware qualification and release acceptance remain open; existing accepted tasks and evidence retain their identity.
 - **Date:** 2026-11-02
-- **Updated:** 2026-12-22 — corrective v0.1.38 RCA and execution design; cross-family review is required before the corrective tasks become Ready. Historical acceptance does not prove the shipping binary's generation.
+- **Updated:** 2026-12-22 - owner-directed KISS correction: ship the tested Studio build; broader compiler work and comment-certificate protocols are not release prerequisites. Historical acceptance does not prove the shipping binary's generation.
 - **Corrective scheduling (2026-12-21; refined 2026-12-22):** The operator assigns Q7, Q8, E9 and L7 to v0.1.38 (milestone 18). Previously deferred v0.1.38 work is now v0.1.39 (milestone 17); previously planned v0.1.39 work is now v0.1.40 (milestone 16). Earlier release-specific scheduling below is historical, not authority to restore those assignments. The published v0.1.37 generation failure requires a correction; earlier acceptance evidence does not establish that the failing shipping artifact works. This amendment grants neither implementation acceptance nor release closure. Q7, E9 and L7 deliver when their implementations and evidence merge to main; Q8's interlock implementation has no predecessor and lands independently, then its final acceptance owns exact-candidate proof and promotion after all four are merged.
 - **Amendment (2026-12-21):** [Owner-approved G6 boundary](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7919609551) retains unfinished G6p–G6s work in v0.1.38 without a B6 pass. [Automatic checkpoint-correct GLP selection](https://github.com/robertelee78/hf2q/issues/1334#issuecomment-7919611884) remains v0.1.37 F7/F8 work.
 - **Priorities (2026-12-16):** owner priority: latest full-quality V4.1-Flash-1214, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
@@ -2977,148 +2977,77 @@ Delivery boundary: Included in a published hf2q release.
 
 ### Corrective v0.1.38 RCA and execution decision (2026-12-22)
 
-The [retained RCA](https://github.com/robertelee78/hf2q/issues/1349#issuecomment-7932860368)
-establishes three independent defects, not one generic startup failure:
+**Owner amendment: keep delivery simple.** The release MUST ship the executable
+that was actually tested. A broad compiler-portability rewrite is not a
+prerequisite for the corrective release.
 
-1. The published embedded GPU library computes incorrect results on the
-   incident M5 Ultra. A fresh matched model request returns sum 80 on the
-   shipping binary and sum 42 on the retained local binary. The same shipping
-   executable returns 42, Paris and HF2Q_OK when only precompiled-library use
-   is disabled. An equal-input 32×32×16 `deepseek41_served_dense_float` probe
-   yields 76 incorrect elements from the published library, zero from the local
-   library and zero from runtime compilation, against an exact integer oracle.
-2. V4.1 serial and inflight request paths omit the operator dashboard's
-   lifecycle producers, leaving real requests invisible.
-3. TextLoad/TextReady surround the whole synchronous load/warmup; spinner ticks
-   and elapsed time do not represent loader progress.
+The retained local v0.1.37 executable generates correct answers; the published
+executable does not. Both identify the same Rust source and native dependency,
+but contain different GPU libraries. An equal-input dense-kernel probe finds
+76 incorrect elements out of 1,024 in the published library and zero in the
+retained local library. Disabling precompilation in the published executable
+also restores the bounded semantic controls. The exact internal compiler
+mechanism remains unproven; signatures and source equality did not establish
+generation correctness.
 
-The passing local binary and the published binary had different hashes despite
-identical source trees and native dependency versions. Publication checked
-installation, provenance and signing but did not check generation on the
-shipping executable. The published Metal library also lacks 33 expert exports
-present locally; this is a separate inventory finding, not proof those missing
-exports caused the wrong dense-kernel arithmetic. No evidence yet identifies
-the first divergent operation of the complete model or proves an Apple
-compiler defect.
+The attempted coordinate-based native repair also failed that same numerical
+probe when compiled by the old release toolchain. Preserve that investigation
+separately; do not make it a v0.1.38 delivery dependency or claim it repaired
+the shipping failure.
 
-Execution order is RCA → corrective design → governing ADR updates →
-independent cross-family review → AWA Ready → implementation. All three
-user-visible corrections are mandatory for milestone 18, v0.1.38. Existing Q7,
-E9 and L7 identities remain; Q8 owns the distinct publication boundary. No
-extended benchmark, whole modifier matrix or replacement agent harness is added.
+For v0.1.38, retain the published native dependency and build on the Studio's
+working toolchain. Sign and notarize without recompilation. Exercise the
+finished signed executable, then publish those exact bytes. Source builds
+remain distinct executables and are not covered by standalone acceptance;
+other compiler outputs must not be described as qualified by the Studio test.
 
-- **Q7 / native numerical correction:** audit every cooperative-tensor kernel
-  reachable from Flash-1214 text, DSpark and GLP (including operands,
-  destinations and lane reductions), and replace every unsupported fixed-layout
-  assumption with the documented capacity, valid-element and
-  multidimensional-coordinate APIs. The audit MUST include
-  `deepseek41_served_dense.metal`, `deepseek41_served_experts.metal`,
-  `deepseek41_served_index.metal` (`served_index_decode`),
-  `deepseek41_decode.metal` (`Lane`, `scores`, `draft_product`, `ds41_split`)
-  and `deepseek41_prefill.metal` (`pf41_row`, `pf41_col`), plus any other
-  reachable served/vision consumer found by call-site analysis. Do not use the
-  newer `linear` layout, which requires deployment target 27.3. Preserve BF16
-  conversion, descriptor, K16 boundaries, partition/fold order, interleaved
-  scheduling, output rounding and launch geometry. Before publishing the
-  native crate, build the precompiled library from the exact native source
-  with the release toolchain (Xcode 26.6 build 17F113, Metal SDK 26.5), run the
-  exact-input kernel oracle on the M5 Ultra, and capture the compiler
-  diagnostic for the served-experts shader. Either make every required AOT
-  export fatal when missing or explicitly declare that shader runtime-compiled
-  and validate that path; retain the compiler/SDK/library identities and the
-  required emitted-function inventory. Q8 owns the repeat of this oracle on the
-  library embedded in the sealed signed candidate, because the hosted runner
-  image may change. A pass only on the current runtime compiler is
-  insufficient: the original source already passes there. Publish the native
-  change and pin the registry version before accepting the hf2q consumer.
-- **E9 / request activity:** add request-local lifecycle tracking to the shared
-  V4.1 decode state and wire serial/inflight admission, cached/new prefill,
-  physical slot, decoding, completion, cancellation/disconnection and failure.
-  Lifecycle state MUST be bounded and authoritative to the renderer; the
-  existing bounded channel is a wake-up only, because a full queue's
-  `try_send` currently drops `Started` or `Finished` events. The renderer
-  reconciles against that state independently of log verbosity, and a slow
-  terminal or full queue must not lose completion or block inference.
-- **L7 / loading visibility:** extend the existing structured startup events
-  with actual stage/work snapshots from the loader, transfer/residency preparation,
-  companion loading and kernel warmup boundaries that perform the work.
-  Fix the existing rejection of the supported `MXFP4_MOE` quant in
-  `startup_progress::valid_quant` and the owned-chat `wire_valid` filter, which
-  currently drops this model's `TextLoad` event; accept every supported
-  `QuantType`. Show measured completed/total work only when meaningful,
-  otherwise explicit unknown work/remaining time and age since the last real
-  update. Keep liveness separate from completed work; final readiness retains
-  its existing authority. No guessed percentages or arbitrary stall timeout.
-  Accept the change through direct serve and owned chat with the real
-  Flash-1214 artifact.
-- **Q8 / exact-artifact promotion:** separate candidate build/sign from
-  publication. Download and exercise the sealed signed candidate, record its
-  exact hash and semantic outcomes, obtain independent acceptance, then promote
-  those same bytes without rebuilding. This same-executable guarantee applies
-  to the standalone, `install.sh` and `hf2q update` channels; crates.io users
-  compile their own executable and receive source identity plus the
-  layout-independent native fix, not acceptance of their binary. Apply the
-  bounded acceptance to every standalone release from v0.1.38 onward,
-  exercising the affected model or the default model named in
-  `docs/RELEASING.md` when no specific model is affected. Reuse existing
-  artifact verification, functional
-  harnesses, `test_standalone_release_signing_contract.sh` coverage and AWA
-  evidence references; keep the crates.io credential preflight in the Release
-  workflow. A missing, failed or mismatched acceptance receipt refuses
-  promotion in `release.yml` itself. Ordinary push CI stays lightweight; this
-  is bounded release acceptance, not the deferred QE campaign.
-
-One integration owner owns Cargo pins, release controls and final consumer
-qualification. Native work and the two non-overlapping UI slices may run in
-parallel only after review and AWA readiness; one full-model runtime owns the
-host at a time. Every native change must have its own published dependency proof.
-The final combined candidate is checked through the ordinary operator command,
-not a private diagnostic override.
+Q7 establishes correct inference. E9 makes real request/slot activity visible.
+L7 makes real loading progress visible. These changes can proceed independently.
+Q8 prevents an accidental tested-artifact/published-artifact substitution with
+a small successful-smoke record and mandatory checksum comparison, not a new
+comment-certificate or kernel-inventory protocol.
 
 ### Q7. Correct published Flash-1214 generation on the shipping binary
 
-Outcome: The ordinary published Flash-1214 native DSpark + verified checkpoint-bound GLP path returns meaningful, correct answers rather than garbage or empty completions.
+Outcome: Ordinary Flash-1214 serving produces correct, meaningful answers.
 
-Requirement: Generation correctness is the blocking priority for corrective v0.1.38. Correct the proven published GPU numerical defect under the execution decision above without claiming the unproven internal compiler/layout mechanism is established. Preserve the ordinary default native DSpark + GLP composition and existing capacity and artifact guards; disabling a required feature or forcing all kernels to runtime compilation is not the permanent repair.
-
-Acceptance:
-- The proven published GPU numerical defect is repaired with retained discriminating evidence. The audit covers every Flash-1214-reachable cooperative-tensor kernel above; a pass on one kernel or one compiler does not close the task.
-- The repaired hf2q implementation correctly answers the plain `HF2Q_OK` instruction, France/capital and arithmetic prompts, including the retained structured sum-42 request, under the ordinary operator launch. Structurally valid output with a wrong answer fails.
-- Ordinary default-thinking and thinking-off requests both produce correct semantic answers; unary and SSE replies remain meaningful and nonempty.
-- Native tools and tool-result continuation work through unary/SSE, and response-linked evidence proves native DSpark and the requested verified GLP are active together, with correct prefix reuse and conversation isolation.
-- Retain exact requests, raw responses, binary/dependency/model/GLP identities and effective settings. Source-tree or historical v0.1.37 proof cannot substitute for proof on the tested executable. Q8 owns acceptance of the sealed shipping candidate.
-
-Repository ownership: hf2q integration owner; mlx-native for the proven GPU defect.
-
-Validation: Use the ordinary operator launch for the bounded semantic and tool/continuation checks above, and retain the published failures, local/published/origin controls and exact-kernel oracle. Compare answers with the instruction, Paris, arithmetic and the requested tool/result contract, not merely HTTP success or JSON validity. Native validation includes the exact release AOT toolchain and compiled-library oracle, required export inventory, and masked tail/production shapes; runtime-local compilation alone is insufficient. No broad modifier matrix or performance campaign is required.
-
-Priority: High; blocking generation correction. E9 and L7 may proceed independently in parallel after reviewed design and AWA readiness.
-
-Delivery boundary: Reviewed implementation, published native pin and focused evidence merged to main; Q8's final accepted-candidate promotion establishes shipping inclusion.
-
-### Q8. Promote only the functionally accepted sealed executable
-
-Outcome: The executable users install is the executable whose inference was accepted before publication.
-
-Requirement: For every standalone release from v0.1.38 onward, use the existing standalone candidate build/sign workflow to produce one sealed signed candidate. The release driver obtains bounded semantic proof and independent acceptance for its exact SHA-256, source, native dependency and model/GLP identities before promotion, exercising the affected model or the default model named in `docs/RELEASING.md` when no specific model is affected. The publication workflow consumes that candidate and verified evidence rather than rebuilding it. The same-executable guarantee covers the standalone, `install.sh` and `hf2q update` channels; crates.io users compile their own binary and receive source identity plus the layout-independent native fix, not functional acceptance of their build. ADR-061's general ad hoc QE playbook remains separate.
+Requirement: Use the known-working Studio build/toolchain for v0.1.38 and test
+the exact finished signed executable. Preserve default native DSpark, verified
+checkpoint-bound GLP, four slots and 1,048,576 context per slot. Do not disable
+a required feature to obtain a pass. A broader native/compiler rewrite is not
+a release prerequisite.
 
 Acceptance:
-- A successful bounded semantic and tool/continuation receipt identifies the actual signed candidate; an independent verdict names the same artifact and required cases. HTTP success, version output, schema validity and source equality alone cannot satisfy it.
-- Promotion rejects absent/failed evidence and any candidate hash, source, version or provenance mismatch before publishing either the crate or standalone release.
-- For v0.1.38, the exact-input kernel oracle and required-export inventory pass on the library embedded in the sealed candidate, and the receipt binds that library's hash.
-- Signing, notarization, package provenance, immutable release assets, fresh installation and public-byte verification retain their existing checks.
-- An unchanged accepted candidate may resume infrastructure-only publication failures; a new build invalidates its functional acceptance and requires new proof.
-- No ordinary push/PR model load, exhaustive QE or benchmark campaign is introduced.
+- Exact-marker, France/capital and structured arithmetic answers are correct, not merely HTTP-successful or valid JSON.
+- Default-thinking and thinking-off unary/SSE output is meaningful; native tool calls and tool-result continuation work, with correct prefix reuse and conversation isolation.
+- Retained requests, replies, effective settings and binary SHA-256 identify the signed executable actually tested. Repeat the existing published 128K workload on it before claiming the published performance.
 
-Repository ownership: hf2q integration/release owner.
-
-Validation: Focused release-driver/verifier refusal checks plus a staged candidate → semantic acceptance → same-byte promotion walkthrough; the final v0.1.38 candidate supplies the real-model proof.
-
-Predecessors: none for interlock implementation; final candidate acceptance requires Q7, E9 and L7 merged.
-
+Validation: Run the bounded ordinary operator smoke on the signed candidate and retain raw results. No broad modifier matrix or new compiler campaign.
+Delivery boundary: Reviewed implementation and focused evidence merged to main; final shipping inclusion uses Q8.
+Predecessors: none.
 Priority: High.
 
-Delivery boundary: Publication controls merged to main; final accepted-candidate promotion and exact-artifact semantic proof for corrective v0.1.38.
+### Q8. Promote only the functionally accepted signed candidate
+
+Outcome: Users install the same signed executable that passed functional testing.
+
+Requirement: Build once on the working Studio toolchain, then sign/notarize
+without rebuilding. A short local smoke on the downloaded signed candidate
+writes a small tested-artifact record only after success. Publication consumes
+that existing candidate, never a rebuild. `release.yml` itself MUST compare the
+candidate ID, computed executable SHA-256, source and version with that record
+before publishing either the crate or standalone assets.
+
+Acceptance:
+- The smoke checks meaningful answers and unary/SSE tool continuation on the exact signed file; failure produces no successful tested-artifact record.
+- Missing records or mismatched candidate ID, executable hash, source or version refuse publication.
+- Existing signing, notarization, package provenance, credentials, immutable assets and public-byte checks remain intact.
+- No comment-certificate protocol, release-gated kernel inventory, exhaustive QE or ordinary-push model gate is added. Normal independent task review remains unchanged.
+
+Validation: Exercise the short smoke and focused matching/mismatching-artifact refusal cases, then publish the exact successfully tested signed candidate.
+Delivery boundary: Simple promotion controls merged to main and used for corrective v0.1.38 publication.
+Predecessors: none; final candidate contains Q7, E9 and L7.
+Priority: High.
 
 ## Shared schema integration contract
 

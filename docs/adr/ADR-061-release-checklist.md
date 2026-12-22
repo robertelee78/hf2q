@@ -4,7 +4,7 @@
 - **Reviews**: GLM-5.3 via OpenCode, 2026-10-07: SIGN-OFF WITH NOTES, all ten
   notes applied; record in `docs/research/adr061-review-2026-10-07/`
 - **Date**: 2026-10-07
-- **Updated**: 2026-12-22 — exact-shipping-artifact acceptance for every standalone release from v0.1.38 onward per ADR-066 Q7/Q8; design review precedes implementation. The crates.io channel carries source identity and the layout-independent native fix, not acceptance of a user-compiled binary.
+- **Updated**: 2026-12-22 — owner simplifies ADR-066 Q7/Q8: build once, sign, test that signed executable, publish the same bytes. Source-build acceptance is separate.
 - **Deciders**: Robert E. Lee (product owner)
 - **Tags**: release, crates.io, hf2q.us, qualification
 - **Related**: ADR-045 (distribution and `hf2q update`), ADR-058 (release
@@ -36,23 +36,17 @@ Every release MUST follow it. It has three steps:
 1. **Bump and check the crate fits.** Set the new version in `Cargo.toml`
    and refresh `Cargo.lock` on main, then run `cargo package --locked` and
    confirm `target/package/hf2q-<version>.crate` is under 10 MiB.
-2. **Accept and release the same candidate.** For every standalone release
-   from v0.1.38 onward, first build/sign the sealed standalone candidate.
-   Exercise that exact signed executable through the bounded affected-model
-   semantic and tool/continuation checks (or the default model named in
-   `docs/RELEASING.md` when no specific model is affected), then obtain
-   independent acceptance
-   bound to its hash. Publication consumes those same bytes and their verified
-   evidence; it MUST NOT rebuild after functional proof. Missing, failed or
-   mismatched evidence refuses promotion, and `release.yml` itself enforces
-   the receipt so a direct workflow dispatch cannot bypass `release.sh`.
-   The same-executable guarantee applies to the standalone, `install.sh` and
-   `hf2q update` channels; crates.io users compile their own binary and
-   receive source identity plus the layout-independent native fix, not
-   functional acceptance of their build. Signing, notarization, installation
-   and publication-integrity checks remain mandatory. The crates.io credential
-   preflight remains in the Release workflow. If a step fails, the release
-   MUST NOT be un-drafted by hand; fix and requalify as applicable.
+2. **Test and release the same candidate.** Build once, sign and notarize
+   without recompilation, then run the short meaningful-answer and
+   tool-continuation smoke on the finished signed executable. Only a
+   successful smoke writes the small tested-artifact record. `release.yml`
+   compares its candidate ID, actual binary SHA-256, source and version
+   before publishing the existing artifact and packed crate. It MUST NOT
+   rebuild after testing. Existing signing, provenance, installation,
+   credential and public-byte checks remain; normal independent task review
+   is unchanged. No comment-certificate or kernel-inventory release protocol
+   is required. User-compiled source binaries are separate, unqualified
+   executables. A failed draft MUST NOT be made public by hand.
 3. **Update the website.** In hf2q.us, follow `docs/release-activation.md`
    for the new version and deploy.
 
