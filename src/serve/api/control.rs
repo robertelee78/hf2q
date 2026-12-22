@@ -114,6 +114,19 @@ fn loaded_summary_json(summary: &LoadedSummary) -> serde_json::Value {
     })
 }
 
+/// The configuration a loaded model really runs with.
+pub(super) fn resident_config_json(
+    loaded: &crate::serve::multi_model::LoadedEngine<crate::serve::api::engine::Engine>,
+) -> serde_json::Value {
+    let mut identity = loaded.config_identity.clone();
+    if let crate::serve::api::engine::EngineMode::SlotAware { max_slots } =
+        &mut identity.engine_mode
+    {
+        *max_slots = loaded.engine.max_slots();
+    }
+    engine_config_identity_json(&identity)
+}
+
 pub(super) fn engine_config_identity_json(
     identity: &crate::serve::multi_model::EngineConfigIdentity,
 ) -> serde_json::Value {
@@ -181,10 +194,12 @@ pub async fn hf2q_runtime(State(state): State<AppState>) -> Response {
         crate::serve::api::engine::EngineMode::SerialFifo => ("serial_fifo", None, None),
         crate::serve::api::engine::EngineMode::SlotAware { max_slots } => (
             "slot_aware",
-            // A loaded model may run fewer slots than were asked for.
-            Some(engines.iter().fold(max_slots, |slots, loaded| {
-                slots.min(loaded.engine.max_slots())
-            })),
+            // The one loaded model may run fewer slots than were asked for.
+            // With several, each resident entry reports its own.
+            Some(match engines.as_slice() {
+                [loaded] => loaded.engine.max_slots(),
+                _ => max_slots,
+            }),
             Some(state.config.max_slots_origin.as_wire_str()),
         ),
     };
@@ -197,7 +212,7 @@ pub async fn hf2q_runtime(State(state): State<AppState>) -> Response {
                 "quant": engine.quant.as_str(),
                 "bytes_resident": engine.bytes_resident,
                 "generation": engine.generation,
-                "engine_config": engine_config_identity_json(&engine.config_identity),
+                "engine_config": resident_config_json(&engine),
             })
         })
         .collect::<Vec<_>>();

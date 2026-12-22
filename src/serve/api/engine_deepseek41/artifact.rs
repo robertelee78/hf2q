@@ -548,6 +548,10 @@ fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
     )?
     .remove(0)
     .context("the drafter changed while it was read")?;
+    ensure!(
+        !crate::input::hf_download::discard_corrupt_blob(path, &digest),
+        "the downloaded drafter was damaged and has been removed"
+    );
     ensure!(file[0].is_stable()?, "the drafter was replaced while it was read");
     // Restored projections are held unquantized.
     let bytes = match storage {

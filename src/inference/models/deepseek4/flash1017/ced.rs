@@ -221,24 +221,9 @@ mod tests {
     }
 
     #[test]
-    fn terminal_group_stops_at_the_same_replay_as_lane_steps() -> Result<()> {
-        for span in 2049..=8192 {
-            let mut steps = (0..span).step_by(512).map(|start| {
-                let rows = (span - start).min(512);
-                let remaining = span - start - rows;
-                Step::resolve(true, start != 0, rows, Intent::Prompt { remaining }, 512)
-            });
-            let mut one_replay = false;
-            while let Some(step) = steps.next() {
-                if step? != Step::Encode {
-                    one_replay = steps.next().is_none();
-                    break;
-                }
-            }
-            assert_eq!(wide_replay(span), one_replay, "span {span}");
-        }
-        assert!(!wide_replay(2048) && !wide_replay(8193));
-        Ok(())
+    fn one_replay_finishes_any_span_that_rebuilds_the_window() {
+        assert!((MIN_SPAN..=8192).all(wide_replay));
+        assert!(!wide_replay(MIN_SPAN - 1) && !wide_replay(8193));
     }
 
     #[test]

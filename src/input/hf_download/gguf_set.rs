@@ -178,11 +178,20 @@ impl HubGgufSet {
                 )
             },
         )?;
-        for (member, digest) in self.members.iter().zip(digests) {
-            ensure!(
-                digest.as_deref() == Some(member.sha256.as_str()),
-                SetError::Payload(member.filename.clone())
-            );
+        let mut bad = None;
+        for ((member, path), digest) in self.members.iter().zip(paths).zip(digests) {
+            if digest.as_deref() != Some(member.sha256.as_str()) {
+                if digest.is_some_and(|actual| discard_corrupt_blob(path, &actual)) {
+                    tracing::warn!(
+                        "`{}` was damaged and has been removed; start again to download it",
+                        member.filename
+                    );
+                }
+                bad.get_or_insert_with(|| SetError::Payload(member.filename.clone()));
+            }
+        }
+        if let Some(bad) = bad {
+            return Err(bad.into());
         }
         for (prefix, file) in prefixes.iter().zip(&retained) {
             prefix.verify(file)?;
@@ -420,7 +429,26 @@ pub(crate) fn download_set(
         sum.checked_add(bytes)
             .context("uncached set byte sum overflow")
     })?;
-    check_artifact_disk_preflight(&set.repository, &cache_dir, uncached)?;
+    // Bytes an interrupted download left on disk need no new space.
+    let written: u64 = set
+        .members
+        .iter()
+        .filter(|member| {
+            cached_pinned_file(&set.repository, &set.revision, &member.filename).is_none()
+        })
+        .map(|member| {
+            resume::Partial {
+                cache_dir: &cache_dir,
+                repository: &set.repository,
+                revision: &set.revision,
+                filename: &member.filename,
+                bytes: member.bytes,
+                sha256: &member.sha256,
+            }
+            .written()
+        })
+        .sum();
+    check_artifact_disk_preflight(&set.repository, &cache_dir, uncached.saturating_sub(written))?;
     // One model, one bar: count finished members and time the whole transfer.
     let started = std::time::Instant::now();
     let mut estimator = crate::input::transfer_estimate::TransferEstimator::new();

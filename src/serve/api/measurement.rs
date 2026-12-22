@@ -129,7 +129,7 @@ pub(super) fn snapshot(state: &AppState, engines: &[Arc<LoadedEngine<Engine>>]) 
         "engine_generation": loaded.generation,
         "tokenizer_sha256": fingerprints.0,
         "template_sha256": fingerprints.1,
-        "engine_config": super::control::engine_config_identity_json(&loaded.config_identity),
+        "engine_config": super::control::resident_config_json(&loaded),
         "admission": {
             "queue_capacity": state.config.queue_capacity,
             "max_concurrent_requests": state.config.max_concurrent_requests,

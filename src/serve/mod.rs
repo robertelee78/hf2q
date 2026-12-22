@@ -4146,6 +4146,7 @@ fn load_and_spawn_on_route(
             .unwrap_or_default();
         api::engine::LoadedModel::validate_architecture_for_load(&gguf, path)?;
         if arch == "deepseek41" && deepseek41_mode(config.engine_mode) != config.engine_mode {
+            tracing::warn!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
             fitted = multi_model::EngineConfig {
                 engine_mode: deepseek41_mode(config.engine_mode),
                 ..config.clone()

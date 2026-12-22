@@ -160,7 +160,7 @@ impl Target {
         let mut raw = String::new();
         let mut router =
             stream.then(|| StreamRouter::new(REG, params.reasoning_forced_open, Instant::now()));
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = mpsc::channel(4096);
         let mut finish = "length";
         for step in 0..params.max_tokens {
             let mut row: [f32; 64] = logits.as_slice::<f32>()?.try_into()?;
@@ -240,6 +240,7 @@ async fn assemble(rx: mpsc::Receiver<GenerationEvent>) -> Result<Answer> {
         .into_response();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
     let mut answer = Answer::default();
+    let mut calls: Vec<(String, String)> = Vec::new();
     let mut done = false;
     for payload in std::str::from_utf8(&bytes)?
         .lines()
@@ -259,17 +260,19 @@ async fn assemble(rx: mpsc::Receiver<GenerationEvent>) -> Result<Answer> {
         answer
             .reasoning
             .push_str(delta["reasoning_content"].as_str().unwrap_or_default());
-        if let Some(calls) = delta["tool_calls"].as_array() {
-            for call in calls {
-                ensure!(
-                    call["index"] == answer.calls.len() && call["id"].is_string(),
-                    "bad tool delta"
-                );
+        if let Some(deltas) = delta["tool_calls"].as_array() {
+            for call in deltas {
                 let f = &call["function"];
-                answer.calls.push((
-                    f["name"].as_str().unwrap().into(),
-                    serde_json::from_str(f["arguments"].as_str().unwrap())?,
-                ));
+                if let Some(name) = f["name"].as_str() {
+                    ensure!(
+                        call["index"] == calls.len() && call["id"].is_string(),
+                        "bad tool delta"
+                    );
+                    calls.push((name.into(), String::new()));
+                }
+                ensure!(call["index"].as_u64() == (calls.len() as u64).checked_sub(1), "bad tool index");
+                let more = f["arguments"].as_str().unwrap_or_default();
+                calls.last_mut().context("arguments before a name")?.1.push_str(more);
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
@@ -278,6 +281,9 @@ async fn assemble(rx: mpsc::Receiver<GenerationEvent>) -> Result<Answer> {
         }
     }
     ensure!(done && !answer.finish.is_empty(), "missing SSE terminal");
+    for (name, arguments) in calls {
+        answer.calls.push((name.into(), serde_json::from_str(&arguments)?));
+    }
     Ok(answer)
 }
 

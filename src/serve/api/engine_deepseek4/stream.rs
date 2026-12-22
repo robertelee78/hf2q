@@ -746,7 +746,7 @@ mod tests {
             let registration = registry::find_for_architecture(arch).unwrap();
             let reg = Some(&registration);
             let mut router = super::StreamRouter::new(reg, true, Instant::now());
-            let (events, mut rx) = mpsc::channel(64);
+            let (events, mut rx) = mpsc::channel(4096);
             let mut runtime = None;
             let path = format!("src/</｜DSML｜{gap}invoke>\n</｜DSML｜{outer}>/lib.rs");
             let raw = format!(
@@ -767,16 +767,21 @@ mod tests {
             while let Ok(event) = rx.try_recv() {
                 match event {
                     GenerationEvent::Delta { kind: DeltaKind::Reasoning, text } => reasoning.push_str(&text),
-                    GenerationEvent::ToolCallDelta {
-                        index, name: Some(name), arguments: Some(arguments), ..
-                    } => {
-                        assert_eq!(index, calls.len());
-                        calls.push((name, serde_json::from_str::<serde_json::Value>(&arguments).unwrap()));
+                    GenerationEvent::ToolCallDelta { index, name, arguments, .. } => {
+                        if let Some(name) = name {
+                            assert_eq!(index, calls.len());
+                            calls.push((name, String::new()));
+                        }
+                        calls[index].1.push_str(&arguments.unwrap());
                     }
                     _ => panic!("{arch} leaked content or emitted a malformed tool delta"),
                 }
             }
             assert_eq!(reasoning, "inspect");
+            let calls: Vec<_> = calls
+                .into_iter()
+                .map(|(name, text)| (name, serde_json::from_str::<serde_json::Value>(&text).unwrap()))
+                .collect();
             assert_eq!(calls, [
                 ("read_file".to_owned(), serde_json::json!({"path":path})),
                 ("test".to_owned(), serde_json::json!({})),

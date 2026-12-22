@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 
 use super::{
-    download_failed, hub_model_cache_folder, resolve_auth_token, DownloadError,
-    HubTransferProgress, TransferEstimator, CANONICAL_HF_ENDPOINT,
+    download_failed, hub_model_cache_folder, resolve_auth_token, resolve_url, DownloadError,
+    HubTransferProgress, TransferEstimator,
 };
 
 /// Smaller files stay with the Hub client.
@@ -102,8 +102,9 @@ impl Partial<'_> {
         runtime.block_on(self.append(&mut file, kept, progress))?;
         file.sync_all().map_err(download_failed)?;
         drop(file);
-        // Callers check every finished file. Bytes kept from an earlier run are
-        // checked here too, so that a bad one is discarded and not kept forever.
+        // Callers check every finished file and discard a bad one. Bytes kept
+        // from an earlier run are the likely ones to be bad: check them now,
+        // while the file still has its temporary name.
         if kept > 0 {
             let digest = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(
                 &path, self.bytes,
@@ -139,10 +140,7 @@ impl Partial<'_> {
             .user_agent(concat!("hf2q/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(download_failed)?;
-        let url = format!(
-            "{CANONICAL_HF_ENDPOINT}/{}/resolve/{}/{}",
-            self.repository, self.revision, self.filename
-        );
+        let url = resolve_url(self.repository, self.revision, self.filename)?;
         let token = resolve_auth_token();
         let received = AtomicU64::new(at);
         let started = Instant::now();
@@ -154,7 +152,7 @@ impl Partial<'_> {
             from..(from + PIECE).min(self.bytes)
         });
         let mut pieces = futures::stream::iter(ranges)
-            .map(|range| self.piece(&client, &url, token.as_deref(), range, &received))
+            .map(|range| self.piece(&client, url.as_str(), token.as_deref(), range, &received))
             .buffered(TOGETHER);
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/hf2q/v1/runtime` reports the slots a loaded model really uses.
 - Large model downloads use a few ordinary HTTPS ranges, each retried within seconds. One stalled connection no longer pauses the whole transfer for minutes.
 - An interrupted download continues from the bytes on disk, and its checksum is verified before use.
+- A damaged model or drafter file in the download cache is removed and named, so the next start downloads it again. A damaged drafter is replaced during the same start.
+- The free-space check counts bytes an interrupted download already wrote.
 - Download progress covers the whole model instead of one file at a time.
 - DeepSeek V4.1 uses four slots when a larger `max_slots` is saved, instead of refusing to start after the download.
 
