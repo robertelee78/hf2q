@@ -201,9 +201,15 @@ impl DsparkWeights {
         use crate::serve::startup_progress::{load_tensors, LoadStage};
         load_tensors(LoadStage::CompanionLoad, 0, Some(total_tensors));
         for (index, spec) in specs.into_iter().enumerate() {
+            // The same source matrices, requantized. Restore them so that every
+            // drafter reaches the packed kernels.
+            let restore = spec.ggml_type == GgmlType::Q8_0;
             let buffer =
-                mapped
-                    .load_tensor(&spec.name)
+                (if restore {
+                    super::residency::restore_mxfp8(gguf, &spec.name, &device)
+                } else {
+                    mapped.load_tensor(&spec.name)
+                })
                     .map_err(|source| DsparkLoadError::Load {
                         role: ArtifactRole::Drafter,
                         name: spec.name.clone(),
@@ -215,7 +221,7 @@ impl DsparkWeights {
                 Tensor {
                     packed: None,
                     buffer,
-                    ggml_type: spec.ggml_type,
+                    ggml_type: if restore { GgmlType::BF16 } else { spec.ggml_type },
                 },
             );
             let completed = index as u64 + 1;
@@ -225,7 +231,7 @@ impl DsparkWeights {
         }
         Ok(Self {
             config: contract.config.clone(),
-            storage,
+            storage: DsparkStorage::Bf16,
             token_map,
             tensors,
             target,

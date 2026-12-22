@@ -117,11 +117,8 @@ impl Prepared {
         persistent: bool,
         kv_budget: Option<u64>,
     ) -> Result<Option<super::ResourcePlan>> {
-        let glp_qualified = glp.map(|_| {
-            self.scratch_basis(plan.envelope, glp, self.draft.as_ref(), persistent).is_some()
-        });
         if let Some(reason) = self.routes.exclusion(
-            plan.envelope, self.vision.is_some(), glp_qualified, self.graft.is_some(), persistent,
+            plan.envelope, self.vision.is_some(), self.graft.is_some(), persistent,
         ) {
             self.without_draft(reason)?;
         }
@@ -157,23 +154,7 @@ impl Prepared {
         {
             return None;
         }
-        let manifest = self.bundle.as_ref()?.manifest();
-        // Text-only DSpark still requires the audited projector in the same
-        // generation. Its retained FD is verified even while vision is inactive.
-        let projector = match (&self.vision, draft) {
-            (Some(vision), _) => Some(vision.digest()),
-            (None, Some(_)) => manifest.companions.iter()
-                .find(|c| c.role == SplitCompanionRole::VisionProjector)
-                .map(|c| c.file.sha256.as_str()),
-            (None, None) => None,
-        };
-        super::g6::basis(
-            envelope,
-            &manifest.text.identity_sha256,
-            projector,
-            draft.map(|d| d.digest.as_str()),
-            glp,
-        )
+        super::g6::basis(envelope, draft.is_some(), glp)
     }
 
     fn charge(
@@ -301,13 +282,10 @@ pub(super) fn inspect(
     {
         Some(Ok(bundle)) => Some(bundle),
         Some(Err(error)) => {
-            tracing::warn!("running without the DSpark drafter: {error:#}");
+            tracing::warn!("hf2q package details unavailable: {error:#}");
             None
         }
-        None => {
-            tracing::warn!("this GGUF has no hf2q DSpark drafter; replies will be slower");
-            None
-        }
+        None => None,
     };
     ensure!(
         !enable_vision || bundle.is_some(),
@@ -318,19 +296,27 @@ pub(super) fn inspect(
         None => gguf.shard_info(0).and_then(|s| s.path.clone())
             .context("DeepSeek-V4.1 requires file-backed weights")?,
     };
+    let beside = match &bundle {
+        Some(_) => None,
+        None => find_drafter(gguf, &first_shard),
+    };
+    if bundle.is_none() && beside.is_none() {
+        tracing::warn!("no DSpark drafter found beside this model; replies will be slower");
+    }
     let manifest = bundle.as_ref().map(ResolvedSplitBundle::manifest);
     let drafter = manifest.and_then(|m| m.companions.iter()
         .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
-        .map(|c| c.file.sha256.as_str()));
+        .map(|c| c.file.sha256.as_str()))
+        .or(beside.as_ref().map(|draft| draft.digest.as_str()));
     let routes = Routes::resolve(
-        cfg.num_hidden_layers, manifest.map_or("", |m| m.text.identity_sha256.as_str()), drafter, serving,
+        cfg.num_hidden_layers, drafter, serving,
     )?;
     let speculate = routes.speculation.value;
     let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
     let Companions { mut draft, vision, pending } =
         match &bundle {
             Some(bundle) => inspect_companions(gguf, bundle, speculate, enable_vision)?,
-            None => Companions::default(),
+            None => Companions { draft: beside.filter(|_| speculate), ..Default::default() },
         };
     // Info cannot probe Metal. Reserve the worst case for served DSpark;
     // the plain plan and automatic fallback both drop the entire companion.
@@ -498,6 +484,64 @@ pub(super) fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Confi
         );
     }
     Ok(bundle)
+}
+
+/// A drafter published separately, next to the model or in a `dspark` folder.
+/// Its own header proves the geometry and token map; the name only finds it.
+fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
+    let mut folders = Vec::new();
+    for shard in [Some(first_shard.to_owned()), first_shard.canonicalize().ok()] {
+        let Some(folder) = shard.as_deref().and_then(Path::parent).map(Path::to_owned) else {
+            continue;
+        };
+        for base in [Some(folder.as_path()), folder.parent()].into_iter().flatten() {
+            folders.push(base.to_owned());
+            folders.push(base.join("dspark"));
+        }
+    }
+    let mut found: Vec<_> = folders
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            name.ends_with(".gguf") && (name.contains("dspark") || name.contains("dflash"))
+        })
+        .collect();
+    // Unquantized first, then a stable order.
+    found.sort_by_key(|path| {
+        let name = path.to_string_lossy().to_ascii_lowercase();
+        (!name.contains("bf16"), name)
+    });
+    found.dedup();
+    found.into_iter().find_map(|path| match open_drafter(text, &path) {
+        Ok(draft) => {
+            tracing::info!(path = %path.display(), "using the DSpark drafter beside the model");
+            Some(draft)
+        }
+        Err(error) => {
+            tracing::warn!("skipping drafter {}: {error:#}", path.display());
+            None
+        }
+    })
+}
+
+fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
+    let header = dspark::open_header(path, dspark::ArtifactRole::Drafter)?;
+    dspark::inspect_drafter(&header)?;
+    dspark::inspect_target(text)?;
+    let bytes = std::fs::metadata(path)?.len();
+    let mut file = [StableRegularFile::open_operator_path_exact(path, bytes)?
+        .context("the drafter is not a regular file")?];
+    let digest = crate::core::bounded_file::digests::sha256_members(
+        &mut file,
+        crate::serve::api::state::default_cache_dir().as_deref(),
+        |_, _| {},
+    )?
+    .remove(0)
+    .context("the drafter changed while it was read")?;
+    Ok(Companion { header, digest, bytes })
 }
 
 fn inspect_companions(

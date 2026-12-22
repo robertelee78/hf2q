@@ -499,6 +499,17 @@ fn from_mxfp8(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
+/// One requantized MXFP8 matrix as BF16, which holds every E4M3 value exactly.
+pub(super) fn restore_mxfp8(
+    gguf: &GgufFile,
+    name: &str,
+    device: &MlxDevice,
+) -> mlx_native::Result<MlxBuffer> {
+    let mut wide = gguf.load_tensor_f32(name, device)?;
+    snap_mxfp8(wide.as_mut_slice()?);
+    narrow(device, &wide)
+}
+
 /// Return requantized values to the checkpoint's E4M3 grid. A value large in
 /// its block lands exactly on its source; a small one moves by at most a
 /// sixteenth of itself, below the error its requantization already had.
