@@ -13,10 +13,11 @@ use super::super::{
 };
 use super::{Cache, Execution, Key, PrefixSource, Turn};
 use crate::core::{
-    bounded_file::StableRegularFile,
+    bounded_file::{digests::sha256_members, StableRegularFile},
     split_artifact::{text_set_identity, BundleFileRecord},
 };
 use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
+use crate::serve::startup_progress::{load_tensors, LoadStage};
 
 /// Content identity, not provenance. Use the converter's ordered-set domain
 /// and hash each retained file only once. The Engram digest covers its GGUF
@@ -26,6 +27,7 @@ pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIde
         .tensor_info(ENGRAM_TABLE_NAME)
         .context("missing Flash-1017 Engram table")?;
     let mut retained = Vec::with_capacity(gguf.shard_count());
+    let mut names = Vec::with_capacity(gguf.shard_count());
     for index in 0..gguf.shard_count() {
         let info = gguf
             .shard_info(index)
@@ -40,23 +42,35 @@ pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIde
             info.file_len,
         )?
         .context("Flash-1017 member changed before fingerprinting")?;
-        retained.push((file, path, info.file_len));
+        retained.push(file);
+        names.push((path, info.file_len));
     }
+    // Decimal MB: whole-model totals stay exact enough to show real progress.
+    let digests = sha256_members(
+        &mut retained,
+        crate::serve::api::state::default_cache_dir().as_deref(),
+        |done, total| {
+            load_tensors(
+                LoadStage::ModelVerification,
+                done / 1_000_000,
+                Some((total / 1_000_000).max(1)),
+            )
+        },
+    )?;
     let mut members = Vec::with_capacity(retained.len());
-    for (file, path, bytes) in &mut retained {
+    for ((path, bytes), digest) in names.into_iter().zip(digests) {
         members.push(BundleFileRecord {
             name: path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .context("invalid Flash-1017 member name")?
                 .to_owned(),
-            bytes: *bytes,
-            sha256: file
-                .sha256_retained_descriptor()?
+            bytes,
+            sha256: digest
                 .context("Flash-1017 member changed while hashing")?,
         });
     }
-    for (file, _, _) in retained {
+    for file in retained {
         ensure!(
             file.descriptor_is_stable()?,
             "Flash-1017 member changed during set fingerprinting"

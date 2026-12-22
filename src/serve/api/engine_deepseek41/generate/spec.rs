@@ -233,8 +233,9 @@ pub(super) fn run(
             inputs[1..].copy_from_slice(ids);
         } else if predicted {
             let start = Instant::now();
+            let dice = decode.dice(params);
             let (ids, confidence) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
-                draft.predict(model, token)
+                draft.predict(model, token, dice)
             })?;
             let ids = ids.as_logical_slice::<i32>()?;
             ensure!(

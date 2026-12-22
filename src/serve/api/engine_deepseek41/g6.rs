@@ -106,6 +106,15 @@ pub(super) fn basis(
     Some(basis)
 }
 
+/// One authority for both the planned arenas and the session that binds them.
+pub(super) fn wide_solo(basis: ScratchBasis) -> bool {
+    matches!(
+        basis,
+        ScratchBasis::Flash1214FourSlot { dspark: true, .. }
+            | ScratchBasis::Flash1214GlpFourSlot { dspark: true, .. }
+    )
+}
+
 pub(super) fn plan(
     plan: &mut ResourcePlan,
     cfg: &Deepseek4Config,
@@ -114,9 +123,8 @@ pub(super) fn plan(
     let Some(basis) = basis else {
         return Ok(());
     };
-    // Only the plain measured DSpark graph provisions wide solo text prefill.
-    // GLP keeps the generic graph's 2048-row arenas, including DSpark taps.
-    if matches!(basis, ScratchBasis::Flash1214FourSlot { dspark: true, .. }) {
+    // DSpark graphs provision wide solo text prefill, with or without GLP.
+    if wide_solo(basis) {
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
         };
@@ -279,11 +287,13 @@ mod tests {
             };
             validate_device(basis, CHIP).unwrap();
             assert!(validate_device(basis, "Apple M5 Max").is_err());
+            assert_eq!(wide_solo(basis), dspark);
             if dspark {
                 let display = basis.to_string();
                 assert!(display.contains("target-only measured reference="));
                 assert!(display.contains("DSpark additional/derived"));
-                assert!(!display.contains("8192"));
+                assert!(display.contains("8192 solo text Encode"));
+                assert!(display.contains("not a measured combined graph"));
             }
         }
         assert_ne!(GLP_FULL, FULL);

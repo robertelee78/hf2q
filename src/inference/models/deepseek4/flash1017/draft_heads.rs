@@ -19,6 +19,7 @@ impl Encode<'_, '_> {
         first: u32,
         weights: &super::super::dspark::DsparkWeights,
         output: HeadOutput,
+        dice: Option<crate::core::token_noise::Dice>,
     ) -> Result<DraftBlock> {
         let cfg = weights.config();
         let vocab = cfg.vocab_size;
@@ -42,7 +43,31 @@ impl Encode<'_, '_> {
             && self.device.name() == "Apple M5 Ultra";
         #[cfg(test)]
         let distributed = distributed && !trace::capturing() && TEACHER.get().is_none();
+        let dice = dice.filter(|_| matches!(output, HeadOutput::ProposalScratch));
         let logits = self.vocabulary(&normalized, output)?;
+        if let Some(dice) = dice {
+            // The target maximizes logit/T + noise. Scaling the noise instead
+            // gives the same winner and leaves the Markov head unscaled.
+            let len = self.rows * vocab;
+            let mut noise = alloc_host_input(self.device, DType::F32, vec![len], "draft noise")?;
+            let rows = noise.as_mut_slice::<f32>()?.chunks_exact_mut(vocab);
+            for (i, row) in rows.enumerate() {
+                for (out, value) in row.iter_mut().zip(dice.row(i, vocab).iter()) {
+                    *out = value * dice.temperature;
+                }
+            }
+            self.session.barrier_between(&[&logits, &noise], &[&logits]);
+            elementwise_add(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device.metal_device(),
+                &logits,
+                &noise,
+                &logits,
+                len,
+                DType::F32,
+            )?;
+        }
 
         // Confidence uses the pre-norm hidden state. Gather each Markov row
         // directly into its suffix so the final dot spans both inputs once.

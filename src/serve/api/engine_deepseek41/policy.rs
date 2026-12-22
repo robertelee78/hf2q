@@ -5,7 +5,9 @@ use std::time::Duration;
 
 // M5 Ultra prior, ms for the target token plus 0..5 proposed tokens. Scaling
 // every rung to the measured plain cost cancels out of the width comparison.
-const COST: [f32; 6] = [17.7, 25.5, 29.6, 33.6, 36.8, 42.4];
+// Proposal increments are 0.7 of the first measurement: paired sampled runs with
+// identical text were faster at 0.7 than at 1.0 or 1.3, and no faster at 0.5.
+const COST: [f32; 6] = [17.7, 23.2, 26.0, 28.8, 31.1, 35.0];
 
 pub(super) struct PlainCost {
     ms: f32,
@@ -123,7 +125,8 @@ mod tests {
         assert_eq!(p.choose(&[-10.; 5]), 0);
         assert_eq!(p.choose(&[10., 10., -10., 10., 10.]), 2);
         assert_eq!(p.choose(&[10.; 5]), 5);
-        for _ in 0..3 {
+        // One proposed row costs less than before, so it takes one more miss.
+        for _ in 0..4 {
             let depth = p.choose(&[0.9, 10., 10., 10., 10.]);
             assert!(depth > 0);
             p.record(&cost, depth, 0, 1, Duration::from_millis(10));

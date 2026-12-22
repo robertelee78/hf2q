@@ -28,7 +28,7 @@ use crate::core::provenance;
 use crate::inference::gguf_storage;
 use crate::inference::models::deepseek4::{
     cache::flash1017::prefix::{Execution, PrefixSession},
-    resource_admission::{CapacitySnapshot, ResourcePlan, ScratchBasis, SharedKvPlan},
+    resource_admission::{CapacitySnapshot, ResourcePlan, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
 use crate::serve::{
@@ -239,6 +239,16 @@ impl Deepseek41LoadedModel {
                 crate::inference::glp::flash1017::plan(policy, plain, rows, slots)?;
             }
         }
+        if slots > 1 {
+            // The joint worker's openings live outside every slot.
+            use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
+            for plan in std::iter::once(&mut plan).chain(&mut plain) {
+                plan.runtime_reserve_bytes = plan
+                    .runtime_reserve_bytes
+                    .checked_add(BUDGET as u64)
+                    .context("shared prompt opening reserve overflow")?;
+            }
+        }
         if let Some(limit) = limit {
             ensure!(
                 limit == 0 || limit >= plan.planned_kv_bytes,
@@ -306,7 +316,7 @@ impl Deepseek41LoadedModel {
             None => (None, None),
         };
         session.reserve_slots(slots as usize)?;
-        if matches!(plan.scratch_basis, ScratchBasis::Flash1214FourSlot { dspark: true, .. }) {
+        if g6::wide_solo(plan.scratch_basis) {
             session.bind_wide_solo()?;
         }
         Ok(Self {

@@ -250,7 +250,13 @@ impl Worker {
                             .min(6);
                         if width >= draft.block_size() {
                             let seeds = std::array::from_fn(|i| (i < count).then_some(eos));
-                            self.cohort.predict(draft, seeds)?;
+                            // Exercise the sampled head too; it is the default route.
+                            let dice = crate::core::token_noise::Dice {
+                                seed: 0,
+                                index: 0,
+                                temperature: 1.0,
+                            };
+                            self.cohort.predict(draft, seeds, [Some(dice); 4])?;
                         }
                         let decode: Vec<_> = (0..count)
                             .map(|idx| (idx, &prompt[..width], &[] as &[ImageSpan], None))

@@ -24,7 +24,6 @@ impl Block {
 #[derive(Default)]
 pub(in crate::serve::api) struct JointSpec {
     policy: Policy,
-    incremental: usize,
 }
 
 impl JointSpec {
@@ -47,13 +46,6 @@ impl JointSpec {
         let k = draft.block_size().min(5);
         let depth = proposal_depth(k, remaining, available, limit)?;
         if depth == 0 {
-            return Ok(block);
-        }
-        // Keep visible deltas incremental on tool-grammar streams until
-        // their own splitter enters a tool body. Other streams can verify
-        // blocks immediately; publication still waits for settlement.
-        if lookup && decode.output.incremental() {
-            self.incremental += 1;
             return Ok(block);
         }
         if lookup && depth == 5 {
@@ -147,7 +139,6 @@ impl JointSpec {
             copied = decode.activity.copied,
             copy_hits = decode.activity.copy_hits,
             plain = decode.activity.plain,
-            incremental_stream = self.incremental,
             "Flash-1017 joint DSpark target-draw matching"
         );
     }

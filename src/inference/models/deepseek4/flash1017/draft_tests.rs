@@ -176,13 +176,13 @@ impl Draft {
         // A second anchor must not overwrite any still-live part of the first.
         let _other = self.propose(model, 477)?;
         assert_eq!(model.proposal_pool.as_ref().unwrap().free_bytes(), retained);
-        let _ = self.predict(model, 477)?;
+        let _ = self.predict(model, 477, None)?;
         let peak = model.proposal_pool.as_ref().unwrap().free_bytes();
         POISON_SCRATCH.set(true);
-        let prediction = self.predict(model, 3476);
+        let prediction = self.predict(model, 3476, None);
         POISON_SCRATCH.set(false);
         let (ids, confidence) = prediction?;
-        let _ = self.predict(model, 477)?;
+        let _ = self.predict(model, 477, None)?;
         assert_eq!(model.proposal_pool.as_ref().unwrap().free_bytes(), peak);
         for (got, expected) in [
             (&ids, &control.ids),

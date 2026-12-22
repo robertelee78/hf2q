@@ -61,5 +61,6 @@ pub(crate) mod paired_artifact;
 pub mod provenance;
 pub mod sha256;
 pub(crate) mod split_artifact;
+pub(crate) mod token_noise;
 pub mod tokenizer_adapter;
 pub mod traits;

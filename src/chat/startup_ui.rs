@@ -17,7 +17,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use crate::input::transfer_estimate::{TransferEstimate, TransferState, MAX_ETA_SECONDS};
 use crate::serve::startup_progress::{
     format_duration, human_bytes, render_verified_ready, startup_clock_ms,
-    terminal_safe_text as clean, StartupEvent, StartupInbox, StartupSnapshot,
+    terminal_safe_text as clean, LoadStage, StartupEvent, StartupInbox, StartupSnapshot,
 };
 
 const COPPER_256: u8 = 166;
@@ -847,14 +847,38 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 )
             },
         );
+        let eta = self
+            .file_check_eta()
+            .map_or_else(String::new, |eta| format!("{eta}; "));
         format!(
-            "stage elapsed {}; {age}",
+            "{eta}stage elapsed {}; {age}",
             if self.timing_known {
                 format_duration(now.duration_since(self.stage_started))
             } else {
                 "unknown".into()
             }
         )
+    }
+
+    /// Only file checks have uniform work, so only they get an estimate. It
+    /// uses measured bytes at the last real update, never the current clock.
+    fn file_check_eta(&self) -> Option<String> {
+        let Some(StartupEvent::LoadProgress {
+            stage: LoadStage::ModelVerification,
+            completed_tensors: done,
+            total_tensors: Some(total),
+        }) = self.current_event.as_ref()
+        else {
+            return None;
+        };
+        let spent = self
+            .last_real_update
+            .filter(|_| self.timing_known && *done > 0)?
+            .saturating_duration_since(self.stage_started)
+            .as_secs_f64();
+        let left = spent * total.saturating_sub(*done) as f64 / *done as f64;
+        (spent >= 1.0 && left < MAX_ETA_SECONDS as f64)
+            .then(|| format!("about {} left", format_duration(Duration::from_secs_f64(left))))
     }
 
     fn update_live_row(&self, now: Instant) {
@@ -870,8 +894,11 @@ impl<'a, W: Write> StartupUi<'a, W> {
         };
         let (work, eta, detail) = match self.current_event.as_ref() {
             Some(StartupEvent::LoadProgress { stage, completed_tensors, total_tensors }) => (
-                total_tensors.map_or_else(|| "work unknown".into(), |total| format!("{completed_tensors}/{total}")),
-                "ETA unknown".into(),
+                total_tensors.map_or_else(|| "work unknown".into(), |total| match stage {
+                    LoadStage::ModelVerification => stage.amount(*completed_tensors, total),
+                    _ => format!("{completed_tensors}/{total}"),
+                }),
+                self.file_check_eta().unwrap_or_else(|| "ETA unknown".into()),
                 stage.compact_label().into(),
             ),
             Some(StartupEvent::HostedDownloadProgress { completed_bytes, total_bytes, estimate, .. }) => (
@@ -1384,8 +1411,6 @@ mod tests {
 
     #[test]
     fn loading_heartbeats_preserve_counts_and_age_without_claiming_ready() {
-        use crate::serve::startup_progress::LoadStage;
-
         let mut output = Vec::new();
         {
             let mut ui = StartupUi::new(&mut output, false, StartupOutput::Stdout);
@@ -1449,9 +1474,30 @@ mod tests {
     }
 
     #[test]
-    fn malformed_progress_does_not_change_stage_or_restart_progress_age() {
-        use crate::serve::startup_progress::LoadStage;
+    fn file_checks_estimate_from_measured_bytes_and_other_stages_do_not() {
+        let mut output = Vec::new();
+        let mut ui = StartupUi::new(&mut output, false, StartupOutput::Stdout);
+        let start = Instant::now();
+        let at = |ui: &mut StartupUi<_>, stage, done, seconds| {
+            ui.current_event = Some(StartupEvent::LoadProgress {
+                stage,
+                completed_tensors: done,
+                total_tensors: Some(500_000),
+            });
+            ui.timing_known = true;
+            ui.stage_started = start;
+            ui.last_real_update = Some(start + Duration::from_secs(seconds));
+            ui.file_check_eta()
+        };
+        let check = LoadStage::ModelVerification;
+        assert_eq!(at(&mut ui, check, 0, 5), None);
+        assert_eq!(at(&mut ui, check, 1_000, 0), None);
+        assert_eq!(at(&mut ui, check, 125_000, 20).as_deref(), Some("about 1m 00s left"));
+        assert_eq!(at(&mut ui, LoadStage::WeightResidency, 125_000, 20), None);
+    }
 
+    #[test]
+    fn malformed_progress_does_not_change_stage_or_restart_progress_age() {
         let mut output = Vec::new();
         {
             let mut ui = StartupUi::new(&mut output, false, StartupOutput::Stdout);
@@ -1481,7 +1527,6 @@ mod tests {
 
     #[test]
     fn direct_presentation_full_or_closed_keeps_latest_stage_and_final_count() {
-        use crate::serve::startup_progress::LoadStage;
         let inbox = Arc::new(StartupInbox::default());
         let (wake, receiver) = mpsc::sync_channel(1);
         let publisher = DirectStartupPublisher { inbox: inbox.clone(), wake };
@@ -1516,7 +1561,6 @@ mod tests {
 
     #[test]
     fn delayed_producer_age_and_counts_remain_visible_at_eighty_columns() {
-        use crate::serve::startup_progress::LoadStage;
         let terminal = RecordingTerm { columns: 80, ..RecordingTerm::default() };
         let mut output = Vec::new();
         let mut ui = StartupUi::with_draw_target(
@@ -1569,7 +1613,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn direct_startup_eighty_column_pty_preserves_progress_before_handoff() {
-        use crate::serve::startup_progress::LoadStage;
         use std::io::Read;
         use std::os::fd::AsRawFd;
         let (mut master, slave) = startup_pty();
@@ -1631,7 +1674,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn startup_finish_retries_clear_and_listener_line_after_pty_pressure() {
-        use crate::serve::startup_progress::LoadStage;
         use std::io::Read;
         let (mut master, mut slave) = startup_pty();
         let mut full = false;

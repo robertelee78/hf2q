@@ -9,6 +9,7 @@ use super::{
     SamplingParams, TokenLogprobRecord,
 };
 use crate::core::deepseek_v41_encoding::THINK_END;
+use crate::core::token_noise::Dice;
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 
@@ -30,6 +31,8 @@ pub(in crate::serve::api) struct Flash1017State {
     merged: Vec<usize>,
     counts: HashMap<u32, usize>,
     masked_draws: usize,
+    // Shared with the drafter. An unseeded request still gets one identity.
+    seed: u64,
 }
 
 /// The registered close has exactly one '<', at byte zero, so a mismatch
@@ -101,7 +104,61 @@ impl Flash1017State {
             merged,
             counts: HashMap::new(),
             masked_draws: 0,
+            seed: params.seed.unwrap_or_else(|| {
+                use std::hash::{BuildHasher, RandomState};
+                RandomState::new().hash_one(std::process::id())
+            }),
         })
+    }
+
+    /// Randomness for the draw at `index`, or none when it is greedy. Logprob
+    /// requests keep the ordinary sampler, which reports the raw distribution.
+    pub(in crate::serve::api) fn dice(&self, params: &SamplingParams, index: usize) -> Option<Dice> {
+        (self.sampler.temperature >= sampler_pure::SAMPLING_EPS && !params.logprobs).then_some(Dice {
+            seed: self.seed,
+            index,
+            temperature: self.sampler.temperature as f32,
+        })
+    }
+
+    fn sample_shared(
+        &self,
+        params: &SamplingParams,
+        eog: &[u32],
+        logits: &mut [f32],
+        previous: &[u32],
+        dice: Dice,
+    ) -> u32 {
+        use crate::serve::api::grammar::mask;
+        for (&id, &bias) in &params.logit_bias {
+            if let Some(logit) = logits.get_mut(id as usize) {
+                *logit += bias;
+            }
+        }
+        let noise = dice.row(0, logits.len());
+        let sampler = &self.sampler;
+        let grammar = self.runtime.as_ref().zip(params.token_bytes.as_ref());
+        let penalize = |logits: &mut [f32]| {
+            if sampler.repetition_penalty != 1.0 && !previous.is_empty() {
+                let penalty = sampler.repetition_penalty;
+                sampler_pure::apply_repetition_penalty(logits, previous, penalty);
+            }
+        };
+        if sampler_pure::temperature_only(sampler, logits.len()) {
+            penalize(logits);
+            sampler_pure::perturb(logits, sampler.temperature, &noise);
+            return match grammar {
+                Some((runtime, table)) => {
+                    mask::sample_greedy_valid_token(logits, previous, 1.0, runtime, table, eog)
+                }
+                None => sampler_pure::sample_greedy(logits),
+            };
+        }
+        if let Some((runtime, table)) = grammar {
+            mask::mask_invalid_tokens_with_eog(runtime, table, eog, logits);
+        }
+        penalize(logits);
+        sampler_pure::sample_truncated(logits, sampler, &noise)
     }
 
     fn after_reasoning(
@@ -225,14 +282,19 @@ impl Flash1017State {
             .runtime
             .as_ref()
             .is_some_and(|rt| !rt.is_awaiting_trigger());
-        let (id, record) = sample_cpu_logits(
-            logits,
-            params,
-            &self.sampler,
-            previous,
-            self.runtime.as_ref(),
-            eog,
-        )?;
+        let dice = self.dice(params, previous.len());
+        let (id, record) = if let Some(dice) = dice {
+            (self.sample_shared(params, eog, logits, previous, dice), None)
+        } else {
+            sample_cpu_logits(
+                logits,
+                params,
+                &self.sampler,
+                previous,
+                self.runtime.as_ref(),
+                eog,
+            )?
+        };
         // The shared sampler's all-minus-infinity fallback is not a token.
         ensure!(
             logits.get(id as usize).is_some_and(|v| v.is_finite()),

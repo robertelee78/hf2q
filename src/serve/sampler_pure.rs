@@ -433,6 +433,31 @@ pub fn sample_token_from_topk_at_step(
     }
 }
 
+/// Whether only temperature shapes the distribution, so no order is needed.
+pub(crate) fn temperature_only(params: &SamplingParams, vocab: usize) -> bool {
+    (params.top_k == 0 || params.top_k >= vocab) && params.top_p >= 1.0 && params.min_p <= 0.0
+}
+
+/// Turn raw logits into scores whose maximum is a draw from their softmax.
+/// One pass replaces the full vocabulary sort of [`sample_token`].
+pub(crate) fn perturb(logits: &mut [f32], temperature: f64, noise: &[f32]) {
+    let scale = 1.0 / temperature as f32;
+    for (logit, noise) in logits.iter_mut().zip(noise) {
+        *logit = *logit * scale + noise;
+    }
+}
+
+/// The same draw after the canonical top-k, top-p and min-p truncation.
+pub(crate) fn sample_truncated(logits: &[f32], params: &SamplingParams, noise: &[f32]) -> u32 {
+    let mut indexed: Vec<_> = logits.iter().copied().enumerate().collect();
+    prepare_sampling_candidates(&mut indexed, params);
+    indexed
+        .iter()
+        .map(|&(id, logit)| (id, logit + noise[id]))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |(id, _)| id as u32)
+}
+
 fn sample_token_indexed(
     indexed: &mut Vec<(usize, f32)>,
     params: &SamplingParams,

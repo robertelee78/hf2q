@@ -8,7 +8,7 @@ use crate::inference::models::deepseek4::flash1017::{Draft, Flight, ImageSpan};
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    disk, next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
+    disk, next_chunk, shelf, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
     PrefixSource, Snapshot, Turn,
 };
 
@@ -19,12 +19,15 @@ pub(crate) struct Cohort {
     model: Flash1017,
     max_rows: usize,
     slots: Vec<Slot>,
+    clock: u64,
+    shelf: shelf::Shelf,
     store: Option<disk::Store>,
 }
 
 #[derive(Default)]
 struct Slot {
     revision: u64,
+    used: u64,
     turn: Option<Turn>,
 }
 
@@ -133,6 +136,8 @@ impl Cohort {
             model,
             max_rows,
             slots: (0..count).map(|_| Slot::default()).collect(),
+            clock: 0,
+            shelf: Default::default(),
             store,
         })
     }
@@ -179,8 +184,9 @@ impl Cohort {
         &mut self,
         draft: &Draft,
         seeds: [Option<u32>; 4],
+        dice: [Option<crate::core::token_noise::Dice>; 4],
     ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
-        draft.predict_cohort(&mut self.model, seeds)
+        draft.predict_cohort(&mut self.model, seeds, dice)
     }
 
     pub(crate) fn verify(
@@ -204,7 +210,7 @@ impl Cohort {
     }
 
     /// Rank usable E5 anchors, not arbitrary common prefixes. On a cold miss
-    /// prefer an empty slot, otherwise preserve the scheduler's tie order.
+    /// prefer an empty slot, then replace the least recently used conversation.
     pub(crate) fn best_slot(
         &mut self,
         free: &[usize],
@@ -220,7 +226,10 @@ impl Cohort {
             let cached = turn
                 .and_then(|t| t.probe(cache, input, key))
                 .map_or(0, |(_, position)| position);
-            let rank = (cached, turn.is_none());
+            // Do not take over a conversation for less than any slot can load.
+            let cached = if cached > self.shelf.depth(input, key) { cached } else { 0 };
+            let idle = std::cmp::Reverse(self.slots[slot].used);
+            let rank = (cached, turn.is_none(), idle);
             if best.is_none_or(|(_, score)| rank > score) {
                 best = Some((slot, rank));
             }
@@ -249,9 +258,18 @@ impl Cohort {
         );
         let key = Key { vision, ..Key::new(cache, options) };
         let state = &mut self.slots[slot];
+        self.clock += 1;
+        state.used = self.clock;
         let mut previous = state.revoke();
         let memory = match &mut previous {
-            Some(turn) => turn.resume(cache, input, key)?,
+            Some(turn) => {
+                let own = turn.probe(cache, input, key).map_or(0, |(_, position)| position);
+                if own == 0 || own < self.shelf.depth(input, key) {
+                    None
+                } else {
+                    turn.resume(cache, input, key)?
+                }
+            }
             None => None,
         };
         let source = match (memory, &self.store) {
@@ -259,6 +277,12 @@ impl Cohort {
                 store.resume(cache, input, key, schedule)?
             }
             _ => memory,
+        };
+        // A slot or disk checkpoint is this conversation's own, so it reaches
+        // past the opening it shares with others.
+        let source = match source {
+            None if self.shelf.resume(cache, input, key)? => Some(PrefixSource::Shared),
+            source => source,
         };
         let source = match source {
             Some(hit) => hit,
@@ -392,6 +416,10 @@ impl Cohort {
             !cache.poisoned && position > pending.cursor && position <= pending.boundary(),
             "invalid Flash-1017 prefill progress"
         );
+        let opening = matches!(pending.source, PrefixSource::Cold | PrefixSource::Shared);
+        if opening && position < pending.split {
+            self.shelf.save(cache, pending.key)?;
+        }
         if position == pending.split {
             pending.recovery = Turn::checkpoint(cache, &state.turn)?;
         }

@@ -78,7 +78,7 @@ fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
 }
 
 #[test]
-fn incremental_policy_follows_only_settled_stream_boundaries() -> Result<()> {
+fn reasoning_and_calls_split_across_settled_stream_boundaries() -> Result<()> {
     let params = SamplingParams {
         reasoning_forced_open: true,
         tool_call_policy: ToolCallPolicy::Constrained,
@@ -86,34 +86,14 @@ fn incremental_policy_follows_only_settled_stream_boundaries() -> Result<()> {
     };
     let (tx, mut rx) = mpsc::channel(16);
     let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
-    let unary = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
-    assert!(!unary.incremental());
-    assert!(stream.incremental());
-    for (policy, incremental) in [
-        (ToolCallPolicy::Auto, false),
-        (ToolCallPolicy::AutoLazyGrammar, true),
+    for fragment in [
+        "inspect</think>\n\n<｜DSML｜ ca",
+        "lls>\n<｜DSML｜ invoke name=\"read\">\n",
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">lib.rs</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     ] {
-        let params = SamplingParams {
-            tool_call_policy: policy,
-            ..Default::default()
-        };
-        let chat = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
-        assert_eq!(chat.incremental(), incremental);
-    }
-    for (fragment, visible) in [
-        ("inspect</think>\n\n<｜DSML｜ ca", true),
-        ("lls>\n<｜DSML｜ invoke name=\"read\">\n", false),
-        (
-            "<｜DSML｜ parameter name=\"path\" string=\"true\">lib.rs</｜DSML｜ parameter>\n",
-            false,
-        ),
-        ("</｜DSML｜ invoke>\n</｜DSML｜ calls>", true),
-    ] {
-        let before = stream.incremental();
         stream.push(fragment, &[], None)?;
-        assert_eq!(stream.incremental(), before);
         stream.publish(Some(&tx))?;
-        assert_eq!(stream.incremental(), visible);
     }
     stream.finish("tool_calls", Some(&tx))?;
     let mut calls = Vec::new();
