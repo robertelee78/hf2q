@@ -153,7 +153,6 @@ impl Flash1017 {
             && self.slot_count() == MAX_SLOTS
             && self.served.is_some()
             && self.flash
-            && self.glp.is_none()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && self.ctx.device().name() == "Apple M5 Ultra"
     }
@@ -290,7 +289,6 @@ impl Flash1017 {
         let mut seeds = draft.map(|_| [const { None }; MAX_SLOTS]);
         let project = round.is_some()
             && self.served.is_some()
-            && self.glp.is_none()
             && super::super::submission::retained_reference_pipeline_enabled();
         #[cfg(test)]
         let project = project && !trace::capturing();
@@ -599,7 +597,6 @@ impl Flash1017 {
             };
             let decode = graph.served.is_some()
                 && matches!(graph.shape, DeepSeek41Shape::Main)
-                && self.glp.is_none()
                 && lanes.iter().all(|lane| {
                     lane.tokens.len() == 1
                         && lane.image.is_none()
@@ -620,7 +617,6 @@ impl Flash1017 {
                 && lane_budget == 512
                 && graph.served.is_some()
                 && self.flash
-                && self.glp.is_none()
                 && matches!(graph.shape, DeepSeek41Shape::Main)
                 && device.name() == "Apple M5 Ultra"
                 && lanes.iter().all(|lane| {
@@ -630,8 +626,11 @@ impl Flash1017 {
             let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
             // Only the wide four-slot profile includes the compact sweep
             // in its measured reservation. Each lane owns its ID upload.
+            // GLP writes unrounded F32 between layers. A compact residual
+            // would round its result, so steering keeps the wide F32 stream.
             let compact = (whole || full_replay || (sweep && self.solo_rows == 8192))
                 && retain
+                && self.glp.is_none()
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
             #[cfg(test)]
@@ -658,6 +657,7 @@ impl Flash1017 {
                     &mut states,
                     &mut prefix,
                     bank.as_ref(),
+                    self.glp.as_ref().map(steering::Hook::from_policy),
                 )?;
                 if let (Some(draft), Some(seeds), Some(bank)) = (draft, &mut seeds, &mut bank) {
                     for (i, lane) in lanes.iter().enumerate() {
@@ -692,6 +692,7 @@ impl Flash1017 {
                     prefetch.context("missing verification gather")?,
                     &mut prefix,
                     &mut scratch,
+                    self.glp.as_ref().map(steering::Hook::from_policy),
                 );
             }
             let (mut selected, mut pending) = match prefetch {
@@ -731,6 +732,7 @@ impl Flash1017 {
                         &mut mids,
                         self.flash,
                         &mut scratch,
+                        self.glp.as_ref().map(steering::Hook::from_policy),
                     )?;
                     #[cfg(test)]
                     SWEPT.set(SWEPT.get() + 1);

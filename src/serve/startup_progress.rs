@@ -92,6 +92,7 @@ impl TextOnlyReason {
 pub(crate) enum LoadStage {
     Admission,
     Header,
+    ModelVerification,
     ModelLoad,
     GlpBinding,
     WeightCatalog,
@@ -111,10 +112,21 @@ pub(crate) enum LoadStage {
 }
 
 impl LoadStage {
+    /// Completed work in this stage's own unit: MB for file checks, else tensors.
+    pub(crate) fn amount(self, completed: u64, total: u64) -> String {
+        if self == Self::ModelVerification {
+            let gb = |mb: u64| mb as f64 / 1000.0;
+            format!("{:.1}/{:.1} GB checked", gb(completed), gb(total))
+        } else {
+            format!("{completed}/{total} tensors completed")
+        }
+    }
+
     pub(crate) const fn compact_label(self) -> &'static str {
         match self {
             Self::Admission => "model admission",
             Self::Header => "GGUF metadata",
+            Self::ModelVerification => "checking files",
             Self::ModelLoad => "weights/tokenizer",
             Self::GlpBinding => "GLP binding",
             Self::WeightCatalog => "tensor catalog",
@@ -138,6 +150,7 @@ impl LoadStage {
         match self {
             Self::Admission => "checking model and companion admission",
             Self::Header => "validating GGUF metadata",
+            Self::ModelVerification => "checking new or changed model files",
             Self::ModelLoad => "loading model weights and tokenizer",
             Self::GlpBinding => "binding GLP weights",
             Self::WeightCatalog => "validating weight catalog",
@@ -472,9 +485,15 @@ impl StartupEvent {
                 completed_tensors,
                 total_tensors,
             } => match total_tensors {
+                Some(total) if *stage == LoadStage::ModelVerification => format!(
+                    "load: {}; {}",
+                    stage.label(),
+                    stage.amount(*completed_tensors, *total)
+                ),
                 Some(total) => format!(
-                    "load: {}; {completed_tensors}/{total} tensors completed; ETA unknown",
-                    stage.label()
+                    "load: {}; {}; ETA unknown",
+                    stage.label(),
+                    stage.amount(*completed_tensors, *total)
                 ),
                 None => format!("load: {}; work unknown; ETA unknown", stage.label()),
             },

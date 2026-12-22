@@ -38,6 +38,7 @@ impl<'a> Encode<'a, '_> {
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
         prefix: &mut Option<mlx_native::CommandEncoder>,
         bank: Option<&draft::PackedTaps>,
+        glp: Option<steering::Hook<'_>>,
     ) -> Result<()> {
         // Encode layer zero while the reader gathers later layers. Join
         // before any Engram consumer or submission, including during verify.
@@ -63,6 +64,7 @@ impl<'a> Encode<'a, '_> {
                 LayerRows::Ready(selected),
                 width,
                 Capture::Singletons(bank),
+                glp,
             )?;
             if let Some(read) = pending.take() {
                 selected = read.wait()?;
@@ -111,10 +113,13 @@ impl<'a> Encode<'a, '_> {
         selected: LayerRows<'_>,
         width: usize,
         capture: Capture<'_>,
+        glp: Option<steering::Hook<'_>>,
     ) -> Result<()> {
         let Batch { input, attn, ffn } = batch;
         let n = input.shape()[0];
         self.rows = n;
+        // Steering is row-local: every hook covers all packed rows at once.
+        let coefficients = self.standard_coefficients(layer, glp)?;
         let injected = self.layer_engram(layer, input, selected, width, None)?;
         let state = injected.as_ref().unwrap_or(input);
         match capture {
@@ -138,14 +143,17 @@ impl<'a> Encode<'a, '_> {
         let y = self
             .packed_attention(layer, &x, lanes, phases)
             .with_context(|| format!("V4.1 joint attention at layer {layer}"))?;
+        self.steer_standard(layer, glp, coefficients.as_ref(), &y, false)?;
         let state = self.hc_post(state, &y, &post, &comb)?;
         let (x, post, comb) = self.hc_pre(layer, "ffn", &state, attn, ffn)?;
         let y = self
-            .ffn(layer, &x, None, &mut None, None)
+            .ffn(layer, &x, None, &mut None, glp)
             .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
+        self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         self.hc_post_into(&state, &y, &post, &comb, input)?;
         self.session.barrier();
-        Ok(())
+        self.steer(layer, glp, GlpHookPoint::ResidualStreamPostLayer, input)?;
+        self.steer_standard(layer, glp, coefficients.as_ref(), input, true)
     }
     pub(super) fn publish_rows(
         &mut self,

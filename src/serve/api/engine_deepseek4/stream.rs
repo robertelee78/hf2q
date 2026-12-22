@@ -307,14 +307,6 @@ pub(in crate::serve::api) struct StreamRouter {
 }
 
 impl StreamRouter {
-    /// Only settled fragments pass through this splitter. A partial opening
-    /// marker still belongs to the visible stream, not a deferred tool body.
-    pub(in crate::serve::api) fn in_tool_call(&self) -> bool {
-        self.tools
-            .as_ref()
-            .is_some_and(ToolCallSplitter::in_tool_call)
-    }
-
     pub(in crate::serve::api) fn new(
         registration: Option<&ModelRegistration>,
         reasoning_forced_open: bool,

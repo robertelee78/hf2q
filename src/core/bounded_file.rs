@@ -6,6 +6,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
+pub(crate) mod digests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StableFileIdentity {
     device: u64,

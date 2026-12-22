@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Streamed Flash-1214 replies with tools available, the normal coding-client request, keep DSpark speculation while writing text. The multi-slot scheduler previously fell back to one token per step until a tool call began.
+- `--glp` keeps the wide Flash-1214 prefill and decode paths, for one or several conversations, instead of disabling them. Steering remains opt-in.
+- Flash-1214 startup remembers verified model file digests and reads a file again only when it changes. New or changed files are checked in parallel with completed bytes and an estimate of the time left.
 - Corrective Flash-1214 standalone delivery uses the working Studio build. The final signed executable must pass meaningful-answer and tool-continuation checks before those exact bytes are published; publication no longer rebuilds it.
 - Flash-1214 requests now show real slot, cached/new prefill, decode and terminal activity, including cancellation and errors.
 - Direct serving and owned chat show real loading stages, completed work and the age of the last actual progress update. Unknown work and ETA remain explicit, and startup output hands off safely to the dashboard.

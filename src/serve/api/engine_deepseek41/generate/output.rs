@@ -69,10 +69,6 @@ impl ReasoningUsage {
 
 
 impl Output {
-    pub(super) fn incremental(&self) -> bool {
-        self.tool_grammar && self.stream.as_ref().is_some_and(|s| !s.in_tool_call())
-    }
-
     pub(super) fn new(
         params: &SamplingParams,
         registration: Option<&'static ModelRegistration>,

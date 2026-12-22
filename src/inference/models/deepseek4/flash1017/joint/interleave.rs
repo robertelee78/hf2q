@@ -159,7 +159,12 @@ impl Flash1017 {
             };
             if first == 0 {
                 graph.prepare_phases(&head.rotary, start)?;
-                head.state = Some(graph.embed_compact(tokens, &mut upload, None)?);
+                // Steered values are unrounded F32; see the joint compact path.
+                head.state = Some(if self.glp.is_some() {
+                    graph.embed_target(tokens, None)?
+                } else {
+                    graph.embed_compact(tokens, &mut upload, None)?
+                });
             }
             if decoder {
                 let input = head.state.take().unwrap();
@@ -185,7 +190,7 @@ impl Flash1017 {
                     source,
                     width,
                     self.flash,
-                    None,
+                    self.glp.as_ref().map(steering::Hook::from_policy),
                     head.seed.as_ref().map(draft::Seed::taps),
                     None,
                     false,

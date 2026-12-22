@@ -64,6 +64,7 @@ impl Tails {
         prefetch: EngramPrefetch<'_>,
         prefix: &mut Option<mlx_native::CommandEncoder>,
         scratch: &mut MlxBufferPool,
+        glp: Option<steering::Hook<'_>>,
     ) -> Result<()> {
         let mut inputs = [const { None }; MAX_SLOTS];
         let mut ends = [0; MAX_SLOTS];
@@ -91,7 +92,7 @@ impl Tails {
                     binding,
                     width,
                     true,
-                    None,
+                    glp,
                     Some(seed.taps()),
                     None,
                     false,
@@ -108,6 +109,7 @@ impl Tails {
                     binding,
                     width,
                     packed::Capture::Verify(seeds),
+                    glp,
                 )?;
                 Residual::Shared(batch)
             };
@@ -137,6 +139,7 @@ impl Tails {
                 width,
                 last,
                 overlap && first != 0,
+                glp,
             )?;
             if (overlap && first == 0) || (!overlap && last) {
                 let read = pending.take().context("verification gather already joined")?;
@@ -191,6 +194,7 @@ impl Tails {
         width: usize,
         last: bool,
         prepared: bool,
+        glp: Option<steering::Hook<'_>>,
     ) -> Result<()> {
         fn rows(binding: &mut gather::TailRows, prepared: bool) -> LayerRows<'_> {
             if prepared {
@@ -223,7 +227,7 @@ impl Tails {
                         rows(binding, prepared),
                         width,
                         true,
-                        None,
+                        glp,
                         Some(seed.taps()),
                         None,
                         false,
@@ -243,6 +247,7 @@ impl Tails {
                         rows(binding, prepared),
                         width,
                         packed::Capture::Verify(seeds),
+                        glp,
                     )?;
                 }
                 graph.publish_rows(lanes, &batch, states)?;
