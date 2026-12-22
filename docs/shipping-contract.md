@@ -2,10 +2,10 @@
 
 > Terminology: "the peer" = llama.cpp, the pinned upstream GGUF engine (see NOTICE, data/llama_cpp_pin.txt).
 
-Release line described by this checkout: `v0.1.38`. Treat it as a release
+Release line described by this checkout: `v0.1.39`. Treat it as a release
 candidate until exact-artifact release proof establishes public availability.
 
-This document defines the public hf2q product surface for `v0.1.38`. It also defines
+This document defines the public hf2q product surface for `v0.1.39`. It also defines
 the policy each environment variable is classified under. Per-variable
 effects live in `docs/operator-env-vars.md`; this document sits one level above
 and defines *what is supported*.
@@ -41,7 +41,7 @@ requires the source-bound plan on the 512 GiB M5 Ultra. Ordinary default routes
 need no performance opt-in or experimental acknowledgement. Native DSpark
 and the verified L40 GLP remain active together at this operating boundary;
 a requested policy never silently disappears. Extended modifier, agentic,
-matched-performance and hardware qualification moves to v0.1.39; this release
+matched-performance and hardware qualification moves to v0.1.40; this release
 does not claim those campaigns passed.
 
 The v0.1.38 corrective candidate keeps those inference defaults and uses the
@@ -51,6 +51,13 @@ visibility are included. Publication requires meaningful-answer and native
 tool-continuation checks on the final signed file; HTTP success or signatures
 alone do not establish working inference. User-compiled source binaries are
 separate and are not qualified by the standalone result.
+
+The v0.1.39 release streams DeepSeek V4.1 tool calls while the model writes
+them, reads tool results in fewer steps, and makes large downloads resumable
+and self-repairing. DeepSeek V4.1 serves at most four conversations at once; a
+larger saved `max_slots` uses four and says so. GLP remains opt-in through
+`--glp`. `hf2q convert` for V4.1 accepts only the DeepSeek-V4.1-Flash-1214
+source release; that limit does not apply to serving other publishers' GGUFs.
 
 **Anything not listed in Category 1, its explicitly named appendices, or
 Categories 2–3 below may be removed or relocated without notice** — it is not
