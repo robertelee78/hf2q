@@ -19,12 +19,14 @@ pub(crate) struct Cohort {
     model: Flash1017,
     max_rows: usize,
     slots: Vec<Slot>,
+    clock: u64,
     store: Option<disk::Store>,
 }
 
 #[derive(Default)]
 struct Slot {
     revision: u64,
+    used: u64,
     turn: Option<Turn>,
 }
 
@@ -133,6 +135,7 @@ impl Cohort {
             model,
             max_rows,
             slots: (0..count).map(|_| Slot::default()).collect(),
+            clock: 0,
             store,
         })
     }
@@ -179,8 +182,9 @@ impl Cohort {
         &mut self,
         draft: &Draft,
         seeds: [Option<u32>; 4],
+        dice: [Option<crate::core::token_noise::Dice>; 4],
     ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
-        draft.predict_cohort(&mut self.model, seeds)
+        draft.predict_cohort(&mut self.model, seeds, dice)
     }
 
     pub(crate) fn verify(
@@ -204,7 +208,7 @@ impl Cohort {
     }
 
     /// Rank usable E5 anchors, not arbitrary common prefixes. On a cold miss
-    /// prefer an empty slot, otherwise preserve the scheduler's tie order.
+    /// prefer an empty slot, then replace the least recently used conversation.
     pub(crate) fn best_slot(
         &mut self,
         free: &[usize],
@@ -220,7 +224,8 @@ impl Cohort {
             let cached = turn
                 .and_then(|t| t.probe(cache, input, key))
                 .map_or(0, |(_, position)| position);
-            let rank = (cached, turn.is_none());
+            let idle = std::cmp::Reverse(self.slots[slot].used);
+            let rank = (cached, turn.is_none(), idle);
             if best.is_none_or(|(_, score)| rank > score) {
                 best = Some((slot, rank));
             }
@@ -249,6 +254,8 @@ impl Cohort {
         );
         let key = Key { vision, ..Key::new(cache, options) };
         let state = &mut self.slots[slot];
+        self.clock += 1;
+        state.used = self.clock;
         let mut previous = state.revoke();
         let memory = match &mut previous {
             Some(turn) => turn.resume(cache, input, key)?,

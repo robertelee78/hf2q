@@ -69,6 +69,8 @@ pub enum PrefixSource {
     Cold,
     Live,
     Prompt,
+    /// An earlier boundary kept while a side request extended the slot.
+    Kept,
     Recovery,
     EncoderCut,
     Disk,
@@ -114,13 +116,22 @@ struct Turn {
     restore_only: bool,
     prompt: Snapshot,
     recovery: Option<Snapshot>,
+    // Clients interleave side requests (titles, recaps, predicted input) with
+    // the conversation. Those extend this slot past a boundary that the next
+    // real turn still shares, so keep the newest ones in position order.
+    kept: Vec<Snapshot>,
 }
+
+const KEPT: usize = 2;
 
 impl Turn {
     fn suspend(previous: Option<Self>, source: PrefixSource) -> Option<Self> {
         let turn = previous?;
+        let mut kept = turn.kept;
         let prompt = match source {
             PrefixSource::Live | PrefixSource::Prompt => turn.prompt,
+            // Resume dropped every later boundary; the last one was restored.
+            PrefixSource::Kept => kept.pop()?,
             // Restoring the shorter checkpoint invalidated the old prompt.
             PrefixSource::Recovery | PrefixSource::EncoderCut => turn.recovery?,
             PrefixSource::Cold | PrefixSource::Disk => return None,
@@ -130,6 +141,7 @@ impl Turn {
             restore_only: true,
             prompt,
             recovery: None,
+            kept,
         })
     }
 
@@ -152,14 +164,39 @@ impl Turn {
         key: Key,
         recovery: Option<Snapshot>,
     ) -> Result<()> {
-        let recovery = recovery.or(prior.take().map(|t| t.prompt));
+        let (mut kept, prompt) = match prior.take() {
+            Some(turn) => (turn.kept, Some(turn.prompt)),
+            None => (Vec::new(), None),
+        };
+        let recovery = match recovery {
+            Some(recovery) => {
+                if let Some(prompt) = prompt {
+                    Self::keep(&mut kept, prompt);
+                }
+                Some(recovery)
+            }
+            None => prompt,
+        };
+        kept.drain(..kept.len().saturating_sub(KEPT));
         *prior = Some(Self {
             key,
             restore_only: false,
             prompt: cache.snapshot()?,
             recovery,
+            kept,
         });
         Ok(())
+    }
+
+    /// Only complete decoder states can restart an arbitrary short suffix.
+    fn keep(kept: &mut Vec<Snapshot>, anchor: Snapshot) {
+        if anchor.progress.decoder != anchor.position {
+            return;
+        }
+        let at = kept.partition_point(|k| k.position < anchor.position);
+        if kept.get(at).is_none_or(|k| k.position != anchor.position) {
+            kept.insert(at, anchor);
+        }
     }
 
     fn probe(&self, cache: &Cache, input: &[u32], key: Key) -> Option<(PrefixSource, usize)> {
@@ -182,10 +219,16 @@ impl Turn {
         {
             return Some((PrefixSource::Prompt, self.prompt.position));
         }
-        let anchor = self.recovery.as_ref()?;
-        if matches(anchor.position) {
-            return Some((PrefixSource::Recovery, anchor.position));
+        let kept = self.kept.iter().rev().map(|k| k.position).find(|&n| matches(n));
+        if let Some(anchor) = self.recovery.as_ref() {
+            if matches(anchor.position) && kept.is_none_or(|n| n <= anchor.position) {
+                return Some((PrefixSource::Recovery, anchor.position));
+            }
         }
+        if let Some(position) = kept {
+            return Some((PrefixSource::Kept, position));
+        }
+        let anchor = self.recovery.as_ref()?;
         if key.vision.is_some() {
             return None;
         }
@@ -201,8 +244,19 @@ impl Turn {
             return Ok(None);
         };
         match source {
-            PrefixSource::Live => cache.restore_history()?,
+            PrefixSource::Live => {
+                cache.restore_history()?;
+                // This suffix may be a side request. Keep the reply's end,
+                // which the next real turn extends instead.
+                if position > self.prompt.position {
+                    Self::keep(&mut self.kept, cache.snapshot()?);
+                }
+            }
             PrefixSource::Prompt => cache.restore(&self.prompt)?,
+            PrefixSource::Kept => {
+                self.kept.retain(|k| k.position <= position);
+                cache.restore(self.kept.last().context("missing kept anchor")?)?;
+            }
             PrefixSource::Recovery | PrefixSource::EncoderCut => {
                 let anchor = self.recovery.as_mut().context("missing recovery anchor")?;
                 if source == PrefixSource::EncoderCut {
@@ -215,6 +269,8 @@ impl Turn {
             }
             PrefixSource::Cold | PrefixSource::Disk => unreachable!(),
         }
+        // Anything past the restored cursor is about to be overwritten.
+        self.kept.retain(|k| k.position <= position);
         Ok(Some(source))
     }
 }

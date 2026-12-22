@@ -10,6 +10,7 @@ pub(in crate::serve::api) use spec::joint::{Block, JointSpec};
 #[cfg(test)]
 mod f5_tests;
 
+use crate::core::token_noise::Dice;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
@@ -289,6 +290,11 @@ impl Decode {
         if let Some((started, _)) = self.prefill {
             self.ui.decode(self.generated.len(), self.max_tokens, started.elapsed());
         }
+    }
+
+    /// The drafter's copy of the randomness for the next target draws.
+    pub(in crate::serve::api) fn dice(&self, params: &SamplingParams) -> Option<Dice> {
+        self.sampler.dice(params, self.generated.len())
     }
 
     fn draw(

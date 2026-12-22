@@ -49,7 +49,7 @@ fn trained_interleaved_prefill() -> Result<()> {
                         (s, &ids[offset..offset + 3], empty, None)
                     })
                     .collect();
-                let proposal = draft.predict_cohort(model, seeds)?;
+                let proposal = draft.predict_cohort(model, seeds, [None; 4])?;
                 for (tokens, confidence) in proposal.into_iter().flatten() {
                     digest.update(bytemuck::cast_slice::<_, u8>(
                         tokens.as_logical_slice::<i32>()?,

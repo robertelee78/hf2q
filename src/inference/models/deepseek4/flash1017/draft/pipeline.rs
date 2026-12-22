@@ -11,6 +11,7 @@ impl Draft {
         &self,
         model: &mut Flash1017,
         seeds: [Option<u32>; 4],
+        dice: [Option<crate::core::token_noise::Dice>; 4],
     ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
         // A second forecast supersedes any unread seed, including on failure.
         if let Some(scratch) = &mut model.encode_scratch {
@@ -30,7 +31,7 @@ impl Draft {
         if !pipeline {
             for (slot, first) in seeds.into_iter().enumerate() {
                 if let Some(token) = first {
-                    predictions[slot] = Some(self.predict_at(model, slot, token)?);
+                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot])?);
                 }
             }
             return Ok(predictions);
@@ -94,6 +95,7 @@ impl Draft {
                         None,
                         Some(&rotary),
                         HeadOutput::ProposalScratch,
+                        dice[slot],
                         lead.then(|| free.next().expect("reserved attention lead")),
                     )?
                     .context("missing DSpark proposal")?;

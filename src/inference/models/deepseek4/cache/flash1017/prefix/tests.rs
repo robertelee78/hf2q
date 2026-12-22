@@ -167,6 +167,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
         restore_only: false,
         prompt: cache.snapshot()?,
         recovery: Some(recovery),
+        kept: Vec::new(),
     };
     append(&mut cache, &input[9..10])?;
     let schedule = disk::Schedule::Serial { rows: 8 };
@@ -343,6 +344,7 @@ impl PrefixSession {
             restore_only: false,
             prompt,
             recovery: None,
+            kept: Vec::new(),
         });
         Ok(())
     }

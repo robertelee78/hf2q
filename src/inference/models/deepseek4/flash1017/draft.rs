@@ -459,7 +459,7 @@ impl Draft {
         slot: usize,
         first: u32,
     ) -> Result<DraftBlock> {
-        self.proposal(model, slot, first, HeadOutput::Owned, false, |block| block)
+        self.proposal(model, slot, first, HeadOutput::Owned, None, false, |block| block)
     }
 
     /// The serving policy reads IDs and confidence only. Discard the full
@@ -469,8 +469,9 @@ impl Draft {
         &self,
         model: &mut Flash1017,
         first: u32,
+        dice: Option<crate::core::token_noise::Dice>,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
-        self.proposal(model, 0, first, HeadOutput::ProposalScratch, true, |block| {
+        self.proposal(model, 0, first, HeadOutput::ProposalScratch, dice, true, |block| {
             (block.ids, block.confidence)
         })
     }
@@ -481,12 +482,14 @@ impl Draft {
         model: &mut Flash1017,
         slot: usize,
         first: u32,
+        dice: Option<crate::core::token_noise::Dice>,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
         self.proposal(
             model,
             slot,
             first,
             HeadOutput::ProposalScratch,
+            dice,
             false,
             |block| (block.ids, block.confidence),
         )
@@ -512,6 +515,7 @@ impl Draft {
         slot: usize,
         first: u32,
         output: HeadOutput,
+        dice: Option<crate::core::token_noise::Dice>,
         prefetch: bool,
         finish: impl FnOnce(DraftBlock) -> T,
     ) -> Result<T> {
@@ -545,6 +549,7 @@ impl Draft {
                     None,
                     Some(graph.rotary),
                     output,
+                    dice,
                     None,
                 )
             },
@@ -620,6 +625,7 @@ impl Draft {
                     Some(&main),
                     block.as_ref(),
                     HeadOutput::Owned,
+                    None,
                     None,
                 )
             },
@@ -765,6 +771,7 @@ impl Encode<'_, '_> {
         main: Option<&MlxBuffer>,
         block: Option<&Rotary>,
         output: HeadOutput,
+        dice: Option<crate::core::token_noise::Dice>,
         mut lead: Option<&mut Option<mlx_native::CommandEncoder>>,
     ) -> Result<Option<DraftBlock>> {
         let cfg = weights.config();
@@ -820,7 +827,7 @@ impl Encode<'_, '_> {
             trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         }
         block
-            .map(|_| self.draft_heads(&state, &previous, first, weights, output))
+            .map(|_| self.draft_heads(&state, &previous, first, weights, output, dice))
             .transpose()
     }
 

@@ -74,6 +74,7 @@ impl Worker {
             }
         }
         let mut blocks = [Block::default(); 4];
+        let mut dice = [None; 4];
         let mut sizes = [0; 4];
         let mut indices = [0; 4];
         let mut count = 0;
@@ -101,6 +102,7 @@ impl Worker {
                     self.context,
                     lookup,
                 )?;
+                dice[idx] = slot.decode.dice(&slot.params);
             }
             rows -= 1;
         }
@@ -109,7 +111,7 @@ impl Worker {
             if seeds.iter().any(Option::is_some) {
                 let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
-                        self.cohort.predict(draft, seeds)
+                        self.cohort.predict(draft, seeds, dice)
                     })?;
                 for (idx, prediction) in predictions.into_iter().enumerate() {
                     if let Some((ids, confidence)) = prediction {
