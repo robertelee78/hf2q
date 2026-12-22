@@ -226,6 +226,8 @@ impl Cohort {
             let cached = turn
                 .and_then(|t| t.probe(cache, input, key))
                 .map_or(0, |(_, position)| position);
+            // Do not take over a conversation for less than any slot can load.
+            let cached = if cached > self.shelf.depth(input, key) { cached } else { 0 };
             let idle = std::cmp::Reverse(self.slots[slot].used);
             let rank = (cached, turn.is_none(), idle);
             if best.is_none_or(|(_, score)| rank > score) {
@@ -260,7 +262,14 @@ impl Cohort {
         state.used = self.clock;
         let mut previous = state.revoke();
         let memory = match &mut previous {
-            Some(turn) => turn.resume(cache, input, key)?,
+            Some(turn) => {
+                let own = turn.probe(cache, input, key).map_or(0, |(_, position)| position);
+                if own == 0 || own < self.shelf.depth(input, key) {
+                    None
+                } else {
+                    turn.resume(cache, input, key)?
+                }
+            }
             None => None,
         };
         let source = match (memory, &self.store) {

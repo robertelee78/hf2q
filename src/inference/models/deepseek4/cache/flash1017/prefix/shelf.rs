@@ -12,6 +12,8 @@ use anyhow::{ensure, Result};
 const DEEPEST: usize = 40_960;
 const SHALLOWEST: usize = 4096;
 const ENTRIES: usize = 16;
+/// Charged by model admission. The oldest openings make room for new ones.
+pub(crate) const BUDGET: usize = 1 << 30;
 
 struct Opening {
     key: Key,
@@ -59,16 +61,24 @@ impl Shelf {
             total += size;
             Ok(())
         })?;
+        if total > BUDGET {
+            return Ok(());
+        }
+        while self.entries.len() == ENTRIES
+            || self.entries.iter().map(|e| e.bytes.len()).sum::<usize>() + total > BUDGET
+        {
+            let oldest = (0..self.entries.len()).min_by_key(|&i| self.entries[i].used);
+            self.entries.swap_remove(oldest.expect("over budget"));
+        }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(total)?;
+        // An opening is optional. Never fail the prompt that produced it.
+        if bytes.try_reserve_exact(total).is_err() {
+            return Ok(());
+        }
         cache.storage.sections(position, true, |_, data| {
             bytes.extend_from_slice(data);
             Ok(())
         })?;
-        if self.entries.len() == ENTRIES {
-            let oldest = (0..ENTRIES).min_by_key(|&i| self.entries[i].used);
-            self.entries.swap_remove(oldest.expect("full shelf"));
-        }
         tracing::debug!(position, bytes = total, "Flash-1017 shared prompt opening saved");
         self.entries.push(Opening {
             key,
@@ -80,21 +90,29 @@ impl Shelf {
         Ok(())
     }
 
-    /// Install the longest opening of `input`, leaving a complete replay
-    /// window to run. Returns false without touching the slot on a miss.
-    pub(super) fn resume(&mut self, cache: &mut Cache, input: &[u32], key: Key) -> Result<bool> {
-        let hit = self
-            .entries
-            .iter_mut()
-            .filter(|e| {
+    fn find(&self, input: &[u32], key: Key) -> Option<usize> {
+        (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
                 e.key == key
                     && input.len().saturating_sub(e.tokens.len()) > WINDOW_REPLAY
                     && input.starts_with(&e.tokens)
             })
-            .max_by_key(|e| e.tokens.len());
-        let Some(entry) = hit else {
+            .max_by_key(|&i| self.entries[i].tokens.len())
+    }
+
+    /// Tokens that [`Self::resume`] would restore.
+    pub(super) fn depth(&self, input: &[u32], key: Key) -> usize {
+        self.find(input, key).map_or(0, |i| self.entries[i].tokens.len())
+    }
+
+    /// Install the longest opening of `input`, leaving a complete replay
+    /// window to run. Returns false without touching the slot on a miss.
+    pub(super) fn resume(&mut self, cache: &mut Cache, input: &[u32], key: Key) -> Result<bool> {
+        let Some(hit) = self.find(input, key) else {
             return Ok(false);
         };
+        let entry = &mut self.entries[hit];
         self.clock += 1;
         entry.used = self.clock;
         cache.poisoned = true;

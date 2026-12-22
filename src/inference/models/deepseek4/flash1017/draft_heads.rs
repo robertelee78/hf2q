@@ -52,7 +52,7 @@ impl Encode<'_, '_> {
             let mut noise = alloc_host_input(self.device, DType::F32, vec![len], "draft noise")?;
             let rows = noise.as_mut_slice::<f32>()?.chunks_exact_mut(vocab);
             for (i, row) in rows.enumerate() {
-                for (out, value) in row.iter_mut().zip(dice.row(i, vocab)) {
+                for (out, value) in row.iter_mut().zip(dice.row(i, vocab).iter()) {
                     *out = value * dice.temperature;
                 }
             }

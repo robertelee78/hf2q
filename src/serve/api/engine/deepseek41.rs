@@ -251,7 +251,6 @@ impl Worker {
                         if width >= draft.block_size() {
                             let seeds = std::array::from_fn(|i| (i < count).then_some(eos));
                             // Exercise the sampled head too; it is the default route.
-                            crate::core::token_noise::prepare();
                             let dice = crate::core::token_noise::Dice {
                                 seed: 0,
                                 index: 0,

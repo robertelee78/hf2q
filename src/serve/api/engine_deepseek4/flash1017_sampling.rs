@@ -146,7 +146,7 @@ impl Flash1017State {
         };
         if sampler_pure::temperature_only(sampler, logits.len()) {
             penalize(logits);
-            sampler_pure::perturb(logits, sampler.temperature, noise);
+            sampler_pure::perturb(logits, sampler.temperature, &noise);
             return match grammar {
                 Some((runtime, table)) => {
                     mask::sample_greedy_valid_token(logits, previous, 1.0, runtime, table, eog)
@@ -158,7 +158,7 @@ impl Flash1017State {
             mask::mask_invalid_tokens_with_eog(runtime, table, eog, logits);
         }
         penalize(logits);
-        sampler_pure::sample_truncated(logits, sampler, noise)
+        sampler_pure::sample_truncated(logits, sampler, &noise)
     }
 
     fn after_reasoning(
@@ -282,9 +282,7 @@ impl Flash1017State {
             .runtime
             .as_ref()
             .is_some_and(|rt| !rt.is_awaiting_trigger());
-        let dice = self
-            .dice(params, previous.len())
-            .filter(|_| Dice::supports(logits.len()));
+        let dice = self.dice(params, previous.len());
         let (id, record) = if let Some(dice) = dice {
             (self.sample_shared(params, eog, logits, previous, dice), None)
         } else {

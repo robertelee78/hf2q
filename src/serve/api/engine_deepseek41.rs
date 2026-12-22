@@ -239,6 +239,16 @@ impl Deepseek41LoadedModel {
                 crate::inference::glp::flash1017::plan(policy, plain, rows, slots)?;
             }
         }
+        if slots > 1 {
+            // The joint worker's openings live outside every slot.
+            use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
+            for plan in std::iter::once(&mut plan).chain(&mut plain) {
+                plan.runtime_reserve_bytes = plan
+                    .runtime_reserve_bytes
+                    .checked_add(BUDGET as u64)
+                    .context("shared prompt opening reserve overflow")?;
+            }
+        }
         if let Some(limit) = limit {
             ensure!(
                 limit == 0 || limit >= plan.planned_kv_bytes,

@@ -3,7 +3,7 @@
 //! well as a recovery point inside or before the assistant header. Neither is a
 //! speculative checkpoint or an HTTP admission path.
 
-mod shelf;
+pub(crate) mod shelf;
 pub(crate) mod cohort;
 mod disk;
 #[cfg(test)]

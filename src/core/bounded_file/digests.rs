@@ -28,7 +28,11 @@ fn receipt(root: &Path, key: &str) -> PathBuf {
 }
 
 fn recall(root: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(receipt(root, key)).ok()?;
+    // A damaged receipt is a miss, however large it is.
+    let limit = key.len() as u64 + 67;
+    let mut text = String::new();
+    let file = std::fs::File::open(receipt(root, key)).ok()?;
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, limit), &mut text).ok()?;
     let digest = text
         .strip_prefix(key)?
         .strip_prefix('\n')?
