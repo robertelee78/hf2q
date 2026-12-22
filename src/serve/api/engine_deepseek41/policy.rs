@@ -125,7 +125,8 @@ mod tests {
         assert_eq!(p.choose(&[-10.; 5]), 0);
         assert_eq!(p.choose(&[10., 10., -10., 10., 10.]), 2);
         assert_eq!(p.choose(&[10.; 5]), 5);
-        for _ in 0..3 {
+        // One proposed row costs less than before, so it takes one more miss.
+        for _ in 0..4 {
             let depth = p.choose(&[0.9, 10., 10., 10., 10.]);
             assert!(depth > 0);
             p.record(&cost, depth, 0, 1, Duration::from_millis(10));
