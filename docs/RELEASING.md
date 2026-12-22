@@ -13,7 +13,11 @@ standalone release from v0.1.38 onward, bounded semantic acceptance of the
 exact signed shipping executable is mandatory before publication (ADR-061 and
 ADR-066 Q8). Same-source local proof is not same-artifact proof. The crates.io
 channel carries source identity and the layout-independent native fix, not
-functional acceptance of a user-compiled binary.
+functional acceptance of a user-compiled binary. When no specific model is
+affected, the default release model is the audited `deepseek41-mxfp4-lossless`
+Flash-1214 profile with native DSpark and the verified L40 GLP described in
+`docs/shipping-contract.md`; a release-preparation commit may instead record a
+different named model before the candidate is built.
 
 Normal work is tested locally and reviewed by a cross-family model before it
 reaches Release ready. The owner explicitly requests shipping when the milestone
@@ -59,8 +63,8 @@ merged commit SHA.
 
 **Exact-artifact promotion contract:** first build/sign one standalone
 candidate, download its sealed signed bytes and run the affected-model semantic
-and tool/continuation smoke (or the release's named default model when no
-specific model is affected). Record the binary hash, source/native/model/GLP
+and tool/continuation smoke (or the default model named above when no specific
+model is affected). Record the binary hash, source/native/model/GLP
 identities, actual answers and independent acceptance. Promote that same
 candidate without rebuilding; absent, failed or mismatched proof blocks both
 crate and standalone publication. `release.yml` itself MUST enforce the receipt,
