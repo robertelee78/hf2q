@@ -95,7 +95,7 @@ jobs:
           actual_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$actual_version" = "$EXPECTED_VERSION"
           checkout_root=$(pwd -P)
-          cargo package --locked --no-verify
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo package --locked --no-verify
           crate="$GITHUB_WORKSPACE/target/package/hf2q-${EXPECTED_VERSION}.crate"
           test -s "$crate"
           crate_sha=$(shasum -a 256 "$crate" | awk '{print $1}')
