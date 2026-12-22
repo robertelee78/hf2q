@@ -2,7 +2,8 @@
 
 - **Status:** Accepted; the 2026-12-11 feature-continuity and 2026-12-20 external GLP amendments are design decisions. Implementation, hardware qualification and release acceptance remain open; existing accepted tasks and evidence retain their identity.
 - **Date:** 2026-11-02
-- **Updated:** 2026-12-21 — owner accepts the G6 release boundary, defers unfinished G6 performance work to v0.1.38, and requires automatic checkpoint-correct Flash-1214 GLP selection.
+- **Updated:** 2026-12-21 — owner prioritizes corrective v0.1.38 for published Flash-1214 generation, request activity and startup visibility; historical release proof is retained.
+- **Corrective scheduling (2026-12-21):** The operator assigns Q7, E9 and L7 to v0.1.38 (milestone 18). Previously deferred v0.1.38 work is now v0.1.39 (milestone 17); previously planned v0.1.39 work is now v0.1.40 (milestone 16). Earlier release-specific scheduling below is historical, not authority to restore those assignments. The published v0.1.37 generation failure requires a correction; earlier acceptance evidence does not establish that the failing shipping artifact works. This amendment grants neither implementation acceptance nor release closure.
 - **Amendment (2026-12-21):** [Owner-approved G6 boundary](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7919609551) retains unfinished G6p–G6s work in v0.1.38 without a B6 pass. [Automatic checkpoint-correct GLP selection](https://github.com/robertelee78/hf2q/issues/1334#issuecomment-7919611884) remains v0.1.37 F7/F8 work.
 - **Priorities (2026-12-16):** owner priority: latest full-quality V4.1-Flash-1214, matching the working mlx-serve Lossless baseline in quality, serving behavior and performance; greedy control, native MTP/DSpark, compatible alternative drafters and fastest-qualified defaults are explicit obligations. This supersedes IQ1_S-first sequencing, not the remaining compatibility obligations.
 - **Amendment (2026-12-11):** the owner requires speculation, GLP, GCD and KV-grafting to remain key capabilities across supported generation families. F1s/F3s and F1–F5 replace the former V4.1 GLP/graft exclusions and qualify their composition. The amendment also covers Defaults/Feature continuity, Global acceptance, E7a, M3, Q3/Q4, Coverage/sequencing, Execution item7 and the Successor watchlist; this changes the design, not the current runtime admission or any historical verdict.
@@ -973,6 +974,24 @@ Priority: Medium.
 
 Delivery boundary: Merged to main.
 
+### L7. Show truthful loading and warmup progress
+
+Outcome: The operator can distinguish actual startup work from an opaque elapsed loading/warmup timer.
+
+Requirement: For corrective v0.1.38, replace the reported 2m41s opaque wait with the actual current stage, completed work where measurable, and age of the last real progress update. Unknown work totals or remaining time MUST be identified honestly; elapsed time, heartbeats and invented percentages MUST NOT masquerade as completed work.
+
+Acceptance:
+- Direct serve and owned-chat startup show real stage transitions and measured completed work when available, including loading and warmup.
+- Work without measurable progress remains explicitly unknown and exposes the age of the last real progress event; readiness is not announced before the actual ready event.
+
+Repository ownership: hf2q.
+
+Validation: Observe the actual startup interface through stage changes and a period without new measurable work; bind displayed stage/count/age to producer events. `src/serve/startup_progress.rs` is the existing structured telemetry contract. Use focused checks and the operator-authorized startup window, not a new benchmark or model campaign.
+
+Priority: Medium; parallel but secondary to Q7.
+
+Delivery boundary: Included in published corrective v0.1.38.
+
 ## G. V4.1 graph and cache
 
 **Layout decision (G3, 2026-12-12).** Use a group slab, not a new two-buffer
@@ -1737,6 +1756,24 @@ Predecessors: E2, E3.
 Priority: High.
 
 Delivery boundary: Merged to main.
+
+### E9. Restore Flash-1214 dashboard request activity
+
+Outcome: Flash-1214 requests show their real slot, prefill/decode progress and terminal activity at ordinary verbosity.
+
+Requirement: For corrective v0.1.38, connect both inflight and serial unary/SSE execution to the existing operator UI lifecycle. Independent source tracing found no `operator_ui` lifecycle producers in `src/serve/api/engine/deepseek41.rs` or `src/serve/api/engine_deepseek41/generate.rs`; logging verbosity or changing a family label alone cannot repair that omission.
+
+Acceptance:
+- Active requests show their physical slot where applicable, cached/new prefill and decode progress independently of tracing verbosity.
+- Completion, cancellation/disconnection and errors produce truthful terminal activity without leaving stale active rows; serial and inflight unary/SSE paths are covered.
+
+Repository ownership: hf2q.
+
+Validation: Exercise the normal dashboard during unary/SSE requests and completion/cancel/error flows; compare visible lifecycle with actual request outcomes. Reuse `src/serve/operator_ui.rs` and existing V4.1 finalization checks; do not infer lifecycle activity from log text alone.
+
+Priority: Medium; parallel but secondary to Q7.
+
+Delivery boundary: Included in published corrective v0.1.38.
 
 ## C. Conversion
 
@@ -2936,6 +2973,27 @@ Predecessors: Q2a, Q3, Q5, E7b, F7.
 Priority: High.
 
 Delivery boundary: Included in a published hf2q release.
+
+### Q7. Correct published Flash-1214 generation on the shipping binary
+
+Outcome: The ordinary published Flash-1214 native DSpark + verified checkpoint-bound GLP path returns meaningful, correct answers rather than garbage or empty completions.
+
+Requirement: Generation correctness is the blocking priority for corrective v0.1.38. The source cause of the published v0.1.37 failure is unresolved; diagnose and fix it without presupposing a tokenizer, reasoning-placement, kernel or packaging cause. Preserve the ordinary default native DSpark + GLP composition and existing capacity and artifact guards; disabling a required feature is not acceptance.
+
+Acceptance:
+- Establish the causal chain from the observed published failure to the defect and repair with retained discriminating evidence; a plausible hypothesis is not a completed root-cause analysis.
+- Before publication, the exact same shipping binary, identified by SHA-256 and distribution provenance, correctly answers the plain `HF2Q_OK` instruction, France/capital and arithmetic prompts, including the retained structured sum-42 request. Structurally valid output with a wrong answer fails.
+- Ordinary default-thinking and thinking-off requests both produce correct semantic answers; unary and SSE replies remain meaningful and nonempty.
+- Native tools and tool-result continuation work through unary/SSE on that same binary. Response-linked evidence proves native DSpark and the requested verified GLP are active together, with correct prefix reuse and conversation isolation.
+- Retain exact requests, raw responses, binary/dependency/model/GLP identities and effective settings. Source-tree, local-binary or historical v0.1.37 proof cannot substitute for proof on the actual shipping artifact.
+
+Repository ownership: hf2q; mlx-native only if diagnosis establishes a native cause.
+
+Validation: Use the ordinary operator launch and exact shipping artifact for the bounded semantic and tool/continuation checks above. Compare answers with the instruction, Paris, arithmetic and the requested tool/result contract, not merely HTTP success or JSON validity. Retain the published failures and local/published divergence. No broad modifier matrix, performance campaign or new automatic release gate is required.
+
+Priority: High; blocking generation correction. E9 and L7 may proceed independently in parallel.
+
+Delivery boundary: Included in published corrective v0.1.38 after exact-shipping-binary semantic proof.
 
 ## Shared schema integration contract
 
