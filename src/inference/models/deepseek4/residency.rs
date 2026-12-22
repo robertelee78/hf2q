@@ -211,9 +211,8 @@ impl Deepseek4Weights {
                     name: spec.name.clone(),
                 }
             })?;
-            // One dense layout for every publisher: the served kernels take the
-            // unpacked source values, and only the expert banks stay packed.
-            let layout = served_type(&spec).filter(|_| flash);
+            // A few small matrices feed kernels that read BF16 only.
+            let layout = served_type(&spec, info.ggml_type).filter(|_| flash);
             let expand = layout.is_some_and(|ty| ty != info.ggml_type)
                 && !(info.ggml_type == GgmlType::F32
                     && spec.name.ends_with(".attn_output_a.weight"));
@@ -445,8 +444,10 @@ fn output_a_bf16(device: &MlxDevice, weight: &MlxBuffer) -> Result<MlxBuffer, Ml
     Ok(out)
 }
 
-/// Dense storage the served graph was built for, by source operation.
-fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
+/// Dense storage the served graph needs, by source operation. Large quantized
+/// projections stay quantized: expanding them would quadruple every token's
+/// memory traffic without adding precision.
+fn served_type(spec: &super::weights::TensorSpec, stored: GgmlType) -> Option<GgmlType> {
     if spec.role != TensorRole::RawMatrix || spec.name.ends_with("_exps.weight") {
         return None;
     }
@@ -460,14 +461,13 @@ fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
         ".indexer.attn_k.weight",
         ".attn_output_a.weight",
     ];
-    Some(if narrow.iter().any(|name| match name.strip_prefix('.') {
+    if narrow.iter().any(|name| match name.strip_prefix('.') {
         Some(_) => spec.name.ends_with(name),
         None => spec.name == *name,
     }) {
-        GgmlType::BF16
-    } else {
-        GgmlType::F32
-    })
+        return Some(GgmlType::BF16);
+    }
+    (stored == GgmlType::F16).then_some(GgmlType::F32)
 }
 
 /// Logical bytes of one tensor after loading.
@@ -476,7 +476,7 @@ pub(crate) fn served_bytes(
     info: &mlx_native::gguf::TensorInfo,
 ) -> usize {
     let elements: usize = info.shape.iter().product();
-    match (spec.role, served_type(spec)) {
+    match (spec.role, served_type(spec, info.ggml_type)) {
         (TensorRole::ElementwiseF32, _) | (_, Some(GgmlType::F32)) => elements * 4,
         (_, Some(_)) => elements * 2,
         _ => info.byte_len,

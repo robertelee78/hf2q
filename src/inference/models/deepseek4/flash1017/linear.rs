@@ -404,6 +404,21 @@ impl Encode<'_, '_> {
                 input,
                 &out,
             )?;
+        } else if !matches!(weight.ggml_type, GgmlType::F32 | GgmlType::BF16) {
+            // Another publisher's quantized matrix. The source-exact kernels
+            // below reproduce decoded MXFP8 and BF16 reductions only.
+            super::super::forward_support::raw_matmul(
+                self.session,
+                self.registry,
+                self.device,
+                input,
+                &weight,
+                &out,
+                rows,
+                n,
+                k,
+                name,
+            )?;
         } else if control {
             self.session
                 .barrier_between(&[input, weight.buffer], &[&out]);
