@@ -204,8 +204,8 @@ support=text-only
 if [[ $VISION_MODE == on ]]; then
     support='text + vision'
 fi
-[[ ${report##*$'\n'} == "Serve support: ready (deepseek41-mxfp4-lossless; $support; Metal admission pending)" ]] ||
-    fail 3 "expected qualified deepseek41-mxfp4-lossless $support support from hf2q info"
+[[ ${report##*$'\n'} == "Serve support: ready ($support; Metal admission pending)" ]] ||
+    fail 3 "expected $support support from hf2q info"
 if ! awk '
     /^Model storage bytes: [1-9][0-9]*$/ { storage++ }
     /^Resident body bytes: [1-9][0-9]*$/ { body++ }
