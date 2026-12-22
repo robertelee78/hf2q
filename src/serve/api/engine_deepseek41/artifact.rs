@@ -487,7 +487,7 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
 
 /// A drafter published separately, next to the model or in a `dspark` folder.
 /// Its own header proves the geometry and token map; the name only finds it.
-fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
+pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
     let mut folders = Vec::new();
     for shard in [Some(first_shard.to_owned()), first_shard.canonicalize().ok()] {
         let Some(folder) = shard.as_deref().and_then(Path::parent).map(Path::to_owned) else {
@@ -496,6 +496,13 @@ fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
         for base in [Some(folder.as_path()), folder.parent()].into_iter().flatten() {
             folders.push(base.to_owned());
             folders.push(base.join("dspark"));
+            // The Hub cache keeps the files of one revision under `snapshots`.
+            for revision in std::fs::read_dir(base.join("snapshots")).into_iter().flatten() {
+                if let Ok(revision) = revision {
+                    folders.push(revision.path());
+                    folders.push(revision.path().join("dspark"));
+                }
+            }
         }
     }
     let mut found: Vec<_> = folders

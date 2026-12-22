@@ -2625,6 +2625,44 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     None
 }
 
+pub(crate) fn is_drafter(filename: &str) -> bool {
+    let name = filename.rsplit('/').next().unwrap_or(filename).to_ascii_lowercase();
+    name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
+}
+
+/// Fetch the drafter a publisher ships beside a model, unquantized if offered.
+/// `None` means that the repository has none.
+pub(crate) fn fetch_drafter(
+    repository: &str,
+    revision: &str,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<Option<PathBuf>, DownloadError> {
+    let reference = HfModelReference::parse(repository, Some(revision)).map_err(download_failed)?;
+    let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
+    let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
+    let Some(filename) = inventory
+        .iter()
+        .filter(|name| is_drafter(name) && gguf_set::split_name(name).is_none())
+        .min_by_key(|name| (!name.to_ascii_lowercase().contains("bf16"), name.len()))
+    else {
+        return Ok(None);
+    };
+    if let Some(path) = cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
+        return Ok(Some(path));
+    }
+    let repo = hub_model_repo(&api, resolved.repo_id());
+    let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+    download_pinned_file_with_progress(
+        resolved.repo_id(),
+        resolved.revision(),
+        filename,
+        Some(record.bytes),
+        progress,
+    )
+    .map(Some)
+    .map_err(download_failed)
+}
+
 pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>, Option<String>) {
     let lower = filename.to_ascii_lowercase();
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
@@ -2634,6 +2672,9 @@ pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>
             None,
             Some("vision projector companion; not a text model".to_owned()),
         );
+    }
+    if is_drafter(basename) {
+        return ("companion", None, Some("DSpark drafter companion; not a text model".to_owned()));
     }
     let stem = basename.strip_suffix(".gguf").unwrap_or(basename);
     if stem.rsplit_once("-of-").is_some_and(|(left, right)| {

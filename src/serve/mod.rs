@@ -4906,9 +4906,32 @@ pub fn cmd_serve(
             resolved = resolved.materialize(args.output.as_deref(), cache_guard.root(), &mut report)?;
         }
         let mut resolved = resolved.into_runtime()?;
-        flash1017 = crate::inference::gguf_storage::open(&resolved.gguf_path)?
-            .metadata_string("general.architecture")
-            == Some("deepseek41");
+        let header = crate::inference::gguf_storage::open(&resolved.gguf_path)?;
+        flash1017 = header.metadata_string("general.architecture") == Some("deepseek41");
+        if flash1017
+            && resolved.revision.len() == 40
+            && !api::engine_deepseek41::has_drafter(&header, &resolved.gguf_path)
+        {
+            // Speed only. The model runs without it, so nothing here is fatal.
+            let fetched = crate::input::hf_download::fetch_drafter(
+                &resolved.repository,
+                &resolved.revision,
+                &mut |transfer| {
+                    report(startup_progress::StartupEvent::HostedDownloadProgress {
+                        filename: "DSpark drafter".to_owned(),
+                        completed_bytes: transfer.completed_bytes,
+                        total_bytes: transfer.total_bytes,
+                        elapsed_ms: transfer.elapsed_ms,
+                        estimate: transfer.estimate,
+                    })
+                },
+            );
+            match fetched {
+                Ok(Some(path)) => tracing::info!(path = %path.display(), "DSpark drafter ready"),
+                Ok(None) => tracing::warn!("this repository has no DSpark drafter; replies will be slower"),
+                Err(error) => tracing::warn!("DSpark drafter not downloaded; replies will be slower: {error}"),
+            }
+        }
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {

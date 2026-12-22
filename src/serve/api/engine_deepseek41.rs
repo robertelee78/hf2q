@@ -56,6 +56,11 @@ pub(crate) fn glp_target(
     crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)
 }
 
+/// Whether a drafter for this model is already on disk.
+pub(crate) fn has_drafter(gguf: &GgufFile, first_shard: &Path) -> bool {
+    artifact::find_drafter(gguf, first_shard).is_some()
+}
+
 /// Check the reservation before HTTP stream gates and again at worker
 /// admission. A one-slot draft still uses the configured inflight policy.
 pub(super) fn check_inflight_context(
