@@ -160,12 +160,38 @@ impl HubGgufSet {
         );
         let mut retained = Vec::with_capacity(paths.len());
         for (member, path) in self.members.iter().zip(paths) {
-            let mut file = StableRegularFile::open_operator_path_exact(path, member.bytes)?
-                .ok_or_else(|| SetError::Payload(member.filename.clone()))?;
-            if file.sha256()?.as_deref() != Some(member.sha256.as_str()) {
-                return Err(SetError::Payload(member.filename.clone()).into());
+            retained.push(
+                StableRegularFile::open_operator_path_exact(path, member.bytes)?
+                    .ok_or_else(|| SetError::Payload(member.filename.clone()))?,
+            );
+        }
+        // Read members side by side and say so. The digests are remembered,
+        // so the model load that follows does not read them again.
+        let digests = crate::core::bounded_file::digests::sha256_members(
+            &mut retained,
+            crate::serve::api::state::default_cache_dir().as_deref(),
+            |done, total| {
+                crate::serve::startup_progress::load_tensors(
+                    crate::serve::startup_progress::LoadStage::ModelVerification,
+                    done / 1_000_000,
+                    Some((total / 1_000_000).max(1)),
+                )
+            },
+        )?;
+        let mut bad = None;
+        for ((member, path), digest) in self.members.iter().zip(paths).zip(digests) {
+            if digest.as_deref() != Some(member.sha256.as_str()) {
+                if digest.is_some_and(|actual| discard_corrupt_blob(path, &actual)) {
+                    tracing::warn!(
+                        "`{}` was damaged and has been removed; start again to download it",
+                        member.filename
+                    );
+                }
+                bad.get_or_insert_with(|| SetError::Payload(member.filename.clone()));
             }
-            retained.push(file);
+        }
+        if let Some(bad) = bad {
+            return Err(bad.into());
         }
         for (prefix, file) in prefixes.iter().zip(&retained) {
             prefix.verify(file)?;
@@ -403,9 +429,43 @@ pub(crate) fn download_set(
         sum.checked_add(bytes)
             .context("uncached set byte sum overflow")
     })?;
-    check_artifact_disk_preflight(&set.repository, &cache_dir, uncached)?;
+    // Bytes an interrupted download left on disk need no new space.
+    let written: u64 = set
+        .members
+        .iter()
+        .filter(|member| {
+            cached_pinned_file(&set.repository, &set.revision, &member.filename).is_none()
+        })
+        .map(|member| {
+            resume::Partial {
+                cache_dir: &cache_dir,
+                repository: &set.repository,
+                revision: &set.revision,
+                filename: &member.filename,
+                bytes: member.bytes,
+                sha256: &member.sha256,
+            }
+            .written()
+        })
+        .sum();
+    check_artifact_disk_preflight(&set.repository, &cache_dir, uncached.saturating_sub(written))?;
+    // One model, one bar: count finished members and time the whole transfer.
+    let started = std::time::Instant::now();
+    let mut estimator = crate::input::transfer_estimate::TransferEstimator::new();
+    let mut finished = 0;
     let mut paths = Vec::with_capacity(set.members.len());
     for member in &set.members {
+        let mut whole = |file: HubTransferProgress| {
+            let elapsed = started.elapsed();
+            let completed_bytes = finished + file.completed_bytes;
+            progress(HubTransferProgress {
+                completed_bytes,
+                total_bytes: uncached,
+                elapsed_ms: elapsed.as_millis() as u64,
+                complete: completed_bytes >= uncached,
+                estimate: estimator.observe(elapsed, completed_bytes, uncached, None),
+            });
+        };
         let path = match cached_pinned_file(&set.repository, &set.revision, &member.filename) {
             Some(path) => path,
             None => download_pinned_file_with_progress(
@@ -413,8 +473,10 @@ pub(crate) fn download_set(
                 &set.revision,
                 &member.filename,
                 Some(member.bytes),
-                progress,
-            )?,
+                Some(&member.sha256),
+                &mut whole,
+            )
+            .inspect(|_| finished += member.bytes)?,
         };
         paths.push(path);
     }

@@ -6,6 +6,7 @@
 //! divergent/compacted transcripts reset.
 
 mod joint_decode;
+mod live_calls;
 #[cfg(test)]
 mod mixed_step_tests;
 mod progress;

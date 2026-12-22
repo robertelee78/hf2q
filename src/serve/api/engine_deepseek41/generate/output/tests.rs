@@ -1,13 +1,35 @@
 use super::*;
 use crate::serve::api::{engine::ToolCallPolicy, registry::DEEPSEEK41, sse::DeltaKind};
 
+/// Join a streamed reply as a client does: reasoning, content, and calls.
+fn joined(rx: &mut mpsc::Receiver<GenerationEvent>) -> (String, String, Vec<(String, String)>) {
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            GenerationEvent::Delta { kind: DeltaKind::Reasoning, text } => reasoning.push_str(&text),
+            GenerationEvent::Delta { kind: DeltaKind::Content, text } => content.push_str(&text),
+            GenerationEvent::ToolCallDelta { index, id, name, arguments, .. } => {
+                assert_eq!(id.is_some(), name.is_some());
+                if let Some(name) = name {
+                    assert_eq!(index, calls.len());
+                    calls.push((name, String::new()));
+                }
+                assert_eq!(index + 1, calls.len());
+                calls[index].1.push_str(&arguments.unwrap_or_default());
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    (reasoning, content, calls)
+}
+
 #[test]
 fn split_stop_never_publishes_the_marker_or_the_rest_of_the_piece() -> Result<()> {
     let params = SamplingParams {
         stop_strings: vec!["".into(), "界END".into(), "END".into()],
         ..Default::default()
     };
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(64);
     let mut stream = Output::new(&params, None, Some(&tx), Instant::now());
     let mut unary = Output::new(&params, None, None, Instant::now());
     for (output, events) in [(&mut stream, Some(&tx)), (&mut unary, None)] {
@@ -36,7 +58,7 @@ fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
         tool_call_policy: ToolCallPolicy::Constrained,
         ..Default::default()
     };
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::channel(64);
     let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
     let mut unary = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
     for fragment in [
@@ -58,22 +80,9 @@ fn seeded_close_and_spaced_call_split_across_pieces() -> Result<()> {
     assert_eq!(streamed.finish_reason, "tool_calls");
     assert_eq!(streamed.reasoning_tokens, answer.reasoning_tokens);
     assert!(streamed.first_visible.is_some());
-    let mut reasoning = String::new();
-    let mut calls = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            GenerationEvent::Delta { kind: DeltaKind::Reasoning, text } => reasoning.push_str(&text),
-            GenerationEvent::ToolCallDelta {
-                index: 0, id: Some(id), name: Some(name), arguments: Some(args), ..
-            } => {
-                assert!(!id.is_empty());
-                calls.push((name, serde_json::from_str::<serde_json::Value>(&args)?));
-            }
-            other => panic!("unexpected event {other:?}"),
-        }
-    }
-    assert_eq!(reasoning, "inspect");
-    assert_eq!(calls, [("read".to_string(), serde_json::json!({"path":"src/lib.rs"}))]);
+    let (reasoning, content, calls) = joined(&mut rx);
+    assert_eq!((reasoning.as_str(), content.as_str()), ("inspect", ""));
+    assert_eq!(calls, [("read".to_string(), r#"{"path": "src/lib.rs"}"#.to_string())]);
     Ok(())
 }
 
@@ -84,7 +93,7 @@ fn reasoning_and_calls_split_across_settled_stream_boundaries() -> Result<()> {
         tool_call_policy: ToolCallPolicy::Constrained,
         ..Default::default()
     };
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::channel(64);
     let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
     for fragment in [
         "inspect</think>\n\n<｜DSML｜ ca",
@@ -96,21 +105,9 @@ fn reasoning_and_calls_split_across_settled_stream_boundaries() -> Result<()> {
         stream.publish(Some(&tx))?;
     }
     stream.finish("tool_calls", Some(&tx))?;
-    let mut calls = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        if let GenerationEvent::ToolCallDelta {
-            name: Some(name),
-            arguments: Some(args),
-            ..
-        } = event
-        {
-            calls.push((name, serde_json::from_str::<serde_json::Value>(&args)?));
-        }
-    }
-    assert_eq!(
-        calls,
-        [("read".to_string(), serde_json::json!({"path":"lib.rs"}))]
-    );
+    let (reasoning, _, calls) = joined(&mut rx);
+    assert_eq!(reasoning, "inspect");
+    assert_eq!(calls, [("read".to_string(), r#"{"path": "lib.rs"}"#.to_string())]);
     Ok(())
 }
 
@@ -133,31 +130,20 @@ fn prose_and_calls_round_trip_across_verified_block_boundaries() -> Result<()> {
             .map(|(i, _)| i)
             .take_while(|&i| i <= boundary)
         {
-            let (tx, mut rx) = mpsc::channel(16);
+            let (tx, mut rx) = mpsc::channel(64);
             let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
             for fragment in [&raw[..cut], &raw[cut..]] {
                 stream.push(fragment, &[], None)?;
                 stream.publish(Some(&tx))?;
             }
             stream.finish("tool_calls", Some(&tx))?;
-            let mut content = String::new();
-            let mut calls = Vec::new();
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    GenerationEvent::Delta {
-                        kind: DeltaKind::Content,
-                        text,
-                    } => content.push_str(&text),
-                    GenerationEvent::ToolCallDelta {
-                        name: Some(name),
-                        arguments: Some(arguments),
-                        ..
-                    } => calls.push(serde_json::json!({
-                        "function": {"name": name, "arguments": arguments}
-                    })),
-                    other => panic!("unexpected event {other:?}"),
-                }
-            }
+            let (_, content, calls) = joined(&mut rx);
+            let calls: Vec<_> = calls
+                .into_iter()
+                .map(|(name, arguments)| {
+                    serde_json::json!({"function": {"name": name, "arguments": arguments}})
+                })
+                .collect();
             assert_eq!(content, prose, "cut={cut}");
             let echo = serde_json::json!([{
                 "role": "assistant", "content": content, "tool_calls": calls
@@ -176,7 +162,7 @@ fn prose_and_calls_round_trip_across_verified_block_boundaries() -> Result<()> {
 #[test]
 fn trailing_newlines_without_a_call_are_released() -> Result<()> {
     let params = SamplingParams::default();
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(64);
     let mut stream = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
     stream.push("answer.\n\n", &[], Some(&tx))?;
     assert!(matches!(
@@ -200,25 +186,26 @@ fn trailing_newlines_without_a_call_are_released() -> Result<()> {
 }
 
 #[test]
-fn length_cut_withholds_unfinished_spaced_tools_but_releases_non_stop_text() -> Result<()> {
+fn length_cut_shows_only_what_the_call_already_said_but_releases_non_stop_text() -> Result<()> {
     let params = SamplingParams {
         tool_call_policy: ToolCallPolicy::AutoLazyGrammar,
         ..Default::default()
     };
-    for suffix in ["<｜DSML｜ ca", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n"] {
-        let (tx, mut rx) = mpsc::channel(8);
+    for (suffix, partial) in [
+        ("<｜DSML｜ ca", vec![]),
+        (
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n",
+            vec![("read".to_string(), "{".to_string())],
+        ),
+    ] {
+        let (tx, mut rx) = mpsc::channel(64);
         let mut output = Output::new(&params, Some(&DEEPSEEK41), Some(&tx), Instant::now());
         output.push("answer", &params.stop_strings, Some(&tx))?;
         output.push(suffix, &params.stop_strings, Some(&tx))?;
         assert_eq!(output.finish("length", Some(&tx))?.finish_reason, "length");
-        let mut text = String::new();
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                GenerationEvent::Delta { kind: DeltaKind::Content, text: part } => text.push_str(&part),
-                other => panic!("unexpected event {other:?}"),
-            }
-        }
-        assert_eq!(text, "answer");
+        let (_, content, calls) = joined(&mut rx);
+        assert_eq!(content, "answer");
+        assert_eq!(calls, partial);
     }
     let mut output = Output::new(&params, Some(&DEEPSEEK41), None, Instant::now());
     output.push("if i <", &params.stop_strings, None)?;

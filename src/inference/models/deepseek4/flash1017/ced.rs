@@ -6,11 +6,11 @@ use super::*;
 pub(super) const WINDOW: usize = 128;
 pub(super) const MIN_SPAN: usize = WINDOW + 256;
 
-// A whole terminal span may replace Encode* followed by exactly one
-// full Replay. A shorter remainder would have run Replay one step earlier
-// followed by Last: that is a different numerical schedule.
+// A whole terminal span replaces Encode*, Replay and a short Last with one
+// Replay. Tool results are mostly a few hundred to two thousand tokens, and
+// each extra transaction costs more than the rows it carries.
 pub(super) fn wide_replay(rows: usize) -> bool {
-    (2049..=8192).contains(&rows) && (rows % 512 == 0 || rows % 512 >= MIN_SPAN)
+    (MIN_SPAN..=8192).contains(&rows)
 }
 
 // Only concatenate complete 512-row Encode steps. Split the router at
@@ -221,24 +221,9 @@ mod tests {
     }
 
     #[test]
-    fn terminal_group_stops_at_the_same_replay_as_lane_steps() -> Result<()> {
-        for span in 2049..=8192 {
-            let mut steps = (0..span).step_by(512).map(|start| {
-                let rows = (span - start).min(512);
-                let remaining = span - start - rows;
-                Step::resolve(true, start != 0, rows, Intent::Prompt { remaining }, 512)
-            });
-            let mut one_replay = false;
-            while let Some(step) = steps.next() {
-                if step? != Step::Encode {
-                    one_replay = steps.next().is_none();
-                    break;
-                }
-            }
-            assert_eq!(wide_replay(span), one_replay, "span {span}");
-        }
-        assert!(!wide_replay(2048) && !wide_replay(8193));
-        Ok(())
+    fn one_replay_finishes_any_span_that_rebuilds_the_window() {
+        assert!((MIN_SPAN..=8192).all(wide_replay));
+        assert!(!wide_replay(MIN_SPAN - 1) && !wide_replay(8193));
     }
 
     #[test]

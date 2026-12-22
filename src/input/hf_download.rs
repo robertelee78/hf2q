@@ -79,6 +79,7 @@ mod gguf_probe;
 mod resolution;
 pub(crate) mod gguf_set;
 mod catalog_wire;
+mod resume;
 
 use resolution::resolve_repository_info;
 #[cfg(test)]
@@ -1202,6 +1203,44 @@ struct AuthenticatedHubFile<'a> {
     kind: &'static str,
 }
 
+/// Address of one file at one revision, with every path part escaped.
+fn resolve_url(
+    repository: &str,
+    revision: &str,
+    filename: &str,
+) -> Result<reqwest::Url, DownloadError> {
+    let mut url = reqwest::Url::parse(CANONICAL_HF_ENDPOINT).map_err(download_failed)?;
+    url.path_segments_mut()
+        .map_err(|_| DownloadError::DownloadFailed {
+            reason: "canonical Hugging Face endpoint cannot accept path segments".into(),
+        })?
+        .pop_if_empty()
+        .extend(repository.split('/'))
+        .push("resolve")
+        .push(revision)
+        .extend(filename.split('/'));
+    Ok(url)
+}
+
+/// Remove a cached Hub file whose bytes are not the ones its name promises,
+/// so that the next start downloads it again. Any other file is left alone.
+pub(crate) fn discard_corrupt_blob(path: &Path, actual: &str) -> bool {
+    let Ok(blob) = path.canonicalize() else {
+        return false;
+    };
+    let name = blob.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let hub_blob = blob.parent().and_then(Path::file_name).is_some_and(|dir| dir == "blobs")
+        && name.len() == 64
+        && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !hub_blob || name.eq_ignore_ascii_case(actual) || std::fs::remove_file(&blob).is_err() {
+        return false;
+    }
+    if path.is_symlink() {
+        let _ = std::fs::remove_file(path);
+    }
+    true
+}
+
 fn fetch_authenticated_file_range(
     artifact: &AuthenticatedHubFile<'_>,
     start: u64,
@@ -1211,19 +1250,7 @@ fn fetch_authenticated_file_range(
     use std::io::Read;
     use std::time::Duration;
 
-    let mut url = reqwest::Url::parse(CANONICAL_HF_ENDPOINT).map_err(download_failed)?;
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| DownloadError::DownloadFailed {
-                reason: "canonical Hugging Face endpoint cannot accept path segments".into(),
-            })?;
-        segments.pop_if_empty();
-        segments.extend(artifact.repository.split('/'));
-        segments.push("resolve");
-        segments.push(&artifact.revision);
-        segments.extend(artifact.filename.split('/'));
-    }
+    let url = resolve_url(artifact.repository, &artifact.revision, &artifact.filename)?;
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
@@ -2656,6 +2683,7 @@ pub(crate) fn fetch_drafter(
             resolved.revision(),
             filename,
             Some(record.bytes),
+            record.sha256.as_deref(),
             progress,
         )
         .map_err(download_failed)?,
@@ -2667,6 +2695,9 @@ pub(crate) fn fetch_drafter(
         .map_err(download_failed)?
         .flatten();
     if actual.is_none() || actual != record.sha256 {
+        if let Some(actual) = &actual {
+            discard_corrupt_blob(&path, actual);
+        }
         return Err(DownloadError::DownloadFailed {
             reason: format!("`{filename}` does not match its published SHA-256"),
         });
@@ -3527,29 +3558,72 @@ pub(crate) fn download_pinned_file_with_progress(
     revision: &str,
     filename: &str,
     expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
     progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<PathBuf, DownloadError> {
     validate_repo_filename(filename)?;
     HfModelReference::parse(repository, Some(revision))?;
     let cache_dir = resolve_hf_cache_dir();
+    let partial = expected_bytes.zip(expected_sha256).map(|(bytes, sha256)| resume::Partial {
+        cache_dir: &cache_dir,
+        repository,
+        revision,
+        filename,
+        bytes,
+        sha256,
+    });
     if let Some(bytes) = expected_bytes {
         std::fs::create_dir_all(&cache_dir).map_err(download_failed)?;
         check_exact_disk_preflight(
             format!("pinned `{filename}` from {repository}"),
             &cache_dir,
-            bytes,
+            // Bytes already on disk need no new space.
+            bytes - partial.as_ref().map_or(0, resume::Partial::written),
             None,
         )?;
     }
     let api = build_hub_api(&cache_dir, true)?;
     let repo = hub_model_repo(&api, repository);
+    let mut failures = 0;
+    let mut reached = 0;
+    let path = loop {
+        // Keep what an earlier run, or the last attempt, already wrote.
+        let result = match &partial {
+            Some(partial) => partial.finish(progress).map(|_| ()),
+            None => Ok(()),
+        }
+        .and_then(|()| transfer_pinned_file(&repo, repository, revision, filename, progress));
+        let error = match result {
+            Ok(path) => break path,
+            Err(error) => error,
+        };
+        let written = partial.as_ref().map_or(0, resume::Partial::written);
+        failures = if written > reached { 1 } else { failures + 1 };
+        reached = reached.max(written);
+        if partial.is_none() || failures > 3 {
+            return Err(error);
+        }
+        tracing::warn!("{error}; retrying `{filename}` with {written} bytes on disk");
+        std::thread::sleep(Duration::from_secs(5 * failures));
+    };
+    let mut snapshot = None;
+    bind_snapshot_parent(&mut snapshot, &path, filename, revision)?;
+    Ok(path)
+}
+
+fn transfer_pinned_file(
+    repo: &HubRepo,
+    repository: &str,
+    revision: &str,
+    filename: &str,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<PathBuf, DownloadError> {
     let observer = HubDownloadObserver::new();
     let handler = observer.progress();
-    let started = Instant::now();
-    let path = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let transfer =
-            scope.spawn(|| download_file(&repo, repository, revision, filename, Some(handler)));
-        let mut publisher = HubTransferPublisher::new(started);
+            scope.spawn(|| download_file(repo, repository, revision, filename, Some(handler)));
+        let mut publisher = HubTransferPublisher::new(Instant::now());
         loop {
             publisher.poll(&observer, progress);
             if transfer.is_finished() {
@@ -3562,10 +3636,7 @@ pub(crate) fn download_pinned_file_with_progress(
         })?;
         publisher.poll(&observer, progress);
         result
-    })?;
-    let mut snapshot = None;
-    bind_snapshot_parent(&mut snapshot, &path, filename, revision)?;
-    Ok(path)
+    })
 }
 
 pub(super) fn bind_snapshot_parent(

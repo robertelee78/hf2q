@@ -574,7 +574,7 @@ impl Flash1017 {
         let whole = solo_text
             && match lanes[0].step {
                 Step::Encode => matches!(total, 2048 | 4096 | 8192),
-                Step::Replay => ced::wide_replay(total),
+                Step::Replay => total > 2048 && ced::wide_replay(total),
                 _ => false,
             };
         // Keep CPU uploads local to this submission, even across early drains.

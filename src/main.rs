@@ -93,6 +93,17 @@ fn should_auto_enable_xet_high_performance(
 /// when it lazily constructs the first session; mutating them later would be
 /// both ineffective and unsafe in a multithreaded process.
 fn configure_native_xet_performance_policy() {
+    // One dead connection holds back every byte behind it. The library waits
+    // five minutes for it; a healthy one is never silent for this long.
+    for (name, value) in [
+        ("HF_XET_CLIENT_READ_TIMEOUT", "20s"),
+        ("HF_XET_CLIENT_CONNECT_TIMEOUT", "15s"),
+        ("HF_XET_CLIENT_RETRY_MAX_ATTEMPTS", "12"),
+    ] {
+        if std::env::var_os(name).is_none() {
+            std::env::set_var(name, value);
+        }
+    }
     let primary_is_explicit = std::env::var_os("HF_XET_HIGH_PERFORMANCE").is_some();
     let alias_is_explicit = std::env::var_os("HF_XET_HP").is_some();
     if primary_is_explicit || alias_is_explicit {

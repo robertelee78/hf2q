@@ -4047,19 +4047,24 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
 
-/// Flash-1017 provisions one complete cache per lane. Keep a one-lane
-/// inflight scheduler distinct from an explicit serial fallback.
-fn deepseek41_slots(mode: api::engine::EngineMode) -> Result<u32> {
+/// V4.1 runs at most four conversations at once. A larger setting, often a
+/// saved default for another model, is a preference and not a reason to stop.
+pub(crate) fn deepseek41_mode(mode: api::engine::EngineMode) -> api::engine::EngineMode {
     use api::engine::EngineMode;
-    let slots = match mode {
-        EngineMode::SerialFifo => return Ok(1),
-        EngineMode::SlotAware { max_slots } => max_slots,
-    };
-    anyhow::ensure!(
-        (1..=4).contains(&slots),
-        "capability_unsupported: deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4, got {slots}"
-    );
-    Ok(slots)
+    match mode {
+        EngineMode::SlotAware { max_slots } if max_slots > 4 => {
+            EngineMode::SlotAware { max_slots: 4 }
+        }
+        mode => mode,
+    }
+}
+
+/// Keep a one-lane inflight scheduler distinct from an explicit serial one.
+fn deepseek41_slots(mode: api::engine::EngineMode) -> u32 {
+    match deepseek41_mode(mode) {
+        api::engine::EngineMode::SerialFifo => 1,
+        api::engine::EngineMode::SlotAware { max_slots } => max_slots,
+    }
 }
 
 /// Load and spawn one engine on the route `selection` resolved.
@@ -4128,6 +4133,8 @@ fn load_and_spawn_on_route(
     // the Qwen35 variant returns HTTP 501 with an operator-actionable
     // message (Wedge-3 deferred follow-up wires the live forward
     // pass).  See `LoadedModel::load` for the dispatch surface.
+    let fitted;
+    let mut config = config;
     startup_progress::load_stage(startup_progress::LoadStage::Header);
     let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
         let gguf = crate::inference::gguf_storage::open(path)
@@ -4138,8 +4145,13 @@ fn load_and_spawn_on_route(
             .map(|s| s.to_string())
             .unwrap_or_default();
         api::engine::LoadedModel::validate_architecture_for_load(&gguf, path)?;
-        if arch == "deepseek41" {
-            deepseek41_slots(config.engine_mode)?;
+        if arch == "deepseek41" && deepseek41_mode(config.engine_mode) != config.engine_mode {
+            tracing::warn!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
+            fitted = multi_model::EngineConfig {
+                engine_mode: deepseek41_mode(config.engine_mode),
+                ..config.clone()
+            };
+            config = &fitted;
         }
         let resolved = operator_settings::resolve_context_for_gguf(&gguf, config.requested_context)
             .map_err(anyhow::Error::msg)?;
@@ -4657,7 +4669,7 @@ pub fn cmd_serve(
         .clone()
         .or_else(api::state::default_cache_dir);
 
-    let engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
+    let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let mut flash1017 = if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
         let header = crate::inference::gguf_storage::open(path)?;
@@ -4672,7 +4684,11 @@ pub fn cmd_serve(
             args.model.as_deref().expect("Flash-1017 first shard"),
             args.mmproj.take().as_deref(),
         )?;
-        deepseek41_slots(engine_mode)?;
+        let fitted = deepseek41_mode(engine_mode);
+        if fitted != engine_mode {
+            eprintln!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
+            engine_mode = fitted;
+        }
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.
