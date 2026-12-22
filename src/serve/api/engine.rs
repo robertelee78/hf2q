@@ -22869,6 +22869,7 @@ fn worker_run(
                 // allocated, so `advance_after_*` + `release` would all
                 // be no-ops.
                 let family = loaded_model_family(&loaded);
+                let mut v41_activity = super::engine_deepseek41::RequestActivity::default();
                 let result = match &mut loaded {
                     LoadedModel::Gemma(g) => generate_once(
                         g,
@@ -22912,6 +22913,7 @@ fn worker_run(
                         registration.as_ref(),
                         &reply,
                         &supervisor,
+                        &mut v41_activity,
                     ),
                 };
                 let result = match result {
@@ -22950,7 +22952,7 @@ fn worker_run(
                 }
                 publish_stats(&scheduler, &scheduler_stats_snapshot);
 
-                let _ = reply.send(result);
+                v41_activity.send_unary(reply, result);
             }
             Request::GenerateStream {
                 prompt_tokens,
@@ -24554,6 +24556,7 @@ fn worker_run(
                             chunks: d.chunks.iter().collect(),
                         });
                 let family = loaded_model_family(&loaded);
+                let mut v41_activity = super::engine_deepseek41::RequestActivity::default();
                 let result = match &mut loaded {
                     LoadedModel::Gemma(g) => {
                         // Gemma path doesn't consume deepstack / 3D
@@ -24675,6 +24678,7 @@ fn worker_run(
                                 registration.as_ref(),
                                 &reply,
                                 &supervisor,
+                                &mut v41_activity,
                             )
                         }
                     }
@@ -24713,7 +24717,7 @@ fn worker_run(
                 }
                 publish_stats(&scheduler, &scheduler_stats_snapshot);
 
-                let _ = reply.send(result);
+                v41_activity.send_unary(reply, result);
             }
             Request::KvSnapshot {
                 layer_rank,

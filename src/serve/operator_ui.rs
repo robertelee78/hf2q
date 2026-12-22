@@ -1,13 +1,14 @@
 //! Foreground serve dashboard and tracing handoff.
 //!
-//! The inference worker only performs `try_send` calls into this module. A
-//! slow terminal can therefore never delay cache, scheduler, or GPU work.
+//! Lifecycle snapshots are authoritative; the bounded channel only wakes the
+//! renderer. No lifecycle lock is held during terminal I/O, and producers
+//! never wait for channel space or for the terminal.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ const STARTUP_LOG_CAPACITY: usize = 256;
 const STARTUP_LOG_LINE_BYTES: usize = 8192;
 const REDRAW_INTERVAL: Duration = Duration::from_millis(200);
 const FINISHED_RETENTION: Duration = Duration::from_secs(4);
+const FINISHED_CAPACITY: usize = 32;
 const MAX_LOG_LINES: usize = 4;
 const STRUCTURED_PROGRESS_MESSAGES: &[&str] = &[
     "chat completion request received",
@@ -38,7 +40,7 @@ const STRUCTURED_PROGRESS_MESSAGES: &[&str] = &[
     "decode progress",
 ];
 
-static EVENT_SINK: Mutex<Option<SyncSender<Event>>> = Mutex::new(None);
+static EVENT_SINK: Mutex<Option<Arc<EventPublisher>>> = Mutex::new(None);
 static EVENT_SINK_STOPPING: AtomicBool = AtomicBool::new(false);
 static STARTUP_LOG_SINK: Mutex<Option<StartupLogBuffer>> = Mutex::new(None);
 /// Sticky engine-failure reason. Dashboard events are best-effort
@@ -157,6 +159,11 @@ enum Event {
         key: RequestKey,
         outcome: &'static str,
     },
+    SlotAssigned {
+        key: RequestKey,
+        slot: u32,
+    },
+    Wake,
     Unhealthy(String),
     HttpReady,
     Log(String),
@@ -173,6 +180,7 @@ enum Phase {
     Failed,
 }
 
+#[derive(Clone)]
 struct RequestView {
     key: RequestKey,
     slot: Option<u32>,
@@ -193,13 +201,126 @@ struct RequestView {
     finished_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LifecycleTotals {
+    admitted: u64,
+    complete: u64,
+    cancelled: u64,
+    failed: u64,
+}
+
+/// V4.1's request-local guards bound active entries by admitted physical slots
+/// plus the request undergoing admission (one for serial execution). Legacy
+/// producers retain responsibility for pairing admission with finalization.
+/// Terminal detail is bounded; totals retain every transition even if the
+/// terminal is stalled for many requests.
+#[derive(Clone, Default)]
+struct LifecycleState {
+    requests: BTreeMap<RequestKey, RequestView>,
+    finished: VecDeque<RequestKey>,
+    totals: LifecycleTotals,
+    http_ready: bool,
+}
+
+impl LifecycleState {
+    fn finish(&mut self, key: RequestKey, outcome: &'static str) {
+        let Some(request) = self.requests.get_mut(&key) else {
+            return;
+        };
+        if request.finished_at.is_some() {
+            return;
+        }
+        request.phase = match outcome {
+            "cancelled" => {
+                self.totals.cancelled += 1;
+                Phase::Cancelled
+            }
+            "failed" => {
+                self.totals.failed += 1;
+                Phase::Failed
+            }
+            _ => {
+                self.totals.complete += 1;
+                Phase::Complete
+            }
+        };
+        request.finished_at = Some(Instant::now());
+        self.finished.push_back(key);
+        if self.finished.len() > FINISHED_CAPACITY {
+            if let Some(oldest) = self.finished.pop_front() {
+                self.requests.remove(&oldest);
+            }
+        }
+    }
+
+    fn fail_active(&mut self) {
+        // Finish removes only terminal entries, so collect the bounded active
+        // set before updating the recent-history ring.
+        let active: Vec<_> = self.requests.values()
+            .filter(|request| request.finished_at.is_none())
+            .map(|request| request.key)
+            .collect();
+        for key in active {
+            self.finish(key, "failed");
+        }
+    }
+}
+
+struct EventPublisher {
+    sender: SyncSender<Event>,
+    lifecycle: Mutex<LifecycleState>,
+}
+
+impl EventPublisher {
+    fn publish(&self, event: Event) -> bool {
+        enqueue(&self.sender, event, &self.lifecycle)
+    }
+}
+
+/// A request keeps its own publisher rather than consulting mutable global
+/// routing on every token. It cannot finish a different dashboard session.
+pub(crate) struct RequestLifecycle {
+    key: RequestKey,
+    publisher: Arc<EventPublisher>,
+}
+
+impl RequestLifecycle {
+    pub(crate) fn assign_slot(&self, slot: u32) {
+        self.publisher.publish(Event::SlotAssigned { key: self.key, slot });
+    }
+
+    pub(crate) fn plan(&self, cached_tokens: usize, work_tokens: usize) {
+        self.publisher.publish(Event::PrefillPlanned {
+            key: self.key, cached_tokens, work_tokens,
+        });
+    }
+
+    pub(crate) fn prefill(&self, processed_tokens: usize, work_tokens: usize, tokens_per_second: f64) {
+        self.publisher.publish(Event::PrefillProgress {
+            key: self.key, processed_tokens, work_tokens, tokens_per_second,
+        });
+    }
+
+    pub(crate) fn decode(&self, generated_tokens: usize, max_tokens: usize, tokens_per_second: f64) {
+        self.publisher.publish(Event::DecodeProgress {
+            key: self.key, generated_tokens, max_tokens, tokens_per_second,
+            thinking_tokens: None, thinking_budget: None,
+            thinking_forced_closed: false, answer_event_delivered: false,
+        });
+    }
+
+    pub(crate) fn finish(&self, outcome: &'static str) {
+        self.publisher.publish(Event::Finished { key: self.key, outcome });
+    }
+}
+
 struct DashboardState {
     model: String,
     family: String,
     endpoint: String,
     max_slots: u32,
     started: Instant,
-    requests: BTreeMap<RequestKey, RequestView>,
+    lifecycle: LifecycleState,
     logs: VecDeque<String>,
     unhealthy: Option<String>,
     http_ready: bool,
@@ -339,12 +460,16 @@ pub(crate) fn start(
         .lock()
         .map_err(|_| anyhow::anyhow!("operator dashboard event sink poisoned"))?;
     anyhow::ensure!(sink.is_none(), "operator dashboard already active");
-    *sink = Some(sender.clone());
+    let publisher = Arc::new(EventPublisher {
+        sender: sender.clone(),
+        lifecycle: Mutex::new(LifecycleState::default()),
+    });
+    *sink = Some(publisher.clone());
     EVENT_SINK_STOPPING.store(false, Ordering::Release);
     drop(sink);
     let thread = match std::thread::Builder::new()
         .name("hf2q-operator-ui".into())
-        .spawn(move || render_loop(receiver, model, family, endpoint, max_slots))
+        .spawn(move || render_loop(receiver, publisher, model, family, endpoint, max_slots))
     {
         Ok(thread) => thread,
         Err(error) => {
@@ -414,6 +539,30 @@ pub(crate) fn request_started(
         prompt_tokens,
         max_tokens,
     });
+}
+
+pub(crate) fn track_request(
+    family: &'static str,
+    id: u64,
+    slot: Option<u32>,
+    mode: &'static str,
+    prompt_tokens: usize,
+    max_tokens: usize,
+) -> Option<RequestLifecycle> {
+    let publisher = EVENT_SINK.lock().ok()?.as_ref()?.clone();
+    Some(track_with(publisher, RequestKey { family, id }, slot, mode, prompt_tokens, max_tokens))
+}
+
+fn track_with(
+    publisher: Arc<EventPublisher>,
+    key: RequestKey,
+    slot: Option<u32>,
+    mode: &'static str,
+    prompt_tokens: usize,
+    max_tokens: usize,
+) -> RequestLifecycle {
+    publisher.publish(Event::Started { key, slot, mode, prompt_tokens, max_tokens });
+    RequestLifecycle { key, publisher }
 }
 
 pub(crate) fn prefill_planned(
@@ -512,26 +661,44 @@ pub(crate) fn http_ready() {
 /// Returns true whenever a dashboard owns the log line, including when its
 /// bounded queue is full and the line is deliberately dropped.
 fn publish(event: Event) -> bool {
-    let Ok(mut sink) = EVENT_SINK.lock() else {
-        return false;
+    let publisher = EVENT_SINK.lock().ok().and_then(|sink| sink.clone());
+    publisher.is_some_and(|publisher| {
+        EVENT_SINK_STOPPING.load(Ordering::Acquire) || publisher.publish(event)
+    })
+}
+
+/// Persist before attempting the best-effort wakeup. In particular, a full
+/// log queue cannot discard Started or Finished. This critical section does
+/// bounded in-memory work only; rendering and terminal I/O happen outside it.
+fn enqueue(
+    sender: &SyncSender<Event>,
+    event: Event,
+    lifecycle: &Mutex<LifecycleState>,
+) -> bool {
+    let event = match event {
+        Event::Log(_) | Event::Stop => event,
+        Event::Unhealthy(reason) => {
+            if let Ok(mut lifecycle) = lifecycle.lock() {
+                lifecycle.fail_active();
+            }
+            Event::Unhealthy(reason)
+        }
+        event => {
+            if let Ok(mut lifecycle) = lifecycle.lock() {
+                apply_lifecycle_event(&mut lifecycle, event);
+            }
+            Event::Wake
+        }
     };
-    let Some(sender) = sink.as_ref() else {
-        return false;
-    };
-    if EVENT_SINK_STOPPING.load(Ordering::Acquire) {
-        return true;
-    }
     match sender.try_send(event) {
         Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
-        Err(mpsc::TrySendError::Disconnected(_)) => {
-            *sink = None;
-            false
-        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
     }
 }
 
 fn render_loop(
     receiver: Receiver<Event>,
+    publisher: Arc<EventPublisher>,
     model: String,
     family: String,
     endpoint: String,
@@ -543,7 +710,7 @@ fn render_loop(
         endpoint,
         max_slots,
         started: Instant::now(),
-        requests: BTreeMap::new(),
+        lifecycle: LifecycleState::default(),
         logs: VecDeque::new(),
         unhealthy: None,
         http_ready: false,
@@ -557,7 +724,12 @@ fn render_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        while !EVENT_SINK_STOPPING.load(Ordering::Acquire) {
+        // Bound each drain so continuous log traffic cannot starve a redraw
+        // or lifecycle reconciliation.
+        for _ in 0..EVENT_CAPACITY {
+            if EVENT_SINK_STOPPING.load(Ordering::Acquire) {
+                break;
+            }
             let Ok(event) = receiver.try_recv() else {
                 break;
             };
@@ -565,6 +737,10 @@ fn render_loop(
                 running = false;
                 break;
             }
+        }
+        if let Ok(lifecycle) = publisher.lifecycle.lock() {
+            state.lifecycle.clone_from(&lifecycle);
+            state.http_ready = lifecycle.http_ready;
         }
         if state.unhealthy.is_none() {
             let sticky = ENGINE_FAILURE
@@ -576,7 +752,7 @@ fn render_loop(
             }
         }
         let now = Instant::now();
-        state.requests.retain(|_, request| {
+        state.lifecycle.requests.retain(|_, request| {
             request
                 .finished_at
                 .is_none_or(|finished| now.duration_since(finished) < FINISHED_RETENTION)
@@ -585,7 +761,7 @@ fn render_loop(
     }
 }
 
-fn apply_event(state: &mut DashboardState, event: Event) -> bool {
+fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
     match event {
         Event::Started {
             key,
@@ -594,6 +770,14 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
             prompt_tokens,
             max_tokens,
         } => {
+            if state.requests.get(&key).is_some_and(|request| request.finished_at.is_none()) {
+                return;
+            }
+            // Legacy scheduler IDs restart when an engine is reloaded. A
+            // finished key may therefore identify new work. Remove its old
+            // history entries so eviction cannot remove the new active row.
+            state.finished.retain(|finished| *finished != key);
+            state.totals.admitted += 1;
             state.requests.insert(
                 key,
                 RequestView {
@@ -622,7 +806,9 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
             cached_tokens,
             work_tokens,
         } => {
-            if let Some(request) = state.requests.get_mut(&key) {
+            if let Some(request) = state.requests.get_mut(&key)
+                .filter(|request| request.finished_at.is_none())
+            {
                 request.phase = Phase::Prefill;
                 request.cached_tokens = cached_tokens;
                 request.work_tokens = work_tokens;
@@ -635,7 +821,9 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
             work_tokens,
             tokens_per_second,
         } => {
-            if let Some(request) = state.requests.get_mut(&key) {
+            if let Some(request) = state.requests.get_mut(&key)
+                .filter(|request| request.finished_at.is_none())
+            {
                 request.phase = Phase::Prefill;
                 request.completed_tokens = processed_tokens;
                 request.work_tokens = work_tokens;
@@ -652,7 +840,9 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
             thinking_forced_closed,
             answer_event_delivered,
         } => {
-            if let Some(request) = state.requests.get_mut(&key) {
+            if let Some(request) = state.requests.get_mut(&key)
+                .filter(|request| request.finished_at.is_none())
+            {
                 request.phase = Phase::Decode;
                 request.generated_tokens = generated_tokens;
                 request.max_tokens = max_tokens;
@@ -663,16 +853,21 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
                 request.answer_event_delivered = answer_event_delivered;
             }
         }
-        Event::Finished { key, outcome } => {
-            if let Some(request) = state.requests.get_mut(&key) {
-                request.phase = match outcome {
-                    "cancelled" => Phase::Cancelled,
-                    "failed" => Phase::Failed,
-                    _ => Phase::Complete,
-                };
-                request.finished_at = Some(Instant::now());
+        Event::Finished { key, outcome } => state.finish(key, outcome),
+        Event::SlotAssigned { key, slot } => {
+            if let Some(request) = state.requests.get_mut(&key)
+                .filter(|request| request.finished_at.is_none())
+            {
+                request.slot = Some(slot);
             }
         }
+        Event::HttpReady => state.http_ready = true,
+        Event::Wake | Event::Unhealthy(_) | Event::Log(_) | Event::Stop => {}
+    }
+}
+
+fn apply_event(state: &mut DashboardState, event: Event) -> bool {
+    match event {
         Event::Unhealthy(reason) => {
             if state.unhealthy.is_some() {
                 return true;
@@ -680,16 +875,7 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
             // The worker is gone: no further progress events will arrive for
             // in-flight rows, so mark them failed instead of leaving a frozen
             // prefill/decode line, and record a lifecycle event line.
-            let now = Instant::now();
-            for request in state.requests.values_mut() {
-                if matches!(
-                    request.phase,
-                    Phase::Queued | Phase::Prefill | Phase::Decode
-                ) {
-                    request.phase = Phase::Failed;
-                    request.finished_at = Some(now);
-                }
-            }
+            state.lifecycle.fail_active();
             let line = console::strip_ansi_codes(&reason).trim().to_owned();
             state.logs.push_back(format!("ERROR engine failed: {line}"));
             while state.logs.len() > MAX_LOG_LINES {
@@ -708,6 +894,7 @@ fn apply_event(state: &mut DashboardState, event: Event) -> bool {
             }
         }
         Event::Stop => return false,
+        event => apply_lifecycle_event(&mut state.lifecycle, event),
     }
     true
 }
@@ -716,6 +903,39 @@ fn operator_log_is_not_request_progress(line: &str) -> bool {
     !STRUCTURED_PROGRESS_MESSAGES
         .iter()
         .any(|message| line.contains(message))
+}
+
+#[cfg(test)]
+pub(crate) struct RequestCapture {
+    key: RequestKey,
+    publisher: Arc<EventPublisher>,
+    _receiver: Receiver<Event>,
+}
+
+#[cfg(test)]
+impl RequestCapture {
+    pub(crate) fn rendered(&self) -> String {
+        let state = self.publisher.lifecycle.lock().unwrap();
+        render::render_request(&state.requests[&self.key], 240)
+    }
+
+    pub(crate) fn totals(&self) -> (u64, u64, u64, u64) {
+        let totals = self.publisher.lifecycle.lock().unwrap().totals;
+        (totals.admitted, totals.complete, totals.cancelled, totals.failed)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn capture_request() -> (RequestLifecycle, RequestCapture) {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender.try_send(Event::Log("stalled terminal".into())).unwrap();
+    let publisher = Arc::new(EventPublisher {
+        sender,
+        lifecycle: Mutex::new(LifecycleState::default()),
+    });
+    let key = RequestKey { family: "deepseek41", id: 1 };
+    let lifecycle = track_with(publisher.clone(), key, Some(0), "serial-unary", 3, 1);
+    (lifecycle, RequestCapture { key, publisher, _receiver: receiver })
 }
 
 #[cfg(test)]
@@ -806,7 +1026,7 @@ mod tests {
             endpoint: "http://127.0.0.1:8081".into(),
             max_slots: 4,
             started: Instant::now(),
-            requests: BTreeMap::new(),
+            lifecycle: LifecycleState::default(),
             logs: VecDeque::new(),
             unhealthy: None,
             http_ready: false,
@@ -843,7 +1063,7 @@ mod tests {
             }
         ));
 
-        let request = state.requests.get(&key).expect("request row");
+        let request = state.lifecycle.requests.get(&key).expect("request row");
         assert_eq!(request.phase, Phase::Prefill);
         assert_eq!(request.cached_tokens, 99_007);
         assert_eq!(request.completed_tokens, 11);
@@ -866,7 +1086,7 @@ mod tests {
                 answer_event_delivered: false,
             }
         ));
-        let row = render_request(state.requests.get(&key).expect("decode row"), 240);
+        let row = render_request(state.lifecycle.requests.get(&key).expect("decode row"), 240);
         assert!(row.contains("completion  2459/8192"));
         assert!(row.contains("think capped 2048/2048"));
         assert!(row.contains("output pending"));
@@ -885,7 +1105,7 @@ mod tests {
                 answer_event_delivered: true,
             }
         ));
-        let row = render_request(state.requests.get(&key).expect("answer row"), 240);
+        let row = render_request(state.lifecycle.requests.get(&key).expect("answer row"), 240);
         assert!(row.contains("output started"));
 
         assert!(apply_event(
@@ -906,7 +1126,7 @@ mod tests {
             endpoint: "http://127.0.0.1:8081".into(),
             max_slots: 4,
             started: Instant::now(),
-            requests: BTreeMap::new(),
+            lifecycle: LifecycleState::default(),
             logs: VecDeque::new(),
             unhealthy: None,
             http_ready: true,
@@ -937,7 +1157,7 @@ mod tests {
         let reason = "engine_failed: the inference engine stopped (engine thread panicked at x.rs:1: boom); restart `hf2q serve` to recover";
         assert!(apply_event(&mut state, Event::Unhealthy(reason.into())));
 
-        let request = state.requests.get(&key).expect("row retained briefly");
+        let request = state.lifecycle.requests.get(&key).expect("row retained briefly");
         assert_eq!(request.phase, Phase::Failed);
         assert!(request.finished_at.is_some());
         let row = render_request(request, 160);
@@ -963,7 +1183,7 @@ mod tests {
             endpoint: "http://127.0.0.1:8081".into(),
             max_slots: 4,
             started: Instant::now(),
-            requests: BTreeMap::new(),
+            lifecycle: LifecycleState::default(),
             logs: VecDeque::new(),
             unhealthy: None,
             http_ready: false,
@@ -971,6 +1191,155 @@ mod tests {
         assert!(!state.http_ready);
         assert!(apply_event(&mut state, Event::HttpReady));
         assert!(state.http_ready);
+    }
+
+    fn started(key: RequestKey, slot: u32) -> Event {
+        Event::Started {
+            key,
+            slot: Some(slot),
+            mode: "inflight-sse",
+            prompt_tokens: 100,
+            max_tokens: 10,
+        }
+    }
+
+    #[test]
+    fn saturated_queue_reconciles_admission_progress_and_one_terminal_transition() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.try_send(Event::Log("terminal is stalled".into())).unwrap();
+        let lifecycle = Mutex::new(LifecycleState::default());
+        let key = RequestKey { family: "deepseek41", id: 1 };
+        assert!(enqueue(&sender, Event::Started {
+            key, slot: None, mode: "inflight-sse", prompt_tokens: 100, max_tokens: 10,
+        }, &lifecycle));
+        assert!(enqueue(&sender, Event::SlotAssigned { key, slot: 2 }, &lifecycle));
+        assert!(enqueue(&sender, Event::PrefillPlanned {
+            key, cached_tokens: 80, work_tokens: 20,
+        }, &lifecycle));
+        assert!(enqueue(&sender, Event::PrefillProgress {
+            key, processed_tokens: 20, work_tokens: 20, tokens_per_second: 10.0,
+        }, &lifecycle));
+        assert!(enqueue(&sender, Event::DecodeProgress {
+            key, generated_tokens: 3, max_tokens: 10, tokens_per_second: 2.0,
+            thinking_tokens: None, thinking_budget: None,
+            thinking_forced_closed: false, answer_event_delivered: false,
+        }, &lifecycle));
+        for outcome in ["complete", "failed", "cancelled"] {
+            assert!(enqueue(&sender, Event::Finished { key, outcome }, &lifecycle));
+        }
+        // A delayed progress update must not resurrect a terminal request.
+        assert!(enqueue(&sender, Event::PrefillProgress {
+            key, processed_tokens: 1, work_tokens: 20, tokens_per_second: 1.0,
+        }, &lifecycle));
+        assert!(enqueue(&sender, Event::HttpReady, &lifecycle));
+        assert!(matches!(receiver.try_recv().unwrap(), Event::Log(_)));
+        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        let snapshot = lifecycle.lock().unwrap();
+        let row = &snapshot.requests[&key];
+        assert_eq!(row.slot, Some(2));
+        assert_eq!(row.phase, Phase::Complete);
+        assert_eq!((row.cached_tokens, row.completed_tokens, row.generated_tokens), (80, 20, 3));
+        assert_eq!(snapshot.totals.admitted, 1);
+        assert_eq!(snapshot.totals.complete, 1);
+        assert_eq!(snapshot.totals.failed + snapshot.totals.cancelled, 0);
+        assert!(snapshot.http_ready);
+        let rendered = render_request(row, 160);
+        assert!(rendered.contains("s2") && rendered.contains("done"));
+        assert!(rendered.contains("cache 80") && rendered.contains("generated 3"));
+    }
+
+    #[test]
+    fn stalled_terminal_history_is_bounded_without_losing_totals_or_reused_slots() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let lifecycle = Mutex::new(LifecycleState::default());
+        let active = RequestKey { family: "deepseek41", id: 0 };
+        enqueue(&sender, started(active, 1), &lifecycle);
+        let count = (FINISHED_CAPACITY + EVENT_CAPACITY) as u64;
+        for id in 1..=count {
+            let key = RequestKey { family: "deepseek41", id };
+            enqueue(&sender, started(key, 0), &lifecycle);
+            enqueue(&sender, Event::Finished { key, outcome: "complete" }, &lifecycle);
+        }
+        // Late terminal delivery for an evicted request cannot affect the
+        // current owner of its physical slot or count completion twice.
+        let reused = RequestKey { family: "deepseek41", id: count + 1 };
+        enqueue(&sender, started(reused, 0), &lifecycle);
+        enqueue(&sender, Event::Finished {
+            key: RequestKey { family: "deepseek41", id: 1 }, outcome: "failed",
+        }, &lifecycle);
+        let snapshot = lifecycle.lock().unwrap();
+        assert_eq!(snapshot.requests.len(), FINISHED_CAPACITY + 2);
+        assert_eq!(snapshot.finished.len(), FINISHED_CAPACITY);
+        assert_eq!(snapshot.totals.admitted, count + 2);
+        assert_eq!(snapshot.totals.complete, count);
+        assert_eq!(snapshot.totals.failed, 0);
+        assert_eq!(snapshot.requests[&active].phase, Phase::Queued);
+        assert_eq!(snapshot.requests[&reused].phase, Phase::Queued);
+    }
+
+    #[test]
+    fn reloaded_scheduler_keys_restart_activity_and_survive_terminal_history_eviction() {
+        for family in ["qwen35", "gemma4"] {
+            let (sender, _receiver) = mpsc::sync_channel(1);
+            let lifecycle = Mutex::new(LifecycleState::default());
+            let key = RequestKey { family, id: 0 };
+            enqueue(&sender, started(key, 0), &lifecycle);
+            enqueue(&sender, Event::Finished { key, outcome: "complete" }, &lifecycle);
+
+            enqueue(&sender, started(key, 0), &lifecycle);
+            {
+                let snapshot = lifecycle.lock().unwrap();
+                assert_eq!(snapshot.totals.admitted, 2);
+                assert_eq!(snapshot.totals.complete, 1);
+                assert_eq!(snapshot.requests[&key].phase, Phase::Queued);
+                assert!(render_request(&snapshot.requests[&key], 160).contains("queued"));
+            }
+            enqueue(&sender, Event::Finished { key, outcome: "complete" }, &lifecycle);
+            assert_eq!(lifecycle.lock().unwrap().totals.complete, 2);
+
+            enqueue(&sender, started(key, 0), &lifecycle);
+            let other_completions = FINISHED_CAPACITY as u64 + 1;
+            for id in 1..=other_completions {
+                let other = RequestKey { family, id };
+                enqueue(&sender, started(other, 1), &lifecycle);
+                enqueue(&sender, Event::Finished { key: other, outcome: "complete" }, &lifecycle);
+            }
+            {
+                let snapshot = lifecycle.lock().unwrap();
+                assert_eq!(snapshot.totals.admitted, 3 + other_completions);
+                assert_eq!(snapshot.totals.complete, 2 + other_completions);
+                let restarted = &snapshot.requests[&key];
+                assert_eq!(restarted.phase, Phase::Queued);
+                assert!(restarted.finished_at.is_none());
+                assert!(render_request(restarted, 160).contains("queued"));
+            }
+            enqueue(&sender, Event::Finished { key, outcome: "complete" }, &lifecycle);
+            let snapshot = lifecycle.lock().unwrap();
+            assert_eq!(snapshot.totals.complete, 3 + other_completions);
+            assert!(render_request(&snapshot.requests[&key], 160).contains("done"));
+        }
+    }
+
+    #[test]
+    fn saturated_queue_records_disconnect_and_engine_failure_without_stale_rows() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let lifecycle = Mutex::new(LifecycleState::default());
+        let disconnected = RequestKey { family: "deepseek41", id: 1 };
+        let failed = RequestKey { family: "deepseek41", id: 2 };
+        enqueue(&sender, started(disconnected, 0), &lifecycle);
+        enqueue(&sender, started(failed, 1), &lifecycle);
+        enqueue(&sender, Event::Finished { key: disconnected, outcome: "cancelled" }, &lifecycle);
+        enqueue(&sender, Event::Unhealthy("worker stopped".into()), &lifecycle);
+        enqueue(&sender, Event::Finished { key: failed, outcome: "complete" }, &lifecycle);
+        let snapshot = lifecycle.lock().unwrap();
+        assert_eq!(snapshot.requests[&disconnected].phase, Phase::Cancelled);
+        assert_eq!(snapshot.requests[&failed].phase, Phase::Failed);
+        assert_eq!(snapshot.totals.admitted, 2);
+        assert_eq!(snapshot.totals.cancelled, 1);
+        assert_eq!(snapshot.totals.failed, 1);
+        assert_eq!(snapshot.totals.complete, 0);
+        assert!(snapshot.requests.values().all(|request| request.finished_at.is_some()));
     }
 
     #[test]

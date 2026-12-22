@@ -140,6 +140,8 @@ fn failed_grammar_or_stream_finalization_never_emits_completion() -> Result<()> 
         Ok(())
     });
     let cancellations = AtomicU64::new(0);
+    assert!(cancelled_result(&result, tx.is_closed(), true));
+    assert!(!cancelled_result(&result, tx.is_closed(), false));
     assert_eq!(
         classify_stream_result(result, tx.is_closed(), true, Some(&cancellations))?,
         SerialStreamEnd::ClientClosed
@@ -177,9 +179,10 @@ fn normal_terminal_receiver_closure_still_completes_evidence() -> Result<()> {
         assert_eq!(response.finish_reason, "length");
         completed.set(true);
         Ok(())
-    })?;
+    });
+    assert!(!cancelled_result(&result, tx.is_closed(), true));
     assert!(completed.get());
-    assert_eq!(result.completion_tokens, 1);
+    assert_eq!(result?.completion_tokens, 1);
     Ok(())
 }
 
@@ -202,12 +205,24 @@ fn serial_trace_failure_after_done_is_not_counted_as_disconnect() -> Result<()> 
         Err(anyhow::anyhow!("trace output unavailable"))
     });
     let cancellations = AtomicU64::new(0);
+    assert!(!cancelled_result(&result, tx.is_closed(), true));
     let error = classify_stream_result(result, tx.is_closed(), true, Some(&cancellations))
         .expect_err("post-terminal evidence failure must propagate");
     assert!(error.is::<crate::serve::api::omp_trace::CompletionFailure>());
     assert!(format!("{error:#}").contains("trace output unavailable"));
     assert_eq!(cancellations.load(std::sync::atomic::Ordering::Relaxed), 0);
     Ok(())
+}
+
+#[test]
+fn unary_receiver_closure_is_cancelled_unless_the_engine_has_failed() {
+    let (reply, receiver) = oneshot::channel::<Result<GenerationResult>>();
+    let unary = Client::Unary(&reply);
+    assert!(unary.check().is_ok());
+    drop(receiver);
+    let disconnected = Err(unary.check().expect_err("closed unary client"));
+    assert!(cancelled_result(&disconnected, reply.is_closed(), true));
+    assert!(!cancelled_result(&disconnected, reply.is_closed(), false));
 }
 
 #[test]
