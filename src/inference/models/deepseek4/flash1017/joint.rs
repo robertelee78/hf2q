@@ -169,6 +169,9 @@ impl Flash1017 {
                 && self.cache.position() == 0,
             "Flash-1017 requires a fresh verifier and one to four slots"
         );
+        crate::serve::startup_progress::load_stage(
+            crate::serve::startup_progress::LoadStage::CacheAllocation,
+        );
         let device = self.ctx.device();
         let context = self.cache.plan().context();
         self.extra_slots = (1..count)

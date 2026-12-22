@@ -5,6 +5,9 @@
 //! inherited private datagram channel and are rendered by the parent after
 //! strict decoding. The sibling stream remains the sole READY/DETACH authority.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -82,6 +85,81 @@ impl TextOnlyReason {
     }
 }
 
+/// Fixed labels only: loader telemetry must never disclose artifact paths,
+/// arbitrary errors, tensor names, or private companion metadata.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LoadStage {
+    Admission,
+    Header,
+    ModelLoad,
+    GlpBinding,
+    WeightCatalog,
+    WeightMapping,
+    WeightResidency,
+    CacheAllocation,
+    WeightPreparation,
+    CompanionLoad,
+    CompanionPreparation,
+    WorkerProvisioning,
+    KernelWarmup,
+    ProjectorValidation,
+    ProjectorTransfer,
+    ProjectorWarmup,
+    EmbeddingLoad,
+    EmbeddingWarmup,
+}
+
+impl LoadStage {
+    pub(crate) const fn compact_label(self) -> &'static str {
+        match self {
+            Self::Admission => "model admission",
+            Self::Header => "GGUF metadata",
+            Self::ModelLoad => "weights/tokenizer",
+            Self::GlpBinding => "GLP binding",
+            Self::WeightCatalog => "tensor catalog",
+            Self::WeightMapping => "Metal mapping",
+            Self::WeightResidency => "resident tensors",
+            Self::CacheAllocation => "cache allocation",
+            Self::WeightPreparation => "weight preparation",
+            Self::CompanionLoad => "DSpark tensors",
+            Self::CompanionPreparation => "DSpark preparation",
+            Self::WorkerProvisioning => "worker/slots",
+            Self::KernelWarmup => "kernel warmup",
+            Self::ProjectorValidation => "projector checks",
+            Self::ProjectorTransfer => "projector transfer",
+            Self::ProjectorWarmup => "projector warmup",
+            Self::EmbeddingLoad => "embedding load",
+            Self::EmbeddingWarmup => "embedding warmup",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Admission => "checking model and companion admission",
+            Self::Header => "validating GGUF metadata",
+            Self::ModelLoad => "loading model weights and tokenizer",
+            Self::GlpBinding => "binding GLP weights",
+            Self::WeightCatalog => "validating weight catalog",
+            Self::WeightMapping => "mapping weight storage into Metal",
+            Self::WeightResidency => "making weights resident",
+            Self::CacheAllocation => "allocating attention caches and scratch",
+            Self::WeightPreparation => "preparing served weight projections",
+            Self::CompanionLoad => "loading DSpark companion",
+            Self::CompanionPreparation => "preparing DSpark companion projections",
+            Self::WorkerProvisioning => "provisioning inference worker and slots",
+            Self::KernelWarmup => "warming inference kernels",
+            Self::ProjectorValidation => "validating multimodal projector",
+            Self::ProjectorTransfer => "transferring multimodal projector weights",
+            Self::ProjectorWarmup => "warming multimodal projector kernels",
+            Self::EmbeddingLoad => "loading embedding model",
+            Self::EmbeddingWarmup => "warming embedding kernels",
+        }
+    }
+}
+
+/// Counts are completed operations, never time-derived percentages. An
+/// unmeasured stage has no total; its remaining work and ETA stay unknown.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum StartupEvent {
@@ -147,6 +225,11 @@ pub(crate) enum StartupEvent {
         quant: String,
         bytes: u64,
         filename: String,
+    },
+    LoadProgress {
+        stage: LoadStage,
+        completed_tensors: u64,
+        total_tensors: Option<u64>,
     },
     TextReady {
         elapsed_ms: u64,
@@ -230,6 +313,14 @@ impl StartupEvent {
                 bytes,
                 filename,
             } => valid_quant(quant) && *bytes > 0 && valid_filename(filename),
+            Self::LoadProgress {
+                completed_tensors,
+                total_tensors,
+                ..
+            } => match total_tensors {
+                Some(total) => *total > 0 && completed_tensors <= total,
+                None => *completed_tensors == 0,
+            },
             Self::TextReady { .. } | Self::ProjectorReady { .. } => true,
             Self::ProjectorLoad { bytes, filename } => *bytes > 0 && valid_filename(filename),
             Self::TextOnlyFallback { .. } => true,
@@ -371,11 +462,22 @@ impl StartupEvent {
                 bytes,
                 filename,
             } => format!(
-                "load: loading local {} GGUF `{}` ({}) into Metal and warming kernels",
+                "load: loading local {} GGUF `{}` ({}) into Metal and warming kernels; work unknown; ETA unknown",
                 clean(quant),
                 clean(filename),
                 human_bytes(*bytes)
             ),
+            Self::LoadProgress {
+                stage,
+                completed_tensors,
+                total_tensors,
+            } => match total_tensors {
+                Some(total) => format!(
+                    "load: {}; {completed_tensors}/{total} tensors completed; ETA unknown",
+                    stage.label()
+                ),
+                None => format!("load: {}; work unknown; ETA unknown", stage.label()),
+            },
             Self::TextReady { elapsed_ms } => {
                 format!(
                     "load: text model load and warmup complete in {}",
@@ -383,7 +485,7 @@ impl StartupEvent {
                 )
             }
             Self::ProjectorLoad { bytes, filename } => format!(
-                "load: loading and warming local multimodal projector `{}` ({})",
+                "load: loading and warming local multimodal projector `{}` ({}); work unknown; ETA unknown",
                 clean(filename),
                 human_bytes(*bytes)
             ),
@@ -418,10 +520,154 @@ impl StartupEvent {
             }
             Self::NativeConversion { .. } => "running native hf2q conversion".into(),
             Self::TextLoad { .. } => "loading and warming the text model".into(),
+            Self::LoadProgress { stage, .. } => stage.label().into(),
             Self::TextReady { .. } => "finishing server startup".into(),
             Self::ProjectorLoad { .. } => "loading and warming the multimodal projector".into(),
             Self::ProjectorReady { .. } => "finishing server startup".into(),
             Self::TextOnlyFallback { .. } => "finishing text-only server startup".into(),
+        }
+    }
+}
+
+/// Producer timestamps use the OS monotonic clock, shared by the owned child
+/// and parent. Retries retain these timestamps: delivery is never progress.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartupSnapshot {
+    pub(crate) sequence: u64,
+    pub(crate) event: StartupEvent,
+    pub(crate) stage_started_ms: Option<u64>,
+    pub(crate) last_real_update_ms: Option<u64>,
+    pub(crate) observed_ms: Option<u64>,
+}
+
+impl StartupSnapshot {
+    pub(crate) fn wire_valid(&self) -> bool {
+        self.sequence > 0
+            && self.event.wire_valid()
+            && match (
+                self.stage_started_ms,
+                self.last_real_update_ms,
+                self.observed_ms,
+            ) {
+                (Some(stage), Some(progress), Some(observed)) => {
+                    stage <= progress
+                        && progress <= observed
+                        && startup_clock_ms().is_some_and(|now| observed <= now)
+                }
+                (None, None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn startup_clock_ms() -> Option<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec).ok()?.checked_mul(1000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()? / 1_000_000)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn startup_clock_ms() -> Option<u64> {
+    use std::sync::LazyLock;
+    use std::time::Instant;
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(START.elapsed().as_millis()).ok()
+}
+
+/// Only this small state lock is shared with the loader. Rendering, socket
+/// I/O, formatting, and terminal teardown never run while it is held.
+#[derive(Debug, Default)]
+pub(crate) struct StartupInbox {
+    state: Mutex<StartupState>,
+}
+
+#[derive(Debug, Default)]
+struct StartupState {
+    latest: Option<StartupSnapshot>,
+    milestones: VecDeque<StartupSnapshot>,
+}
+
+impl StartupInbox {
+    pub(crate) fn publish(&self, event: StartupEvent) {
+        if event.wire_valid() {
+            self.record_at(event, startup_clock_ms());
+        }
+    }
+
+    fn record_at(&self, event: StartupEvent, observed_ms: Option<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = state.latest.as_ref();
+        let new_item = !matches!(
+            event,
+            StartupEvent::LoadProgress { .. }
+                | StartupEvent::VerifyProgress { .. }
+                | StartupEvent::HostedDownloadProgress { .. }
+        );
+        let stage_changed = previous.is_none_or(|old| {
+            new_item || old.event.heartbeat_label() != event.heartbeat_label()
+        });
+        let advanced = event.completed_work().is_some_and(|completed| {
+            previous.and_then(|old| old.event.completed_work()).is_none_or(|old| completed > old)
+        });
+        let mut snapshot = StartupSnapshot {
+            sequence: previous.map_or(1, |old| old.sequence.saturating_add(1)),
+            stage_started_ms: if stage_changed {
+                observed_ms
+            } else {
+                previous.and_then(|old| old.stage_started_ms)
+            },
+            last_real_update_ms: if stage_changed || advanced {
+                observed_ms
+            } else {
+                previous.and_then(|old| old.last_real_update_ms)
+            },
+            observed_ms,
+            event,
+        };
+        if snapshot.stage_started_ms.is_none()
+            || snapshot.last_real_update_ms.is_none()
+            || snapshot.observed_ms.is_none()
+        {
+            snapshot.stage_started_ms = None;
+            snapshot.last_real_update_ms = None;
+            snapshot.observed_ms = None;
+        }
+        // Preserve the final count at real stage boundaries, not every
+        // intermediate tensor count. The current state is never evicted.
+        if stage_changed {
+            if let Some(previous) = state.latest.take() {
+                if state.milestones.len() == 31 {
+                    state.milestones.pop_front();
+                }
+                state.milestones.push_back(previous);
+            }
+        }
+        state.latest = Some(snapshot);
+    }
+
+    pub(crate) fn latest(&self) -> Option<StartupSnapshot> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).latest.clone()
+    }
+
+    pub(crate) fn pending(&self, after: u64) -> Vec<StartupSnapshot> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.milestones.iter().chain(state.latest.iter())
+            .filter(|snapshot| snapshot.sequence > after).cloned().collect()
+    }
+}
+
+impl StartupEvent {
+    pub(crate) fn completed_work(&self) -> Option<u64> {
+        match self {
+            Self::LoadProgress { completed_tensors, .. } => Some(*completed_tensors),
+            Self::VerifyProgress { completed_bytes, .. }
+            | Self::HostedDownloadProgress { completed_bytes, .. } => Some(*completed_bytes),
+            _ => None,
         }
     }
 }
@@ -441,10 +687,52 @@ fn valid_repository(value: &str) -> bool {
 }
 
 fn valid_quant(value: &str) -> bool {
-    matches!(
-        value,
-        "Q2_K" | "Q3_K_M" | "Q4_K_M" | "Q5_K_M" | "Q6_K" | "Q8_0"
-    )
+    super::quant_select::QuantType::ALL
+        .iter()
+        .any(|quant| quant.as_str() == value)
+}
+
+thread_local! {
+    // Startup loads run synchronously on their owning thread. Do not install
+    // a process-global observer that could misattribute another model's work.
+    static LOAD_OBSERVER: RefCell<Option<Box<dyn Fn(StartupEvent)>>> = RefCell::new(None);
+}
+
+pub(crate) struct LoadObserver {
+    previous: Option<Box<dyn Fn(StartupEvent)>>,
+}
+
+impl Drop for LoadObserver {
+    fn drop(&mut self) {
+        LOAD_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// The caller supplies only nonblocking presentation sinks. Restoring the
+/// previous observer on unwind also keeps nested loads and tests isolated.
+pub(crate) fn observe_load(observer: impl Fn(StartupEvent) + 'static) -> LoadObserver {
+    let previous = LOAD_OBSERVER.with(|slot| slot.replace(Some(Box::new(observer))));
+    LoadObserver { previous }
+}
+
+pub(crate) fn load_stage(stage: LoadStage) {
+    load_tensors(stage, 0, None);
+}
+
+/// Fixed-size callback data: no tensor-name cloning, per-tensor formatting,
+/// or native-buffer inspection is needed to report completed work.
+pub(crate) fn load_tensors(stage: LoadStage, completed_tensors: u64, total_tensors: Option<u64>) {
+    LOAD_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer(StartupEvent::LoadProgress {
+                stage,
+                completed_tensors,
+                total_tensors,
+            });
+        }
+    });
 }
 
 fn valid_artifact_label(value: &str) -> bool {
@@ -764,6 +1052,86 @@ mod tests {
         let wire = serde_json::to_string(&event).unwrap();
         assert!(wire.contains("projector_load_rejected"));
         assert!(!wire.contains('/'));
+    }
+
+    #[test]
+    fn every_supported_quant_survives_the_text_load_wire_contract() {
+        for quant in super::super::quant_select::QuantType::ALL {
+            let event = StartupEvent::TextLoad {
+                quant: quant.as_str().into(),
+                bytes: 1024,
+                filename: "model.gguf".into(),
+            };
+            let wire = serde_json::to_vec(&event).unwrap();
+            assert!(
+                wire.len() + crate::serve::CHAT_STARTUP_PROGRESS_PREFIX.len()
+                    <= crate::serve::CHAT_STARTUP_PROGRESS_MAX_BYTES
+            );
+            let decoded: StartupEvent = serde_json::from_slice(&wire).unwrap();
+            assert!(decoded.wire_valid(), "{}", quant.as_str());
+            assert_eq!(decoded, event);
+        }
+        assert!(!valid_quant("not_a_quant"));
+        assert!(!valid_quant("MXFP4_MOE\n"));
+    }
+
+    #[test]
+    fn loader_progress_rejects_unknown_stages_and_impossible_work() {
+        for wire in [
+            r#"{"phase":"load_progress","stage":"secret_path","completed_tensors":0,"total_tensors":null}"#,
+            r#"{"phase":"load_progress","stage":"kernel_warmup","completed_tensors":0,"total_tensors":null,"ready":true}"#,
+            r#"{"phase":"ready","port":9123}"#,
+        ] {
+            assert!(serde_json::from_str::<StartupEvent>(wire).is_err());
+        }
+        for (completed, total) in [(1, None), (0, Some(0)), (2, Some(1))] {
+            assert!(!StartupEvent::LoadProgress {
+                stage: LoadStage::WeightResidency,
+                completed_tensors: completed,
+                total_tensors: total,
+            }
+            .wire_valid());
+        }
+        let unknown = StartupEvent::LoadProgress {
+            stage: LoadStage::KernelWarmup,
+            completed_tensors: 0,
+            total_tensors: None,
+        };
+        assert!(unknown.wire_valid());
+        assert!(unknown.render().contains("work unknown; ETA unknown"));
+        assert!(!unknown.render().contains('%'));
+    }
+
+    #[test]
+    fn coalesced_startup_snapshots_preserve_producer_age_and_final_counts() {
+        let inbox = StartupInbox::default();
+        for completed in 0..=1043 {
+            inbox.record_at(StartupEvent::LoadProgress {
+                stage: LoadStage::WeightResidency,
+                completed_tensors: completed,
+                total_tensors: Some(1043),
+            }, Some(1000 + completed));
+        }
+        inbox.record_at(StartupEvent::LoadProgress {
+            stage: LoadStage::WeightResidency,
+            completed_tensors: 1043,
+            total_tensors: Some(1043),
+        }, Some(5000));
+        let last = inbox.latest().unwrap();
+        assert_eq!(last.last_real_update_ms, Some(2043));
+        assert_eq!(last.stage_started_ms, Some(1000));
+        inbox.record_at(StartupEvent::LoadProgress {
+            stage: LoadStage::WeightPreparation,
+            completed_tensors: 0,
+            total_tensors: None,
+        }, Some(6000));
+        let pending = inbox.pending(0);
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(pending[0].event,
+            StartupEvent::LoadProgress { completed_tensors: 1043, .. }));
+        assert!(matches!(pending[1].event,
+            StartupEvent::LoadProgress { stage: LoadStage::WeightPreparation, .. }));
+        assert_eq!(pending[1].last_real_update_ms, Some(6000));
     }
 
     #[test]
