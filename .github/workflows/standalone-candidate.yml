@@ -1,16 +1,6 @@
 name: Standalone candidate
 
 on:
-  workflow_call:
-    inputs:
-      commit_sha:
-        description: Exact main-branch commit to build, sign, and notarize
-        required: true
-        type: string
-      version:
-        description: Exact stable crate version to build, sign, and notarize
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
       commit_sha:
@@ -31,11 +21,10 @@ concurrency:
 
 jobs:
   build-release-candidate:
+    if: github.ref == 'refs/heads/main'
     name: build exact packed Apple-Silicon candidate
-    # Pinned image label: the floating "latest" label can move to a new
-    # macOS/Xcode/SDK silently and change the shipped Metal bytes. Bump
-    # deliberately, together with verify_standalone_candidate.sh.
-    runs-on: macos-26
+    # Build on the Studio's known-working SDK. Hosted signing never recompiles.
+    runs-on: [self-hosted, macOS, ARM64, hf2q-studio-build]
     timeout-minutes: 90
     env:
       EXPECTED_SHA: ${{ inputs.commit_sha }}
@@ -73,7 +62,9 @@ jobs:
           for required in \
             scripts/assert_macho_string_pool_aligned.sh \
             scripts/preflight_crates_io_credential.sh \
-            scripts/preflight_apple_release_credentials.sh; do
+            scripts/preflight_apple_release_credentials.sh \
+            scripts/verify_tested_artifact.py \
+            scripts/smoke_standalone_candidate.py; do
             [[ -f "$required" ]] || missing+=("$required")
           done
           grep -Fq 'and .schema_version == 2' scripts/verify_standalone_candidate.sh ||
@@ -94,6 +85,7 @@ jobs:
           set -euo pipefail
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
+          test "$(/usr/bin/xcrun --show-sdk-version)" = 27.3
           if [[ ${MLX_NATIVE_SKIP_METALLIB+x} ]]; then
             echo "MLX_NATIVE_SKIP_METALLIB is forbidden for exact-artifact builds" >&2
             exit 1
@@ -176,8 +168,8 @@ jobs:
           macos_build_version=$(/usr/bin/sw_vers -buildVersion)
           xcode_version=$(/usr/bin/xcodebuild -version | paste -sd ';' - | sed 's/;/; /g')
           sdk_version=$(/usr/bin/xcrun --show-sdk-version)
-          runner_image_os=${ImageOS:?ImageOS is required on hosted runners}
-          runner_image_version=${ImageVersion:?ImageVersion is required on hosted runners}
+          runner_image_os=${ImageOS:-not-applicable}
+          runner_image_version=${ImageVersion:-not-applicable}
           jq -nS \
             --arg source_sha "$EXPECTED_SHA" \
             --arg version "$EXPECTED_VERSION" \
@@ -252,19 +244,8 @@ jobs:
           git merge-base --is-ancestor "$EXPECTED_SHA" origin/main
           git diff --exit-code
 
-      # Credential preflight, before the candidate download: the build job
-      # stays secret-free (ADR-045), so the first job that holds release
-      # credentials checks them before doing anything else. Neither step
-      # touches candidate bytes; the checked-out scripts are the same trusted
-      # source as the signer below. The crates.io probe runs only for Release
-      # (a standalone candidate dispatch publishes nothing).
-      - name: Release credential preflight (crates.io)
-        if: ${{ github.workflow == 'Release' }}
-        shell: bash
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: bash scripts/preflight_crates_io_credential.sh
-
+      # Build stays secret-free; Apple credentials are preflighted before
+      # downloading candidate bytes. crates.io preflight belongs to promotion.
       - name: Release credential preflight (Apple signing and notary)
         shell: bash
         env:

@@ -2,7 +2,7 @@
 # Operator command: dispatch the Release workflow and see it through hosted
 # macOS capacity losses.
 #
-#   scripts/release.sh VERSION SHA        dispatch release.yml and watch it
+#   scripts/release.sh TESTED_ARTIFACT_JSON dispatch promotion of tested bytes
 #   scripts/release.sh --resume RUN_ID    keep retrying an existing Release run
 #
 # When a job is cancelled because GitHub never acquired a hosted runner (the
@@ -22,7 +22,7 @@ poll_seconds=${HF2Q_RELEASE_POLL_SECONDS:-30}
 capacity_marker='not acquired by Runner'
 
 usage() {
-  echo "usage: $0 VERSION SHA | $0 --resume RUN_ID" >&2
+  echo "usage: $0 TESTED_ARTIFACT_JSON | $0 --resume RUN_ID" >&2
   exit 2
 }
 
@@ -30,7 +30,7 @@ log() {
   printf '[release %s] %s\n' "$(date -u +%H:%M:%SZ)" "$*" >&2
 }
 
-for command in gh jq; do
+for command in gh jq python3; do
   command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
 done
 [[ "$max_reruns" =~ ^[0-9]+$ && "$poll_seconds" =~ ^[1-9][0-9]*$ ]] || usage
@@ -43,17 +43,11 @@ case "${1:-}" in
     run_id=$2
     ;;
   *)
-    [[ $# -eq 2 ]] || usage
-    version=$1
-    sha=$2
-    [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
-      echo "VERSION must be canonical stable SemVer" >&2
-      exit 2
-    }
-    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || {
-      echo "SHA must be a full 40-character commit SHA" >&2
-      exit 2
-    }
+    [[ $# -eq 1 ]] || usage
+    script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+    tested_artifact=$(python3 "$script_dir/verify_tested_artifact.py" "$1")
+    version=$(jq -r .version <<<"$tested_artifact")
+    sha=$(jq -r .source_sha <<<"$tested_artifact")
     ;;
 esac
 
@@ -62,8 +56,8 @@ repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 if [[ -z "$run_id" ]]; then
   dispatched_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   login=$(gh api user --jq .login)
-  gh workflow run release.yml --repo "$repo" \
-    -f commit_sha="$sha" -f version="$version"
+  gh workflow run release.yml --repo "$repo" --ref main \
+    -f tested_artifact="$tested_artifact"
   log "dispatched release.yml for hf2q $version at $sha; locating the run"
   for _ in $(seq 1 30); do
     run_id=$(gh run list --repo "$repo" --workflow release.yml \

@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
     - hf2q-gates
+    - hf2q-studio-build
 
 config-variables: null

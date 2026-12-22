@@ -3,12 +3,8 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      commit_sha:
-        description: Exact main-branch commit to publish
-        required: true
-        type: string
-      version:
-        description: Exact crate version to publish
+      tested_artifact:
+        description: Contents of tested-artifact.json written by the signed-candidate smoke
         required: true
         type: string
 
@@ -23,15 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  standalone-candidate:
-    uses: ./.github/workflows/standalone-candidate.yml
-    with:
-      commit_sha: ${{ inputs.commit_sha }}
-      version: ${{ inputs.version }}
-    secrets: inherit
-
+  # Build/sign is dispatched separately. Promotion only consumes the exact
+  # existing candidate exercised by the local signed-artifact smoke.
   publish:
-    needs: standalone-candidate
     # Pinned image label; see standalone-candidate.yml.
     runs-on: macos-26
     timeout-minutes: 90
@@ -52,13 +42,14 @@ jobs:
       # so either could mint a short-lived crates.io token while the job runs.
       id-token: write
     env:
-      EXPECTED_SHA: ${{ inputs.commit_sha }}
-      EXPECTED_VERSION: ${{ inputs.version }}
-      EXPECTED_STANDALONE_CANDIDATE_RUN_ID: ${{ github.run_id }}
+      TESTED_ARTIFACT: ${{ inputs.tested_artifact }}
+      EXPECTED_SHA: ${{ fromJSON(inputs.tested_artifact).source_sha }}
+      EXPECTED_VERSION: ${{ fromJSON(inputs.tested_artifact).version }}
+      EXPECTED_STANDALONE_CANDIDATE_RUN_ID: ${{ fromJSON(inputs.tested_artifact).candidate_run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.commit_sha }}
+          ref: ${{ fromJSON(inputs.tested_artifact).source_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -67,6 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          test "$GITHUB_REF" = refs/heads/main
           actual_sha=$(git rev-parse HEAD)
           test "$actual_sha" = "$EXPECTED_SHA"
           git fetch origin main
@@ -74,6 +66,15 @@ jobs:
           actual_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$actual_version" = "$EXPECTED_VERSION"
           git diff --exit-code
+
+      - name: Release credential preflight (crates.io)
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          bash scripts/preflight_crates_io_credential.sh
 
       - name: Require exact signed standalone candidate
         shell: bash
@@ -86,7 +87,12 @@ jobs:
           scripts/verify_standalone_candidate.sh \
             "$EXPECTED_STANDALONE_CANDIDATE_RUN_ID" \
             "$EXPECTED_SHA" "$EXPECTED_VERSION" \
-            "$proof_root" "$GITHUB_ENV" Release
+            "$proof_root" "$GITHUB_ENV"
+          # Mandatory here, not just in release.sh: neither channel can
+          # publish a different binary/source/version/candidate than tested.
+          printf '%s\n' "$TESTED_ARTIFACT" > "$RUNNER_TEMP/tested-artifact.json"
+          python3 scripts/verify_tested_artifact.py \
+            "$RUNNER_TEMP/tested-artifact.json" "$proof_root"
 
       - name: Toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
@@ -181,11 +187,8 @@ jobs:
           test "$(jq -r .targetCommitish <<<"$release_json")" = "$EXPECTED_SHA"
           is_draft=$(jq -r .isDraft <<<"$release_json")
 
-          # A published release is immutable: any differing or missing asset
-          # refuses. A draft is not public yet; candidate builds are not
-          # byte-reproducible across runs, so a fresh dispatch after an
-          # earlier failed attempt replaces the stale draft asset (delete,
-          # then upload) instead of failing on it.
+          # Published assets are immutable. A draft may replace stale assets
+          # only with the exact tested candidate verified above.
           ensure_exact_asset() {
             local asset=$1
             local name directory
