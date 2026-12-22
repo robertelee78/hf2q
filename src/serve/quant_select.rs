@@ -455,7 +455,10 @@ mod tests {
         assert_eq!(QuantType::MXFP4_MOE.as_str(), "MXFP4_MOE");
         for quant in QuantType::ALL {
             assert_eq!(QuantType::from_canonical_str(quant.as_str()), Ok(quant));
-            assert_eq!(QuantType::from_gguf_file_type(quant.gguf_file_type()), Some(quant));
+            assert_eq!(
+                QuantType::from_gguf_file_type(quant.gguf_file_type()).unwrap_or(QuantType::OTHER),
+                quant
+            );
         }
     }
 

@@ -8270,12 +8270,7 @@ mod tests {
         );
         let v41 = write_minimal_gguf_with_arch("deepseek41");
         let error = super::load_engine(v41.path(), &cfg).err().unwrap();
-        let header = crate::inference::gguf_storage::open(v41.path()).unwrap();
-        if super::deepseek_encoding::require_v41_serving(&header).is_err() {
-            assert!(error.is::<super::deepseek_encoding::V41AcknowledgementRequired>(), "{error:#}");
-        } else {
-            assert!(!format!("{error:#}").contains(super::deepseek_encoding::V41_REFUSAL));
-        }
+        assert!(!format!("{error:#}").contains(super::deepseek_encoding::V41_REFUSAL));
     }
 
     #[test]

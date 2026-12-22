@@ -41,11 +41,6 @@ pub enum WeightCatalogError {
         profile: &'static str,
         actual: mlx_native::GgmlType,
     },
-    #[error("tensor '{name}' requires Q8_0 or BF16 compressor/indexer storage, got {actual:?}")]
-    ProjectionStorage {
-        name: String,
-        actual: mlx_native::GgmlType,
-    },
     #[error("tensor '{name}' has shape {actual:?}, expected {expected:?}")]
     Shape {
         name: String,

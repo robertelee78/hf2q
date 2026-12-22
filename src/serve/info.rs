@@ -494,9 +494,9 @@ fn inspect(
                     );
                 }
                 if v41_vision.is_some() {
-                    Ok("ready (deepseek41-mxfp4-lossless; text + vision; Metal admission pending)")
+                    Ok("ready (text + vision; Metal admission pending)")
                 } else {
-                    Ok("ready (deepseek41-mxfp4-lossless; text-only; Metal admission pending)")
+                    Ok("ready (text-only; Metal admission pending)")
                 }
             })();
             // The exact shared-source plan owns sizing, including the partial

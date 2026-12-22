@@ -4198,7 +4198,8 @@ pub(crate) mod tests {
 
         let mut wrong_quant = artifact.clone();
         wrong_quant.quant_hint = Some("Q8_0".into());
-        assert!(validate_probed_gguf_header(&header, &wrong_quant).is_err());
+        // A filename that disagrees with the header label is not a defect.
+        validate_probed_gguf_header(&header, &wrong_quant).unwrap();
         headers.insert(
             "x-linked-size",
             (artifact.bytes + 1).to_string().parse().unwrap(),
@@ -4504,7 +4505,7 @@ pub(crate) mod tests {
         let missing = gguf_probe::ProbedGgufHeader {
             architecture: "qwen35".into(),
             requires_projector: false,
-            file_type: crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32,
+            file_type: Some(crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32),
             tensor_count: 1,
             tensor_data_offset: 256,
             token_embedding_type: None,
@@ -4519,27 +4520,26 @@ pub(crate) mod tests {
         let mut deepseek = gguf_probe::ProbedGgufHeader {
             architecture: "deepseek4".into(),
             requires_projector: false,
-            file_type: crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32,
+            file_type: Some(crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32),
             tensor_count: 3,
             tensor_data_offset: 256,
             token_embedding_type: Some(12),
             has_output_norm: true,
             has_block_tensor: true,
         };
-        assert!(matches!(
-            validate_probed_gguf_header(&deepseek, &artifact),
-            Err(DownloadError::IncompatibleHostedGguf { .. })
-        ));
-        deepseek.token_embedding_type = Some(10);
-        assert!(matches!(
-            validate_probed_gguf_header(&deepseek, &artifact),
-            Err(DownloadError::IncompatibleHostedGguf { .. })
-        ));
-        deepseek.architecture = "deepseek41".into();
-        assert!(matches!(
-            validate_probed_gguf_header(&deepseek, &artifact),
-            Err(DownloadError::IncompatibleHostedGguf { .. })
-        ));
+        // Neither the label nor the publisher decides; the tensors do.
+        for (architecture, file_type) in [
+            ("deepseek4", Some(15)),
+            ("deepseek41", Some(7)),
+            ("qwen35", Some(14)),
+            ("gemma4", None),
+        ] {
+            deepseek.architecture = architecture.into();
+            deepseek.file_type = file_type;
+            validate_probed_gguf_header(&deepseek, &artifact).unwrap();
+        }
+        deepseek.architecture = "unheard-of".into();
+        assert!(validate_probed_gguf_header(&deepseek, &artifact).is_err());
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
             128,
             1,
             Execution::Diagnostic { flash: false },
-            &bundle.manifest().text.identity_sha256,
+            Some(bundle.manifest().text.identity_sha256.as_str()),
             Default::default(),
             None,
         )?;

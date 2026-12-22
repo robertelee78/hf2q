@@ -161,7 +161,7 @@ fn converted_restart_preserves_slot_independence_and_rejects_serial() -> Result<
             128,
             8,
             Execution::Diagnostic { flash: false },
-            &bundle.manifest().text.identity_sha256,
+            Some(bundle.manifest().text.identity_sha256.as_str()),
             Default::default(),
             None,
         )?;

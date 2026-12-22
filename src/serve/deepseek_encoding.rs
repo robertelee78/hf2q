@@ -1,8 +1,6 @@
 //! DeepSeek wire identity is available before model allocation. Never infer a
 //! loaded model's protocol from a display name or execute its embedded Jinja.
-use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::deepseek_v41_encoding as v41;
-use mlx_native::gguf::GgufFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeepseekEncoding {
