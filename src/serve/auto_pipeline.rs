@@ -130,6 +130,11 @@ fn map_quant_to_cli(quant: QuantType) -> Result<&'static str> {
                 "MXFP4_MOE does not select a unique conversion profile; supply the converted split model"
             ))
         }
+        QuantType::OTHER => {
+            return Err(anyhow!(
+                "a mixed or unnamed quantization does not select a conversion target"
+            ))
+        }
         QuantType::IQ2_XXS => {
             return Err(anyhow!(
                 "hf2q convert has no IQ2_XXS target; IQ2_XXS identifies external GGUF files only"

@@ -92,10 +92,13 @@ impl Policy {
 
 pub(crate) fn read_policy(
     path: &Path,
-    bundle: &ResolvedSplitBundle,
+    bundle: Option<&ResolvedSplitBundle>,
     alpha: Option<f32>,
     gguf: &GgufFile,
 ) -> Result<Policy> {
+    let bundle = bundle.context(
+        "--glp cannot yet confirm which checkpoint this GGUF came from; run it without --glp",
+    )?;
     VerifiedTarget::new(bundle, gguf)?.read_policy(path, alpha)
 }
 

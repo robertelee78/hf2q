@@ -65,12 +65,15 @@ pub enum QuantType {
     IQ2_XXS,
     /// Mixed MXFP4 experts. The verifier checks the exact profile separately.
     MXFP4_MOE,
+    /// Any other or missing label. A label never decides whether a file runs;
+    /// the family loader reads the storage type of every tensor.
+    OTHER,
 }
 
 impl QuantType {
     /// Complete runtime pool/cache identity set. Exhaustive operations use
     /// this catalog so a new quant type cannot leave stale cache namespaces.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Q2_K,
         Self::Q8_0,
         Self::Q6_K,
@@ -79,6 +82,7 @@ impl QuantType {
         Self::Q3_K_M,
         Self::IQ2_XXS,
         Self::MXFP4_MOE,
+        Self::OTHER,
     ];
 
     /// Canonical GGML name (matches `quant_name_to_ggml_type` strings in
@@ -93,6 +97,7 @@ impl QuantType {
             Self::Q3_K_M => "Q3_K_M",
             Self::IQ2_XXS => "IQ2_XXS",
             Self::MXFP4_MOE => "MXFP4_MOE",
+            Self::OTHER => "OTHER",
         }
     }
 
@@ -115,8 +120,9 @@ impl QuantType {
             "Q3_K_M" => Ok(Self::Q3_K_M),
             "IQ2_XXS" => Ok(Self::IQ2_XXS),
             "MXFP4_MOE" => Ok(Self::MXFP4_MOE),
+            "OTHER" => Ok(Self::OTHER),
             other => Err(format!(
-                "unknown quant type {other:?}: supported = Q2_K, Q8_0, Q6_K, Q5_K_M, Q4_K_M, Q3_K_M, IQ2_XXS, MXFP4_MOE"
+                "unknown quant type {other:?}: supported = Q2_K, Q8_0, Q6_K, Q5_K_M, Q4_K_M, Q3_K_M, IQ2_XXS, MXFP4_MOE, OTHER"
             )),
         }
     }
@@ -151,6 +157,8 @@ impl QuantType {
             Self::Q3_K_M => GgufFtype::MostlyQ3_K_M as u32,
             Self::IQ2_XXS => GgufFtype::MostlyIQ2_XXS as u32,
             Self::MXFP4_MOE => GgufFtype::MostlyMXFP4_MOE as u32,
+            // The specification's own "not a known single type" value.
+            Self::OTHER => 1024,
         }
     }
 }
@@ -163,9 +171,8 @@ impl std::fmt::Display for QuantType {
 
 /// Read the exact pool identity from a GGUF header.
 ///
-/// This intentionally fails closed instead of assigning a convenient default:
-/// a pool key is part of cache and lifecycle identity, so it must describe the
-/// artifact that will actually execute.
+/// Unknown and missing labels share one bucket. Artifact identity comes from
+/// the file itself, so the bucket never merges two different models.
 pub fn quant_type_from_gguf_path(path: &Path) -> Result<QuantType> {
     let gguf = crate::inference::gguf_storage::open(path)
         .with_context(|| format!("open GGUF header for pool identity: {}", path.display()))?;
@@ -189,15 +196,11 @@ fn quant_type_from_gguf(
     gguf: &mlx_native::gguf::GgufFile,
     display_path: &str,
 ) -> Result<QuantType> {
-    let file_type = gguf
+    let _ = display_path;
+    Ok(gguf
         .metadata_u32("general.file_type")
-        .ok_or_else(|| anyhow!("GGUF {display_path} has no general.file_type"))?;
-    QuantType::from_gguf_file_type(file_type).ok_or_else(|| {
-        anyhow!(
-            "GGUF {display_path} uses unsupported general.file_type {} for pool identity",
-            file_type
-        )
-    })
+        .and_then(QuantType::from_gguf_file_type)
+        .unwrap_or(QuantType::OTHER))
 }
 
 /// GPU / unified-memory descriptor for the Phase 3 selection rule.

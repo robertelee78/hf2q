@@ -4659,13 +4659,9 @@ pub fn cmd_serve(
 
     let engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
-    let flash1017 = if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
+    let mut flash1017 = if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
         let header = crate::inference::gguf_storage::open(path)?;
-        let flash1017 = header.metadata_string("general.architecture") == Some("deepseek41");
-        if flash1017 {
-            deepseek_encoding::require_v41_serving(&header)?;
-        }
-        flash1017
+        header.metadata_string("general.architecture") == Some("deepseek41")
     } else {
         false
     };
@@ -4904,7 +4900,15 @@ pub fn cmd_serve(
             args.mmproj.is_none(),
             configured_quant,
             &mut report,
-        )?.into_runtime()?;
+        )?;
+        // A complete set the operator named is downloaded like any single file.
+        if matches!(resolved, managed_artifacts::ResolvedRepositoryArtifact::CatalogSet(_)) {
+            resolved = resolved.materialize(args.output.as_deref(), cache_guard.root(), &mut report)?;
+        }
+        let mut resolved = resolved.into_runtime()?;
+        flash1017 = crate::inference::gguf_storage::open(&resolved.gguf_path)?
+            .metadata_string("general.architecture")
+            == Some("deepseek41");
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {

@@ -621,7 +621,8 @@ impl Flash1017 {
                 && device.name() == "Apple M5 Ultra"
                 && lanes.iter().all(|lane| {
                     lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
-                });
+                })
+                && (0..cfg.layer_plans.len()).all(|i| graph.packed_experts(&format!("blk.{i}")));
             #[cfg(test)]
             let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
             // Only the wide four-slot profile includes the compact sweep

@@ -325,7 +325,8 @@ impl Encode<'_, '_> {
         // Staging these through FP16 loses small, weighted SwiGLU outputs.
         let lossless_target = moe.served
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && matches!(self.weights, GraphWeights::Target(_));
+            && matches!(self.weights, GraphWeights::Target(_))
+            && self.packed_experts(&prefix);
         let mut operand = linear::ProjectionInput::new(input);
         if lossless_target && self.rows <= 6 && self.floor.is_none() && text_mask.is_none() {
             return self.served_experts(&mut operand, &routes, &prefix, true, expansion, None);

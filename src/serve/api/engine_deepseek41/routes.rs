@@ -21,11 +21,13 @@ pub(super) struct Routes {
 
 impl Routes {
     pub fn resolve(layers: u32, text: &str, draft: Option<&str>, serving: bool) -> Result<Self> {
-        let qualified = serving && layers == 40 && text == AUDITED_TEXT && g6::host_matches();
+        // The fast graph depends on geometry and host, never on who made the
+        // file. Only automatic drafting is tied to one measured drafter.
+        let fast = serving && layers == 40 && g6::host_matches();
         Self::select(
             layers,
-            qualified,
-            draft,
+            fast,
+            draft.filter(|_| text == AUDITED_TEXT),
             std::env::var_os("HF2Q_DEEPSEEK41_EXECUTION").as_deref(),
             std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").as_deref(),
         )

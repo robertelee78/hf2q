@@ -211,7 +211,24 @@ impl Deepseek4Weights {
                     name: spec.name.clone(),
                 }
             })?;
+            // One dense layout for every publisher: the served kernels take the
+            // unpacked source values, and only the expert banks stay packed.
+            let layout = served_type(&spec).filter(|_| flash);
+            let expand = layout.is_some_and(|ty| ty != info.ggml_type)
+                && !(info.ggml_type == GgmlType::F32
+                    && spec.name.ends_with(".attn_output_a.weight"));
             let buffer = match spec.role {
+                TensorRole::RawMatrix if expand => {
+                    let wide = gguf.load_tensor_f32(&spec.name, &device);
+                    let result = match layout {
+                        Some(GgmlType::BF16) => wide.and_then(|wide| narrow(&device, &wide)),
+                        _ => wide,
+                    };
+                    result.map_err(|source| WeightResidencyError::Load {
+                        name: spec.name.clone(),
+                        source,
+                    })?
+                }
                 TensorRole::RawMatrix | TensorRole::IntegerLookupI32 if map_raw_weights => {
                     mapped_tensor_data
                         .as_ref()
@@ -236,7 +253,9 @@ impl Deepseek4Weights {
                         })?
                 }
             };
-            validate_loaded_buffer(&spec.name, spec.role, info.byte_len, &buffer)?;
+            if !expand {
+                validate_loaded_buffer(&spec.name, spec.role, info.byte_len, &buffer)?;
+            }
             // convert.py rounds the FP8 grouped projection to BF16 on load.
             // The lossless file keeps all F32 values, including subnormals.
             let (buffer, ggml_type) = if flash
@@ -250,6 +269,8 @@ impl Deepseek4Weights {
                     }
                 })?;
                 (rounded, GgmlType::BF16)
+            } else if let Some(ty) = layout.filter(|_| expand) {
+                (buffer, ty)
             } else {
                 (buffer, info.ggml_type)
             };
@@ -421,6 +442,56 @@ fn output_a_bf16(device: &MlxDevice, weight: &MlxBuffer) -> Result<MlxBuffer, Ml
     out.as_mut_slice::<u16>()?
         .reinterpret_cast_mut::<half::bf16>()
         .convert_from_f32_slice(weight.as_slice::<f32>()?);
+    Ok(out)
+}
+
+/// Dense storage the served graph was built for, by source operation.
+fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
+    if spec.role != TensorRole::RawMatrix || spec.name.ends_with("_exps.weight") {
+        return None;
+    }
+    let narrow = [
+        "output.weight",
+        "token_embd.weight",
+        ".ffn_gate_inp.weight",
+        ".attn_compressor_kv.weight",
+        ".attn_compressor_gate.weight",
+        ".indexer.proj.weight",
+        ".indexer.attn_k.weight",
+        ".attn_output_a.weight",
+    ];
+    Some(if narrow.iter().any(|name| match name.strip_prefix('.') {
+        Some(_) => spec.name.ends_with(name),
+        None => spec.name == *name,
+    }) {
+        GgmlType::BF16
+    } else {
+        GgmlType::F32
+    })
+}
+
+/// Logical bytes of one tensor after loading.
+pub(crate) fn served_bytes(
+    spec: &super::weights::TensorSpec,
+    info: &mlx_native::gguf::TensorInfo,
+) -> usize {
+    let elements: usize = info.shape.iter().product();
+    match (spec.role, served_type(spec)) {
+        (TensorRole::ElementwiseF32, _) | (_, Some(GgmlType::F32)) => elements * 4,
+        (_, Some(_)) => elements * 2,
+        _ => info.byte_len,
+    }
+}
+
+fn narrow(device: &MlxDevice, wide: &MlxBuffer) -> mlx_native::Result<MlxBuffer> {
+    let mut out = device.alloc_buffer(
+        wide.element_count() * 2,
+        DType::BF16,
+        wide.shape().to_vec(),
+    )?;
+    for (dst, &src) in out.as_mut_slice::<u16>()?.iter_mut().zip(wide.as_slice::<f32>()?) {
+        *dst = half::bf16::from_f32(src).to_bits();
+    }
     Ok(out)
 }
 

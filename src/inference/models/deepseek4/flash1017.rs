@@ -240,11 +240,6 @@ impl Flash1017 {
             (1..=MAX_ENGRAM_CHUNK_TOKENS.min(context)).contains(&max_rows),
             "invalid V4.1 query capacity"
         );
-        ensure!(
-            gguf.metadata_string("hf2q.quantization.profile")
-                == Some(crate::convert::quant_selector::Deepseek41Profile::Lossless.name()),
-            "V4.1 full forward requires lossless weights"
-        );
         let cfg = Arc::new(Deepseek4Config::from_gguf(gguf)?);
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             anyhow::bail!("expected DeepSeek-V4.1")

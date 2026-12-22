@@ -710,8 +710,6 @@ pub fn resolve_hub_gguf_catalog(
     let repo = hub_model_repo(&api, resolved.repo_id());
     let requires_projector =
         resolve_repository_projector_requirement_best_effort(&api, &repo, &resolved, &inventory);
-    let locked = gguf_set::locked_catalog_records(resolved.repo_id(), resolved.revision(), &inventory)
-        .map_err(download_failed)?;
     let mut artifacts = Vec::new();
     let gguf_filenames = inventory.iter()
         .filter(|filename| filename.to_ascii_lowercase().ends_with(".gguf"))
@@ -727,15 +725,11 @@ pub fn resolve_hub_gguf_catalog(
         });
     }
     for filename in gguf_filenames {
-        let (bytes, sha256) = match locked.as_ref().and_then(|files| files.get(filename)) {
-            Some(member) => (member.bytes, member.sha256.clone()),
-            None => {
-                let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
-                (record.bytes, record.sha256.ok_or_else(|| DownloadError::InvalidRepositoryInventory {
-                    reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
-                })?)
-            }
-        };
+        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+        let bytes = record.bytes;
+        let sha256 = record.sha256.ok_or_else(|| DownloadError::InvalidRepositoryInventory {
+            reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
+        })?;
         let (role, quant_hint, unavailable_reason) = classify_hub_gguf(filename);
         artifacts.push(HubGgufArtifact {
             repository: resolved.repo_id().to_owned(),
@@ -1096,8 +1090,8 @@ pub fn validate_hub_gguf_header_compatibility(
                 return Ok(HubGgufHeaderCompatibility {
                     architecture: header.architecture,
                     requires_projector: header.requires_projector,
-                    quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type)
-                        .expect("header file type validated"),
+                    quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
+                        .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
                 });
             }
             Err(error) => last_parse_error = Some(error),
@@ -1175,8 +1169,8 @@ pub(crate) fn validate_retained_local_hub_gguf_compatibility(
     Ok(HubGgufHeaderCompatibility {
         architecture: header.architecture,
         requires_projector: header.requires_projector,
-        quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type)
-            .expect("header file type validated"),
+        quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
+            .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
     })
 }
 
@@ -1409,31 +1403,16 @@ fn validate_probed_gguf_header(
 ) -> Result<(), DownloadError> {
     let arch = header.architecture.as_str();
     if crate::inference::gguf_contract::runtime_contract(arch)
-        .is_none_or(|contract| !contract.supports_hosted() || contract.requires_hosted_set())
+        .is_none()
     {
         return Err(DownloadError::IncompatibleHostedGguf {
             reason: format!(
-                "selected GGUF `{}` architecture {arch:?} has no complete hosted tensor-layout admission contract for a single file in this build",
+                "selected GGUF `{}` is a {arch:?} model, which this build cannot run",
                 artifact.filename
             ),
         });
     }
-    let file_type = hosted_quant_from_file_type(header.file_type).ok_or_else(|| {
-        DownloadError::IncompatibleHostedGguf {
-            reason: format!(
-                "selected GGUF `{}` has an unsupported general.file_type",
-                artifact.filename
-            ),
-        }
-    })?;
-    if artifact.quant_hint.as_deref().is_some_and(|hint| hint != file_type) {
-        return Err(DownloadError::IncompatibleHostedGguf {
-            reason: format!(
-                "selected GGUF `{}` header quant {file_type} disagrees with catalog quant {:?}",
-                artifact.filename, artifact.quant_hint
-            ),
-        });
-    }
+    // general.file_type is a label. Never compare it with a filename.
     if header.tensor_count == 0 || header.tensor_data_offset >= artifact.bytes {
         return Err(DownloadError::IncompatibleHostedGguf {
             reason: format!(
@@ -1472,19 +1451,6 @@ fn validate_runtime_hosted_prefix(
 
 #[cfg(test)]
 use crate::inference::models::qwen35::admission::{validate_qwen_operational_config, validate_qwen_hosted_topology};
-
-fn hosted_quant_from_file_type(file_type: u32) -> Option<&'static str> {
-    use crate::quantize::ggml_quants::GgufFtype;
-    match file_type {
-        value if value == GgufFtype::MostlyQ2_K as u32 => Some("Q2_K"),
-        value if value == GgufFtype::MostlyQ3_K_M as u32 => Some("Q3_K_M"),
-        value if value == GgufFtype::MostlyQ4_K_M as u32 => Some("Q4_K_M"),
-        value if value == GgufFtype::MostlyQ5_K_M as u32 => Some("Q5_K_M"),
-        value if value == GgufFtype::MostlyQ6_K as u32 => Some("Q6_K"),
-        value if value == GgufFtype::MostlyQ8_0 as u32 => Some("Q8_0"),
-        _ => None,
-    }
-}
 
 fn download_failed(error: impl std::fmt::Display) -> DownloadError {
     DownloadError::DownloadFailed {
@@ -3364,8 +3330,6 @@ pub(super) fn metadata_size_cap(filename: &str) -> Option<u64> {
 pub(super) fn default_revision_for(repo_id: &str) -> &'static str {
     if repo_id == QWEN38_REPOSITORY_ID {
         QWEN38_ACCEPTED_REVISION
-    } else if repo_id == gguf_set::B2_REPOSITORY {
-        gguf_set::B2_REVISION
     } else {
         DEFAULT_HF_REVISION
     }

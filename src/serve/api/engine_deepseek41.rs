@@ -32,7 +32,7 @@ use crate::inference::models::deepseek4::{
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
 use crate::serve::{
-    deepseek_encoding::{require_v41_serving, DeepseekEncoding},
+    deepseek_encoding::DeepseekEncoding,
     gpu::GpuContext,
     load_info::{
         self, ArchFamily, ChatTemplateSource, LoadInfo, LoadInfoBuilder, MoeShape, TokenizerSource,
@@ -138,7 +138,6 @@ pub(crate) fn preflight(
     context: u32,
     mmproj: Option<&Path>,
 ) -> Result<artifact::Prepared> {
-    require_v41_serving(gguf)?;
     artifact::inspect(gguf, path, Some(context), mmproj, true)
 }
 
@@ -154,7 +153,6 @@ impl Deepseek41LoadedModel {
     ) -> Result<Self> {
         let started = Instant::now();
         let gguf = gguf_storage::open(&opts.model_path).context("open DeepSeek-V4.1 GGUF set")?;
-        require_v41_serving(&gguf)?;
         ensure!(
             opts.glp_path.is_some() || opts.glp_alpha.is_none(),
             "DeepSeek-V4.1 --glp-alpha requires --glp"
@@ -175,7 +173,7 @@ impl Deepseek41LoadedModel {
             &gguf, &opts.model_path, effective_context, None, admission.is_some(),
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
-            .map(|path| crate::inference::glp::flash1017::read_policy(path, &prepared.bundle, opts.glp_alpha, &gguf))
+            .map(|path| crate::inference::glp::flash1017::read_policy(path, prepared.bundle.as_ref(), opts.glp_alpha, &gguf))
             .transpose()
             .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
         let mut loaded = Self::load_prepared(
@@ -198,12 +196,14 @@ impl Deepseek41LoadedModel {
         gguf: GgufFile,
     ) -> Result<(Self, crate::inference::glp::flash1017::VerifiedTarget)> {
         let started = Instant::now();
-        require_v41_serving(&gguf)?;
         let prepared = artifact::inspect(&gguf, path, Some(4096), None, false)?;
         ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
         let target =
-            crate::inference::glp::flash1017::VerifiedTarget::new(&prepared.bundle, &gguf)?;
+            crate::inference::glp::flash1017::VerifiedTarget::new(
+                prepared.bundle.as_ref().context("calibration needs a model converted by hf2q")?,
+                &gguf,
+            )?;
         let model = Self::load_prepared(path, gguf, prepared, None, 1, None, started)?;
         Ok((model, target))
     }
@@ -266,7 +266,7 @@ impl Deepseek41LoadedModel {
             .context("missing DeepSeek-V4.1 model identity")?;
         let provenance = provenance::detect(&gguf);
         let on_disk_bytes = gguf_storage::file_bytes(&gguf)?;
-        let model_path = prepared.bundle.first_shard_path().to_owned();
+        let model_path = prepared.first_shard.clone();
         let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
         let device = ctx.device().clone();
         g6::validate_device(plan.scratch_basis, device.metal_device().name())?;
@@ -286,6 +286,10 @@ impl Deepseek41LoadedModel {
             kv.resident_bytes_per_slot == prepared.cache_bytes,
             "DeepSeek-V4.1 admission and target cache layouts disagree"
         );
+        let quant_type = match &prepared.bundle {
+            Some(_) => Deepseek41Profile::Lossless.name().to_owned(),
+            None => crate::serve::quant_select::quant_type_from_gguf_path(&model_path)?.to_string(),
+        };
         let execution = prepared.routes.execution.value;
         let resident_weight_bytes = prepared.resident_bytes()?;
         let context = context as usize;
@@ -297,7 +301,7 @@ impl Deepseek41LoadedModel {
             context,
             max_rows,
             execution,
-            &prepared.bundle.manifest().text.identity_sha256,
+            prepared.bundle.as_ref().map(|b| b.manifest().text.identity_sha256.as_str()),
             crate::inference::models::deepseek4::flash1017::Modifiers {
                 glp,
                 graft: prepared.graft,
@@ -336,7 +340,7 @@ impl Deepseek41LoadedModel {
             chat_template: DeepseekEncoding::V41Flash1017.template().to_owned(),
             provenance,
             load_duration: started.elapsed(),
-            quant_type: Some(Deepseek41Profile::Lossless.name().to_owned()),
+            quant_type: Some(quant_type),
             kv,
             on_disk_bytes,
             resident_weight_bytes,

@@ -136,6 +136,7 @@ impl ResolvedManagedSet {
         self.identity
             .request_model(&self.repository, &self.revision, &self.selector)
     }
+    #[cfg(test)]
     pub(crate) fn kv_fingerprint(&self) -> crate::serve::kv_persist::format::ModelFingerprint {
         crate::serve::kv_persist::format::compute_model_fingerprint(
             &self.pool_identity(),

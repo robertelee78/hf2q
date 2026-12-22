@@ -31,8 +31,6 @@ pub(crate) enum SetError {
     Incomplete(String),
     #[error("GGUF set member order/count mismatch: {0}")]
     Order(String),
-    #[error("GGUF set differs from the B2 lock: {0}")]
-    LockMismatch(String),
     #[error("GGUF set payload mismatch: {0}")]
     Payload(String),
     #[error("ambiguous GGUF set selector: {0}")]
@@ -111,23 +109,6 @@ impl HubGgufSet {
             hub_set_digest(&self.members)? == self.identity_sha256,
             SetError::CatalogDigest
         );
-        if self.repository == B2_REPOSITORY {
-            if self.revision != B2_REVISION {
-                return Err(
-                    SetError::LockMismatch("reference revision is not pinned".into()).into(),
-                );
-            }
-            ensure!(
-                self.selector == selector_for(prefix),
-                SetError::LockMismatch(
-                    "reference selector is not the locked publisher profile".into()
-                )
-            );
-            let locked = locked_members(prefix)?;
-            if self.members != locked {
-                return Err(SetError::LockMismatch(prefix.to_owned()).into());
-            }
-        }
         Ok(())
     }
 
@@ -252,97 +233,6 @@ impl VerifiedHubSet {
     }
 }
 
-fn locked_files() -> Result<&'static BTreeMap<String, SetMember>> {
-    static LOCK: std::sync::LazyLock<std::result::Result<BTreeMap<String, SetMember>, String>> =
-        std::sync::LazyLock::new(|| parse().map_err(|error| error.to_string()));
-    fn parse() -> Result<BTreeMap<String, SetMember>> {
-        #[derive(serde::Deserialize)]
-        struct Inventory {
-            hub: Hub,
-        }
-        #[derive(serde::Deserialize)]
-        struct Hub {
-            unsloth: LockedRepository,
-        }
-        #[derive(serde::Deserialize)]
-        struct LockedRepository {
-            repo: String,
-            revision: String,
-            files: BTreeMap<String, LockedFile>,
-        }
-        #[derive(serde::Deserialize)]
-        struct LockedFile {
-            size: u64,
-            lfs_sha256: Option<String>,
-            lfs_size: Option<u64>,
-        }
-        let lock: Inventory = serde_json::from_str(B2_LOCK)?;
-        ensure!(
-            lock.hub.unsloth.repo == B2_REPOSITORY && lock.hub.unsloth.revision == B2_REVISION,
-            "invalid B2 reference lock binding"
-        );
-        lock.hub
-            .unsloth
-            .files
-            .into_iter()
-            .filter(|(name, _)| name.ends_with(".gguf"))
-            .map(|(filename, file)| {
-                ensure!(file.lfs_size == Some(file.size), "B2 LFS size mismatch");
-                let member = SetMember {
-                    filename: filename.clone(),
-                    bytes: file.size,
-                    sha256: file.lfs_sha256.context("B2 object lacks LFS SHA-256")?,
-                };
-                member.validate()?;
-                Ok((filename, member))
-            })
-            .collect()
-    }
-    LOCK.as_ref()
-        .map_err(|error| anyhow::anyhow!(error.clone()))
-}
-
-fn locked_members(prefix: &str) -> Result<Vec<SetMember>> {
-    let members: Vec<_> = locked_files()?
-        .values()
-        .filter(|member| {
-            split_name(&member.filename).is_some_and(|(candidate, _, _)| candidate == prefix)
-        })
-        .cloned()
-        .collect();
-    ensure!(!members.is_empty(), SetError::LockMismatch(prefix.into()));
-    Ok(members)
-}
-
-/// Filter and bind the locked inventory before any per-file HEAD requests.
-/// A pinned commit's unexpected/missing GGUF is a lock mismatch, not a partial set.
-pub(super) fn locked_catalog_records(
-    repository: &str,
-    revision: &str,
-    inventory: &BTreeSet<String>,
-) -> Result<Option<&'static BTreeMap<String, SetMember>>> {
-    if repository != B2_REPOSITORY {
-        return Ok(None);
-    }
-    ensure!(
-        revision == B2_REVISION,
-        SetError::LockMismatch("revision".into())
-    );
-    let locked = locked_files()?;
-    // Match the resolver's case-insensitive extension filter before any HEAD.
-    // Both collections are ordered; repository-relative paths remain exact.
-    let actual = inventory.iter().filter(|name| {
-        name.as_bytes()
-            .last_chunk::<5>()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(b".gguf"))
-    });
-    ensure!(
-        actual.eq(locked.keys()),
-        SetError::LockMismatch("repository GGUF inventory".into())
-    );
-    Ok(Some(locked))
-}
-
 /// Incomplete generic groups remain discoverable but never acquire a complete
 /// commitment or poison unrelated single-file/complete-set selection.
 #[derive(Debug)]
@@ -396,32 +286,6 @@ impl HubSetChoice {
 }
 
 pub(crate) fn catalog_choices(catalog: &HubGgufCatalog) -> Result<Vec<HubSetChoice>> {
-    if catalog.repository == B2_REPOSITORY {
-        let inventory = catalog
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.filename.clone())
-            .collect();
-        let locked = locked_catalog_records(&catalog.repository, &catalog.revision, &inventory)?
-            .context("missing authoritative B2 catalog")?;
-        ensure!(
-            catalog.artifacts.len() == locked.len(),
-            SetError::LockMismatch("duplicate catalog members".into())
-        );
-        for artifact in &catalog.artifacts {
-            let expected = locked
-                .get(&artifact.filename)
-                .ok_or_else(|| SetError::LockMismatch(artifact.filename.clone()))?;
-            ensure!(
-                artifact.repository == catalog.repository
-                    && artifact.revision == catalog.revision
-                    && artifact.bytes == expected.bytes
-                    && artifact.sha256 == expected.sha256
-                    && artifact.role == classify_hub_gguf(&artifact.filename).0,
-                SetError::LockMismatch(artifact.filename.clone())
-            );
-        }
-    }
     let mut groups: BTreeMap<&str, Vec<&HubGgufArtifact>> = BTreeMap::new();
     for artifact in &catalog.artifacts {
         if artifact.role != "text_model" {
@@ -466,9 +330,6 @@ pub(crate) fn catalog_choices(catalog: &HubGgufCatalog) -> Result<Vec<HubSetChoi
             unavailable_reason: None,
         };
         if let Err(error) = choice.validate_complete() {
-            if catalog.repository == B2_REPOSITORY {
-                return Err(error);
-            }
             if !matches!(
                 error.downcast_ref::<SetError>(),
                 Some(SetError::Incomplete(_) | SetError::Order(_))
