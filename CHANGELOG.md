@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.39]
+
 ### Changed
 
 - DeepSeek V4.1 shows a tool call while the model writes it. Coding clients previously saw nothing until the whole call, such as a file being written, was complete.
