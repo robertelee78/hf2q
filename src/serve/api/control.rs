@@ -181,7 +181,10 @@ pub async fn hf2q_runtime(State(state): State<AppState>) -> Response {
         crate::serve::api::engine::EngineMode::SerialFifo => ("serial_fifo", None, None),
         crate::serve::api::engine::EngineMode::SlotAware { max_slots } => (
             "slot_aware",
-            Some(max_slots),
+            // A loaded model may run fewer slots than were asked for.
+            Some(engines.iter().fold(max_slots, |slots, loaded| {
+                slots.min(loaded.engine.max_slots())
+            })),
             Some(state.config.max_slots_origin.as_wire_str()),
         ),
     };

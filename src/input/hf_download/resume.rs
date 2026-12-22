@@ -102,21 +102,23 @@ impl Partial<'_> {
         runtime.block_on(self.append(&mut file, kept, progress))?;
         file.sync_all().map_err(download_failed)?;
         drop(file);
-        // The kept bytes came from an earlier run. Prove the whole file before
-        // it takes the name that every later run trusts.
-        let digest = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(
-            &path, self.bytes,
-        )
-        .map_err(download_failed)?
-        .map(|mut file| file.sha256())
-        .transpose()
-        .map_err(download_failed)?
-        .flatten();
-        if digest.as_deref() != Some(self.sha256) {
-            std::fs::remove_file(&path).map_err(download_failed)?;
-            return Err(DownloadError::DownloadFailed {
-                reason: format!("resumed `{}` failed its checksum and was discarded", self.filename),
-            });
+        // Callers check every finished file. Bytes kept from an earlier run are
+        // checked here too, so that a bad one is discarded and not kept forever.
+        if kept > 0 {
+            let digest = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(
+                &path, self.bytes,
+            )
+            .map_err(download_failed)?
+            .map(|mut file| file.sha256())
+            .transpose()
+            .map_err(download_failed)?
+            .flatten();
+            if digest.as_deref() != Some(self.sha256) {
+                std::fs::remove_file(&path).map_err(download_failed)?;
+                return Err(DownloadError::DownloadFailed {
+                    reason: format!("resumed `{}` failed its checksum and was discarded", self.filename),
+                });
+            }
         }
         std::fs::rename(&path, &blob).map_err(download_failed)?;
         Ok(true)

@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- DeepSeek V4.1 shows a tool call while the model writes it. Coding clients previously saw nothing until the whole call, such as a file being written, was complete.
+- DeepSeek V4.1 reads follow-ups of 384 to 8,192 new tokens, such as tool results, in fewer steps. With 600 to 3,300 new tokens the first reply token arrived 11% to 32% sooner on an M5 Ultra.
+
 ### Fixed
 
+- Files are checked in parallel with visible progress after a download, and the model load that follows does not read them a second time.
+- `/hf2q/v1/runtime` reports the slots a loaded model really uses.
 - Large model downloads use a few ordinary HTTPS ranges, each retried within seconds. One stalled connection no longer pauses the whole transfer for minutes.
 - An interrupted download continues from the bytes on disk, and its checksum is verified before use.
 - Download progress covers the whole model instead of one file at a time.

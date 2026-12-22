@@ -6,11 +6,11 @@ use super::*;
 pub(super) const WINDOW: usize = 128;
 pub(super) const MIN_SPAN: usize = WINDOW + 256;
 
-// A whole terminal span may replace Encode* followed by exactly one
-// full Replay. A shorter remainder would have run Replay one step earlier
-// followed by Last: that is a different numerical schedule.
+// A whole terminal span replaces Encode*, Replay and a short Last with one
+// Replay. Tool results are mostly a few hundred to two thousand tokens, and
+// each extra transaction costs more than the rows it carries.
 pub(super) fn wide_replay(rows: usize) -> bool {
-    (2049..=8192).contains(&rows) && (rows % 512 == 0 || rows % 512 >= MIN_SPAN)
+    (MIN_SPAN..=8192).contains(&rows)
 }
 
 // Only concatenate complete 512-row Encode steps. Split the router at

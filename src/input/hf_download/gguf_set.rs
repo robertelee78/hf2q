@@ -160,12 +160,29 @@ impl HubGgufSet {
         );
         let mut retained = Vec::with_capacity(paths.len());
         for (member, path) in self.members.iter().zip(paths) {
-            let mut file = StableRegularFile::open_operator_path_exact(path, member.bytes)?
-                .ok_or_else(|| SetError::Payload(member.filename.clone()))?;
-            if file.sha256()?.as_deref() != Some(member.sha256.as_str()) {
-                return Err(SetError::Payload(member.filename.clone()).into());
-            }
-            retained.push(file);
+            retained.push(
+                StableRegularFile::open_operator_path_exact(path, member.bytes)?
+                    .ok_or_else(|| SetError::Payload(member.filename.clone()))?,
+            );
+        }
+        // Read members side by side and say so. The digests are remembered,
+        // so the model load that follows does not read them again.
+        let digests = crate::core::bounded_file::digests::sha256_members(
+            &mut retained,
+            crate::serve::api::state::default_cache_dir().as_deref(),
+            |done, total| {
+                crate::serve::startup_progress::load_tensors(
+                    crate::serve::startup_progress::LoadStage::ModelVerification,
+                    done / 1_000_000,
+                    Some((total / 1_000_000).max(1)),
+                )
+            },
+        )?;
+        for (member, digest) in self.members.iter().zip(digests) {
+            ensure!(
+                digest.as_deref() == Some(member.sha256.as_str()),
+                SetError::Payload(member.filename.clone())
+            );
         }
         for (prefix, file) in prefixes.iter().zip(&retained) {
             prefix.verify(file)?;

@@ -15,6 +15,7 @@ use crate::serve::api::registry::{
 };
 use crate::serve::api::sse::{DeltaKind, GenerationEvent, StreamStats};
 
+use super::live_calls::{LiveCalls, Piece};
 use super::progress::RequestProgress;
 use super::sampling::{
     accepted_single_tool_call_is_terminal, decode_token_limit, grammar_runtime, sample,
@@ -105,16 +106,70 @@ fn emit_or_buffer_content(
     )
 }
 
+/// The open tool block, and what of it has already been shown.
+struct ToolBody {
+    text: String,
+    live: Option<LiveCalls>,
+}
+
+impl ToolBody {
+    fn new(registration: Option<&ModelRegistration>) -> Self {
+        Self {
+            text: String::new(),
+            live: registration
+                .filter(|registration| registration.family == registry::DEEPSEEK41.family)
+                .map(|_| LiveCalls::default()),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        if let Some(live) = self.live.as_mut() {
+            *live = LiveCalls::default();
+        }
+    }
+}
+
+/// `first_index` is the reply-wide index of the block's first call.
+fn live_event(piece: Piece, first_index: usize) -> GenerationEvent {
+    match piece {
+        Piece::Name(position, name) => GenerationEvent::ToolCallDelta {
+            index: first_index + position,
+            id: Some(crate::serve::api::tool_call_id::next_tool_call_id()),
+            call_type: Some("function".into()),
+            name: Some(name),
+            arguments: Some(String::new()),
+        },
+        Piece::Arguments(position, text) => GenerationEvent::ToolCallDelta {
+            index: first_index + position,
+            id: None,
+            call_type: None,
+            name: None,
+            arguments: Some(text),
+        },
+    }
+}
+
 fn emit_tool_block(
     registration: &ModelRegistration,
-    body: &mut String,
+    body: &mut ToolBody,
     events: &mpsc::Sender<GenerationEvent>,
     next_index: &mut usize,
     request_started: Instant,
     first_visible_at: &mut Option<Duration>,
 ) -> Result<bool> {
-    let calls = registry::parse_tool_call_bodies(registration, body)
-        .with_context(|| format!("parse DeepSeek-V4 DSML tool call block: body={body:?}"))?;
+    let calls = registry::parse_tool_call_bodies(registration, &body.text).with_context(|| {
+        format!("parse DeepSeek-V4 DSML tool call block: body={:?}", body.text)
+    })?;
+    if let Some(live) = body.live.as_ref() {
+        anyhow::ensure!(
+            live.matches(&calls),
+            "streamed DeepSeek-V4.1 tool call differs from the finished one"
+        );
+        *next_index += calls.len();
+        body.clear();
+        return Ok(*next_index > 0);
+    }
     for call in calls {
         let index = *next_index;
         let id = crate::serve::api::tool_call_id::next_tool_call_id();
@@ -167,7 +222,7 @@ fn trigger_tool_grammar_on_raw_marker(
 fn route_tool_content(
     text: String,
     tools: &mut Option<ToolCallSplitter>,
-    body: &mut String,
+    body: &mut ToolBody,
     pending_whitespace: &mut Option<String>,
     index: &mut usize,
     saw: &mut bool,
@@ -214,7 +269,15 @@ fn route_tool_content(
                     runtime.trigger();
                 }
             }
-            ToolCallEvent::ToolCallText(text) => body.push_str(&text),
+            ToolCallEvent::ToolCallText(text) => {
+                body.text.push_str(&text);
+                if let Some(live) = body.live.as_mut() {
+                    for piece in live.feed(&text) {
+                        let event = live_event(piece, *index);
+                        send_visible(events, event, request_started, first_visible_at)?;
+                    }
+                }
+            }
             ToolCallEvent::ToolCallClose => {
                 let registration =
                     registration.context("DeepSeek-V4 tool splitter lacks registration")?;
@@ -237,7 +300,7 @@ fn route_stream_fragment(
     fragment: &str,
     reasoning: &mut Option<ReasoningSplitter>,
     tools: &mut Option<ToolCallSplitter>,
-    body: &mut String,
+    body: &mut ToolBody,
     pending_whitespace: &mut Option<String>,
     index: &mut usize,
     saw: &mut bool,
@@ -298,7 +361,7 @@ fn route_stream_fragment(
 pub(in crate::serve::api) struct StreamRouter {
     reasoning: Option<ReasoningSplitter>,
     tools: Option<ToolCallSplitter>,
-    tool_body: String,
+    tool_body: ToolBody,
     pending_content_whitespace: Option<String>,
     tool_index: usize,
     saw_tool: bool,
@@ -317,7 +380,7 @@ impl StreamRouter {
                 registry::make_reasoning_splitter(registration, reasoning_forced_open)
             }),
             tools: registration.and_then(ToolCallSplitter::from_registration),
-            tool_body: String::new(),
+            tool_body: ToolBody::new(registration),
             pending_content_whitespace: Some(String::new()),
             tool_index: 0,
             saw_tool: false,
@@ -726,7 +789,7 @@ mod tests {
         let registration =
             registry::find_for("DeepSeek-V4-Flash-0731").expect("DeepSeek-V4 registration");
         let mut tools = ToolCallSplitter::from_registration(&registration);
-        let mut body = String::new();
+        let mut body = super::ToolBody::new(Some(&registration));
         let mut pending_whitespace = Some(String::new());
         let mut index = 0;
         let mut saw = false;
