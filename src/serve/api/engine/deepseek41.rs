@@ -10,7 +10,7 @@ use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
-    engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, PROMPT_IO_TIMEOUT},
+    engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, PROMPT_IO_TIMEOUT},
     omp_trace::F5,
     registry::ModelRegistration,
     sse::GenerationEvent,
@@ -90,7 +90,13 @@ impl Worker {
         mut params: SamplingParams,
         mut reply: SlotReply,
     ) -> std::result::Result<(), SlotAwareGpuFatal> {
+        let mode = match &reply {
+            SlotReply::Unary(_) => "inflight-unary",
+            SlotReply::Stream { .. } => "inflight-sse",
+        };
+        let activity = RequestActivity::new(None, mode, prompt.len(), params.max_tokens);
         if reply.client_closed() {
+            activity.finish("cancelled");
             reply.record_client_cancellation();
             return Ok(());
         }
@@ -121,10 +127,12 @@ impl Worker {
             )?;
             Ok(decode)
         };
-        let decode = match prepare() {
+        let mut decode = match prepare() {
             Ok(decode) => decode,
             Err(error) => {
-                slot_fire_done(reply, Err(error), false);
+                let result = Err(error);
+                activity.finish_result(&result, cancelled_completion(reply.client_closed(), &result));
+                slot_fire_done(reply, result, false);
                 return Ok(());
             }
         };
@@ -157,11 +165,15 @@ impl Worker {
         let handle = match reserve() {
             Ok(handle) => handle,
             Err(error) => {
-                slot_fire_done(reply, Err(error), false);
+                let result = Err(error);
+                activity.finish_result(&result, cancelled_completion(reply.client_closed(), &result));
+                slot_fire_done(reply, result, false);
                 return Ok(());
             }
         };
         let idx = handle.slot_id.0 as usize;
+        activity.assign_slot(handle.slot_id.0);
+        decode.ui = activity.clone();
         let persistent = self.cohort.persistent() && params.vision_fingerprint.is_none();
         let mut begin = || self.cohort.begin(idx, &prompt, options, params.vision_fingerprint);
         let resumed = if persistent {
@@ -173,6 +185,7 @@ impl Worker {
             Ok(pending) => pending,
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
         };
+        activity.plan(pending.cached_tokens);
         if let Some(trace) = &params.omp_trace {
             let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
             trace.restored(ledger, super::super::omp_trace::action(pending.source));
@@ -325,6 +338,7 @@ impl Worker {
                 let slot = lane.take().unwrap();
                 self.cohort.release_encode_scratch();
                 self.scheduler.release(slot.handle);
+                slot.decode.ui.finish("cancelled");
                 slot.reply.record_client_cancellation();
                 // A cancelled prefill leaves only its prior compatible anchor;
                 // the partially advanced live cursor cannot win admission.
@@ -358,8 +372,10 @@ impl Worker {
                     .map_err(SlotAwareGpuFatal::invariant)?;
                 self.scheduler
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
+                let ledger = self.cohort.committed_tokens(idx)
+                    .map_err(SlotAwareGpuFatal::invariant)?;
+                slot.decode.ui.prefill(ledger.len());
                 if let Some(trace) = &slot.params.omp_trace {
-                    let ledger = self.cohort.committed_tokens(idx).map_err(SlotAwareGpuFatal::invariant)?;
                     trace.prefill(ledger.len(), slot.prompt.tokens().len());
                 }
                 if !complete {
@@ -405,6 +421,7 @@ impl Worker {
             if self.draft.is_some() {
                 slot.spec.report(idx, &slot.decode);
             }
+            let activity = slot.decode.ui.clone();
             let result = sample.and_then(|_| {
                 anyhow::ensure!(
                     !slot.reply.client_closed(),
@@ -435,10 +452,20 @@ impl Worker {
                     .map_err(SlotAwareGpuFatal::invariant)?;
             }
             // Decode::finish owns the terminal SSE frame, including logprobs.
-            if cancelled_completion(slot.reply.client_closed(), &result) {
+            let cancelled = cancelled_completion(slot.reply.client_closed(), &result);
+            if cancelled {
+                activity.finish("cancelled");
                 slot.reply.record_client_cancellation();
-            } else if result.is_err() || matches!(slot.reply, SlotReply::Unary(_)) {
-                slot_fire_done(slot.reply, result, false);
+            } else {
+                match slot.reply {
+                    SlotReply::Unary(reply) => activity.send_unary(reply, result),
+                    reply => {
+                        activity.finish_result(&result, false);
+                        if result.is_err() {
+                            slot_fire_done(reply, result, false);
+                        }
+                    }
+                }
             }
         }
         Ok(())

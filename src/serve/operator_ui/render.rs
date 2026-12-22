@@ -34,10 +34,26 @@ pub(super) fn draw(state: &DashboardState) {
         ));
     }
     frame.push_str(&format!("{}\n", "─".repeat(width.min(160))));
-    if state.requests.is_empty() {
+    let totals = state.lifecycle.totals;
+    frame.push_str(&format!(
+        "requests {}  ·  done {}  ·  cancelled {}  ·  failed {}\n",
+        totals.admitted, totals.complete, totals.cancelled, totals.failed
+    ));
+    if state.lifecycle.requests.is_empty() {
         frame.push_str("  idle — waiting for OpenAI-compatible requests\n");
     } else {
-        for request in state.requests.values() {
+        for request in state.lifecycle.requests.values()
+            .filter(|request| request.finished_at.is_none())
+        {
+            frame.push_str(&render_request(request, inner));
+            frame.push('\n');
+        }
+        // Keep active physical slots visible even after a burst of short
+        // requests. Cumulative totals retain the rest of terminal activity.
+        for request in state.lifecycle.finished.iter().rev()
+            .filter_map(|key| state.lifecycle.requests.get(key))
+            .take(4)
+        {
             frame.push_str(&render_request(request, inner));
             frame.push('\n');
         }
@@ -138,7 +154,10 @@ pub(super) fn render_request(request: &RequestView, width: usize) -> String {
             request.prompt_tokens,
             request.cached_tokens,
             request.generated_tokens,
-            format_duration(request.started.elapsed())
+            format_duration(
+                request.finished_at.unwrap_or_else(std::time::Instant::now)
+                    .duration_since(request.started)
+            )
         ),
     };
     truncate(

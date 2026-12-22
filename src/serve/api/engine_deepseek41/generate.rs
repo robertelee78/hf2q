@@ -2,7 +2,9 @@
 //! E8 owns every sampling and grammar transition, including forced closes.
 
 mod output;
+mod progress;
 mod spec;
+pub(in crate::serve::api) use progress::RequestActivity;
 pub(in crate::serve::api) use spec::joint::{Block, JointSpec};
 
 #[cfg(test)]
@@ -83,6 +85,7 @@ impl Deepseek41LoadedModel {
         options: &EncodeOptions,
         images: Option<&super::vision::PromptImages>,
         trace: Option<&super::super::omp_trace::Witness>,
+        activity: Option<&RequestActivity>,
         client: Client<'_>,
         supervisor: &EngineSupervisor,
     ) -> Result<Prefill> {
@@ -108,6 +111,9 @@ impl Deepseek41LoadedModel {
                 }
                 client.check()?;
                 if first {
+                    if let Some(activity) = activity {
+                        activity.plan(model.cache().position());
+                    }
                     if let Some(trace) = trace {
                         trace.restored(model.cache().committed_tokens(), "pending");
                     }
@@ -122,6 +128,9 @@ impl Deepseek41LoadedModel {
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
                     model.prompt_chunk(chunk, &spans, remaining, self.draft.as_ref(), scratch)
                 })?;
+                if let Some(activity) = activity {
+                    activity.prefill(model.cache().position());
+                }
                 client.check()?;
                 if let Some(trace) = trace {
                     trace.prefill(model.cache().position(), prompt.len());
@@ -146,6 +155,7 @@ impl Deepseek41LoadedModel {
         self.prefill(
             &prompt[..rows],
             &EncodeOptions::new(ThinkingMode::Chat),
+            None,
             None,
             None,
             Client::Warmup,
@@ -200,6 +210,7 @@ pub(in crate::serve::api) struct Decode {
     counters: Option<(u64, u64)>,
     prefill: Option<(Instant, usize)>,
     activity: F5Counters,
+    pub(in crate::serve::api) ui: RequestActivity,
     eos: bool,
 }
 
@@ -249,6 +260,7 @@ impl Decode {
             counters,
             prefill: None,
             activity: F5Counters::default(),
+            ui: RequestActivity::default(),
             eos: false,
         })
     }
@@ -269,7 +281,14 @@ impl Decode {
         check_client(events)?;
         let row = next_row(&mut logits, vocab)?;
         let (token, terminal) = self.draw(params, events, tokenizer, eos, row)?;
+        self.report_ui();
         Ok((!terminal).then_some(token))
+    }
+
+    pub(in crate::serve::api) fn report_ui(&self) {
+        if let Some((started, _)) = self.prefill {
+            self.ui.decode(self.generated.len(), self.max_tokens, started.elapsed());
+        }
     }
 
     fn draw(
@@ -372,13 +391,14 @@ impl Decode {
     }
 }
 
-fn generate(
+fn generate_inner(
     loaded: &mut Deepseek41LoadedModel,
     prompt_tokens: &[u32],
     params: &SamplingParams,
     registration: Option<&ModelRegistration>,
     client: Client<'_>,
     supervisor: &EngineSupervisor,
+    ui: &RequestActivity,
 ) -> Result<GenerationResult> {
     client.check()?;
     let events = client.events();
@@ -390,6 +410,7 @@ fn generate(
         loaded.context_limit(),
         &loaded.eos_token_ids,
     )?;
+    decode.ui = ui.clone();
     let chat = EncodeOptions::new(ThinkingMode::Chat);
     let options = params.v41_options.as_ref().unwrap_or(&chat);
     let Prefill {
@@ -401,6 +422,7 @@ fn generate(
         options,
         params.v41_images.as_deref(),
         params.omp_trace.as_deref(),
+        Some(ui),
         client,
         supervisor,
     )?;
@@ -467,8 +489,23 @@ pub(in crate::serve::api) fn generate_once(
     registration: Option<&ModelRegistration>,
     reply: &oneshot::Sender<Result<GenerationResult>>,
     supervisor: &EngineSupervisor,
+    activity: &mut RequestActivity,
 ) -> Result<GenerationResult> {
-    generate(loaded, prompt_tokens, params, registration, Client::Unary(reply), supervisor)
+    *activity = RequestActivity::new(
+        Some(0), "serial-unary", prompt_tokens.len(), params.max_tokens,
+    );
+    let result = generate_inner(
+        loaded, prompt_tokens, params, registration, Client::Unary(reply), supervisor, activity,
+    );
+    if result.is_err() {
+        activity.finish_result(
+            &result,
+            cancelled_result(&result, reply.is_closed(), supervisor.is_healthy()),
+        );
+    }
+    // The caller owns the actual oneshot send. Keep successful work active
+    // until send_unary observes delivery or receiver disconnection.
+    result
 }
 
 pub(in crate::serve::api) fn generate_stream(
@@ -480,8 +517,28 @@ pub(in crate::serve::api) fn generate_stream(
     cancellation_counter: Option<&AtomicU64>,
     supervisor: &EngineSupervisor,
 ) -> SerialStreamResult {
-    let result = generate(loaded, prompt_tokens, params, registration, Client::Stream(events), supervisor);
+    let activity = RequestActivity::new(
+        Some(0), "serial-sse", prompt_tokens.len(), params.max_tokens,
+    );
+    let result = generate_inner(
+        loaded, prompt_tokens, params, registration, Client::Stream(events), supervisor, &activity,
+    );
+    activity.finish_result(
+        &result,
+        cancelled_result(&result, events.is_closed(), supervisor.is_healthy()),
+    );
     classify_stream_result(result, events.is_closed(), supervisor.is_healthy(), cancellation_counter)
+}
+
+fn cancelled_result(
+    result: &Result<GenerationResult>,
+    client_closed: bool,
+    supervisor_healthy: bool,
+) -> bool {
+    client_closed && supervisor_healthy && result.as_ref().is_err_and(|error| {
+        !is_fatal_command_buffer_error(error)
+            && !error.is::<crate::serve::api::omp_trace::CompletionFailure>()
+    })
 }
 
 fn classify_stream_result(
@@ -490,10 +547,10 @@ fn classify_stream_result(
     supervisor_healthy: bool,
     cancellation_counter: Option<&AtomicU64>,
 ) -> SerialStreamResult {
+    let cancelled = cancelled_result(&result, client_closed, supervisor_healthy);
     match result {
         Ok(_) => Ok(SerialStreamEnd::TerminalSent),
-        Err(error) if client_closed && supervisor_healthy && !is_fatal_command_buffer_error(&error)
-            && !error.is::<crate::serve::api::omp_trace::CompletionFailure>() => {
+        Err(_) if cancelled => {
             // Completed appends are exact. E5 checks the entire live prefix
             // and controls, or restores its prompt/recovery anchor on retry.
             serial_stream_client_closed(cancellation_counter)

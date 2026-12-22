@@ -292,6 +292,8 @@ pub(super) fn run(
         } else if propose {
             copy_histogram[verified.accepted] += 1;
         }
+        // Verification has committed (or rolled back) before publishing counts.
+        decode.report_ui();
         decode.output.publish(client.events())?;
         let Some(next) = verified.next else { break };
         token = next;

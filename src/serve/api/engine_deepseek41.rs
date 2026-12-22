@@ -11,7 +11,7 @@ mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
-pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec};
+pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec, RequestActivity};
 pub(in crate::serve) use vision_admission::validate_vision_request;
 
 use std::path::{Path, PathBuf};

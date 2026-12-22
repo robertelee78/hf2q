@@ -158,6 +158,7 @@ impl Decode {
         &mut self,
         events: Option<&mpsc::Sender<GenerationEvent>>,
     ) -> Result<()> {
+        self.report_ui();
         self.output.publish(events)
     }
 }
