@@ -404,8 +404,23 @@ pub(crate) fn download_set(
             .context("uncached set byte sum overflow")
     })?;
     check_artifact_disk_preflight(&set.repository, &cache_dir, uncached)?;
+    // One model, one bar: count finished members and time the whole transfer.
+    let started = std::time::Instant::now();
+    let mut estimator = crate::input::transfer_estimate::TransferEstimator::new();
+    let mut finished = 0;
     let mut paths = Vec::with_capacity(set.members.len());
     for member in &set.members {
+        let mut whole = |file: HubTransferProgress| {
+            let elapsed = started.elapsed();
+            let completed_bytes = finished + file.completed_bytes;
+            progress(HubTransferProgress {
+                completed_bytes,
+                total_bytes: uncached,
+                elapsed_ms: elapsed.as_millis() as u64,
+                complete: completed_bytes >= uncached,
+                estimate: estimator.observe(elapsed, completed_bytes, uncached, None),
+            });
+        };
         let path = match cached_pinned_file(&set.repository, &set.revision, &member.filename) {
             Some(path) => path,
             None => download_pinned_file_with_progress(
@@ -413,8 +428,10 @@ pub(crate) fn download_set(
                 &set.revision,
                 &member.filename,
                 Some(member.bytes),
-                progress,
-            )?,
+                Some(&member.sha256),
+                &mut whole,
+            )
+            .inspect(|_| finished += member.bytes)?,
         };
         paths.push(path);
     }

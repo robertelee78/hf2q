@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Large model downloads use a few ordinary HTTPS ranges, each retried within seconds. One stalled connection no longer pauses the whole transfer for minutes.
+- An interrupted download continues from the bytes on disk, and its checksum is verified before use.
+- Download progress covers the whole model instead of one file at a time.
+- DeepSeek V4.1 uses four slots when a larger `max_slots` is saved, instead of refusing to start after the download.
+
 ## [0.1.38]
 
 ### Fixed

@@ -79,6 +79,7 @@ mod gguf_probe;
 mod resolution;
 pub(crate) mod gguf_set;
 mod catalog_wire;
+mod resume;
 
 use resolution::resolve_repository_info;
 #[cfg(test)]
@@ -2656,6 +2657,7 @@ pub(crate) fn fetch_drafter(
             resolved.revision(),
             filename,
             Some(record.bytes),
+            record.sha256.as_deref(),
             progress,
         )
         .map_err(download_failed)?,
@@ -3527,6 +3529,7 @@ pub(crate) fn download_pinned_file_with_progress(
     revision: &str,
     filename: &str,
     expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
     progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<PathBuf, DownloadError> {
     validate_repo_filename(filename)?;
@@ -3543,13 +3546,54 @@ pub(crate) fn download_pinned_file_with_progress(
     }
     let api = build_hub_api(&cache_dir, true)?;
     let repo = hub_model_repo(&api, repository);
+    let partial = expected_bytes.zip(expected_sha256).map(|(bytes, sha256)| resume::Partial {
+        cache_dir: &cache_dir,
+        repository,
+        revision,
+        filename,
+        bytes,
+        sha256,
+    });
+    let mut failures = 0;
+    let mut reached = 0;
+    let path = loop {
+        // Keep what an earlier run, or the last attempt, already wrote.
+        let result = match &partial {
+            Some(partial) => partial.finish(progress).map(|_| ()),
+            None => Ok(()),
+        }
+        .and_then(|()| transfer_pinned_file(&repo, repository, revision, filename, progress));
+        let error = match result {
+            Ok(path) => break path,
+            Err(error) => error,
+        };
+        let written = partial.as_ref().map_or(0, resume::Partial::written);
+        failures = if written > reached { 1 } else { failures + 1 };
+        reached = reached.max(written);
+        if partial.is_none() || failures > 3 {
+            return Err(error);
+        }
+        tracing::warn!("{error}; retrying `{filename}` with {written} bytes on disk");
+        std::thread::sleep(Duration::from_secs(5 * failures));
+    };
+    let mut snapshot = None;
+    bind_snapshot_parent(&mut snapshot, &path, filename, revision)?;
+    Ok(path)
+}
+
+fn transfer_pinned_file(
+    repo: &HubRepo,
+    repository: &str,
+    revision: &str,
+    filename: &str,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<PathBuf, DownloadError> {
     let observer = HubDownloadObserver::new();
     let handler = observer.progress();
-    let started = Instant::now();
-    let path = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let transfer =
-            scope.spawn(|| download_file(&repo, repository, revision, filename, Some(handler)));
-        let mut publisher = HubTransferPublisher::new(started);
+            scope.spawn(|| download_file(repo, repository, revision, filename, Some(handler)));
+        let mut publisher = HubTransferPublisher::new(Instant::now());
         loop {
             publisher.poll(&observer, progress);
             if transfer.is_finished() {
@@ -3562,10 +3606,7 @@ pub(crate) fn download_pinned_file_with_progress(
         })?;
         publisher.poll(&observer, progress);
         result
-    })?;
-    let mut snapshot = None;
-    bind_snapshot_parent(&mut snapshot, &path, filename, revision)?;
-    Ok(path)
+    })
 }
 
 pub(super) fn bind_snapshot_parent(

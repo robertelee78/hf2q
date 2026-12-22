@@ -416,6 +416,7 @@ impl DrafterStore for HubDrafterStore {
                 descriptor.revision,
                 name,
                 bytes,
+                None,
                 &mut report,
             )
             .map_err(|error| error.to_string())
