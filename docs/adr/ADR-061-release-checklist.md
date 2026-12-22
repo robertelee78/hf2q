@@ -39,8 +39,9 @@ Every release MUST follow it. It has three steps:
 2. **Accept and release the same candidate.** For every standalone release
    from v0.1.38 onward, first build/sign the sealed standalone candidate.
    Exercise that exact signed executable through the bounded affected-model
-   semantic and tool/continuation checks (or the release's named default model
-   when no specific model is affected), then obtain independent acceptance
+   semantic and tool/continuation checks (or the default model named in
+   `docs/RELEASING.md` when no specific model is affected), then obtain
+   independent acceptance
    bound to its hash. Publication consumes those same bytes and their verified
    evidence; it MUST NOT rebuild after functional proof. Missing, failed or
    mismatched evidence refuses promotion, and `release.yml` itself enforces
@@ -154,7 +155,7 @@ fast-path tier guard in publish, exact-SHA CI check relaxed to accept
 
 ## Consequences
 
-- Every standalone release from v0.1.38 onward cannot transfer functional
+- No standalone release from v0.1.38 onward may transfer functional
   acceptance from a local build to an independently rebuilt executable.
   ADR-066 Q8 implements the bounded candidate/promotion interlock; it is not
   an ordinary push/PR model gate or the ad hoc D2 QE campaign.

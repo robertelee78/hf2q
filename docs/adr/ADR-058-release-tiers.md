@@ -63,7 +63,7 @@ publishing a different executable from the one whose generation was accepted.
 For every standalone release from v0.1.38 onward, ADR-061 and ADR-066 Q8
 require a bounded semantic check of the sealed signed candidate and independent
 acceptance before promotion of those exact bytes; exercise the affected model
-or the release's named default model when no specific model is affected. A
+or the default model named in `docs/RELEASING.md` when no specific model is affected. A
 rebuilt candidate must be retested. The crates.io channel carries source
 identity and the layout-independent native fix, not acceptance of a
 user-compiled binary. This does not add a whole-family campaign, ordinary

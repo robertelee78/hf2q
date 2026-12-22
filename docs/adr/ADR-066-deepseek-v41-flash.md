@@ -3026,11 +3026,11 @@ extended benchmark, whole modifier matrix or replacement agent harness is added.
   diagnostic for the served-experts shader. Either make every required AOT
   export fatal when missing or explicitly declare that shader runtime-compiled
   and validate that path; retain the compiler/SDK/library identities and the
-  required emitted-function inventory. Repeat the oracle on the library
-  embedded in the signed candidate because the hosted runner image may change.
-  A pass only on the current runtime compiler is insufficient: the original
-  source already passes there. Publish the native change and pin the registry
-  version before accepting the hf2q consumer.
+  required emitted-function inventory. Q8 owns the repeat of this oracle on the
+  library embedded in the sealed signed candidate, because the hosted runner
+  image may change. A pass only on the current runtime compiler is
+  insufficient: the original source already passes there. Publish the native
+  change and pin the registry version before accepting the hf2q consumer.
 - **E9 / request activity:** add request-local lifecycle tracking to the shared
   V4.1 decode state and wire serial/inflight admission, cached/new prefill,
   physical slot, decoding, completion, cancellation/disconnection and failure.
@@ -3059,8 +3059,9 @@ extended benchmark, whole modifier matrix or replacement agent harness is added.
   compile their own executable and receive source identity plus the
   layout-independent native fix, not acceptance of their binary. Apply the
   bounded acceptance to every standalone release from v0.1.38 onward,
-  exercising the affected model or the release's named default model when no
-  specific model is affected. Reuse existing artifact verification, functional
+  exercising the affected model or the default model named in
+  `docs/RELEASING.md` when no specific model is affected. Reuse existing
+  artifact verification, functional
   harnesses, `test_standalone_release_signing_contract.sh` coverage and AWA
   evidence references; keep the crates.io credential preflight in the Release
   workflow. A missing, failed or mismatched acceptance receipt refuses
@@ -3099,11 +3100,12 @@ Delivery boundary: Reviewed implementation, published native pin and focused evi
 
 Outcome: The executable users install is the executable whose inference was accepted before publication.
 
-Requirement: For every standalone release from v0.1.38 onward, use the existing standalone candidate build/sign workflow to produce one sealed signed candidate. The release driver obtains bounded semantic proof and independent acceptance for its exact SHA-256, source, native dependency and model/GLP identities before promotion, exercising the affected model or the release's named default model when no specific model is affected. The publication workflow consumes that candidate and verified evidence rather than rebuilding it. The same-executable guarantee covers the standalone, `install.sh` and `hf2q update` channels; crates.io users compile their own binary and receive source identity plus the layout-independent native fix, not functional acceptance of their build. ADR-061's general ad hoc QE playbook remains separate.
+Requirement: For every standalone release from v0.1.38 onward, use the existing standalone candidate build/sign workflow to produce one sealed signed candidate. The release driver obtains bounded semantic proof and independent acceptance for its exact SHA-256, source, native dependency and model/GLP identities before promotion, exercising the affected model or the default model named in `docs/RELEASING.md` when no specific model is affected. The publication workflow consumes that candidate and verified evidence rather than rebuilding it. The same-executable guarantee covers the standalone, `install.sh` and `hf2q update` channels; crates.io users compile their own binary and receive source identity plus the layout-independent native fix, not functional acceptance of their build. ADR-061's general ad hoc QE playbook remains separate.
 
 Acceptance:
 - A successful bounded semantic and tool/continuation receipt identifies the actual signed candidate; an independent verdict names the same artifact and required cases. HTTP success, version output, schema validity and source equality alone cannot satisfy it.
 - Promotion rejects absent/failed evidence and any candidate hash, source, version or provenance mismatch before publishing either the crate or standalone release.
+- For v0.1.38, the exact-input kernel oracle and required-export inventory pass on the library embedded in the sealed candidate, and the receipt binds that library's hash.
 - Signing, notarization, package provenance, immutable release assets, fresh installation and public-byte verification retain their existing checks.
 - An unchanged accepted candidate may resume infrastructure-only publication failures; a new build invalidates its functional acceptance and requires new proof.
 - No ordinary push/PR model load, exhaustive QE or benchmark campaign is introduced.
