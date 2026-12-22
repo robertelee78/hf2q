@@ -222,7 +222,7 @@ impl Prepared {
     }
 
     pub(crate) fn check_draft_path(&self, path: &Path) -> Result<()> {
-        if self.draft.is_some() {
+        if self.draft.is_some() && self.bundle.is_some() {
             ensure!(
                 path.canonicalize()?
                     == self
@@ -515,10 +515,11 @@ pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Compan
             name.ends_with(".gguf") && (name.contains("dspark") || name.contains("dflash"))
         })
         .collect();
-    // Unquantized first, then a stable order.
+    // Nearest folder first, then unquantized, then a stable order.
+    let name = |path: &std::path::PathBuf| path.to_string_lossy().to_ascii_lowercase();
     found.sort_by_key(|path| {
-        let name = path.to_string_lossy().to_ascii_lowercase();
-        (!name.contains("bf16"), name)
+        let folder = folders.iter().position(|f| path.parent() == Some(f.as_path()));
+        (folder, !name(path).contains("bf16"), name(path))
     });
     found.dedup();
     found.into_iter().find_map(|path| match open_drafter(text, &path) {
@@ -534,12 +535,12 @@ pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Compan
 }
 
 fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
-    let header = dspark::open_header(path, dspark::ArtifactRole::Drafter)?;
-    dspark::inspect_drafter(&header)?;
-    dspark::inspect_target(text)?;
     let bytes = std::fs::metadata(path)?.len();
     let mut file = [StableRegularFile::open_operator_path_exact(path, bytes)?
         .context("the drafter is not a regular file")?];
+    let header = dspark::open_header(path, dspark::ArtifactRole::Drafter)?;
+    let (_, storage) = dspark::inspect_drafter(&header)?;
+    dspark::inspect_target(text)?;
     let digest = crate::core::bounded_file::digests::sha256_members(
         &mut file,
         crate::serve::api::state::default_cache_dir().as_deref(),
@@ -547,6 +548,12 @@ fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
     )?
     .remove(0)
     .context("the drafter changed while it was read")?;
+    ensure!(file[0].is_stable()?, "the drafter was replaced while it was read");
+    // Restored projections are held unquantized.
+    let bytes = match storage {
+        dspark::DsparkStorage::Bf16 => bytes,
+        dspark::DsparkStorage::Q8_0 => bytes.checked_mul(2).context("drafter size overflow")?,
+    };
     Ok(Companion { header, digest, bytes })
 }
 

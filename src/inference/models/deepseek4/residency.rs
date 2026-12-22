@@ -216,19 +216,28 @@ impl Deepseek4Weights {
             let expand = layout.is_some_and(|ty| ty != info.ggml_type)
                 && !(info.ggml_type == GgmlType::F32
                     && spec.name.ends_with(".attn_output_a.weight"));
+            let restored = expand
+                .then(|| gguf.load_tensor_f32(&spec.name, &device))
+                .transpose()
+                .and_then(|wide| match wide {
+                    Some(mut wide) if source_quantized(&spec.name, info.ggml_type) => {
+                        Ok(restore(wide.as_mut_slice()?).then_some(wide))
+                    }
+                    wide => Ok(wide),
+                })
+                .map_err(|source| WeightResidencyError::Load {
+                    name: spec.name.clone(),
+                    source,
+                })?;
+            // A fine-tuned matrix has left the checkpoint's grid. Keep the
+            // publisher's own quantization, which the general kernels read.
+            let expand = restored.is_some();
             let buffer = match spec.role {
                 TensorRole::RawMatrix if expand => {
-                    let wide = gguf.load_tensor_f32(&spec.name, &device).and_then(|mut wide| {
-                        if from_mxfp8(&spec.name)
-                            && !matches!(info.ggml_type, GgmlType::F32 | GgmlType::BF16)
-                        {
-                            snap_mxfp8(wide.as_mut_slice()?);
-                        }
-                        Ok(wide)
-                    });
+                    let wide = restored.expect("expanded matrix");
                     let result = match layout {
-                        Some(GgmlType::BF16) => wide.and_then(|wide| narrow(&device, &wide)),
-                        _ => wide,
+                        Some(GgmlType::BF16) => narrow(&device, &wide),
+                        _ => Ok(wide),
                     };
                     result.map_err(|source| WeightResidencyError::Load {
                         name: spec.name.clone(),
@@ -499,6 +508,32 @@ fn from_mxfp8(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
+fn source_quantized(name: &str, stored: GgmlType) -> bool {
+    from_mxfp8(name)
+        && !matches!(stored, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16)
+}
+
+/// Snap in place if these values came from the grid. A requantized source
+/// value sits within half a step of it; an unrelated one is anywhere between.
+fn restore(values: &mut [f32]) -> bool {
+    let (mut offset, mut count) = (0f64, 0u32);
+    for block in values.chunks(32).step_by(997) {
+        let max = block.iter().fold(0f32, |max, x| max.max(x.abs()));
+        for x in block.iter().filter(|x| max > 0. && x.abs() * 2. >= max) {
+            let bits = (x.to_bits() + (1 << 19)) & !((1 << 20) - 1);
+            offset += f64::from((f32::from_bits(bits) - x).abs() / max);
+            count += 1;
+        }
+    }
+    // Unrelated values average 0.012 or more. Q8_0 of the source gives 0.002
+    // and Q5_K about 0.008.
+    if count > 0 && offset / f64::from(count) > 0.0105 {
+        return false;
+    }
+    snap_mxfp8(values);
+    true
+}
+
 /// One requantized MXFP8 matrix as BF16, which holds every E4M3 value exactly.
 pub(super) fn restore_mxfp8(
     gguf: &GgufFile,
@@ -539,6 +574,12 @@ pub(crate) fn served_bytes(
     let elements: usize = info.shape.iter().product();
     match (spec.role, served_type(spec)) {
         (TensorRole::ElementwiseF32, _) | (_, Some(GgmlType::F32)) => elements * 4,
+        // A restored grouped projection also keeps its packed decode plane.
+        (_, Some(_))
+            if info.ggml_type != GgmlType::F32 && spec.name.ends_with(".attn_output_a.weight") =>
+        {
+            elements * 4
+        }
         (_, Some(_)) => elements * 2,
         _ => info.byte_len,
     }

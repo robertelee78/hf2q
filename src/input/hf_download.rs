@@ -2647,20 +2647,31 @@ pub(crate) fn fetch_drafter(
     else {
         return Ok(None);
     };
-    if let Some(path) = cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
-        return Ok(Some(path));
-    }
     let repo = hub_model_repo(&api, resolved.repo_id());
     let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
-    download_pinned_file_with_progress(
-        resolved.repo_id(),
-        resolved.revision(),
-        filename,
-        Some(record.bytes),
-        progress,
-    )
-    .map(Some)
-    .map_err(download_failed)
+    let path = match cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
+        Some(path) => path,
+        None => download_pinned_file_with_progress(
+            resolved.repo_id(),
+            resolved.revision(),
+            filename,
+            Some(record.bytes),
+            progress,
+        )
+        .map_err(download_failed)?,
+    };
+    let actual = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(&path, record.bytes)
+        .map_err(download_failed)?
+        .map(|mut file| file.sha256())
+        .transpose()
+        .map_err(download_failed)?
+        .flatten();
+    if actual.is_none() || actual != record.sha256 {
+        return Err(DownloadError::DownloadFailed {
+            reason: format!("`{filename}` does not match its published SHA-256"),
+        });
+    }
+    Ok(Some(path))
 }
 
 pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>, Option<String>) {

@@ -40,7 +40,10 @@ pub(super) fn retained() -> bool {
 }
 
 fn covered(e: ScratchEnvelope) -> bool {
-    e.slots == 4 && e.prefill_rows == 2048 && e.context_tokens <= 1_048_576
+    e.slots == 4
+        && e.prefill_rows == 2048
+        // The wide arena alone holds 8192 rows.
+        && (8192..=1_048_576).contains(&e.context_tokens)
 }
 
 pub(super) fn basis(

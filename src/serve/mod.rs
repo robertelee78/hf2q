@@ -4910,7 +4910,7 @@ pub fn cmd_serve(
         flash1017 = header.metadata_string("general.architecture") == Some("deepseek41");
         if flash1017
             && resolved.revision.len() == 40
-            && !api::engine_deepseek41::has_drafter(&header, &resolved.gguf_path)
+            && api::engine_deepseek41::wants_drafter(&header, &resolved.gguf_path)
         {
             // Speed only. The model runs without it, so nothing here is fatal.
             let fetched = crate::input::hf_download::fetch_drafter(

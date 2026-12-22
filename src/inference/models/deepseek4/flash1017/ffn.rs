@@ -59,6 +59,7 @@ impl Encode<'_, '_> {
         if weights
             .decode_weights(&format!("{prefix}.ffn_gate_shexp.weight"))
             .is_none()
+            || !self.packed_experts(&prefix)
         {
             return Ok(None);
         }
