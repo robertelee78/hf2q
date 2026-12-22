@@ -91,21 +91,16 @@ for required in scripts/preflight_crates_io_credential.sh \
   grep -Fq -- "$required" <<<"$build_job" ||
     fail "pre-reliability candidate guard does not require: $required"
 done
-crates_line=$(grep -nF 'run: bash scripts/preflight_crates_io_credential.sh' <<<"$sign_job" | cut -d: -f1)
+crates_line=$(grep -nF 'bash scripts/preflight_crates_io_credential.sh' <<<"$publish_job" | cut -d: -f1)
+candidate_line=$(grep -nF -- '- name: Require exact signed standalone candidate' <<<"$publish_job" | cut -d: -f1)
 apple_line=$(grep -nF 'run: bash scripts/preflight_apple_release_credentials.sh' <<<"$sign_job" | cut -d: -f1)
 download_line=$(grep -nF -- '- name: Download exact build candidate' <<<"$sign_job" | cut -d: -f1)
-[[ -n "$crates_line" && -n "$apple_line" && -n "$download_line" &&
-  "$crates_line" -lt "$download_line" && "$apple_line" -lt "$download_line" ]] ||
-  fail "credential preflights do not run before the candidate download"
-crates_step=$(awk '
-  /^      - name: Release credential preflight \(crates.io\)$/ { s = 1 }
-  s && /^      - name: Release credential preflight \(Apple/ { exit }
-  s { print }
-' <<<"$sign_job")
-grep -Fq "if: \${{ github.workflow == 'Release' }}" <<<"$crates_step" ||
-  fail "crates.io preflight is not limited to Release runs"
-[[ $(grep -c 'CARGO_REGISTRY_TOKEN' <<<"$sign_job") -eq 1 ]] ||
-  fail "crates.io token is visible outside the preflight step"
+[[ -n "$crates_line" && -n "$candidate_line" && -n "$apple_line" && -n "$download_line" &&
+  "$crates_line" -lt "$candidate_line" && "$apple_line" -lt "$download_line" ]] ||
+  fail "credential preflights do not precede candidate downloads"
+if grep -Fq 'CARGO_REGISTRY_TOKEN' <<<"$sign_job"; then
+  fail "build/sign-only workflow receives unnecessary crates.io credentials"
+fi
 for preflight in "$APPLE_PREFLIGHT" "$CRATES_PREFLIGHT"; do
   for forbidden in unsigned candidate-build 'tar -' '--version'; do
     if grep -Fq -- "$forbidden" "$preflight"; then
@@ -183,11 +178,15 @@ for workflow in "$RELEASE_WORKFLOW" "$STANDALONE_WORKFLOW"; do
     fail "release-path workflow still floats on macos-latest: $workflow"
   fi
 done
-[[ $(grep -c '^    runs-on: macos-26$' "$STANDALONE_WORKFLOW") -eq 2 ]] ||
-  fail "candidate build and sign jobs are not pinned to macos-26"
+grep -Fq 'runs-on: [self-hosted, macOS, ARM64, hf2q-studio-build]' <<<"$build_job" ||
+  fail "candidate does not build on the Studio"
+[[ $(grep -c '^    runs-on: macos-26$' "$STANDALONE_WORKFLOW") -eq 1 ]] ||
+  fail "candidate signing is not pinned to macos-26"
+grep -Fq 'test "$(/usr/bin/xcrun --show-sdk-version)" = 27.3' <<<"$build_job" ||
+  fail "Studio build does not require the known-working SDK"
 grep -Fq '    runs-on: macos-26' <<<"$publish_job" ||
   fail "publish job is not pinned to macos-26"
-grep -Fq 'expected_build_macos_major=26' "$VERIFY_SCRIPT" ||
+grep -Fq 'expected_build_macos_major=27' "$VERIFY_SCRIPT" ||
   fail "candidate verifier does not assert the pinned build macOS major"
 for field in macos_product_version macos_build_version xcode_version \
   sdk_version runner_image_os runner_image_version; do

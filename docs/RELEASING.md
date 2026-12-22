@@ -12,9 +12,9 @@ The full ad hoc QE playbook (`docs/qe-playbook.md`) remains separate. For every
 standalone release from v0.1.38 onward, bounded semantic acceptance of the
 exact signed shipping executable is mandatory before publication (ADR-061 and
 ADR-066 Q8). Same-source local proof is not same-artifact proof. The crates.io
-channel carries source identity and the layout-independent native fix, not
-functional acceptance of a user-compiled binary. When no specific model is
-affected, the default release model is the audited `deepseek41-mxfp4-lossless`
+channel carries source identity, not functional acceptance of a user-compiled
+binary. When no specific model is affected, the default release model is the
+audited `deepseek41-mxfp4-lossless`
 Flash-1214 profile with native DSpark and the verified L40 GLP described in
 `docs/shipping-contract.md`; a release-preparation commit may instead record a
 different named model before the candidate is built.
@@ -59,67 +59,72 @@ Trim it through `exclude` in `Cargo.toml` before going further.
 Commit as `chore(release): prepare X.Y.Z`, merge to `main`, and note the
 merged commit SHA.
 
-## 2. Run the release workflow
+## 2. Build, test, then promote the same bytes
 
-**Exact-artifact promotion contract:** first build/sign one standalone
-candidate, download its sealed signed bytes and run the affected-model semantic
-and tool/continuation smoke (or the default model named above when no specific
-model is affected). Record the binary hash, source/native/model/GLP
-identities, actual answers and independent acceptance. Promote that same
-candidate without rebuilding; absent, failed or mismatched proof blocks both
-crate and standalone publication. `release.yml` itself MUST enforce the receipt,
-so direct workflow dispatch cannot bypass `release.sh`. A new build requires
-new proof. The crates.io credential preflight remains in the Release workflow.
-The existing one-step command below describes the pre-correction implementation,
-not permission to skip this boundary. ADR-066 Q8 tracks implementation; do not
-claim it is already enforced.
-
-
-Run the operator script from a checkout with an authenticated `gh`:
+Build and sign once:
 
 ```bash
-scripts/release.sh X.Y.Z <sha>
+gh workflow run standalone-candidate.yml --ref main \
+  -f commit_sha=<sha> -f version=X.Y.Z
 ```
 
-It dispatches **Release** (`.github/workflows/release.yml`), watches the run,
-and prints the release URL on success. When GitHub cancels a job because no
-hosted macOS runner was acquired (the job's "not acquired by Runner"
-annotation), it re-runs the failed jobs of the same run with backoff
-(`HF2Q_RELEASE_MAX_RERUNS`, default 6). Any other failure stops it at once and
-prints the failing job and step. To keep retrying a run later, use
-`scripts/release.sh --resume <run-id>`. The plain dispatch is
-`gh workflow run release.yml -f commit_sha=<sha> -f version=X.Y.Z`.
+The build job uses the Studio's known-working SDK 27.3; signing/notarization
+stays on hosted macOS and does not recompile. Build-host metadata records
+the actual OS, Xcode and SDK; hosted-image fields say `not-applicable` on the
+Studio. Wait for **Standalone candidate** to succeed and note its run ID.
 
-Extended model qualification remains separate. If requested, run the
-`Cache lifecycle` or `release-check` workflow explicitly. Those full campaigns
-are not prerequisites; the bounded same-artifact acceptance above is.
+Download and verify that candidate on the Studio, then run the short smoke:
 
-The workflow builds the packed candidate once without secrets, then signs and
-notarizes it. It installs the actual new standalone artifact into a fresh home
-once and confirms that the installed command reports the expected version.
-The current workflow does not yet consume the corrective semantic acceptance
-receipt or a previously accepted candidate; Q8 must replace its rebuild/publish
-boundary before corrective v0.1.38 delivery. Installation/version checks alone
-do not establish generation correctness. It tags, publishes the crate, verifies
-the published bytes, and makes the GitHub Release public. Actual build,
-installation or publication failures stop delivery; do not make a failed draft
-public by hand.
+```bash
+# candidate-<run-id> and smoke-<run-id> must not already exist.
+GH_TOKEN="$(gh auth token)" scripts/verify_standalone_candidate.sh \
+  <run-id> <sha> X.Y.Z "$PWD/candidate-<run-id>" "$(mktemp)"
+python3 scripts/smoke_standalone_candidate.py \
+  "$PWD/candidate-<run-id>" <local-Flash-1214-model> "$PWD/smoke-<run-id>"
+```
 
-Resume versus fresh dispatch:
+The smoke launches the **downloaded signed executable**, not `target/release`,
+with four slots × 1,048,576 context and ordinary native DSpark plus automatic
+verified GLP. It checks HF2Q_OK, Paris, structured 17+25 = 42/even, and native
+tool invocation/result continuation through unary and SSE. It also runs one
+vanilla marker control without GLP. Each server stops before the next loads.
+Requests, raw replies, runtime observations and logs stay in the private smoke
+directory as ordinary task evidence.
 
-- **Resume** (`gh run rerun <run-id> --failed`, or `scripts/release.sh
-  --resume <run-id>`) reuses that run's candidate artifacts (kept 30 days), so
-  the draft release receives identical bytes. Use it for runner-capacity and
-  credential failures once the credential is fixed. A rerun uses the workflow
-  files of the original run.
-- **Fresh dispatch** builds and signs a new candidate. The signed binary is
-  not byte-reproducible between runs, so the workflow replaces any differing
-  asset on a still-draft release (logged as a warning). It never alters a
-  published release: a differing or missing asset there fails the run.
-- A commit cut before these release-reliability changes cannot be released
-  by a fresh dispatch: the build job stops at once with "commit predates the
-  release-reliability changes". Finish it by resuming its existing run, or
-  release a new version cut after the merge.
+Only after every assertion passes and the executable's hash is unchanged
+does the smoke write `tested-artifact.json`: just binary SHA-256, source,
+version and candidate run ID. A failed smoke produces no record. Normal
+independent task review and explicit owner release authorization remain;
+there are no promotion certificates or machine-parsed AWA verdicts.
+
+Promote that tested candidate:
+
+```bash
+scripts/release.sh "$PWD/smoke-<run-id>/tested-artifact.json"
+```
+
+The script dispatches **Release** on `main` and watches it. `release.yml`
+itself requires the record, downloads its existing signed candidate and
+compares the actual binary hash, source, version and candidate ID **before
+either the crate or standalone publishes**. It never rebuilds the executable.
+Direct dispatch uses the same required `tested_artifact` JSON input; the
+operator script passes the generated file automatically.
+
+All existing signature, notarization, packed-source provenance, crates.io
+credential preflight, fresh-home installation, immutable release asset and
+public-byte checks remain. The same executable is used by standalone,
+`install.sh` and `hf2q update`; crates.io users compile their own binary.
+
+For infrastructure-only failures, `scripts/release.sh --resume <release-run-id>`
+retries hosted-runner capacity failures with bounded backoff. Other failures
+stop and name the failed step; after correcting credentials, explicitly rerun
+failed jobs of that same promotion run. An unchanged tested candidate can be
+promoted again while its artifacts remain available (30 days). A new build
+needs its own smoke and generated record. Published assets remain immutable;
+do not make failed drafts public by hand.
+
+Extended model qualification, kernel campaigns and the full QE playbook
+remain separate. No model load is added to ordinary push/PR CI.
 
 ### crates.io credential
 
@@ -130,7 +135,7 @@ owner `robertelee78`, repository `hf2q`, workflow filename `release.yml`,
 environment `crates-publish`. Restrict that GitHub environment to `main`.
 Until it is configured, the exchange fails and publish falls back to the
 `CARGO_REGISTRY_TOKEN` secret with a warning. Once a release has published
-through Trusted Publishing, delete that secret: while it exists, the sign
+through Trusted Publishing, delete that secret: while it exists, the promotion
 job's preflight fails the release if crates.io rejects it (expired or
 revoked). A scoped publish token passes the preflight. The exchanged token
 lives until the action's post step revokes it at the end of the publish job.

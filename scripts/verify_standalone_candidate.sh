@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Download and verify the exact packed-source and Developer-ID/notarization
-# artifacts produced by the candidate jobs in one standalone or release run.
+# artifacts produced by a successful Standalone candidate run.
 set -euo pipefail
 
-if [[ $# -lt 5 || $# -gt 6 ]]; then
-  echo "usage: $0 RUN_ID SOURCE_SHA VERSION OUTPUT_DIRECTORY GITHUB_ENV [WORKFLOW]" >&2
+if [[ $# -ne 5 ]]; then
+  echo "usage: $0 RUN_ID SOURCE_SHA VERSION OUTPUT_DIRECTORY GITHUB_ENV" >&2
   exit 2
 fi
 
@@ -13,7 +13,6 @@ source_sha=$2
 version=$3
 output_directory=$4
 github_env=$5
-expected_workflow=${6:-Standalone candidate}
 
 fail() {
   echo "standalone candidate verification: $*" >&2
@@ -32,27 +31,18 @@ sha256_file() {
   fail "output directory must be a new absolute path"
 [[ "$github_env" == /* && -f "$github_env" && ! -L "$github_env" ]] || \
   fail "GitHub environment file is not a regular absolute file"
-case "$expected_workflow" in
-  'Standalone candidate'|'Release') ;;
-  *) fail "expected workflow is not supported" ;;
-esac
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || \
   fail "verification requires an Apple-Silicon macOS runner"
 : "${GH_TOKEN:?GH_TOKEN is required}"
 
 run_json=$(gh run view "$run_id" \
   --json conclusion,event,workflowName,url)
-[[ $(jq -r .workflowName <<<"$run_json") == "$expected_workflow" ]] || \
-  fail "run is not the expected $expected_workflow workflow"
+[[ $(jq -r .workflowName <<<"$run_json") == "Standalone candidate" ]] || \
+  fail "run is not the Standalone candidate workflow"
 [[ $(jq -r .event <<<"$run_json") == workflow_dispatch ]] || \
   fail "candidate was not explicitly dispatched"
-if [[ "$expected_workflow" == Release ]]; then
-  [[ ${GITHUB_RUN_ID:-} == "$run_id" ]] || \
-    fail "an in-progress Release candidate must come from the current run"
-else
-  [[ $(jq -r .conclusion <<<"$run_json") == success ]] || \
-    fail "candidate workflow did not succeed"
-fi
+[[ $(jq -r .conclusion <<<"$run_json") == success ]] || \
+  fail "candidate workflow did not succeed"
 
 mkdir -m 0700 "$output_directory"
 build_root="$output_directory/build"
@@ -81,10 +71,9 @@ for required in "$build_receipt" "$crate" "$unsigned" \
   [[ -f "$required" && ! -L "$required" ]] || \
     fail "build artifact is missing $(basename "$required")"
 done
-# The candidate build runs on the pinned macos-26 image label
-# (standalone-candidate.yml). Moving the label is a deliberate change that
-# must update this constant in the same commit.
-expected_build_macos_major=26
+# The candidate is built on the Studio's known-working SDK, then signed on
+# hosted macOS without recompilation. Image fields truthfully say not-applicable.
+expected_build_macos_major=27
 jq -e \
   --arg source_sha "$source_sha" \
   --arg version "$version" \
@@ -102,7 +91,7 @@ jq -e \
     and (.build_host.macos_product_version | split(".")[0]) == $macos_major
     and (.build_host.macos_build_version | length > 0)
     and (.build_host.xcode_version | startswith("Xcode "))
-    and (.build_host.sdk_version | test("^[0-9]+(\\.[0-9]+)*$"))
+    and .build_host.sdk_version == "27.3"
     and (.build_host.runner_image_os | length > 0)
     and (.build_host.runner_image_version | length > 0)
   ' "$build_receipt" >/dev/null || fail "build receipt is invalid"
@@ -224,5 +213,10 @@ jq -e --arg cdhash "$cdhash" '
   printf 'STANDALONE_TEAM_ID=%s\n' "$team_id"
   printf 'STANDALONE_IDENTIFIER=%s\n' "$identifier"
 } >> "$github_env"
+
+jq -n --arg candidate_run_id "$run_id" --arg source_sha "$source_sha" \
+  --arg version "$version" --arg binary_sha256 "$binary_sha" \
+  '{candidate_run_id:$candidate_run_id,source_sha:$source_sha,version:$version,binary_sha256:$binary_sha256}' \
+  > "$output_directory/candidate.json"
 
 echo "standalone candidate verification: PASS"
