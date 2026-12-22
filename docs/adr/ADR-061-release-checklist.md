@@ -4,6 +4,7 @@
 - **Reviews**: GLM-5.3 via OpenCode, 2026-10-07: SIGN-OFF WITH NOTES, all ten
   notes applied; record in `docs/research/adr061-review-2026-10-07/`
 - **Date**: 2026-10-07
+- **Updated**: 2026-12-22 — exact-shipping-artifact acceptance for every standalone release from v0.1.38 onward per ADR-066 Q7/Q8; design review precedes implementation. The crates.io channel carries source identity and the layout-independent native fix, not acceptance of a user-compiled binary.
 - **Deciders**: Robert E. Lee (product owner)
 - **Tags**: release, crates.io, hf2q.us, qualification
 - **Related**: ADR-045 (distribution and `hf2q update`), ADR-058 (release
@@ -35,25 +36,47 @@ Every release MUST follow it. It has three steps:
 1. **Bump and check the crate fits.** Set the new version in `Cargo.toml`
    and refresh `Cargo.lock` on main, then run `cargo package --locked` and
    confirm `target/package/hf2q-<version>.crate` is under 10 MiB.
-2. **Release.** Dispatch `release.yml` as today. It tags, publishes the
-   GitHub Release, and publishes the crate. If any step fails, the release
-   MUST NOT be un-drafted by hand; fix and re-run.
+2. **Accept and release the same candidate.** For every standalone release
+   from v0.1.38 onward, first build/sign the sealed standalone candidate.
+   Exercise that exact signed executable through the bounded affected-model
+   semantic and tool/continuation checks (or the release's named default model
+   when no specific model is affected), then obtain independent acceptance
+   bound to its hash. Publication consumes those same bytes and their verified
+   evidence; it MUST NOT rebuild after functional proof. Missing, failed or
+   mismatched evidence refuses promotion, and `release.yml` itself enforces
+   the receipt so a direct workflow dispatch cannot bypass `release.sh`.
+   The same-executable guarantee applies to the standalone, `install.sh` and
+   `hf2q update` channels; crates.io users compile their own binary and
+   receive source identity plus the layout-independent native fix, not
+   functional acceptance of their build. Signing, notarization, installation
+   and publication-integrity checks remain mandatory. The crates.io credential
+   preflight remains in the Release workflow. If a step fails, the release
+   MUST NOT be un-drafted by hand; fix and requalify as applicable.
 3. **Update the website.** In hf2q.us, follow `docs/release-activation.md`
    for the new version and deploy.
 
-A release is done when a machine on the previous version runs
-`hf2q update` and gets the new one, `cargo install hf2q` installs it, and a
-fresh `$HOME` install via `curl -fsSL https://hf2q.us/install.sh | sh`
-followed by `hf2q --version` reports the new version.
+A release is done when the exact accepted standalone bytes are published to
+the GitHub Release and `hf2q.us`, the crate is published with source identity,
+and a machine on the previous version runs `hf2q update` and gets the new one,
+`cargo install hf2q` installs the source, and a fresh `$HOME` install via
+`curl -fsSL https://hf2q.us/install.sh | sh` followed by `hf2q --version`
+reports the new version. Functional acceptance of a user-compiled crates.io
+binary is not claimed.
 
-QE (D2) is not a step of this checklist. A release never waits on it.
+The full ad hoc QE playbook (D2) is not a step of this checklist. The bounded
+exact-artifact semantic acceptance above is a distinct release requirement,
+not an exhaustive QE or performance campaign. Ordinary push/PR CI remains
+lightweight. A changed executable requires new functional acceptance even
+when its source tree and dependency versions match an accepted build.
 
 ### D2. Ad hoc QE playbook: the product used as a user would
 
 `docs/qe-playbook.md` is a hands-on QE process that agents run ad hoc, when
-the owner asks, against whatever build the owner names. It is not a release
-step and MUST NOT become a CI gate, a workflow step, or a required check; CI
-stays simple and fast. The playbook MUST be written so an agent can follow it
+the owner asks, against whatever build the owner names. The full playbook is
+not a release step and MUST NOT become a CI gate, a workflow step, or a
+required check; ordinary CI stays simple and fast. D1's bounded exact-artifact
+semantic acceptance is a separate requirement, not this full playbook.
+The playbook MUST be written so an agent can follow it
 from a single request such as "run the QE pass on this build". Its output is
 a short written record: what was run, with which binary and model files,
 what happened, and anything that felt wrong even if it did not fail.
@@ -131,11 +154,16 @@ fast-path tier guard in publish, exact-SHA CI check relaxed to accept
 
 ## Consequences
 
+- Every standalone release from v0.1.38 onward cannot transfer functional
+  acceptance from a local build to an independently rebuilt executable.
+  ADR-066 Q8 implements the bounded candidate/promotion interlock; it is not
+  an ordinary push/PR model gate or the ad hoc D2 QE campaign.
 - Every release gets the crate and website steps that were previously
   forgotten.
 - Agents can run a thorough hands-on QE pass whenever the owner asks.
-- No new workflows, jobs, or CI gates. QE is ad hoc and outside both CI and
-  the release checklist by design.
+- QE remains ad hoc and outside ordinary CI. The 2026-12-22 exact-artifact
+  promotion interlock amends the former blanket exclusion of a required
+  semantic release check; it does not reinstate the full qualification gate.
 
 ## Links
 

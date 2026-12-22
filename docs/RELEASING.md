@@ -8,8 +8,12 @@ process; ADR-061 records why.
 The key words MUST, MUST NOT, SHOULD, and MAY are to be interpreted as
 described in RFC 2119.
 
-QE is not a step of this checklist. A release never waits on it. Agents run
-the ad hoc QE playbook (`docs/qe-playbook.md`) only when the owner asks.
+The full ad hoc QE playbook (`docs/qe-playbook.md`) remains separate. For every
+standalone release from v0.1.38 onward, bounded semantic acceptance of the
+exact signed shipping executable is mandatory before publication (ADR-061 and
+ADR-066 Q8). Same-source local proof is not same-artifact proof. The crates.io
+channel carries source identity and the layout-independent native fix, not
+functional acceptance of a user-compiled binary.
 
 Normal work is tested locally and reviewed by a cross-family model before it
 reaches Release ready. The owner explicitly requests shipping when the milestone
@@ -53,6 +57,20 @@ merged commit SHA.
 
 ## 2. Run the release workflow
 
+**Exact-artifact promotion contract:** first build/sign one standalone
+candidate, download its sealed signed bytes and run the affected-model semantic
+and tool/continuation smoke (or the release's named default model when no
+specific model is affected). Record the binary hash, source/native/model/GLP
+identities, actual answers and independent acceptance. Promote that same
+candidate without rebuilding; absent, failed or mismatched proof blocks both
+crate and standalone publication. `release.yml` itself MUST enforce the receipt,
+so direct workflow dispatch cannot bypass `release.sh`. A new build requires
+new proof. The crates.io credential preflight remains in the Release workflow.
+The existing one-step command below describes the pre-correction implementation,
+not permission to skip this boundary. ADR-066 Q8 tracks implementation; do not
+claim it is already enforced.
+
+
 Run the operator script from a checkout with an authenticated `gh`:
 
 ```bash
@@ -68,15 +86,17 @@ prints the failing job and step. To keep retrying a run later, use
 `scripts/release.sh --resume <run-id>`. The plain dispatch is
 `gh workflow run release.yml -f commit_sha=<sha> -f version=X.Y.Z`.
 
-Model qualification is separate from releasing. If requested, run the
-`Cache lifecycle` or `release-check` workflow explicitly; neither is a release
-dependency or an input that must be acknowledged to ship (ADR-061 D2).
+Extended model qualification remains separate. If requested, run the
+`Cache lifecycle` or `release-check` workflow explicitly. Those full campaigns
+are not prerequisites; the bounded same-artifact acceptance above is.
 
 The workflow builds the packed candidate once without secrets, then signs and
 notarizes it. It installs the actual new standalone artifact into a fresh home
 once and confirms that the installed command reports the expected version.
-It does not repeat product tests, rebuild/install the crate as a test, or wait
-for a separate CI qualification run. It tags, publishes the crate, verifies
+The current workflow does not yet consume the corrective semantic acceptance
+receipt or a previously accepted candidate; Q8 must replace its rebuild/publish
+boundary before corrective v0.1.38 delivery. Installation/version checks alone
+do not establish generation correctness. It tags, publishes the crate, verifies
 the published bytes, and makes the GitHub Release public. Actual build,
 installation or publication failures stop delivery; do not make a failed draft
 public by hand.

@@ -531,6 +531,31 @@ admission write gate; irreversible lifecycle transactions finish under server
 supervision; and shutdown returns before engine teardown if HTTP or supervised
 work has not reached a terminal state.
 
+### Truthful loading and request activity amendment (2026-12-22)
+
+ADR-066 L7 extends the existing typed startup channel; it does not replace the
+ownership, bounded transport, readiness or redaction contracts below. Direct
+serve and owned chat MUST show the actual load/warmup stage and measured work
+where available. An unknown total or remaining time stays explicit. Stage
+elapsed time and age since the last real progress event MUST remain distinct
+from liveness/heartbeat ticks; a spinner is not evidence that work advanced.
+The producer reports real loader/companion/kernel boundaries, not guessed
+percentages. The decoder MUST accept every supported `QuantType`, including
+`MXFP4_MOE`, so owned chat does not drop this model's `TextLoad` event through
+its `wire_valid` filter. Slow, closed or backpressured presentation MUST NOT
+delay loading.
+
+ADR-066 E9 connects actual V4.1 serial/inflight request admission, physical
+slot where applicable, cached/new prefill, decode and terminal outcomes to the
+existing bounded dashboard. Bounded lifecycle state is authoritative to the
+renderer; the existing channel is only a wake-up, so a full queue cannot drop
+`Started` or `Finished`. Lifecycle does not depend on tracing verbosity.
+Completion, cancellation/disconnection and error must finish the row exactly
+once; renderer state is observation, not inference or HTTP success authority.
+Acceptance observes both actual terminal surfaces and a full-queue/slow-terminal
+case, not only event-state unit tests. A ready listener or an animated progress
+row never proves semantic model correctness.
+
 ### Owned-startup telemetry amendment (2026-08-24)
 
 Keeping the owned child's arbitrary stderr private is still mandatory, but a

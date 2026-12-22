@@ -1227,7 +1227,7 @@ DSpark and L40 GLP run together by default; no performance opt-in is needed.
 The GLP graph retains 2,048-row arenas rather than borrowing the plain
 8,192-row solo path. `HF2Q_DEEPSEEK41_SPECULATION=off` is the explicit
 drafting-off control and does not disable GLP. Full modifier,
-matched-performance and extended qualification campaigns remain in v0.1.38.
+matched-performance and extended qualification campaigns remain in v0.1.39.
 Minimum interoperability proof is not a beneficial-steering or matched-speed claim.
 
 Explicit checkpoint-bound `hf2q.glp.envelope` v1 files retain their original
