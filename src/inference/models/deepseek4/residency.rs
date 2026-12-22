@@ -211,14 +211,21 @@ impl Deepseek4Weights {
                     name: spec.name.clone(),
                 }
             })?;
-            // A few small matrices feed kernels that read BF16 only.
-            let layout = served_type(&spec, info.ggml_type).filter(|_| flash);
+            // Every publisher's dense matrices reach the same packed kernels.
+            let layout = served_type(&spec).filter(|_| flash);
             let expand = layout.is_some_and(|ty| ty != info.ggml_type)
                 && !(info.ggml_type == GgmlType::F32
                     && spec.name.ends_with(".attn_output_a.weight"));
             let buffer = match spec.role {
                 TensorRole::RawMatrix if expand => {
-                    let wide = gguf.load_tensor_f32(&spec.name, &device);
+                    let wide = gguf.load_tensor_f32(&spec.name, &device).and_then(|mut wide| {
+                        if from_mxfp8(&spec.name)
+                            && !matches!(info.ggml_type, GgmlType::F32 | GgmlType::BF16)
+                        {
+                            snap_mxfp8(wide.as_mut_slice()?);
+                        }
+                        Ok(wide)
+                    });
                     let result = match layout {
                         Some(GgmlType::BF16) => wide.and_then(|wide| narrow(&device, &wide)),
                         _ => wide,
@@ -296,11 +303,17 @@ impl Deepseek4Weights {
                     }
                 })?;
             }
+            let encoded_type = if expand && spec.name.ends_with(".attn_output_a.weight") {
+                GgmlType::F32
+            } else {
+                info.ggml_type
+            };
             tensors.insert(
                 spec.name,
                 ResidentTensor {
                     role: spec.role,
-                    encoded_type: info.ggml_type,
+                    // Restored source values, whatever the file stored.
+                    encoded_type,
                     ggml_type,
                     projection_type: ggml_type,
                     shape: info.shape.clone(),
@@ -444,10 +457,9 @@ fn output_a_bf16(device: &MlxDevice, weight: &MlxBuffer) -> Result<MlxBuffer, Ml
     Ok(out)
 }
 
-/// Dense storage the served graph needs, by source operation. Large quantized
-/// projections stay quantized: expanding them would quadruple every token's
-/// memory traffic without adding precision.
-fn served_type(spec: &super::weights::TensorSpec, stored: GgmlType) -> Option<GgmlType> {
+/// Dense storage the served graph needs, by source operation. The packed
+/// kernels read the checkpoint's own MXFP8 projections, held here as F32.
+fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
     if spec.role != TensorRole::RawMatrix || spec.name.ends_with("_exps.weight") {
         return None;
     }
@@ -467,7 +479,45 @@ fn served_type(spec: &super::weights::TensorSpec, stored: GgmlType) -> Option<Gg
     }) {
         return Some(GgmlType::BF16);
     }
-    (stored == GgmlType::F16).then_some(GgmlType::F32)
+    Some(GgmlType::F32)
+}
+
+/// Matrices the checkpoint publishes as MXFP8. The remaining dense ones are BF16.
+fn from_mxfp8(name: &str) -> bool {
+    [
+        ".attn_q_a.weight",
+        ".attn_q_b.weight",
+        ".attn_kv.weight",
+        ".attn_output_a.weight",
+        ".attn_output_b.weight",
+        ".engram_kv.weight",
+        ".ffn_gate_shexp.weight",
+        ".ffn_up_shexp.weight",
+        ".ffn_down_shexp.weight",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
+/// Return requantized values to the checkpoint's E4M3 grid. A value large in
+/// its block lands exactly on its source; a small one moves by at most a
+/// sixteenth of itself, below the error its requantization already had.
+fn snap_mxfp8(values: &mut [f32]) {
+    use rayon::prelude::*;
+    const HALF: u32 = 1 << 19;
+    values.par_chunks_mut(1 << 16).for_each(|part| {
+        for block in part.chunks_mut(32) {
+            // E4M3 normals span fourteen octaves below a block's largest.
+            let least = block.iter().fold(0f32, |max, x| max.max(x.abs())) / 8192.;
+            for x in block {
+                *x = if x.abs() < least {
+                    0.
+                } else {
+                    f32::from_bits((x.to_bits() + HALF) & !(2 * HALF - 1))
+                };
+            }
+        }
+    });
 }
 
 /// Logical bytes of one tensor after loading.
@@ -476,7 +526,7 @@ pub(crate) fn served_bytes(
     info: &mlx_native::gguf::TensorInfo,
 ) -> usize {
     let elements: usize = info.shape.iter().product();
-    match (spec.role, served_type(spec, info.ggml_type)) {
+    match (spec.role, served_type(spec)) {
         (TensorRole::ElementwiseF32, _) | (_, Some(GgmlType::F32)) => elements * 4,
         (_, Some(_)) => elements * 2,
         _ => info.byte_len,
