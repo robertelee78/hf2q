@@ -72,7 +72,7 @@ pub mod spec_decode_cli;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use crate::chat::startup_ui::{interactive_startup_enabled, StartupOutput, StartupUi};
+use crate::chat::startup_ui::{interactive_startup_enabled, DirectStartupUi, DirectTerminal};
 use crate::cli;
 use crate::debug::INVESTIGATION_ENV;
 
@@ -3995,6 +3995,7 @@ impl multi_model::EngineConfig {
 }
 
 pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<api::engine::Engine> {
+    startup_progress::load_stage(startup_progress::LoadStage::Admission);
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
     // ADR-067 D6: the DFlash2 policy and its route profile are resolved from
     // the GGUF header, the scheduler and the drafter's availability before
@@ -4127,6 +4128,7 @@ fn load_and_spawn_on_route(
     // the Qwen35 variant returns HTTP 501 with an operator-actionable
     // message (Wedge-3 deferred follow-up wires the live forward
     // pass).  See `LoadedModel::load` for the dispatch surface.
+    startup_progress::load_stage(startup_progress::LoadStage::Header);
     let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
         let gguf = crate::inference::gguf_storage::open(path)
             .map_err(|e| anyhow::anyhow!("GGUF header parse failed: {e}"))?;
@@ -4175,6 +4177,7 @@ fn load_and_spawn_on_route(
         kv_persist_budget_bytes: config.kv_persist_budget_bytes,
         lcp_resume_budget: config.lcp_resume_budget,
     };
+    startup_progress::load_stage(startup_progress::LoadStage::ModelLoad);
     let mut loaded = api::engine::LoadedModel::load_with_context(
         &load_opts,
         Some(resolved_context.effective_tokens),
@@ -4258,6 +4261,7 @@ fn load_and_spawn_on_route(
         api::engine::LoadedModel::Qwen35(q) => q.model.weight_device().cloned(),
         _ => None,
     };
+    startup_progress::load_stage(startup_progress::LoadStage::WorkerProvisioning);
     let engine = api::engine::Engine::spawn_with_mode(
         loaded,
         config.queue_capacity,
@@ -4314,6 +4318,7 @@ fn load_and_spawn_on_route(
             .build()
             .context("build tokio runtime for synchronous engine warmup")?;
         let warmup_started = std::time::Instant::now();
+        startup_progress::load_stage(startup_progress::LoadStage::KernelWarmup);
         if let Err(error) = warmup_rt.block_on(engine.warmup()) {
             // The worker owns the model. Stop it and wait for its teardown,
             // so that a caller that loads again (the prior-route retry) does
@@ -4841,17 +4846,16 @@ pub fn cmd_serve(
 
     let mut automatic_mmproj = false;
     let human_startup_progress = !args.quiet && matches!(log_format, cli::LogFormat::Text);
-    let interactive_startup = human_startup_progress
-        && interactive_startup_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    let startup_terminal = human_startup_progress
+        .then(|| std::sync::Arc::new(DirectTerminal::new()));
+    let interactive_startup = interactive_startup_enabled(
+        startup_terminal.as_ref().is_some_and(|terminal| terminal.can_render_interactive()),
+    );
+    // Decide fallback before capturing logs, but retain teardown order: the
+    // live row must finish before captured logs flush on success or error.
     let mut startup_log_capture = interactive_startup.then(operator_ui::begin_startup_log_capture);
-    let mut startup_stderr = std::io::stderr();
-    let mut direct_startup_ui = human_startup_progress.then(|| {
-        StartupUi::new(
-            &mut startup_stderr,
-            interactive_startup,
-            StartupOutput::Stderr,
-        )
-    });
+    let mut direct_startup_ui = startup_terminal
+        .map(|terminal| DirectStartupUi::with_terminal(interactive_startup, terminal));
     if let Some(ui) = direct_startup_ui.as_mut() {
         let target = repository_spec
             .as_ref()
@@ -4859,6 +4863,22 @@ pub fn cmd_serve(
             .or_else(|| args.model.as_deref().and_then(Path::to_str));
         let _ = ui.announce_direct(target);
     }
+    // The real loader callbacks execute on this startup thread. Both sinks are
+    // bounded/nonblocking; a slow terminal or parent cannot stall native work.
+    let load_progress_observer = {
+        let progress = chat_startup_progress
+            .as_ref()
+            .and_then(ChatStartupProgress::try_clone);
+        let direct = direct_startup_ui.as_ref().map(DirectStartupUi::publisher);
+        startup_progress::observe_load(move |event| {
+            if let Some(progress) = progress.as_ref() {
+                progress.publish(&event);
+            }
+            if let Some(direct) = direct.as_ref() {
+                direct.event(event);
+            }
+        })
+    };
     let mut startup_managed_identity = None;
     let mut startup_history_identity = None;
     let mut startup_model_authority = None;
@@ -5579,6 +5599,7 @@ pub fn cmd_serve(
     // The startup failure path still works: a bad GGUF at this path fails
     // the server boot cleanly.
     let embedding_model = if let Some(emb_path) = args.embedding_model.as_ref() {
+        startup_progress::load_stage(startup_progress::LoadStage::EmbeddingLoad);
         anyhow::ensure!(
             emb_path.exists(),
             "Embedding model not found: {}",
@@ -5693,6 +5714,7 @@ pub fn cmd_serve(
         Option<load_info::VisionProjector>,
     )> {
         if let Some(mmp_path) = args.mmproj.as_ref() {
+        startup_progress::load_stage(startup_progress::LoadStage::ProjectorValidation);
         let mmproj_activation_path = startup_mmproj_authority
             .as_ref()
             .map(|authority| authority.activation_path())
@@ -5832,6 +5854,7 @@ pub fn cmd_serve(
             );
             crate::inference::vision::mmproj_weights::LoadedMmprojWeights::empty(device)
         } else {
+            startup_progress::load_stage(startup_progress::LoadStage::ProjectorTransfer);
             crate::inference::vision::mmproj_weights::LoadedMmprojWeights::load(
                 &gguf,
                 &mmp_config,
@@ -5880,6 +5903,7 @@ pub fn cmd_serve(
             );
         } else {
             let warmup_t0 = std::time::Instant::now();
+            startup_progress::load_stage(startup_progress::LoadStage::ProjectorWarmup);
             crate::inference::vision::vit_gpu::warmup_vit_gpu(
                 &mmp_weights,
                 &mmp_config,
@@ -5979,6 +6003,7 @@ pub fn cmd_serve(
         // per-request shader-compile cost surfaced by iter-82
         // benchmarking. Stashes the registry behind an Arc<Mutex<>>
         // for handler dispatch.
+        startup_progress::load_stage(startup_progress::LoadStage::EmbeddingWarmup);
         let registry = build_warmed_embedding_registry(&em).context("warm embedding registry")?;
         state = state
             .with_embedding_model(em)
@@ -6001,6 +6026,7 @@ pub fn cmd_serve(
     let suppress_human_banner = quiet || matches!(log_format, cli::LogFormat::Json);
     let operator_ui_mode = args.operator_ui;
 
+    drop(load_progress_observer);
     rt.block_on(async move {
         if let Some(nonce) = phase_trace::native_control_nonce() {
             anyhow::ensure!(startup_synchronous_warmup_completed,
@@ -6033,6 +6059,9 @@ pub fn cmd_serve(
         let local_addr = listener
             .local_addr()
             .context("reading bound hf2q HTTP address")?;
+        // Release the last producer after loading. The sender gets a bounded
+        // nonblocking retry grace while the parent performs HTTP verification.
+        drop(chat_startup_progress.take());
         if let Some(lifeline) = chat_parent_lifeline.as_mut() {
             lifeline.publish_ready(local_addr.port())?;
         }
@@ -6358,9 +6387,26 @@ struct ChatParentLifeline {
 struct ChatParentLifeline;
 
 #[cfg(unix)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ChatStartupProgress {
-    socket: std::os::unix::net::UnixDatagram,
+    inbox: std::sync::Arc<startup_progress::StartupInbox>,
+    wake: std::sync::mpsc::SyncSender<()>,
+    _lifetime: std::sync::Arc<ChatProgressLifetime>,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct ChatProgressLifetime {
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(unix)]
+impl Drop for ChatProgressLifetime {
+    fn drop(&mut self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
 }
 
 #[cfg(not(unix))]
@@ -6369,47 +6415,77 @@ struct ChatStartupProgress;
 #[cfg(not(unix))]
 impl ChatStartupProgress {
     fn publish(&self, _event: &startup_progress::StartupEvent) {}
+
+    fn try_clone(&self) -> Option<Self> {
+        None
+    }
 }
 
 #[cfg(unix)]
 impl ChatStartupProgress {
-    /// Telemetry is explicitly non-authoritative. A closed or backpressured
-    /// parent must never make otherwise-valid model preparation fail.
-    fn publish(&self, event: &startup_progress::StartupEvent) {
-        let Ok(payload) = serde_json::to_vec(event) else {
-            tracing::debug!("ignored startup-progress serialization failure");
-            return;
-        };
-        let frame_len = CHAT_STARTUP_PROGRESS_PREFIX
-            .len()
-            .saturating_add(payload.len());
-        if frame_len > CHAT_STARTUP_PROGRESS_MAX_BYTES {
-            tracing::debug!(frame_len, "ignored oversized startup-progress frame");
-            return;
-        }
-        let mut frame = Vec::with_capacity(frame_len);
-        frame.extend_from_slice(CHAT_STARTUP_PROGRESS_PREFIX);
-        frame.extend_from_slice(&payload);
-        match self.socket.send(&frame) {
-            Ok(written) if written == frame.len() => {}
-            Ok(written) => tracing::debug!(
-                written,
-                expected = frame.len(),
-                "ignored truncated startup-progress datagram"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                tracing::debug!(
-                    "dropped startup-progress event because the parent is not keeping up"
-                )
+    fn try_clone(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+
+    fn from_socket(socket: std::os::unix::net::UnixDatagram) -> Self {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+        use std::time::Duration;
+        let inbox = Arc::new(startup_progress::StartupInbox::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (wake, receiver) = std::sync::mpsc::sync_channel(1);
+        let lifetime = Arc::new(ChatProgressLifetime { stopped: stopped.clone(), wake: wake.clone() });
+        let pending = inbox.clone();
+        let _ = std::thread::Builder::new().name("startup-datagrams".into()).spawn(move || {
+            let mut sent = 0;
+            let mut stopping = None;
+            loop {
+                if matches!(receiver.recv_timeout(Duration::from_millis(100)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if stopped.load(Ordering::Acquire) {
+                    let since = stopping.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= Duration::from_millis(500) {
+                        return;
+                    }
+                }
+                let mut snapshots = pending.pending(sent);
+                if snapshots.is_empty() {
+                    snapshots.extend(pending.latest());
+                }
+                for snapshot in snapshots {
+                    let Ok(payload) = serde_json::to_vec(&snapshot) else { continue };
+                    let frame_len = CHAT_STARTUP_PROGRESS_PREFIX.len().saturating_add(payload.len());
+                    if frame_len > CHAT_STARTUP_PROGRESS_MAX_BYTES { continue; }
+                    let mut frame = Vec::with_capacity(frame_len);
+                    frame.extend_from_slice(CHAT_STARTUP_PROGRESS_PREFIX);
+                    frame.extend_from_slice(&payload);
+                    match socket.send(&frame) {
+                        Ok(written) if written == frame.len() => sent = sent.max(snapshot.sequence),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.raw_os_error() == Some(libc::ENOBUFS) => break,
+                        Err(_) => return,
+                        _ => break,
+                    }
+                }
             }
-            Err(error) => tracing::debug!(%error, "ignored startup-progress send failure"),
-        }
+        });
+        Self { inbox, wake, _lifetime: lifetime }
+    }
+
+    /// Only fixed, bounded state is retained on the loading thread. The
+    /// nonblocking sender retries the latest producer snapshot after pressure
+    /// clears; an unsuccessful wakeup never discards the stage or final count.
+    fn publish(&self, event: &startup_progress::StartupEvent) {
+        self.inbox.publish(event.clone());
+        let _ = self.wake.try_send(());
     }
 }
 
 fn emit_startup_event(
     progress: Option<&mut ChatStartupProgress>,
-    direct_ui: Option<&mut StartupUi<'_, std::io::Stderr>>,
+    direct_ui: Option<&mut DirectStartupUi>,
     event: startup_progress::StartupEvent,
 ) {
     if let Some(progress) = progress {
@@ -6633,7 +6709,7 @@ fn start_chat_startup_progress(fd: i32) -> Result<ChatStartupProgress> {
     socket
         .set_nonblocking(true)
         .context("make chat startup-progress channel nonblocking")?;
-    Ok(ChatStartupProgress { socket })
+    Ok(ChatStartupProgress::from_socket(socket))
 }
 
 #[cfg(not(unix))]
@@ -9833,8 +9909,61 @@ mod tests {
         let payload = frame[..read]
             .strip_prefix(super::CHAT_STARTUP_PROGRESS_PREFIX)
             .unwrap();
-        let event: super::startup_progress::StartupEvent = serde_json::from_slice(payload).unwrap();
-        assert!(event.wire_valid());
+        let snapshot: super::startup_progress::StartupSnapshot = serde_json::from_slice(payload).unwrap();
+        assert!(snapshot.wire_valid());
+        assert!(matches!(snapshot.event, super::startup_progress::StartupEvent::LocalSearch { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backpressured_startup_progress_retries_the_final_count_and_latest_stage() {
+        use super::startup_progress::{LoadStage, StartupEvent, StartupSnapshot};
+        let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut full = false;
+        for _ in 0..1024 {
+            match socket.send(&[b'x'; 1024]) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::ENOBUFS) => {
+                    full = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert!(full, "fixture must create actual datagram pressure");
+        let progress = ChatStartupProgress::from_socket(socket);
+        for completed in 0..=1043 {
+            progress.publish(&StartupEvent::LoadProgress {
+                stage: LoadStage::WeightResidency,
+                completed_tensors: completed,
+                total_tensors: Some(1043),
+            });
+        }
+        progress.publish(&StartupEvent::LoadProgress {
+            stage: LoadStage::WeightPreparation,
+            completed_tensors: 0,
+            total_tensors: None,
+        });
+        let expected = progress.inbox.latest().unwrap();
+        let mut saw_final_count = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut frame = [0_u8; super::CHAT_STARTUP_PROGRESS_MAX_BYTES + 1];
+        while std::time::Instant::now() < deadline {
+            let read = peer.recv(&mut frame).unwrap();
+            let Some(payload) = frame[..read].strip_prefix(super::CHAT_STARTUP_PROGRESS_PREFIX) else { continue };
+            let snapshot: StartupSnapshot = serde_json::from_slice(payload).unwrap();
+            saw_final_count |= matches!(snapshot.event,
+                StartupEvent::LoadProgress { completed_tensors: 1043, .. });
+            if snapshot.sequence == expected.sequence {
+                assert_eq!(snapshot, expected);
+                assert!(saw_final_count, "the coalesced completed stage must survive pressure");
+                return;
+            }
+        }
+        panic!("latest producer stage was not retried after pressure cleared");
     }
 
     #[cfg(unix)]
@@ -9843,7 +9972,7 @@ mod tests {
         let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         drop(peer);
-        let progress = ChatStartupProgress { socket };
+        let progress = ChatStartupProgress::from_socket(socket);
         let started = std::time::Instant::now();
         for _ in 0..10_000 {
             progress.publish(&super::startup_progress::StartupEvent::TextReady { elapsed_ms: 1 });

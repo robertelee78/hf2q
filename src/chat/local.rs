@@ -28,7 +28,6 @@ const EXISTING_DISCOVERY_WINDOW: Duration = Duration::from_secs(2);
 const STARTUP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const MODEL_STARTUP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const MODEL_STARTUP_HEARTBEAT: Duration = Duration::from_secs(30);
 const MAX_STARTUP_EVENTS_PER_TICK: usize = 32;
 
 /// ADR-053 steering flags forwarded verbatim to the chat-owned `serve` child.
@@ -371,7 +370,8 @@ async fn wait_for_spawned_server(
 ) -> Result<VerifiedServer> {
     let started = tokio::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut next_heartbeat = started + MODEL_STARTUP_HEARTBEAT;
+    let heartbeat_interval = startup_ui.heartbeat_interval();
+    let mut next_heartbeat = started + heartbeat_interval;
     let mut ready_port = None;
     loop {
         if process.leader_exited_unreaped()? {
@@ -390,7 +390,7 @@ async fn wait_for_spawned_server(
         if show_preparation_progress && tokio::time::Instant::now() >= next_heartbeat {
             let elapsed = tokio::time::Instant::now().duration_since(started);
             startup_ui.heartbeat(elapsed)?;
-            next_heartbeat += MODEL_STARTUP_HEARTBEAT;
+            next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
         }
         if ready_port.is_none() {
             ready_port = process.poll_ready_port()?;
@@ -422,7 +422,7 @@ fn drain_startup_events(
 }
 
 fn drain_startup_event_source(
-    mut next: impl FnMut() -> Option<crate::serve::startup_progress::StartupEvent>,
+    mut next: impl FnMut() -> Option<crate::serve::startup_progress::StartupSnapshot>,
     startup_ui: &mut StartupUi<'_, impl Write>,
 ) -> Result<usize> {
     let mut drained = 0;
@@ -430,7 +430,7 @@ fn drain_startup_event_source(
         let Some(event) = next() else {
             break;
         };
-        startup_ui.event(event)?;
+        startup_ui.snapshot(event)?;
         drained += 1;
     }
     Ok(drained)
@@ -915,13 +915,17 @@ mod tests {
             startup_ui.heartbeat(Duration::from_secs(61)).unwrap();
         }
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("61s elapsed"));
+        assert!(output.contains("startup"), "{output}");
+        assert!(output.contains("stage elapsed"), "{output}");
+        assert!(output.contains("last real update"), "{output}");
         assert!(output.contains("verifying immutable payload bytes"));
     }
 
     #[test]
     fn startup_event_drain_is_bounded_per_poll_tick() {
-        let event = crate::serve::startup_progress::StartupEvent::TextReady { elapsed_ms: 1 };
+        let inbox = crate::serve::startup_progress::StartupInbox::default();
+        inbox.publish(crate::serve::startup_progress::StartupEvent::TextReady { elapsed_ms: 1 });
+        let event = inbox.latest().unwrap();
         let mut events =
             std::collections::VecDeque::from(vec![event; MAX_STARTUP_EVENTS_PER_TICK + 1]);
 

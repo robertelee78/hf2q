@@ -16,6 +16,7 @@ use thiserror::Error;
 use super::weights::{validate_tensor_catalog, TensorRole, WeightCatalogError};
 use super::Deepseek4Config;
 use crate::inference::models::route_default::Resolved;
+use crate::serve::startup_progress::{load_stage, load_tensors, LoadStage};
 
 #[derive(Debug, Error)]
 pub enum WeightResidencyError {
@@ -170,6 +171,7 @@ impl Deepseek4Weights {
         device: MlxDevice,
         flash: bool,
     ) -> Result<Self, WeightResidencyError> {
+        load_stage(LoadStage::WeightCatalog);
         let mut specs = validate_tensor_catalog(gguf, cfg)?;
         if flash {
             specs.retain(|spec| spec.name != super::engram::reader::ENGRAM_TABLE_NAME);
@@ -188,6 +190,7 @@ impl Deepseek4Weights {
         let mut file_backed_bytes = 0_u64;
         let mut anonymous_bytes = 0_u64;
         let map_raw_weights = std::env::var("HF2Q_DEEPSEEK_MMAP_WEIGHTS").as_deref() != Ok("0");
+        load_stage(LoadStage::WeightMapping);
         let mapped_tensor_data = map_raw_weights
             .then(|| {
                 gguf.map_tensor_data(&device)
@@ -200,7 +203,9 @@ impl Deepseek4Weights {
         let mapped_segment_count = mapped_tensor_data
             .as_ref()
             .map_or(0, |mapping| mapping.segment_count());
-        for spec in specs {
+        let total_tensors = specs.len() as u64;
+        load_tensors(LoadStage::WeightResidency, 0, Some(total_tensors));
+        for (index, spec) in specs.into_iter().enumerate() {
             let info = gguf.tensor_info(&spec.name).ok_or_else(|| {
                 WeightResidencyError::MissingAfterCatalog {
                     name: spec.name.clone(),
@@ -283,6 +288,10 @@ impl Deepseek4Weights {
                     decode: None,
                 },
             );
+            let completed = index as u64 + 1;
+            if completed % 32 == 0 || completed == total_tensors {
+                load_tensors(LoadStage::WeightResidency, completed, Some(total_tensors));
+            }
         }
         Ok(Self {
             tensors,

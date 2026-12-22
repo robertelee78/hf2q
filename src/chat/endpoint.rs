@@ -261,7 +261,7 @@ impl OwnedServerProcess {
     #[cfg(unix)]
     pub(crate) fn poll_startup_event(
         &self,
-    ) -> Option<crate::serve::startup_progress::StartupEvent> {
+    ) -> Option<crate::serve::startup_progress::StartupSnapshot> {
         let socket = self.startup_progress.as_ref()?;
         let mut bytes = [0_u8; crate::serve::CHAT_STARTUP_PROGRESS_MAX_BYTES + 1];
         let read = match socket.recv(&mut bytes) {
@@ -276,15 +276,15 @@ impl OwnedServerProcess {
             return None;
         }
         let payload = bytes[..read].strip_prefix(crate::serve::CHAT_STARTUP_PROGRESS_PREFIX)?;
-        serde_json::from_slice::<crate::serve::startup_progress::StartupEvent>(payload)
+        serde_json::from_slice::<crate::serve::startup_progress::StartupSnapshot>(payload)
             .ok()
-            .filter(crate::serve::startup_progress::StartupEvent::wire_valid)
+            .filter(crate::serve::startup_progress::StartupSnapshot::wire_valid)
     }
 
     #[cfg(not(unix))]
     pub(crate) fn poll_startup_event(
         &self,
-    ) -> Option<crate::serve::startup_progress::StartupEvent> {
+    ) -> Option<crate::serve::startup_progress::StartupSnapshot> {
         None
     }
 
@@ -783,6 +783,13 @@ mod tests {
     #[test]
     fn startup_progress_accepts_only_bounded_valid_non_authoritative_events() {
         let (mut process, peer) = owned_sleep_process_with_progress();
+        let frame_for = |event: crate::serve::startup_progress::StartupEvent| {
+            let inbox = crate::serve::startup_progress::StartupInbox::default();
+            inbox.publish(event);
+            let mut frame = crate::serve::CHAT_STARTUP_PROGRESS_PREFIX.to_vec();
+            frame.extend(serde_json::to_vec(&inbox.latest().unwrap()).unwrap());
+            frame
+        };
 
         peer.send(b"not-an-hf2q-frame").unwrap();
         assert!(process.poll_startup_event().is_none());
@@ -805,10 +812,9 @@ mod tests {
             repository: "owner/repo".into(),
             requested_quant: Some("Q6_K".into()),
         };
-        let mut frame = crate::serve::CHAT_STARTUP_PROGRESS_PREFIX.to_vec();
-        frame.extend(serde_json::to_vec(&expected).unwrap());
+        let frame = frame_for(expected.clone());
         peer.send(&frame).unwrap();
-        assert_eq!(process.poll_startup_event(), Some(expected));
+        assert_eq!(process.poll_startup_event().map(|snapshot| snapshot.event), Some(expected));
 
         let expected = crate::serve::startup_progress::StartupEvent::HostedDownloadProgress {
             filename: "model-q4_k_m.gguf".into(),
@@ -822,11 +828,43 @@ mod tests {
                 ..Default::default()
             },
         };
-        let mut frame = crate::serve::CHAT_STARTUP_PROGRESS_PREFIX.to_vec();
-        frame.extend(serde_json::to_vec(&expected).unwrap());
+        let frame = frame_for(expected.clone());
         peer.send(&frame).unwrap();
-        assert_eq!(process.poll_startup_event(), Some(expected));
+        assert_eq!(process.poll_startup_event().map(|snapshot| snapshot.event), Some(expected));
 
+        // The published Flash-1214 identity must survive the exact owned-chat
+        // decoder, without gaining any READY authority.
+        let expected = crate::serve::startup_progress::StartupEvent::TextLoad {
+            quant: "MXFP4_MOE".into(),
+            bytes: 1024,
+            filename: "flash-1214.gguf".into(),
+        };
+        let frame = frame_for(expected.clone());
+        peer.send(&frame).unwrap();
+        assert_eq!(process.poll_startup_event().map(|snapshot| snapshot.event), Some(expected));
+        assert_eq!(process.poll_ready_port().unwrap(), None);
+
+        for payload in [
+            r#"{"phase":"load_progress","stage":"unknown","completed_tensors":0,"total_tensors":null}"#,
+            r#"{"phase":"load_progress","stage":"weight_residency","completed_tensors":2,"total_tensors":1}"#,
+            r#"{"phase":"load_progress","stage":"kernel_warmup","completed_tensors":0,"total_tensors":null,"port":9123}"#,
+        ] {
+            let mut frame = crate::serve::CHAT_STARTUP_PROGRESS_PREFIX.to_vec();
+            frame.extend_from_slice(payload.as_bytes());
+            peer.send(&frame).unwrap();
+            assert!(process.poll_startup_event().is_none());
+        }
+        for total in [None, Some(10)] {
+            let expected = crate::serve::startup_progress::StartupEvent::LoadProgress {
+                stage: crate::serve::startup_progress::LoadStage::WeightResidency,
+                completed_tensors: if total.is_some() { 5 } else { 0 },
+                total_tensors: total,
+            };
+            let frame = frame_for(expected.clone());
+            peer.send(&frame).unwrap();
+            assert_eq!(process.poll_startup_event().map(|snapshot| snapshot.event), Some(expected));
+        }
+        assert_eq!(process.poll_ready_port().unwrap(), None);
         process.force_stop().unwrap();
     }
 

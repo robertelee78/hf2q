@@ -44,6 +44,7 @@ use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights}
 use crate::inference::glp::flash1017::{BoundPolicy, BoundStandard, Policy};
 use crate::inference::glp::{BoundGlp, GlpHookPoint};
 use crate::serve::gpu::GpuContext;
+use crate::serve::startup_progress::{load_stage, LoadStage};
 use anyhow::{ensure, Context, Result};
 use attention::Rotary;
 use ced::{Intent, Step};
@@ -176,6 +177,7 @@ impl Flash1017 {
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
         let mut model = Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)?;
         let device = model.ctx.device().clone();
+        load_stage(LoadStage::CompanionLoad);
         let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
         let mut weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
         if model.served.is_some()
@@ -183,8 +185,10 @@ impl Flash1017 {
             && model.ctx.device().name() == "Apple M5 Ultra"
             && weights.storage() == super::dspark::DsparkStorage::Bf16
         {
+            load_stage(LoadStage::CompanionPreparation);
             weights.pack_projections(model.ctx.split().1)?;
         }
+        load_stage(LoadStage::CompanionPreparation);
         let draft = Draft::new(&model, Arc::new(weights))?;
         ensure!(
             draft.block_size() == 5 && max_rows >= 6,
@@ -256,6 +260,7 @@ impl Flash1017 {
             .context("unsupported V4.1 verifier geometry")?;
         let glp = glp
             .map(|policy| {
+                load_stage(LoadStage::GlpBinding);
                 ensure!(
                     cfg.hidden_size == 5120 && cfg.num_hidden_layers == 40,
                     "Flash-1017 GLP requires the full checkpoint geometry"
@@ -300,9 +305,11 @@ impl Flash1017 {
             },
         )?;
         let device = ctx.device();
+        load_stage(LoadStage::CacheAllocation);
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
         let mut weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
+        load_stage(LoadStage::WeightPreparation);
         if served && matches!(shape, DeepSeek41Shape::Main) {
             weights.compact_served(cfg.layer_plans.len())?;
         }

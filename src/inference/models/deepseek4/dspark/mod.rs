@@ -197,7 +197,10 @@ impl DsparkWeights {
             })?;
         let mut tensors = HashMap::with_capacity(specs.len());
         let mut logical_bytes = 0;
-        for spec in specs {
+        let total_tensors = specs.len() as u64;
+        use crate::serve::startup_progress::{load_tensors, LoadStage};
+        load_tensors(LoadStage::CompanionLoad, 0, Some(total_tensors));
+        for (index, spec) in specs.into_iter().enumerate() {
             let buffer =
                 mapped
                     .load_tensor(&spec.name)
@@ -215,6 +218,10 @@ impl DsparkWeights {
                     ggml_type: spec.ggml_type,
                 },
             );
+            let completed = index as u64 + 1;
+            if completed % 16 == 0 || completed == total_tensors {
+                load_tensors(LoadStage::CompanionLoad, completed, Some(total_tensors));
+            }
         }
         Ok(Self {
             config: contract.config.clone(),
@@ -247,7 +254,12 @@ impl DsparkWeights {
                 .as_ref()
                 .map_or(0, |bank| bank.byte_len() as u64))
         };
+        use crate::serve::startup_progress::{load_tensors, LoadStage};
+        let total_tensors = 1 + self.config.stages as u64 * 7;
+        load_tensors(LoadStage::CompanionPreparation, 0, Some(total_tensors));
         let mut bytes = pack("fc.weight")?;
+        let mut completed = 1;
+        load_tensors(LoadStage::CompanionPreparation, completed, Some(total_tensors));
         for layer in 0..self.config.stages {
             for op in [
                 "attn_q_a",
@@ -259,6 +271,8 @@ impl DsparkWeights {
                 "ffn_down_shexp",
             ] {
                 bytes += pack(&format!("blk.{layer}.{op}.weight"))?;
+                completed += 1;
+                load_tensors(LoadStage::CompanionPreparation, completed, Some(total_tensors));
             }
         }
         anyhow::ensure!(
