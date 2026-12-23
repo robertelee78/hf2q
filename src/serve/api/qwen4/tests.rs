@@ -166,7 +166,7 @@ fn prepare(vocab: &Vocabulary, config: &ServerConfig, fields: Value) -> Result<R
     body.as_object_mut()
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
-    request::prepare(&serde_json::to_vec(&body)?, "chat", 8192, config, vocab, false)
+    request::prepare(&serde_json::to_vec(&body)?, "chat", 8192, config, vocab, None, &Default::default())
         .map_err(|e| anyhow::anyhow!("{:?}", e.error))
 }
 
@@ -447,127 +447,5 @@ fn tool_tokens_mask_early_close_and_preserve_parallel_results() -> Result<()> {
             assert_eq!(args[["body", "path"][i]], [code, "42"][i]);
         }
     }
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires HF2Q_QWEN4_SOURCE and HF2Q_UNSAFE_EXPERIMENTS=1"]
-async fn ordinary_http_rejects_bad_controls_and_cancels_queued_stream() -> Result<()> {
-    let state = AppState::new(ServerConfig::default());
-    let (router, mut jobs) = register(state, ENTRY.arch, "chat".into(), 8192, original()?)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()?;
-    for fields in [
-        json!({"reasoning_effort":42}),
-        json!({"reasoning_effort":"off","reasoning":{"enabled":true}}),
-        json!({"reasoning":{"effort":"low"},"reasoning_effort":"high"}),
-        json!({"grammar":"root ::= <[248320]>"}),
-        json!({"json_schema":{"type":"object"},"stop":"x"}),
-        json!({"tools":definitions(),"tool_choice":{"type":"function","function":{"name":"missing"}}}),
-    ] {
-        let mut body =
-            json!({"model":"chat","messages":[{"role":"user","content":"go"}],"stream":true});
-        body.as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        let response = client.post(&url).json(&body).send().await?;
-        assert_eq!(response.status(), 400);
-        let error: Value = response.json().await?;
-        assert!(error["error"]["param"].is_string() && error["error"]["type"].is_string());
-        assert!(jobs.try_recv().is_err());
-    }
-    // Disconnect while a real request waits for prefill. No fake graph or
-    // success response: the sender observed by the worker must close.
-    let mut response = client
-        .post(&url)
-        .json(&json!({
-            "model":"chat","messages":[{"role":"user","content":"look up the file"}],
-            "stream":true, "reasoning_effort":"off", "tools":definitions(), "tool_choice":"required"
-        }))
-        .send()
-        .await?;
-    assert_eq!(response.status(), 200);
-    assert!(response.chunk().await?.is_some());
-    let job = jobs.try_recv()?;
-    drop(response);
-    tokio::time::timeout(std::time::Duration::from_secs(5), job.tx.closed()).await?;
-    server.abort();
-    Ok(())
-}
-
-#[test]
-#[ignore = "exclusive Metal worker; HF2Q_QWEN4_L2_OFFICIAL (any Qwen4 GGUF) and HF2Q_QWEN4_SOURCE"]
-fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
-    use crate::inference::models::qwen4exp::ple;
-    use crate::serve::{
-        api::engine::EngineMode, kv_persist::lcp_registry::LcpResumeBudget,
-        multi_model::EngineConfig, operator_settings, qwen4_admission, resident_memory,
-    };
-    let path = PathBuf::from(std::env::var("HF2Q_QWEN4_L2_OFFICIAL")?);
-    let config = EngineConfig {
-        experimental_qwen4_ple: Some(ple::Placement::SsdPrefetch),
-        engine_mode: EngineMode::SlotAware { max_slots: 4 },
-        requested_context: operator_settings::requested_context(Some(128), None)
-            .map_err(anyhow::Error::msg)?,
-        // Match serve_qwen4_opencode.sh rather than reserving the generic 8 GiB registry.
-        lcp_resume_budget: LcpResumeBudget::from_bytes(16 << 20),
-        slot_spill_budget_bytes: Some(0),
-        kv_cache_budget_bytes: Some(0),
-        ..Default::default()
-    };
-    assert_eq!(resident_memory::process().total(), 0);
-    let files = Arc::new(qwen4_admission::open(&path, None)?.files);
-    let mut runtime = qwen4_admission::activate(files, &path, &config, u64::MAX)?;
-    // Force a real cache-transaction failure after the joined native head.
-    // This is not a production fault switch and does not change any kernel.
-    runtime.pending = 0;
-    let peak = runtime.peak;
-    let vocab = Arc::new(Vocabulary::new(original()?)?);
-    let state = AppState::new(ServerConfig::default());
-    let shutdown = Arc::default();
-    let (jobs, receiver) = mpsc::channel(5);
-    let mut replies = Vec::new();
-    for i in 0..5 {
-        let (tx, rx) = mpsc::channel(2);
-        replies.push(rx);
-        let req = prepare(
-            &vocab,
-            &state.config,
-            json!({"reasoning_effort":"off","max_tokens":8}),
-        )?;
-        jobs.try_send(Job {
-            id: format!("failure-{i}"),
-            req,
-            vocab: vocab.clone(),
-            tx,
-            metrics: state.metrics.clone(),
-            start: Instant::now(),
-            timeout: 0,
-            namespace: [i; 32],
-            shutdown: Arc::clone(&shutdown),
-        })
-        .map_err(|_| anyhow::anyhow!("unexpected queue refusal"))?;
-    }
-    let (send, ready) = std::sync::mpsc::sync_channel(1);
-    let error = worker::run(runtime, receiver, send, shutdown).unwrap_err();
-    assert_eq!(ready.recv()?, peak);
-    assert!(error.to_string().contains("pending payload"), "{error:#}");
-    assert!(jobs.is_closed());
-    for mut reply in replies {
-        assert!(matches!(
-            reply.blocking_recv(),
-            Some(GenerationEvent::Error(_))
-        ));
-        assert!(reply.blocking_recv().is_none());
-    }
-    assert_eq!(resident_memory::process().total(), 0);
-    eprintln!(
-        "{}",
-        json!({"error":error.to_string(),"active":4,"queued":1,"terminals":5,"committed":0,"closed":true,"ledger_bytes":resident_memory::process().total()})
-    );
     Ok(())
 }

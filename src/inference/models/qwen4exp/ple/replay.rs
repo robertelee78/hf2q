@@ -71,6 +71,7 @@ fn tokens(data: &SafeTensors<'_>, key: &str) -> Result<Vec<Token>> {
                 absolute: i as u32,
                 rope,
                 valid: true,
+                media: 0,
                 segment: 0,
             })
         })

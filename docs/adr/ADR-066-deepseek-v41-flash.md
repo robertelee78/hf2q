@@ -814,7 +814,7 @@ Acceptance:
 - The model id strips the canonical `-NNNNN-of-NNNNN` suffix in info, runtime family loaders, retained-path fallback and local pool keys.
 - Every resident-byte site uses the native body-storage plan rather than any first-shard or aggregate file-size floor: `HotSwapManager::{resident_bytes_for,retained_bytes_for}`, diagnostic activation in `src/serve/api/control.rs`, startup text-load reporting in `src/serve/mod.rs`, route-policy admission in `src/serve/dflash2_policy.rs`, and Gemma's fixed batched-prefill route budget. `src/serve/api/local_artifacts.rs` validates the storage plan while preserving file sizes/digests as artifact-integrity authority, never as resident-byte estimates.
 - Launcher preflight consumes the same native static report, sums all shard storage and excludes Engram from the resident-body memory guard. Missing, extra, duplicate, mismatched and non-first shard entries fail before admission. Metadata-only `deepseek41` info reports a rejected serve verdict until its inference graph is independently admitted and qualified; inspection is not serving qualification.
-- Unbound local split projectors retain normal compatibility checks. Runtime/cache identity uses SHA-256 over the domain `hf2q\0unverified-local\0gguf-split-content\0v1\0`, the little-endian u64 member count, and each ordered member's little-endian u64 ordinal and byte length plus its 64-byte lowercase-hex full-file SHA-256. Single-file identity remains its exact file SHA-256. This local fingerprint is not Hub or receipt authority and is never compared to a legacy `hf2q.mmproj_sha256` file binding. Single-file managed receipts and transactional pair bindings presented with split artifacts fail closed with a typed identity-kind mismatch. Static info does not hash an unbound local set.
+- Unbound local split projectors retain normal compatibility checks. The projector fingerprint uses SHA-256 over the domain `hf2q\0unverified-local\0gguf-split-content\0v1\0`, the little-endian u64 member count, and each ordered member's little-endian u64 ordinal and byte length plus its 64-byte lowercase-hex full-file SHA-256. Single-file identity remains its exact file SHA-256. This local fingerprint is not Hub or receipt authority and is never compared to a legacy `hf2q.mmproj_sha256` file binding. Single-file managed receipts and transactional pair bindings presented with split artifacts fail closed with a typed identity-kind mismatch. Static info does not hash an unbound local set. Serving does not hash it either: V4.1 names its saved conversations after the retained files (header bytes, size, inode, modification and change times of every shard), so a start costs no full read. Any write or replacement gives a new name; a copy starts cold. The device number is left out because macOS may change it at a restart.
 - Fingerprints hash native 0.27.2's exact retained shard descriptors, including metadata-only members, rather than reopen descriptive paths. Descriptor-only stability is sufficient for unverified runtime/cache identity; file/receipt authority retains its existing namespace checks. Same-length pathname replacement must never make a fingerprint describe different sources from tensor loading.
 
 Repository ownership: hf2q.
@@ -1069,7 +1069,7 @@ Acceptance:
 
 - The layout is chosen in this story between group slabs (no kernel change) and two-buffer attention kernels (a native change released per the batching plan), with measurements, and recorded by amendment.
 - Growth, migration, prefix plan checks and serialization work for both variants.
-- V4.1 anchors use a new image version (new magic, per-source sections, a fingerprint covering variant, KV/index/candidate topology, compression schedule, Engram layout, Engram artifact identity and a model content digest); 0731 anchor images stay byte-identical.
+- V4.1 anchors use a new image version (new magic, per-source sections, a fingerprint covering variant, KV/index/candidate topology, compression schedule, Engram layout, Engram artifact identity and the file identity of the model's shards); 0731 anchor images stay byte-identical.
 - The fingerprint includes the effective served numerical profile (CED/replay, attention precision, output head and draft policy). Exact windows, pending ratio-2 KV/score pools, mapped Engram history including image boundaries, and draft state survive serialization and rollback; an approximate replay image has a distinct contract.
 - A new hostile-fill proof covers the per-forward arena.
 - Per-slot bytes at 1M tokens are reported by the plan.
@@ -3578,11 +3578,29 @@ Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
 
+**Result, 2026-12-23: kept, for one agent only.** M5 Ultra, Unsloth UD-Q4_K_XL and its BF16 drafter, four slots, other builds using the CPU. The new rule applies only while exactly one agent decodes; with two or more, length and noise follow the previous policy.
+
+- Rule: length from the drafter's confidence and each guess's lead over its runner-up, 0.75 of the shared noise and measured round costs. On the M5 Ultra the lead is an approximation: a runner-up in the winner's own group of 128 tokens is missed. That can lengthen a draft, never change the text. No kernel changed.
+- **Decided on prompts the choice never saw:** 12 new prompts, two alternating pairs, 500 tokens each. Thinking and prose +6.6% and +2.3%, pooled +4.5% (95% interval over prompts +2.3% to +6.8%); code +4.0% and +1.9%. Text was identical.
+- Replay criterion: exact rounds, and speed within 5% for the current rule and widths one, three and five. Rounds matched exactly. Speed was within 1% for the current rule and within 5% at width three. Width one missed on one prompt in one of two runs (10%). **Width five missed in both runs, by up to 15%**, so the speed criterion was not met. The owner's coordinator accepted this because live pairs are better evidence.
+- The recording (24 prompts, 11,906 tokens) estimated +6.4%, but about 40 variants were compared on the 12 prompts that decided it, so that figure is flattered. Six live pairs on those same prompts gave a median of +6.0% (range 1.5% to 9.2%), code +0.1%, with the same text with drafting on and off.
+- With four agents the rule slowed code by a median 4.4%, because longer drafts lengthen the round everyone shares. That is why it is limited to one agent. One four-agent pair after the limit: total +0.9%, code -0.6%, same text.
+- Real six-turn omp coding task on the build merged with R12: completed, files and tests correct, 14.9 s against 14.8 s with the old rule. That task is mostly copied code at full draft length, so it shows no harm rather than a gain.
+- Not measured: one-slot serving, which uses the same rule but was refused for memory at the default context on this host, and other quantizations.
+
 ### R2. Keep several long prompts responsive
 
 Outcome: Several agents that start together, or a short request that arrives during a long prompt, get their first token sooner.
 
-Requirement: Reuse a shared opening while other prompts are still waiting, so the second agent does not reread what the first is reading. Let a prompt with at most 2,048 uncached tokens pass longer ones, at most four times or 10 s for any one waiting prompt, whichever comes first. Shared state is published only when complete and committed, never changes afterwards, and is keyed by model, GLP policy and every setting that affects it. Memory for waiting prompts is admitted before they are held. Reproduce the four 20K-prompt case before changing it: the code predicts about 23 s and an earlier observation was about 40 s.
+Requirement: Reuse a shared opening while other prompts are still waiting, so the second agent does not reread what the first is reading. Let a prompt with at most 2,048 uncached tokens pass longer ones, once for each long span that finishes. Shared state is published only when complete and committed, never changes afterwards, and is keyed by model, GLP policy and every setting that affects it. Memory for waiting prompts is admitted before they are held. Reproduce the four 20K-prompt case before changing it: the code predicts about 23 s and an earlier observation was about 40 s.
+
+Implementation (2026-12-22):
+
+- A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission.
+- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. With a drafter, admission charges four such stagings. A cancelled read stops and frees its staging before another starts.
+- Spans of 512 rows or more beside running agents, and of 4,096 or more for one agent alone, run in slices that stop between layers. A new request or a running agent waits for one slice, not for a span.
+- One short prompt may pass longer ones for each long span that finishes. This replaces "four times or 10 s": in a steady stream of short prompts that rule closed after 10 s and the next one waited 29 s for the long prompt to end. A long prompt can always finish, because every pass is followed by one of its spans.
+- Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) keep reading waiting prompts together.
 
 Acceptance:
 
@@ -3625,6 +3643,11 @@ Predecessors: D4, G5.
 Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
+
+**Result, 2026-12-23: measured no; nothing was built.** M5 Ultra, UD-Q4_K_XL, four agents, 12 prompts of 500 tokens per run.
+
+- Fixed depth caps (one run): one guess -8.3%, two -0.4%, three -0.4% in total speed. All are below 2%, so depth pricing is dropped.
+- Group encoding (two runs each, opposite order): putting all lanes in one group of up to 12 or 24 rows made each step 21 to 25 ms slower at equal rows, because the groups no longer overlap, and changed the text. The stop rule needs a saving of at least 4 ms. A kernel that shares only the dense work while keeping the groups was not built; a fit to today's steps puts its ceiling near 7 ms.
 
 ### R4. Give one honest answer about every file
 

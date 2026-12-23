@@ -21,6 +21,7 @@ fn isolated_real_target() -> Result<()> {
         absolute: 0,
         rope: [7, 11, 13],
         valid: true,
+        media: 0,
         segment: 0,
     };
     let tokens = [token];
@@ -148,6 +149,7 @@ fn disputed_chain_replays_only_the_unpublished_suffix() -> Result<()> {
         absolute: 0,
         rope: [7, 11, 13],
         valid: true,
+        media: 0,
         segment: 0,
     }];
     let input = graph.embeddings([0, 1, 7, 9].map(|i| r.ids[i]).into_iter())?;

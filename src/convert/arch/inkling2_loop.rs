@@ -20,7 +20,11 @@ use crate::core::bounded_file::StableRegularFile;
 
 pub(crate) mod catalog;
 pub(crate) mod profile;
+mod public;
 mod publication;
+pub(crate) use public::{
+    convert_public, public_tensor_layout, public_tensor_name, PublicTensorLayout,
+};
 pub(crate) mod schema;
 mod stream;
 mod tokenizer;

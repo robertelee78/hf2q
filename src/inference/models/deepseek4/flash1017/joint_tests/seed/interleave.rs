@@ -25,11 +25,11 @@ fn trained_interleaved_prefill() -> Result<()> {
         restore(&mut model)?;
         let mut flight = None;
         assert!(model
-            .prefill_slice(slot, 1, tokens, left, &draft, &mut flight)?
+            .prefill_slice(slot, 1, tokens, left, &draft, &mut flight, &mut None, &[])?
             .is_none());
         assert!(flight.is_some());
         assert!(model
-            .prefill_slice(slot, 2, tokens, left, &draft, &mut flight)
+            .prefill_slice(slot, 2, tokens, left, &draft, &mut flight, &mut None, &[])
             .is_err());
         assert_eq!(model.cache_at(slot)?.position(), 512);
         assert!(model.cache_at(slot)?.snapshot().is_err());
@@ -49,8 +49,8 @@ fn trained_interleaved_prefill() -> Result<()> {
                         (s, &ids[offset..offset + 3], empty, None)
                     })
                     .collect();
-                let proposal = draft.predict_cohort(model, seeds, [None; 4])?;
-                for (tokens, confidence) in proposal.into_iter().flatten() {
+                let proposal = draft.predict_cohort(model, seeds, [None; 4], false)?;
+                for (tokens, confidence, _) in proposal.into_iter().flatten() {
                     digest.update(bytemuck::cast_slice::<_, u8>(
                         tokens.as_logical_slice::<i32>()?,
                     ));
@@ -70,11 +70,11 @@ fn trained_interleaved_prefill() -> Result<()> {
             };
             let logits = if interrupted {
                 let mut flight = None;
-                let first = model.prefill_slice(slot, 3, tokens, left, &draft, &mut flight)?;
+                let first = model.prefill_slice(slot, 3, tokens, left, &draft, &mut flight, &mut None, &[])?;
                 assert!(first.is_none() && flight.is_some());
                 tick(&mut model, &mut digest)?;
                 loop {
-                    let y = model.prefill_slice(slot, 3, tokens, left, &draft, &mut flight)?;
+                    let y = model.prefill_slice(slot, 3, tokens, left, &draft, &mut flight, &mut None, &[])?;
                     if flight.is_none() {
                         break y;
                     }

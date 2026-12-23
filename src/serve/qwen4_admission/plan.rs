@@ -6,21 +6,12 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-// L2 admits one serialized graph and reader with a bounded prefill window.
-// Slots can all have outstanding transactions, including at a speculative cut.
-const WINDOW: usize = 128;
-const SERIAL_WINDOW: usize = 256;
+/// Rows the graph reads at once.
+const WINDOW: usize = 256;
 const CUTS: usize = 8;
 
-// Keep one window of editable suffix on multi-window prompts. Count back
-// from the end, not from a grid boundary: prompts can have ragged tails.
-pub(in crate::serve) fn ancestor_cut(prompt: usize) -> Option<usize> {
-    (prompt > SERIAL_WINDOW + 1).then(|| prompt - WINDOW)
-}
-
-pub(super) fn mark_count(context: usize) -> usize {
-    1 + usize::from(ancestor_cut(context).is_some())
-}
+/// Saved rows per conversation from which a changed prompt can continue.
+pub(in crate::serve) const MARKS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Weights {
@@ -116,9 +107,8 @@ impl Slot {
     fn new(plan: &cache::Plan, context: usize, window: ple::Envelope, page: usize) -> Result<Self> {
         let mut slot = Self::default();
         let payload = plan.bytes(context, true)?.total()?;
-        // Separate allocations for the last-logit mark and optional ancestor.
         let mark = plan.prompt_bytes()?.next_multiple_of(page);
-        slot.anchor = (mark * mark_count(context)) as u64;
+        slot.anchor = (mark * MARKS) as u64;
         for &plane in plan.planes() {
             use cache::Component::*;
             let n = plane.capacity(context, false) * plane.row_bytes;
@@ -174,8 +164,7 @@ pub(super) struct Provisional {
     pub media_workspace: u64,
     pub decode_staging: u64,
     pub allocator_driver_and_metadata: u64,
-    pub slot_spill: u64,
-    pub lcp_registry: u64,
+    pub stash: u64,
     pub codecs_per_slot: Vec<cache::Extension>,
 }
 
@@ -202,8 +191,9 @@ pub(super) struct Profile<'a> {
     pub context: usize,
     pub slots: u32,
     pub kv_limit: Option<u64>,
-    pub spill: u64,
-    pub lcp: u64,
+    /// Decoded pictures and the encoder's memory for the largest one.
+    pub media: u64,
+    pub stash: u64,
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -217,7 +207,7 @@ fn sum(terms: &[u64]) -> Result<u64> {
 fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Envelope> {
     super::operator_settings::validate_max_slots(slots).map_err(anyhow::Error::msg)?;
     let tokens = context
-        .min(if slots == 1 { SERIAL_WINDOW } else { WINDOW })
+        .min(WINDOW)
         .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
     Ok(ple::Envelope {
         budget,
@@ -251,18 +241,16 @@ impl Profile<'_> {
             .kv_limit
             .unwrap_or(0)
             .saturating_sub(all_slots_committed);
-        // Not measured high-water marks. One shared graph workspace,
-        // target + draft F32 logits and one host sampling copy,
+        // Not measured high-water marks. One shared graph workspace, a bounded
+        // media tile, target + draft F32 logits and one host sampling copy,
         // and a separate process allowance, in addition to the B3 reserve.
         let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            // One decoded image and the features of one image per slot.
-            media_workspace: if self.weights.projector == 0 { 0 } else { 1 << 30 },
+            media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
-            slot_spill: self.spill,
-            lcp_registry: self.lcp,
+            stash: self.stash,
             codecs_per_slot: extensions(),
         };
         let weights = self.weights;
@@ -279,8 +267,7 @@ impl Profile<'_> {
             provisional.media_workspace,
             provisional.decode_staging,
             provisional.allocator_driver_and_metadata,
-            provisional.slot_spill,
-            provisional.lcp_registry,
+            provisional.stash,
         ])?;
         let commitment = Commitment {
             model_file_bytes,

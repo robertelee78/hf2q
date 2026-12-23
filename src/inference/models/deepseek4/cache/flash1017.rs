@@ -178,6 +178,14 @@ fn hash_config(config: &Deepseek4Config) -> Result<&EngramHashConfig> {
 }
 
 impl Cache {
+    /// Table rows for the text that follows the committed tokens.
+    pub(crate) fn preview_text(&self, tokens: &[u32], rows: &mut [u64]) -> Result<()> {
+        let mut history = self.history.clone();
+        let start = history.next_position();
+        hash_config(&self.config)?.hash_chunk(&mut history, start, tokens, None, rows)?;
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> CacheIdentity {
         self.identity
     }

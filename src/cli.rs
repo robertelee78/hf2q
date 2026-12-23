@@ -531,8 +531,9 @@ pub struct ConvertCliArgs {
     /// takes --quant bf16 (every source value), q8_0 or q4_k_m and includes
     /// vision unless --text-only; a plain `hf2q convert DIR` does the same. Inkling
     /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
-    /// directory, including vision and MTP. Only a verified .hf2q.json can
-    /// be the input to q8_0/q6_k/q5_k_m/q4_k_m. These write a dependent
+    /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
+    /// ordinary GGUF. Only a verified .hf2q.json can be the input to
+    /// q8_0/q6_k/q5_k_m/q4_k_m overlays. These write a dependent
     /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
     /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration
     /// file and its independently recorded digest.
@@ -1620,11 +1621,19 @@ pub struct ServeArgs {
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
 
-    /// Default context-overflow policy (Decision #23). Per-request
-    /// `hf2q_overflow_policy` overrides this.
-    #[arg(long, value_enum, default_value = "summarize",
-        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
-    pub overflow_policy: OverflowPolicyArg,
+    /// Context-overflow policy (Decision #23). Omitted uses the family's
+    /// default: reject for Inkling, summarize for other ordinary families.
+    /// Per-request `hf2q_overflow_policy` overrides this when supported.
+    #[arg(
+        long,
+        value_enum,
+        default_value_if(
+            "experimental_qwen4_ple",
+            clap::builder::ArgPredicate::IsPresent,
+            "reject"
+        )
+    )]
+    pub overflow_policy: Option<OverflowPolicyArg>,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
     /// mxbai-embed-large, bge-small-en, etc.). When supplied, the server

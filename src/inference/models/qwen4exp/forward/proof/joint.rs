@@ -132,6 +132,7 @@ fn compare(official: bool) -> Result<()> {
                     absolute: j,
                     rope: [j, j + i, j + i * 2],
                     valid: true,
+                    media: 0,
                     segment: 0,
                 })
                 .collect()

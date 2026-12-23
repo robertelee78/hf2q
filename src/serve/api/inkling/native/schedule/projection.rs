@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct Queue {
     waiting: VecDeque<Job>,
+    decoded: Vec<request::Media>,
     progress: Option<vision::Progress>,
 }
 
@@ -17,22 +18,30 @@ impl Queue {
     // The front owns progress and gets an explicit cancellation receipt
     // in step(). All other jobs must give slots back before the next admit,
     // without waiting for that image to finish its remaining layers.
+    fn cancel(job: &mut Job) {
+        if let Some(validation) = job.image_validation.take() {
+            if !validation.is_closed() {
+                let _ = validation.send(Err(ApiError::engine_failed(
+                    job.delivery.cancellation_reason(),
+                )));
+            }
+        }
+        job.delivery.cancel();
+    }
+
     pub(super) fn reap_waiters(&mut self, stopping: bool) {
         for i in (1..self.waiting.len()).rev() {
-            let delivery = &self.waiting[i].delivery;
-            if stopping || delivery.cancelled() {
-                delivery.cancel();
+            let job = &mut self.waiting[i];
+            if stopping || job.delivery.cancelled() {
+                Self::cancel(job);
                 self.waiting.remove(i);
             }
         }
     }
 
     pub(super) fn enqueue(&mut self, job: Job) -> Result<()> {
-        // HTTP admission already validated pixels, spans and context. Bind
-        // those exact decoded extents to the tower grant before first use.
-        let images = job.req.images.iter().map(|m| m.view()).collect::<Vec<_>>();
-        let limit = MAX_IMAGE_TOKENS.min(job.req.prompt.len());
-        vision::Batch::admit(&images, limit, vision::serving_bytes(limit))?;
+        // HTTP has checked headers, source identities, spans and context.
+        // Followers retain only encoded sources, never decoder or pixels.
         self.waiting.push_back(job);
         Ok(())
     }
@@ -48,10 +57,45 @@ impl Queue {
             .front_mut()
             .context("empty Inkling vision queue")?;
         let index = job.projected.len();
-        let media = &job.req.images[index];
         let mut reused = false;
         let mut stages = 0;
         if !job.delivery.cancelled() && !owner.stopping.load(Relaxed) {
+            if self.decoded.is_empty() {
+                let decoded = std::mem::take(&mut job.req.images)
+                    .into_iter()
+                    .map(request::EncodedMedia::decode)
+                    .collect::<Result<Vec<_>, ApiError>>()
+                    .and_then(|decoded| {
+                        let images = decoded.iter().map(|m| m.view()).collect::<Vec<_>>();
+                        let limit = MAX_IMAGE_TOKENS.min(job.req.prompt.len());
+                        vision::Batch::admit(&images, limit, vision::serving_bytes(limit))
+                            .map_err(|e| request::invalid("messages.content.image_url", e))?;
+                        Ok(decoded)
+                    });
+                match decoded {
+                    Ok(decoded) => {
+                        self.decoded = decoded;
+                        if let Some(validation) = job.image_validation.take() {
+                            let _ = validation.send(Ok(()));
+                        }
+                    }
+                    Err(error) => {
+                        // A bad payload rejects this job, not the Metal worker.
+                        // Preserve the original HTTP 400 before SSE headers;
+                        // non-HTTP callers still receive a named terminal.
+                        if let Some(validation) = job.image_validation.take() {
+                            let _ = validation.send(Err(error));
+                        } else {
+                            let _ = job.delivery.tx.try_send(GenerationEvent::Error(format!(
+                                "Inkling image validation failed: {error:?}"
+                            )));
+                        }
+                        self.waiting.pop_front();
+                        return Ok(());
+                    }
+                }
+            }
+            let media = &self.decoded[index];
             mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<()> {
                 if let Some(progress) = &mut self.progress {
                     stages = 1;
@@ -99,7 +143,7 @@ impl Queue {
             })?;
         }
         let cancelled = job.delivery.cancelled() || owner.stopping.load(Relaxed);
-        let ready = job.projected.len() == job.req.images.len();
+        let ready = job.projected.len() == self.decoded.len();
         owner.round += 1;
         if let Some(file) = owner.schedule.as_mut() {
             writeln!(
@@ -112,12 +156,13 @@ impl Queue {
             )?;
         }
         if cancelled {
-            job.delivery.cancel();
+            Self::cancel(job);
             self.progress = None;
+            self.decoded.clear();
             self.waiting.pop_front();
         } else if ready {
-            let mut job = self.waiting.pop_front().unwrap();
-            job.req.images.clear();
+            self.decoded.clear();
+            let job = self.waiting.pop_front().unwrap();
             owner.admit(job)?;
         }
         Ok(())
@@ -157,6 +202,7 @@ fn cancelled_image_waiters_release_slots_before_front_finishes() -> Result<()> {
             req,
             delivery,
             session: None,
+            image_validation: None,
             projected: Vec::new(),
         })?;
         Ok(rx)

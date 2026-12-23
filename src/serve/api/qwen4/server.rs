@@ -9,11 +9,10 @@ use crate::serve::{
     multi_model::{EngineConfig, LoadedPool},
 };
 use anyhow::Context;
-use axum::{extract::Query, http::HeaderMap, routing::get};
+use axum::{extract::Query, routing::get};
 use pool::Pool;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     net::TcpListener,
     path::PathBuf,
@@ -48,18 +47,21 @@ impl Model {
             "object":"model", "id":self.id, "created":0, "owned_by":"hf2q",
             "architecture":ENTRY.arch, "quant":self.quant, "loaded":loaded,
             "context_length":self.context, "peak_bytes":self.peak,
-            "candidate_id":self.candidate(), "vision":self.files.projector().is_some(),
+            "candidate_id":self.candidate(), "vision":self.files.projector().is_some(), "video":self.files.projector().is_some(),
             "request_model":self.id, "selectable":true, "qualified":false,
         })
     }
 }
+
+/// A long history repeats every screenshot and video it holds.
+const BODY: usize = 512 << 20;
 
 struct Service {
     state: AppState,
     catalog: Vec<Model>,
     vocab: Arc<Vocabulary>,
     pool: Arc<Mutex<Pool>>,
-    pending: Semaphore,
+    pending: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -116,13 +118,7 @@ async fn catalog(
 }
 
 async fn runtime(State(service): State<Arc<Service>>) -> Json<Value> {
-    let pool = service.pool.lock().await;
-    let mut status = pool.status();
-    status["capabilities"] = json!({"qwen4_video":{
-        "enabled":false,
-        "reason":"requires a qualified Qwen4 video decoder, profile and paired projector",
-        "part_schema":serde_json::from_str::<Value>(include_str!("../../../../docs/research/adr069-qwen4-video-v1.json")).expect("bundled video schema"),
-    }});
+    let status = service.pool.lock().await.status();
     Json(status)
 }
 
@@ -160,33 +156,10 @@ async fn evict(
 #[derive(Deserialize)]
 struct Selection {
     model: String,
-    user: Option<String>,
-}
-
-fn namespace(model: &str, user: Option<&str>, headers: &HeaderMap) -> [u8; 32] {
-    // The server is single-operator. Separate users/sessions even for equal
-    // prompts; when omitted the exact full prompt prefix remains mandatory.
-    let mut hash = Sha256::new();
-    for part in [
-        Some(model.as_bytes()),
-        user.map(str::as_bytes),
-        headers.get("x-hf2q-session-id").map(|v| v.as_bytes()),
-        headers.get("x-session-id").map(|v| v.as_bytes()),
-    ] {
-        match part {
-            Some(bytes) => {
-                hash.update((bytes.len() as u64).to_be_bytes());
-                hash.update(bytes);
-            }
-            None => hash.update(u64::MAX.to_be_bytes()),
-        }
-    }
-    hash.finalize().into()
 }
 
 async fn deferred(
     State(service): State<Arc<Service>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let start = Instant::now();
@@ -197,9 +170,16 @@ async fn deferred(
         metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
         ApiError::queue_full()
     };
-    let _permit = service.pending.try_acquire().map_err(|_| queue_full())?;
+    // The request keeps it until its last token, so waiting ones are bounded.
+    let admitted = service.pending.clone().try_acquire_owned();
+    let admitted = Arc::new(admitted.map_err(|_| queue_full())?);
+    let client = Arc::new(());
+    let caller = request::Caller {
+        admitted: Some(admitted.clone()),
+        client: Some(Arc::downgrade(&client)),
+    };
     let source = service.clone();
-    let (index, namespace, req) = tokio::task::spawn_blocking(move || {
+    let (index, req) = tokio::task::spawn_blocking(move || {
         let choice: Selection = serde_json::from_slice(&body)
             .map_err(|e| ApiError::invalid_request(e.to_string(), Some("body".into())))?;
         let index = source.index(&choice.model)?;
@@ -209,9 +189,13 @@ async fn deferred(
             source.catalog[index].context,
             &source.state.config,
             &source.vocab,
-            source.catalog[index].files.projector().is_some(),
+            source.catalog[index].files.projector().map(|p| {
+                let memory = source.state.hardware.total_memory_bytes;
+                (p.identity(), crate::inference::vision::qwen4::largest_picture(memory))
+            }),
+            &caller,
         )?;
-        Ok::<_, ApiError>((index, namespace(&source.catalog[index].id, choice.user.as_deref(), &headers), req))
+        Ok::<_, ApiError>((index, req))
     })
     .await
     .map_err(|_| ApiError::internal_error())?
@@ -233,7 +217,7 @@ async fn deferred(
         req,
         start,
         permit,
-        namespace,
+        admitted,
         service.shutdown.clone(),
     )
     .await
@@ -249,13 +233,14 @@ pub(in crate::serve) fn serve(
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let service = Arc::new(Service {
-        pending: Semaphore::new(config.queue_capacity),
+        pending: Arc::new(Semaphore::new(config.queue_capacity)),
         state: state.clone(),
         catalog: vec![model],
         vocab: Arc::new(Vocabulary::new(tokenizer)?),
         pool: Arc::new(Mutex::new(Pool::new(budget, config))),
         shutdown: Arc::default(),
     });
+    crate::inference::vision::qwen4::video::sweep();
     // Load before accepting anyone: a model that cannot load ends the command
     // with the reason, and the first request does not pay for the load.
     let address = listener.local_addr()?;
@@ -308,7 +293,7 @@ pub(in crate::serve) fn serve(
         .route("/v1/models", get(catalog))
         .route("/v1/models/:id", get(one))
         .route("/v1/chat/completions", post(deferred))
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(BODY))
         .layer(from_fn_with_state(state.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&state.config.cors_allowed_origins))
@@ -330,14 +315,4 @@ pub(in crate::serve) fn serve(
         tokio::task::spawn_blocking(move || pool.stop()).await??;
         result.context("Qwen4 HTTP server")
     })
-}
-
-#[test]
-fn cache_namespaces_frame_user_and_session_independently() {
-    let mut headers = HeaderMap::new();
-    headers.insert("x-hf2q-session-id", "bc".parse().unwrap());
-    let original = namespace("worker", Some("a"), &headers);
-    assert_ne!(original, namespace("worker", Some("b"), &headers));
-    headers.insert("x-hf2q-session-id", "c".parse().unwrap());
-    assert_ne!(original, namespace("worker", Some("ab"), &headers));
 }

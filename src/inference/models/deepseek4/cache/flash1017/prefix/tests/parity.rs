@@ -33,7 +33,6 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
         2048,
         1024,
         Execution::Served,
-        Some(meta.text.identity_sha256.as_str()),
         Default::default(),
         Some((&companion, &side.file.sha256)),
     )?;
@@ -173,7 +172,6 @@ fn load_target() -> Result<PrefixSession> {
         2048,
         1024,
         Execution::Served,
-        Some(bundle.manifest().text.identity_sha256.as_str()),
         Default::default(),
         None,
     )?;

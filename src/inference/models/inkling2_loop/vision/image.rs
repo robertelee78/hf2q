@@ -119,13 +119,16 @@ impl Dimensions {
         let placement = (4 * w).pow(2) * (2 + 4);
         // Bound every smaller image too: the exact query tile shrinks in
         // steps. Even when one score row exceeds the cap it must still fit.
+        4 * resident + self.execution_bytes(tokens, rows).max(placement)
+    }
+
+    pub(super) fn execution_bytes(self, tokens: usize, rows: usize) -> usize {
         let n = rows.next_multiple_of(32);
         let score_row = self.heads * n;
         let scores = (rows * score_row).min(SCORE_ELEMENTS.max(score_row));
-        // Count all outputs plus one image's state, host rotary table, QKV,
-        // padded transposes, tile inputs/outputs, and FFN expansion.
-        let execution = 4 * (tokens * self.output + 12 * n * w + scores);
-        4 * resident + execution.max(placement)
+        // All outputs plus one image's state, rotary table, QKV, padded
+        // transposes, tile inputs/outputs and FFN expansion.
+        4 * (tokens * self.output + 12 * n * self.width + scores)
     }
 }
 

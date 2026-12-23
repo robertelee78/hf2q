@@ -3,7 +3,7 @@
 use super::*;
 use crate::inference::models::inkling2_loop::vision::Image;
 
-pub(crate) struct PanelRequest(Request);
+pub(crate) struct PanelRequest(Request, Vec<request::Media>);
 
 impl PanelRequest {
     pub(crate) fn prepare(
@@ -12,7 +12,7 @@ impl PanelRequest {
         context: usize,
         prompt: &[u32],
     ) -> Result<Self> {
-        let req = request::prepare(
+        let mut req = request::prepare(
             wire,
             context,
             &Defaults::default(),
@@ -25,11 +25,16 @@ impl PanelRequest {
             req.sampling.temperature == 0. || req.sampling.seed.is_some(),
             "sampled panel requires an explicit seed"
         );
-        Ok(Self(req))
+        let images = std::mem::take(&mut req.images)
+            .into_iter()
+            .map(request::EncodedMedia::decode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("invalid panel image: {e:?}"))?;
+        Ok(Self(req, images))
     }
 
     pub(crate) fn images(&self) -> impl ExactSizeIterator<Item = (usize, Image<'_>)> {
-        self.0.images.iter().map(|m| (m.start, m.view()))
+        self.1.iter().map(|m| (m.start, m.view()))
     }
 
     pub(crate) fn decode(
