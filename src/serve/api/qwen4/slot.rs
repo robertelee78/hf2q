@@ -5,7 +5,7 @@
 //! and media give equal state, so no client id is needed and any conversation
 //! may start from another one's prefix.
 use crate::inference::models::qwen4exp::cache::{
-    ledger, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
+    ledger, whole, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
 };
 use crate::inference::models::qwen4exp::files;
 use crate::serve::qwen4_admission::{Runtime, MARKS};
@@ -67,7 +67,7 @@ impl Match {
             .iter()
             .map(Mark::rows)
             .chain([end])
-            .filter(|&n| n <= common)
+            .filter(|&n| n <= common && whole(want, n))
             .max()
             .unwrap_or(0);
         Self { common, rows }

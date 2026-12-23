@@ -16,7 +16,7 @@ pub use plan::{
 pub use position::{Cursor, Progress, Token};
 pub(crate) use prompt::{
     archive::{Archive, Journal},
-    ledger, Mark, Stash,
+    ledger, whole, Mark, Stash,
 };
 pub use transaction::{Payload, Prepared, Request, Transaction};
 

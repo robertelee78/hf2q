@@ -3,7 +3,7 @@
 mod image;
 mod store;
 
-use super::{Cache, Mark};
+use super::{whole, Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{Plan, Token};
 use anyhow::{ensure, Context, Result};
 use image::{Part, PAGE};
@@ -55,7 +55,10 @@ impl Index {
             .zip(self.ids)
             .filter(|&(n, id)| {
                 let end = n * Token::BYTES;
-                n > least && end < want.len() && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
+                n > least
+                    && end < want.len()
+                    && whole(want, n)
+                    && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
             })
             .map(|(n, _)| n)
             .max()
