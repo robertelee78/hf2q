@@ -1193,7 +1193,8 @@ impl std::fmt::Display for HotSwapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PoolRefused(e) => write!(f, "hot-swap pool refused entry: {e}"),
-            Self::LoaderFailed(e) => write!(f, "hot-swap loader failed: {e}"),
+            // The cause is the source; naming it here too would print it twice.
+            Self::LoaderFailed(_) => write!(f, "hot-swap loader failed"),
             Self::FileSize { path, source } => write!(
                 f,
                 "hot-swap failed to read GGUF file size for {}: {source}",

@@ -4024,7 +4024,11 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     })?;
     selection.log(path);
     let (engine, selection) = match load_engine_on_route(path, config, &mut selection, reservation) {
-        Err(error) if selection.falls_back_on_load_error() => {
+        // A refused `--glp` file is refused on every route.
+        Err(error)
+            if selection.falls_back_on_load_error()
+                && error.downcast_ref::<crate::inference::glp::GlpLoadError>().is_none() =>
+        {
             // Auto never fails startup for a reason of its own making: a
             // load that fails with DFlash2 selected is repeated on the prior
             // route, whose errors are the model's own.

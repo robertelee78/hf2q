@@ -135,6 +135,8 @@ pub(crate) struct Finding {
     pub identity: Identity,
     /// The checkpoint compared against, when any has this shape.
     pub nearest: Option<&'static Checkpoint>,
+    /// Its weights were read and are not known to differ.
+    related: bool,
     /// What was compared and what that showed, for the operator.
     pub text: String,
 }
@@ -153,6 +155,17 @@ impl Finding {
     /// Apply the rule above to a file made for the model called `made_for`
     /// (empty when the file does not say). Returns at most one warning.
     pub fn admit(&self, made_for: &[String]) -> Result<Option<String>> {
+        // Another release of the same model, such as Flash-1017 for Flash-1214.
+        let letters = |name: &str| plain(name).replace(|c: char| !c.is_alphabetic(), "");
+        if let Some(nearest) = self.nearest.filter(|_| self.related) {
+            let ours = nearest.name();
+            if let Some(other) = made_for
+                .iter()
+                .find(|name| letters(name) == letters(ours) && plain(name) != plain(ours))
+            {
+                anyhow::bail!("the file was made for {other}, but these weights are {ours} or a light change of it");
+            }
+        }
         let Identity::Matches(checkpoint) = self.identity else {
             return Ok(Some("it is not known whether this file fits these weights; check its output".into()));
         };
@@ -219,6 +232,7 @@ pub(crate) fn identify(gguf: &GgufFile) -> Result<Finding> {
         return Ok(Finding {
             identity: Identity::CannotTell,
             nearest: None,
+            related: false,
             text: "hf2q has no reference weights for a model of this shape".into(),
         });
     };
@@ -254,6 +268,7 @@ pub(crate) fn identify(gguf: &GgufFile) -> Result<Finding> {
     Ok(Finding {
         identity,
         nearest: Some(checkpoint),
+        related: changed < 2 && matrices >= 2,
         text,
     })
 }

@@ -130,7 +130,7 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
     match finding.identity {
         Identity::Matches(checkpoint) => resolve_pinned(checkpoint, hub),
         _ => bail!(
-            "{}, so hf2q does not pick a GLP file for it; name one with --glp PATH, --glp OWNER/REPO or --glp URL{}",
+            "{}. hf2q does not pick a GLP file for it; name one with --glp PATH, --glp OWNER/REPO or --glp URL{}",
             finding.text,
             match finding.nearest.and_then(|checkpoint| checkpoint.glp.as_ref()) {
                 Some(default) => format!(" (the tested one for {} is {})", finding.nearest.map_or("", |c| c.name()), default.url()),
