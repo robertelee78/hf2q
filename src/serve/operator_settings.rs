@@ -915,6 +915,7 @@ mod tests {
         config.serve.kv_cache_budget = Some("16GiB".to_owned());
         config.serve.kv_persist_budget = Some("64GiB".to_owned());
         let planning = cli::ServePlanningArgs {
+            experimental_qwen4_ple: None,
             ctx: Some(262_144),
             scheduler: Some(cli::SchedulerArg::FifoSerial),
             max_slots: Some(1),
@@ -947,6 +948,7 @@ mod tests {
     #[test]
     fn max_slots_is_not_silently_ignored_by_fifo() {
         let planning = cli::ServePlanningArgs {
+            experimental_qwen4_ple: None,
             ctx: None,
             scheduler: Some(cli::SchedulerArg::FifoSerial),
             max_slots: Some(4),

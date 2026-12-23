@@ -1,0 +1,85 @@
+{
+  "bytes": 20191645904,
+  "chunk_bytes": 8388608,
+  "files": {
+    ".eval_results/Inkling-2-Mini.yaml": {
+      "git_blob_sha1": "600eb9d7958060f0eb17c9ab91a8abe4b5a57bbb",
+      "sha256": "3725c76123aff1cba937e799dfd974dcc0b5cf7c05770a9b7717f49cbbc0e2e7",
+      "size": 2293
+    },
+    ".gitattributes": {
+      "git_blob_sha1": "52373fe24473b1aa44333d318f578ae6bf04b49b",
+      "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+      "size": 1570
+    },
+    "README.md": {
+      "git_blob_sha1": "b691cb4420be44b726cd8b71e3736b39592083ce",
+      "sha256": "275cf5967a1633d7dfd1d0891fb117999870ec6e7ac4e08cafbd65f022d7c610",
+      "size": 55148
+    },
+    "chat_template.jinja": {
+      "git_blob_sha1": "cae99e08917fe3d9ff21551a7c9a835981c69032",
+      "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+      "size": 6868
+    },
+    "config.json": {
+      "git_blob_sha1": "e6c170c3fb666c50e3b509493b6b7a8f948b7d15",
+      "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+      "size": 2722
+    },
+    "generation_config.json": {
+      "git_blob_sha1": "1b5d49d129001d2be58c2f254bfae3221eab6d96",
+      "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+      "size": 98
+    },
+    "hf_quant_config.json": {
+      "git_blob_sha1": "ec915fa4d2b07bfe26240f71e981d34778022baf",
+      "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+      "size": 67924
+    },
+    "model-00001-of-00001.safetensors": {
+      "git_blob_sha1": "7f0fa8d80a5140de6e010c49c855be80ccbe86b1",
+      "sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+      "size": 19526019168
+    },
+    "model.safetensors.index.json": {
+      "git_blob_sha1": "3b835a38066039133931b604a0734dfae89a644e",
+      "sha256": "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838",
+      "size": 109300
+    },
+    "mtp.safetensors": {
+      "git_blob_sha1": "d4be15f6c0f8552e04f4278cd024afd36ad2042b",
+      "sha256": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+      "size": 635801416
+    },
+    "processor_config.json": {
+      "git_blob_sha1": "0e6df76a75a15f8af795dc08346dad6741f6421e",
+      "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d",
+      "size": 461
+    },
+    "special_tokens_map.json": {
+      "git_blob_sha1": "e4fe9735b528be1c630eb832d655fc8c4c2c309f",
+      "sha256": "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0",
+      "size": 529
+    },
+    "tiktoken/tokenizer.model": {
+      "git_blob_sha1": "5206e2465982316e8d9648a88014d41e059204cf",
+      "sha256": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8",
+      "size": 3386494
+    },
+    "tokenizer.json": {
+      "git_blob_sha1": "5e55fd2939ffee98a8dd9f273b7e8c999e56f9c2",
+      "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+      "size": 26178678
+    },
+    "tokenizer_config.json": {
+      "git_blob_sha1": "abf8fb60451e6c33d2cfa3c4dfab9f8c1e7516aa",
+      "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+      "size": 13235
+    }
+  },
+  "lock_sha256": "b72ee0cbb7a172ac4dfbef6c96be12ddc2a1e6ae707acf16ae4b24199724a72a",
+  "proof": "fresh-local-payload-hashes",
+  "repo": "thinkingmachines/Inkling-2-Mini",
+  "revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
+}
