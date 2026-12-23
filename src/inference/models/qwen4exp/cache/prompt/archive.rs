@@ -443,15 +443,18 @@ impl Journal {
         Arc::strong_count(&self.archive.writer.waiting) > QUEUE
     }
 
-    /// Memory for what the disk has not taken yet is limited.
-    fn wait(&self) {
-        while self.busy() {
+    /// Memory for what the disk has not taken yet is limited. False when that
+    /// much is waiting, unless this may `wait`.
+    fn free(&self, wait: bool) -> bool {
+        while wait && self.busy() {
             std::thread::sleep(Duration::from_millis(1));
         }
+        !self.busy()
     }
 
     /// Save the rows added since the last time, the end and two marks. False
-    /// when the disk is too far behind to start, unless this may `wait`.
+    /// when the disk is too far behind; the next call goes on from there. With
+    /// `wait` it always finishes.
     pub(crate) fn save(
         &mut self,
         cache: &Cache,
@@ -465,7 +468,7 @@ impl Journal {
             n > 0 && cache.progress.target.valid == n,
             "invalid Qwen4 archive cursor"
         );
-        if !self.sync(wait) {
+        if !self.sync(wait) || !self.free(wait) {
             return Ok(false);
         }
         if self.failed.load(Relaxed) {
@@ -485,11 +488,15 @@ impl Journal {
         let more = Index::bytes(n) + index.tail_bytes(plan);
         self.send(self.attempt(move |lineage| lineage.reserve(full, page, more)));
         while self.sent < full {
-            self.wait();
+            if !self.free(wait) {
+                return Ok(false);
+            }
             self.send(self.page(cache, self.sent)?);
             self.sent += 1;
         }
-        self.wait();
+        if !self.free(wait) {
+            return Ok(false);
+        }
         let mut parts = vec![Arc::new(Part::tail(plan, n).copy(cache)?)];
         parts.extend(marks.into_iter().flatten().map(|m| m.bytes.clone()));
         let waiting = self.archive.writer.waiting.clone();
