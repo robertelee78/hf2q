@@ -226,12 +226,10 @@ impl V41Geometry {
         })
     }
 
-    /// Provisional materialized-synthetic-graph allocation bound, NOT a measured
-    /// production high-water. F32 planes deliberately dominate BF16 activations.
-    /// Includes full headwise index scores (no assumed fused/candidate saving),
-    /// a cache-sized concatenation and all named attention/MoE/HC intermediates.
-    /// G6/M2 must replace this with the actual qualified route measurement.
-    pub fn provisional_scratch(
+    /// What the plain graph allocates while it runs. F32 planes deliberately
+    /// dominate BF16 activations. Includes the index score tile, a cache-sized
+    /// concatenation and all named attention/MoE/HC intermediates.
+    pub fn plain_scratch(
         &self,
         context: u64,
         rows: u64,
@@ -249,7 +247,7 @@ impl V41Geometry {
                 "V4.1 HC input/output",
             )?,
             product(&[self.hidden, 3], "V4.1 residual/norm/output")?,
-            self.vocab, // materialized synthetic per-position output logits
+            self.vocab, // per-position output logits
             product(&[self.q_rank, 2], "V4.1 query low-rank planes")?,
             product(
                 &[self.heads, self.head_dim, 2],
@@ -289,7 +287,7 @@ impl V41Geometry {
         for plane in row_planes {
             total = add(
                 total,
-                product(&[rows, plane, 4], "V4.1 synthetic scratch plane")?,
+                product(&[rows, plane, 4], "V4.1 scratch plane")?,
                 "V4.1 scratch total",
             )?;
         }
@@ -300,13 +298,14 @@ impl V41Geometry {
             .max()
             .unwrap_or(0);
         for dimensions in [
-            [rows, self.index_heads, max_positions, 4], // raw headwise score
-            [rows, 2, max_positions, 4],                // weighted scores and reduction
-            [rows, 1, max_positions, 1],                // retained candidate mask
+            // Rows are scored 256 at a time, heads already summed, in one tile:
+            // F32 scores plus two I32 merge banks, in power-of-two buckets.
+            [rows.min(256), 3, max_positions.next_power_of_two(), 4],
+            [rows, 1, 2048, 4], // retained candidate blocks
         ] {
             total = add(
                 total,
-                product(&dimensions, "V4.1 synthetic index scratch")?,
+                product(&dimensions, "V4.1 index scratch")?,
                 "V4.1 scratch total",
             )?;
         }
@@ -391,6 +390,6 @@ mod tests {
         assert!(cfg.cache_plan(1024).is_err());
         let cfg = official();
         let plan = cfg.cache_plan(1024).unwrap();
-        assert!(cfg.provisional_scratch(1024, 2048, u64::MAX, plan).is_err());
+        assert!(cfg.plain_scratch(1024, 2048, u64::MAX, plan).is_err());
     }
 }

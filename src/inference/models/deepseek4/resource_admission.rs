@@ -123,7 +123,8 @@ pub(crate) enum ScratchBasis {
     /// The served graph's own allocations, sized for these rows, context and
     /// slots. `wide` provisions 8192-row prompts for a lone conversation.
     Flash1214Served { wide: bool },
-    ProvisionalV41SyntheticCachePlan,
+    /// The plain graph's own allocations, for GPUs without the served kernels.
+    V41Plain,
 }
 
 impl fmt::Display for ScratchBasis {
@@ -136,7 +137,7 @@ impl fmt::Display for ScratchBasis {
                 let rows = if *wide { "8192 rows for one prompt, 2048 joint" } else { "one joint row budget" };
                 write!(f, "Flash-1214 served graph: layer and index buffers, slot arenas, recovery cuts and enabled extras; {rows}")
             }
-            Self::ProvisionalV41SyntheticCachePlan => f.write_str("PROVISIONAL V4.1 materialized synthetic/cache-plan bound; not measured; replace at M2/G6"),
+            Self::V41Plain => f.write_str("DeepSeek V4.1 plain graph: layer buffers, index score tile and one cache copy per slot"),
         }
     }
 }
@@ -235,7 +236,7 @@ impl ResourcePlan {
             "deepseek41" => {
                 let geometry = cache_plan::V41Geometry::from_gguf(gguf)?;
                 let cache = geometry.cache_plan(context_tokens)?;
-                let scratch = geometry.provisional_scratch(
+                let scratch = geometry.plain_scratch(
                     context_tokens,
                     policy.max_prefill_rows,
                     u64::from(slots),
@@ -262,7 +263,7 @@ impl ResourcePlan {
                     cache.resident_bytes_per_slot,
                     expanded,
                     Some(scratch),
-                    ScratchBasis::ProvisionalV41SyntheticCachePlan,
+                    ScratchBasis::V41Plain,
                     u64::try_from(staging)?,
                     Some(cache),
                 )
