@@ -1,5 +1,7 @@
 # #717: repeatable Qwen3.8 four-agent serving (every ordinary decode step on the padded joint forward)
 
+Update for v0.1.40 (#1374): a turn with one lane runs the serial forward again, because the padded step costs one agent up to half its speed. Turns of two or more lanes keep this design.
+
 Status: accepted (Review717: REVISE with 7 findings, all applied; then ACCEPT). Owner: Qwen38DetInv. Issue: #717. Based on main after #719 (Qwen3.6 joint decode on by default) merged.
 
 ## Problem
