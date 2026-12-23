@@ -59,9 +59,18 @@ impl Turn<'_, '_> {
         Ok(())
     }
 
-    /// This boundary comes before the optional positions near the end.
+    /// This boundary comes before the optional positions near the end and,
+    /// after those, before the prompt journal that only the disk needs.
     pub(crate) fn retain_cue(&mut self, max_tokens: usize) -> Result<()> {
-        while !self.capture_cue(max_tokens)? && self.drop_mark() {}
+        while !self.capture_cue(max_tokens)? {
+            if self.drop_mark() {
+                continue;
+            }
+            let pending = self.pending.as_mut().context("missing Inkling prompt")?;
+            if pending.prompt_undo.take().is_none() {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -77,15 +86,9 @@ impl Turn<'_, '_> {
             "wrong Inkling assistant cue"
         );
         let until = self.receipt.prompt + max_tokens;
-        if let Some(data) = &pending.prompt_undo {
-            let remaining = free.saturating_sub(image::charge(t, data.len())?);
-            pending.cue = Cue::capture(t, until, remaining)?;
-            if pending.cue.is_some() {
-                return Ok(true);
-            }
-            // The established live continuation takes precedence over disk.
-            pending.prompt_undo = None;
-        }
+        let journal = pending.prompt_undo.as_ref().map(|data| data.len());
+        let journal = journal.map_or(Ok(0), |n| image::charge(t, n))?;
+        let free = free.saturating_sub(journal);
         pending.cue = Cue::capture(t, until, free)?;
         Ok(pending.cue.is_some())
     }
