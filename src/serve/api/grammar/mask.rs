@@ -232,10 +232,11 @@ pub fn sample_greedy_valid_token(
 }
 
 /// Mask for a sampler that starts with top-k on these very logits, with any
-/// bias or penalty already in them. Only the `k` highest-logit tokens that the
-/// grammar allows stay, so the draw is the one after the exhaustive mask, for
-/// a small part of its cost. Where few tokens are allowed, or equal logits
-/// would leave the choice or its order open, the exhaustive mask decides.
+/// bias or penalty already in them. The exhaustive mask runs on the best
+/// candidates alone; when more than `k` of them are allowed, the best `k` stay,
+/// so the draw is the one after masking the whole vocabulary, for a small part
+/// of the cost. Where fewer are allowed, or equal logits would leave the choice
+/// or its order open, the whole vocabulary is masked.
 pub fn mask_to_top_k(
     grammar: &GrammarRuntime,
     token_bytes: &[Vec<u8>],
@@ -253,46 +254,25 @@ pub fn mask_to_top_k(
         .filter(|(_, logit)| logit.is_finite())
         .collect();
     let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-    const MISSES: usize = 16;
-    let probes = k + 1 + MISSES;
-    if best.len() > probes {
+    // One more than needed shows whether the last place is a tie.
+    let probes = k + 1 + 16;
+    // The log of removed probability needs the whole vocabulary.
+    if best.len() > probes && zt_log_path().is_none() {
         best.select_nth_unstable_by(probes, order);
         best.truncate(probes);
-    }
-    best.sort_unstable_by(order);
-    let allowed = |&(token, _): &(usize, f32)| {
-        let Some(bytes) = token_bytes.get(token) else {
-            return true;
-        };
-        if eog_token_ids.contains(&(token as u32)) {
-            return grammar.is_terminally_accepted();
-        }
-        !bytes.is_empty()
-            && bytes[0] != 0
-            && grammar.clone().accept_token(token as u32, bytes)
-    };
-    // One more than needed shows whether the last place is a tie.
-    let mut kept = Vec::with_capacity(k + 1);
-    let mut misses = 0;
-    for candidate in best {
-        if allowed(&candidate) {
-            kept.push(candidate);
-        } else {
-            misses += 1;
-        }
-        if kept.len() > k || misses > MISSES {
-            break;
+        best.sort_unstable_by(order);
+        let mut few = vec![f32::NEG_INFINITY; logits.len()];
+        best.iter().for_each(|&(token, logit)| few[token] = logit);
+        mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, &mut few);
+        best.retain(|&(token, _)| few[token].is_finite());
+        best.truncate(k + 1);
+        if best.len() > k && best.windows(2).all(|pair| pair[0].1 != pair[1].1) {
+            logits.fill(f32::NEG_INFINITY);
+            best[..k].iter().for_each(|&(token, logit)| logits[token] = logit);
+            return;
         }
     }
-    if kept.len() <= k || kept.windows(2).any(|pair| pair[0].1 == pair[1].1) {
-        mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, logits);
-        return;
-    }
-    kept.truncate(k);
-    logits.fill(f32::NEG_INFINITY);
-    for (token, logit) in kept {
-        logits[token] = logit;
-    }
+    mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, logits);
 }
 
 /// The first candidate of the probe order: the finite logit that is largest
@@ -397,23 +377,21 @@ pub fn mask_invalid_tokens_with_eog(
     let mut masked = 0usize;
 
     for i in 0..n {
+        if !logits[i].is_finite() {
+            // Already masked (e.g. by logit_bias or a prior pass).
+            continue;
+        }
         let bytes = &token_bytes[i];
         if eog_token_ids.contains(&(i as u32)) {
-            if !grammar.is_terminally_accepted() && logits[i].is_finite() {
+            if !grammar.is_terminally_accepted() {
                 logits[i] = f32::NEG_INFINITY;
                 masked += 1;
             }
             continue;
         }
         if bytes.is_empty() || bytes.first() == Some(&0) {
-            if logits[i].is_finite() {
-                logits[i] = f32::NEG_INFINITY;
-                masked += 1;
-            }
-            continue;
-        }
-        if !logits[i].is_finite() {
-            // Already masked (e.g. by logit_bias or a prior pass).
+            logits[i] = f32::NEG_INFINITY;
+            masked += 1;
             continue;
         }
         let start = code_points.len();
