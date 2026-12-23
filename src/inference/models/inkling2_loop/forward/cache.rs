@@ -43,7 +43,8 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn new(lease: Option<admission::Lease>, lanes: usize) -> Rc<Self> {
         Rc::new(Self {
-            available: Cell::new(lanes * (1 + recovery::TRAIL)),
+            // One more for the candidate from the disk of the lane at work.
+            available: Cell::new(lanes * (1 + recovery::TRAIL) + 1),
             lease,
         })
     }

@@ -39,33 +39,63 @@ impl Recovery {
             return Ok(None);
         };
         let last = ledger.trail.last().unwrap_or(anchor).position();
-        if t.cursor < last + STEP || t.state.previous.is_none() {
+        if t.cursor < last + STEP {
             return Ok(None);
         }
         let root = anchor.bytes();
         if ledger.trail.len() == TRAIL {
             ledger.trail.remove(0);
         }
-        // Leave as much again for the cue and prompt journals of this turn.
-        let free = free.saturating_sub(2 * root + ledger.trail_bytes());
-        Anchor::capture(t, free)
+        near_end(t, free.saturating_sub(root + ledger.trail_bytes()), root)
     }
 }
 
+/// Leaves room for the cue and prompt journals of this turn.
+fn near_end(t: &Target<'_>, free: usize, journals: usize) -> Result<Option<Anchor>> {
+    if t.state.previous.is_none() {
+        return Ok(None);
+    }
+    Anchor::capture(t, free.saturating_sub(journals))
+}
+
 impl Turn<'_, '_> {
+    /// The end of a new prompt whose own anchor is before its first image.
+    pub(super) fn mark(&self) -> Result<Option<Anchor>> {
+        let t = &*self.target;
+        let Some(anchor) = &self.anchor else {
+            return Ok(None);
+        };
+        if t.cursor < anchor.position() + STEP {
+            return Ok(None);
+        }
+        let free = self.owner.payload_quota(t, self.media.capacity());
+        near_end(t, free.saturating_sub(anchor.bytes()), anchor.bytes())
+    }
+
+    /// Give up the oldest optional position for the journals of this turn.
+    pub(super) fn drop_mark(&mut self) -> bool {
+        if let Some(ledger) = &mut self.owner.committed {
+            if !ledger.trail.is_empty() {
+                ledger.trail.remove(0);
+                return true;
+            }
+        }
+        self.pending
+            .as_mut()
+            .is_some_and(|p| p.mark.take().is_some())
+    }
+
     /// A cancelled or cut turn keeps the prompt it read, never what it wrote.
     pub(crate) fn keep_prompt(&mut self) -> Result<()> {
         let (Some(pending), Some(session)) = (self.pending.take(), self.session) else {
             return Ok(());
         };
         let old = self.owner.committed.take();
-        let (anchor, trail, anchor_publication) = match old {
-            Some(mut old) if self.receipt.preserved => {
-                old.trail.extend(pending.mark);
-                (old.anchor, old.trail, old.anchor_publication)
-            }
+        let (anchor, mut trail, anchor_publication) = match old {
+            Some(old) if self.receipt.preserved => (old.anchor, old.trail, old.anchor_publication),
             _ => (self.anchor.take(), Vec::new(), None),
         };
+        trail.extend(pending.mark);
         if anchor.is_some() {
             self.owner.committed = Some(Ledger {
                 session,

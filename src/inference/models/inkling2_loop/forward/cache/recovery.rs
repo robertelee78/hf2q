@@ -375,7 +375,12 @@ impl Recovery {
         let Some(archive) = &self.archive else {
             return Ok(false);
         };
-        let quota = self.payload_quota(t, input.media.len());
+        let retained = self.committed.as_ref().map_or(0, |l| {
+            l.anchor.as_ref().map_or(0, Anchor::bytes) + l.trail_bytes()
+        });
+        let quota = self
+            .payload_quota(t, input.media.len())
+            .saturating_sub(retained);
         let found = match archive.find(t, &self.identity, session, input, quota, minimum) {
             Ok(found) => found,
             Err(err) => {
@@ -477,13 +482,19 @@ impl Recovery {
             }
             Source::Disk => unreachable!(),
         }
-        // Keep the validated position *installed* as the fallback, freeing
-        // its host grant before staging a candidate.
+        // Keep the validated position *installed* as the fallback, and its
+        // ledger until a candidate from the disk has really replaced it.
         if ahead || (spilled && source == Source::Ancestor) {
-            self.committed = None;
             let conversation = session.context("missing Inkling fork session")?;
             let reached = t.cursor;
-            if self.disk(t, conversation, input, reached)? {
+            let mut found = self.disk(t, conversation, input, reached)?;
+            if let Some(ledger) = self.committed.as_mut().filter(|_| !found) {
+                // It may fit without the optional positions.
+                if !std::mem::take(&mut ledger.trail).is_empty() {
+                    found = self.disk(t, conversation, input, reached)?;
+                }
+            }
+            if found {
                 source = Source::Disk;
             }
         }
@@ -640,7 +651,9 @@ impl<'a, 'd> Turn<'a, 'd> {
             ids.extend_from_slice(prompt);
             if self.receipt.preserved {
                 mark = self.owner.mark(t)?;
-            } else if self.anchor.is_none() {
+            } else if self.anchor.is_some() {
+                mark = self.mark()?;
+            } else {
                 self.anchor =
                     Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
             }
@@ -769,9 +782,9 @@ impl<'a, 'd> Turn<'a, 'd> {
                     anchor_publication = old.anchor_publication.or(saved_parent);
                     self.anchor = old.anchor;
                     trail = old.trail;
-                    trail.extend(pending.mark.take());
                 }
             }
+            trail.extend(pending.mark.take());
             let prompt_undo = pending
                 .prompt_undo
                 .take()

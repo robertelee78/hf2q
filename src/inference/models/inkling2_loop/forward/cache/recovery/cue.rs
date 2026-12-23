@@ -15,16 +15,12 @@ pub(super) struct Cue {
 
 impl Turn<'_, '_> {
     fn cue_quota(&self) -> Option<usize> {
-        let retained = match &self.anchor {
-            Some(anchor) => anchor.bytes(),
-            None => {
-                let ledger = self.owner.committed.as_ref()?;
-                let pending = self.pending.as_ref().and_then(|p| p.mark.as_ref());
-                ledger.anchor.as_ref()?.bytes()
-                    + ledger.trail_bytes()
-                    + pending.map_or(0, Anchor::bytes)
-            }
-        };
+        let ledger = self.owner.committed.as_ref();
+        let anchor = self.anchor.as_ref();
+        let anchor = anchor.or_else(|| ledger?.anchor.as_ref())?;
+        let mark = self.pending.as_ref().and_then(|p| p.mark.as_ref());
+        let retained =
+            anchor.bytes() + ledger.map_or(0, Ledger::trail_bytes) + mark.map_or(0, Anchor::bytes);
         Some(
             self.owner
                 .payload_quota(self.target, self.media.capacity())
@@ -63,9 +59,15 @@ impl Turn<'_, '_> {
         Ok(())
     }
 
+    /// This boundary comes before the optional positions near the end.
     pub(crate) fn retain_cue(&mut self, max_tokens: usize) -> Result<()> {
+        while !self.capture_cue(max_tokens)? && self.drop_mark() {}
+        Ok(())
+    }
+
+    fn capture_cue(&mut self, max_tokens: usize) -> Result<bool> {
         let Some(free) = self.cue_quota() else {
-            return Ok(());
+            return Ok(true);
         };
         let pending = self.pending.as_mut().context("missing Inkling prompt")?;
         let t = &*self.target;
@@ -79,13 +81,13 @@ impl Turn<'_, '_> {
             let remaining = free.saturating_sub(image::charge(t, data.len())?);
             pending.cue = Cue::capture(t, until, remaining)?;
             if pending.cue.is_some() {
-                return Ok(());
+                return Ok(true);
             }
             // The established live continuation takes precedence over disk.
             pending.prompt_undo = None;
         }
         pending.cue = Cue::capture(t, until, free)?;
-        Ok(())
+        Ok(pending.cue.is_some())
     }
 }
 
