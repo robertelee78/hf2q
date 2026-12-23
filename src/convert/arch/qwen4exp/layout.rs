@@ -11,9 +11,9 @@ use crate::core::paired_artifact::{
     KEY_PAIR_GENERATION, KEY_PAIR_SCHEMA_VERSION, PAIR_METADATA_SCHEMA_VERSION,
 };
 use crate::core::provenance::{KEY_MMPROJ_SHA256, KEY_PRODUCER_VERSION};
-use crate::quantize::ggml_quants::{GgmlType, GgufFtype};
+use crate::quantize::ggml_quants::GgmlType;
 
-use super::catalog::{Catalog, Mapping, Store, Tensor};
+use super::catalog::{Catalog, Mapping, Quant, Store, Tensor};
 use super::gguf;
 
 pub(super) const PROJECTOR: &str = "mmproj.gguf";
@@ -23,11 +23,16 @@ pub(super) type Fields = Vec<(String, M)>;
 
 impl Tensor {
     pub fn bytes(&self) -> usize {
-        self.elements() * if self.store == Store::Bf16 { 2 } else { 4 }
+        let width = *self.shape.last().unwrap_or(&1);
+        self.elements() / width * self.ggml_type().row_size(width)
     }
 
     pub fn ggml_type(&self) -> GgmlType {
-        if self.store == Store::Bf16 { GgmlType::BF16 } else { GgmlType::F32 }
+        match self.store {
+            Store::Bf16 => GgmlType::BF16,
+            Store::Blocks(ty) => ty,
+            _ => GgmlType::F32,
+        }
     }
 }
 
@@ -97,17 +102,17 @@ pub(super) struct Layout<'a> {
     pub vision: Option<Member<'a>>,
 }
 
-fn fields(catalog: &Catalog, generation: &str, producer: &str, vision: bool) -> Fields {
+fn fields(catalog: &Catalog, quant: Quant, generation: &str, producer: &str, vision: bool) -> Fields {
     let mut fields = gguf::metadata(catalog, vision);
     fields.extend([
-        (PROFILE, M::String(catalog.profile.name().into())),
+        (PROFILE, M::String(format!("{}-{}", catalog.profile.name(), quant.name()))),
         (KEY_PRODUCER_VERSION, M::String(producer.into())),
         (
             KEY_PAIR_SCHEMA_VERSION,
             M::String(PAIR_METADATA_SCHEMA_VERSION.into()),
         ),
         (KEY_PAIR_GENERATION, M::String(generation.into())),
-        ("general.file_type", M::U32(GgufFtype::BF16 as u32)),
+        ("general.file_type", M::U32(quant.file_type() as u32)),
     ]);
     fields
         .into_iter()
@@ -124,6 +129,7 @@ fn outputs(mappings: &[Mapping]) -> impl Iterator<Item = Destination<'_>> {
 impl<'a> Layout<'a> {
     pub fn new(
         catalog: &'a Catalog,
+        quant: Quant,
         generation: &str,
         producer: &str,
         tokenizer: Fields,
@@ -131,10 +137,10 @@ impl<'a> Layout<'a> {
     ) -> Result<Self> {
         let vision = projector.map(|_| Member {
             name: PROJECTOR.into(),
-            fields: fields(catalog, generation, producer, true),
+            fields: fields(catalog, Quant::Bf16, generation, producer, true),
             outputs: outputs(&catalog.vision).collect(),
         });
-        let mut metadata = fields(catalog, generation, producer, false);
+        let mut metadata = fields(catalog, quant, generation, producer, false);
         if let Some(digest) = projector {
             metadata.push((KEY_MMPROJ_SHA256.into(), M::String(digest.into())));
         }

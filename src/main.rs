@@ -485,6 +485,21 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 })?;
                 return cmd_catalog(arch, source, None);
             }
+            if let Some(source) = args.hf_dir.as_deref().filter(|dir| convert::arch::qwen4exp::is_source(dir)) {
+                let (Some(quant), Some(output)) = (args.quant.as_deref(), args.output.as_deref()) else {
+                    return Err(AppError::Input(anyhow::anyhow!(
+                        "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json"
+                    )));
+                };
+                if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.mmproj {
+                    return Err(AppError::Input(anyhow::anyhow!(
+                        "Qwen4 conversion takes no imatrix and writes its projector with the model; \
+                         leave out --imatrix, --imatrix-corpus and --mmproj"
+                    )));
+                }
+                return convert::arch::qwen4exp::convert("qwen4exp", source, quant, output, args.text_only, args.dry_run)
+                    .map_err(AppError::Input);
+            }
             let operator_config = load_operator_config(state_root.as_deref())?;
             cmd_convert(args, operator_config.as_ref())
         }

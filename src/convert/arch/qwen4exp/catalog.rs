@@ -12,6 +12,7 @@ use crate::input::config_parser::qwen4::{
     Layer, Plan, LAYERS, PART_ROWS, PLE_LAYER, TABLE_PARTS, VISION_LAYERS,
 };
 use crate::models::vit::convert::hf_vit_name_to_gguf;
+use crate::quantize::ggml_quants::{GgmlType, GgufFtype};
 
 type Shape = &'static [usize];
 
@@ -32,7 +33,7 @@ impl Profile {
     }
 
     pub fn name(self) -> &'static str {
-        self.pick("qwen4exp-bf16", "qwen4exp-b2-bf16")
+        self.pick("qwen4exp", "qwen4exp-b2")
     }
 
     pub fn layers(self) -> usize {
@@ -48,6 +49,66 @@ impl Profile {
     }
 }
 
+/// What `--quant` selects. Every type here opens in other engines too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Quant {
+    /// Every source value, unchanged.
+    Bf16,
+    Q8_0,
+    Q4KM,
+}
+
+impl Quant {
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "bf16" => Self::Bf16,
+            "q8_0" => Self::Q8_0,
+            "q4_k_m" => Self::Q4KM,
+            _ => anyhow::bail!("Qwen4 converts to --quant bf16 (every source value), q8_0 or q4_k_m, not {name}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4KM => "q4_k_m",
+        }
+    }
+
+    pub fn file_type(self) -> GgufFtype {
+        match self {
+            Self::Bf16 => GgufFtype::BF16,
+            Self::Q8_0 => GgufFtype::MostlyQ8_0,
+            Self::Q4KM => GgufFtype::MostlyQ4_K_M,
+        }
+    }
+
+    /// The type of a matrix that is BF16 in the lossless file. The experts and
+    /// the n-gram table are 97% of the model, so only they go below 8 bits.
+    /// What steers the network keeps its source values: the residual mixers,
+    /// the sparse-attention index, the DeltaNet gates and the table's filter
+    /// (the expert routers are F32 already).
+    fn store(self, name: &str) -> Store {
+        const KEPT: [&str; 4] = ["hc_", "indexer.", "ssm_beta_alpha", "ple_conv1d"];
+        let small = match self {
+            Self::Bf16 => return Store::Bf16,
+            Self::Q8_0 => (GgmlType::Q8_0, GgmlType::Q8_0),
+            // Rows of 128 are too short for a 256-value Q4_K block.
+            Self::Q4KM => (GgmlType::Q4_K, GgmlType::IQ4_NL),
+        };
+        if name.contains("_exps.") {
+            Store::Blocks(small.0)
+        } else if name == super::layout::TABLE {
+            Store::Blocks(small.1)
+        } else if KEPT.iter().any(|kept| name.contains(kept)) {
+            Store::Bf16
+        } else {
+            Store::Blocks(GgmlType::Q8_0)
+        }
+    }
+}
+
 /// How the source's BF16 values are stored. Small tensors that the shared
 /// layout keeps in F32 hold them exactly or, for the last two, transformed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +119,8 @@ pub(super) enum Store {
     OnePlus,
     /// `ssm_a`: -exp(A_log).
     MinusExp,
+    /// Quantized row by row.
+    Blocks(GgmlType),
 }
 
 #[derive(Debug)]
@@ -227,6 +290,15 @@ impl Catalog {
             mapping.check_layout()?;
         }
         Ok(catalog)
+    }
+
+    /// Choose the types of a quantized file. The projector stays as it is.
+    pub fn quantize(&mut self, quant: Quant) {
+        for tensor in self.text.iter_mut().flat_map(Mapping::outputs_mut) {
+            if tensor.store == Store::Bf16 {
+                tensor.store = quant.store(&tensor.name);
+            }
+        }
     }
 
     pub fn sources(&self) -> Result<BTreeMap<&str, (Shape, &'static str)>> {
