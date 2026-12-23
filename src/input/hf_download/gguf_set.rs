@@ -432,18 +432,18 @@ pub(crate) fn catalog_sets(catalog: &HubGgufCatalog) -> Result<Vec<HubGgufSet>> 
 }
 
 /// What a user may write after `repository:` for each model on offer, with
-/// its size, smallest first.
-pub(crate) fn labels(catalog: &HubGgufCatalog) -> Result<Vec<(u64, String)>> {
+/// its size and (first) file, smallest first.
+pub(crate) fn labels(catalog: &HubGgufCatalog) -> Result<Vec<(u64, String, String)>> {
     let single = |file: &HubGgufArtifact| {
         let stem = &file.filename[..file.filename.len() - ".gguf".len()];
         let label = selector_for(stem);
         // A name without a known ending is only found in full.
         let label = if stem.rsplit('/').next() == Some(label.as_str()) { file.filename.clone() } else { label };
-        (file.bytes, label)
+        (file.bytes, label, file.filename.clone())
     };
     let mut labels = Vec::new();
     for set in catalog_sets(catalog)? {
-        labels.push((set.bytes()?, set.selector));
+        labels.push((set.bytes()?, set.selector, set.members[0].filename.clone()));
     }
     labels.extend(catalog.artifacts.iter().filter(|file| file.selectable).map(single));
     labels.sort();

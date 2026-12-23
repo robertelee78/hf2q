@@ -600,8 +600,29 @@ fn resolve_repository_core_with_sources(
     // by quant, byte length, and (when needed) basename. Do not make an
     // automatic recommendation displace compatible bytes the operator owns.
     let mut selected_requires_projector = false;
+    let offered = [selectable.as_slice(), offered_sets.as_slice()].concat();
+    // The largest model that fits and runs, as a command to copy.
+    let suggestion = || {
+        let mut labels = gguf_set::labels(&catalog).unwrap_or_default();
+        labels.retain(|(_, _, file)| offered.iter().any(|artifact| artifact.filename == *file));
+        let runs = |file: &str| {
+            probed.contains_key(file)
+                || match set_named(file) {
+                    Some(set) => set.probe().is_ok(),
+                    None => offered.iter().any(|artifact| {
+                        artifact.filename == file
+                            && validate_hub_gguf_header_compatibility(artifact).is_ok()
+                    }),
+                }
+        };
+        labels
+            .iter()
+            .rev()
+            .find(|(_, _, file)| runs(file))
+            .map(|(_, label, _)| format!("\nFor this Mac: hf2q serve {}:{label}", catalog.repository))
+            .unwrap_or_default()
+    };
     let selected = if loose.is_none() {
-        let offered = [selectable.as_slice(), offered_sets.as_slice()].concat();
         select_compatible_hosted(
             &offered,
             spec.quant,
@@ -623,11 +644,15 @@ fn resolve_repository_core_with_sources(
             if error.is::<DownloadError>() {
                 error
             } else {
-                let error = match spec.requested_selector() {
-                    Some(_) => error.to_string(),
-                    None => format!("hf2q cannot choose between the models in {}", catalog.repository),
-                };
-                anyhow::anyhow!("{error}. {}", choose_a_label(&catalog))
+                let labels = choose_a_label(&catalog);
+                match spec.requested_selector() {
+                    Some(_) => anyhow::anyhow!("{error}. {labels}"),
+                    None => anyhow::anyhow!(
+                        "hf2q cannot choose between the models in {}. {labels}{}",
+                        catalog.repository,
+                        suggestion()
+                    ),
+                }
             }
         })?
     } else {
@@ -666,14 +691,14 @@ fn resolve_repository_core_with_sources(
                     bail!("nothing in {repository} matches {label:?}. {labels}");
                 }
                 if warnings.is_empty() {
-                    bail!("hf2q cannot choose between the models in {repository}. {labels}");
+                    bail!("hf2q cannot choose between the models in {repository}. {labels}{}", suggestion());
                 }
                 // Many files are usually left out for the same reason.
                 let reasons = warnings
                     .iter()
                     .map(|warning| warning.split_once(": ").map_or(warning.as_str(), |(_, reason)| reason))
                     .collect::<std::collections::BTreeSet<_>>();
-                bail!("no model in {repository} could be chosen: {}. {labels}", reasons.into_iter().collect::<Vec<_>>().join("; "))
+                bail!("no model in {repository} could be chosen: {}. {labels}{}", reasons.into_iter().collect::<Vec<_>>().join("; "), suggestion())
             }
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -1246,7 +1271,7 @@ fn choose_a_label(catalog: &HubGgufCatalog) -> String {
     let labels = gguf_set::labels(catalog)
         .unwrap_or_default()
         .into_iter()
-        .map(|(bytes, label)| format!("{label} ({} GB)", bytes.div_ceil(1_000_000_000)))
+        .map(|(bytes, label, _)| format!("{label} ({} GB)", bytes.div_ceil(1_000_000_000)))
         .collect::<Vec<_>>();
     format!("Name one as {}:LABEL, with LABEL one of {}", catalog.repository, labels.join(", "))
 }
