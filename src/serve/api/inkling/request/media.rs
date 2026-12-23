@@ -6,17 +6,15 @@ use crate::core::inkling_encoding::ImageSize;
 use crate::inference::{
     models::inkling2_loop::{
         vision::{on_checkerboard, Image},
-        MAX_DECODED_PIXELS, MAX_IMAGE_TOKENS,
+        MAX_IMAGE_TOKENS,
     },
-    vision::resize_bicubic::resize_rgb8,
+    vision::{preprocess::open_image, resize_bicubic::resize_rgb8},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::Cursor,
     ops::Range,
     sync::{mpsc, Arc, LazyLock, Mutex, PoisonError},
 };
@@ -128,75 +126,43 @@ fn fitted(width: u32, height: u32) -> ImageSize {
     }
 }
 
-fn guard(width: u32, height: u32) -> Result<(), String> {
-    // JPEG cannot be longer; a hair-thin picture would grow when it is scaled.
-    if width.max(height) > u16::MAX.into() {
-        return Err(format!(
-            "the picture has {width}x{height} pixels; no side may be over {}",
-            u16::MAX
-        ));
-    }
-    let pixels = width as usize * height as usize;
-    match pixels {
-        0 => Err("the picture is empty".into()),
-        1..=MAX_DECODED_PIXELS => Ok(()),
-        _ => Err(format!(
-            "the picture has {width}x{height} pixels; at most {MAX_DECODED_PIXELS} can be read"
-        )),
-    }
-}
-
 fn decode(bytes: &[u8]) -> Result<Pixels, String> {
     let _one = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
     let broken = |e: &dyn std::fmt::Display| format!("the picture file cannot be read: {e}");
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| broken(&e))?;
-    let (mut image, turn) = match reader.format() {
-        // image's own JPEG wrapper shows the readable part of a damaged file.
-        Some(ImageFormat::Jpeg) => {
-            let side = u16::MAX.into();
-            let options = DecoderOptions::default()
-                .set_strict_mode(true)
-                .set_max_width(side)
-                .set_max_height(side)
-                .jpeg_set_out_colorspace(ColorSpace::RGB);
-            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-            decoder.decode_headers().map_err(|e| broken(&e))?;
-            let (width, height) = decoder.dimensions().ok_or("the picture file has no size")?;
-            let (width, height) = (width as u32, height as u32);
-            guard(width, height)?;
-            let pixels = decoder.decode().map_err(|e| broken(&e))?;
-            let image = RgbImage::from_raw(width, height, pixels)
-                .map(DynamicImage::from)
-                .ok_or("the picture file is incomplete")?;
-            let turn = decoder
-                .exif()
-                .and_then(|exif| Orientation::from_exif_chunk(exif));
-            (image, turn)
-        }
-        Some(ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif) => {
-            let mut limits = Limits::default();
-            limits.max_alloc = Some(4 * MAX_DECODED_PIXELS as u64);
-            reader.limits(limits);
-            let mut decoder = reader.into_decoder().map_err(|e| broken(&e))?;
-            let (width, height) = decoder.dimensions();
-            guard(width, height)?;
-            if decoder.total_bytes() > 4 * MAX_DECODED_PIXELS as u64 {
-                return Err(format!(
-                    "the picture has {width}x{height} pixels of {:?}, more than can be read",
-                    decoder.color_type()
-                ));
-            }
-            let turn = decoder.orientation().ok();
-            // The first frame of an animated GIF or WebP.
-            let image = DynamicImage::from_decoder(decoder).map_err(|e| broken(&e))?;
-            (image, turn)
-        }
-        _ => return Err("send a PNG, JPEG, WebP or GIF picture".into()),
+    let format = image::guess_format(bytes).ok();
+    if !matches!(
+        format,
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)
+    ) {
+        return Err("send a PNG, JPEG, WebP or GIF picture".into());
+    }
+    let (decoder, turn) = open_image(bytes).map_err(|e| broken(&e))?;
+    let image = if format == Some(ImageFormat::Jpeg) {
+        // image's own decoder shows the readable part of a damaged file.
+        let side = u16::MAX.into();
+        let options = DecoderOptions::default()
+            .set_strict_mode(true)
+            .set_max_width(side)
+            .set_max_height(side)
+            .jpeg_set_out_colorspace(ColorSpace::RGB);
+        let (width, height) = decoder.dimensions();
+        let pixels = JpegDecoder::new_with_options(ZCursor::new(bytes), options)
+            .decode()
+            .map_err(|e| broken(&e))?;
+        RgbImage::from_raw(width, height, pixels)
+            .map(DynamicImage::from)
+            .ok_or("the picture file is incomplete")?
+    } else {
+        // The first frame of an animated GIF or WebP.
+        DynamicImage::from_decoder(decoder).map_err(|e| broken(&e))?
     };
-    // Phones store upright photos sideways and say so in the file.
-    image.apply_orientation(turn.unwrap_or(Orientation::NoTransforms));
+    // Eight bits first: a turn copies the picture.
+    let mut image = if image.color().has_alpha() {
+        DynamicImage::from(image.into_rgba8())
+    } else {
+        DynamicImage::from(image.into_rgb8())
+    };
+    image.apply_orientation(turn);
     let (width, height) = (image.width(), image.height());
     let size = fitted(width, height);
     let scaled = (size.width, size.height) != (width, height);

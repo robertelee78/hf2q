@@ -24,8 +24,9 @@ use crate::inference::glp::{
     GlpMode,
 };
 use crate::inference::models::inkling2_loop::{
-    forward::recovery::ImageSpan, MAX_DECODED_PIXELS, MAX_IMAGE_TOKENS,
+    forward::recovery::ImageSpan, MAX_IMAGE_TOKENS,
 };
+use crate::inference::vision::preprocess::MAX_DECODED_IMAGE_PIXELS;
 use anyhow::{ensure, Result};
 use axum::{
     body::Bytes,
@@ -48,8 +49,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Of a request: every turn sends all pictures of the conversation again.
-const BODY: usize = 512 << 20;
 const ALIAS: &str = "Inkling-2-Mini";
 
 fn known_model(name: &str) -> bool {
@@ -306,7 +305,7 @@ fn activate(
             get(|State(e): State<Arc<Endpoint>>| async move { endpoint_probe(&e, false) }),
         )
         .fallback(super::middleware::fallback)
-        .layer(DefaultBodyLimit::max(BODY))
+        .layer(DefaultBodyLimit::max(super::router::MAX_REQUEST_BYTES))
         .layer(from_fn_with_state(app.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&app.config.cors_allowed_origins))
@@ -398,7 +397,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":e.model.image,"kv_persist":e.persistent,"model_activation":e.gate.deferred},
-        "image_limits":{"pixels":MAX_DECODED_PIXELS,"tokens":MAX_IMAGE_TOKENS.min(e.context)},
+        "image_limits":{"pixels":MAX_DECODED_IMAGE_PIXELS,"tokens":MAX_IMAGE_TOKENS.min(e.context)},
     }))
 }
 
