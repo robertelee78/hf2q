@@ -1,4 +1,4 @@
-//! Batched MoE FFN decode route (`HF2Q_QWEN_MOE_BATCHED=1`).
+//! Batched MoE FFN decode route, the default (`HF2Q_QWEN_MOE_BATCHED=0` turns it off).
 //!
 //! One MoE FFN layer over `rows = 1..=32` decode or DFlash2 target rows in one
 //! encoder segment, with the router and shared expert read in their GGUF storage types:
@@ -67,9 +67,9 @@ use super::expert_storage::{ExpertRole, ExpertRoleRef};
 use super::gpu_ffn::MoeFfnWeightsGpuQ;
 use crate::inference::spec_decode::dflash2::route_profile;
 
-/// Switch for the batched native-storage MoE decode route. On, with the two
-/// expert switches below, in the Qwen3.6 route profile of a qualified
-/// DFlash2 pair; off for every other artifact.
+/// Switch for the batched native-storage MoE decode route, on unless it is
+/// set off. The two expert switches below are on only in the Qwen3.6 route
+/// profile of a qualified DFlash2 pair.
 pub(crate) const QWEN_MOE_BATCHED_ENV: &str = "HF2Q_QWEN_MOE_BATCHED";
 /// Experimental prepared staged-M8 route for Q4_K/Q6_K expert stacks.
 /// This requires the batched native-storage MoE decode route.
@@ -149,10 +149,10 @@ pub(crate) fn qwen_moe_expert_route() -> Result<MoeExpertRoute> {
 /// Widest row count one batched MoE layer accepts: the DFlash2 target width.
 pub(crate) const MOE_BATCHED_MAX_ROWS: usize = 32;
 
-/// Parse [`QWEN_MOE_BATCHED_ENV`]; unset or blank means off.
+/// Parse [`QWEN_MOE_BATCHED_ENV`]; unset or blank means on.
 pub(crate) fn parse_qwen_moe_batched(raw: Option<&str>) -> Result<bool, String> {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return Ok(false);
+        return Ok(true);
     };
     match raw.to_ascii_lowercase().as_str() {
         "1" | "on" | "true" => Ok(true),
@@ -164,15 +164,15 @@ pub(crate) fn parse_qwen_moe_batched(raw: Option<&str>) -> Result<bool, String> 
 }
 
 /// [`QWEN_MOE_BATCHED_ENV`] as resolved for the model this thread loads or
-/// serves. Invalid values warn once and keep the default (off).
+/// serves. Invalid values warn once and keep the default (on).
 pub(crate) fn qwen_moe_batched_requested() -> bool {
     const SWITCH: route_profile::Switch = route_profile::switch(QWEN_MOE_BATCHED_ENV);
     route_profile::with_value(SWITCH, parse_qwen_moe_batched).unwrap_or_else(|error| {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            tracing::warn!(error, fallback = false, "invalid Qwen MoE batched switch");
+            tracing::warn!(error, fallback = true, "invalid Qwen MoE batched switch");
         });
-        false
+        true
     })
 }
 

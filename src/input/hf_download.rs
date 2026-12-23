@@ -4582,13 +4582,27 @@ pub(crate) mod tests {
     pub(crate) fn write_complete_qwen_test_gguf(path: &Path) -> u64 {
         use crate::quantize::ggml_quants::GgmlType;
 
-        write_complete_qwen_test_gguf_with_options(
+        write_complete_qwen_test_gguf_with_dense_types(
             path,
             GgmlType::Q4_0,
             GgmlType::Q4_0,
             GgmlType::Q4_0,
+        )
+    }
+
+    fn write_complete_qwen_test_gguf_with_dense_types(
+        path: &Path,
+        dense_gate: crate::quantize::ggml_quants::GgmlType,
+        dense_up: crate::quantize::ggml_quants::GgmlType,
+        dense_down: crate::quantize::ggml_quants::GgmlType,
+    ) -> u64 {
+        write_complete_qwen_test_gguf_with_options(
+            path,
+            dense_gate,
+            dense_up,
+            dense_down,
             false,
-            GgmlType::F32,
+            crate::quantize::ggml_quants::GgmlType::F32,
             None,
         )
     }
@@ -4846,6 +4860,29 @@ pub(crate) mod tests {
         let _ = gguf_probe::parse_bounded_header(&prefix, main_bytes).unwrap();
         let error = validate_runtime_hosted_prefix(&prefix, main_bytes).unwrap_err();
         assert!(error.to_string().contains("output-head rows"), "{error}");
+    }
+
+    #[test]
+    fn qwen_dense_hosted_admission_is_isomorphic_to_runtime_storage() {
+        use crate::quantize::ggml_quants::GgmlType;
+
+        let directory = tempfile::tempdir().unwrap();
+        for (name, gate, up, down) in [
+            ("float.gguf", GgmlType::F16, GgmlType::F32, GgmlType::F16),
+            (
+                "matched-quant.gguf",
+                GgmlType::Q4_0,
+                GgmlType::Q4_0,
+                GgmlType::Q8_0,
+            ),
+        ] {
+            let path = directory.path().join(name);
+            let logical_bytes =
+                write_complete_qwen_test_gguf_with_dense_types(&path, gate, up, down);
+            let prefix = std::fs::read(path).unwrap();
+            let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+            validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
+        }
     }
 
     #[test]

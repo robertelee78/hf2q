@@ -123,6 +123,8 @@ pub(super) fn serve(
         anyhow::ensure!(!set, "Inkling public serving does not support {name}");
     }
     refuse_options(args.kv_graft.is_some(), &args.planning)?;
+    // Before the first missing key or tensor is reported as damage.
+    crate::inference::models::inkling2_loop::forward::validate_public(&file)?;
     validate_config(args.config.as_deref(), &file)?;
     let context_explicit = requested.is_some();
     let resolved = operator_settings::resolve_context_for_gguf(&file, requested)

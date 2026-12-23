@@ -155,6 +155,7 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
     }
     Some((|| {
         super::inkling_public::refuse_options(args.kv_graft.is_some(), &args.planning)?;
+        crate::inference::models::inkling2_loop::forward::validate_public(&file)?;
         let requested = operator_settings::requested_context(args.planning.ctx, defaults)
             .map_err(anyhow::Error::msg)?;
         let context = operator_settings::resolve_context_for_gguf(&file, requested)
