@@ -9,7 +9,8 @@ from qwen38_n1_verdict import require
 # checkpoint identity. Q5 binds the actual split model separately.
 MARKER = b'Flash-1017 joint DSpark target-draw matching '
 REPORT = re.compile(rb'slot=([0-3]) prompt=(\d+) delivered=(\d+) predicted=(\d+) proposed=(\d+) '
-                    rb'accepted=(\d+) copied=(\d+) copy_hits=(\d+) plain=(\d+)(?: incremental_stream=(\d+))?')
+                    rb'accepted=(\d+) copied=(\d+) copy_hits=(\d+) plain=(\d+)(?: incremental_stream=(\d+))?'
+                    rb'(?: lengths=\[[\d, ]+\] proposed_at=\[[\d, ]+\] accepted_at=\[[\d, ]+\] draft_us=\d+ verify_us=\d+)?')
 COUNTERS = ('predicted', 'proposed', 'accepted', 'copied', 'copy_hits', 'plain', 'incremental_stream')
 
 

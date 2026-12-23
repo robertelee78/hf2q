@@ -11,6 +11,45 @@ use mlx_native::ops::elementwise::elementwise_add;
 use mlx_native::ops::embedding_dense::{embedding_gather_dense_gpu_ids, EmbeddingDenseParams};
 use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
 
+impl DraftBlock {
+    /// Keep the IDs, the confidence and the lead of each guess over its
+    /// runner-up. Call before the scratch that holds the scores is reused.
+    pub(super) fn forecast(self) -> Result<Forecast> {
+        if !self.leads {
+            return Ok((self.ids, self.confidence, Vec::new()));
+        }
+        let rows = self.confidence.element_count();
+        let lead = |scores: &mut dyn Iterator<Item = f32>| {
+            let (mut best, mut next) = (f32::MIN, f32::MIN);
+            for x in scores {
+                if x > best {
+                    (best, next) = (x, best);
+                } else if x > next {
+                    next = x;
+                }
+            }
+            best - next
+        };
+        let mut leads = Vec::with_capacity(rows);
+        for i in 0..rows {
+            leads.push(if let Some(parts) = &self.candidates {
+                // One (ordered key, ID) winner per 128 tokens. A runner-up in
+                // the winner's own part is missed.
+                let parts = parts.as_logical_slice::<u32>()?;
+                let part = &parts[i * 2 * MARKOV_PARTS..][..2 * MARKOV_PARTS];
+                lead(&mut part.chunks_exact(2).map(|p| {
+                    f32::from_bits(p[0] ^ if p[0] >> 31 == 1 { 1 << 31 } else { u32::MAX })
+                }))
+            } else {
+                let scores = self.logits.as_logical_slice::<f32>()?;
+                let vocab = scores.len() / rows;
+                lead(&mut scores[i * vocab..][..vocab].iter().copied())
+            });
+        }
+        Ok((self.ids, self.confidence, leads))
+    }
+}
+
 impl Encode<'_, '_> {
     pub(super) fn draft_heads(
         &mut self,
@@ -37,13 +76,14 @@ impl Encode<'_, '_> {
         let normalized = self.norm(&x, "output_norm.weight")?;
         // Only predict() discards the logits. Diagnostics and teacher proposals
         // must retain every conditioned score, not just the greedy winner.
-        let distributed = matches!(output, HeadOutput::ProposalScratch)
+        let distributed = matches!(output, HeadOutput::ProposalScratch { .. })
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Dspark)
             && self.device.name() == "Apple M5 Ultra";
         #[cfg(test)]
         let distributed = distributed && !trace::capturing() && TEACHER.get().is_none();
-        let dice = dice.filter(|_| matches!(output, HeadOutput::ProposalScratch));
+        let dice = dice.filter(|_| matches!(output, HeadOutput::ProposalScratch { .. }));
+        let leads = matches!(output, HeadOutput::ProposalScratch { leads: true });
         let logits = self.vocabulary(&normalized, output)?;
         if let Some(dice) = dice {
             // The target maximizes logit/T + noise. Scaling the noise instead
@@ -102,7 +142,7 @@ impl Encode<'_, '_> {
             Selection::Distributed(alloc(
                 self.device,
                 DType::U32,
-                vec![MARKOV_PARTS, 2],
+                vec![if leads { self.rows } else { 1 } * MARKOV_PARTS, 2],
                 "Markov candidates",
             )?)
         } else {
@@ -151,6 +191,11 @@ impl Encode<'_, '_> {
             let row = logits.slice_view((i * vocab * size_of::<f32>()) as u64, vocab);
             let (count, peak) = match &selection {
                 Selection::Distributed(parts) => {
+                    let len = 2 * MARKOV_PARTS;
+                    let kept = if leads { i } else { 0 };
+                    let parts = &parts
+                        .slice_view((kept * len * size_of::<u32>()) as u64, len)
+                        .with_shape(vec![MARKOV_PARTS, 2])?;
                     self.session
                         .barrier_between(&[table, head, &row, &token], &[&embed, parts, &next]);
                     dispatch_deepseek41_served_markov_select(
@@ -242,6 +287,11 @@ impl Encode<'_, '_> {
             ids: ids.view_dtype(DType::I32)?,
             logits,
             confidence: confidence.with_shape(vec![self.rows])?,
+            candidates: match selection {
+                Selection::Distributed(parts) => Some(parts),
+                Selection::Materialized { .. } => None,
+            },
+            leads,
         })
     }
 }

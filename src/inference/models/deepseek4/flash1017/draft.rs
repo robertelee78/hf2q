@@ -231,7 +231,14 @@ pub struct DraftBlock {
     pub ids: MlxBuffer,
     pub logits: MlxBuffer,
     pub confidence: MlxBuffer,
+    /// Best score in each part of the vocabulary, when the logits stay raw.
+    pub(super) candidates: Option<MlxBuffer>,
+    pub(super) leads: bool,
 }
+
+/// Token IDs, raw confidence, and the lead of each guess over its runner-up,
+/// which is empty unless one agent decodes.
+pub(crate) type Forecast = (MlxBuffer, MlxBuffer, Vec<f32>);
 
 pub struct Draft {
     slot: Arc<Deepseek4Config>,
@@ -470,10 +477,10 @@ impl Draft {
         model: &mut Flash1017,
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
-    ) -> Result<(MlxBuffer, MlxBuffer)> {
-        self.proposal(model, 0, first, HeadOutput::ProposalScratch, dice, true, |block| {
-            (block.ids, block.confidence)
-        })
+    ) -> Result<Forecast> {
+        self.proposal(model, 0, first, HeadOutput::ProposalScratch { leads: true }, dice, true, |block| {
+            block.forecast()
+        })?
     }
 
     /// A joint verify gathers all seeds together, after all proposals finish.
@@ -483,16 +490,17 @@ impl Draft {
         slot: usize,
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
-    ) -> Result<(MlxBuffer, MlxBuffer)> {
+        leads: bool,
+    ) -> Result<Forecast> {
         self.proposal(
             model,
             slot,
             first,
-            HeadOutput::ProposalScratch,
+            HeadOutput::ProposalScratch { leads },
             dice,
             false,
-            |block| (block.ids, block.confidence),
-        )
+            DraftBlock::forecast,
+        )?
     }
 
     fn proposal_start(&self, cache: &Cache, first: u32) -> Result<usize> {

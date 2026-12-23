@@ -232,7 +232,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
         ensure!(values.iter().all(|x| x.is_finite()));
         digest.update(bytemuck::cast_slice(values));
         if let Some(draft) = &draft {
-            let (ids, confidence) = draft.predict(model, 1002, None)?;
+            let (ids, confidence, _) = draft.predict(model, 1002, None)?;
             let ids = ids.as_logical_slice::<i32>()?;
             let confidence = confidence.as_logical_slice::<f32>()?;
             assert_eq!(ids.len(), 6);
@@ -284,7 +284,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
             digest.update(bytemuck::cast_slice(values));
             model.cache().write_image(&mut digest)?;
             if let Some(draft) = &draft {
-                let (ids, confidence) = draft.predict(model, 1002, None)?;
+                let (ids, confidence, _) = draft.predict(model, 1002, None)?;
                 digest.update(bytemuck::cast_slice(ids.as_logical_slice::<i32>()?));
                 digest.update(bytemuck::cast_slice(confidence.as_logical_slice::<f32>()?));
             }
