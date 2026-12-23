@@ -515,7 +515,12 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         "--revision selects a download; to check a local directory use --source-ref REPO@REVISION"
                     )));
                 }
-                let (quant, output) = qwen4_options(&args, None)?;
+                let (Some(quant), Some(output)) = (args.quant.as_deref(), args.output.as_deref()) else {
+                    return Err(AppError::Input(anyhow::anyhow!(
+                        "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json"
+                    )));
+                };
+                check_qwen4_options(&args)?;
                 let claimed = match (&args.source_ref, &args.source_repo, &args.source_revision) {
                     (Some(reference), ..) => Some(reference.clone()),
                     (None, Some(repo), Some(revision)) => {
@@ -543,16 +548,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
     }
 }
 
-/// The quant and output of a Qwen4 conversion, or why its options do not apply.
-fn qwen4_options<'a>(
-    args: &'a cli::ConvertCliArgs,
-    operand_quant: Option<&'a str>,
-) -> Result<(&'a str, &'a std::path::Path), AppError> {
-    let (Some(quant), Some(output)) = (args.quant.as_deref().or(operand_quant), args.output.as_deref()) else {
-        return Err(AppError::Input(anyhow::anyhow!(
-            "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json"
-        )));
-    };
+/// Why the options of a Qwen4 conversion do not apply, if they do not.
+fn check_qwen4_options(args: &cli::ConvertCliArgs) -> Result<(), AppError> {
     if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.imatrix_out.is_some()
         || args.imatrix_n_ctx.is_some() || args.mmproj || args.mmproj_output.is_some()
     {
@@ -561,17 +558,22 @@ fn qwen4_options<'a>(
              the --output set; leave out --imatrix*, --mmproj and --mmproj-output"
         )));
     }
-    Ok((quant, output))
+    Ok(())
 }
 
 /// Plan from the published headers, then download and convert. The converter
 /// checks every downloaded file against the pinned release.
 fn convert_qwen4_download(
     args: &cli::ConvertCliArgs,
-    operand_quant: Option<&str>,
+    quant: &str,
     prepared: &crate::input::hf_download::PreparedNativePlanningSource,
 ) -> Result<(), AppError> {
-    let (quant, output) = qwen4_options(args, operand_quant)?;
+    check_qwen4_options(args)?;
+    let plan = prepared.source_plan();
+    let output = &crate::model_spec::managed_model_root()
+        .and_then(|root| crate::model_spec::default_convert_output(&root, &plan.repository, &plan.revision, quant))
+        .and_then(|default| resolve_conversion_output(args.output.as_deref(), default, ConversionOutputKind::Split, None))
+        .map_err(AppError::Input)?;
     let convert = |root: &std::path::Path, dry_run| {
         convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, args.text_only, dry_run)
             .map_err(AppError::Input)
@@ -583,9 +585,12 @@ fn convert_qwen4_download(
     if output.symlink_metadata().is_ok() {
         return Err(AppError::Input(anyhow::anyhow!("output already exists: {}", output.display())));
     }
+    if args.output.is_none() {
+        std::fs::create_dir_all(output.parent().expect("the default output has a parent"))
+            .map_err(|error| AppError::Conversion(error.into()))?;
+    }
     // Clear an earlier unfinished run first, so its space counts as free.
     convert::recover_conversion_publication(output).map_err(|error| AppError::Conversion(error.into()))?;
-    let plan = prepared.source_plan();
     let failed = |error: crate::input::hf_download::DownloadError| AppError::Conversion(error.into());
     crate::input::hf_download::check_native_source_conversion_plan(plan, output, bytes).map_err(failed)?;
     let reference = crate::input::hf_reference::HfModelReference::parse(&plan.repository, Some(&plan.revision))
@@ -1069,12 +1074,12 @@ fn cmd_convert(
             .map_err(AppError::Input)?;
             (path, None, kind)
         }
-        ConvertInput::Remote { reference, operand_quant } => {
+        ConvertInput::Remote { reference, .. } => {
             let prepared =
                 crate::input::hf_download::prepare_native_planning_source(reference.clone())
                     .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
             if convert::arch::qwen4exp::is_source(prepared.path()) {
-                return convert_qwen4_download(&args, operand_quant.as_deref(), &prepared);
+                return convert_qwen4_download(&args, &quant_name, &prepared);
             }
             let source_plan = prepared.source_plan();
             let output_kind = conversion_output_kind(prepared.path(), args.mmproj)?;

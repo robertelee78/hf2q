@@ -118,8 +118,8 @@ pub(crate) struct GenerationWorkspace {
     logical: Directory,
     stage: Directory,
     final_path: PathBuf,
-    /// The output as it was when the conversion started.
-    replaces: Option<Identity>,
+    /// The output as it was when the conversion started, and its set.
+    replaces: Option<(Identity, String)>,
     published: Cell<bool>,
     _lock: PairLock,
 }
@@ -129,7 +129,10 @@ pub(crate) struct GenerationWorkspace {
 impl Drop for GenerationWorkspace {
     fn drop(&mut self) {
         if !self.published.get() {
-            if let Err(error) = remove_unfinished(&self.parent, &self.output_name, false) {
+            // Only the public name is missing if the last step failed.
+            if let Err(error) = remove_unfinished(&self.parent, &self.output_name)
+                .and_then(|()| self.remove_set(&self.transaction_id))
+            {
                 eprintln!(
                     "hf2q convert: could not remove the unfinished files in {}: {error}",
                     self.stage.path.display()
@@ -142,8 +145,10 @@ impl Drop for GenerationWorkspace {
 impl GenerationWorkspace {
     pub(crate) fn create(output: &Path) -> Result<Self> {
         let (parent, output_name, lock) = lock_output(output)?;
-        remove_unfinished(&parent, &output_name, true)?;
-        let replaces = optional(parent.open_file(&output_name))?.map(|file| file.identity);
+        let current = prepare_output(&parent, &output_name)?;
+        let replaces = optional(parent.open_file(&output_name))?
+            .map(|file| file.identity)
+            .zip(current);
         let store = parent.ensure_child(SPLIT_GENERATIONS_DIR)?;
         let logical = store.ensure_child(&logical_key(&output_name)?)?;
         let transaction_id = uuid::Uuid::new_v4().to_string();
@@ -368,7 +373,7 @@ impl GenerationWorkspace {
         self.logical.sync()?;
         // Replace only the output that was there at the start, never a file
         // that appeared or changed since.
-        if let Some(before) = &self.replaces {
+        if let Some((before, _)) = &self.replaces {
             let now = self.parent.open_file(&self.output_name).map(|file| file.identity);
             if !now.is_ok_and(|now| {
                 now.same_inode(before)
@@ -403,6 +408,12 @@ impl GenerationWorkspace {
                 descriptor: self.output.clone(),
                 source: Box::new(error.into()),
             })?;
+        // The set that this output was told to replace.
+        if let Some((_, replaced)) = &self.replaces {
+            if let Err(error) = self.remove_set(replaced) {
+                eprintln!("hf2q convert: could not remove the replaced files: {error}");
+            }
+        }
         Ok(PublishedSplitBundle {
             descriptor: self.output.clone(),
             manifest: self.final_path.join(SPLIT_MANIFEST_FILE),
@@ -419,6 +430,14 @@ impl GenerationWorkspace {
             generation: self.final_path.clone(),
             text_identity: prepared.manifest.text.identity_sha256,
         })
+    }
+
+    /// Remove one finished set that this run itself wrote or replaced.
+    fn remove_set(&self, generation: &str) -> Result<()> {
+        if let Some(set) = optional(self.logical.child(generation))? {
+            remove_files(&self.logical, &set)?;
+        }
+        Ok(())
     }
 
     fn validate_member(&self, member: &SealedBundleMember, directory: &Directory) -> Result<()> {
@@ -496,9 +515,10 @@ fn written_by_hf2q(name: &str) -> bool {
         )
 }
 
-/// Remove every set of this output that its descriptor does not point to. The
-/// caller holds the output's lock, so no live process is writing one.
-fn remove_unfinished(parent: &Directory, output_name: &str, announce: bool) -> Result<()> {
+/// Clear what a killed run left and return the set the output points to. The
+/// caller holds the output's lock, so no live process is writing one. A
+/// finished set is never removed: without its output, the run stops instead.
+fn prepare_output(parent: &Directory, output_name: &str) -> Result<Option<String>> {
     let output = parent.path.join(output_name);
     let current = current_generation(parent, output_name).map_err(|error| {
         invalid(format!(
@@ -507,44 +527,66 @@ fn remove_unfinished(parent: &Directory, output_name: &str, announce: bool) -> R
             output.display()
         ))
     })?;
+    let mut finished = Vec::new();
+    if let Some(logical) = sets_of(parent, output_name)? {
+        for name in logical.names()? {
+            if validate_generation(&name).is_ok() && current.as_deref() != Some(name.as_str()) {
+                finished.push(logical.path.join(&name).display().to_string());
+            }
+        }
+    }
+    if !finished.is_empty() {
+        let finished = finished.join(", ");
+        if current.is_none() {
+            return Err(invalid(format!(
+                "these finished model files exist: {finished}; delete them or choose another --output"
+            )));
+        }
+        eprintln!("hf2q convert: {} does not use the finished model files in {finished}; they were left alone", output.display());
+    }
+    remove_unfinished(parent, output_name)?;
+    Ok(current)
+}
+
+fn sets_of(parent: &Directory, output_name: &str) -> Result<Option<Directory>> {
     let Some(store) = optional(parent.child(SPLIT_GENERATIONS_DIR))? else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(logical) = optional(store.child(&logical_key(output_name)?))? else {
+    optional(store.child(&logical_key(output_name)?))
+}
+
+/// Remove the staging directories and descriptors of runs that did not finish.
+fn remove_unfinished(parent: &Directory, output_name: &str) -> Result<()> {
+    let Some(logical) = sets_of(parent, output_name)? else {
         return Ok(());
     };
     for name in logical.names()? {
         if let Some(generation) = name.strip_prefix(DESCRIPTOR) {
             validate_generation(generation)?;
             logical.unlink_file(&logical.open_file(&name)?)?;
-            continue;
-        }
-        let generation = name.strip_prefix(STAGE).unwrap_or(&name);
-        if validate_generation(generation).is_err() || current.as_deref() == Some(generation) {
-            continue;
-        }
-        let Ok(set) = logical.child(&name) else {
-            continue;
-        };
-        if announce {
-            eprintln!(
-                "hf2q convert: removing files of an earlier run that {} does not use",
-                output.display()
-            );
-        }
-        let mut kept = false;
-        for file in set.names()? {
-            // Links and directories do not open as a file, so they stay too.
-            match set.open_file(&file).ok().filter(|_| written_by_hf2q(&file)) {
-                Some(file) => set.unlink_file(&file)?,
-                None => kept = true,
+        } else if name.strip_prefix(STAGE).is_some_and(|id| validate_generation(id).is_ok()) {
+            if let Ok(set) = logical.child(&name) {
+                eprintln!("hf2q convert: removing unfinished files of {}", parent.path.join(output_name).display());
+                remove_files(&logical, &set)?;
             }
         }
-        if kept {
-            eprintln!("hf2q convert: left files hf2q did not write in {}", set.path.display());
-        } else {
-            logical.remove_child(&set)?;
+    }
+    Ok(logical.sync()?)
+}
+
+fn remove_files(logical: &Directory, set: &Directory) -> Result<()> {
+    let mut kept = false;
+    for file in set.names()? {
+        // Links and directories do not open as a file, so they stay too.
+        match set.open_file(&file).ok().filter(|_| written_by_hf2q(&file)) {
+            Some(file) => set.unlink_file(&file)?,
+            None => kept = true,
         }
+    }
+    if kept {
+        eprintln!("hf2q convert: left files hf2q did not write in {}", set.path.display());
+    } else {
+        logical.remove_child(set)?;
     }
     Ok(logical.sync()?)
 }
@@ -574,5 +616,5 @@ fn lock_output(output: &Path) -> Result<(Directory, String, PairLock)> {
 
 pub(crate) fn recover_pending(output: &Path) -> Result<()> {
     let (parent, name, _lock) = lock_output(output)?;
-    remove_unfinished(&parent, &name, true)
+    prepare_output(&parent, &name).map(drop)
 }
