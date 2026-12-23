@@ -355,7 +355,7 @@ impl std::fmt::Display for PoolError {
                 budget_bytes,
             } => write!(
                 f,
-                "the model needs {:.1} GB of memory and hf2q may use {:.1} GB on this machine; \
+                "the model needs {:.1} GB for its weights and hf2q may use {:.1} GB on this machine; \
                  choose a smaller quantization, or raise HF2Q_POOL_BUDGET_BYTES if you set it",
                 *handle_bytes as f64 / 1e9,
                 *budget_bytes as f64 / 1e9,
@@ -462,7 +462,9 @@ impl LoadedPool {
         pool
     }
 
-    /// `HF2Q_POOL_BUDGET_BYTES`, if the user set it.
+    /// `HF2Q_POOL_BUDGET_BYTES`, if the user set it. It limits the weights of
+    /// all loaded models; KV caches, prompt scratch and the 2 GiB runtime
+    /// reserve come on top.
     pub(crate) fn user_budget() -> Option<u64> {
         std::env::var("HF2Q_POOL_BUDGET_BYTES").ok()?.parse().ok()
     }

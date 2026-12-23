@@ -1203,6 +1203,12 @@ because mlx-native 0.29.50 accepts those kernels only there.
   use different attention and head precision.
 - A model larger than the default pool budget (80% of memory) loads alone if it
   fits. Only a budget set with `HF2Q_POOL_BUDGET_BYTES` refuses it.
+- `HF2Q_POOL_BUDGET_BYTES` limits loaded weights, not all memory hf2q uses. For
+  Flash-1214 it counts the weights as held in memory, with the drafter,
+  projector, GLP and graft. It leaves out the KV cache (`--kv-cache-budget`), prompt
+  scratch, Engram staging and the 2 GiB runtime reserve. `hf2q info` prints
+  the sum as "Total required load bytes": UD-Q4_K_XL without its drafter at
+  1M and four slots is 299.8 GB against the budget and 337.1 GB in all.
 
 Former four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
