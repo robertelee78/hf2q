@@ -1169,6 +1169,7 @@ fn plan_native_quant_products(
     let projector = if source_plan.requires_projector {
         match crate::convert::cli_driver::plan_projector_output_bytes(
             prepared.path(),
+            &crate::convert::QuantSelector::Standard(ftype),
             reference.clone(),
             prepared.source_bundle_sha256().to_owned(),
             Some("00000000-0000-0000-0000-000000000000"),

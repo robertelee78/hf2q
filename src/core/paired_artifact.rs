@@ -30,6 +30,8 @@ pub(crate) enum PairArtifactError {
         #[source]
         source: std::io::Error,
     },
+    #[error("another hf2q process is converting to {0}; wait for it to finish or stop it")]
+    Busy(PathBuf),
     #[error("invalid multimodal pair: {0}")]
     Invalid(String),
     #[error("parse pair transaction journal: {0}")]
@@ -279,7 +281,15 @@ impl ConversionOperationLock {
         fs::create_dir_all(parent).map_err(|source| io(parent, source))?;
         let operation_identity = append_suffix(output, ".conversion-operation");
         Ok(Self {
-            _lock: PairLock::exclusive(&operation_identity)?,
+            // A split set takes long to write; say so instead of waiting silently.
+            _lock: if crate::core::split_artifact::is_split_document_path(output) {
+                PairLock::try_exclusive(&operation_identity).map_err(|error| match error {
+                    PairArtifactError::Busy(_) => PairArtifactError::Busy(output.to_path_buf()),
+                    error => error,
+                })?
+            } else {
+                PairLock::exclusive(&operation_identity)?
+            },
         })
     }
 }
@@ -310,6 +320,10 @@ impl PairLock {
 
     pub(crate) fn exclusive(text: &Path) -> Result<Self, PairArtifactError> {
         Self::acquire(text, FlockOperation::LockExclusive)
+    }
+
+    pub(crate) fn try_exclusive(text: &Path) -> Result<Self, PairArtifactError> {
+        Self::acquire(text, FlockOperation::NonBlockingLockExclusive)
     }
 
     fn acquire(text: &Path, operation: FlockOperation) -> Result<Self, PairArtifactError> {
@@ -376,6 +390,9 @@ impl PairLock {
             )));
         }
         rustix::fs::flock(&file, operation).map_err(|error| {
+            if error == rustix::io::Errno::WOULDBLOCK {
+                return PairArtifactError::Busy(text.to_path_buf());
+            }
             io(
                 &path,
                 std::io::Error::from_raw_os_error(error.raw_os_error()),

@@ -56,8 +56,9 @@ The v0.1.39 release streams DeepSeek V4.1 tool calls while the model writes
 them, reads tool results in fewer steps, and makes large downloads resumable
 and self-repairing. DeepSeek V4.1 serves at most four conversations at once; a
 larger saved `max_slots` uses four and says so. GLP remains opt-in through
-`--glp`. `hf2q convert` for V4.1 accepts only the DeepSeek-V4.1-Flash-1214
-source release; that limit does not apply to serving other publishers' GGUFs.
+`--glp`. In v0.1.39, `hf2q convert` for V4.1 accepts only the official
+DeepSeek-V4.1-Flash-1214 release. From v0.1.40 it accepts any complete source
+with that architecture, including re-sharded and fine-tuned weights.
 
 `hf2q info` and `hf2q serve` make the same check and give the same reason. A
 missing or unusable extra, such as a drafter or a chat template, costs one line
