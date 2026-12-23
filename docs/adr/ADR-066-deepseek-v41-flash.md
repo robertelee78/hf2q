@@ -3768,6 +3768,21 @@ Acceptance:
 - A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. Candidates exist: `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` and `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`. If a candidate fails, ADR-069 F1 or ADR-070 I2 produces one with `hf2q calibrate`. If none passes, that stays an open blocker for the owner to decide, not a silent omission.
 - The proof for each default is a real cached omp session with the direction shown active in response counters.
 
+Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded at a time):
+
+| Model file | `--glp` | Result |
+|---|---|---|
+| ISTA GSQ-RCO IQ1_S | bare | Match. Three-turn omp coding task passed with thinking off and on, one agent. GLP active; every request after the first reused the prefix |
+| Unsloth UD-Q4_K_XL, server without network | bare | Match. The same task passed for four agents at once, thinking off and on; no stray-language text |
+| Copy of the Unsloth file with 15 altered rows in one matrix | bare | Close. The default was used and the line said the model could not be confirmed as the original |
+| ISTA GSQ-RCO IQ1_S | exact URL, local path, `OWNER/REPO` with one file | Each steered, and the line named the file |
+| ISTA GSQ-RCO IQ1_S | Flash-1017 file, Qwen3.8 file, v4 oblique file, corrupted directions | Each refused with every reason listed |
+| Two abliterated files (Qwen3.6-35B-A3B, Gemma 4) | bare | Refused: the weights differ, with how to name a file |
+
+Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
+
+Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
+
 Repository ownership: hf2q.
 
 Validation: Real `serve --glp` with the default, a path and a URL.
