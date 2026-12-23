@@ -3653,6 +3653,19 @@ Outcome: `--glp` works on a renamed or third-party copy of a supported model, an
 
 Requirement: For Flash-1214, Qwen4, Inkling 2 Mini, Qwen 3.5/3.6/3.8, Gemma 4 and the older DeepSeek-V4, stop comparing names, organization, repository, revision and receipts. Write down for each family which tensors identify the checkpoint, which storage types they may take, how values are compared across those types, and what the check cannot see. Today's Flash-1214 digest covers the output norm and 40 router biases, so a fine-tune that leaves those unchanged looks identical, and a legitimate file that stores them in another type is rejected. The check has three results: matches, differs, or cannot tell.
 
+How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carries a small sample of each original checkpoint: 16 rows of 64 values from every layer of the matrices below. These are the matrices that ablation and fine-tuning usually change.
+
+| Family | Tensors read |
+|---|---|
+| Flash-1214, DeepSeek-V4 (0731) | `attn_output_b`, `attn_q_a`, `ffn_down_shexp` |
+| Qwen4, Qwen 3.5/3.6/3.8, Gemma 4 | `attn_output` (or `ssm_out`), `attn_q`, `attn_v`, and `ffn_down` or `ffn_down_shexp` where the layer has one |
+| Inkling 2 Mini | `attn_output`, `attn_q`, `attn_v` |
+
+- Storage types compared: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K and Q2_K. The sampled matrices in any other type, such as IQ1, IQ2 and IQ3, count as unreadable.
+- Comparison: a float value must equal the original. A coded value must be the level nearest to the original among the levels its block uses, so the publisher's choice of scales does not matter.
+- **Differs**: at least two matrices have more than 1% of their values over 1.5 steps from the original. **Cannot tell**: otherwise, when under three quarters of the samples are readable, or more than 3 values in 25,000 are not the nearest level. **Matches**: everything else.
+- What it cannot see: experts, norms, routers, embeddings, rows outside the sample, and edits smaller than the rounding step. A light fine-tune and a quantizer that adjusts its rounding look alike, so both give "cannot tell".
+
 Acceptance:
 
 - A renamed vanilla file and third-party files of at least two quantizations of the same checkpoint match.
