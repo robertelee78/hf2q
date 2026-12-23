@@ -653,7 +653,7 @@ fn resolve_repository_core_with_sources(
                 let known = known(&file).filter(|known| !known.full_precision)?;
                 let memory = known.resident_bytes.unwrap_or(bytes);
                 // Of equally large models, the smaller file: only its table differs.
-                fits(memory).then_some((memory.div_ceil(1_000_000_000), std::cmp::Reverse(bytes), label))
+                fits(memory).then_some((memory.div_ceil(100_000_000), std::cmp::Reverse(bytes), label))
             })
             .max()
             .map(|(_, _, label)| format!("\nFor this Mac: hf2q serve {}:{label}", catalog.repository))
@@ -1311,7 +1311,7 @@ fn choose_a_label(catalog: &HubGgufCatalog) -> String {
         .map(|(bytes, label, _)| format!("{label} ({} GB)", bytes.div_ceil(1_000_000_000)))
         .collect::<Vec<_>>();
     if labels.is_empty() {
-        return "It offers no complete model: files of a split set are missing".to_owned();
+        return "It offers no model that can be named: files of a split set are missing, or a name has unusual characters".to_owned();
     }
     format!("Name one as {}:LABEL, with LABEL one of {}", catalog.repository, labels.join(", "))
 }
