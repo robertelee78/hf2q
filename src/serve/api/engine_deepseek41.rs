@@ -309,7 +309,6 @@ impl Deepseek41LoadedModel {
             context,
             max_rows,
             execution,
-            prepared.bundle.as_ref().map(|b| b.manifest().text.identity_sha256.as_str()),
             crate::inference::models::deepseek4::flash1017::Modifiers {
                 glp,
                 graft: prepared.graft,
