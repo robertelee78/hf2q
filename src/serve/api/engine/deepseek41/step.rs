@@ -30,6 +30,7 @@ impl Worker {
         };
         tracing::error!(slot = idx, %error, "Flash-1017 prompt failed");
         self.cohort.release_encode_scratch();
+        self.cohort.touch(idx);
         self.scheduler.release(slot.handle);
         let result = Err(error);
         slot.decode.ui.finish_result(&result, false);
