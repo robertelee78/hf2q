@@ -30,7 +30,8 @@ pub(crate) fn open(path: &Path) -> Result<GgufFile> {
 /// name is not always the right one. Every other path stays as it is.
 pub(crate) fn operand(path: &Path) -> PathBuf {
     let says_part = |path: &Path| {
-        path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| model_name(stem) != stem)
+        path.file_name().and_then(|name| name.to_str()?.strip_suffix(".gguf"))
+            .is_some_and(|stem| model_name(stem) != stem)
     };
     let mut at = path.to_owned();
     // As many links as the system itself follows.
