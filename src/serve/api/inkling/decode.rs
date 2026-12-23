@@ -171,7 +171,7 @@ pub(super) struct Decode<'a> {
     lookahead: overlap::Lookahead,
     text: Text,
     pending_utf8: Vec<u8>,
-    calls: Vec<GenerationEvent>,
+    calls: usize,
     allowed: Vec<(usize, f32)>,
     counts: HashMap<u32, usize>,
     pub generated: Vec<u32>,
@@ -191,7 +191,7 @@ impl<'a> Decode<'a> {
             lookahead: Default::default(),
             text: Text::default(),
             pending_utf8: Vec::new(),
-            calls: Vec::new(),
+            calls: 0,
             allowed: Vec::with_capacity(2 + req.constraints.tools.len()),
             counts: HashMap::new(),
             generated: Vec::new(),
@@ -246,15 +246,15 @@ impl<'a> Decode<'a> {
         let mut ordinary = false;
         match self.phase {
             Phase::Start => {
-                if self.answered || !self.calls.is_empty() {
+                if self.answered || self.calls > 0 {
                     allow(EOS);
                 }
-                if (!self.answered && self.calls.is_empty()) || !rules.tools.is_empty() {
+                if (!self.answered && self.calls == 0) || !rules.tools.is_empty() {
                     allow(ASSISTANT);
                 }
             }
             Phase::Header => {
-                if self.author.is_empty() && self.calls.is_empty() && !self.answered {
+                if self.author.is_empty() && self.calls == 0 && !self.answered {
                     // Budget counts data, not channel framing. Even at effort
                     // zero the native first header can be THINK. Preserve that
                     // choice if the transition fits; Thinking then permits END
@@ -382,19 +382,14 @@ impl<'a> Decode<'a> {
                 }
             }
             Event::Complete {
-                message:
-                    Output::InvokeTool {
-                        id,
-                        name,
-                        arguments,
-                    },
+                message: Output::InvokeTool { arguments, .. },
                 ..
             } => {
-                self.calls.push(GenerationEvent::ToolCallDelta {
-                    index: self.calls.len(),
-                    id: Some(id),
-                    call_type: Some("function".into()),
-                    name: Some(name),
+                emitted = emit(GenerationEvent::ToolCallDelta {
+                    index: self.calls - 1,
+                    id: None,
+                    call_type: None,
+                    name: None,
                     arguments: Some(arguments),
                 });
             }
@@ -420,6 +415,15 @@ impl<'a> Decode<'a> {
                     .find(|tool| tool.author == self.author)
                     .context("undeclared Inkling author")?;
                 self.active = Some(tool.initial.clone());
+                let (id, name) = self.parser.tool_header()?;
+                emit(GenerationEvent::ToolCallDelta {
+                    index: self.calls,
+                    id: Some(id),
+                    call_type: Some("function".into()),
+                    name: Some(name),
+                    arguments: None,
+                })?;
+                self.calls += 1;
                 self.author.clear();
                 self.phase = Phase::Call;
             }
@@ -456,14 +460,11 @@ impl<'a> Decode<'a> {
                 text,
             })?;
         }
-        // A parallel batch is atomic: a truncated second call must not leave
-        // the first callable on the wire. S1 already authenticated every body.
-        let finish = if !self.calls.is_empty()
+        // Each closed call is already on the wire. A budget cut inside a
+        // later call leaves only its header and finishes with `length`.
+        let finish = if self.calls > 0
             && (id == EOS || (id == END && (!req.constraints.parallel || limit)))
         {
-            for call in self.calls.drain(..) {
-                emit(call)?;
-            }
             Some("tool_calls")
         } else if stopped || id == EOS {
             Some("stop")

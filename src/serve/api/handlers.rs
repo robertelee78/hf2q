@@ -212,22 +212,27 @@ async fn resolve_engine_for_request(
     //    repo-id" and 400s) — see iter-209 LIVE openwebui_multiturn
     //    regression bisect.
     if let Ok(pool_guard) = state.pool.read() {
-        for le in pool_guard.snapshot_engines() {
-            if le.engine.model_id() == model_arg
-                || le.repo == model_arg
-                || format!("{}@{}", le.repo, le.quant.as_str()) == model_arg
-            {
-                drop(pool_guard);
-                let lease = state
-                    .model_lifecycle
-                    .acquire(&le)
-                    .map_err(|_| ApiError::not_ready().into_response())?;
-                drop(admission_guard);
-                return Ok(ResolvedEngine {
-                    loaded_engine: le,
-                    model_lease: Some(lease),
-                });
-            }
+        // A pool name belongs to one engine; two files can declare one model id.
+        let engines = pool_guard.snapshot_engines();
+        let named = |le: &&Arc<_>| {
+            let le: &crate::serve::multi_model::LoadedEngine<Engine> = le;
+            le.repo == model_arg || format!("{}@{}", le.repo, le.quant.as_str()) == model_arg
+        };
+        let found = engines
+            .iter()
+            .find(named)
+            .or_else(|| engines.iter().find(|le| le.engine.model_id() == model_arg));
+        if let Some(le) = found.cloned() {
+            drop(pool_guard);
+            let lease = state
+                .model_lifecycle
+                .acquire(&le)
+                .map_err(|_| ApiError::not_ready().into_response())?;
+            drop(admission_guard);
+            return Ok(ResolvedEngine {
+                loaded_engine: le,
+                model_lease: Some(lease),
+            });
         }
         // Drop guard before touching auto-pipeline (which acquires
         // the cache mutex).
@@ -9437,6 +9442,12 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 /// `state.kv_spiller` is `None`. The endpoint stays useful for
 /// graceful-engine-shutdown semantics even without kv-persist.
 pub async fn shutdown(State(state): State<AppState>) -> Response {
+    shutdown_response(&state, state.kv_spiller.is_some())
+}
+
+/// Native family owners report their own persistence capability while sharing
+/// the same signal, metrics and response lifecycle as the ordinary engine.
+pub(super) fn shutdown_response(state: &AppState, kv_persist_enabled: bool) -> Response {
     state
         .metrics
         .requests_total
@@ -9447,7 +9458,6 @@ pub async fn shutdown(State(state): State<AppState>) -> Response {
         .as_ref()
         .map(|sp| sp.pending_writer_queue_depth())
         .unwrap_or(0);
-    let kv_persist_enabled = state.kv_spiller.is_some();
     let pid = std::process::id();
 
     tracing::info!(

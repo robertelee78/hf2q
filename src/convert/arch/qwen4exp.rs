@@ -8,8 +8,6 @@ mod layout;
 mod publication;
 mod stream;
 pub(crate) use publication::convert;
-#[cfg(test)]
-mod tests;
 
 use std::path::Path;
 

@@ -314,6 +314,24 @@ that no longer fit in the running slots stay in memory within
 `--kv-persist-budget SIZE` limits the disk space. The directory holds your
 conversations unencrypted.
 
+To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
+local directory and a new output name:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+```
+
+| `--quant` | Size | Experts | N-gram table | Other matrices |
+|---|---:|---|---|---|
+| `bf16` | 113.7 GB | BF16 | BF16 | BF16 |
+| `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
+| `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
+
+`bf16` keeps every matrix value of the source. In all three, the residual
+mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
+the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
+projector; `--text-only` leaves it out. No calibration file is used.
+
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
@@ -324,35 +342,28 @@ For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop
 with the local HF directory to check the main, vision and bundled draft
 headers together. `info` also accepts its metadata-only catalog GGUF.
 
-To preserve the full pinned Inkling checkpoint, including vision and bundled MTP:
+Inkling 2 Mini converts the same way, to one ordinary GGUF:
 
 ```bash
 export HF2Q_UNSAFE_EXPERIMENTS=1
-hf2q convert "$SOURCE" --experimental-family inkling2_loop \
-  --quant inkling2-source-preserved -o inkling.hf2q.json
-hf2q info --model inkling.hf2q.json --experimental-catalog inkling2_loop
-```
-
-`--dry-run` reports the plan without writing or verifying payloads. Conversion
-checks the official weights, uses at most 4 MiB of tensor staging in addition
-to the catalog, tokenizer and I/O buffers, and publishes all three files together.
-Repeat the same command to verify and reuse a matching bundle; it never overwrites
-a stale one. `info` checks local member and tensor digests, not the HF source.
-The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
-This is not a generic peer export or an inference qualification.
-
-For an ordinary Inkling GGUF, use the experimental public-file path instead:
-
-```bash
-export HF2Q_UNSAFE_EXPERIMENTS=1
-hf2q convert "$SOURCE" --experimental-family inkling2_loop \
-  --quant NVFP4 --text-only -o inkling.gguf
+hf2q convert thinkingmachines/Inkling-2-Mini --quant q4_k_m -o inkling.gguf
 hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
 MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
 ```
 
-`--quant Q8_0` is also supported. Conversion is native Rust; the resulting
-GGUF is separate from the source-preserved bundle. Serving also accepts
+A local copy of the source works too: `hf2q convert "$SOURCE" --quant q4_k_m -o inkling.gguf`.
+The official source already stores the experts of layers 0-19 in 4 bits (NVFP4)
+and those of layers 20-23 in 8 bits.
+
+| `--quant` | Experts, layers 0-19 | Experts, layers 20-23 | Other large matrices |
+|---|---|---|---|
+| `q8_0` | Q8_0 | Q8_0 | Q8_0 |
+| `nvfp4` | kept as they are | Q8_0 | Q8_0 |
+| `q4_k_m` | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
+
+`hf2q convert` says which tensors it kept. The vision projector goes to
+`NAME-mmproj.gguf` beside the model, with every source value kept, and is found
+there automatically; `--text-only` leaves it out. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.
@@ -370,10 +381,26 @@ supported when they fit. The launcher uses the same fitting policy unless
 `CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
 growth produces at most one warning per loaded cohort, not a request refusal.
 
-This path remains experimental, not release-qualified. No-header coding-client
-prefix reuse is not yet established; do not assume a follow-up avoids full
-prefill. Public-file intermediate numerical differences remain under
-qualification even where decoded rows and final predictions agree.
+Follow-up requests reuse matching native token prefixes without a client-specific
+session header. Changed messages, images or inference/GLP policy cannot reuse
+incompatible state. `--kv-persist PATH` also enables native restart recovery.
+hf2q creates and reuses its private cache key automatically; keep its state
+directory for restarts. If persistence is unavailable, serving continues with
+in-memory reuse and a warning. Use `--kv-persist-budget` to bound disk use;
+a zero or omitted budget retains the ordinary unbounded-budget meaning.
+Cache writes are best effort: a crash can cost the last turn's reuse and
+require that turn to be read again; conversation history is not lost.
+
+Streaming tool calls announce each call's ID and name as soon as its header is
+known. Validated arguments follow when that call closes, without waiting for
+other parallel calls. If the token limit interrupts a call, SSE can show its
+header without arguments; unary output carries an empty arguments string.
+The response ends with `finish_reason: "length"`; do not execute that
+incomplete call.
+
+This path remains experimental, not release-qualified. Public-file intermediate
+numerical differences remain under qualification even where decoded rows and
+final predictions agree.
 
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
@@ -708,8 +735,8 @@ Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
 on any Apple M5 with macOS 26 or later. Startup says so on a chip hf2q has not
 been tested on. Other Macs run the plain graph, which is slow: prompts take
 long and replies come one token at a time, and startup says so. It has not been
-tested on a real M1 to M4. Vision and GLP keep drafting on;
-grafts and disk persistence do not automatically enable it. If the default
+tested on a real M1 to M4. Vision, GLP and `--kv-persist` keep drafting on;
+`--kv-graft` turns automatic drafting off. If the default
 context and slots do not fit in memory, hf2q lowers them and prints the new
 values before it gives up drafting. Values you set are kept.
 For inflight chat, an omitted completion limit fits the remaining context.
@@ -1297,7 +1324,7 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214, and the startup line says that the model could not be confirmed as
+  Flash-1214 and Gemma 4, and the startup line says that the model could not be confirmed as
   the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
@@ -1306,7 +1333,9 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested file today: Flash-1214.
+embeddings. Tested files today: Flash-1214 and Gemma 4 26B A4B. The Gemma file's
+publisher asks you to accept its terms on Hugging Face and log in before the
+first download; hf2q says so when that is missing.
 
 A file you name is your choice. If it does not say which model it is for, you
 get one warning. hf2q refuses it only when it is damaged, was made for another

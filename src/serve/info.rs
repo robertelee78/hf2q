@@ -69,6 +69,7 @@ pub fn cmd_info(
     report_rejection: bool,
 ) -> Result<()> {
     args.validate_experimental_modifiers()?;
+    args.model = crate::inference::gguf_storage::operand(&args.model);
     super::qwen4_admission::select(&args.model, &mut args.planning.experimental_qwen4_ple);
     if args.planning.experimental_qwen4_ple.is_some() {
         return super::qwen4_admission::info(&args, operator_defaults);
@@ -167,6 +168,16 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         };
         let kv = operator_settings::resolve_kv_cache_budget(args.planning.kv_cache_budget.as_deref(), defaults)
             .map_err(anyhow::Error::msg)?;
+        let persist = operator_settings::resolve_kv_persist_budget(
+            args.planning.kv_persist_budget.as_deref(),
+            defaults,
+        )
+        .map_err(anyhow::Error::msg)?;
+        operator_settings::validate_kv_persist_plan(
+            args.planning.kv_persist_path.as_deref(),
+            persist,
+        )
+        .map_err(anyhow::Error::msg)?;
         println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
         // As serve does: without --mmproj, one that lies beside the model.
         let (projector, automatic) = match &args.mmproj {
@@ -180,7 +191,15 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
             },
         };
         super::api::inkling::native::info_public(
-            args, &file, projector.as_deref(), automatic, context, requested.is_some(), slots, kv.bytes,
+            args,
+            &file,
+            projector.as_deref(),
+            automatic,
+            context,
+            requested.is_some(),
+            slots,
+            kv.bytes,
+            persist.bytes,
         )
     })())
 }
@@ -246,12 +265,8 @@ fn inspect(
         );
     }
     if args.glp.is_some() {
-        anyhow::ensure!(
-            architecture == "deepseek41",
-            "capability_unsupported: --glp inspection requires a deepseek41 target"
-        );
-        // Resolution below shares serve's auto/explicit reference rules,
-        // after the selected generation has passed source admission.
+        // Resolved below, after the file has passed the checks before it.
+        crate::inference::glp::ensure_steerable(&architecture, &args.model)?;
     }
     if let Some(path) = &args.dspark {
         use crate::inference::models::deepseek4::dspark;
@@ -394,11 +409,19 @@ fn inspect(
             Ok((prepared, glp))
         })
     });
+    let mut glp = None;
+    // The V4.1 policy report above covers its own files.
+    if let Some(reference) = args.glp.as_deref().filter(|_| v41.is_none()) {
+        use crate::inference::glp::{admit, BoundGlp, GlpVector};
+        let found = admit(reference, &gguf)?;
+        let alpha = BoundGlp::dose(&GlpVector::from_bytes(&found.bytes)?, args.glp_alpha)?;
+        glp_reference = Some(found.exact(reference));
+        glp = Some(format!("{} alpha={alpha} (inspection only)", found.source.escape_debug()));
+    }
     engine_config.glp_reference = glp_reference;
     let mut fits: Result<()> = Ok(());
     let mut speed = None;
     let mut v41_vision = None;
-    let mut glp = None;
     let mut graft = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         let report = (|| -> Result<String> {

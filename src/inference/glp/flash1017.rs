@@ -46,7 +46,7 @@ impl Policy {
         match self {
             Self::Native(envelope) => Ok(BoundPolicy::Native(envelope.bind_flash1017(device)?)),
             Self::Standard(standard) => Ok(BoundPolicy::Standard(BoundStandard::bind(
-                standard, device,
+                &standard, device,
             )?)),
         }
     }
@@ -102,7 +102,13 @@ pub(crate) fn read_policy(bytes: &[u8], alpha: Option<f32>) -> Result<Policy> {
     if native_namespace(bytes)? {
         read_native(bytes, alpha).map(Policy::Native)
     } else {
-        AdmittedStandard::admit(bytes, alpha)
+        let model = super::standard::support::Geometry {
+            architecture: ARCH_DEEPSEEK41.into(),
+            layers: 40,
+            hidden: HIDDEN,
+            streams: 4,
+        };
+        AdmittedStandard::admit(bytes, alpha, &model)
             .map(Policy::Standard)
             .context("bind Flash-1214 GLP")
     }

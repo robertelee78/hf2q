@@ -7,8 +7,6 @@ pub(crate) mod native;
 mod request;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-pub(crate) use tests::{panel::PanelRequest, GreedyControl};
 
 use super::{
     middleware::{bearer_auth, cors_layer, request_id_layer},
@@ -270,7 +268,7 @@ fn activate(
         .route(
             "/shutdown",
             post(|State(e): State<Arc<Endpoint>>| async move {
-                super::handlers::shutdown(State(e.app.clone())).await
+                super::handlers::shutdown_response(&e.app, e.persistent)
             }),
         )
         .route(
@@ -563,13 +561,26 @@ async fn unary(
                 id: Some(id),
                 call_type: Some(call_type),
                 name: Some(name),
-                arguments: Some(arguments),
+                arguments: None,
             } if index == calls.len() => {
                 calls.push(ToolCall {
                     id,
                     call_type,
-                    function: ToolCallFunction { name, arguments },
+                    function: ToolCallFunction {
+                        name,
+                        arguments: String::new(),
+                    },
                 });
+            }
+            GenerationEvent::ToolCallDelta {
+                index,
+                id: None,
+                call_type: None,
+                name: None,
+                arguments: Some(arguments),
+            } => {
+                let call = calls.get_mut(index).ok_or_else(ApiError::internal_error)?;
+                call.function.arguments = arguments;
             }
             GenerationEvent::Done {
                 finish_reason,

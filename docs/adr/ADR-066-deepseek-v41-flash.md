@@ -1483,6 +1483,35 @@ Priority: High.
 
 Delivery boundary: Reviewed implementation and evidence merged to main for v0.1.40.
 
+**Result, 2026-12-23: not reproduced; nothing was changed.** The stall did not
+appear on mlx-native 0.29.51 in one run near 1M tokens. It was intermittent
+before (three slow seconds in 300), so one run does not prove that it is gone.
+Its cause on published versions is still not proven, and no candidate was tried
+on 0.29.51.
+
+- The run: M5 Ultra 512 GB, UD-Q4_K_XL, four 1M slots, drafting and
+  `--kv-persist` on, a temporary build that logs command times. 1,040,014
+  tokens cold, then a follow-up with 1,040,613 cached; first text after 323.5
+  and 1.43 s. Over 4,799 commands the longest driver scheduling was 13.3 ms.
+  Once the previous command had finished, the next submitted one started on the
+  GPU within 6.4 ms. Wired memory stayed between 327 and 337 GiB. Model file,
+  prompt and scheduler differ from the earlier runs, so the times are not a
+  comparison with them.
+- Two attempts from before 0.29.47 gave no served improvement and stay
+  rejected. With the [background residency refresh delayed](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7889181415),
+  37 of 63 spans had a gap over 1 s, against 3 of 64 without. With
+  [five buffers kept registered](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893217409)
+  there were 10 stalls over 1 s against 1, in one run each.
+- In the measured runs before 0.29.47, long driver scheduling
+  [came together with drops of the host's wired memory](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893612242)
+  of about 124 to 200 GiB. The remaining stall on 0.29.47 also came with such a
+  drop, but driver scheduling was not measured there. The residency request that
+  0.29.47 added stays in place.
+- Separate from this stall: hf2q's commands left the GPU without work for about
+  36 s of the run, in 245 gaps over 50 ms. Nearly all of that time was before
+  hf2q submitted its next command. One `--kv-persist` save explains 1.3 s of it;
+  the rest is not traced.
+
 ### G6s. Extend long-context robustness evidence
 
 Outcome: Unfinished G6 robustness questions have explicit, independently
@@ -1520,6 +1549,32 @@ Predecessors: G6.
 Priority: High.
 
 Delivery boundary: Reviewed robustness receipts and any required fixes merged to main for v0.1.40.
+
+**Result, 2026-12-23: no isolation, lineage or cache fault found.** M5 Ultra
+512 GB, UD-Q4_K_XL, four slots, greedy, drafting on. `--kv-persist` no longer
+turns drafting off.
+
+- The original copy request still scores 3 of 4 with drafting, without it, and
+  cold one at a time; the explicit control scores 4 of 4. All answers are the
+  same as on December 18. The miss, 428550475, is a code in that request's own
+  prompt, so it is model behavior and not another slot's data.
+- One scripted session: 2K, 8K, 20K and 45K conversations at once, the 20K
+  answer cancelled, a fifth 6K conversation on the four slots, each continued
+  twice. Every answer had its own code word and no other conversation's. The
+  last answers after an eviction equal their cold runs, 5 of 5.
+- The same session with `--kv-persist` and a restart: every conversation
+  resumed from disk with 99% of its tokens. Resumed at the same token, disk and
+  memory gave identical text and log-probabilities, 5 of 5 answers of 400 tokens.
+- A resumed answer can still be worded differently from a cold run. The output
+  head rounds scores to bfloat16, in steps of 0.125 from 16 to 32 and 0.25 from
+  32 to 64. The two likeliest tokens were at most 0.5 apart at the first
+  difference between disk and cold. Two cold runs that only read the last 22
+  tokens separately also differ, 5 of 5, with gaps up to 1.25.
+- With `--kv-persist`, each turn ends with a save that blocks all writing.
+  Measured saves took 64 to 73 ms at 45K tokens and 1.23 and 1.27 s near 1M.
+- No device, artifact, modifier or seven/eight-row verifier is newly admitted.
+  The [unretained-reference failure](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7889439087)
+  stays excluded: that variable still turns the pipelined submission off.
 
 ### G7. Match mlx-serve's fast served execution
 
@@ -3815,6 +3870,17 @@ Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded 
 Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
 
 Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
+
+Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abliterated-GLP-27-L3-29-a0.5`, run on a renamed Unsloth UD-IQ2_XXS file with three-turn omp coding tasks, one run per cell.
+
+| | Result | Time | Follow-ups without cache |
+|---|---|---|---|
+| Thinking off, 1 agent | pass | 28 s | 0 of 13 |
+| Thinking off, 4 agents | 4 of 4 | 47 s | 0 of 52 |
+| Thinking on, 1 agent | pass | 72 s | 0 of 16 |
+| Thinking on, 4 agents | 4 of 4 | 187 s | 0 of 61 |
+
+No reasoning appeared as answer text. One answer looped inside its thinking to the 8,192-token limit, at temperature 0. Steering costs about 3% decode speed (119.5 against 123.5 tokens/s, median of six answers). The repository is gated: without an accepted licence and a login, bare `--glp` stops and says how to get access.
 
 Repository ownership: hf2q.
 
