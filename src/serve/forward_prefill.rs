@@ -71,8 +71,25 @@ fn gemma_use_batched_slot_prefill(
     prompt_len: usize,
     cached_tokens: usize,
 ) -> bool {
-    (cached_tokens > 0 || gemma_slot_prefill_batched_work_eligible(prompt_len, false))
-        && std::env::var("HF2Q_PREFILL_SLOT_BATCHED").as_deref() != Ok("0")
+    // Only the batched path can read rows that the slot already holds.
+    cached_tokens > 0
+        || (gemma_slot_prefill_batched_work_eligible(prompt_len, false)
+            && std::env::var("HF2Q_PREFILL_SLOT_BATCHED").as_deref() != Ok("0"))
+}
+
+/// First row to read for the rows `start..end` of a slot. The full-TQ cache
+/// (`HF2Q_HYBRID_KV=0`) and the 4-bit cache (`HF2Q_TQ_CODEBOOK_BITS=4`) cannot
+/// append more than a few text rows to rows they hold, so they read the prompt
+/// from its beginning.
+pub(crate) fn gemma_slot_prefill_start(start: usize, end: usize, has_soft_tokens: bool) -> usize {
+    let appends = INVESTIGATION_ENV.use_dense
+        || (INVESTIGATION_ENV.hybrid_kv
+            && crate::serve::api::tq_packed_descriptor::effective_gemma_tq_codebook_bits() != 0);
+    if appends || (!has_soft_tokens && end - start < GEMMA_SLOT_BATCHED_PREFILL_MIN_TOKENS) {
+        start
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
