@@ -508,7 +508,9 @@ fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) 
         Some(path) => path,
         None => hub
             .download(&reference, default.filename)
-            .with_context(|| format!("download the tested GLP file for {name}"))?,
+            .with_context(|| {
+                format!("download the tested GLP file for {name} (or use a file you have with --glp PATH)")
+            })?,
     };
     let glp = read(&path, default.url(), default.url())?;
     if hex::encode(Sha256::digest(&glp.bytes)) != default.sha256 {
