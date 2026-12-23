@@ -462,8 +462,8 @@ impl Archive {
         )
     }
 
-    /// The size of the largest saved image that goes further into this prompt
-    /// than `held`. Reads headers only; `find` still authenticates a load.
+    /// What staging the largest saved image takes that goes further into this
+    /// prompt than `held`. Reads headers only; `find` authenticates a load.
     pub(super) fn holds_more(
         &self,
         t: &Target<'_>,
@@ -477,7 +477,7 @@ impl Archive {
             let prefix = input.through(candidate(&entry.file, input, held)?)?;
             let frame = Frame::new(t, identity, session, prefix).ok()?;
             let same = frame.bytes().ok()? == entry.bytes && frame.same_prefix(&entry.file);
-            same.then(|| usize::try_from(entry.bytes).ok())?
+            same.then_some(frame.layout.bytes)
         });
         more.max()
     }
