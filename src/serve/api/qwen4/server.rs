@@ -14,11 +14,16 @@ use pool::Pool;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    io::Write,
     net::TcpListener,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering::Release},
+    time::Duration,
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::{
+    signal::unix::{signal, Signal, SignalKind},
+    sync::{Mutex, Semaphore},
+};
 
 pub(in crate::serve) struct Model {
     pub id: String,
@@ -222,6 +227,33 @@ async fn deferred(
     .await
 }
 
+/// Returns the name of the signal.
+async fn asked_to_stop(signals: &mut [Signal; 2]) -> &'static str {
+    let [interrupt, terminate] = signals;
+    tokio::select! {
+        _ = interrupt.recv() => "SIGINT",
+        _ = terminate.recv() => "SIGTERM",
+    }
+}
+
+/// The first request to stop finishes what is being saved, which may take a
+/// slow disk some time. The second one ends the process at once.
+async fn stop_now(mut signals: [Signal; 2], saves: bool) {
+    let second = asked_to_stop(&mut signals);
+    if tokio::time::timeout(Duration::from_secs(1), second).await.is_err() {
+        if saves {
+            // A terminal that takes no output must not hold up the second one.
+            std::thread::spawn(|| {
+                let line = "saving the last conversation, press Ctrl-C again to quit without it";
+                let _ = writeln!(std::io::stderr(), "{line}");
+            });
+        }
+        asked_to_stop(&mut signals).await;
+    }
+    // SAFETY: only ends the process. What is on disk survives a kill.
+    unsafe { libc::_exit(130) }
+}
+
 pub(in crate::serve) fn serve(
     listener: TcpListener,
     state: AppState,
@@ -231,6 +263,7 @@ pub(in crate::serve) fn serve(
     quiet: bool,
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
+    let saves = config.kv_persist_dir.is_some();
     let service = Arc::new(Service {
         pending: Arc::new(Semaphore::new(config.queue_capacity)),
         state: state.clone(),
@@ -300,13 +333,16 @@ pub(in crate::serve) fn serve(
     listener.set_nonblocking(true)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let signal = service.clone();
+        let stopping = service.clone();
+        let mut signals = [signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?];
         state.mark_ready_for_gen();
         let result = axum::serve(listener, routes)
             .with_graceful_shutdown(async move {
-                crate::serve::shutdown_signal().await;
-                signal.shutdown.store(true, Release);
-                signal.state.mark_not_ready();
+                let name = asked_to_stop(&mut signals).await;
+                stopping.shutdown.store(true, Release);
+                stopping.state.mark_not_ready();
+                tokio::spawn(stop_now(signals, saves));
+                tracing::info!("received {name}, shutting down");
             })
             .await;
         service.shutdown.store(true, Release);
