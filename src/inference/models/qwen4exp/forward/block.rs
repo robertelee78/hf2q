@@ -265,8 +265,10 @@ impl Run<'_, '_, '_> {
     pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams) -> Result<()> {
         self.settle(x, Some(&w.get(keys[0])?.data))?;
         let (s, rows) = (self.s, self.rows);
+        self.pass.stage("hc-streams")?; // DBG
         let down = w.get(keys[1])?;
         self.pass.lin(down, &s.b["norm"], &s.b["down"], rows)?;
+        self.pass.stage("hc-down")?; // DBG
         self.pass.barrier();
         self.pass.run(
             "q4_low",
@@ -276,6 +278,7 @@ impl Run<'_, '_, '_> {
         )?;
         self.pass.barrier();
         self.pass.lin(w.get(keys[2])?, &s.b["low"], &s.b["up"], rows)?;
+        self.pass.stage("hc-up")?; // DBG
         self.pass.barrier();
         self.pass.run(
             "q4_mix",
@@ -310,7 +313,7 @@ impl Run<'_, '_, '_> {
 
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
         self.read(w, ATTN, x)?;
-        self.pass.stage("hc")?; // DBG
+        self.pass.stage("hc-mix")?; // DBG
         self.probe(&format!("L{layer} attn-read"), &[x.at, "norm", "down", "low", "coeff", "up", "mixed"])?;
         if (layer + 1) % 4 == 0 || layer == LAYERS {
             self.heads(w, layer)?;
@@ -322,10 +325,10 @@ impl Run<'_, '_, '_> {
         self.pass.stage(if (layer + 1) % 4 == 0 { "qsa-out" } else { "gdn-out" })?; // DBG
         self.probe(&format!("L{layer} attn"), &["wide", "rates", "core", "index", "query", "ranker", "gated", "branch"])?;
         self.read(w, FFN, x)?;
-        self.pass.stage("hc")?; // DBG
+        self.pass.stage("hc-mix")?; // DBG
         self.probe(&format!("L{layer} ffn-read"), &[x.at, "mixed"])?;
         self.experts(w)?;
-        self.pass.stage("moe-down")?; // DBG
+        self.pass.stage("moe-sum")?; // DBG
         self.probe(&format!("L{layer} ffn"), &["router", "ids", "weights", "shared", "active", "base", "gate", "lift", "routed", "branch"])?;
         x.pending = true;
         Ok(())
@@ -344,6 +347,7 @@ impl Run<'_, '_, '_> {
         self.pass.lin(w.get("attn_qkv_gate.weight")?, &s.b["mixed"], &s.b["wide"], rows)?;
         self.pass.lin(w.get("ssm_beta_alpha.weight")?, &s.b["mixed"], &s.b["rates"], rows)?;
         self.pass.barrier();
+        self.pass.stage("gdn-lin")?; // DBG
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
             self.pass.run(
@@ -389,6 +393,7 @@ impl Run<'_, '_, '_> {
             ],
             Size::Threads(rows * 1024, 1, 32),
         )?;
+        self.pass.stage("gdn-norm")?; // DBG
         self.pass.barrier();
         self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["branch"], rows)
     }
@@ -601,6 +606,7 @@ impl Run<'_, '_, '_> {
         )?;
         self.pass.barrier();
         self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
+        self.pass.stage("moe-exp")?; // DBG
         self.pass.barrier();
         self.pass.run(
             "q4_sum",

@@ -591,7 +591,7 @@ fn prof(at: usize) {
             let e = by.entry(c.label.clone()).or_default();
             *e = (e.0 + (c.gpu_end_s - c.gpu_start_s) * 1e3, e.1 + 1);
         }
-        if *n % 50 == 0 || at - 6 > SMALL && *n % 4 == 0 {
+        if *n % 50 == 0 || at - 6 > SMALL {
             let mean: Vec<_> = sum.iter().map(|v| v / *n as f64).collect();
             eprintln!("PROF rows={} n={n} encode/wait/sample/trail/draft/publish | gpu span disp barr cmds {mean:.2?}", at - 6);
             let mut by: Vec<_> = by.iter().map(|(l, v)| (l.as_str(), v.0 / *n as f64, v.1 / *n)).collect();
