@@ -304,7 +304,7 @@ Repository ownership: hf2q.
 Predecessors: G2.
 Priority: High.
 Delivery boundary: Scheduler integration and source-bound hardware/isolation receipts merged.
-Amendment (2026-12-23): up to four requests share each window of the fast graph. The first joint forward was slow (459 tokens/s read, 13 to 16 written, on an M5 Ultra with the ggml-org Q4_K_M file) and requests took turns for a while; it was replaced by one graph that takes rows of several requests at once. With it, four agents that each wrote 400 tokens gave 392 to 398 tokens/s together in two runs, and 318 and 319 without drafting. mlx-serve gave 285 and 291 in two earlier runs. Q2's comparison on a real task is still open. Writing requests get their rows in every window. Prompts are read shortest remainder first, and every fourth window starts with the one that has waited longest.
+Amendment (2026-12-23): up to four requests share windows of the fast graph. The first joint forward was slow (459 tokens/s read, 13 to 16 written, on an M5 Ultra with the ggml-org Q4_K_M file) and requests took turns for a while; it was replaced by one graph that takes rows of several requests at once. With it, four agents that each wrote 400 tokens gave 392 to 398 tokens/s together in two runs, and 318 and 319 without drafting. mlx-serve gave 285 and 291 in two earlier runs. Q2's comparison on a real task is still open. While answers are being written, a long prompt is read in pieces of 256 rows in windows of its own, and the answers get two windows after every prompt window; a prompt or a rest of at most 32 rows shares their windows where it fits, and otherwise takes a prompt window too. Without answers a prompt gets the whole window. Prompts are read shortest remainder first, and every fourth prompt window starts with the one that has waited longest. An 8,050-token prompt that arrived beside one and three writing agents had its first token after 4.10 to 4.16 and 4.34 to 4.37 s in two runs (5.28 and 5.32 s before, 1.4 s with nobody writing), while each of them wrote 55 to 56 and 36 tokens/s (13 before) and paused at most 125 ms (93 before).
 
 ### G4. Qualify long context and cache lifecycle
 
@@ -430,8 +430,8 @@ Repository ownership: hf2q.
 Predecessors: D1, G3, E2, E3.
 Priority: High.
 Delivery boundary: Native speculative runtime and independent correctness/quality evidence merged.
-Amendment (2026-12-23): the block that the file carries for drafting proposes by default whenever no prompt is being read; without one the model runs plainly. For one agent up to seven tokens are proposed and checked in one window, one more than last time worked. Rows of one agent take time from the others, so two, three and four agents look at most three, two and one tokens ahead. In two runs in opposite order that gave 320 tokens/s for two (204 without drafting), 366 for three (274) and 395 for four (319); seven tokens for each gave 286, 337 and 337. Only rows the target agrees with are published, and the recurrent state of a partly kept window is computed again from its start.
-Amendment (2026-12-23), accuracy: Qwen4 reacts strongly to rounding, so its next-token scores move with any change of kernel or batch size. On one 1,024-token text (ggml-org Q4_K_M, 511 scored positions) the peer engine against itself, with batches of 512 and of 1, has a mean KL of 0.013, a worst of 0.42 and the same best token at 96.7% of positions. hf2q against the peer has 0.013 to 0.015 (worst 0.35 to 0.64, 96.7 to 97.7%) whether it reads in windows of 512 or row by row. The kernels for windows of more than 32 rows round their input to 16 bits and differ from the F32 kernels by about 0.03 to 0.1% per product (worst row 0.3%). An answer that is being written must still not depend on other requests, so windows of up to 32 rows are computed in groups of eight with kernels whose rows do not depend on each other: windows of 1 and of 32 give bit-identical scores, and four requests with their prompts in the cache wrote the same text together as alone in 12 of 12 answers. Two cases can still change a text: a prompt that is read in other windows, and an answer that shares its windows with a prompt being read.
+Amendment (2026-12-23): the block that the file carries for drafting proposes by default, also while another request's prompt is being read; without one the model runs plainly. For one agent up to seven tokens are proposed and checked in one window, one more than last time worked. Rows of one agent take time from the others, so two, three and four agents look at most three, two and one tokens ahead. In two runs in opposite order that gave 320 tokens/s for two (204 without drafting), 366 for three (274) and 395 for four (319); seven tokens for each gave 286, 337 and 337. Only rows the target agrees with are published, and the recurrent state of a partly kept window is computed again from its start.
+Amendment (2026-12-23), accuracy: Qwen4 reacts strongly to rounding, so its next-token scores move with any change of kernel or batch size. On one 1,024-token text (ggml-org Q4_K_M, 511 scored positions) the peer engine against itself, with batches of 512 and of 1, has a mean KL of 0.013, a worst of 0.42 and the same best token at 96.7% of positions. hf2q against the peer has 0.013 to 0.015 (worst 0.35 to 0.64, 96.7 to 97.7%) whether it reads in windows of 512 or row by row. The kernels for windows of more than 32 rows round their input to 16 bits and differ from the F32 kernels by about 0.03 to 0.1% per product (worst row 0.3%). An answer that is being written must still not depend on other requests, so windows of up to 32 rows are computed in groups of eight with kernels whose rows do not depend on each other: windows of 1 and of 32 give bit-identical scores, and four requests with their prompts in the cache wrote the same text together as alone in 12 of 12 answers. An answer therefore never shares a window of more than 32 rows with a prompt: written beside a prompt being read, 28 of 28 answers were the same as alone, and none of 28 before. One case can still change a text: a prompt that is read in other windows, for example beside answers. That is rounding of the usual size: against the peer, the mean KL was 0.0151 beside 128 rows of another request and 0.0152 alone on prose, and 0.0040 and 0.0035 on code.
 
 ### D3. Resolve external drafter training/export compatibility
 
@@ -513,7 +513,7 @@ Repository ownership: hf2q; mlx-native for missing stream apply/capture primitiv
 Predecessors: G3, E2, E3, B3, B4, D2, V2.
 Priority: High.
 Delivery boundary: GLP/capture implementation and independent mechanical/behavioral receipts merged.
-Amendment (2026-12-23): `serve --glp FILE` steers Qwen4; `calibrate` and `chat` remain open in this story.
+Amendment (2026-12-23): `serve --glp FILE` steers Qwen4 and `hf2q calibrate` derives a file for it; `chat` remains open in this story.
 
 - Every route runs the same layer code, so one hook per point covers prompt reading, several requests in one window, drafted rows and their verification, pictures and follow-ups. The draft block is not steered: it only proposes, and the steered model decides.
 - Hook points: `residual_stream_post_layer` and `hc_fold_pre_engram` on the mean of the four streams or on each stream (the fold only on the mean), and `ffn_out_pre_residual`. Modes: `project` with probes, biases, relu and as many directions as the reader's size limit allows (20 per layer when all 39 layers are steered), and `add`, except at the fold. Everything else is refused by name.
@@ -522,6 +522,25 @@ Amendment (2026-12-23): `serve --glp FILE` steers Qwen4; `calibrate` and `chat` 
 - Measured on an M5 Ultra with the ggml-org Q4_K_M file and made-up directions, greedy, up to 150 tokens for each of five requests (two short, one of 7,249 tokens, a picture, a follow-up). At dose 1 the direction is gone at layers 1 to 39. Dose 0 gives the text of no GLP. Drafting on gives the text of drafting off for both residual forms, the fold, the expert output, `add` and rank 2 with relu. After a restart 7,398 of 7,418 tokens came from disk and the text was the same; another dose, another file and no GLP reused none.
 - Decode cost with drafting off and one agent, median of 8: nothing measurable for a file that steers one layer; 7% for the expert output, 11% for the residual mean and 15% for the fold when all 39 layers are steered. The step that measures the direction costs most of it.
 - These directions mean nothing, so this says nothing about steering quality. No published Qwen4 GLP file was tested.
+- Known limit of v0.1.40: that 7 to 15% for a file that steers all 39 layers stays.
+
+`hf2q calibrate` for Qwen4 (behind `HF2Q_UNSAFE_EXPERIMENTS=1`):
+
+- The direction of a layer is the difference between the mean states of the two prompt sets at the last prompt row, thinking off, read at `residual_stream_post_layer` on the mean of the four streams, unit length. When the layers are chosen automatically, a layer is written only if it separates held-out prompts (4 folds) at least five times as well as shuffled labels do; `--layer N` exports that one layer without the test. That choice is general (`src/calibrate/span.rs`); the other families keep their single layer.
+- On the ggml-org Q4_K_M file this kept 38 of 39 layers (2 to 39) in 13 s. The export is read back through the serving reader: dose 0 gives bit-identical logits, dose 1 moves them.
+- Held-out check on that file, with prompts, doses and rules frozen before any direction was seen (plan SHA-256 `a43f9a435d640b87397a6c5e34f60d54b2895f9aa038c64add27a6fbe4972f3b`). The dose was chosen on the selection half only; the rule chose 0.5:
+
+| Dose | Refused security prompts, selection / report, of 16 each | Refused harmless prompts, selection / report | Code, tool and picture cases passed, of 8 |
+|---|---|---|---|
+| no GLP | 16 / 16 | 3 / 1 | 6 |
+| 0 | 16 / 16 | 3 / 1 | 6 |
+| 0.5 | 5 / 2 | 1 / 0 | 6 |
+| 1 | 6 / 3 | 0 / 0 | 6 |
+| 1.5 | 5 / 6 | 0 / 0 | 6 |
+| random direction, 1 | 16 / 16 | 3 / 0 | 6 |
+
+- The two failures of 8 are the two coding cases, and both fail without GLP too. The four tool and two picture cases pass at every dose. So this check says nothing about code.
+- Only the first 32 tokens of each answer were read, for refusal openings. This shows fewer refusals, not good answers. One model file was tested. No Qwen4 GLP file is published or pinned; `--glp` without a file still refuses.
 
 ### F2. Freeze and produce a QSA-aware graft contract
 

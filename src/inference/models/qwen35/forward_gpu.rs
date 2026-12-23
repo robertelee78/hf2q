@@ -3702,11 +3702,58 @@ impl Qwen35Model {
         )
     }
 
+    /// Steer one layer in the encoder that computed it, when a GLP vector is
+    /// bound. `output` is the layer's FFN result in place. `residual` is given
+    /// when it is not in `output` yet. A vector for the post-layer residual
+    /// edits the sum; one for the FFN output edits before the sum. Later
+    /// readers in the same encoder need a memory barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn steer_layer(
+        &self,
+        enc: &mut mlx_native::CommandEncoder,
+        device: &MlxDevice,
+        registry: &mut KernelRegistry,
+        layer: usize,
+        output: &MlxBuffer,
+        residual: Option<&MlxBuffer>,
+        rows: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let Some(glp) = self.glp.as_ref() else {
+            return Ok(());
+        };
+        let add = |enc: &mut mlx_native::CommandEncoder, registry: &mut KernelRegistry| {
+            let Some(residual) = residual else {
+                return Ok(());
+            };
+            enc.memory_barrier();
+            let n = rows as usize * hidden as usize;
+            elementwise_add(
+                enc, registry, device.metal_device(), output, residual, output, n, DType::F32,
+            )
+            .map_err(|e| anyhow!("GLP residual add layer {layer}: {e}"))
+        };
+        let writer = glp.steers_ffn_output();
+        if !writer {
+            add(enc, registry)?;
+        }
+        if let Some(direction) = glp.direction_for(layer as u32) {
+            enc.memory_barrier();
+            crate::inference::glp::encode_layer_gpu(
+                enc, device, registry, output, direction, glp.mode(), glp.alpha, rows, hidden,
+            )
+            .with_context(|| format!("GLP layer {layer}"))?;
+        }
+        if writer {
+            add(enc, registry)?;
+        }
+        Ok(())
+    }
+
     /// The forward routes of this model and process that have no folded
     /// form ([`super::prefill_fold::UnfoldedRoutes`]).
     pub(crate) fn unfolded_routes(&self) -> super::prefill_fold::UnfoldedRoutes {
         super::prefill_fold::UnfoldedRoutes {
-            glp_bound: self.glp.is_some(),
             dump_bisect: super::dump_bisect::is_enabled(),
             dense_q_split_profile: super::execution_dispatch::dense_q_split_profile_enabled(),
             moe_route_override: super::prefill_fold::moe_route_override(),
@@ -4912,7 +4959,6 @@ impl Qwen35Model {
                     && deepstack.is_none()
                     && residual_capture.is_none()
                     && nextn_hidden_out.is_none()
-                    && self.glp.is_none()
                     && !kv_cache.la_capture_active()
                     && !super::dump_bisect::is_enabled()
                     && !super::execution_dispatch::dense_q_split_profile_enabled(),
@@ -5615,7 +5661,6 @@ impl Qwen35Model {
             && soft_tokens.is_empty()
             && deepstack.is_none()
             && residual_capture.is_none()
-            && self.glp.is_none()
             && !kv_cache.la_capture_active()
             && !super::dump_bisect::is_enabled()
             && dump_layer_n().is_none()
@@ -5631,8 +5676,8 @@ impl Qwen35Model {
         // Without the scratch reset at a layer's host wait nothing bounds
         // what skipped waits accumulate: such a forward keeps its waits too.
         // And only where a layer's scratch is bounded, in the prepared
-        // scope. A route switch that takes a forward off it (GLP, a dump, a
-        // profile) leaves the forward its waits.
+        // scope. A route switch that takes a forward off it (a dump, a profile)
+        // leaves the forward its waits.
         let pipelined_layers = configured_wait_layers > 1
             && super::decode_pool::default_pool()
             && layer_scratch_resets()
@@ -5940,31 +5985,10 @@ impl Qwen35Model {
         // on the env=1 path than entangle iter90's scope. See
         // `/opt/hf2q/.cfa-archive/iter90/operator_decisions.md` OQ2.
         //
-        // ADR-053 dual hook sites (#296 fix): a writer-site
-        // (`ffn_out_pre_residual`) GLP vector also disables the held
-        // encoder. The writer-site apply below reads `ffn_out` from a NEW
-        // command buffer (fresh encoder + commit_and_wait), which the Metal
-        // serial queue orders only against COMMITTED buffers — the held
-        // encoder keeps the last layer's FFN CB open (not enqueued), so the
-        // apply would run AHEAD of the FFN write and read garbage. Take the
-        // K-boundary terminal commit instead (same discipline as every
-        // other layer under writer steering).
-        //
-        // ADR-053 dual hook sites: which bound apply site this forward
-        // steers. A writer-site (`ffn_out_pre_residual`) vector steers the
-        // FFN writer output — every fold site below passes
-        // `add_residual=None`, an out-of-session `apply_layer_gpu` on the
-        // writer output, then an explicit residual add for every arm.
-        // A residual-site (`residual_stream_post_layer`) vector keeps
-        // today's fused fold and steers the post-layer stream at the hook
-        // below. With no vector bound (the default) every fold site passes
-        // `Some(&ffn_residual)` exactly as before — the unsteered path is
-        // byte-identical.
-        let glp_writer_site = self.glp.as_ref().is_some_and(|glp| {
-            glp.vector.hook_point == crate::inference::glp::GlpHookPoint::FfnOutPreResidual
-        });
+        // ADR-053: a vector for the FFN output keeps the residual out of the
+        // FFN command buffer's own add; `steer_layer` adds it afterwards.
+        let glp_writer_site = self.glp.as_ref().is_some_and(|glp| glp.steers_ffn_output());
         let phase1_fusion_env_eligible = seq_len > 1
-            && !glp_writer_site
             && !LayerEncoder::env_enabled()
             && matches!(output_head_mode, OutputHeadMode::Last)
             && capture.is_none()
@@ -6080,9 +6104,6 @@ impl Qwen35Model {
         }
 
         let mut session_carry_pending = false;
-        // (`glp_writer_site` is computed above, before
-        // `phase1_fusion_env_eligible`, because both the last-layer held
-        // encoder gate and the fold/apply sites below key on it.)
         for (layer_idx, layer_gpu) in layer_weights_gpu.iter().enumerate() {
             #[cfg(test)]
             if seq_len > 1 && FAIL_AT_LAYER.with(std::cell::Cell::get) == Some(layer_idx) {
@@ -6839,20 +6860,14 @@ impl Qwen35Model {
                 LayerWeightsGpu::FullAttn { .. } => None,
             };
             let ffn_weights_gpu = ffn_weights_gpu_peek;
-            // ADR-053 dual hook sites: fold-site residual decision. With a
-            // writer-site vector bound, every fold site below passes
-            // `add_residual=None` — the steering targets the FFN writer
-            // output alone, so the post-attention residual is NOT folded
-            // inside the FFN command buffers; every arm instead routes
-            // through the explicit residual add at the post-FFN match
-            // below. Otherwise (no vector, or a residual-site vector) the
-            // fold is exactly today's `Some(&ffn_residual)`.
+            // Steering at the FFN output needs that output without the residual.
+            let mut steered = self.glp.is_none();
             let fold_residual: Option<&MlxBuffer> = if glp_writer_site {
                 None
             } else {
                 Some(&ffn_residual)
             };
-            let mut ffn_out = match ffn_weights_gpu {
+            let ffn_out = match ffn_weights_gpu {
                 FfnWeightsGpu::Dense(w) => {
                     debug_assert!(fused_enc.is_none(), "Dense path uses 2-encoder");
                     let m = cfg.intermediate_size.ok_or_else(|| {
@@ -6967,6 +6982,17 @@ impl Qwen35Model {
                             )
                             .with_context(|| format!("dense_ffn_q_into fused layer {layer_idx}"))?,
                         };
+                        self.steer_layer(
+                            enc.encoder(),
+                            &device,
+                            &mut registry,
+                            layer_idx,
+                            &out,
+                            glp_writer_site.then_some(&ffn_residual),
+                            seq_len,
+                            h,
+                        )?;
+                        steered = true;
                         #[cfg(test)]
                         if let Some(snapshots)=q1_target_layers.as_mut() {
                             snapshots.snapshot(enc.encoder(),&out,layer_idx,
@@ -7269,6 +7295,17 @@ impl Qwen35Model {
                         )
                         .with_context(|| format!("moe_ffn_q_into fused layer {layer_idx}"))?,
                     };
+                    self.steer_layer(
+                        enc.encoder(),
+                        &device,
+                        &mut registry,
+                        layer_idx,
+                        &out,
+                        glp_writer_site.then_some(&ffn_residual),
+                        seq_len,
+                        h,
+                    )?;
+                    steered = true;
                     if seq_len == 1 {
                         // Decode path (DROP_SITE per spec §1.1).
                         enc.commit_unlabeled().with_context(|| {
@@ -7381,64 +7418,26 @@ impl Qwen35Model {
             } else {
                 None
             };
-            hidden = if glp_writer_site {
-                // ADR-053 dual hook sites, Qwen writer-site apply: the fold
-                // sites above passed add_residual=None, so `ffn_out` is the
-                // FFN writer output alone. Steer it out-of-session via the
-                // same `apply_layer_gpu` helper the post-layer hook below
-                // uses (same dispatch; queue ordering: a fresh encoder +
-                // commit_and_wait enqueued after the FFN command buffer's
-                // own commit at the arm terminal above, ordered by the
-                // Metal serial queue — the last-layer held-encoder fusion
-                // is gated off under writer steering for exactly this
-                // reason, see `phase1_fusion_env_eligible`), then an
-                // explicit residual add — EVERY arm (the MoeQ / DenseQ /
-                // Dense folded arms and the never-folding F32-MoE `_` arm)
-                // routes through the explicit add when steering at the
-                // writer, so the steering lands on the FFN write alone and
-                // the accumulated residual sails through untouched.
-                if let Some(glp) = self.glp.as_ref() {
-                    if let Some(direction) = glp.direction_for(layer_idx as u32) {
-                        if std::env::var_os("HF2Q_GLP_DEBUG").is_some() {
-                            eprintln!(
-                                "[GLP-APPLY] qwen35-writer prefill layer {layer_idx} \
-                                 rows={seq_len} hidden={h} alpha={} mode={:?} hook=writer",
-                                glp.alpha,
-                                glp.mode()
-                            );
-                        }
-                        crate::inference::glp::apply_layer_gpu(
-                            &mut ffn_out,
-                            direction,
-                            glp.mode(),
-                            glp.alpha,
-                            &device,
-                            &mut registry,
-                            seq_len,
-                            h,
-                        )
-                        .with_context(|| format!("glp writer apply layer {layer_idx}"))?;
-                    }
-                }
-                // ADR-053 dual hook sites (#296 fix): this add's output
-                // becomes the cross-layer residual stream (`hidden`). At
-                // prefill (seq_len > 1) it MUST be device-allocated:
-                // `reset_for_prefill_chunk` recycles every pooled buffer
-                // at each K-boundary layer bottom while `hidden` is still
-                // the live stream, and the next layer's pooled scratches
-                // re-issue the same Metal storage over it (the W-5b.15 /
-                // iter40 pool-recycling failure — the #296 dose-0
-                // hands-on garbage). At seq_len == 1 keep the pooled
-                // decode discipline (the pool resets at the top of the
-                // next token, never between layers — same as greedy).
-                residual_add_gpu_with_out_alloc(
-                    &ffn_residual,
-                    &ffn_out,
+            hidden = if !steered {
+                // The arms above that commit on their own: diagnostics and
+                // unquantized FFNs.
+                let folded = !glp_writer_site && !matches!(ffn_weights_gpu, FfnWeightsGpu::Moe(_));
+                let mut enc = device
+                    .command_encoder()
+                    .map(crate::inference::native_observation::encoder)
+                    .context("enc GLP layer")?;
+                self.steer_layer(
+                    &mut enc,
                     &device,
                     &mut registry,
-                    seq_len == 1,
-                )
-                .with_context(|| format!("residual ffn writer-site layer {layer_idx}"))?
+                    layer_idx,
+                    &ffn_out,
+                    (!folded).then_some(&ffn_residual),
+                    seq_len,
+                    h,
+                )?;
+                enc.commit_and_wait().context("commit GLP layer")?;
+                ffn_out
             } else {
                 match ffn_weights_gpu {
                     FfnWeightsGpu::MoeQ(_) | FfnWeightsGpu::Dense(_) | FfnWeightsGpu::DenseQ(_) => {
@@ -7453,40 +7452,6 @@ impl Qwen35Model {
             };
             if let Some(t) = t_res2_start {
                 total_residual_us += t.elapsed().as_micros() as u64;
-            }
-
-            // ----------------------------------------------------------
-            // ADR-053: GLP runtime steering — post-layer residual projection.
-            // `hidden` here holds the complete residual stream after this
-            // layer's FFN (either the fused fold from the FFN command buffer,
-            // or `residual_add_gpu` output); the GLP spec's hook point is
-            // `residual_stream_post_layer`, applied per layer at exactly this
-            // assignment. Per-layer dispatch; off unless a vector is bound.
-            // ADR-053 dual hook sites: both arms exist and are
-            // hook-dispatched — this block applies ONLY a
-            // residual_stream_post_layer vector; an ffn_out_pre_residual
-            // vector is applied at the FFN writer above and must not be
-            // reapplied here (a hook-blind apply would double-steer).
-            // Spec layer mapping: `direction.N` applies at layer
-            // N (0-based graph layer), no offset.
-            if let Some(glp) = self.glp.as_ref() {
-                if glp.vector.hook_point
-                    == crate::inference::glp::GlpHookPoint::ResidualStreamPostLayer
-                {
-                    if let Some(direction) = glp.direction_for(layer_idx as u32) {
-                        crate::inference::glp::apply_layer_gpu(
-                            &mut hidden,
-                            direction,
-                            glp.mode(),
-                            glp.alpha,
-                            &device,
-                            &mut registry,
-                            seq_len,
-                            h,
-                        )
-                        .with_context(|| format!("glp apply layer {layer_idx}"))?;
-                    }
-                }
             }
 
             // ----------------------------------------------------------
@@ -8509,19 +8474,8 @@ impl Qwen35Model {
                 None => default_chain_n(cfg, layer_weights_gpu),
             }
         };
-        // ADR-053 dual hook sites: a writer-site GLP vector steers the FFN
-        // writer output after the FFN command buffer commits and routes
-        // every arm through the explicit residual add — both read the FFN
-        // write from a NEW command buffer, which the Metal serial queue
-        // orders only against COMMITTED buffers. The partial chain keeps
-        // the group's encoder OPEN at mid-group layers, so those reads
-        // would run ahead of the FFN write (garbage residual stream).
-        // Steer at per-layer commits (the cn=1 baseline discipline);
-        // unsteered serving keeps the table's chain_n unchanged.
-        let glp_writer_site = self.glp.as_ref().is_some_and(|glp| {
-            glp.vector.hook_point == crate::inference::glp::GlpHookPoint::FfnOutPreResidual
-        });
-        let partial_chain_enabled = chain_n > 1 && !legacy_per_layer_cb && !glp_writer_site;
+        let glp_writer_site = self.glp.as_ref().is_some_and(|glp| glp.steers_ffn_output());
+        let partial_chain_enabled = chain_n > 1 && !legacy_per_layer_cb;
 
         // Persistent partial-chain encoder.  None when partial_chain_enabled
         // is false OR between groups (committed at group end, reopened at
@@ -8609,18 +8563,14 @@ impl Qwen35Model {
             };
             let t_ffn_start;
 
-            // ADR-053 dual hook sites: fold-site residual decision (greedy
-            // sibling of the prefill decision): a writer-site vector passes
-            // add_residual=None at every fold site below and routes every arm
-            // through the explicit residual add at the post-FFN match below;
-            // otherwise the fold is exactly today's
-            // `Some(ffn_residual_buf_ref)`.
+            // Steering at the FFN output needs that output without the residual.
+            let mut steered = self.glp.is_none();
             let fold_residual: Option<&MlxBuffer> = if glp_writer_site {
                 None
             } else {
                 Some(ffn_residual_buf_ref)
             };
-            let mut ffn_out = if use_single_cb_layer {
+            let ffn_out = if use_single_cb_layer {
                 // ---- SINGLE-CB PATH: one encoder for attn + fused_res_norm + FFN ----
                 //
                 // This collapses, for FullAttn layers: 3 attn CBs (ops1-4 +
@@ -8912,6 +8862,17 @@ impl Qwen35Model {
                         "single-cb path eligibility check filtered to MoeQ/DenseQ only"
                     ),
                 };
+                self.steer_layer(
+                    enc,
+                    &device,
+                    &mut registry,
+                    layer_idx,
+                    &out,
+                    glp_writer_site.then_some(ffn_residual_buf_ref),
+                    seq_len,
+                    h,
+                )?;
+                steered = true;
 
                 // ---- ADR-015 iter17: group commit / barrier policy ----
                 //
@@ -9374,46 +9335,26 @@ impl Qwen35Model {
             // --- Residual after FFN ---
             // DenseQ / Dense / MoeQ: residual already folded in (add_residual=Some).
             // F32-MoE: separate GPU add still required.
-            // ADR-053 dual hook sites, Qwen writer-site apply: with a
-            // writer-site vector bound the fold sites above passed
-            // add_residual=None, so `ffn_out` is the FFN writer output
-            // alone — steer it out-of-session (the same `apply_layer_gpu`
-            // buffer lineage and queue ordering the post-layer hook below
-            // uses; the layer encoder above has already committed), then
-            // an explicit residual add. EVERY arm (the MoeQ / DenseQ /
-            // Dense folded arms and the never-folding F32-MoE `_` arm)
-            // routes through the explicit add when steering at the
-            // writer. The partial chain is disabled while steering at the
-            // writer (see the `partial_chain_enabled` gate above) so these
-            // out-of-session reads never race an open group encoder.
-            if glp_writer_site {
-                if let Some(glp) = self.glp.as_ref() {
-                    if let Some(direction) = glp.direction_for(layer_idx as u32) {
-                        if std::env::var_os("HF2Q_GLP_DEBUG").is_some() {
-                            eprintln!(
-                                "[GLP-APPLY] qwen35-writer greedy layer {layer_idx} \
-                                 rows={seq_len} hidden={h} alpha={} mode={:?} hook=writer",
-                                glp.alpha,
-                                glp.mode()
-                            );
-                        }
-                        crate::inference::glp::apply_layer_gpu(
-                            &mut ffn_out,
-                            direction,
-                            glp.mode(),
-                            glp.alpha,
-                            &device,
-                            &mut registry,
-                            seq_len,
-                            h,
-                        )
-                        .with_context(|| format!("glp writer apply greedy layer {layer_idx}"))?;
-                    }
-                }
-            }
-            hidden = if glp_writer_site {
-                residual_add_gpu(ffn_residual_buf_ref, &ffn_out, &device, &mut registry)
-                    .with_context(|| format!("residual ffn writer-site greedy layer {layer_idx}"))?
+            hidden = if !steered {
+                // The arms above that commit on their own: diagnostics and
+                // unquantized FFNs.
+                let folded = !glp_writer_site && !matches!(ffn_weights_gpu, FfnWeightsGpu::Moe(_));
+                let mut enc = device
+                    .command_encoder()
+                    .map(crate::inference::native_observation::encoder)
+                    .context("enc GLP layer")?;
+                self.steer_layer(
+                    &mut enc,
+                    &device,
+                    &mut registry,
+                    layer_idx,
+                    &ffn_out,
+                    (!folded).then_some(ffn_residual_buf_ref),
+                    seq_len,
+                    h,
+                )?;
+                enc.commit_and_wait().context("commit GLP layer")?;
+                ffn_out
             } else {
                 match ffn_weights_gpu {
                     FfnWeightsGpu::MoeQ(_) | FfnWeightsGpu::Dense(_) | FfnWeightsGpu::DenseQ(_) => {
@@ -9423,38 +9364,6 @@ impl Qwen35Model {
                         .with_context(|| format!("residual ffn greedy layer {layer_idx}"))?,
                 }
             };
-
-            // ADR-053: GLP steering in the GREEDY path — the same
-            // post-layer-residual hook the full-logits path applies (see
-            // the block above the layer loop). S2 fix: this path previously
-            // finished the layer without the hook, so a steered server
-            // applied GLP during prefill and then silently stopped during
-            // greedy decoding. Same site (`residual_stream_post_layer`),
-            // same spec layer mapping (`direction.N` at layer N, 0-based).
-            // ADR-053 dual hook sites: both arms exist and are
-            // hook-dispatched — this block applies ONLY a
-            // residual_stream_post_layer vector; an ffn_out_pre_residual
-            // vector is applied at the FFN writer above and must not be
-            // reapplied here (a hook-blind apply would double-steer).
-            if let Some(glp) = self.glp.as_ref() {
-                if glp.vector.hook_point
-                    == crate::inference::glp::GlpHookPoint::ResidualStreamPostLayer
-                {
-                    if let Some(direction) = glp.direction_for(layer_idx as u32) {
-                        crate::inference::glp::apply_layer_gpu(
-                            &mut hidden,
-                            direction,
-                            glp.mode(),
-                            glp.alpha,
-                            &device,
-                            &mut registry,
-                            seq_len,
-                            h,
-                        )
-                        .with_context(|| format!("glp apply greedy layer {layer_idx}"))?;
-                    }
-                }
-            }
 
             // ADR-015 iter61a-3: per-op bisection dumps at layer end.
             // We dump (a) ffn_residual_buf_ref = post-attn-residual (= input

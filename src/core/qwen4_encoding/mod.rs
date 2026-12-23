@@ -76,7 +76,7 @@ fn text(value: &Json) -> Cow<'_, str> {
     }
 }
 
-fn space(c: char) -> bool {
+pub(crate) fn space(c: char) -> bool {
     // Python str.strip also includes the four ASCII information separators.
     c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
 }

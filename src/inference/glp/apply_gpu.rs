@@ -43,7 +43,7 @@ struct GlpProjectParams {
 /// Apply one layer's GLP direction to the activation buffer `hidden`
 /// (`seq_len × h` F32), in place.
 pub fn apply_layer_gpu(
-    hidden: &mut MlxBuffer,
+    hidden: &MlxBuffer,
     direction: &MlxBuffer,
     mode: GlpMode,
     alpha: f32,
@@ -52,119 +52,9 @@ pub fn apply_layer_gpu(
     seq_len: u32,
     h: u32,
 ) -> Result<()> {
-    match mode {
-        GlpMode::Add => apply_additive(hidden, direction, alpha, device, registry, seq_len, h),
-        GlpMode::Project => {
-            apply_projection(hidden, direction, alpha, device, registry, seq_len, h)
-        }
-    }
-}
-
-fn apply_additive(
-    hidden: &mut MlxBuffer,
-    direction: &MlxBuffer,
-    alpha: f32,
-    device: &MlxDevice,
-    registry: &mut KernelRegistry,
-    seq_len: u32,
-    h: u32,
-) -> Result<()> {
-    // out[m, n] = hidden[m, n] + alpha * direction[n]  — row-broadcast add.
-    // We encode alpha by pre-scaling the direction into a scratch buffer
-    // (one tiny CPU upload per layer per request; the alternative is a
-    // second params buffer in the shader — keep it simple for v1).
-    let scaled: Vec<f32> = direction
-        .as_slice::<f32>()
-        .context("GLP direction must be CPU-readable for additive scaling")?
-        .iter()
-        .map(|x| x * alpha)
-        .collect();
-    let scaled_buf = {
-        let byte_len = std::mem::size_of_val(scaled.as_slice());
-        let raw = device.metal_device().new_buffer_with_data(
-            scaled.as_ptr().cast(),
-            byte_len as u64,
-            metal::MTLResourceOptions::StorageModeShared,
-        );
-        MlxBuffer::from_raw(raw, DType::F32, vec![scaled.len()])
-    };
-    let mut enc = device
-        .command_encoder()
-        .context("GLP additive encoder")?;
-    mlx_native::ops::add_bias_row_2d::register(registry);
-    mlx_native::ops::add_bias_row_2d::dispatch_add_bias_row_2d_f32(
-        &mut enc,
-        registry,
-        device.metal_device(),
-        hidden,
-        &scaled_buf,
-        hidden,
-        seq_len,
-        h,
-    )
-    .context("GLP additive dispatch")?;
-    enc.commit_and_wait().context("GLP additive commit")?;
-    Ok(())
-}
-
-fn apply_projection(
-    hidden: &mut MlxBuffer,
-    direction: &MlxBuffer,
-    alpha: f32,
-    device: &MlxDevice,
-    registry: &mut KernelRegistry,
-    seq_len: u32,
-    h: u32,
-) -> Result<()> {
-    // d̂ normalization is the host's job at bind time; the kernel divides
-    // the per-row dot by the (unit-normed) direction's squared norm, which
-    // for a unit direction is 1.0 — we still pass it explicitly so the
-    // kernel stays honest when a non-normalized vector is loaded.
-    let d_norm_sq: f32 = direction
-        .as_slice::<f32>()
-        .context("GLP direction must be CPU-readable for norm computation")?
-        .iter()
-        .map(|x| x * x)
-        .sum();
-    if d_norm_sq <= f32::EPSILON {
-        anyhow::bail!("GLP project direction has near-zero norm");
-    }
-    registry.register_source("glp_project_f32", PROJECT_SHADER);
-    let params = GlpProjectParams {
-        m: seq_len,
-        n: h,
-        alpha,
-        d_norm_sq,
-    };
-    let pipeline = registry
-        .get_pipeline("glp_project_f32", device.metal_device())
-        .context("GLP projection pipeline")?;
-    // Launch geometry (S1 fix): the shader's reduction is hard-coded to a
-    // 256-lane threadgroup (`partial[256]`, stride-128 tree) and maps
-    // threadgroup id → row, covering each row's columns strided. The host
-    // must therefore dispatch EXACTLY 256 threads per threadgroup and one
-    // threadgroup per row: grid = rows * 256. The previous `tg = h` launch
-    // indexed `partial[256]` out of bounds for any hidden width > 256
-    // (every Qwen family) and exceeded Metal's threadgroup limit for
-    // widths > 1024.
-    let grid = metal::MTLSize::new((seq_len as u64) * 256, 1, 1);
-    let tg = metal::MTLSize::new(256, 1, 1);
-    let mut enc = device
-        .command_encoder()
-        .context("GLP projection encoder")?;
-    encode_with_args(
-        &mut enc,
-        pipeline,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&params))),
-            (1, KernelArg::Buffer(direction)),
-            (2, KernelArg::Buffer(hidden)),
-        ],
-        grid,
-        tg,
-    );
-    enc.commit_and_wait().context("GLP projection commit")?;
-    Ok(())
+    let mut enc = device.command_encoder().context("GLP encoder")?;
+    encode_layer_gpu(&mut enc, device, registry, hidden, direction, mode, alpha, seq_len, h)?;
+    enc.commit_and_wait().context("GLP commit")
 }
 
 /// DeepSeek mHC variant: `state` is `[rows, hc, hidden]` F32; the direction
@@ -372,6 +262,28 @@ pub fn apply_layer_gpu_in_session(
     rows: u32,
     hidden: u32,
 ) -> Result<()> {
+    let device = session.device().clone();
+    encode_layer_gpu(
+        session.encoder_mut(), &device, registry, state, direction, mode, alpha, rows, hidden,
+    )
+}
+
+/// Encode one layer's direction for the first `rows` rows of `state` into an
+/// open encoder. Its dispatches run concurrently, so the caller puts a memory
+/// barrier between the writer of `state` and this call, and before the next
+/// reader.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_layer_gpu(
+    enc: &mut mlx_native::CommandEncoder,
+    device: &MlxDevice,
+    registry: &mut KernelRegistry,
+    state: &MlxBuffer,
+    direction: &MlxBuffer,
+    mode: GlpMode,
+    alpha: f32,
+    rows: u32,
+    hidden: u32,
+) -> Result<()> {
     let values = session_direction(state, direction, rows, 1, hidden)?;
     match mode {
         GlpMode::Project => {
@@ -388,7 +300,7 @@ pub fn apply_layer_gpu_in_session(
                 d_norm_sq,
             };
             let pipeline = registry
-                .get_pipeline("glp_project_f32", session.device().metal_device())
+                .get_pipeline("glp_project_f32", device.metal_device())
                 .context("GLP projection pipeline")?;
             // Canonical launch contract (see the shader header): 256-lane
             // threadgroups, one per row, columns covered strided. The
@@ -398,7 +310,7 @@ pub fn apply_layer_gpu_in_session(
             let grid = metal::MTLSize::new((rows as u64) * 256, 1, 1);
             let tg = metal::MTLSize::new(256, 1, 1);
             encode_with_args(
-                session.encoder_mut(),
+                enc,
                 pipeline,
                 &[
                     (0, KernelArg::Bytes(as_bytes(&params))),
@@ -414,13 +326,11 @@ pub fn apply_layer_gpu_in_session(
             // In-session additive apply: `state += alpha * direction`
             // (row-broadcast). The additive path folds strength into the
             // data (spec) — bind uploaded the RAW direction, so scale it
-            // here. Encoded into the session's encoder (no commit; the
-            // session owns execution) via the same row-bias kernel the
+            // here. Encoded into the caller's encoder (no commit) via the same row-bias kernel the
             // out-of-session path uses. The caller's barrier discipline
             // (read-modify-write of `state` declared to the conflict
             // tracker) covers this dispatch exactly as it covers the
             // projection.
-            let device = session.device().clone();
             let scaled: Vec<f32> = values.iter().map(|x| x * alpha).collect();
             let scaled_buf = {
                 let byte_len = std::mem::size_of_val(scaled.as_slice());
@@ -433,7 +343,7 @@ pub fn apply_layer_gpu_in_session(
             };
             mlx_native::ops::add_bias_row_2d::register(registry);
             mlx_native::ops::add_bias_row_2d::dispatch_add_bias_row_2d_f32(
-                session.encoder_mut(),
+                enc,
                 registry,
                 device.metal_device(),
                 state,
@@ -669,7 +579,7 @@ mod projection_reference_tests {
                 };
 
                 // Zero dose: alpha = 0 must be the exact identity.
-                let mut hidden = {
+                let hidden = {
                     let raw = device.metal_device().new_buffer_with_data(
                         state.as_ptr().cast(),
                         std::mem::size_of_val(state.as_slice()) as u64,
@@ -678,7 +588,7 @@ mod projection_reference_tests {
                     MlxBuffer::from_raw(raw, DType::F32, vec![state.len()])
                 };
                 apply_layer_gpu(
-                    &mut hidden,
+                    &hidden,
                     &dir_buf,
                     GlpMode::Project,
                     0.0,
@@ -695,7 +605,7 @@ mod projection_reference_tests {
 
                 // Live dose: compare against the CPU reference row by row.
                 let alpha = 1.7f32;
-                let mut hidden = {
+                let hidden = {
                     let raw = device.metal_device().new_buffer_with_data(
                         state.as_ptr().cast(),
                         std::mem::size_of_val(state.as_slice()) as u64,
@@ -704,7 +614,7 @@ mod projection_reference_tests {
                     MlxBuffer::from_raw(raw, DType::F32, vec![state.len()])
                 };
                 apply_layer_gpu(
-                    &mut hidden,
+                    &hidden,
                     &dir_buf,
                     GlpMode::Project,
                     alpha,

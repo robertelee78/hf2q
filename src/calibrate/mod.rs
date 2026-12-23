@@ -31,6 +31,7 @@ pub(crate) mod imatrix;
 mod inkling;
 mod qwen35;
 mod register;
+pub(crate) mod span;
 
 use std::path::PathBuf;
 
@@ -200,6 +201,9 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         == Some(crate::inference::models::deepseek4::ARCH_DEEPSEEK41)
     {
         return deepseek41::calibrate(cfg, gguf);
+    }
+    if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::qwen4exp::ENTRY.arch) {
+        return crate::serve::qwen4_admission::calibrate(&cfg);
     }
     if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
         bail!("Inkling calibration requires --source pointing to its pinned tokenizer directory");
@@ -523,6 +527,27 @@ enum ExportCoordinates<'a> {
     EachStream,
 }
 
+/// What a file says about the model it was made from.
+fn provenance(checkpoint: &CheckpointIdentity) -> Vec<(&'static str, String)> {
+    let mut provenance = Vec::new();
+    if let Some(name) = &checkpoint.name {
+        provenance.push(("general.base_model.0.name", name.clone()));
+    }
+    if let Some(organization) = &checkpoint.organization {
+        provenance.push(("general.base_model.0.organization", organization.clone()));
+    }
+    if let Some(repository) = &checkpoint.repository {
+        provenance.push((
+            "general.base_model.0.repo_url",
+            format!("https://huggingface.co/{repository}"),
+        ));
+    }
+    if let Some(revision) = &checkpoint.revision {
+        provenance.push(("general.base_model.0.version", revision.clone()));
+    }
+    provenance
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_glp_gguf(
     path: &std::path::Path,
@@ -540,22 +565,7 @@ fn write_glp_gguf(
 
     let file = std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
     let mut w = GgufWriter::new(file);
-    let mut provenance = Vec::new();
-    if let Some(name) = &checkpoint.name {
-        provenance.push(("general.base_model.0.name", name.clone()));
-    }
-    if let Some(organization) = &checkpoint.organization {
-        provenance.push(("general.base_model.0.organization", organization.clone()));
-    }
-    if let Some(repository) = &checkpoint.repository {
-        provenance.push((
-            "general.base_model.0.repo_url",
-            format!("https://huggingface.co/{repository}"),
-        ));
-    }
-    if let Some(revision) = &checkpoint.revision {
-        provenance.push(("general.base_model.0.version", revision.clone()));
-    }
+    let provenance = provenance(checkpoint);
     let provenance_count = provenance.len() + usize::from(!provenance.is_empty());
     let flash = matches!(&coordinates, Some(ExportCoordinates::Flash(..)));
     let visits = matches!(&coordinates, Some(ExportCoordinates::Inkling(_)));

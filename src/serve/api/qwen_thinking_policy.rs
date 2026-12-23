@@ -235,7 +235,11 @@ where
             message: format!("{budget_param} requires a registered reasoning close marker"),
             param: budget_param,
         })?;
-    let transition = format!("\nI need to answer now.{close}");
+    // The client sends this text back, and the saved state is found only when
+    // the template then gives the same tokens. So write the line break the
+    // template puts before the marker, and start with a space: a leading line
+    // break joins the token before it.
+    let transition = format!(" I need to answer now.\n{close}");
     let end_tokens = encode(&transition).map_err(|error| ThinkingPolicyError {
         message: format!("failed to tokenize reasoning boundary: {error}"),
         param: budget_param,
