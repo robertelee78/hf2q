@@ -12,6 +12,7 @@ impl Draft {
         model: &mut Flash1017,
         seeds: [Option<u32>; 4],
         dice: [Option<crate::core::token_noise::Dice>; 4],
+        alone: bool,
     ) -> Result<[Option<Forecast>; 4]> {
         // A second forecast supersedes any unread seed, including on failure.
         if let Some(scratch) = &mut model.encode_scratch {
@@ -19,7 +20,6 @@ impl Draft {
         }
         let mut predictions = [const { None }; 4];
         let mut remaining = seeds.iter().flatten().count();
-        let leads = remaining == 1;
         // An encode failure can drop a lane-local buffer before the partial
         // tail drains. Match the target's retained-reference requirement.
         let pipeline = remaining != 0
@@ -32,7 +32,7 @@ impl Draft {
         if !pipeline {
             for (slot, first) in seeds.into_iter().enumerate() {
                 if let Some(token) = first {
-                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot], leads)?);
+                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot], alone)?);
                 }
             }
             return Ok(predictions);
@@ -95,7 +95,7 @@ impl Draft {
                         rings,
                         None,
                         Some(&rotary),
-                        HeadOutput::ProposalScratch { leads },
+                        HeadOutput::ProposalScratch { leads: alone },
                         dice[slot],
                         lead.then(|| free.next().expect("reserved attention lead")),
                     )?

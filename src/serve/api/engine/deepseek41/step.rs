@@ -117,7 +117,7 @@ impl Worker {
             if seeds.iter().any(Option::is_some) {
                 let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
-                        self.cohort.predict(draft, seeds, dice)
+                        self.cohort.predict(draft, seeds, dice, alone)
                     })?;
                 for (idx, prediction) in predictions.into_iter().enumerate() {
                     if let Some((ids, confidence, leads)) = prediction {

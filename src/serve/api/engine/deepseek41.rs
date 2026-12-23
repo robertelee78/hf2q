@@ -256,7 +256,7 @@ impl Worker {
                                 index: 0,
                                 temperature: 1.0,
                             };
-                            self.cohort.predict(draft, seeds, [Some(dice); 4])?;
+                            self.cohort.predict(draft, seeds, [Some(dice); 4], false)?;
                         }
                         let decode: Vec<_> = (0..count)
                             .map(|idx| (idx, &prompt[..width], &[] as &[ImageSpan], None))
