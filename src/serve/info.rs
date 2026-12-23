@@ -221,10 +221,7 @@ fn inspect(
     }
     // The check that serve makes before it loads anything.
     let notices = crate::inference::gguf_contract::check(&gguf)?;
-    // Gemma also takes a tokenizer.json that lies beside the model.
-    if architecture != "gemma4" || !args.model.with_file_name("tokenizer.json").exists() {
-        crate::inference::gguf_contract::embedded_tokenizer(&gguf)?;
-    }
+    crate::inference::gguf_contract::check_tokenizer(&gguf, &args.model, None)?;
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let context = operator_settings::resolve_context_for_gguf(&gguf, requested)

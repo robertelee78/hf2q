@@ -8,6 +8,7 @@
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
+use std::path::Path;
 
 type Admission = fn(&GgufFile) -> Result<Vec<String>>;
 
@@ -98,16 +99,30 @@ pub(crate) fn validate_hosted(gguf: &GgufFile) -> Result<()> {
     embedded_tokenizer(gguf)
 }
 
-/// For a load without `--tokenizer`, which these families take instead of the
-/// tokenizer in the file. The other families check theirs with the tensors.
-pub(crate) fn embedded_tokenizer(gguf: &GgufFile) -> Result<()> {
+/// The tokenizer that a load would use, for `info` and `serve` alike.
+pub(crate) fn check_tokenizer(gguf: &GgufFile, model: &Path, named: Option<&Path>) -> Result<()> {
+    let file = match gguf.metadata_string("general.architecture") {
+        Some("gemma4") => crate::serve::api::engine::gemma4_tokenizer_file(model, named),
+        Some("deepseek4") => named.map(Path::to_owned),
+        _ => return Ok(()),
+    };
+    match file {
+        Some(file) => tokenizers::Tokenizer::from_file(&file)
+            .map(drop)
+            .map_err(|error| anyhow!("load tokenizer {}: {error}", file.display())),
+        None => embedded_tokenizer(gguf),
+    }
+}
+
+/// The other families check theirs with the tensors.
+fn embedded_tokenizer(gguf: &GgufFile) -> Result<()> {
     use super::models::{deepseek4, gemma4};
     match gguf.metadata_string("general.architecture") {
         Some("gemma4") => gemma4::tokenizer::build_tokenizer_from_gguf(gguf).map(drop),
         Some("deepseek4") => deepseek4::tokenizer::build_tokenizer_from_gguf(gguf).map(drop),
         _ => Ok(()),
     }
-    .context("the embedded tokenizer cannot be used; serve this file with --tokenizer")
+    .context("the embedded tokenizer cannot be used")
 }
 
 /// Companion files are published beside models and under any name. Only their
@@ -119,6 +134,9 @@ pub(crate) fn not_a_model(gguf: &GgufFile) -> Option<&'static str> {
     }
     if has("fc.weight") && has("enc.output_norm.weight") {
         return Some("this is a DFlash drafter, not a model; serve the model it was made for");
+    }
+    if has("nextn.pre_projection.weight") && has("nextn.post_projection.weight") {
+        return Some("this is a Gemma drafter, not a model; serve the model it was made for");
     }
     let names = gguf.tensor_names();
     let any = |test: fn(&str) -> bool| names.iter().any(|name| test(name));

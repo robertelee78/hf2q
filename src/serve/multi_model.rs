@@ -1509,6 +1509,9 @@ impl<E> HotSwapManager<E> {
             .map_err(HotSwapError::LoaderFailed)?;
         // A file that cannot run is refused for that, whatever its size.
         self.loader.check(&header).map_err(HotSwapError::LoaderFailed)?;
+        let tokenizer = config.and_then(|config| config.tokenizer_path.as_deref());
+        crate::inference::gguf_contract::check_tokenizer(&header, gguf_path, tokenizer)
+            .map_err(HotSwapError::LoaderFailed)?;
         Ok(self
             .loader
             .admission_bytes(gguf_path, config)
@@ -1834,11 +1837,25 @@ impl<E> HotSwapManager<E> {
         super::qwen4_admission::require_ordinary_document(activation_path)
             .map_err(HotSwapError::LoaderFailed)?;
 
+        let mut loader_config = config.clone();
+        if activation_path != gguf_path {
+            loader_config.operator_model_path = Some(gguf_path.to_path_buf());
+            if loader_config.tokenizer_path.is_none() {
+                let sibling = gguf_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("tokenizer.json");
+                if sibling.is_file() {
+                    loader_config.tokenizer_path = Some(sibling);
+                }
+            }
+        }
+
         // Slow path: load.  Read the file size FIRST so a missing GGUF
         // fails fast without driving the loader (which would itself
         // bail at header-open time, but a clean upfront error is
         // better tracing).
-        let bytes_resident = self.resident_bytes_for(activation_path, Some(config))?;
+        let bytes_resident = self.resident_bytes_for(activation_path, Some(&loader_config))?;
         let startup = self.admission_plan(repo, quant, bytes_resident);
         match startup.outcome {
             AdmissionOutcome::Impossible { reason } => {
@@ -1856,19 +1873,6 @@ impl<E> HotSwapManager<E> {
             _ => {}
         }
 
-        let mut loader_config = config.clone();
-        if activation_path != gguf_path {
-            loader_config.operator_model_path = Some(gguf_path.to_path_buf());
-            if loader_config.tokenizer_path.is_none() {
-                let sibling = gguf_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("tokenizer.json");
-                if sibling.is_file() {
-                    loader_config.tokenizer_path = Some(sibling);
-                }
-            }
-        }
         let engine = self
             .loader
             .load(activation_path, &loader_config)

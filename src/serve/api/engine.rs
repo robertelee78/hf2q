@@ -3674,23 +3674,12 @@ impl GemmaLoadedModel {
         //   - gemma4-only scope (gated inside Gemma load fn; no qwen35 risk)
         // Mirrors q6_K_NR2 (iter-326) + Phase 15 (iter-421) default-on pattern.
         // Opt out via `HF2Q_TOKENIZER_GGUF_EMBEDDED=0` / `=false` / `=off`.
-        let force_gguf_tokenizer = std::env::var("HF2Q_TOKENIZER_GGUF_EMBEDDED")
-            .ok()
-            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
-            .unwrap_or(true);
-        let mut tokenizer = if force_gguf_tokenizer {
-            crate::inference::models::gemma4::tokenizer::build_tokenizer_from_gguf(&gguf)
-                .context("Failed to build Gemma4 tokenizer from GGUF metadata (HF2Q_TOKENIZER_GGUF_EMBEDDED=1)")?
-        } else {
-            match tokenizer_path_opt.as_ref() {
-                Some(p) => Tokenizer::from_file(p).map_err(|e| {
-                    anyhow::anyhow!("Failed to load tokenizer from {}: {e}", p.display())
-                })?,
-                None => {
-                    crate::inference::models::gemma4::tokenizer::build_tokenizer_from_gguf(&gguf)
-                        .context("Failed to build Gemma4 tokenizer from GGUF metadata")?
-                }
-            }
+        let mut tokenizer = match gemma4_tokenizer_file(model_path, opts.tokenizer_path.as_deref()) {
+            Some(p) => Tokenizer::from_file(&p).map_err(|e| {
+                anyhow::anyhow!("Failed to load tokenizer from {}: {e}", p.display())
+            })?,
+            None => crate::inference::models::gemma4::tokenizer::build_tokenizer_from_gguf(&gguf)
+                .context("Failed to build Gemma4 tokenizer from GGUF metadata")?,
         };
         if load_timing {
             tracing::info!(
@@ -32724,6 +32713,15 @@ pub(crate) fn render_deepseek_v4_prompt_with_serialized_tools(
         },
     )
     .map_err(anyhow::Error::from)
+}
+
+/// The file a Gemma load reads its tokenizer from; `None` is the tokenizer in
+/// the GGUF, unless `HF2Q_TOKENIZER_GGUF_EMBEDDED` turns that off.
+pub(crate) fn gemma4_tokenizer_file(model: &Path, named: Option<&Path>) -> Option<PathBuf> {
+    std::env::var("HF2Q_TOKENIZER_GGUF_EMBEDDED")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .then(|| resolve_tokenizer_path_optional(model, named))
+        .flatten()
 }
 
 /// Resolve tokenizer path the same way `cmd_generate` does.
