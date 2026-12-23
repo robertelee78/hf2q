@@ -4,11 +4,13 @@ mod inventory;
 mod local;
 mod materialize;
 mod projector;
+pub(crate) mod repository_projector;
 mod resolution;
 mod storage;
 pub(crate) mod sets;
 
 pub(crate) use inventory::print_inventory;
+use crate::inference::vision::beside::paired as paired_projector_path;
 use inventory::{find_matching_loose, scan_roots, visit_files};
 #[cfg(test)]
 use local::local_candidate_eligible;
@@ -718,8 +720,8 @@ pub(crate) fn text_gguf_requires_projector(gguf: &mlx_native::gguf::GgufFile) ->
 
 /// Resolve a projector already present beside an explicitly supplied local
 /// GGUF. Managed/conversion authority wins; otherwise the text GGUF's bound
-/// projector digest or an unambiguous sibling name is used. The serve pair
-/// guard remains the final activation authority.
+/// projector digest or `beside::choose` decides. The serve pair guard
+/// remains the final activation authority.
 pub(crate) fn resolve_local_path_projector(path: &Path) -> Result<Option<PathBuf>> {
     if !text_requires_projector(path)? {
         return Ok(None);
@@ -773,70 +775,37 @@ fn resolve_local_path_projector_required_with_expected(
             }
         }
     }
-    let parent = path.parent().context("local text GGUF has no parent")?;
-    let mut candidates = Vec::new();
-    for (index, entry) in fs::read_dir(parent)?.enumerate() {
-        if index >= 512 {
-            break;
-        }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let candidate = entry.path();
-        if candidate == path
-            || candidate
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_none_or(|extension| !extension.eq_ignore_ascii_case("gguf"))
-        {
-            continue;
-        }
-        let name = match candidate.file_name().and_then(|name| name.to_str()) {
-            Some(name) => name.to_ascii_lowercase(),
-            None => continue,
-        };
-        if !name.starts_with("mmproj") && !name.contains("-mmproj") {
-            continue;
-        }
-        let metadata = match fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            _ => continue,
-        };
-        // A split projector is one candidate entered through shard 1, not a
-        // competing candidate for each physical member.
-        if crate::inference::gguf_storage::open(&candidate).is_err() {
-            continue;
-        }
-        candidates.push((candidate, metadata.len()));
-    }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-
     if let Some(expected) = expected_projector_sha256 {
-        for (candidate, bytes) in candidates {
-            if crate::core::bounded_file::sha256_operator_path_exact(&candidate, bytes)?
-                .is_some_and(|digest| digest.eq_ignore_ascii_case(expected))
-            {
-                let header = crate::inference::gguf_storage::open(&candidate)?;
-                crate::core::provenance::artifact_identity::require_file_authority(&header)?;
-                return Ok(Some(candidate));
-            }
-        }
-        bail!("multimodal local GGUF has no sibling matching its bound projector digest");
+        let parent = path.parent().context("local text GGUF has no parent")?;
+        return bound_projector(&[parent.to_owned()], path, expected)?
+            .context("multimodal local GGUF has no sibling matching its bound projector digest")
+            .map(Some);
     }
+    let text = crate::inference::gguf_storage::open(path)?;
+    match crate::inference::vision::beside::choose(path, &text) {
+        Ok(Some(projector)) => Ok(Some(projector)),
+        Ok(None) => bail!("no projector (mmproj) file next to the model; serving text-only"),
+        Err(error) => bail!("{error:#}; serving text-only"),
+    }
+}
 
-    if let Some(paired) = paired_projector_path(path)
-        .filter(|paired| candidates.iter().any(|(candidate, _)| candidate == paired))
-    {
-        return Ok(Some(paired));
+/// The file whose exact bytes the text GGUF names.
+fn bound_projector(dirs: &[PathBuf], model: &Path, expected: &str) -> Result<Option<PathBuf>> {
+    use crate::inference::vision::beside;
+    for candidate in dirs.iter().flat_map(|dir| beside::files(dir, model)) {
+        // Only projectors are hashed: other files can hold many gigabytes.
+        let Some(header) = beside::open(&candidate) else {
+            continue;
+        };
+        let bytes = fs::metadata(&candidate)?.len();
+        if crate::core::bounded_file::sha256_operator_path_exact(&candidate, bytes)?
+            .is_some_and(|digest| digest.eq_ignore_ascii_case(expected))
+        {
+            crate::core::provenance::artifact_identity::require_file_authority(&header)?;
+            return Ok(Some(candidate));
+        }
     }
-    match candidates.as_slice() {
-        [(candidate, _)] => Ok(Some(candidate.clone())),
-        [] => bail!("multimodal local GGUF has no projector beside it; serving text-only"),
-        _ => bail!(
-            "multimodal local GGUF has multiple unbound projector siblings; serving text-only"
-        ),
-    }
+    Ok(None)
 }
 
 fn expected_projector_sha256(path: &Path) -> Result<Option<String>> {
@@ -869,14 +838,6 @@ fn retained_text_projector_contract(
         bail!("local text GGUF changed during retained projector planning");
     }
     Ok((required, expected))
-}
-
-fn paired_projector_path(text: &Path) -> Option<PathBuf> {
-    let name = text.file_name()?.to_str()?;
-    let stem = name
-        .strip_suffix(".gguf")
-        .or_else(|| name.strip_suffix(".GGUF"))?;
-    Some(text.with_file_name(format!("{stem}-mmproj.gguf")))
 }
 
 fn quality_descending() -> [QuantType; 6] {

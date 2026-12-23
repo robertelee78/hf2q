@@ -333,10 +333,14 @@ fn resolve_repository_core_with_sources(
     // hashing on the normal repeat-serve path.
     let initial_local = match initial_local {
         Some((mut candidate, authority, local_lock)) if candidate.last_used_at_secs > 0 => {
+            let mut needs_hosted_projector_plan = false;
             let verified_projector = if prepare_projector {
                 match verify_candidate_projector_with_progress(&candidate, progress) {
+                    // Without one, `repository_projector` looks for it, and
+                    // asks the Hub no more than once.
                     Ok(projector) => projector,
                     Err(error) => {
+                        needs_hosted_projector_plan = true;
                         warnings.push(format!(
                             "local mmproj verification failed before catalog planning: {error}"
                         ));
@@ -346,7 +350,6 @@ fn resolve_repository_core_with_sources(
             } else {
                 None
             };
-            let needs_hosted_projector_plan = prepare_projector && verified_projector.is_none();
             if needs_hosted_projector_plan {
                 drop(local_lock);
                 Some((candidate, authority))
