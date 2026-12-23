@@ -1,6 +1,13 @@
 //! Alternate one drained prefill slice with bounded decoder work. Oldest
-//! first is admission order, never the order of reusable physical slots.
+//! first is admission order, never the order of reusable physical slots. A
+//! short prompt may go ahead of longer ones a bounded number of times.
 use super::*;
+
+/// A prompt with at most this many unread tokens may pass longer ones.
+const SHORT: usize = 2048;
+/// No waiting prompt is passed more often, or after this long.
+const PASSES: u32 = 4;
+const PASS_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Turn {
@@ -26,16 +33,14 @@ struct Queue {
     live: usize,
     long: bool,
     vision: bool,
-    parked: Option<usize>,
+    parked: bool,
 }
 
 impl Queue {
     fn offer(&mut self, index: usize, order: u64, uncached: usize, parked: bool) {
         self.waiting += 1;
         self.long |= uncached >= 512;
-        if parked {
-            self.parked = Some(index);
-        }
+        self.parked |= parked;
         if self.head.is_none_or(|(old, _)| order < old) {
             self.head = Some((order, index));
         }
@@ -46,7 +51,7 @@ impl Queue {
         let Some((_, oldest)) = self.head else {
             return Turn::Joint;
         };
-        if self.parked.is_none() && (!self.long || self.vision || self.live + self.waiting == 1) {
+        if !self.parked && (!self.long || self.vision || self.live + self.waiting == 1) {
             return Turn::Joint;
         }
         if self.live > 0 && turns > 0 {
@@ -55,17 +60,62 @@ impl Queue {
         }
         *owed = 1;
         Turn::Prompt {
-            index: self.parked.unwrap_or(oldest),
+            index: oldest,
             live: self.live,
         }
     }
 }
 
 impl Worker {
+    /// Move the oldest short prompt that has not started to the front. It
+    /// may interrupt a parked span: that state belongs to its own slot. Only
+    /// one prompt passes at a time, so at most one span stays parked behind it.
+    fn let_short_pass(&mut self) {
+        let mut waiting = Vec::with_capacity(self.slots.len());
+        for (i, lane) in self.slots.iter().enumerate() {
+            let Some(slot) = lane else { continue };
+            if slot.params.vision_fingerprint.is_some() {
+                return;
+            }
+            if slot.token.is_none() {
+                let left = self.cohort.uncached(&slot.pending, &slot.prompt);
+                waiting.push((slot.arrival, i, left));
+            }
+        }
+        waiting.sort_unstable();
+        let Some(at) = waiting.iter().position(|w| w.2 <= SHORT) else {
+            return;
+        };
+        let (_, short, left) = waiting[at];
+        let ahead = &waiting[..at];
+        // Position zero is already next, including a short one that passed.
+        if ahead.is_empty()
+            || ahead.iter().any(|&(_, i, _)| {
+                self.slots[i].as_ref().is_some_and(|s| {
+                    s.passed >= PASSES || s.passed_at.is_some_and(|t| t.elapsed() >= PASS_WINDOW)
+                })
+            })
+        {
+            return;
+        }
+        for &(_, i, _) in ahead {
+            if let Some(slot) = &mut self.slots[i] {
+                slot.passed += 1;
+                slot.passed_at.get_or_insert_with(Instant::now);
+            }
+        }
+        if let Some(slot) = &mut self.slots[short] {
+            // Admission counts from one, and nothing else is at the front.
+            slot.arrival = 0;
+        }
+        tracing::debug!(slot = short, left, "Flash-1017 short prompt goes first");
+    }
+
     pub(super) fn next_turn(&mut self) -> Turn {
         if !self.interleave {
             return Turn::Joint;
         }
+        self.let_short_pass();
         let mut q = Queue::default();
         for (i, lane) in self.slots.iter().enumerate() {
             let Some(slot) = lane else { continue };

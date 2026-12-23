@@ -314,6 +314,55 @@ impl Cohort {
         })
     }
 
+    /// Depth of the opening that a prompt which has not started could take.
+    fn opening(&self, pending: &Pending, prompt: &Prompt) -> usize {
+        if pending.cursor != pending.cached_tokens || prompt.parked() {
+            return 0;
+        }
+        self.shelf.depth(&prompt.tokens, pending.key)
+    }
+
+    /// Tokens left to read, counting an opening published since admission.
+    pub(crate) fn uncached(&self, pending: &Pending, prompt: &Prompt) -> usize {
+        pending.end - pending.cursor.max(self.opening(pending, prompt))
+    }
+
+    /// Another conversation may have read this prompt's opening while it
+    /// waited. Take it by the same rule as `begin`, before the first forward.
+    /// Returns the tokens gained.
+    pub(crate) fn catch_up(
+        &mut self,
+        slot: usize,
+        pending: &mut Pending,
+        prompt: &Prompt,
+    ) -> Result<usize> {
+        let state = &self.slots[slot];
+        ensure!(
+            pending.slot == slot && pending.revision == state.revision,
+            "superseded or foreign waiting prompt"
+        );
+        if self.opening(pending, prompt) <= pending.cursor {
+            return Ok(0);
+        }
+        self.release_encode_scratch();
+        // The copy overwrites whatever this slot's older anchors point into.
+        self.slots[slot].turn = None;
+        pending.recovery = None;
+        let cache = self.model.cache_at(slot)?;
+        ensure!(
+            self.shelf.resume(cache, &prompt.tokens, pending.key)?,
+            "shared prompt opening disappeared"
+        );
+        let gained = cache.position() - pending.cached_tokens;
+        pending.source = PrefixSource::Shared;
+        pending.cached_tokens = cache.position();
+        pending.cursor = pending.cached_tokens;
+        // An opening always leaves a replay window, so the split is ahead.
+        pending.split =
+            recovery_split(pending.served_lane_rows.is_some(), pending.end, pending.cursor);
+        Ok(gained)
+    }
+
     /// Fix one common width before assigning any lanes. Sequential offers
     /// alone let the last of three prompts take the spare quantum. Neither
     /// decoders nor a neighbour reaching Replay should wait for wider work.

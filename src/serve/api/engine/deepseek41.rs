@@ -47,6 +47,9 @@ fn joint_trace_failure_after_done_is_not_counted_as_disconnect() {
 
 struct Slot {
     arrival: u64,
+    /// Shorter prompts that went first, and when the first of them did.
+    passed: u32,
+    passed_at: Option<Instant>,
     handle: SlotHandle,
     reply: SlotReply,
     params: SamplingParams,
@@ -207,6 +210,8 @@ impl Worker {
             reply,
             params,
             arrival: self.scheduler.stats().admitted_total as u64,
+            passed: 0,
+            passed_at: None,
             prompt: Prompt::new(prompt),
             pending,
             images,

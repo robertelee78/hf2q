@@ -11,13 +11,38 @@ pub(super) struct Step {
 }
 
 impl Worker {
+    /// Skip an opening that another conversation finished reading while this
+    /// prompt waited for its turn.
+    fn catch_up(&mut self, idx: usize) -> Result<()> {
+        let Some(slot) = self.slots[idx].as_mut().filter(|s| s.token.is_none()) else {
+            return Ok(());
+        };
+        let gained = self
+            .cohort
+            .catch_up(idx, &mut slot.pending, &slot.prompt)?;
+        if gained > 0 {
+            slot.decode.ui.plan(slot.pending.cached_tokens);
+            self.scheduler.advance_after_prefill(slot.handle, gained as u32);
+            if let Some(trace) = &slot.params.omp_trace {
+                trace.restored(
+                    self.cohort.committed_tokens(idx)?,
+                    super::super::super::omp_trace::action(slot.pending.source),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn submit_step(&mut self) -> Result<Step> {
         let turn = self.next_turn();
         let mut included = [false; 4];
-        for (i, lane) in self.slots.iter().enumerate() {
-            included[i] = lane
+        for i in 0..self.slots.len() {
+            included[i] = self.slots[i]
                 .as_ref()
                 .is_some_and(|s| turn.includes(i, s.token.is_some()));
+            if included[i] {
+                self.catch_up(i)?;
+            }
         }
         if let choice::Turn::Prompt { index, live } = turn {
             let slot = self.slots[index]
@@ -28,7 +53,8 @@ impl Worker {
                 .encode_group(std::iter::once(Some(&slot.pending)));
             // The offer is a ceiling: read-ahead can halve even an 8192-row group.
             let span = group.map(|width| slot.pending.next(width, Some(width)));
-            if slot.prompt.parked() || (live > 0 && span.as_ref().is_some_and(|s| s.len() >= 2048))
+            // A wider undivided span would hold running agents up too long.
+            if slot.prompt.parked() || (live > 0 && span.as_ref().is_some_and(|s| s.len() >= 1024))
             {
                 let span = span.context("lost interrupted prompt span")?;
                 let mut sizes = [0; 4];

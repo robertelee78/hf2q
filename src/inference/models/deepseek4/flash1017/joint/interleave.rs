@@ -43,7 +43,7 @@ impl Flash1017 {
     ) -> Result<Option<MlxBuffer>> {
         let rows = tokens.len();
         ensure!(
-            self.can_interleave() && (2048..=8192).contains(&rows),
+            self.can_interleave() && (1024..=8192).contains(&rows),
             "not a wide served prefill"
         );
         draft.check_target(self)?;

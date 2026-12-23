@@ -3528,6 +3528,8 @@ Outcome: Several agents that start together, or a short request that arrives dur
 
 Requirement: Reuse a shared opening while other prompts are still waiting, so the second agent does not reread what the first is reading. Let a prompt with at most 2,048 uncached tokens pass longer ones, at most four times or 10 s for any one waiting prompt, whichever comes first. Shared state is published only when complete and committed, never changes afterwards, and is keyed by model, GLP policy and every setting that affects it. Memory for waiting prompts is admitted before they are held. Reproduce the four 20K-prompt case before changing it: the code predicts about 23 s and an earlier observation was about 40 s.
 
+Implementation (2026-12-22; not yet measured on the real model): a waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission. A short prompt may interrupt a long one between layer slices; one passes at a time, so one parked and one running transaction fit the measured two-transaction allowance. Beside running agents, final prompt spans of 1,024 rows or more, instead of 2,048, are read in slices. Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) read waiting prompts together and keep that behaviour. `scripts/flash1214_burst.py` records the cases below.
+
 Acceptance:
 
 - A checked-in burst script records one and four 20K prompts, with distinct and shared openings, before and after.
