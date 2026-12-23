@@ -2,7 +2,7 @@ mod media;
 #[cfg(test)]
 mod media_tests;
 mod wire;
-pub(super) use media::{damaged, Media};
+pub(super) use media::Media;
 
 use super::{tools::Tools, Vocabulary};
 use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};

@@ -7,7 +7,6 @@ use super::{
     ApiError,
 };
 use crate::{
-    serve::api::sse::GenerationEvent,
     core::qwen4_encoding::{Layout, Span},
     inference::vision::qwen4::{
         video::{self, Refusal},
@@ -16,6 +15,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, sync::Mutex};
 
 pub(crate) struct Source {
     pub digest: [u8; 32],
@@ -31,17 +31,6 @@ enum Pixels {
     Decoded(Prepared),
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("an image in the request is damaged and cannot be decoded")]
-struct Damaged;
-
-/// What to tell the client when its own image stopped the request.
-pub(crate) fn damaged(error: &anyhow::Error) -> Option<GenerationEvent> {
-    error
-        .is::<Damaged>()
-        .then(|| GenerationEvent::Error(error.to_string()))
-}
-
 impl Source {
     pub fn tokens(&self) -> usize {
         self.grid.temporal * self.grid.height * self.grid.width / 4
@@ -53,10 +42,7 @@ impl Source {
         encode: impl FnOnce(&Prepared) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         match &self.pixels {
-            Pixels::Encoded(plan) => encode(&plan.prepare(|| Ok(())).map_err(|error| {
-                tracing::warn!(%error, "Qwen4 image");
-                Damaged
-            })?),
+            Pixels::Encoded(plan) => encode(&plan.prepare(|| Ok(()))?),
             Pixels::Decoded(pixels) => encode(pixels),
         }
     }
@@ -186,8 +172,20 @@ fn image(part: &Part<'_>) -> Result<Input, ApiError> {
     if !bytes.ends_with(trailer) || image::guess_format(&bytes).ok() != Some(format) {
         return Err(bad());
     }
-    let digest = Sha256::digest(&bytes).into();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
     let plan = ImagePlan::new(bytes).map_err(|_| bad())?;
+    // The status line cannot wait for the worker, so a damaged image is found
+    // here: decoded and dropped, one at a time, and once however often the
+    // conversation sends it again.
+    static INTACT: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
+    let mut intact = INTACT.lock().map_err(|_| ApiError::internal_error())?;
+    if !intact.contains(&digest) {
+        plan.check().map_err(|_| bad())?;
+        if intact.len() == 1 << 16 {
+            intact.clear();
+        }
+        intact.insert(digest);
+    }
     Ok(Input::Image(plan, digest))
 }
 

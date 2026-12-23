@@ -148,6 +148,12 @@ impl<T: AsRef<[u8]>> ImagePlan<T> {
         })
     }
 
+    /// Whether the image can be decoded at all.
+    pub(crate) fn check(&self) -> Result<()> {
+        image::load_from_memory_with_format(self.encoded.as_ref(), self.format)?;
+        Ok(())
+    }
+
     pub(crate) fn prepare(&self, check: impl Fn() -> Result<()>) -> Result<Prepared> {
         check()?;
         let rgb =

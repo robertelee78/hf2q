@@ -79,7 +79,7 @@ impl Job {
             }
             Err(error) => {
                 let cancelled = turn.cancelled();
-                turn.end(request::damaged(&error));
+                turn.end(None);
                 if cancelled {
                     Ok(())
                 } else {
