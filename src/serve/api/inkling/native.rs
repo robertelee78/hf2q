@@ -76,7 +76,9 @@ impl TokenRecord<'_> {
     }
 }
 
+mod public;
 mod schedule;
+pub(crate) use public::{generate_public, serve_public};
 
 fn evidence(path: &std::path::Path) -> Result<File> {
     Ok(File::options()
@@ -168,6 +170,7 @@ fn serve_once(
         vocab.clone(),
         Target::ARITHMETIC,
         binary.to_owned(),
+        RuntimeModel::source(),
     )?;
     let stopping = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));

@@ -3,6 +3,7 @@
 use super::super::{sequence::native::chain, state, VisitPlan, WIDTH};
 use super::{experts, Commitment, Context, VerifiedSet};
 use anyhow::{ensure, Result};
+use mlx_native::{GgmlType, GgufFile};
 use serde::Serialize;
 
 const W: u64 = WIDTH as u64;
@@ -101,6 +102,107 @@ impl Bank {
         }
         Ok(bank)
     }
+
+    fn public(file: &GgufFile, page: u64, buffer_limit: u64) -> Result<Self> {
+        use crate::convert::arch::inkling2_loop::{
+            catalog::{catalog, Component, Storage},
+            public_tensor_name,
+        };
+
+        let mapped = file.mapped_tensor_storage_plan_with_limits(
+            usize::try_from(page)?,
+            usize::try_from(buffer_limit)?,
+        )?;
+        let mut bank = Self {
+            // These are the actual shared Metal roots, including their page
+            // prefixes and tails. Their file-backed pages are NOT a second
+            // filesystem-cache charge.
+            weights: u64::try_from(mapped.storage_plan().physical_byte_len())?,
+            ..Default::default()
+        };
+        for segment in mapped.segments() {
+            bank.largest = bank.largest.max(u64::try_from(segment.root_byte_len())?);
+        }
+        for spec in catalog().values().filter(|t| {
+            t.component == Component::Text && matches!(t.storage, Storage::Dense)
+        }) {
+            let internal = spec.destination.as_str();
+            let suffix = if let Some(rest) = internal.strip_prefix("blk.") {
+                rest.split_once('.')
+                    .context("invalid Inkling catalog name")?
+                    .1
+            } else {
+                internal
+            };
+            if internal.ends_with(".amax")
+                || internal.ends_with(".outer_scale_denominator")
+                || matches!(internal, "loop_queries" | "loop_kv_queries")
+                || suffix.starts_with("ffn_gate_inp.")
+                || matches!(
+                    suffix,
+                    "token_embd.weight"
+                        | "output.weight"
+                        | "attn_q.weight"
+                        | "attn_k.weight"
+                        | "attn_v.weight"
+                        | "attn_gate.weight"
+                        | "attn_output.weight"
+                        | "attn_rel.weight"
+                        | "attn_sink.weight"
+                        | "attn_k_sconv.weight_proj"
+                        | "attn_v_sconv.weight_proj"
+                )
+            {
+                continue;
+            }
+            let name = public_tensor_name(internal);
+            let info = file
+                .tensor_info(&name)
+                .with_context(|| format!("missing {name}"))?;
+            // Public small state/controller tensors are decoded and uploaded
+            // in the catalog dtype, not retained in their on-disk scalar dtype.
+            let bytes = spec.byte_len();
+            bank.weights = sum(&[bank.weights, round(bytes, page)?])?;
+            bank.largest = bank.largest.max(bytes);
+            let floats = spec.shape.iter().try_fold(4, |n, &v| times(n, u64::from(v)))?;
+            // Decode can retain encoded input plus F32 output; a layout
+            // transpose can instead retain two F32 vectors.
+            bank.staging = bank.staging.max(round(
+                sum(&[floats, floats.max(u64::try_from(info.byte_len)?)])?,
+                page,
+            )?);
+        }
+        for physical in 6..18 {
+            let name = format!("blk.{physical}.loop_msg_query.weight");
+            let info = file
+                .tensor_info(&name)
+                .with_context(|| format!("missing {name}"))?;
+            ensure!(info.shape == [4, WIDTH], "{name}: invalid message query shape");
+            let bytes = 4 * 4 * W;
+            bank.weights = sum(&[bank.weights, round(bytes, page)?])?;
+            bank.largest = bank.largest.max(bytes);
+            bank.staging = bank.staging.max(round(
+                sum(&[bytes, u64::try_from(info.byte_len)?])?,
+                page,
+            )?);
+        }
+        for name in file.tensor_names() {
+            let info = file.tensor_info(name).context("missing public tensor")?;
+            if info.ggml_type == GgmlType::NVFP4 && name.ends_with("_exps.weight") {
+                let scale = format!(
+                    "{}.scale",
+                    name.strip_suffix(".weight").context("expert weight suffix")?
+                );
+                if file.tensor_info(&scale).is_none() {
+                    // Layer::load owns unity outer factors only when no
+                    // public scale tensor exists. Joined half views share it.
+                    bank.weights = sum(&[bank.weights, round(4 * 128, page)?])?;
+                    bank.largest = bank.largest.max(4 * 128);
+                }
+            }
+        }
+        Ok(bank)
+    }
 }
 
 // Exact B3 owner names. Only image-capable serving places the projector.
@@ -164,7 +266,7 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(capacity: u32, page: u64) -> Result<Self> {
+    fn new(capacity: u32, page: u64, public: bool) -> Result<Self> {
         let visits = VisitPlan::reference().0;
         let n = visits.len() as u64;
         let globals = visits.iter().filter(|v| v.global).count() as u64;
@@ -231,17 +333,22 @@ impl Lane {
                 sum(&[
                     times(2, row)?,
                     times(2, f(8 * 4)?)?,
-                    routing(page)?,
+                    if public { 0 } else { routing(page)? },
                     // Four blocks, bank, live, taps, messages, normalized
                     // inputs, residuals, controller work and writer scratch.
                     times(40, f(W)?)?,
                 ])?,
             )?;
             let saved = b(2 * locals * K * rows + 8 * n * (K + W))?;
-            let grouped = match experts::grouped_words(rows as usize) {
-                // NV and MX each retain one map and one reusable activation plane.
-                Some([map, pairs]) => times(2, sum(&[f(map as u64)?, f(pairs as u64)?])?)?,
-                None => 0,
+            let grouped = if public {
+                // One F32 public workspace belongs to each suspended tile.
+                public_routing(rows, page)?.0
+            } else {
+                match experts::grouped_words(rows as usize) {
+                    // NV and MX each retain one map and one reusable activation plane.
+                    Some([map, pairs]) => times(2, sum(&[f(map as u64)?, f(pairs as u64)?])?)?,
+                    None => 0,
+                }
             };
             // Four persistent prompt gates: input, message, paired rows,
             // bottleneck, forget, gain and BF16 result per stream.
@@ -316,7 +423,7 @@ impl Plan {
     }
 
     pub(super) fn add_vision(&mut self, queue: usize) -> Result<()> {
-        use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_PIXELS, MAX_IMAGE_TOKENS};
+        use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_TOKENS};
         let tokens = self.capacity.min(MAX_IMAGE_TOKENS);
         // Only one tower and one in-flight layer across the whole cohort.
         let tower = round(vision::serving_bytes(tokens) as u64, self.page)?;
@@ -324,16 +431,7 @@ impl Plan {
         // compressed body, decoder scratch and decoded pixels per permit.
         // Each active lane can own both the last published soft spans and
         // an incoming set, plus its own unprojected pixels.
-        let media = sum(&[
-            times(queue as u64, 128 << 20)?,
-            times(
-                self.slots as u64,
-                sum(&[
-                    4 * MAX_IMAGE_PIXELS as u64,
-                    2 * round(4 * W * tokens as u64, self.page)?,
-                ])?,
-            )?,
-        ])?;
+        let media = media_bytes(queue, self.slots, tokens, self.page)?;
         self.charge = sum(&[self.charge, tower, media])?;
         self.owners.projector = tower;
         self.owners.media = media;
@@ -361,6 +459,67 @@ impl Plan {
     ) -> Result<Self> {
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
         Self::build(Bank::read(set, page, bundled, true)?, capacity, slots, page)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn for_public(
+        file: &GgufFile,
+        capacity: usize,
+        slots: usize,
+        page: u64,
+        buffer_limit: u64,
+        queue: usize,
+        projector: Option<&GgufFile>,
+        drafter: Option<&GgufFile>,
+    ) -> Result<Self> {
+        use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_TOKENS};
+
+        ensure!(page.is_power_of_two(), "invalid Inkling page size");
+        let bank = Bank::public(file, page, buffer_limit)?;
+        let mut plan = Self::build_mode(bank, capacity, slots, page, true)?;
+        if let Some(file) = projector {
+            let tokens = capacity.min(MAX_IMAGE_TOKENS);
+            plan.add_public_companion(
+                file,
+                vision::Tower::public_resources(file, tokens)?,
+                false,
+            )?;
+            let media = media_bytes(queue, slots, tokens, page)?;
+            plan.owners.media = media;
+            plan.charge = sum(&[plan.charge, media])?;
+        }
+        if let Some(file) = drafter {
+            plan.add_public_companion(file, super::super::draft::Public::resources(file)?, true)?;
+        }
+        Ok(plan)
+    }
+
+    fn add_public_companion(
+        &mut self,
+        file: &GgufFile,
+        resources: crate::inference::models::inkling2_loop::vision::storage::PublicResources,
+        draft: bool,
+    ) -> Result<()> {
+        // Companion resources include logical mapped matrices and decoded
+        // constants. Each matrix is currently mapped separately: allow both a
+        // page prefix and tail per tensor, not a duplicate whole-file cache.
+        let padding = times(u64::try_from(file.tensor_count())?, times(2, self.page)?)?;
+        let resident = sum(&[u64::try_from(resources.resident_bytes)?, padding])?;
+        let scratch = round(u64::try_from(resources.scratch_bytes)?, self.page)?;
+        if draft {
+            // A retained public adapter does not enable C2 speculation.
+            self.owners.draft = sum(&[self.owners.draft, resident])?;
+        } else {
+            self.owners.projector = sum(&[self.owners.projector, resident])?;
+        }
+        self.owners.scratch = sum(&[self.owners.scratch, scratch])?;
+        self.charge = sum(&[self.charge, resident, scratch])?;
+        let largest = round(
+            sum(&[u64::try_from(resources.largest_buffer)?, self.page - 1])?,
+            self.page,
+        )?;
+        self.largest_buffer = self.largest_buffer.max(largest);
+        Ok(())
     }
 
     pub(super) fn for_overlay(
@@ -407,10 +566,20 @@ impl Plan {
     }
 
     pub(super) fn build(bank: Bank, capacity: usize, slots: usize, page: u64) -> Result<Self> {
+        Self::build_mode(bank, capacity, slots, page, false)
+    }
+
+    fn build_mode(
+        bank: Bank,
+        capacity: usize,
+        slots: usize,
+        page: u64,
+        public: bool,
+    ) -> Result<Self> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
         ensure!((1..=4).contains(&slots), "invalid Inkling slot count");
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
-        let lane = Lane::new(capacity as u32, page)?;
+        let lane = Lane::new(capacity as u32, page, public)?;
         let count = slots as u64;
         let p = |bytes| round(bytes, page);
         let mut owners = Owners {
@@ -426,21 +595,42 @@ impl Plan {
             depth_messages: times(64 * count, p(4 * W)?)?,
             // Individual controls plus a single width-N workspace. Rounding
             // each row separately bounds each contiguous packed allocation.
-            routing: sum(&[
-                times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
-                // Cohorts and prompt tiles use at least two rows; only serial lanes stage W2.
-                times(count, p(NV_W2)?)?,
-            ])?,
+            routing: if public {
+                // Every lane retains its solo workspace. A multi-lane bank
+                // also retains one joint workspace, independently of tiles.
+                sum(&[
+                    times(count, public_routing(1, page)?.0)?,
+                    if count == 1 {
+                        0
+                    } else {
+                        public_routing(count, page)?.0
+                    },
+                ])?
+            } else {
+                sum(&[
+                    times(if count == 1 { 1 } else { 2 * count }, routing(page)?)?,
+                    // Cohorts and prompt tiles use at least two rows; only serial lanes stage W2.
+                    times(count, p(NV_W2)?)?,
+                ])?
+            },
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
             staging: sum(&[
                 bank.page_cache,
                 bank.staging,
-                p(4 * W * 2)?,
-                p(experts::PANEL_STAGING as u64)?,
+                if public { 0 } else { p(4 * W * 2)? },
+                if public {
+                    0
+                } else {
+                    p(experts::PANEL_STAGING as u64)?
+                },
             ])?,
             prepared: sum(&[
-                times(12, p(4 * W * 4)?)?,
+                if public {
+                    0
+                } else {
+                    times(12, p(4 * W * 4)?)?
+                },
                 p(state::ordered::Depth::TABLE_BYTES as u64)?,
                 p(state::ordered::gate::Controller::GATE_TABLE_BYTES as u64)?,
             ])?,
@@ -504,13 +694,19 @@ impl Plan {
             allocator: p(super::ALLOCATOR_MARGIN)?,
             ..Default::default()
         };
-        let bundled = bank.draft != 0;
+        let bundled = !public && bank.draft != 0;
         if bundled {
             owners.add_draft(capacity as u64, count, page)?;
         }
         // No individual scratch/preparation root approaches the authenticated
         // padded head. Host snapshots are not individual Metal allocations.
-        let largest_buffer = bank.largest.max(2 * K * WINDOW.max(capacity as u64));
+        let mut largest_buffer = bank.largest.max(2 * K * WINDOW.max(capacity as u64));
+        if public {
+            let rows = capacity.min(super::super::Target::PREFILL_ROWS) as u64;
+            largest_buffer = largest_buffer
+                .max(public_routing(rows, page)?.1)
+                .max(public_routing(count, page)?.1);
+        }
         let c = owners.commitment()?;
         // Ledger totals intentionally saturate. Reject unrepresentable input
         // here, before the comparison, including at a u64::MAX ceiling.
@@ -533,6 +729,49 @@ impl Plan {
             target_per_lane: lane,
         })
     }
+}
+
+fn media_bytes(queue: usize, slots: usize, tokens: usize, page: u64) -> Result<u64> {
+    use crate::inference::models::inkling2_loop::MAX_IMAGE_PIXELS;
+
+    sum(&[
+        times(u64::try_from(queue)?, 128 << 20)?,
+        times(
+            u64::try_from(slots)?,
+            sum(&[
+                4 * MAX_IMAGE_PIXELS as u64,
+                times(2, round(times(4 * W, u64::try_from(tokens)?)?, page)?)?,
+            ])?,
+        )?,
+    ])
+}
+
+// Public MoE retains nine F32/U32 planes and two pooled schedule roots,
+// plus the caller's BF16 input and U32 status. No C2 activation codec, panel,
+// singleton W2 or grouped packed-activation map exists on this route.
+fn public_routing(rows: u64, page: u64) -> Result<(u64, u64)> {
+    let s = experts::S as u64;
+    let h = W / 2;
+    let payload = u64::try_from(experts::public::Workspace::bytes(
+        u32::try_from(rows)?,
+        &[u32::try_from(rows)?],
+    )?)?;
+    let mut remaining = payload;
+    let mut total = sum(&[round(times(2 * W, rows)?, page)?, round(4, page)?])?;
+    let mut largest = 2 * W * rows;
+    for width in [W, 128, s, s, s * h, s * h, s * h, s * W, W] {
+        let bytes = times(4 * width, rows)?;
+        remaining = remaining
+            .checked_sub(bytes)
+            .context("public workspace geometry mismatch")?;
+        total = sum(&[total, round(bytes, page)?])?;
+        largest = largest.max(bytes);
+    }
+    // Workspace::bytes includes both IdMmScratch roots. Rounding their sum
+    // plus one page bounds independent rounding without copying native policy.
+    total = sum(&[total, round(remaining, page)?, page])?;
+    largest = largest.max(remaining);
+    Ok((total, largest))
 }
 
 const NV_W2: u64 = 4 * experts::S as u64 * (W / 2);

@@ -31,17 +31,16 @@ fn capture_down(
     }
     let ops = &mut target.ops;
     let scratch = ops.scratch.0.as_mut().context("missing expert planes")?;
-    capture(&scratch.mx, physical, matrix)?;
+    let workspace = scratch.mx.as_mut().context("missing calibrated MXFP8 workspace")?;
+    capture(workspace, physical, matrix)?;
     if first {
         // The natural writer and its status check have completed. Pilot
         // rows consume the same first activation, never the next visit's.
         let mut registry = ops.registry.borrow_mut();
         for base in (0..EXPERTS).step_by(S) {
-            scratch
-                .mx
-                .pilot(ops.device, &mut registry, layer, &scratch.status, base)?;
+            workspace.pilot(ops.device, &mut registry, layer, &scratch.status, base)?;
             check_status(&scratch.status, w)?;
-            capture(&scratch.mx, physical, matrix)?;
+            capture(workspace, physical, matrix)?;
         }
     }
     Ok(())

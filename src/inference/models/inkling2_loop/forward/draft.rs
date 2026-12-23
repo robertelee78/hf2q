@@ -7,6 +7,8 @@ use std::path::Path;
 
 mod decoder;
 mod markov;
+mod public;
+pub use public::Public;
 #[cfg(test)]
 mod proof;
 mod weights;

@@ -48,7 +48,7 @@ pub(super) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
         "{WITHHELD}"
     );
     if arch == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+        super::api::inkling::check_gate()?;
     }
     Ok(())
 }

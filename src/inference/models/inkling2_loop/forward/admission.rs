@@ -7,7 +7,7 @@ mod tests;
 use super::{experts, VerifiedSet};
 use crate::serve::resident_memory::{self, Commitment, Ledger, Reservation};
 use anyhow::{ensure, Context, Result};
-use mlx_native::MlxDevice;
+use mlx_native::{GgufFile, MlxDevice};
 use serde::Serialize;
 use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
 
@@ -266,6 +266,49 @@ pub(super) fn reserve(
         plan,
         || Sample::read(d),
     )
+}
+
+/// Inspect headers and tensor directories only. The lease precedes all public
+/// file mappings, decoded uploads and lane allocations.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reserve_public(
+    d: &MlxDevice,
+    path: &Path,
+    file: &GgufFile,
+    identity: &str,
+    capacity: usize,
+    slots: usize,
+    queue: usize,
+    has_glp: bool,
+    projector: Option<&GgufFile>,
+    drafter: Option<&GgufFile>,
+    kv_ceiling: Option<u64>,
+) -> Result<Lease> {
+    let mut plan = Plan::for_public(
+        file,
+        capacity,
+        slots,
+        page_size()?,
+        d.metal_device().max_buffer_length(),
+        queue,
+        projector,
+        drafter,
+    )?;
+    if let Some(ceiling) = kv_ceiling {
+        let actual = plan.fixed_kv_budget()?;
+        ensure!(
+            actual <= ceiling,
+            "Inkling KV allocation {actual} exceeds KV budget {ceiling}"
+        );
+    }
+    if has_glp {
+        plan.add_glp()?;
+    }
+    let mut lease = acquire(resident_memory::process(), path, identity, plan, || {
+        Sample::read(d)
+    })?;
+    lease.report.arithmetic = "inkling2-public-gguf-v1";
+    Ok(lease)
 }
 
 pub(super) fn reserve_overlay(

@@ -5,6 +5,8 @@ use anyhow::{ensure, Context, Result};
 use mlx_native::ops::{inkling_activation as aq, inkling_expert as op};
 use mlx_native::{CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
 
+pub mod public;
+
 pub const CONTROL: &str = "inkling2-a566b244-pdecode-t-eager-cpu-v1";
 pub(super) const K: usize = 2304;
 const H: usize = 1152;

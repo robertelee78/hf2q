@@ -25,11 +25,14 @@ mod load;
 mod moe;
 mod ops;
 mod packed;
+mod public;
 pub use packed::ProfileTarget;
 #[cfg(test)]
 mod profile_proof;
 #[cfg(test)]
 mod proof;
+#[cfg(test)]
+mod public_proof;
 mod sequence;
 mod steering;
 mod tile;
@@ -58,6 +61,8 @@ impl<'a> Worker<'a> {
 
 struct Bank<'a> {
     identity: String,
+    tokenizer_identity: Option<String>,
+    _public_draft: Option<draft::Public>,
     glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
@@ -80,6 +85,8 @@ pub struct Target<'a> {
     state: cache::State,
     pending: Option<Pending>,
     tile: Option<Box<tile::Tile>>,
+    #[cfg(test)]
+    public_capture: Option<public_proof::Capture>,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -241,6 +248,8 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
+                tokenizer_identity: None,
+                _public_draft: None,
                 glp,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
@@ -289,6 +298,8 @@ impl<'a> Target<'a> {
             ops: Ops::new(worker, width)?,
             pending: None,
             tile: None,
+            #[cfg(test)]
+            public_capture: None,
             cursor: 0,
             capacity,
             valid,
@@ -399,16 +410,13 @@ impl<'a> Target<'a> {
 
     fn embedding(&self, token: usize) -> Result<Vec<f32>> {
         let width = self.bank.shared.width();
-        let start = token * width;
-        let table = self
-            .bank
-            .shared
-            .get("token_embd.weight")?
-            .as_slice::<bf16>()?;
-        let embedding: Vec<_> = table[start..start + width]
-            .iter()
-            .map(|v| v.to_f32())
-            .collect();
+        let embedding = if let Some(matrix) = self.bank.shared.matrices.get("token_embd.weight") {
+            matrix.row(token)?
+        } else {
+            let start = token * width;
+            let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+            table[start..start + width].iter().map(|v| v.to_f32()).collect()
+        };
         let mut live = rms(&embedding);
         for (x, g) in live.iter_mut().zip(
             self.bank
@@ -503,6 +511,17 @@ impl<'a> Target<'a> {
                     "visit owner or cursor mismatch"
                 );
                 p.enter(v)?;
+                #[cfg(test)]
+                if let Some(capture) = &mut self.public_capture {
+                    capture.input(
+                        self.cursor,
+                        logical,
+                        v,
+                        &p.live,
+                        &p.blocks,
+                        if v.pass > 1 { p.bank.as_deref() } else { None },
+                    )?;
+                }
                 let depth = self
                     .bank
                     .depth
@@ -518,6 +537,17 @@ impl<'a> Target<'a> {
                 stages += 1;
             } else {
                 p.enter(v)?;
+                #[cfg(test)]
+                if let Some(capture) = &mut self.public_capture {
+                    capture.input(
+                        self.cursor,
+                        logical,
+                        v,
+                        &p.live,
+                        &p.blocks,
+                        if v.pass > 1 { p.bank.as_deref() } else { None },
+                    )?;
+                }
                 if trace.enabled() {
                     trace.path = format!(
                         "target{}/visit{logical:02}.p{}.pass{}.slot{}",
@@ -540,6 +570,10 @@ impl<'a> Target<'a> {
                 p.ffn = Some(attention);
                 continue;
             }
+            #[cfg(test)]
+            if let Some(capture) = &mut self.public_capture {
+                capture.output(self.cursor, logical, &p.live)?;
+            }
             p.logical += 1;
             if p.logical == plan.len() && !p.emit {
                 return Ok(Slice {
@@ -556,11 +590,12 @@ impl<'a> Target<'a> {
 
     fn project_head(&mut self, state: &[f32]) -> Result<Vec<f32>> {
         let shared = &self.bank.shared;
-        let projected = if let Some(head) = shared.classifier.as_deref() {
+        let projected = if shared.matrices.contains_key("output.weight") {
+            floats(&self.ops.head(shared, std::iter::once(Ok(state)))?)?
+        } else if let Some(head) = shared.classifier.as_deref() {
             floats(&self.ops.packed_head(head, std::iter::once(Ok(state)))?)?
         } else {
-            self.ops
-                .linear(shared.get("output.weight")?, state, false)?
+            self.ops.linear(shared.get("output.weight")?, state, false)?
         };
         finish_head(projected, self.valid)
     }
@@ -568,6 +603,10 @@ impl<'a> Target<'a> {
     fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
         let logits = self.project_head(&captures[3])?;
         let row = Row { logits, captures };
+        #[cfg(test)]
+        if let Some(capture) = &mut self.public_capture {
+            capture.row(self.cursor, &row)?;
+        }
         if trace.enabled() {
             trace.path = format!("target{}", self.cursor);
             trace.record("captures", &vecs(&row.captures));

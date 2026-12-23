@@ -36,6 +36,7 @@ pub mod header;
 mod info;
 mod info_catalog;
 mod info_report;
+mod inkling_public;
 #[allow(dead_code)]
 pub mod kv_persist;
 pub mod layer_ctx;
@@ -886,6 +887,9 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("GGUF open (arch peek): {e}"))?;
         if let Some(arch) = gguf_peek.metadata_string("general.architecture") {
             qwen4_admission::require_ordinary_arch(Some(arch))?;
+            if arch == crate::arch::entries::inkling2_loop::ENTRY.arch {
+                return api::inkling::native::generate_public(args, gguf_peek);
+            }
             use crate::inference::models::qwen35::{
                 is_qwen36_gguf, is_qwen3_vl_arch, is_qwen3_vl_moe_arch, ARCH_QWEN35, ARCH_QWEN35MOE,
             };
@@ -4702,7 +4706,10 @@ pub fn cmd_serve(
     validate_configured_endpoint_auth(&endpoint, auth_token.as_deref())
         .map_err(|message| anyhow::anyhow!(message))?;
 
-    let overflow_policy = match args.overflow_policy {
+    let overflow_policy = match args
+        .overflow_policy
+        .unwrap_or(cli::OverflowPolicyArg::Summarize)
+    {
         cli::OverflowPolicyArg::Reject => OverflowPolicy::Reject,
         cli::OverflowPolicyArg::TruncateLeft => OverflowPolicy::TruncateLeft,
         cli::OverflowPolicyArg::Summarize => OverflowPolicy::Summarize,
@@ -5096,6 +5103,37 @@ pub fn cmd_serve(
         }
         None => None,
     };
+
+    if let Some(path) = args.model.as_deref() {
+        let activation_path = startup_model_authority
+            .as_ref()
+            .map(|authority| authority.activation_path())
+            .transpose()?
+            .unwrap_or_else(|| path.to_owned());
+        let file = crate::inference::gguf_storage::open(&activation_path)?;
+        if file.metadata_string("general.architecture")
+            == Some(crate::arch::entries::inkling2_loop::ENTRY.arch)
+        {
+            return inkling_public::serve(
+                &args,
+                state,
+                file,
+                requested_context,
+                kv_cache_budget_bytes,
+                repository_spec
+                    .as_ref()
+                    .map(|spec| spec.repository.as_str()),
+                startup_model_authority.as_ref(),
+                startup_mmproj_authority.as_ref(),
+                chat_owned_listener,
+                chat_parent_lifeline,
+                chat_startup_progress,
+                direct_startup_ui,
+                startup_log_capture,
+                log_format,
+            );
+        }
+    }
 
     // --- ADR-017 Phase C.1 — optional persistent block-prefix KV cache ---
     // When `--kv-persist=PATH` is set, replace the AppState's

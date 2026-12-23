@@ -302,8 +302,19 @@ pub(super) fn prepare(
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
 ) -> Result<Request, ApiError> {
+    prepare_named(body, context, defaults, vocab, config, super::known_model)
+}
+
+pub(super) fn prepare_named(
+    body: &[u8],
+    context: usize,
+    defaults: &Defaults,
+    vocab: &Vocabulary,
+    config: &crate::serve::api::state::ServerConfig,
+    accepts: impl FnOnce(&str) -> bool,
+) -> Result<Request, ApiError> {
     let (mut req, mut controls, mut chat) = options(body)?;
-    if !super::known_model(&req.model) {
+    if !accepts(&req.model) {
         return Err(ApiError::model_not_found(&req.model));
     }
     for (key, value) in &req.extra {

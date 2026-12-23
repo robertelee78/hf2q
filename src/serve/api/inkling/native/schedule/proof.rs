@@ -179,7 +179,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
         owner.round += 1;
         owner.service(handle, true, STAGES, Instant::now() + QUANTUM)?;
     }
-    drive(owner, tower, &mut jobs)?;
+    drive(owner, Some(tower), &mut jobs)?;
     let mut semantic = Vec::new();
     for r in receivers {
         semantic = rt.block_on(r)??;
@@ -409,7 +409,7 @@ fn converted_cohort() -> Result<()> {
 #[test]
 fn expired_sample_cannot_record_a_successful_terminal() -> Result<()> {
     let mut trace = Some(tempfile::tempfile()?);
-    let (delivery, mut rx) =
+    let (mut delivery, mut rx) =
         Delivery::new(Instant::now() - Duration::from_secs(2), 1, Arc::default());
     let record = TokenRecord {
         id: "expired",

@@ -204,12 +204,7 @@ impl Slot {
         let gated = row
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
-        if let Some(matrix) = w.matrix("attn_output.weight") {
-            matrix.dense(e, r, d, &gated, &row.raw[2])?;
-        } else {
-            w.attention_output()?
-                .dispatch(e, r, d, &gated, &row.raw[2])?;
-        }
+        w.project_output(e, r, d, &gated, &row.raw[2])?;
         Ok(())
     }
 
