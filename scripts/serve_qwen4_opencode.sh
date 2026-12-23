@@ -13,7 +13,6 @@ args=(serve --model "$MODEL" --host "${HOST:-127.0.0.1}" --port "${PORT:-8081}" 
 [[ -z ${CTX:-} ]] || args+=(--ctx "$CTX")
 [[ -z ${MAX_SLOTS:-} ]] || args+=(--max-slots "$MAX_SLOTS")
 [[ -z ${SCHEDULER:-} ]] || args+=(--scheduler "$SCHEDULER")
-[[ -z ${QWEN4_PLE:-} ]] || args+=(--experimental-qwen4-ple "$QWEN4_PLE")
 [[ -z ${MMPROJ:-} ]] || args+=(--mmproj "$MMPROJ")
 [[ ${1:-} != --preflight ]] || { args+=(--experimental-qwen4-preflight); shift; }
 # hf2q holds the bound port through loading and names any option it refuses.

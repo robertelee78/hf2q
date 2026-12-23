@@ -975,10 +975,6 @@ pub struct GlpInspectArgs {
 }
 
 #[derive(clap::Args, Debug)]
-// Keep the public catalog flag free of references to hidden flags: shell
-// completion projects only public arguments. Enforce exclusivity on `info`.
-#[command(group(clap::ArgGroup::new("inspection_mode")
-    .args(["experimental_catalog", "experimental_qwen4_ple"])))]
 pub struct InfoArgs {
     /// Path to the text-model GGUF to inspect.
     #[arg(
@@ -1070,9 +1066,8 @@ pub struct CompletionsArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct GenerateArgs {
-    /// Override where the Qwen4 n-gram table is held; a Qwen4 file is
-    /// recognized without it.
-    #[arg(long, value_enum, hide = true)]
+    /// Set once the file is recognized as Qwen4; not an option.
+    #[arg(skip)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
     /// Context length in tokens (Qwen4 only; by default it fits the prompt).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), hide = true)]
@@ -1622,15 +1617,7 @@ pub struct ServeArgs {
     /// Context-overflow policy (Decision #23). Omitted uses the family's
     /// default: reject for Inkling, summarize for other ordinary families.
     /// Per-request `hf2q_overflow_policy` overrides this when supported.
-    #[arg(
-        long,
-        value_enum,
-        default_value_if(
-            "experimental_qwen4_ple",
-            clap::builder::ArgPredicate::IsPresent,
-            "reject"
-        )
-    )]
+    #[arg(long, value_enum)]
     pub overflow_policy: Option<OverflowPolicyArg>,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
@@ -1787,9 +1774,8 @@ pub struct ServeArgs {
 /// loads it.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServePlanningArgs {
-    /// Override where the Qwen4 n-gram table is held (default: read from SSD).
-    /// A Qwen4 file is recognized without it.
-    #[arg(long, value_enum, hide = true)]
+    /// Set once the file is recognized as Qwen4; not an option.
+    #[arg(skip)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
 
     /// Logical context limit for every conversation slot. Overrides

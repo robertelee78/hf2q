@@ -340,7 +340,6 @@ mod tests {
             "source-teacher-acceptance-verify",
             "chat_parent_lifeline_fd",
             "no_clobber",
-            "experimental_qwen4_ple",
         ] {
             assert!(
                 !rendered.contains(hidden),

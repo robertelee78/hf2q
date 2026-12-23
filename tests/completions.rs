@@ -15,7 +15,6 @@ const HIDDEN: &[&str] = &[
     "source-teacher-acceptance-verify",
     "--chat-parent-lifeline-fd",
     "--chat-startup-progress-fd",
-    "experimental-qwen4-ple",
     "experimental-qwen4-preflight",
     "no-clobber",
 ];

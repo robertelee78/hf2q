@@ -249,14 +249,13 @@ def main():
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--nonce")
     args = parser.parse_args()
-    check(os.environ.get("HF2Q_UNSAFE_EXPERIMENTS") == "1", "requires explicit HF2Q_UNSAFE_EXPERIMENTS=1")
     check(1 <= args.port <= 65535 and args.timeout > 0 and args.ctx > 0, "invalid port, timeout or context")
     check(args.descriptor.is_file() and args.descriptor.name.endswith(".hf2q.json")
           and not args.descriptor.is_symlink(), "expected local descriptor")
     args.model = args.descriptor.name.removesuffix(".hf2q.json")
     args.line_contract = args.mode == "coding"
     env = dict(os.environ, MODEL=str(args.descriptor.absolute()), HF2Q_BIN=str(args.binary.absolute()),
-               HOST="127.0.0.1", PORT=str(args.port), CTX=str(args.ctx), HF_HUB_OFFLINE="1", QWEN4_PLE="ssd-prefetch")
+               HOST="127.0.0.1", PORT=str(args.port), CTX=str(args.ctx), HF_HUB_OFFLINE="1")
     env.update(MAX_SLOTS="1", SCHEDULER="fifo-serial")
     emit("start", mode=args.mode, model=args.model, ctx=args.ctx, binary_sha256=sha(args.binary),
          descriptor_sha256=sha(args.descriptor), launcher_sha256=sha(LAUNCH), proof_sha256=sha(Path(__file__)))
@@ -268,13 +267,13 @@ def main():
             # Offline plus preflight independently forbid the materialization path.
             cmd = [args.binary.absolute(), "serve", "Qwen/Qwen4-35B-A3B:BF16",
                    "--output", args.descriptor.absolute(), "--host", "127.0.0.1", "--port", str(args.port),
-                   "--experimental-qwen4-ple", "ssd-prefetch", "--experimental-qwen4-preflight",
+                   "--experimental-qwen4-preflight",
                    "--scheduler", "fifo-serial", "--max-slots", "1", "--ctx", str(args.ctx),
                    "--slot-spill-budget", "0", "--lcp-resume-budget", "16MiB", "--kv-cache-budget", "0",
                    "--overflow-policy", "reject"]
         else:
             cmd = [args.binary.absolute(), "generate", "--model", args.descriptor.absolute(), "--no-thinking",
-                   "--experimental-qwen4-ple", "ssd-prefetch", "--ctx", str(args.ctx), "--temperature", "0",
+                   "--ctx", str(args.ctx), "--temperature", "0",
                    "--max-tokens", "16", "--prompt", "Compute 24 times 37. Reply only with the number."]
         result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True, timeout=args.timeout)
         emit("result", command=list(map(str, cmd)), exit_code=result.returncode, stdout=result.stdout)
