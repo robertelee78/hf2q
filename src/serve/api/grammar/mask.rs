@@ -231,9 +231,11 @@ pub fn sample_greedy_valid_token(
     crate::serve::sampler_pure::sample_greedy(logits)
 }
 
-/// Keep only the `k` highest-logit tokens that the grammar allows. A sampler
-/// that starts with top-k then draws exactly as after the exhaustive mask,
-/// which takes about 15 ms for a vocabulary of 248K tokens.
+/// Mask for a sampler that starts with top-k on these very logits, with any
+/// bias or penalty already in them. Only the `k` highest-logit tokens that the
+/// grammar allows stay, so the draw is the one after the exhaustive mask, for
+/// a small part of its cost. Where few tokens are allowed, or equal logits
+/// would leave the choice or its order open, the exhaustive mask decides.
 pub fn mask_to_top_k(
     grammar: &GrammarRuntime,
     token_bytes: &[Vec<u8>],
@@ -251,9 +253,9 @@ pub fn mask_to_top_k(
         .filter(|(_, logit)| logit.is_finite())
         .collect();
     let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-    let probes = k + GREEDY_PROBE_LIMIT;
-    let every = best.len() <= probes;
-    if !every {
+    const MISSES: usize = 16;
+    let probes = k + 1 + MISSES;
+    if best.len() > probes {
         best.select_nth_unstable_by(probes, order);
         best.truncate(probes);
     }
@@ -269,11 +271,24 @@ pub fn mask_to_top_k(
             && bytes[0] != 0
             && grammar.clone().accept_token(token as u32, bytes)
     };
-    let kept: Vec<_> = best.into_iter().filter(allowed).take(k).collect();
-    if kept.len() < k && !every {
+    // One more than needed shows whether the last place is a tie.
+    let mut kept = Vec::with_capacity(k + 1);
+    let mut misses = 0;
+    for candidate in best {
+        if allowed(&candidate) {
+            kept.push(candidate);
+        } else {
+            misses += 1;
+        }
+        if kept.len() > k || misses > MISSES {
+            break;
+        }
+    }
+    if kept.len() <= k || kept.windows(2).any(|pair| pair[0].1 == pair[1].1) {
         mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, logits);
         return;
     }
+    kept.truncate(k);
     logits.fill(f32::NEG_INFINITY);
     for (token, logit) in kept {
         logits[token] = logit;
