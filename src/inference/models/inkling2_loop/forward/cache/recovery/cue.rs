@@ -15,16 +15,17 @@ pub(super) struct Cue {
 
 impl Turn<'_, '_> {
     fn cue_quota(&self) -> Option<usize> {
-        let parent = self.anchor.as_ref().or_else(|| {
-            self.owner
-                .committed
-                .as_ref()
-                .and_then(|l| l.anchor.as_ref())
-        })?;
+        let retained = match &self.anchor {
+            Some(anchor) => anchor.bytes(),
+            None => {
+                let ledger = self.owner.committed.as_ref()?;
+                ledger.anchor.as_ref()?.bytes() + ledger.trail_bytes()
+            }
+        };
         Some(
             self.owner
                 .payload_quota(self.target, self.media.capacity())
-                .saturating_sub(parent.bytes()),
+                .saturating_sub(retained),
         )
     }
 

@@ -7,7 +7,7 @@ use crate::core::bounded_file::StableDirectory;
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
 use std::{
     fs::{File, Metadata},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::Path,
     time::SystemTime,
@@ -385,6 +385,16 @@ impl Frame<'_> {
     }
 }
 
+/// The length an image claims, if it could extend `held` rows of this prompt.
+fn candidate(file: &File, input: Prefix<'_>, held: usize) -> Option<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut header = [0; 16];
+    file.read_exact_at(&mut header, 0).ok()?;
+    let n = u64::from_le_bytes(header[8..].try_into().ok()?) as usize;
+    let last = input.ids.len().saturating_sub(1);
+    (header[..8] == *MAGIC && n <= input.ids.len() && n.min(last) > held).then_some(n)
+}
+
 impl Archive {
     /// The operator owns the cache root and supplies an independent random
     /// key from outside it. Reopen with that same key after restart.
@@ -452,6 +462,29 @@ impl Archive {
         )
     }
 
+    /// Whether a saved image goes further into this prompt than `held`. Reads
+    /// headers only; `find` still authenticates whatever it loads.
+    pub(super) fn holds_more(
+        &self,
+        t: &Target<'_>,
+        identity: &[u8],
+        session: Namespace,
+        input: Prefix<'_>,
+        held: usize,
+    ) -> bool {
+        self.0.entries().is_ok_and(|entries| {
+            entries.into_iter().any(|entry| {
+                candidate(&entry.file, input, held)
+                    .and_then(|n| input.through(n))
+                    .and_then(|prefix| Frame::new(t, identity, session, prefix).ok())
+                    .is_some_and(|frame| {
+                        frame.bytes().is_ok_and(|n| n == entry.bytes)
+                            && frame.same_prefix(&entry.file)
+                    })
+            })
+        })
+    }
+
     /// I/O and incompatible or unauthenticated candidates are optional cache
     /// misses. Applying a validated image is a separate, fallible graph step;
     /// its errors must reach the worker, never be turned into a cache miss.
@@ -474,12 +507,8 @@ impl Archive {
             return Ok(None);
         }
         for mut entry in entries {
-            let mut header = [0; 16];
-            if entry.file.read_exact(&mut header).is_err() || header[..8] != *MAGIC {
-                continue;
-            }
-            let n = u64::from_le_bytes(header[8..].try_into()?) as usize;
-            if n <= input.ids.len() && n.min(input.ids.len().saturating_sub(1)) > minimum {
+            if let Some(n) = candidate(&entry.file, input, minimum) {
+                entry.file.seek(SeekFrom::Start(16))?;
                 candidates.push((n, entry));
             }
         }

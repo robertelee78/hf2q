@@ -453,6 +453,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             if a.pending {
                 execution.target().cancel_row()?;
             }
+            if !failed {
+                execution.keep_prompt()?;
+            }
             finished = true;
         }
         if let Some(file) = self.schedule.as_mut() {
