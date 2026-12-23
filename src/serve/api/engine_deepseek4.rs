@@ -809,7 +809,6 @@ impl Deepseek4LoadedModel {
             .require_graph()?;
         let template = Self::serving_chat_template(architecture)
             .context("expected a DeepSeek-V4 text architecture")?;
-        super::engine::LoadedModel::validate_architecture_for_load(&gguf, &opts.model_path)?;
         let tokenizer = if let Some(path) = opts.tokenizer_path.as_deref() {
             Tokenizer::from_file(path)
                 .map_err(|error| anyhow::anyhow!("load tokenizer {}: {error}", path.display()))?
@@ -848,7 +847,7 @@ impl Deepseek4LoadedModel {
             .transpose()?;
         let ctx = crate::serve::gpu::GpuContext::new()
             .map_err(|source| anyhow::anyhow!("DeepSeek-V4 Metal initialization: {source}"))?;
-        if let Some((load, plan)) = admission.zip(resource_plan) {
+        if let Some((mut load, plan)) = admission.zip(resource_plan) {
             load.reserve(&plan, ctx.device())?;
         }
         let model = prepared.map(ctx).context("load native DeepSeek-V4 model")?;

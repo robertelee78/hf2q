@@ -303,9 +303,6 @@ pub(super) fn validate_target(
                 format!("{:?}", info.ggml_type),
             ));
         }
-        if gguf.is_tensor_excluded(name) {
-            return Err(mismatch(role, name, "included target weight", "excluded"));
-        }
     }
     validate_ranges(gguf, role)?;
     Ok(token_map)

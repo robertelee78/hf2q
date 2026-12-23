@@ -1,37 +1,53 @@
-//! ADR-066 G6. Only replace the synthetic cache-plan term. Capacity,
-//! projector, recovery cuts and the actual-device reservation stay independent.
+//! ADR-066 G6 and R12. What the served Flash-1214 graph can run on, and the
+//! memory it allocates while it runs. Capacity checks stay with the plan.
 use super::ResourcePlan;
-use crate::inference::glp::flash1017::Policy;
 use crate::inference::models::deepseek4::{
     engram::{reader::EngramReaderConfig, EngramInputs},
-    resource_admission::{add, CapacitySnapshot, ScratchBasis, ScratchEnvelope},
+    resource_admission::{add, product, CapacitySnapshot, ScratchBasis},
     Deepseek4Config, Deepseek4Variant,
 };
-use anyhow::{ensure, Result};
+use crate::serve::gpu::GpuContext;
+use anyhow::Result;
+use mlx_native::ops::flash_attn_prefill_tensor::flash_attn_prefill_tensor_available;
 
-pub(super) const CHIP: &str = "Apple M5 Ultra";
-const RAM: u64 = 512 << 30;
-// The largest measured graphs: four 1M slots, plain, drafted and steered. Row
-// counts and matrix shapes come from the architecture, so another publisher's
-// file, a shorter context or another steering vector cannot exceed them.
-const FULL: &str = "191e63dc02898eaa35cc3c235fca60411bf7ef23b43e8c58a880d568371291ca";
-const GLP_FULL: &str = "d7924958b333b476f53487d6fb1bdc06aacb19020ed145de012ecceef4b6f268";
-const DRAFT_FULL: &str = "1b979b247eabedb10231e8b1d8342bd08037fdcc6329b2c25acb63d495b96ebf";
+/// The kernels a GPU can run, not which Mac it sits in.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Gpu {
+    /// Served kernels need the Metal tensor API and the M5 register layout,
+    /// the only one mlx-native compiles them for.
+    pub served: bool,
+    /// mlx-native accepts grouped prompts of up to 8192 rows only here.
+    pub wide: bool,
+}
 
-// Never probe Metal from info, or infer the GPU from memory size alone.
-pub(super) fn host_matches() -> bool {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        use sysctl::Sysctl;
-        let Ok(brand) = sysctl::Ctl::new("machdep.cpu.brand_string").and_then(|c| c.value_string())
-        else {
-            return false;
-        };
-        brand.trim() == CHIP
-            && CapacitySnapshot::for_info().physical_memory_bytes().ok() == Some(RAM)
+impl Gpu {
+    /// Ask the device itself, before anything is mapped.
+    pub fn probe(ctx: &mut GpuContext) -> Result<Self> {
+        let device = ctx.device().clone();
+        let mut gpu = Self::named(&device.name());
+        gpu.served &= flash_attn_prefill_tensor_available(ctx.split().1, &device, 512)?;
+        gpu.wide &= gpu.served;
+        Ok(gpu)
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    false
+
+    /// The same answer without opening Metal, for `info` and downloads.
+    pub fn expected() -> Self {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use sysctl::Sysctl;
+            let read = |name| sysctl::Ctl::new(name).and_then(|c| c.value_string()).ok();
+            let major = read("kern.osproductversion")
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
+            if let (Some(26..), Some(chip)) = (major, read("machdep.cpu.brand_string")) {
+                return Self::named(chip.trim());
+            }
+        }
+        Self::default()
+    }
+
+    fn named(chip: &str) -> Self {
+        Self { served: chip.starts_with("Apple M5"), wide: chip == "Apple M5 Ultra" }
+    }
 }
 
 pub(super) fn retained() -> bool {
@@ -39,87 +55,55 @@ pub(super) fn retained() -> bool {
         && std::env::var_os("MLX_NO_RESIDENCY_SET").is_none()
 }
 
-fn covered(e: ScratchEnvelope) -> bool {
-    e.slots == 4
-        && e.prefill_rows == 2048
-        // The wide arena alone holds 8192 rows.
-        && (8192..=1_048_576).contains(&e.context_tokens)
-}
-
-pub(super) fn basis(
-    envelope: ScratchEnvelope,
-    dspark: bool,
-    glp: Option<&Policy>,
-) -> Option<ScratchBasis> {
-    if !covered(envelope) || !retained() || !host_matches() {
-        return None;
-    }
-    Some(match glp {
-        Some(_) => ScratchBasis::Flash1214GlpFourSlot { reference: GLP_FULL, dspark },
-        None => ScratchBasis::Flash1214FourSlot {
-            reference: if dspark { DRAFT_FULL } else { FULL },
-            dspark,
-        },
-    })
-}
-
-/// One authority for both the planned arenas and the session that binds them.
-pub(super) fn wide_solo(basis: ScratchBasis) -> bool {
-    matches!(
-        basis,
-        ScratchBasis::Flash1214FourSlot { .. } | ScratchBasis::Flash1214GlpFourSlot { .. }
-    )
-}
-
+/// Replace the synthetic scratch bound by what the served graph allocates.
+/// `loading` is memory that only exists before the first request.
 pub(super) fn plan(
     plan: &mut ResourcePlan,
     cfg: &Deepseek4Config,
-    basis: Option<ScratchBasis>,
+    wide: bool,
+    drafted: bool,
+    loading: u64,
 ) -> Result<()> {
-    let Some(basis) = basis else {
-        return Ok(());
+    let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
+        unreachable!()
     };
-    // Every covered graph provisions wide solo text prefill.
-    if wide_solo(basis) {
-        let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
-            unreachable!()
-        };
+    let slots = u64::from(plan.envelope.slots);
+    // Lanes score one after another in the same tile: 256 queries against
+    // every key, F32 scores plus two I32 merge banks, in power-of-two buckets.
+    let index = product(
+        &[256 * 12, plan.envelope.context_tokens.next_power_of_two()],
+        "index score tile",
+    )?;
+    // Layer buffers. Four live 1M slots peaked at 3.28 GB for 2048 rows and
+    // 10.28 GB for 8192, index tile included; this allows 5.9 and 14.0 GB.
+    let pass = |rows: u64| add(product(&[rows, 1_310_720], "layer buffers")?, index, "one pass");
+    let joint = plan.envelope.prefill_rows;
+    if wide {
         plan.envelope.prefill_rows = 8192;
         let staging = u64::try_from(EngramInputs::planned_staging(
             &extra.engram,
-            usize::try_from(plan.envelope.prefill_rows)?,
+            8192,
             EngramReaderConfig::FLASH1017_WORKERS,
             EngramReaderConfig::default().io_policy,
         )?)?;
         // Sliced prefill needs a drafter. It adds the span in use, the one
         // read ahead of it and one for a short prompt that passes.
-        let sliced = matches!(
-            basis,
-            ScratchBasis::Flash1214FourSlot { dspark: true, .. }
-                | ScratchBasis::Flash1214GlpFourSlot { dspark: true, .. }
-        );
-        plan.engram_staging_bytes = if sliced { 4 * staging } else { staging };
+        plan.engram_staging_bytes = if drafted { 4 * staging } else { staging };
     }
-    // Preserve the full allowances, not just the measured peaks (ADR-066 G6).
-    // The KV margin is not a KV copy. Charge the draft separately afterwards.
-    let load = 24_u64 << 30;
-    let transaction = 24_u64 << 30;
-    plan.prefill_scratch_bytes = Some(add(
-        load + 2 * transaction,
-        plan.planned_kv_bytes,
-        "G6 scratch and state margin",
-    )?);
-    plan.scratch_basis = basis;
-    Ok(())
-}
-
-pub(super) fn validate_device(basis: ScratchBasis, name: &str) -> Result<()> {
-    ensure!(
-        !matches!(
-            basis,
-            ScratchBasis::Flash1214FourSlot { .. } | ScratchBasis::Flash1214GlpFourSlot { .. }
-        ) || name == CHIP,
-        "Flash-1214 G6 scratch measurement does not cover device {name}"
-    );
+    let rows = plan.envelope.prefill_rows;
+    let mut scratch = pass(rows)?;
+    if slots > 1 {
+        // A parked prompt, or buffers carried into the next step, stay alive
+        // while the other conversations run a pass of their own.
+        scratch = add(scratch, pass(joint)?, "overlapping pass")?;
+    }
+    // ForwardArena: two HC mixes, compressed rows, keys, picks and blocks.
+    let arenas = product(&[rows, 11_552, slots], "slot arenas")?;
+    plan.prefill_scratch_bytes = Some(add(scratch.max(loading), arenas, "served scratch")?);
+    plan.scratch_basis = ScratchBasis::Flash1214Served { wide };
+    // Every term above is counted, so the system keeps a sixteenth, as Metal's
+    // own limit does on large hosts, and never less than 20 GiB.
+    let physical = CapacitySnapshot::for_info().physical_memory_bytes()?;
+    plan.os_reserve_bytes = (physical / 16).max(20 << 30);
     Ok(())
 }

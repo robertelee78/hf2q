@@ -7,7 +7,7 @@ use mlx_native::{gguf::GgufFile, MlxDevice};
 use crate::inference::models::deepseek4::{
     engram::reader::EngramReaderConfig,
     resource_admission::{
-        CapacitySnapshot, ResidentWeightPlan, ResourcePlan, ResourcePolicy, ResourceStatus,
+        CapacitySnapshot, ResidentWeightPlan, ResourcePlan, ResourcePolicy,
     },
 };
 
@@ -60,6 +60,59 @@ pub(crate) fn plan(
     Ok(plan)
 }
 
+/// Whether the plan fits, for `info` and `serve` alike.
+pub(crate) fn require_fit(plan: &ResourcePlan, capacity: &CapacitySnapshot) -> Result<()> {
+    if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
+        // L4 adds no hosted admission contract for optional 0731 routes.
+        // Keep established generic admission, reject impossible known
+        // terms, and never turn incomplete accounting into a fit claim.
+        plan.refuse_deficit(capacity)
+    } else {
+        plan.require_admission(capacity)
+    }
+}
+
+/// This machine with nothing else loaded, for questions asked before a load.
+pub(crate) struct EmptyHost {
+    host: CapacitySnapshot,
+    commitment: Commitment,
+    /// Why this process sees no Metal device, if so.
+    pub no_metal: Option<String>,
+}
+
+impl EmptyHost {
+    pub fn new(gguf: &GgufFile, config: &EngineConfig) -> Result<Self> {
+        let commitment = super::dflash2_policy::preview(gguf, config)?.commitment;
+        Ok(match MlxDevice::new() {
+            Ok(device) => {
+                let host = CapacitySnapshot::for_device(&device)?.when_empty();
+                Self { host, commitment, no_metal: None }
+            }
+            Err(error) => {
+                Self { host: CapacitySnapshot::for_info(), commitment, no_metal: Some(error.to_string()) }
+            }
+        })
+    }
+
+    pub fn physical_memory_bytes(&self) -> Result<u64> {
+        self.host.physical_memory_bytes()
+    }
+
+    /// The machine as a load of `plan` would find it.
+    pub fn capacity(&self, plan: &ResourcePlan) -> Result<CapacitySnapshot> {
+        Ok(charge(plan, self.commitment, 0, &self.host)?.1)
+    }
+
+    pub fn admit(&self, plan: &ResourcePlan) -> Result<()> {
+        let capacity = self.capacity(plan)?;
+        if self.no_metal.is_some() {
+            plan.refuse_deficit(&capacity)
+        } else {
+            require_fit(plan, &capacity)
+        }
+    }
+}
+
 /// A real loading reservation, not an optional approval callback. Diagnostic
 /// constructors have no serving ledger; the serving factory always supplies it.
 pub(crate) struct ServingAdmission<'a> {
@@ -83,53 +136,16 @@ impl ServingAdmission<'_> {
         )
     }
 
-    pub fn reserve(self, plan: &ResourcePlan, device: &MlxDevice) -> Result<()> {
-        self.reserve_or_plain(plan, device, None).map(|_| ())
-    }
-
-    /// Return true only when an implicit draft did not fit and the plain
-    /// target was admitted instead. One device sample, one ledger update.
-    pub fn reserve_or_plain<'a>(
-        self,
-        mut plan: &'a ResourcePlan,
-        device: &MlxDevice,
-        plain: Option<&'a ResourcePlan>,
-    ) -> Result<bool> {
-        let terms = |p: &ResourcePlan| -> Result<_> {
-            Ok((p.weight_commitment_bytes()?, p.kv_commitment_bytes()?, p.runtime_commitment_bytes()?))
-        };
-        let (weights, kv, runtime) = terms(plan)?;
-        let alternative = plain.map(terms).transpose()?;
-        let mut used_plain = false;
+    /// A refusal leaves the reservation as it was, so a smaller plan may follow.
+    pub fn reserve(&mut self, plan: &ResourcePlan, device: &MlxDevice) -> Result<()> {
         let mut sampled = None;
         let commitment = self
             .reservation
             .revalidate_loading_commitment(|other, current| {
-                let (mut updated, own_extra) = revised_commitment(current, weights, kv, runtime)?;
-                let mut capacity =
-                    CapacitySnapshot::for_device(device)?.with_promises(other, own_extra)?;
-                capacity.physical_memory_bytes()?;
-                if let Some((fallback, (w, k, r))) = plain.zip(alternative) {
-                    if plan.assess(&capacity)?.status == ResourceStatus::Insufficient {
-                        let (revised, extra) = revised_commitment(current, w, k, r)?;
-                        capacity = capacity.with_promises(other, extra)?;
-                        updated = revised;
-                        plan = fallback;
-                        used_plain = true;
-                    }
-                }
-                if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
-                    // L4 adds no hosted admission contract for optional 0731 routes.
-                    // Keep established generic admission, reject impossible known
-                    // terms, and never turn incomplete accounting into a fit claim.
-                    ensure!(
-                        plan.assess(&capacity)?.status != ResourceStatus::Insufficient,
-                        "DeepSeek known resource terms exceed capacity\n{}",
-                        plan.report(&capacity, None)?
-                    );
-                } else {
-                    plan.require_admission(&capacity)?;
-                }
+                let host = CapacitySnapshot::for_device(device)?;
+                host.physical_memory_bytes()?;
+                let (updated, capacity) = charge(plan, current, other, &host)?;
+                require_fit(plan, &capacity)?;
                 sampled = Some(capacity);
                 Ok(updated)
             })?;
@@ -139,8 +155,26 @@ impl ServingAdmission<'_> {
             self.config.kv_cache_budget_bytes,
         )?;
         tracing::info!(%report, "DeepSeek pre-mapping resource accounting");
-        Ok(used_plain)
+        Ok(())
     }
+}
+
+/// What a load of `plan` commits to, and the host as that load finds it. Room
+/// set aside beyond the plan, such as a larger `--kv-cache-budget`, is taken.
+/// `info` asks the same question with nothing else loaded.
+pub(crate) fn charge(
+    plan: &ResourcePlan,
+    current: Commitment,
+    other: u64,
+    host: &CapacitySnapshot,
+) -> Result<(Commitment, CapacitySnapshot)> {
+    let (updated, own_extra) = revised_commitment(
+        current,
+        plan.weight_commitment_bytes()?,
+        plan.kv_commitment_bytes()?,
+        plan.runtime_commitment_bytes()?,
+    )?;
+    Ok((updated, host.clone().with_promises(other, own_extra)?))
 }
 
 fn revised_commitment(
