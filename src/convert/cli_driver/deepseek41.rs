@@ -17,6 +17,10 @@ pub(super) fn admit_source(
     announce: bool,
 ) -> Result<Option<SourceReceipt>, ConvertError> {
     check_catalog(args, source)?;
+    if !args.dry_run {
+        // The receipt at the end needs it; say so before the hours of work.
+        require_converter_git_commit()?;
+    }
     let receipt = match receipt {
         None if args.imatrix.is_some() || !args.dry_run => {
             if announce {
