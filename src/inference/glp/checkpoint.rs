@@ -149,7 +149,15 @@ static CHECKPOINTS: [Checkpoint; 8] = [
         "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
         ["gemma4"],
         "gemma-4-26b-a4b-it",
-        None
+        // omp coding tasks with thinking on and off, one agent and four, on an
+        // Unsloth UD-IQ2_XXS file (ADR-066 R7).
+        Some(Default {
+            repository: "msuiche/gemma-4-26B-A4B-it-abliterated-GLP-27-L3-29-a0.5",
+            revision: "07ce5ad44c1bac3bad6a117290b5ba8b451d2593",
+            filename: "glp.gemma-4-26B-A4B-it-GLP-27-L3-29-a0.5.gguf",
+            sha256: "8848145b9758222c6b1fa496d1ffb435d6f7687e3bc5265f3d6c4164096907bb",
+            when_close: true,
+        })
     ),
     checkpoint!(
         "deepseek-ai/DeepSeek-V4-Flash-0731",

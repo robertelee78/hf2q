@@ -297,9 +297,10 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
-snapshot, turns images and video on; `--mmproj` chooses one. hf2q does not use
-the model's draft (MTP) block yet. Qwen4 runs alone: other models,
-`hf2q chat`, GLP and grafts do not work with it yet.
+snapshot, turns images and video on; `--mmproj` chooses one. The model's draft
+(MTP) block makes answers faster when it is in the model or in a file next to
+it; without one hf2q says so at startup and runs plainly. Qwen4 runs alone:
+other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
 messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
@@ -312,6 +313,24 @@ that no longer fit in the running slots stay in memory within
 `--slot-spill-budget`. Add `--kv-persist PATH` to continue after a restart too;
 `--kv-persist-budget SIZE` limits the disk space. The directory holds your
 conversations unencrypted.
+
+To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
+local directory and a new output name:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+```
+
+| `--quant` | Size | Experts | N-gram table | Other matrices |
+|---|---:|---|---|---|
+| `bf16` | 113.7 GB | BF16 | BF16 | BF16 |
+| `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
+| `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
+
+`bf16` keeps every matrix value of the source. In all three, the residual
+mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
+the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
+projector; `--text-only` leaves it out. No calibration file is used.
 
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
@@ -369,10 +388,19 @@ supported when they fit. The launcher uses the same fitting policy unless
 `CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
 growth produces at most one warning per loaded cohort, not a request refusal.
 
-This path remains experimental, not release-qualified. No-header coding-client
-prefix reuse is not yet established; do not assume a follow-up avoids full
-prefill. Public-file intermediate numerical differences remain under
-qualification even where decoded rows and final predictions agree.
+Follow-up requests reuse matching native token prefixes without a client-specific
+session header. Changed messages, images or inference/GLP policy cannot reuse
+incompatible state. `--kv-persist PATH` also enables native restart recovery.
+hf2q creates and reuses its private cache key automatically; keep its state
+directory for restarts. If persistence is unavailable, serving continues with
+in-memory reuse and a warning. Use `--kv-persist-budget` to bound disk use;
+a zero or omitted budget retains the ordinary unbounded-budget meaning.
+Cache writes are best effort: a crash can cost the last turn's reuse and
+require that turn to be read again; conversation history is not lost.
+
+This path remains experimental, not release-qualified. Public-file intermediate
+numerical differences remain under qualification even where decoded rows and
+final predictions agree.
 
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
@@ -704,8 +732,10 @@ curl http://127.0.0.1:8081/v1/models
 ```
 
 Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
-on any Apple M5 with macOS 26 or later; other Macs run the plain graph. Startup
-says so on a chip hf2q has not been tested on. Vision and GLP keep drafting on;
+on any Apple M5 with macOS 26 or later. Startup says so on a chip hf2q has not
+been tested on. Other Macs run the plain graph, which is slow: prompts take
+long and replies come one token at a time, and startup says so. It has not been
+tested on a real M1 to M4. Vision and GLP keep drafting on;
 grafts and disk persistence do not automatically enable it. If the default
 context and slots do not fit in memory, hf2q lowers them and prints the new
 values before it gives up drafting. Values you set are kept.
@@ -1294,7 +1324,7 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214, and the startup line says that the model could not be confirmed as
+  Flash-1214 and Gemma 4, and the startup line says that the model could not be confirmed as
   the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
@@ -1303,7 +1333,9 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested file today: Flash-1214.
+embeddings. Tested files today: Flash-1214 and Gemma 4 26B A4B. The Gemma file's
+publisher asks you to accept its terms on Hugging Face and log in before the
+first download; hf2q says so when that is missing.
 
 A file you name is your choice. If it does not say which model it is for, you
 get one warning. hf2q refuses it only when it is damaged, was made for another

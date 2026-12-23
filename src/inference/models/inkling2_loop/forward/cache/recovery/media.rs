@@ -165,12 +165,14 @@ impl Recovery {
         t: &Target<'_>,
         session: Option<&str>,
         images: usize,
-    ) -> Option<Hash> {
-        let name = session?;
+    ) -> Option<Namespace> {
         let free = self.payload_quota(t, images);
         let anchor = self.committed.as_ref().and_then(|l| l.anchor.as_ref());
-        (free > 0 && free >= anchor.map_or(0, Anchor::bytes))
-            .then(|| Sha256::digest(name.as_bytes()).into())
+        (free > 0 && free >= anchor.map_or(0, Anchor::bytes)).then(|| {
+            session.map_or(Namespace::Anonymous, |name| {
+                Namespace::Named(Sha256::digest(name.as_bytes()).into())
+            })
+        })
     }
 
     /// Ranking needs only the verified span bindings. Hash projected rows
@@ -193,14 +195,17 @@ impl Recovery {
         };
         (
             matched.min(ids.len().saturating_sub(1)),
-            self.committed.is_none(),
+            self.committed.as_ref().is_none_or(|ledger| {
+                !ledger.current(t)
+                    && (!Rc::ptr_eq(&ledger.lineage, &t.state.lineage) || ledger.anchor.is_none())
+            }),
         )
     }
 
     pub(super) fn lookup(
         &self,
         t: &Target<'_>,
-        session: Option<Hash>,
+        session: Option<Namespace>,
         ids: &[u32],
         matches: impl Fn(usize, &Stamp) -> bool,
     ) -> (Source, usize, usize) {

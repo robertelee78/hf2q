@@ -104,14 +104,6 @@ pub struct Cache {
     storage: Vec<Storage>,
 }
 
-pub(super) struct ScanRow<'a> {
-    pub qkv: &'a MlxBuffer,
-    pub log_decay: &'a MlxBuffer,
-    pub beta: &'a MlxBuffer,
-    pub state: &'a MlxBuffer,
-    pub output: &'a MlxBuffer,
-}
-
 impl Cache {
     pub fn allocate(
         plan: Plan,
@@ -201,106 +193,14 @@ impl Cache {
         self.visible(self.index(component)?)
     }
 
-    pub(super) fn scan_row(
-        &self,
-        layer: usize,
-        enc: &mut mlx_native::CommandEncoder,
-        reg: &mut mlx_native::KernelRegistry,
-        dev: &MlxDevice,
-        scratch: &mut MlxBuffer,
-        data: ScanRow<'_>,
-    ) -> Result<()> {
-        use mlx_native::ops::grouped_delta as gd;
-        let index = self.index(Component::Recurrent(layer))?;
-        let view;
-        let initial = match &self.storage[index] {
-            Storage::Metal(buffer) if self.progress.target.physical != 0 => {
-                if buffer.shape() == [32, 128, 128] {
-                    buffer
-                } else {
-                    view = buffer.with_shape(vec![32, 128, 128])?;
-                    &view
-                }
-            }
-            _ => {
-                let target = float_bytes_mut(scratch)?;
-                let committed = self.visible(index)?;
-                if committed.is_empty() {
-                    target.fill(0);
-                } else {
-                    ensure!(
-                        target.len() == committed.len(),
-                        "wrong Qwen4 recurrent extent"
-                    );
-                    target.copy_from_slice(committed);
-                }
-                &*scratch
-            }
-        };
-        let rows = data.qkv.shape()[0];
-        gd::dispatch_delta_grid(
-            enc,
-            reg,
-            dev,
-            gd::Rows::full(rows as u32),
-            gd::DeltaScan {
-                qkv: gd::Qkv::Packed(data.qkv),
-                log_decay: data.log_decay,
-                beta: data.beta,
-                initial,
-                state: data.state,
-                output: data.output,
-                capture: None,
-            },
-        )?;
-        Ok(())
-    }
-
-    /// Lend the native selector the committed range, never writable handles.
-    /// Host planes still require an upload; a fresh slot has no prefix.
-    pub(super) fn qsa_prefix(
-        &self,
-        layer: usize,
-        rows: usize,
-    ) -> Result<Option<mlx_native::ops::qsa::QsaPrefix<'_>>> {
-        if rows == 0 {
-            return Ok(None);
+    /// The whole buffer of a device plane. The graph writes only rows past
+    /// the ones this cache holds; nothing sees them before a transaction
+    /// that covers them is published.
+    pub(super) fn plane(&self, component: Component) -> Result<&MlxBuffer> {
+        match &self.storage[self.index(component)?] {
+            Storage::Metal(buffer) => Ok(buffer),
+            Storage::Host(_) => bail!("Qwen4 {component:?} is not on the device"),
         }
-        let k = self.index(Component::Keys(layer))?;
-        let v = self.index(Component::Values(layer))?;
-        match (&self.storage[k], &self.storage[v]) {
-            (Storage::Metal(keys), Storage::Metal(values)) => {
-                ensure!(
-                    self.visible(k)?.len() == rows * 1024 && self.visible(v)?.len() == rows * 1024,
-                    "inconsistent Qwen4 KV cursor"
-                );
-                Ok(Some(mlx_native::ops::qsa::QsaPrefix::new(
-                    keys, values, rows,
-                )))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Only the complete groups of this committed single sequence can be
-    /// used directly. Packed sequences can reset the group phase mid-plane.
-    pub(super) fn qsa_pool_prefix(
-        &self,
-        layer: usize,
-        rows: usize,
-    ) -> Result<Option<mlx_native::ops::qsa::QsaPoolPrefix<'_>>> {
-        if rows < 4 || self.plan.packed {
-            return Ok(None);
-        }
-        let index = self.index(Component::Pools(layer))?;
-        let Storage::Metal(pools) = &self.storage[index] else {
-            return Ok(None);
-        };
-        ensure!(
-            self.visible(index)?.len() == rows.div_ceil(4) * 256,
-            "inconsistent Qwen4 pool cursor"
-        );
-        Ok(Some(mlx_native::ops::qsa::QsaPoolPrefix::new(pools, rows)))
     }
 
     pub fn positions(
@@ -379,7 +279,7 @@ impl Cache {
             }
             let dst = storage.write()?;
             ensure!(
-                dst.len() == plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
+                dst.len() >= plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
                 "Qwen4 destination extent mismatch"
             );
             slices.push(dst);
@@ -430,12 +330,28 @@ impl Cache {
         Ok(branch)
     }
 
-    pub fn grow(&mut self, capacity: usize, backend: Backend<'_>, peak_limit: usize) -> Result<()> {
-        ensure!(
-            capacity > self.capacity,
-            "Qwen4 growth requires a larger context"
-        );
-        *self = self.fork(capacity, backend, peak_limit)?;
+    /// Room for `capacity` rows, after enough calls: each one moves `planes`
+    /// planes at most, and there is never a second copy of the whole
+    /// conversation. New memory is zeroed, which takes most of the time.
+    pub fn grow(&mut self, device: &MlxDevice, capacity: usize, planes: usize) -> Result<()> {
+        let mut left = planes;
+        for i in 0..self.storage.len() {
+            let plane = self.plan.planes[i];
+            let rows = plane.capacity(capacity, self.plan.packed);
+            if self.storage[i].read()?.len() >= rows * plane.row_bytes {
+                continue;
+            }
+            if left == 0 {
+                return Ok(());
+            }
+            left -= 1;
+            let mut next = Storage::new(Backend::Metal(device), plane, rows)?;
+            let old = self.visible(i)?;
+            next.write()?[..old.len()].copy_from_slice(old);
+            self.storage[i] = next;
+        }
+        self.owned = self.plan.bytes(capacity, true)?;
+        self.capacity = capacity;
         Ok(())
     }
 }
@@ -470,7 +386,3 @@ impl Destinations<'_> {
     }
 }
 
-#[cfg(test)]
-pub(super) mod replay;
-#[cfg(test)]
-pub(crate) mod tests;

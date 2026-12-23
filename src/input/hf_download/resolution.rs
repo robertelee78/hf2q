@@ -36,6 +36,11 @@ impl ResolvedModelRepository {
         self.inventory.len()
     }
 
+    /// Whether the repository holds source weights that could be converted.
+    pub(crate) fn has_source_weights(&self) -> bool {
+        self.inventory.iter().any(|name| name.ends_with(".safetensors"))
+    }
+
     #[cfg(test)]
     pub(in crate::input) fn contains(&self, filename: &str) -> bool {
         self.inventory.contains(filename)

@@ -330,6 +330,7 @@ fn tensor_bytes(shape: &[u64], ggml_type: u32) -> Result<u64, String> {
     // Types that hf2q reads but does not write. Type 43 has two layouts; the
     // runtime reader tells them apart, and the smaller one bounds both here.
     match ggml_type {
+        40 => return blocks_bytes(shape, 64, 36),
         41 => return blocks_bytes(shape, 128, 18),
         42 => return blocks_bytes(shape, 64, 18),
         43 => return blocks_bytes(shape, 1, 1),

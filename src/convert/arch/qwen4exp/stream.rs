@@ -1,21 +1,27 @@
 //! Source partition → destination order. BF16 tensors are copied bit for bit;
-//! the small F32 ones are converted value by value and read back. The SHA-256 of the expected header + source stream + alignment
+//! the small F32 ones are converted value by value and read back; quantized
+//! ones are encoded in whole rows. The SHA-256 of the expected header + source stream + alignment
 //! must match the seal of the finalized, independently read output inode.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use anyhow::{ensure, Context, Result};
+use rayon::prelude::*;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::backends::gguf::types::{MetaValue as M, ALIGNMENT};
 use crate::convert::cli_driver::split_transaction::{GenerationWorkspace, SealedBundleMember};
 
+use crate::quantize::ggml_quants::{quantizer_for, GgmlType, Quantizer};
+
 use super::catalog::{Mapping, Order, Store, Tensor};
 use super::hf::Source;
 use super::layout::{Destination, Fields, Member};
 
 pub(super) const CHUNK: usize = 1024 * 1024;
+/// Source bytes that wait for a quantized write.
+const BATCH: usize = 64 * CHUNK;
 
 /// HF axes are outermost first. Each outer index selects one contiguous
 /// stripe per part. Covers both Q/K and squeezed temporal splits, and both
@@ -114,6 +120,29 @@ fn convert(store: Store, source: &[u8], out: &mut Vec<u8>) -> usize {
     lost
 }
 
+/// Quantize the whole rows at the front of `pending` and keep the rest.
+fn encode(ty: GgmlType, width: usize, pending: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<()> {
+    // Rows encode independently, so the split does not change the result.
+    let rows = pending.len() / (2 * width);
+    let part = rows.div_ceil(rayon::current_num_threads() * 4).max(1) * width;
+    let quantizer = quantizer_for(ty)?;
+    let encoded = pending[..rows * 2 * width]
+        .par_chunks(part * 2)
+        .map(|bytes| {
+            let values: Vec<f32> = bytes
+                .chunks_exact(2)
+                .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect();
+            ensure!(values.iter().all(|x| x.is_finite()), "a source value is not finite");
+            Ok(quantizer.quantize(&values, width, None)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    out.clear();
+    encoded.iter().for_each(|part| out.extend_from_slice(part));
+    pending.drain(..rows * 2 * width);
+    Ok(())
+}
+
 fn chunks(
     file: &File,
     mut offset: u64,
@@ -179,6 +208,8 @@ pub(super) struct StoredTensor {
     sources: Vec<String>,
     absolute_offset: u64,
     bytes: usize,
+    #[serde(rename = "type")]
+    ggml_type: &'static str,
     sha256: String,
     /// Source values that the shared layout rounds (1 + w, -exp(A_log)).
     pub rounded: usize,
@@ -201,6 +232,7 @@ impl StoredTensor {
                 .collect(),
             absolute_offset,
             bytes: dest.tensor().bytes(),
+            ggml_type: dest.tensor().ggml_type().name(),
             sha256: hex::encode(hash.finalize()),
             rounded,
         }
@@ -210,6 +242,7 @@ impl StoredTensor {
 pub(super) struct Stream {
     scratch: Vec<u8>,
     stored: Vec<u8>,
+    pending: Vec<u8>,
     pub tensors: Vec<StoredTensor>,
 }
 
@@ -218,6 +251,7 @@ impl Stream {
         Self {
             scratch: vec![0; CHUNK],
             stored: Vec::new(),
+            pending: Vec::new(),
             tensors: Vec::new(),
         }
     }
@@ -240,10 +274,22 @@ impl Stream {
             writer.begin_tensor_payload(index)?;
             let mut tensor = Sha256::new();
             let mut rounded = 0;
+            let store = dest.tensor().store;
+            let width = *dest.tensor().shape.last().context("scalar Qwen4 tensor")?;
+            let mut left = dest.tensor().elements() * 2;
             stripes(dest, |input, start, len| {
                 let (file, base) = source.region(input)?;
                 chunks(file, base + start as u64, len, &mut self.scratch, |chunk| {
-                    rounded += convert(dest.tensor().store, chunk, &mut self.stored);
+                    if let Store::Blocks(ty) = store {
+                        left -= chunk.len();
+                        self.pending.extend_from_slice(chunk);
+                        if left != 0 && self.pending.len() < BATCH {
+                            return Ok(());
+                        }
+                        encode(ty, width, &mut self.pending, &mut self.stored)?;
+                    } else {
+                        rounded += convert(store, chunk, &mut self.stored);
+                    }
                     writer.write_tensor_payload_chunk(index, &self.stored)?;
                     hash.update(&self.stored);
                     tensor.update(&self.stored);
@@ -269,4 +315,3 @@ impl Stream {
         Ok(seal)
     }
 }
-

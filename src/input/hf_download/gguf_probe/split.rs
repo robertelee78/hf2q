@@ -105,6 +105,21 @@ pub(in crate::input::hf_download) fn architecture(bytes: &[u8]) -> Result<&str, 
         .ok_or_else(|| "missing general.architecture".into())
 }
 
+/// The type that the header names for the whole model, if it names one.
+pub(in crate::input::hf_download) fn file_type(bytes: &[u8]) -> Result<Option<u32>, String> {
+    let mut reader = Reader::new(bytes);
+    reader.skip(16)?;
+    let mut elements = 0;
+    for _ in 0..reader.u64()? {
+        let key = reader.string()?;
+        match reader.u32()? {
+            4 if key == b"general.file_type" => return reader.u32().map(Some),
+            kind => reader.skip_value(kind, &mut elements)?,
+        }
+    }
+    Ok(None)
+}
+
 /// Bytes of one member's header, or `INCOMPLETE` when the prefix is short.
 pub(in crate::input::hf_download) fn header_len(bytes: &[u8]) -> Result<usize, String> {
     let mut reader = Reader::new(bytes);

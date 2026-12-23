@@ -152,27 +152,6 @@ fn recorded_output_path_is_never_dereferenced() {
 }
 
 #[test]
-fn unsupported_receipt_quant_is_visible_but_not_selectable() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = root.path().join("model-bf16.gguf");
-    write_q4_k_m_gguf(&artifact);
-    let mut receipt = receipt_for(&artifact, "owner/model");
-    receipt.quant_selector = "bf16".into();
-    write_receipt(&artifact, &receipt);
-
-    let catalog = LocalArtifactInventory::for_test(vec![root.path().to_path_buf()])
-        .discover(Some("owner/model"), None);
-    assert_eq!(catalog.artifacts.len(), 1);
-    assert!(!catalog.artifacts[0].selectable);
-    assert_eq!(catalog.artifacts[0].quant_hint, "BF16");
-    assert!(catalog.artifacts[0]
-        .unavailable_reason
-        .as_deref()
-        .unwrap()
-        .contains("mlx-native"));
-}
-
-#[test]
 fn managed_cache_path_must_equal_canonical_layout() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();

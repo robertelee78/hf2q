@@ -24,6 +24,7 @@ struct Lane<'a, 'd, 'v> {
     idle: Option<Idle<'a, 'd>>,
     active: Option<(Active<'v>, Turn<'a, 'd>)>,
     retained: Option<(String, Vec<ProjectedSpan>)>,
+    completed: u64,
     masks: decode::MaskWorker,
 }
 
@@ -82,7 +83,7 @@ impl Active<'_> {
         if self.decode.is_none() {
             execution.retain(&job.req.prompt)?;
             if job.req.budget == 0 && job.req.sampling.max_tokens >= 8 {
-                execution.retain_image_undo()?;
+                execution.retain_prompt_undo()?;
             }
             self.decode = Some(Instant::now());
         }
@@ -179,6 +180,7 @@ struct Owner<'a, 'd, 'v, 'f> {
     trace: &'f mut Option<File>,
     schedule: &'f mut Option<File>,
     round: u64,
+    completed: u64,
 }
 
 struct Service<'w> {
@@ -220,6 +222,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 idle: Some((target, recovery)),
                 active: None,
                 retained: None,
+                completed: 0,
                 masks: Default::default(),
             })
             .collect();
@@ -231,6 +234,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             trace,
             schedule,
             round: 0,
+            completed: 0,
         })
     }
 
@@ -239,18 +243,22 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .lanes
             .iter()
             .enumerate()
-            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, idle)))
+            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, l.completed, idle)))
             // Cold arrivals shouldn't evict an idle returning conversation
             // while another lane has no reusable state.
-            .max_by_key(|(_, (target, recovery))| {
-                recovery.rank_media(
-                    target,
-                    job.session.as_deref(),
-                    &job.req.prompt,
-                    &job.projected,
+            .max_by_key(|(i, completed, (target, recovery))| {
+                (
+                    recovery.rank_media(
+                        target,
+                        job.session.as_deref(),
+                        &job.req.prompt,
+                        &job.projected,
+                    ),
+                    std::cmp::Reverse(*completed),
+                    std::cmp::Reverse(*i),
                 )
             })
-            .map(|(i, _)| SlotId(i as u32));
+            .map(|(i, _, _)| SlotId(i as u32));
         let slot = self
             .scheduler
             .admit(AdmitRequest {
@@ -451,9 +459,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             )?;
         }
         if finished {
-            lane.idle =
-                Some(execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?);
+            let (target, recovery) =
+                execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?;
+            lane.idle = Some((target, recovery));
             if a.publish {
+                self.completed += 1;
+                lane.completed = self.completed;
                 lane.retained = a
                     .job
                     .session
@@ -485,6 +496,7 @@ pub(super) fn run(
         .into_iter()
         .map(|target| {
             let mut recovery = Recovery::new(&target)?;
+            recovery.defer_persistence();
             if let Some(archive) = &archive {
                 recovery.attach(archive.clone());
             }
@@ -499,7 +511,12 @@ pub(super) fn run(
         trace,
         schedule,
     )?;
-    drive(owner, tower.into(), jobs)
+    drive(owner, tower.into(), jobs)?;
+    // Dropping the scheduler releases every Turn before clean shutdown
+    // persistence. A failed worker must not publish potentially unsettled rows.
+    owners
+        .iter_mut()
+        .try_for_each(|(target, recovery)| recovery.flush(target).map(|_| ()))
 }
 
 fn drive(
@@ -516,7 +533,23 @@ fn drive(
         let active = owner.lanes.iter().filter(|l| l.active.is_some()).count();
         for n in active + projection.len()..slots {
             let job = if n == 0 {
-                jobs.blocking_recv()
+                match jobs.try_recv() {
+                    Ok(job) => Some(job),
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        // No active lane, projection or queued arrival. Stop
+                        // between lanes if an arrival appears during a write.
+                        for lane in &mut owner.lanes {
+                            if !jobs.is_empty() {
+                                break;
+                            }
+                            if let Some((target, recovery)) = &mut lane.idle {
+                                recovery.flush_while(target, || jobs.is_empty())?;
+                            }
+                        }
+                        jobs.blocking_recv()
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                }
             } else {
                 jobs.try_recv().ok()
             };
