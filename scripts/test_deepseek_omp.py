@@ -9,11 +9,11 @@ from deepseek_omp_cache import check_prefix, check_transaction, token_hash
 from deepseek_omp_compare import fairness, limit
 from deepseek_omp_task import check_1017_reasoning, cold_cached_bounds, parity, semantic_call
 from deepseek_omp_wire import StreamFraming, TaskStream, available_rates
-from omp_port_control import _replay_coverage, compare_reports
+from omp_port_control import _client_inputs, _replay_coverage, compare_reports
 from omp_port_task import task_output, wire_history
 from deepseek_omp_task import SETTINGS
-from adr066_reference_task_client import FLAGS
-from adr066_reference_task_fixture import expected_call, final_content
+from adr066_reference_task_client import FLAGS, PIN, client_config
+from adr066_reference_task_fixture import bootstrap_prompt, expected_call, final_content, turn_prompt
 from adr066_reference_wire import digest
 
 
@@ -297,18 +297,21 @@ class PortControlEdges(unittest.TestCase):
 
 
 class PortTaskEdges(unittest.TestCase):
-    def output(self, mutate=None):
+    def output(self, mutate=None, *, extra_tool=True, turn=2, mutate_receipt=None):
         """Native print events, not a mocked client or a fabricated benchmark verdict."""
         client = {'model': 'm', 'provider': 'hf2q', 'session_id': 's', 'sentinel': 'sentinel',
                   'workspace': '/fixture/workspace', 'binary': '/omp', 'thinking': 'off',
                   'session_dir': '/fixture/sessions', 'bootstrap_prompt': 'bootstrap',
                   'prompts': ['prompt'] * 6, 'sandbox': {'text': 'policy', 'sha256': 'policy-hash'},
                   'env_sha256': 'env-hash', 'env': {}}
-        planned = expected_call(2, Path(client['workspace']), client['sentinel'])
-        calls = [{'id': 'write-1', 'name': planned['name'], 'arguments': planned['arguments']},
-                 {'id': 'test-2', 'name': 'bash', 'arguments': {'command': 'cargo test 2>&1', 'i': 'Testing'}}]
+        planned = expected_call(turn, Path(client['workspace']), client['sentinel'])
+        calls = [{'id': 'task-1', 'name': planned['name'], 'arguments': planned['arguments']}]
+        outputs = ['\n'.join(planned['result_contains'])]
+        if extra_tool:
+            calls.append({'id': 'test-2', 'name': 'bash', 'arguments': {'command': 'cargo test 2>&1', 'i': 'Testing'}})
+            outputs.append('test result: ok. 4 passed')
         events = [{'type': 'session', 'id': 's'}]
-        for call, text in zip(calls, ['Successfully wrote tests/checked_total.rs', 'test result: ok. 4 passed']):
+        for call, text in zip(calls, outputs):
             events.append({'type': 'message_end', 'message': {
                 'role': 'assistant', 'model': 'm', 'provider': 'hf2q', 'stopReason': 'toolUse',
                 'content': [dict(call, type='toolCall')]}})
@@ -322,7 +325,7 @@ class PortTaskEdges(unittest.TestCase):
                 'isError': False, 'content': content}})
         events.append({'type': 'message_end', 'message': {
             'role': 'assistant', 'model': 'm', 'provider': 'hf2q', 'stopReason': 'stop',
-            'content': [{'type': 'text', 'text': final_content(2, 'sentinel')}]}})
+            'content': [{'type': 'text', 'text': final_content(turn, 'sentinel')}]}})
         if mutate:
             mutate(events)
         with tempfile.TemporaryDirectory() as temporary:
@@ -341,8 +344,10 @@ class PortTaskEdges(unittest.TestCase):
                 path = stdout.with_name(channel + '.bin')
                 receipt[channel + '_bytes'] = path.stat().st_size
                 receipt[channel + '_sha256'] = digest(path)
+            if mutate_receipt:
+                mutate_receipt(receipt)
             original = copy.deepcopy(receipt)
-            result = task_output(receipt, client, 2, stdout)
+            result = task_output(receipt, client, turn, stdout)
             self.assertEqual(receipt, original)
             return result
 
@@ -352,6 +357,47 @@ class PortTaskEdges(unittest.TestCase):
         self.assertEqual(len(facts['tools']), 2)
         self.assertEqual(facts['frozen_oracle'], {
             'passed': False, 'error': 'client must execute exactly the one requested real tool'})
+
+    def test_completed_sentinel_task_keeps_prose_and_false_exact_marker_oracle(self):
+        final = 'The sentinel file contains this isolated client sentinel.\n' + final_content(5, 'sentinel')
+        def prose(events):
+            events[-1]['message']['content'][0]['text'] = final
+        facts = self.output(prose, extra_tool=False, turn=5)
+        self.assertTrue(facts['valid'])
+        self.assertEqual(facts['final_content'], final)
+        self.assertFalse(facts['frozen_oracle']['passed'])
+        self.assertEqual(facts['tools']['task-1']['end']['result']['content'],
+                         [{'type': 'text', 'text': 'sentinel'}])
+
+    def test_missing_wrong_and_nonterminal_sentinel_markers_are_rejected(self):
+        for text in ('The task is complete.', final_content(5, 'other-client'),
+                     final_content(4, 'sentinel'), final_content(5, 'sentinel') + '_wrong',
+                     final_content(5, 'sentinel') + '\nMore text.',
+                     final_content(5, 'other-client') + '\n' + final_content(5, 'sentinel')):
+            with self.subTest(text=text):
+                def changed(events):
+                    events[-1]['message']['content'][0]['text'] = text
+                with self.assertRaisesRegex(ValueError, 'final task marker'):
+                    self.output(changed, extra_tool=False, turn=5)
+
+    def test_prose_does_not_excuse_process_or_executed_sentinel_failure(self):
+        def prose(events):
+            events[-1]['message']['content'][0]['text'] = 'Done.\n' + final_content(5, 'sentinel')
+        for change in (lambda r: r.update(exit=1), lambda r: r.update(error='timeout'),
+                       lambda r: r['cleanup'].update(reaped=False),
+                       lambda r: r['cleanup'].update(signals=['SIGTERM'])):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError, 'failed/unclean'):
+                    self.output(prose, extra_tool=False, turn=5, mutate_receipt=change)
+        def wrong_sentinel(events):
+            prose(events)
+            for event in events:
+                if event['type'] == 'tool_execution_end':
+                    event['result']['content'][0]['text'] = 'other-client'
+                elif event['type'] == 'message_end' and event['message']['role'] == 'toolResult':
+                    event['message']['content'][0]['text'] = 'other-client'
+        with self.assertRaisesRegex(ValueError, 'requested successful task tool'):
+            self.output(wrong_sentinel, extra_tool=False, turn=5)
 
     def test_failed_extra_tool_is_hard_failure(self):
         def fail(events):
@@ -383,6 +429,84 @@ class PortTaskEdges(unittest.TestCase):
 
 
 class PortHistoryEdges(unittest.TestCase):
+    def bootstrap(self, systems, mutate=None):
+        workspace = Path('/fixture/workspace')
+        prompt = bootstrap_prompt(workspace, 'sentinel')
+        client = {'model': 'm', 'thinking': 'off', 'workspace': str(workspace),
+                  'bootstrap_prompt': prompt}
+        body = {**SETTINGS, 'model': 'm', 'stream': True, 'stream_options': {'include_usage': True},
+                'hf2q_enable_thinking': False,
+                'tools': [{'type': 'function', 'function': {'name': name}}
+                          for name in ('read', 'write', 'bash')],
+                'messages': [*({'role': 'system', 'content': text} for text in systems),
+                             {'role': 'user', 'content': [
+                                 {'type': 'text', 'text': "<system-reminder>\nToday: 2026-12-22; current working directory: '/fixture/workspace'. Do not repeat this information in your reply.\n</system-reminder>"},
+                                 {'type': 'text', 'text': prompt}]}]}
+        reply = {'response_id': 'bootstrap', 'content': 'ready', 'reasoning': '', 'calls': []}
+        receipt = {'assistants': [{'responseId': 'bootstrap', 'stopReason': 'stop',
+                                  'content': [{'type': 'text', 'text': 'ready'}]}], 'tools': {}}
+        if mutate:
+            mutate(body)
+        original = copy.deepcopy(body)
+        wire_history(client, None, body, reply, -1, 0, receipt, set())
+        self.assertEqual(body, original)
+
+    def test_bootstrap_accepts_actual_zero_single_or_multiple_system_messages(self):
+        for systems in ([], ['isolated system'], ['isolated system', 'ordered second system']):
+            with self.subTest(systems=systems):
+                self.bootstrap(systems)
+
+    def test_missing_bootstrap_wrong_sentinel_or_startup_context_are_rejected(self):
+        for mutate in (lambda b: b['messages'].pop(),
+                       lambda b: b['messages'][-1]['content'].pop(),
+                       lambda b: b['messages'][-1]['content'][0].update(text='unconfined startup'),
+                       lambda b: b['messages'][-1]['content'][-1].update(
+                           text=bootstrap_prompt(Path('/fixture/workspace'), 'other-client')),
+                       lambda b: b['messages'][0].update(content=''),
+                       lambda b: b['messages'].insert(1, {'role': 'assistant', 'content': 'foreign history'})):
+            with self.subTest(mutate=mutate):
+                with self.assertRaises(ValueError):
+                    self.bootstrap(['isolated system'], mutate)
+
+    def test_changed_model_thinking_and_greedy_limits_still_fail(self):
+        for key, value in (('model', 'other'), ('hf2q_enable_thinking', True),
+                           ('temperature', 0.5), ('max_tokens', 4096),
+                           ('chat_template_kwargs', {'enable_thinking': True})):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    self.bootstrap([], lambda b: b.update({key: value}))
+
+    def test_actual_isolated_config_and_prompts_are_source_bound(self):
+        workspace = Path('/fixture/workspace')
+        models, settings = client_config(1234, 'm', 'off', SETTINGS, 'hf2q')
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'agent').mkdir()
+            paths = {'models.yml': directory / 'agent/models.yml', 'config.yml': directory / 'agent/config.yml'}
+            for name, value in (('models.yml', models), ('config.yml', settings)):
+                paths[name].write_bytes(encode(value))
+            client = {'pin': PIN, 'provider': 'hf2q', 'thinking': 'off', 'model': 'm',
+                      'workspace': str(workspace), 'sentinel': 'sentinel',
+                      'bootstrap_prompt': bootstrap_prompt(workspace, 'sentinel'),
+                      'prompts': [turn_prompt(turn, workspace, 'sentinel') for turn in range(6)],
+                      'config_sha256': {name: digest(path) for name, path in paths.items()}}
+            _client_inputs(client, directory)
+            changed = copy.deepcopy(client)
+            changed['bootstrap_prompt'] = bootstrap_prompt(workspace, 'other-client')
+            with self.assertRaisesRegex(ValueError, 'bootstrap/task prompts'):
+                _client_inputs(changed, directory)
+            for change in (lambda: settings['retry'].update(enabled=True),
+                           lambda: models['providers']['hf2q']['models'][0]['compat']['extraBody'].update(
+                               hf2q_enable_thinking=True)):
+                change()
+                paths['models.yml'].write_bytes(encode(models))
+                paths['config.yml'].write_bytes(encode(settings))
+                with self.assertRaisesRegex(ValueError, 'config bytes'):
+                    _client_inputs(client, directory)
+                client['config_sha256'] = {name: digest(path) for name, path in paths.items()}
+                with self.assertRaisesRegex(ValueError, 'source-bound isolated client config'):
+                    _client_inputs(client, directory)
+
     def continuation(self, mutate=None):
         schema = {'type': 'object', 'properties': {'path': {'type': 'string'}}}
         client = {'model': 'm', 'thinking': 'off'}
@@ -418,6 +542,19 @@ class PortHistoryEdges(unittest.TestCase):
             body['messages'][-2]['tool_calls'][0]['function']['arguments'] = '{"path":"/wrong"}'
         with self.assertRaisesRegex(ValueError, 'historical tool arguments'):
             self.continuation(arguments)
+
+    def test_missing_or_rewritten_history_and_unanswered_calls_are_rejected(self):
+        mutations = (
+            lambda b, r: b['messages'].pop(0),
+            lambda b, r: b['messages'][0].update(content='rewritten system instructions'),
+            lambda b, r: b['messages'].pop(2),
+            lambda b, r: b['messages'].pop(),
+            lambda b, r: b['messages'].append({'role': 'user', 'content': 'injected continuation'}),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                with self.assertRaises(ValueError):
+                    self.continuation(mutate)
 
     def test_retry_response_not_present_in_native_history_is_rejected(self):
         def identity(body, receipt):

@@ -1,6 +1,7 @@
 """A1 task facts, deliberately separate from the unchanged frozen OMP oracle."""
 import copy
 from pathlib import Path
+import re
 
 from adr066_reference_task_client import FLAGS, _session_files, _session_path, _validate_output
 from adr066_reference_task_fixture import (TURNS, bootstrap_content, check_controls,
@@ -86,8 +87,12 @@ def task_output(receipt, client, turn, stdout):
     final = assistants[-1]
     text = ''.join(b.get('text', '') for b in final['content'] if b['type'] == 'text')
     wanted = bootstrap_content(client['sentinel']) if turn < 0 else final_content(turn, client['sentinel'])
+    stripped = text.rstrip()
     require(final['stopReason'] == 'stop' and not any(b['type'] == 'toolCall' for b in final['content']) and
-            text == wanted, 'wrong final task marker')
+            stripped.endswith(wanted) and
+            (stripped == wanted or stripped[-len(wanted) - 1].isspace()) and
+            re.findall(r'(?<![A-Za-z0-9_])B6_[A-Za-z0-9_-]+', text) == [wanted],
+            'wrong final task marker')
     native_calls = [b for m in assistants for b in m['content'] if b['type'] == 'toolCall']
     require(len(native_calls) == len(tools) and {c['id'] for c in native_calls} == tools.keys(), 'native call/start mismatch')
     for call in native_calls:
@@ -162,9 +167,13 @@ def wire_history(client, previous, body, reply, turn, position, receipt, seen):
     calls, results = complete_history(messages)
     require(calls.keys() == seen, 'foreign/missing historical calls')
     if previous is None:
-        require(turn == -1 and position == 0 and len(messages) == 2 and
-                messages[0]['role'] == 'system' and text_content(messages[0]).strip(), 'missing bootstrap/system')
-        tail = messages[1:]
+        # The pinned completions serializer emits zero, one or several ordered
+        # system messages. The isolated bootstrap user prompt is mandatory in
+        # every dialect; any actual system prefix remains byte-bound thereafter.
+        require(turn == -1 and position == 0 and messages and
+                all(m['role'] == 'system' and text_content(m).strip() for m in messages[:-1]),
+                'missing bootstrap/invalid system prefix')
+        tail = messages[-1:]
     else:
         prior_body, prior_reply = previous
         prior = prior_body['messages']

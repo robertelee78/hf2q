@@ -38,10 +38,10 @@ import statistics
 import subprocess
 import time
 
-from adr066_reference_task_client import PIN, prepare_client, verify_client
+from adr066_reference_task_client import PIN, client_config, prepare_client, verify_client
 from omp_port_task import run_task_turn, task_output, wire_history
-from adr066_reference_task_fixture import (TURNS, expected_diff, fixture_files,
-    tree_snapshot, verify_fixture)
+from adr066_reference_task_fixture import (TURNS, bootstrap_prompt, expected_diff, fixture_files,
+    safe_bytes, tree_snapshot, turn_prompt, verify_fixture)
 from adr066_reference_task_validate import loads
 from adr066_reference_wire import digest, encode, usage_counts
 from capture_adr066_reference_tasks import evidence_files
@@ -154,6 +154,27 @@ def matched_body(body):
     return result
 
 
+def _client_inputs(client, directory):
+    """Bind family-neutral wire validation to the actual isolated, pinned inputs."""
+    require(client['pin'] == PIN and client['provider'] == 'hf2q' and client['thinking'] == 'off',
+            'changed isolated client identity/thinking')
+    workspace = Path(client['workspace'])
+    require(client['bootstrap_prompt'] == bootstrap_prompt(workspace, client['sentinel']) and
+            client['prompts'] == [turn_prompt(turn, workspace, client['sentinel']) for turn in range(len(TURNS))],
+            'changed isolated bootstrap/task prompts')
+    models_raw = safe_bytes(directory, 'agent/models.yml')
+    settings_raw = safe_bytes(directory, 'agent/config.yml')
+    require(client['config_sha256'] == {
+        'models.yml': hashlib.sha256(models_raw).hexdigest(),
+        'config.yml': hashlib.sha256(settings_raw).hexdigest()}, 'changed isolated client config bytes')
+    models, settings = loads(models_raw), loads(settings_raw)
+    endpoint = models['providers']['hf2q']['baseUrl']
+    match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]+)/v1', endpoint)
+    require(match is not None and 0 < int(match[1]) < 65536, 'nonisolated client endpoint')
+    require((models, settings) == client_config(int(match[1]), client['model'], 'off', SETTINGS, 'hf2q'),
+            'changed source-bound isolated client config')
+
+
 def inspect_streams(root, client, receipts):
     require(len(receipts) == len(TURNS) + 1 and all(r['valid'] for r in receipts), 'missing/failed task turns')
     directories = sorted((root / 'proxy').iterdir())
@@ -259,6 +280,7 @@ def capture(args):
         with HF2QProxy(output / 'proxy', args.port, plan['sentinel'], TIMEOUT) as proxy:
             client = prepare_client(root, args.omp_bin, proxy.port, plan['model'], 'off', plan['sentinel'],
                                     SETTINGS, hf2q_family=plan['family'])
+            _client_inputs(client, root)
             receipts = []
             report['task_started_ns'] = time.monotonic_ns()
             for turn in range(-1, len(TURNS)):
@@ -318,6 +340,7 @@ def load_bundle(root):
     client = loads((root / 'client/client.json').read_bytes())
     require(client['pin'] == PIN and client['workspace'] == str(Path(report['plan']['client_root']) / 'workspace') and
             client['sentinel'] == report['plan']['sentinel'] and client['model'] == report['plan']['model'], 'mismatched task input')
+    _client_inputs(client, root / 'client')
     receipts = []
     for turn, name in zip(range(-1, len(TURNS)), ['bootstrap', *[f'{i:02}' for i in range(len(TURNS))]]):
         directory = root / 'client/turns' / name
