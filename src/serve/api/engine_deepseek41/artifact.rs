@@ -80,7 +80,6 @@ pub(crate) struct Request {
     pub slots: u32,
     pub slots_set: bool,
     pub context_set: bool,
-    pub persistent: bool,
     pub kv_budget: Option<u64>,
     /// What the user lets all loaded weights take.
     pub pool_budget: Option<u64>,
@@ -92,7 +91,6 @@ impl Request {
             slots: crate::serve::deepseek41_slots(config.engine_mode),
             slots_set: config.max_slots_from_cli,
             context_set: config.requested_context.is_some(),
-            persistent: config.kv_persist_dir.is_some(),
             kv_budget: config.kv_cache_budget_bytes,
             pool_budget: crate::serve::multi_model::LoadedPool::user_budget(),
         }
@@ -196,7 +194,7 @@ impl Prepared {
         want: &Request,
         mut admit: impl FnMut(&super::ResourcePlan) -> Result<()>,
     ) -> Result<Fit> {
-        if let Some(reason) = self.routes.exclusion(self.graft.is_some(), want.persistent) {
+        if let Some(reason) = self.routes.exclusion(self.graft.is_some()) {
             self.without_draft(reason)?;
         }
         let asked = self.context;

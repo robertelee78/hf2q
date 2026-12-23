@@ -261,7 +261,7 @@ impl Deepseek41LoadedModel {
         let device = ctx.device().clone();
         let want = match &admission {
             Some(load) => Request::serving(load.config),
-            None => Request { slots, slots_set: true, context_set: true, persistent: false, kv_budget: None, pool_budget: None },
+            None => Request { slots, slots_set: true, context_set: true, kv_budget: None, pool_budget: None },
         };
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
