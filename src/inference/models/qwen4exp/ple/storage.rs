@@ -1,5 +1,5 @@
 use super::admission::{BLOCK, STACK};
-use super::{check, filled, uncached, Descriptor, Envelope, Placement, HEADS};
+use super::{check, filled, Descriptor, Envelope, Placement, HEADS};
 use anyhow::{ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -17,15 +17,15 @@ pub struct Timing {
     pub overlap_ns: u64,
     pub selected_bytes: usize,
     pub pread_payload_bytes: usize,
-    #[cfg(test)]
-    pub completed_preads_during_layer: usize,
 }
 
 pub(super) enum Storage {
     /// Rows in their stored type, widened per lookup.
     Cpu(Vec<u8>),
     Gpu(Box<Gpu>),
-    SsdPrefetch(rayon::ThreadPool),
+    /// Rows stay in the file. Many small reads of one file wait for each
+    /// other in the kernel, so it is mapped.
+    SsdPrefetch(rayon::ThreadPool, memmap2::Mmap),
 }
 
 fn raw_rows(
@@ -172,7 +172,6 @@ impl Storage {
         device: Option<&MlxDevice>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        uncached(source.table.file())?;
         match placement {
             Placement::Cpu => {
                 let mut data = filled(source.hash.extent()? * source.table.row_bytes, 0u8)?;
@@ -192,13 +191,19 @@ impl Storage {
                     cancel,
                 )?)))
             }
-            Placement::SsdPrefetch => Ok(Self::SsdPrefetch(
-                rayon::ThreadPoolBuilder::new()
+            Placement::SsdPrefetch => {
+                let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(source.read_lanes(envelope.budget.page))
                     .stack_size(STACK)
                     .thread_name(|n| format!("qwen4-ple-{n}"))
-                    .build()?,
-            )),
+                    .build()?;
+                let map = source.table.map(source.rows)?;
+                map.advise(memmap2::Advice::Random)?;
+                // The system reads the table while the first prompts arrive,
+                // and takes the pages back when it needs the memory.
+                map.advise(memmap2::Advice::WillNeed)?;
+                Ok(Self::SsdPrefetch(pool, map))
+            }
         }
     }
 
@@ -224,12 +229,10 @@ impl Storage {
             Ok((begin, Instant::now()))
         };
         let width = source.width;
-        #[cfg(test)]
-        let progress = std::sync::atomic::AtomicUsize::new(0);
-        #[cfg(test)]
-        let mut completed_preads_during_layer = 0;
         let (read, native, pread_payload_bytes) = match self {
-            Self::SsdPrefetch(pool) => {
+            Self::SsdPrefetch(pool, map) => {
+                let table = &source.table;
+                let map = &map[..];
                 let stop = AtomicBool::new(false);
                 let failed = std::sync::OnceLock::new();
                 let mut clocks = [None; HEADS];
@@ -244,8 +247,6 @@ impl Storage {
                     .zip(&mut clocks);
                 let native = pool.in_place_scope(|scope| {
                     let (stop, failed) = (&stop, &failed);
-                    #[cfg(test)]
-                    let progress = &progress;
                     dispatch(scope, rows.len() == 1, move |scope| {
                         for ((ids, values), clock) in lanes {
                             scope.spawn(move |_| {
@@ -254,25 +255,21 @@ impl Storage {
                                     if stop.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    if let Err(error) = fill(source, id, dst, cancel) {
+                                    let at = id as usize * table.row_bytes;
+                                    let raw = &map[at..at + table.row_bytes];
+                                    let done = check(cancel)
+                                        .and_then(|_| table.narrow(raw, bytemuck::cast_slice_mut(dst)));
+                                    if let Err(error) = done {
                                         let _ = failed.set(error);
                                         stop.store(true, Ordering::Release);
                                         break;
                                     }
-                                    #[cfg(test)]
-                                    progress.fetch_add(1, Ordering::Release);
                                 }
                                 *clock = Some((begin, Instant::now()));
                             });
                         }
                     });
-                    #[cfg(test)]
-                    let before = progress.load(Ordering::Acquire);
                     let native = run_layer();
-                    #[cfg(test)]
-                    {
-                        completed_preads_during_layer = progress.load(Ordering::Acquire) - before;
-                    }
                     if native.is_err() {
                         stop.store(true, Ordering::Release);
                     }
@@ -322,8 +319,6 @@ impl Storage {
                 .as_nanos() as u64,
             selected_bytes,
             pread_payload_bytes,
-            #[cfg(test)]
-            completed_preads_during_layer,
         })
     }
 }
