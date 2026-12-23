@@ -3,7 +3,7 @@
 //! writing step is one short piece.
 use super::*;
 use crate::inference::models::inkling2_loop::{
-    forward::{graph, Row},
+    forward::{draft, graph, Row},
     vision,
 };
 use crate::serve::scheduler::{
@@ -42,6 +42,8 @@ struct Active<'v> {
     publish: bool,
     pending: bool,
     next: Option<u32>,
+    /// Guessed tokens after `next`.
+    draft: Vec<u32>,
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
@@ -346,6 +348,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 publish: false,
                 pending: false,
                 next: None,
+                draft: Vec::new(),
                 prefill: Instant::now(),
                 decode: None,
                 first: None,

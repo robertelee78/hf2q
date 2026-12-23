@@ -98,6 +98,7 @@ impl<'a> Target<'a> {
                 layers,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 graph: RefCell::new(graph),
+                draft: RefCell::new(None),
                 _queue: queue,
             });
             let targets = (0..lanes)

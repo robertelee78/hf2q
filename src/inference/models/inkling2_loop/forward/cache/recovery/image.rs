@@ -136,6 +136,7 @@ impl Layout {
         t.state.prefix = prefix;
         t.state.lineage = Rc::new(());
         t.cursor = self.position;
+        t.forget_drafts();
         Ok(())
     }
 }
@@ -299,6 +300,7 @@ impl Anchor {
         t.state.prefix = self.prefix;
         t.state.lineage = Rc::new(());
         t.cursor = pos;
+        t.rewind_drafts();
         Ok(())
     }
 

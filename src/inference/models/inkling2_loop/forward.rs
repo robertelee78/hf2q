@@ -60,6 +60,7 @@ struct Bank<'a> {
     depth: Option<state::ordered::gate::Controller>,
     // The one writing graph of this worker, for all conversations.
     graph: RefCell<graph::Graph>,
+    draft: RefCell<Option<draft::Drafter>>,
     // Field drop order: settle after all weights and all lane buffers.
     _queue: admission::Queue<'a>,
 }
@@ -75,6 +76,9 @@ pub struct Target<'a> {
     pending: Option<Pending>,
     // Rows after the cursor that the last window computed for proposals.
     ahead: graph::Ahead,
+    // Rows of the last window that this conversation kept, for the drafter.
+    kept: Option<(u64, draft::Kept)>,
+    memory: Option<draft::Memory>,
     tile: Option<Box<tile::Tile>>,
     space: Option<Box<tile::Space>>,
     // Prompt tiles use the tensor attention.
@@ -227,6 +231,7 @@ impl<'a> Target<'a> {
                 shared,
                 layers,
                 graph: RefCell::new(graph),
+                draft: RefCell::new(None),
                 _queue: queue,
             });
             let targets = (0..lanes)
@@ -237,7 +242,7 @@ impl<'a> Target<'a> {
         // All lanes share one reservation. Check actual growth once after
         // placing the entire cohort and before publishing any lane.
         targets[0].observe()?;
-        eprintln!("Inkling 2 Mini: the draft block of this file is not used yet; writing runs without drafts");
+        eprintln!("Inkling 2 Mini: this source bundle writes without its draft block");
         Ok((targets, tower))
     }
 
@@ -277,6 +282,8 @@ impl<'a> Target<'a> {
             ops: Ops::new(worker)?,
             pending: None,
             ahead: Default::default(),
+            kept: None,
+            memory: None,
             tile: None,
             space: None,
             cursor: 0,

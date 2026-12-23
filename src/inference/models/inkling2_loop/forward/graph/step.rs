@@ -136,6 +136,8 @@ fn settle(
         if fresh {
             graph.copy_row(&mut lane.slots, lane.cursor, at)?;
         }
+        let kept = draft::Kept { first: at, rows: 1 };
+        lane.kept = Some((graph.window, kept));
         lane.ahead = Ahead {
             window: graph.window,
             next: at + 1,
@@ -228,6 +230,9 @@ impl Target<'_> {
         self.state
             .publish(&mut self.slots, &mut self.cursor, InputKey::Text(token));
         self.ahead.next += 1;
+        if let Some((_, kept)) = &mut self.kept {
+            kept.rows += 1;
+        }
         Ok(Some(row))
     }
 
@@ -271,7 +276,7 @@ impl Target<'_> {
         let d = self.ops.device;
         let r = &mut *self.ops.registry.borrow_mut();
         let mut graph = self.bank.graph.borrow_mut();
-        graph.window += 1; // replaces the scores of the last one
+        graph.window += 1; // replaces the rows of the last one
         graph.status.as_mut_slice::<u32>()?[0] = 0;
         for (plane, source) in graph.planes.iter_mut().zip(sources) {
             plane.as_mut_slice::<f32>()?[..WIDTH].copy_from_slice(source);

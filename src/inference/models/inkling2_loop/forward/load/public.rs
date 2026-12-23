@@ -69,7 +69,11 @@ impl Matrix {
         Ok((kind, rows, columns, row_bytes))
     }
 
-    fn load(file: &GgufFile, mapped: &GgufMappedTensorSet<'_>, name: &str) -> Result<Self> {
+    pub(in super::super) fn load(
+        file: &GgufFile,
+        mapped: &GgufMappedTensorSet<'_>,
+        name: &str,
+    ) -> Result<Self> {
         let (kind, rows, columns, row_bytes) = Self::geometry(file, name)?;
         let info = file.tensor_info(name).context("missing public matrix")?;
         let blocks = mapped.load_tensor(name)?;

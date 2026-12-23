@@ -76,7 +76,7 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
 }
 
 fn report_companions(projector: &str) {
-    eprintln!("Inkling companions: projector={projector}, drafter=not loaded (speculation is not enabled; text decoding does not require companions)");
+    eprintln!("Inkling companions: projector={projector}");
 }
 
 struct TokenCount(usize);
@@ -202,13 +202,22 @@ pub(crate) fn info_public(
 ) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
-    let _ = persistence(args.planning.kv_persist_path.as_deref(), persist_budget, false);
+    let _ = persistence(
+        args.planning.kv_persist_path.as_deref(),
+        persist_budget,
+        false,
+    );
     vocabulary(file, None)?;
     let glp = args
         .glp
         .as_deref()
         .map(|reference| {
-            crate::inference::glp::discovery::load_inkling_glp(reference, args.glp_alpha, file, Some("info"))
+            crate::inference::glp::discovery::load_inkling_glp(
+                reference,
+                args.glp_alpha,
+                file,
+                Some("info"),
+            )
         })
         .transpose()?;
     let device = MlxDevice::new()?;
@@ -234,7 +243,9 @@ pub(crate) fn info_public(
         automatic_projector,
     )?;
     report_geometry(&geometry, context);
-    if let Some(path) = projector_path.filter(|_| projector.is_some() && !geometry.projector_dropped) {
+    if let Some(path) =
+        projector_path.filter(|_| projector.is_some() && !geometry.projector_dropped)
+    {
         println!("Images: on; {}", path.display());
     }
     Ok(())
@@ -314,7 +325,7 @@ pub(crate) fn serve_public(
         .transpose()?;
     let report = glp.as_ref().map(GlpReport::from);
     let worker = Worker::new(&device);
-    let (targets, tower, geometry) = Target::load_public_serving(
+    let (mut targets, tower, geometry) = Target::load_public_serving(
         &worker,
         path,
         preflight,
@@ -325,6 +336,7 @@ pub(crate) fn serve_public(
         vocab.tokenizer.semantic_identity(),
     )?;
     report_geometry(&geometry, context);
+    drafter::attach(path, &mut targets);
     let context = geometry.capacity;
     let slots = geometry.slots;
     let config = Arc::make_mut(&mut app.config);
@@ -613,7 +625,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         },
     )?;
     let worker = Worker::new(&device);
-    let (targets, tower, geometry) = Target::load_public_serving(
+    let (mut targets, tower, geometry) = Target::load_public_serving(
         &worker,
         &args.model,
         preflight,
@@ -624,6 +636,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         vocab.tokenizer.semantic_identity(),
     )?;
     report_geometry(&geometry, context);
+    drafter::attach(&args.model, &mut targets);
     if !companion_warning {
         report_companions(if tower.is_some() {
             "available"

@@ -10,6 +10,7 @@
 //! stay in the graph's own buffer, and `Target::follow` copies those that
 //! turn out right into the caches.
 use super::*;
+use crate::arch::entries::inkling2_loop::TAPS;
 use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
 use mlx_native::{
     metal::{ComputePipelineState, MTLSize},
@@ -29,8 +30,9 @@ pub(crate) const LANES: usize = 4;
 pub(crate) const ROWS: usize = 8;
 /// BF16 values of a new row in one visit: K, V, both inputs, both writers.
 const FRESH: usize = 4 * KV + 2 * WIDTH;
-/// Four blocks, the two message planes, and a half visit's input and output.
-const PLANES: usize = 8;
+/// Four blocks, the two message planes, a half visit's input and output, and
+/// three rows that the drafter reads after the window.
+const PLANES: usize = 8 + 3;
 /// Parts of a long attention, as in the shader.
 const PARTS: usize = 128;
 const KV: usize = 1024;
@@ -160,7 +162,7 @@ pub(super) struct Graph {
     value: MlxBuffer,
     query: MlxBuffer,
     relative: MlxBuffer,
-    scratch: MlxBuffer,
+    pub(super) scratch: MlxBuffer,
     gated: MlxBuffer,
     output: MlxBuffer,
     scores: MlxBuffer,
@@ -171,6 +173,8 @@ pub(super) struct Graph {
     experts: [Option<moe::Scratch>; ROWS],
     /// New rows of a window with proposals, by visit.
     fresh: Vec<MlxBuffer>,
+    /// Planes of the rows before the visits in `TAPS`.
+    taps: [usize; 3],
     /// Counts the windows, so that no row of an older one is used.
     window: u64,
     /// Rows of the last window that are in `fresh`.
@@ -264,6 +268,7 @@ impl Graph {
             stage: f(&[3 * rows, 2 * WIDTH + 72])?,
             experts: std::array::from_fn(|_| None),
             fresh: (0..48).map(|_| b(&[rows, FRESH])).collect::<Result<_>>()?,
+            taps: [0; 3],
             window: 0,
             fresh_rows: 0,
             steering: match glp {
@@ -567,7 +572,8 @@ impl Graph {
         let mut experts = self.experts[n - 1].take().unwrap();
         let result = self.encode(r, d, bank, lanes, rows, &mut experts, stop);
         self.experts[n - 1] = Some(experts);
-        let (pass, live) = result?;
+        let (pass, live, taps) = result?;
+        self.taps = taps;
         pass.finish()?;
         self.check()?;
         Ok(live)
@@ -589,7 +595,7 @@ impl Graph {
         rows: Rows,
         experts: &mut moe::Scratch,
         stop: Option<Stop>,
-    ) -> Result<(Pass<'d>, usize)> {
+    ) -> Result<(Pass<'d>, usize, [usize; 3])> {
         let n = rows.len();
         let plan = VisitPlan::reference().0;
         let visits = stop.map_or(plan.len(), |stop| stop.visits);
@@ -597,6 +603,7 @@ impl Graph {
         let mut live = 0;
         let mut blocks: Vec<usize> = Vec::with_capacity(5);
         let mut message = None;
+        let mut taps = [0; 3];
         let mut free: Vec<usize> = (1..PLANES).collect();
         for (logical, &v) in plan[..visits].iter().enumerate() {
             let w = &bank.layers[v.physical as usize];
@@ -664,7 +671,10 @@ impl Graph {
             )?;
             match finish {
                 Finish::Boundary => blocks.push(live),
-                _ => free.push(live),
+                _ => match TAPS.iter().position(|&tap| tap as usize == logical) {
+                    Some(i) => taps[i] = live,
+                    None => free.push(live),
+                },
             }
             let mut sources = blocks.clone();
             sources.push(residual);
@@ -720,7 +730,7 @@ impl Graph {
                 lanes[0].valid,
             )?;
         }
-        Ok((pass, live))
+        Ok((pass, live, taps))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -804,6 +814,17 @@ impl Graph {
             [valid.div_ceil(256), n, 1],
         );
         Ok(())
+    }
+
+    pub(super) fn window(&self) -> u64 {
+        self.window
+    }
+
+    /// What the drafter reads of the last window: the rows before three visits
+    /// and the input of the head.
+    pub(super) fn taps(&self) -> [&MlxBuffer; 4] {
+        let [a, b, c] = self.taps.map(|i| &self.planes[i]);
+        [a, b, c, &self.inputs]
     }
 
     fn row(&self, i: usize, valid: usize) -> Result<Row> {

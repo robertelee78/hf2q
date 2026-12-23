@@ -31,6 +31,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             }
             let token = a.next.take().context("missing feedback token")?;
             execution.target().begin_row(token, true)?;
+            execution.target().propose(&std::mem::take(&mut a.draft))?;
             jobs.push((a, execution, before));
         }
         if jobs.is_empty() {
@@ -59,6 +60,40 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         }
         for handle in group {
             self.follow(handle)?;
+        }
+        self.draft(group)
+    }
+
+    /// Guesses the tokens after the next one of every conversation that goes
+    /// on writing, while the rows of this window are still there.
+    fn draft(&mut self, group: &[SlotHandle]) -> Result<()> {
+        let mut requests = Vec::with_capacity(group.len());
+        let mut drafts = Vec::with_capacity(group.len());
+        for lane in &mut self.lanes {
+            let Some((a, execution)) = &mut lane.active else {
+                continue;
+            };
+            let Some(anchor) = a.next.filter(|_| group.contains(&a.handle)) else {
+                continue;
+            };
+            let target = execution.target();
+            requests.push(draft::Request {
+                target,
+                anchor,
+                count: 0,
+            });
+            drafts.push(&mut a.draft);
+        }
+        let each = match requests.len() {
+            0 => return Ok(()),
+            1 => draft::PROPOSALS,
+            n => graph::ROWS / n - 1,
+        };
+        for request in &mut requests {
+            request.count = each;
+        }
+        for (to, tokens) in drafts.into_iter().zip(draft::propose(&mut requests)?) {
+            *to = tokens;
         }
         Ok(())
     }
