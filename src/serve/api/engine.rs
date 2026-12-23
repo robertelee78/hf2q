@@ -18139,6 +18139,8 @@ pub(in crate::serve::api) struct Qwen35RetainedPrefix {
     pub(in crate::serve::api) tokens: Vec<u32>,
     pub(in crate::serve::api) spec: Option<super::engine_qwen35::Qwen35SpecPrefixBoundary>,
     pub(in crate::serve::api) draft_prefix: super::engine_qwen35::Qwen35DraftPrefix,
+    /// The pictures these tokens hold.
+    pub(in crate::serve::api) vision_fingerprint: Option<[u8; 32]>,
 }
 
 impl std::ops::Deref for Qwen35RetainedPrefix {
@@ -18160,6 +18162,7 @@ impl Qwen35RetainedPrefix {
         self.tokens.clear();
         self.spec = None;
         self.draft_prefix = super::engine_qwen35::Qwen35DraftPrefix::default();
+        self.vision_fingerprint = None;
     }
 }
 
@@ -18797,7 +18800,8 @@ fn active_qwen35_slot_affinity(
             .enumerate()
             .map(|(index, ((retained, anchor), active))| {
                 let anchor = anchor.deepest_prefix_of(prompt_tokens, vision_fingerprint, None);
-                let anchor_matches = anchor.is_some();
+                let anchor_matches =
+                    anchor.is_some() && retained.vision_fingerprint == vision_fingerprint;
                 let active_matches = active
                     .as_ref()
                     .is_some_and(|(work, _, _)| work.vision_fingerprint() == vision_fingerprint);
@@ -21554,6 +21558,8 @@ fn finish_qwen35_prefill(
         let preserve_committed_parent = state.preserve_committed_parent();
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
+        retained_tokens[slot_idx].vision_fingerprint =
+            state.prompt_cache_identity().1.vision_fingerprint;
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
@@ -22093,6 +22099,8 @@ fn settle_qwen35_decode_lane(
         };
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
+        retained_tokens[slot_idx].vision_fingerprint =
+            state.prompt_cache_identity().1.vision_fingerprint;
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv

@@ -97,16 +97,16 @@ pub(super) fn include_carry_owners(
 
 /// The (retained, anchor) prefixes a conversation's ledger offers a request,
 /// filtered by vision compatibility exactly as slot affinity filters idle
-/// slots: a retained prefix is usable only beside an anchor with the
-/// request's vision fingerprint.
+/// slots: a retained prefix is usable only when it holds the request's
+/// pictures and an anchor of the same conversation is beside it.
 pub(super) fn qwen35_resume_candidate<'a>(
     retained: &'a Qwen35RetainedPrefix,
     anchor: Option<&'a Qwen35PromptAnchor>,
     request_vision_fingerprint: Option<[u8; 32]>,
     text_anchor_reuse_limit: Option<usize>,
 ) -> (&'a [u32], Option<&'a [u32]>) {
-    let exact_anchor_matches =
-        anchor.is_some_and(|anchor| anchor.vision_fingerprint == request_vision_fingerprint);
+    let retained_matches =
+        anchor.is_some() && retained.vision_fingerprint == request_vision_fingerprint;
     let anchor_matches = anchor.is_some_and(|anchor| {
         qwen35_anchor_vision_compatible(
             anchor.vision_fingerprint,
@@ -116,7 +116,7 @@ pub(super) fn qwen35_resume_candidate<'a>(
         )
     });
     (
-        if exact_anchor_matches {
+        if retained_matches {
             retained.as_slice()
         } else {
             &[]

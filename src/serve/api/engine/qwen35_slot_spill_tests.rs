@@ -230,6 +230,7 @@ fn seat_conversation(
         tokens: tokens.to_vec(),
         spec: None,
         draft_prefix: Default::default(),
+        vision_fingerprint: None,
     };
     let mut anchors = Qwen35AnchorStore::new(4).expect("test anchor store");
     anchors
