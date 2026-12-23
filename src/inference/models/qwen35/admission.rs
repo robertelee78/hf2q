@@ -372,18 +372,6 @@ pub(crate) fn validate_qwen_hosted_topology(
                     &format!("{p}.ffn_down_shexp.weight"),
                     &[h, shared_intermediate],
                 )?;
-                let gate = gguf
-                    .tensor_info(&format!("{p}.ffn_gate_exps.weight"))
-                    .expect("shape validated");
-                let up = gguf
-                    .tensor_info(&format!("{p}.ffn_up_exps.weight"))
-                    .expect("shape validated");
-                if gate.ggml_type != up.ggml_type {
-                    return Err(format!(
-                        "{p} expert gate/up GGML types differ ({:?} vs {:?})",
-                        gate.ggml_type, up.ggml_type
-                    ));
-                }
             }
         }
     }

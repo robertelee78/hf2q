@@ -9,8 +9,8 @@ use std::io::Write;
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::{inspect, plan, Catalog};
-use crate::input::config_parser::qwen4;
+use super::{inspect, Catalog};
+use crate::input::config_parser::qwen4::{self, plan};
 
 fn synthetic() -> TempDir {
     let root = tempfile::tempdir().unwrap();

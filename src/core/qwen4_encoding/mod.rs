@@ -17,7 +17,7 @@ mod tokenizer;
 mod tools;
 
 pub use parser::{Assistant, ToolCall};
-pub(crate) use tokenizer::{verified_gguf_tokenizer, CALL, END_CALL, END_THINK, TOKENIZER_FILES};
+pub(crate) use tokenizer::{gguf_vocabulary, CALL, END_CALL, END_THINK};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -133,6 +133,14 @@ struct Prompt<'a> {
     ids: Vec<u32>,
     layouts: &'a [Layout<'a>],
     spans: Vec<Span>,
+    turns: Vec<usize>,
+}
+
+pub(crate) struct Rendered {
+    pub ids: Vec<u32>,
+    pub spans: Vec<Span>,
+    /// Where each user message starts.
+    pub turns: Vec<usize>,
 }
 
 impl Prompt<'_> {
@@ -199,20 +207,21 @@ impl Prompt<'_> {
 
 impl Qwen4Tokenizer {
     pub fn render(&self, chat: &Chat) -> Result<Vec<u32>> {
-        Ok(self.render_media(chat, &[])?.0)
+        Ok(self.render_media(chat, &[])?.ids)
     }
 
     pub(crate) fn render_media(
         &self,
         chat: &Chat,
         layouts: &[Layout<'_>],
-    ) -> Result<(Vec<u32>, Vec<Span>)> {
+    ) -> Result<Rendered> {
         let effort = chat.effort()?;
         let mut prompt = Prompt {
             tok: self,
             ids: Vec::new(),
             layouts,
             spans: Vec::new(),
+            turns: Vec::new(),
         };
         prompt.start("system")?;
         prompt.data(match effort {
@@ -247,6 +256,9 @@ impl Qwen4Tokenizer {
                 index += n;
                 continue;
             }
+            if role == "user" {
+                prompt.turns.push(prompt.ids.len());
+            }
             prompt.start(role)?;
             if role == "assistant" {
                 prompt.ids.push(THINK);
@@ -279,6 +291,10 @@ impl Qwen4Tokenizer {
                 prompt.ids.push(END_THINK);
             }
         }
-        Ok((prompt.ids, prompt.spans))
+        Ok(Rendered {
+            ids: prompt.ids,
+            spans: prompt.spans,
+            turns: prompt.turns,
+        })
     }
 }

@@ -530,8 +530,9 @@ pub struct ConvertCliArgs {
     /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
     /// requires --quant bf16 and includes vision unless --text-only. Inkling
     /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
-    /// directory, including vision and MTP. Only a verified .hf2q.json can
-    /// be the input to q8_0/q6_k/q5_k_m/q4_k_m. These write a dependent
+    /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
+    /// ordinary GGUF. Only a verified .hf2q.json can be the input to
+    /// q8_0/q6_k/q5_k_m/q4_k_m overlays. These write a dependent
     /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
     /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration
     /// file and its independently recorded digest.
@@ -1001,7 +1002,7 @@ pub struct InfoArgs {
     pub experimental_catalog: Option<String>,
 
     /// Preview the same in-memory LCP bound as the experimental serve plan.
-    #[arg(long, requires = "experimental_qwen4_ple", value_name = "SIZE", hide = true)]
+    #[arg(long, value_name = "SIZE", hide = true)]
     pub lcp_resume_budget: Option<String>,
 
     /// Exact multimodal projector GGUF that the matching serve invocation
@@ -1069,10 +1070,12 @@ pub struct CompletionsArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct GenerateArgs {
-    /// Opt into the paired Qwen4 BF16 graph (requires HF2Q_UNSAFE_EXPERIMENTS=1).
+    /// Override where the Qwen4 n-gram table is held; a Qwen4 file is
+    /// recognized without it.
     #[arg(long, value_enum, hide = true)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
-    #[arg(long, requires = "experimental_qwen4_ple", value_parser = clap::value_parser!(u32).range(1..), hide = true)]
+    /// Context length in tokens (Qwen4 only; by default it fits the prompt).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), hide = true)]
     pub ctx: Option<u32>,
 
     /// Path to GGUF model file
@@ -1498,7 +1501,7 @@ impl DiagnosticQuantArg {
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
     /// Verify the full launch including the listener without mapping weights.
-    #[arg(long, requires = "experimental_qwen4_ple", hide = true)]
+    #[arg(long, hide = true)]
     pub experimental_qwen4_preflight: bool,
 
     /// Local GGUF path, `owner/repository[:SELECTOR]`, or `list`. A selector
@@ -1617,11 +1620,19 @@ pub struct ServeArgs {
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
 
-    /// Default context-overflow policy (Decision #23). Per-request
-    /// `hf2q_overflow_policy` overrides this.
-    #[arg(long, value_enum, default_value = "summarize",
-        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
-    pub overflow_policy: OverflowPolicyArg,
+    /// Context-overflow policy (Decision #23). Omitted uses the family's
+    /// default: reject for Inkling, summarize for other ordinary families.
+    /// Per-request `hf2q_overflow_policy` overrides this when supported.
+    #[arg(
+        long,
+        value_enum,
+        default_value_if(
+            "experimental_qwen4_ple",
+            clap::builder::ArgPredicate::IsPresent,
+            "reject"
+        )
+    )]
+    pub overflow_policy: Option<OverflowPolicyArg>,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
     /// mxbai-embed-large, bge-small-en, etc.). When supplied, the server
@@ -1777,8 +1788,8 @@ pub struct ServeArgs {
 /// loads it.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServePlanningArgs {
-    /// Experimental paired Qwen4 BF16 placement. Requires
-    /// HF2Q_UNSAFE_EXPERIMENTS=1. `info` only plans; `serve` loads on demand.
+    /// Override where the Qwen4 n-gram table is held (default: read from SSD).
+    /// A Qwen4 file is recognized without it.
     #[arg(long, value_enum, hide = true)]
     pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
 

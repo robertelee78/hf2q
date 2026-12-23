@@ -38,6 +38,6 @@ Discovery explicitly excludes `.hf2q-split-generations/` and `.hf2q-split-transa
 
 ## Identity is not authentication
 
-Discovery checks bounded manifest/receipt bindings and each member's stable identity and size. It does not rehash model weights. Declared set digests remain **unverified-local** membership, never legacy file-SHA or managed activation authority. Converter publication uses actual opaque full-file seals; later runtime/cache fingerprints retain their separate complete-set content-hashing contract. A modified or swapped Engram table cannot inherit a first-shard digest as cache identity.
+Discovery checks bounded manifest/receipt bindings and each member's stable identity and size. It does not rehash model weights. Declared set digests remain **unverified-local** membership, never legacy file-SHA or managed activation authority. Converter publication uses actual opaque full-file seals; projector fingerprints retain their separate complete-set content-hashing contract, while V4.1 serving names saved conversations after the retained files (headers, sizes, inodes and times) without reading the weights. A modified or swapped Engram table cannot inherit a first-shard digest as cache identity.
 
 The DSpark companion is separately identified as `dspark-bf16-mxfp4-lossless`; that label does not make a reduced-precision text set lossless. Complete production Lossless qualification, DSpark generation and V4.1 serving remain separate gates.

@@ -230,16 +230,9 @@ post-emit verification.
 
 The forward-pointer for the actual numbers:
 
-- **Peer-parity gate results** will land at
-  `docs/peer-parity-results-<YYYY-MM-DD>.md` (date is the P11 close
-  date; emitted by `tests/peer_parity_gates.rs::write_results_to_dated_doc`).
-- **Per-cell verdicts** (8 cells: 27B dense × 4 + apex MoE × 4) will
-  surface as the markdown table from
-  `tests/peer_parity_gates.rs::emit_markdown_table`.
 - **Final P12 close** (this doc's next revision) will replace the
   forward-pointer block above with a "Re-emitted artefacts" block
-  citing the new commit hash + the per-cell PPL / wall / RSS numbers
-  from the gate run.
+  citing the new commit hash and the measured PPL, wall and RSS numbers.
 
 Until P11 closes, the four ADR-012 reference GGUFs in `models/`
 remain the shipping artefacts.

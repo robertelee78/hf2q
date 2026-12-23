@@ -179,8 +179,7 @@ pub(crate) fn qwen_moe_batched_requested() -> bool {
 /// Shared-expert storage types the batched route admits. Their GGML matmul
 /// routes support the full `m = 1..=32` interval.
 pub(crate) fn native_shared_types_supported(gate_up: GgmlType, down: GgmlType) -> bool {
-    let exact = |t: GgmlType| matches!(t, GgmlType::Q4_K | GgmlType::Q6_K);
-    exact(gate_up) && exact(down)
+    [gate_up, down].into_iter().all(crate::inference::native_codecs::projection_runs)
 }
 
 /// How a MoE layer stores its router and shared-expert weights on the GPU.
@@ -474,18 +473,19 @@ pub(crate) fn build_moe_ffn_layer_gpu_batched_route_into(
         !weights.experts.has_affine(),
         "batched MoE layer {layer_idx} does not support DWQ affine expert overlays"
     );
-    if route == MoeExpertRoute::LiveTiles {
+    if route == MoeExpertRoute::LiveTiles && weights.takes_live_tiles() {
         return super::moe_live_tiles_fused::build_moe_ffn_layer_live_tiles_into(
             enc, device, registry, x, weights, shape, residual, out, rows, layer_idx, route_mask,
         );
     }
-    let staged_m8 = route == MoeExpertRoute::StagedM8;
+    let staged_m8 = route != MoeExpertRoute::Matvec;
     if staged_m8 {
         ensure!(
             matches!(shape.num_experts_per_tok, 1 | 6 | 8)
                 && shape.hidden_size % 64 == 0
                 && shape.moe_intermediate_size % 64 == 0
-                && matches!(weights.ggml_type_gate_up, GgmlType::Q4_K | GgmlType::Q6_K)
+                && matches!(weights.ggml_type_gate, GgmlType::Q4_K | GgmlType::Q6_K)
+                && matches!(weights.ggml_type_up, GgmlType::Q4_K | GgmlType::Q6_K)
                 && matches!(weights.ggml_type_down, GgmlType::Q4_K | GgmlType::Q6_K)
                 && !crate::quantize::imatrix::is_active(),
             "{QWEN_MOE_STAGED_M8_ENV}=1 requires top-k 1/6/8, \
@@ -664,10 +664,11 @@ pub(crate) fn build_moe_ffn_layer_gpu_batched_route_into(
         k: h32,
         n_experts: ne,
         expert_stride: weights.expert_gate_stride,
-        ggml_type: weights.ggml_type_gate_up,
+        ggml_type: weights.ggml_type_gate,
     };
     let up_params = GgmlQuantizedMatmulIdParams {
         expert_stride: weights.expert_up_stride,
+        ggml_type: weights.ggml_type_up,
         ..gate_params
     };
     // The route mask rewrote unselected rows' ids to `num_experts`. The

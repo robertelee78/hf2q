@@ -316,18 +316,27 @@ fn is_gguf(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".gguf")
 }
 
-/// Inkling's own loader has no single model GGUF to hand to [`admit`]; it calls
-/// this with the text weights it is about to place.
-pub(crate) fn load_inkling_glp(reference: &Path, dose: Option<f32>, model: &GgufFile) -> Result<Envelope> {
+/// Inkling's own loaders call this with the text weights they are about to
+/// place. `weights` identifies an ordinary GGUF file by its content.
+pub(crate) fn load_inkling_glp(
+    reference: &Path,
+    dose: Option<f32>,
+    model: &GgufFile,
+    weights: Option<&str>,
+) -> Result<Envelope> {
     let finding = checkpoint::identify(model)?;
     let glp = resolve(reference, &finding)?;
-    let envelope = read_inkling_glp(&glp.bytes, dose)
+    let envelope = read_inkling_for(&glp.bytes, dose, weights)
         .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
     announce(&glp, &finding, finding.admit(&envelope.checkpoint().names())?);
     Ok(envelope)
 }
 
 pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelope> {
+    read_inkling_for(bytes, dose, None)
+}
+
+fn read_inkling_for(bytes: &[u8], dose: Option<f32>, weights: Option<&str>) -> Result<Envelope> {
     ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
     let target = Target {
         architecture: inkling2_loop::ENTRY.arch,
@@ -336,7 +345,10 @@ pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelo
         hidden: 2304,
         residual_streams: 1,
     };
-    Envelope::read(bytes, &target, dose)
+    match weights {
+        Some(weights) => Envelope::read_inkling_public(bytes, &target, dose, weights),
+        None => Envelope::read(bytes, &target, dose),
+    }
 }
 
 struct RepositoryInventory {

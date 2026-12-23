@@ -25,6 +25,7 @@ mod load;
 mod moe;
 mod ops;
 mod packed;
+mod public;
 pub use packed::ProfileTarget;
 #[cfg(test)]
 mod profile_proof;
@@ -58,6 +59,7 @@ impl<'a> Worker<'a> {
 
 struct Bank<'a> {
     identity: String,
+    tokenizer_identity: Option<String>,
     glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
@@ -242,6 +244,7 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
+                tokenizer_identity: None,
                 glp,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
@@ -400,16 +403,13 @@ impl<'a> Target<'a> {
 
     fn embedding(&self, token: usize) -> Result<Vec<f32>> {
         let width = self.bank.shared.width();
-        let start = token * width;
-        let table = self
-            .bank
-            .shared
-            .get("token_embd.weight")?
-            .as_slice::<bf16>()?;
-        let embedding: Vec<_> = table[start..start + width]
-            .iter()
-            .map(|v| v.to_f32())
-            .collect();
+        let embedding = if let Some(matrix) = self.bank.shared.matrices.get("token_embd.weight") {
+            matrix.row(token)?
+        } else {
+            let start = token * width;
+            let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+            table[start..start + width].iter().map(|v| v.to_f32()).collect()
+        };
         let mut live = rms(&embedding);
         for (x, g) in live.iter_mut().zip(
             self.bank
@@ -557,11 +557,12 @@ impl<'a> Target<'a> {
 
     fn project_head(&mut self, state: &[f32]) -> Result<Vec<f32>> {
         let shared = &self.bank.shared;
-        let projected = if let Some(head) = shared.classifier.as_deref() {
+        let projected = if shared.matrices.contains_key("output.weight") {
+            floats(&self.ops.head(shared, std::iter::once(Ok(state)))?)?
+        } else if let Some(head) = shared.classifier.as_deref() {
             floats(&self.ops.packed_head(head, std::iter::once(Ok(state)))?)?
         } else {
-            self.ops
-                .linear(shared.get("output.weight")?, state, false)?
+            self.ops.linear(shared.get("output.weight")?, state, false)?
         };
         finish_head(projected, self.valid)
     }
@@ -691,4 +692,9 @@ impl Trace {
             tape.add(&self.path, _field, _values, safetensors::Dtype::I64);
         }
     }
+}
+
+/// Whether this file holds an Inkling 2 Mini that the runtime can load.
+pub(crate) fn validate_public(file: &mlx_native::GgufFile) -> anyhow::Result<()> {
+    load::public::validate(file)
 }

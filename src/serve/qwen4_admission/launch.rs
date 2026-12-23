@@ -1,18 +1,21 @@
 use super::*;
 use crate::{
     core::qwen4_encoding::Qwen4Tokenizer,
-    model_spec::{self, ModelSpec, RepositoryModelSpec},
-    serve::api::{local_artifacts, qwen4, AppState, ServerConfig},
+    serve::api::{qwen4, AppState, ServerConfig},
 };
-use std::{net::TcpListener, path::PathBuf};
+use std::net::TcpListener;
 
-const PROFILE: &str = "qwen4exp-bf16";
-
-fn acknowledge() -> Result<()> {
+/// Also asked before a download.
+pub(crate) fn check_gate() -> Result<()> {
     ensure!(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Qwen4 execution requires HF2Q_UNSAFE_EXPERIMENTS=1"
+        "Qwen4 is experimental in this release; set HF2Q_UNSAFE_EXPERIMENTS=1 to use it"
     );
+    Ok(())
+}
+
+fn acknowledge() -> Result<()> {
+    check_gate()?;
     for name in [
         "HF2Q_QWEN_SPECULATION",
         "HF2Q_QWEN_SPECULATION_ROUTE",
@@ -22,168 +25,111 @@ fn acknowledge() -> Result<()> {
         if let Some(value) = std::env::var_os(name) {
             ensure!(
                 value == "off" || value == "0",
-                "{name} is unsupported on Qwen4; disable speculation explicitly"
+                "{name} is not supported with Qwen4; unset it"
             );
         }
     }
     Ok(())
 }
 
-fn catalog(
-    args: &cli::ServeArgs,
-    repo: Option<&RepositoryModelSpec>,
-    config: &EngineConfig,
-) -> Result<Vec<(String, PathBuf)>> {
-    let mut entries = std::collections::BTreeMap::new();
-    let mut insert = |path: PathBuf| -> Result<()> {
-        let id = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|name| name.strip_suffix(".hf2q.json"))
-            .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-            .context("Qwen4 expects a named .hf2q.json descriptor")?
-            .to_owned();
-        if let Some(old) = entries.insert(id.clone(), path.clone()) {
-            ensure!(old == path, "ambiguous Qwen4 catalog name: {id}");
-        }
-        Ok(())
-    };
-    if let Some(path) = &args.model {
-        insert(path.clone())?;
-    }
-    for root in &args.model_dirs {
-        ensure!(root.is_dir(), "Qwen4 --model-dir is not a directory");
-        for (path, bundle) in local_artifacts::split_directory_artifacts(root).bundles {
-            if bundle.manifest().profile == PROFILE {
-                insert(path)?;
-            }
-        }
-    }
-    if let Some(repo) = repo {
-        let path = super::hub::resolve(
-            repo,
-            args.output.as_deref(),
-            config,
-            args.experimental_qwen4_preflight,
-        )?;
-        entries.insert(repo.repository.clone(), path);
-    }
-    ensure!(
-        !entries.is_empty(),
-        "no paired Qwen4 BF16 candidate; supply MODEL or --model-dir"
-    );
-    Ok(entries.into_iter().collect())
+/// The name clients use: the file name without its split and extension.
+fn id(path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.contains(char::is_control))
+        .context("the model needs a printable file name")?;
+    let name = name.strip_suffix(".hf2q.json").unwrap_or(name);
+    let name = name.strip_suffix(".gguf").unwrap_or(name);
+    let whole = name.split_once("-00001-of-").map_or(name, |(whole, _)| whole);
+    ensure!(!whole.is_empty(), "the model needs a file name");
+    Ok(whole.to_owned())
 }
 
 pub(in crate::serve) fn serve(
     args: &cli::ServeArgs,
     server: ServerConfig,
     defaults: Option<&ServeDefaultsV2>,
-    repo: Option<&RepositoryModelSpec>,
 ) -> Result<()> {
-    let result = (|| -> Result<_> {
-        acknowledge()?;
-        ensure!(
-            args.chat_owned_listener_fd.is_none(),
-            "chat-owned listener descriptors are not supported on the experimental Qwen4 endpoint"
-        );
-        ensure!(
-            args.mmproj.is_none() && args.embedding_model.is_none() && !args.no_integrity,
-            "Qwen4 requires verified paired artifacts; omit --mmproj, --embedding-model and --no-integrity"
-        );
-        ensure!(
-            matches!(args.overflow_policy, cli::OverflowPolicyArg::Reject),
-            "Qwen4 only supports --overflow-policy reject"
-        );
-        ensure!(
-            args.operator_ui != cli::OperatorUiArg::Dashboard,
-            "Qwen4 does not support --operator-ui dashboard"
-        );
-        ensure!(
-            (1..=32).contains(&args.queue_capacity),
-            "Qwen4 --queue-capacity must be 1..=32"
-        );
-        ensure!(server.port > 0, "Qwen4 requires a nonzero port");
-        let mut config = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
-        config.config_path.clone_from(&args.config);
-        config.tokenizer_path.clone_from(&args.tokenizer);
-        config.dwq_overlay_path.clone_from(&args.dwq_overlay);
-        config.kv_graft_path.clone_from(&args.kv_graft);
-        config.glp_reference.clone_from(&args.glp);
-        config.glp_alpha = args.glp_alpha;
-        config.queue_capacity = args.queue_capacity;
-        validate_options(&config)?;
-        if let EngineMode::SlotAware { max_slots } = config.engine_mode {
-            ensure!(
-                (1..=4).contains(&max_slots),
-                "Qwen4 requires --max-slots 1..=4"
-            );
-        }
-        // Keep the actual bound socket through activation, not a check then
-        // a second bind. Nothing is resolved or transferred on a port conflict.
-        let listener = TcpListener::bind((server.host.as_str(), server.port))
-            .with_context(|| format!("bind Qwen4 {}:{}", server.host, server.port))?;
-        let mut models = Vec::new();
-        let mut tokenizer = None;
-        let mut receipts = Vec::new();
-        for (id, path) in catalog(args, repo, &config)? {
-            let (mut report, _reservation, set) = admit(&path, &config, None)?;
-            let decision = report.decision.as_ref().context("no Qwen4 decision")?;
-            ensure!(
-                decision.profile == PROFILE,
-                "Qwen4 requires the official paired BF16 profile"
-            );
-            if tokenizer.is_none() {
-                // Every B1 publication has the same authenticated E1 ranks.
-                tokenizer = Some(Qwen4Tokenizer::from_gguf(set.text())?);
-            }
-            models.push(qwen4::Model {
-                id,
-                path,
-                identity: set.identity(),
-                context: decision.context_per_slot,
-                peak: decision.bytes.peak,
-                projector: decision.projector_sha256.clone(),
-            });
-            report.runtime = "experimental; deferred; text-only; speculation off";
-            receipts.push(report);
-        }
-        for (model, report) in models.iter().zip(receipts) {
-            if args.experimental_qwen4_preflight || !args.quiet {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "schema":"hf2q.qwen4exp.launch.v1", "model":model.id,
-                        "identity":hex::encode(model.identity), "admission":report,
-                        "address":listener.local_addr()?.to_string(),
-                    })
-                );
-            }
-        }
-        Ok((
-            listener,
-            config,
-            models,
-            tokenizer.context("empty Qwen4 catalog")?,
-        ))
-    })();
-    let (listener, config, models, tokenizer) = match result {
-        Ok(launch) => launch,
-        Err(error) => return Report::rejected(error).print(),
-    };
+    acknowledge()?;
+    ensure!(
+        args.chat_owned_listener_fd.is_none(),
+        "`hf2q chat` cannot run Qwen4 yet; use `hf2q serve` with any OpenAI-compatible client"
+    );
+    ensure!(
+        args.embedding_model.is_none(),
+        "Qwen4 cannot share a server with an --embedding-model yet"
+    );
+    ensure!(
+        !matches!(args.overflow_policy, Some(cli::OverflowPolicyArg::TruncateLeft)),
+        "Qwen4 does not support --overflow-policy truncate-left"
+    );
+    ensure!(
+        args.operator_ui != cli::OperatorUiArg::Dashboard,
+        "Qwen4 does not support --operator-ui dashboard"
+    );
+    ensure!(server.port > 0, "Qwen4 requires a nonzero port");
+    let (mut config, fixed) = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
+    config.config_path.clone_from(&args.config);
+    config.tokenizer_path.clone_from(&args.tokenizer);
+    config.dwq_overlay_path.clone_from(&args.dwq_overlay);
+    config.kv_graft_path.clone_from(&args.kv_graft);
+    config.glp_reference.clone_from(&args.glp);
+    config.glp_alpha = args.glp_alpha;
+    config.queue_capacity = args.queue_capacity.clamp(1, 32);
+    validate_options(&config)?;
+    fit_slots(&mut config, args.quiet);
+    // Keep the actual bound socket through activation, not a check then
+    // a second bind. Nothing is loaded on a port conflict.
+    let listener = TcpListener::bind((server.host.as_str(), server.port))
+        .with_context(|| format!("bind {}:{}", server.host, server.port))?;
+    let path = args.model.as_deref().context("Qwen4 needs a model file")?;
+    let companions::Found { files, notes } = open(path, args.mmproj.as_deref())?;
+    let files = Arc::new(files);
+    let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
+    let (decision, reservation) = admit(&files, path, &config, fixed, None)?;
+    drop(reservation);
     if args.experimental_qwen4_preflight {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema":"hf2q.qwen4exp.launch.v2", "model":id(path)?,
+                "identity":hex::encode(files.identity()), "admission":decision,
+                "address":listener.local_addr()?.to_string(),
+            })
+        );
         return Ok(());
     }
-    let state = AppState::new_for_serve(server, false, args.queue_capacity, None)?;
-    qwen4::serve(listener, state, config, models, tokenizer)
+    if !args.quiet {
+        eprintln!("{}\n{}", describe(&files), decision.summary());
+        for note in notes {
+            eprintln!("{note}");
+        }
+        eprintln!("When a conversation outgrows the context, requests are refused.");
+    }
+    decision.pin(&mut config);
+    let model = qwen4::Model {
+        id: id(path)?,
+        path: path.to_owned(),
+        quant: quant(&files),
+        files,
+        context: decision.context_per_slot,
+        peak: decision.bytes.peak,
+    };
+    let state = AppState::new_for_serve(server, false, config.queue_capacity, None)?;
+    qwen4::serve(listener, state, config, model, tokenizer, args.quiet)
 }
 
 pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
     acknowledge()?;
     ensure!(
-        args.tokenizer.is_none() && args.config.is_none() && args.mmproj.is_none()
-            && args.image.is_none() && args.chat_template.is_none() && args.chat_template_file.is_none(),
-        "Qwen4 generate does not support --tokenizer, --config, --mmproj, --image or chat template overrides"
+        args.tokenizer.is_none() && args.config.is_none()
+            && args.chat_template.is_none() && args.chat_template_file.is_none(),
+        "Qwen4 generate does not support --tokenizer, --config or chat template overrides"
+    );
+    ensure!(
+        args.mmproj.is_none() && args.image.is_none(),
+        "Qwen4 generate is text only; send images to `hf2q serve`"
     );
     ensure!(
         !args.benchmark && !args.ignore_eos && !args.speculative && args.kv_bits.is_none(),
@@ -202,9 +148,12 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         (None, Some(path)) => std::fs::read_to_string(path)?,
         _ => anyhow::bail!("provide --prompt or --prompt-file"),
     };
+    // A token is at least one byte, so this always holds prompt and answer.
+    let enough = (prompt.len() + args.max_tokens + 1024).next_power_of_two();
+    let context = args.ctx.unwrap_or(enough.clamp(8192, 1 << 20) as u32);
     let config = EngineConfig {
         experimental_qwen4_ple: args.experimental_qwen4_ple,
-        requested_context: operator_settings::requested_context(args.ctx.or(Some(8192)), None)
+        requested_context: operator_settings::requested_context(Some(context), None)
             .map_err(anyhow::Error::msg)?,
         engine_mode: EngineMode::SerialFifo,
         // One-shot generation owns no spill store or cross-request registry.
@@ -212,18 +161,12 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
         ..Default::default()
     };
-    validate_options(&config)?;
-    let path = match args
-        .model
-        .to_str()
-        .map(model_spec::parse_model_spec)
-        .transpose()?
-    {
-        Some(ModelSpec::Repository(repo)) => super::hub::resolve(&repo, None, &config, false)?,
-        _ => args.model,
-    };
-    let (report, reservation, set) = admit(&path, &config, None)?;
-    let tokenizer = Qwen4Tokenizer::from_gguf(set.text())?;
+    let bundle = crate::core::split_artifact::resolve_split_bundle(&args.model)?;
+    let path = bundle.as_ref().map_or(args.model.as_path(), |b| b.first_shard_path());
+    let files = Arc::new(Files::open(path)?);
+    let fixed = Fixed { context: true, slots: true };
+    let (decision, reservation) = admit(&files, path, &config, fixed, None)?;
+    let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],
         "max_tokens":args.max_tokens, "temperature":args.temperature, "top_p":args.top_p,
@@ -231,62 +174,8 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         "reasoning_effort":if args.no_thinking { "off" } else { "high" },
     });
     qwen4::generate(
-        runtime(report, reservation, set)?,
+        runtime(decision, reservation, files)?,
         tokenizer,
         &serde_json::to_vec(&body)?,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-
-    #[test]
-    fn preflight_requires_opt_in_and_does_not_inherit_summarization() -> Result<()> {
-        assert!(
-            cli::Cli::try_parse_from(["hf2q", "serve", "--experimental-qwen4-preflight"]).is_err()
-        );
-        let args = cli::Cli::try_parse_from([
-            "hf2q",
-            "serve",
-            "--experimental-qwen4-preflight",
-            "--experimental-qwen4-ple",
-            "ssd-prefetch",
-            "--scheduler",
-            "fifo-serial",
-            "--model",
-            "native.hf2q.json",
-        ])?;
-        let cli::Command::Serve(args) = args.command else {
-            unreachable!()
-        };
-        assert!(matches!(
-            args.overflow_policy,
-            cli::OverflowPolicyArg::Reject
-        ));
-        let models = catalog(&args, None, &EngineConfig::default())?;
-        assert_eq!(
-            models,
-            vec![("native".into(), PathBuf::from("native.hf2q.json"))]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn blocked_routes_refuse_before_hub_resolution() {
-        let mut config = EngineConfig::default();
-        config.glp_reference = Some("owner/vector".into());
-        assert!(validate_options(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("--glp"));
-        config.glp_reference = None;
-        config.kv_graft_path = Some("graft".into());
-        assert!(validate_options(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("--kv-graft"));
-        assert!(require_ordinary_document(Path::new("Qwen/Qwen4-35B-A3B:BF16")).is_ok());
-    }
 }

@@ -359,12 +359,12 @@ impl Plan {
         self.model_set
     }
 
-    /// Worker-private prompt rollback. A portable G1 image has its own budget.
+    /// The most one mark of a conversation can hold.
     pub(crate) fn prompt_bytes(&self) -> Result<usize> {
         self.planes()
             .iter()
             .filter(|p| p.length != Length::Physical)
-            .try_fold(std::mem::size_of::<super::Prompt>(), |n, p| {
+            .try_fold(0_usize, |n, p| {
                 n.checked_add(p.row_bytes)
                     .context("Qwen4 prompt size overflow")
             })

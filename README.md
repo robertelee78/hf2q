@@ -286,38 +286,38 @@ hf2q never guesses a sibling projector. The command does not load tensor
 payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
-The experimental Qwen4 **resource check** is different. It verifies the
-complete local BF16 bundle, queries live host and Metal limits, and prints a
-JSON budget without mapping weights or starting a server. Choose the PLE
-placement explicitly (`cpu`, `gpu` or `ssd-prefetch`); there is no default.
+**Qwen4-35B-A3B** is experimental. Use any GGUF of the model, from any
+publisher, single or split, and set one variable:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model qwen4.hf2q.json \
-  --experimental-qwen4-ple ssd-prefetch --ctx 8192 \
-  --scheduler inflight-batched --max-slots 4 --slot-spill-budget 0 \
-  --lcp-resume-budget 16MiB
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 ```
 
-`admitted` means the proposed reservation fits, including provisional
-workspace estimates. It does not mean the model can serve requests.
-Use `serve --experimental-qwen4-preflight` to stop after the resource
-check. Experimental Qwen4 text serving uses the paired BF16 model with
-speculation off.
+`info`, `serve` and `generate` recognize the model from the file. hf2q picks
+the longest context and the most conversations (up to four) that fit in memory
+now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
+A projector (`mmproj`) next to the model, or at the root of its Hugging Face
+snapshot, turns images and video on; `--mmproj` chooses one. hf2q does not use
+the model's draft (MTP) block yet. Qwen4 runs alone: other models,
+`hf2q chat`, GLP and grafts do not work with it yet.
 
-To resume across restarts, add `--kv-persist PATH` and set
-`HF2Q_QWEN4_ARCHIVE_KEY_FILE` to a file containing 32 random bytes outside
-that directory. Keep the same key, model, user and session headers on
-restart. Protect the directory: the key authenticates cached data but does
-not encrypt it. `--kv-persist-budget SIZE` limits disk use including the
-pending write. A skipped write leaves the last completed turn available;
-a missing or invalid checkpoint starts cold. Omit `--kv-persist` to keep
-prefixes in memory only.
+Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
+messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
+video that macOS can play, such as MP4 and QuickTime with H.264 or HEVC, and
+looks at two frames a second.
+
+Every request continues from the longest beginning it shares with an earlier
+one, whoever sent it: no session header or client id is needed. Conversations
+that no longer fit in the running slots stay in memory within
+`--slot-spill-budget`. Add `--kv-persist PATH` to continue after a restart too;
+`--kv-persist-budget SIZE` limits the disk space. The directory holds your
+conversations unencrypted.
 
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
-on that directory or a text GGUF. For a GGUF, add `--mmproj "$PROJECTOR"` to
-check its vision catalog too. These commands check structure only: no download,
+on that directory. For a GGUF, use plain `hf2q info`.
+These commands check structure only: no download,
 weight conversion, output artifact, payload verification or serving admission.
 For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop`
 with the local HF directory to check the main, vision and bundled draft
@@ -340,9 +340,44 @@ a stale one. `info` checks local member and tensor digests, not the HF source.
 The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
 This is not a generic peer export or an inference qualification.
 
+For an ordinary Inkling GGUF, use the experimental public-file path instead:
+
+```bash
+export HF2Q_UNSAFE_EXPERIMENTS=1
+hf2q convert "$SOURCE" --experimental-family inkling2_loop \
+  --quant NVFP4 --text-only -o inkling.gguf
+hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
+MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
+```
+
+`--quant Q8_0` is also supported. Conversion is native Rust; the resulting
+GGUF is separate from the source-preserved bundle. Serving also accepts
+compatible public GGUFs and same-shape fine-tunes, regardless of filename or
+publisher. A compatible projector beside the model is discovered automatically;
+an unusable automatic projector leaves text serving available with one line.
+An explicitly requested unusable projector fails with the reason. Public
+drafters are not loaded while public speculation is unavailable.
+
+Without context settings, ordinary `serve --model FILE` selects the largest
+context that fits live host/Metal memory. It preserves the default four slots
+when each can retain at least 131072 tokens, reducing implicit slots before
+going below that context. Automatic context choices round down to 1024-token
+boundaries; the server reports its choice and how to raise it. Explicit
+`--ctx` and `--max-slots` are never silently reduced; a saved slot count is
+a preference that may be lowered to preserve context. Up to eight slots are
+supported when they fit. The launcher uses the same fitting policy unless
+`CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
+growth produces at most one warning per loaded cohort, not a request refusal.
+
+This path remains experimental, not release-qualified. No-header coding-client
+prefix reuse is not yet established; do not assume a follow-up avoids full
+prefill. Public-file intermediate numerical differences remain under
+qualification even where decoded rows and final predictions agree.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
-and accepts 1-8 on every family. `--kv-cache-budget` is different: it is one shared
+and accepts 1-8 on supported generic serving families; experimental families
+have narrower slot limits. `--kv-cache-budget` is different: it is one shared
 physical-residency ceiling used for admission as active slots retain KV state.
 Thus `--ctx 262144 --max-slots 4` advertises 262,144 tokens to every slot, while
 `--kv-cache-budget 8GiB` limits their aggregate physical growth.
@@ -352,7 +387,8 @@ or active-slot memory.
 
 The precedence is CLI, `[serve]` in `$HOME/.hf2q/config.toml`, then the model or
 built-in default. When both `--ctx` and `[serve] ctx` are absent, hf2q uses the
-maximum declared by that model's GGUF. A requested context above the declared
+maximum declared by that model's GGUF, except the experimental Inkling
+memory-selected default described above. A requested context above the declared
 maximum fails before tensor loading; it is never silently clamped. Setup leaves
 `ctx` absent unless the operator intentionally edits in a global cap.
 

@@ -221,11 +221,7 @@ fn head(lanes: &mut [&mut Target<'_>], w: &Weights) -> Result<Vec<Row>> {
     let rows = lanes
         .iter()
         .map(|t| Ok(t.pending.as_ref().unwrap().taps[3].as_slice()));
-    let output = if let Some(head) = w.classifier.as_deref() {
-        lanes[0].ops.packed_head(head, rows)?
-    } else {
-        lanes[0].ops.matrix(w.get("output.weight")?, rows)?
-    };
+    let output = lanes[0].ops.head(w, rows)?;
     let logits = output.as_logical_slice::<f32>()?;
     ensure!(output.shape()[1] >= VOCAB, "truncated joint head");
     lanes

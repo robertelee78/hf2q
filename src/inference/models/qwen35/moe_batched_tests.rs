@@ -195,7 +195,8 @@ impl Layer {
             experts: std::sync::Arc::new(super::expert_storage::MoeExpertStorage::from_ggml(
                 experts[0].clone(), experts[1].clone(), experts[2].clone(),
             )),
-            ggml_type_gate_up: GgmlType::Q4_K,
+            ggml_type_gate: GgmlType::Q4_K,
+            ggml_type_up: GgmlType::Q4_K,
             ggml_type_down: self.down_t,
             expert_gate_stride: stride(GgmlType::Q4_K, MI, H),
             expert_up_stride: stride(GgmlType::Q4_K, MI, H),

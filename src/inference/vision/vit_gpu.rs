@@ -669,12 +669,17 @@ fn vit_decomposed_attention_workspace_bytes(batch: u32, num_heads: u32) -> Optio
         .checked_mul(2)
 }
 
+fn fresh(device: &MlxDevice, dtype: DType, shape: Vec<usize>) -> Result<MlxBuffer> {
+    let bytes = shape.iter().product::<usize>() * dtype.size_of();
+    Ok(device.alloc_buffer(bytes, dtype, shape)?)
+}
+
 /// Tiled bidirectional attention for the 72-wide heads used by the supported
 /// vision towers. Q/K/V enter and leave in sequence-major F32 layout; only the
 /// attention tile traffic is narrowed to F16, while score, softmax, and output
 /// accumulation remain F32 inside the kernel.
 #[allow(clippy::too_many_arguments)]
-fn vit_attention_flash_d72_gpu(
+pub(super) fn vit_attention_flash_d72_gpu(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
     device: &MlxDevice,
@@ -684,6 +689,7 @@ fn vit_attention_flash_d72_gpu(
     batch: u32,
     num_heads: u32,
     scale: f32,
+    alloc: &mut dyn FnMut(DType, Vec<usize>) -> Result<MlxBuffer>,
 ) -> Result<MlxBuffer> {
     const HEAD_DIM: u32 = 72;
     const BQ: u32 = 32;
@@ -696,14 +702,9 @@ fn vit_attention_flash_d72_gpu(
         .ok_or_else(|| anyhow!("vit_attention_flash_d72_gpu: element count overflow"))?;
     let head_shape = vec![num_heads as usize, batch as usize, HEAD_DIM as usize];
 
-    let alloc_f32 = || {
-        device
-            .alloc_buffer(elements * 4, DType::F32, head_shape.clone())
-            .map_err(|error| anyhow!("vit_attention_flash_d72_gpu: alloc F32: {error}"))
-    };
-    let q_head = alloc_f32()?;
-    let k_head = alloc_f32()?;
-    let v_head = alloc_f32()?;
+    let q_head = alloc(DType::F32, head_shape.clone())?;
+    let k_head = alloc(DType::F32, head_shape.clone())?;
+    let v_head = alloc(DType::F32, head_shape.clone())?;
     for (source, destination, name) in [
         (q_seq_major, &q_head, "Q"),
         (k_seq_major, &k_head, "K"),
@@ -723,14 +724,9 @@ fn vit_attention_flash_d72_gpu(
     }
     encoder.memory_barrier();
 
-    let alloc_f16 = || {
-        device
-            .alloc_buffer(elements * 2, DType::F16, head_shape.clone())
-            .map_err(|error| anyhow!("vit_attention_flash_d72_gpu: alloc F16: {error}"))
-    };
-    let q_f16 = alloc_f16()?;
-    let k_f16 = alloc_f16()?;
-    let v_f16 = alloc_f16()?;
+    let q_f16 = alloc(DType::F16, head_shape.clone())?;
+    let k_f16 = alloc(DType::F16, head_shape.clone())?;
+    let v_f16 = alloc(DType::F16, head_shape.clone())?;
     for (source, destination, name) in [
         (&q_head, &q_f16, "Q"),
         (&k_head, &k_f16, "K"),
@@ -749,7 +745,7 @@ fn vit_attention_flash_d72_gpu(
     }
     encoder.memory_barrier();
 
-    let out_f16 = alloc_f16()?;
+    let out_f16 = alloc(DType::F16, head_shape.clone())?;
     let nq = batch.div_ceil(BQ);
     let nk = batch.div_ceil(BK);
     let ql_rem = batch % BQ;
@@ -810,7 +806,7 @@ fn vit_attention_flash_d72_gpu(
     );
     encoder.memory_barrier();
 
-    let out_head_f32 = alloc_f32()?;
+    let out_head_f32 = alloc(DType::F32, head_shape.clone())?;
     cast(
         encoder,
         registry,
@@ -823,13 +819,10 @@ fn vit_attention_flash_d72_gpu(
     .context("vit_attention_flash_d72_gpu: cast output")?;
     encoder.memory_barrier();
 
-    let output = device
-        .alloc_buffer(
-            elements * 4,
-            DType::F32,
-            vec![batch as usize, num_heads as usize, HEAD_DIM as usize],
-        )
-        .map_err(|error| anyhow!("vit_attention_flash_d72_gpu: alloc output: {error}"))?;
+    let output = alloc(
+        DType::F32,
+        vec![batch as usize, num_heads as usize, HEAD_DIM as usize],
+    )?;
     permute_021_f32(
         encoder,
         registry,
@@ -1028,6 +1021,7 @@ pub fn vit_attention_gpu(
                 batch,
                 num_heads,
                 scale,
+                &mut |dtype, shape| fresh(device, dtype, shape),
             );
         }
         return vit_attention_bounded_gpu(
@@ -5732,6 +5726,7 @@ mod tests {
             batch as u32,
             num_heads as u32,
             scale,
+            &mut |dtype, shape| fresh(executor.device(), dtype, shape),
         )
         .expect("flash attention");
         session.finish().expect("finish");

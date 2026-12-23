@@ -1,18 +1,18 @@
-//! Explicit, operator-bounded catalog. Request strings only select records;
+//! The one model this server was started with. Request strings only name it;
 //! they never become filesystem paths, Hub references or download authority.
 mod pool;
 
 use super::*;
+use crate::inference::models::qwen4exp::files::Files;
 use crate::serve::{
     api::{control::ModelActivationRequest, handlers},
     multi_model::{EngineConfig, LoadedPool},
 };
 use anyhow::Context;
-use axum::{extract::Query, http::HeaderMap, routing::get};
+use axum::{extract::Query, routing::get};
 use pool::Pool;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     net::TcpListener,
     path::PathBuf,
@@ -23,45 +23,45 @@ use tokio::sync::{Mutex, Semaphore};
 pub(in crate::serve) struct Model {
     pub id: String,
     pub path: PathBuf,
-    pub identity: [u8; 32],
+    /// Holds the open files, so a replaced file cannot change the model.
+    pub files: Arc<Files>,
+    pub quant: String,
     pub context: usize,
     pub peak: u64,
-    pub projector: String,
 }
 
 impl Model {
     fn candidate(&self) -> String {
-        hex::encode(self.identity)
+        hex::encode(self.files.identity())
     }
 
-    fn verify(&self) -> Result<()> {
-        let set = crate::convert::arch::qwen4exp::VerifiedSet::open(&self.path)?;
-        ensure!(
-            set.identity() == self.identity && set.projector().is_some(),
-            "Qwen4 catalog changed"
-        );
-        Ok(())
+    /// Clients name the model by its id, its path or its file name.
+    fn answers(&self, name: &str) -> bool {
+        self.id == name
+            || self.path.as_os_str() == name
+            || self.path.file_name().is_some_and(|file| file == name)
     }
 
     fn json(&self, loaded: bool) -> Value {
         json!({
             "object":"model", "id":self.id, "created":0, "owned_by":"hf2q",
-            "architecture":ENTRY.arch, "profile":"qwen4exp-bf16", "loaded":loaded,
+            "architecture":ENTRY.arch, "quant":self.quant, "loaded":loaded,
             "context_length":self.context, "peak_bytes":self.peak,
-            "candidate_id":self.candidate(), "projector_sha256":self.projector,
+            "candidate_id":self.candidate(), "vision":self.files.projector().is_some(), "video":self.files.projector().is_some(),
             "request_model":self.id, "selectable":true, "qualified":false,
-            "repository":crate::input::hf_download::qwen4::REPOSITORY,
-            "revision":crate::input::hf_download::qwen4::REVISION,
         })
     }
 }
+
+/// A long history repeats every screenshot and video it holds.
+const BODY: usize = 512 << 20;
 
 struct Service {
     state: AppState,
     catalog: Vec<Model>,
     vocab: Arc<Vocabulary>,
     pool: Arc<Mutex<Pool>>,
-    pending: Semaphore,
+    pending: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -69,7 +69,7 @@ impl Service {
     fn index(&self, model: &str) -> Result<usize, ApiError> {
         self.catalog
             .iter()
-            .position(|m| m.id == model)
+            .position(|m| m.answers(model))
             .ok_or_else(|| ApiError::model_not_found(model))
     }
 
@@ -104,7 +104,6 @@ async fn catalog(
     let selected = filter
         .model
         .as_deref()
-        .filter(|v| *v != crate::input::hf_download::qwen4::REPOSITORY)
         .map(|id| service.index(id))
         .transpose()?;
     let pool = service.pool.lock().await;
@@ -119,13 +118,7 @@ async fn catalog(
 }
 
 async fn runtime(State(service): State<Arc<Service>>) -> Json<Value> {
-    let pool = service.pool.lock().await;
-    let mut status = pool.status();
-    status["capabilities"] = json!({"qwen4_video":{
-        "enabled":false,
-        "reason":"requires a qualified Qwen4 video decoder, profile and paired projector",
-        "part_schema":serde_json::from_str::<Value>(include_str!("../../../../docs/research/adr069-qwen4-video-v1.json")).expect("bundled video schema"),
-    }});
+    let status = service.pool.lock().await.status();
     Json(status)
 }
 
@@ -163,33 +156,10 @@ async fn evict(
 #[derive(Deserialize)]
 struct Selection {
     model: String,
-    user: Option<String>,
-}
-
-fn namespace(selection: &Selection, headers: &HeaderMap) -> [u8; 32] {
-    // The server is single-operator. Separate users/sessions even for equal
-    // prompts; when omitted the exact full prompt prefix remains mandatory.
-    let mut hash = Sha256::new();
-    for part in [
-        Some(selection.model.as_bytes()),
-        selection.user.as_deref().map(str::as_bytes),
-        headers.get("x-hf2q-session-id").map(|v| v.as_bytes()),
-        headers.get("x-session-id").map(|v| v.as_bytes()),
-    ] {
-        match part {
-            Some(bytes) => {
-                hash.update((bytes.len() as u64).to_be_bytes());
-                hash.update(bytes);
-            }
-            None => hash.update(u64::MAX.to_be_bytes()),
-        }
-    }
-    hash.finalize().into()
 }
 
 async fn deferred(
     State(service): State<Arc<Service>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let start = Instant::now();
@@ -200,9 +170,16 @@ async fn deferred(
         metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
         ApiError::queue_full()
     };
-    let _permit = service.pending.try_acquire().map_err(|_| queue_full())?;
+    // The request keeps it until its last token, so waiting ones are bounded.
+    let admitted = service.pending.clone().try_acquire_owned();
+    let admitted = Arc::new(admitted.map_err(|_| queue_full())?);
+    let client = Arc::new(());
+    let caller = request::Caller {
+        admitted: Some(admitted.clone()),
+        client: Some(Arc::downgrade(&client)),
+    };
     let source = service.clone();
-    let (index, namespace, req) = tokio::task::spawn_blocking(move || {
+    let (index, req) = tokio::task::spawn_blocking(move || {
         let choice: Selection = serde_json::from_slice(&body)
             .map_err(|e| ApiError::invalid_request(e.to_string(), Some("body".into())))?;
         let index = source.index(&choice.model)?;
@@ -212,8 +189,13 @@ async fn deferred(
             source.catalog[index].context,
             &source.state.config,
             &source.vocab,
+            source.catalog[index].files.projector().map(|p| {
+                let memory = source.state.hardware.total_memory_bytes;
+                (p.identity(), crate::inference::vision::qwen4::largest_picture(memory))
+            }),
+            &caller,
         )?;
-        Ok::<_, ApiError>((index, namespace(&choice, &headers), req))
+        Ok::<_, ApiError>((index, req))
     })
     .await
     .map_err(|_| ApiError::internal_error())?
@@ -235,7 +217,7 @@ async fn deferred(
         req,
         start,
         permit,
-        namespace,
+        admitted,
         service.shutdown.clone(),
     )
     .await
@@ -245,18 +227,31 @@ pub(in crate::serve) fn serve(
     listener: TcpListener,
     state: AppState,
     config: EngineConfig,
-    models: Vec<Model>,
+    model: Model,
     tokenizer: Qwen4Tokenizer,
+    quiet: bool,
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let service = Arc::new(Service {
-        pending: Semaphore::new(config.queue_capacity),
+        pending: Arc::new(Semaphore::new(config.queue_capacity)),
         state: state.clone(),
-        catalog: models,
+        catalog: vec![model],
         vocab: Arc::new(Vocabulary::new(tokenizer)?),
         pool: Arc::new(Mutex::new(Pool::new(budget, config))),
         shutdown: Arc::default(),
     });
+    crate::inference::vision::qwen4::video::sweep();
+    // Load before accepting anyone: a model that cannot load ends the command
+    // with the reason, and the first request does not pay for the load.
+    let address = listener.local_addr()?;
+    service
+        .pool
+        .blocking_lock()
+        .load(&service, &service.catalog[0])
+        .context("loading the Qwen4 model")?;
+    if !quiet {
+        eprintln!("Ready: http://{address}/v1 (model {})", service.catalog[0].id);
+    }
     async fn ready(State(service): State<Arc<Service>>) -> Response {
         if service.pool.lock().await.failed() {
             return ApiError::engine_failed("Qwen4 worker failed; evict before reload")
@@ -272,7 +267,7 @@ pub(in crate::serve) fn serve(
         axum::extract::Path(id): axum::extract::Path<String>,
     ) -> Result<Json<Value>, ApiError> {
         let model = &service.catalog[service.index(&id)?];
-        let loaded = service.pool.lock().await.ready(&id);
+        let loaded = service.pool.lock().await.ready(&model.id);
         Ok(Json(model.json(loaded)))
     }
     async fn health(State(service): State<Arc<Service>>) -> Json<Value> {
@@ -298,7 +293,7 @@ pub(in crate::serve) fn serve(
         .route("/v1/models", get(catalog))
         .route("/v1/models/:id", get(one))
         .route("/v1/chat/completions", post(deferred))
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(BODY))
         .layer(from_fn_with_state(state.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&state.config.cors_allowed_origins))
@@ -320,18 +315,4 @@ pub(in crate::serve) fn serve(
         tokio::task::spawn_blocking(move || pool.stop()).await??;
         result.context("Qwen4 HTTP server")
     })
-}
-
-#[test]
-fn cache_namespaces_frame_user_and_session_independently() {
-    let selection = |user: &str| Selection {
-        model: "worker".into(),
-        user: Some(user.to_owned()),
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert("x-hf2q-session-id", "bc".parse().unwrap());
-    let original = namespace(&selection("a"), &headers);
-    assert_ne!(original, namespace(&selection("b"), &headers));
-    headers.insert("x-hf2q-session-id", "c".parse().unwrap());
-    assert_ne!(original, namespace(&selection("ab"), &headers));
 }

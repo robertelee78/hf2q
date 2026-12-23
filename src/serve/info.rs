@@ -69,10 +69,19 @@ pub fn cmd_info(
     report_rejection: bool,
 ) -> Result<()> {
     args.validate_experimental_modifiers()?;
+    super::qwen4_admission::select(&args.model, &mut args.planning.experimental_qwen4_ple);
     if args.planning.experimental_qwen4_ple.is_some() {
         return super::qwen4_admission::info(&args, operator_defaults);
     }
     let requested_model = args.model.clone();
+    if let Some(result) = inspect_inkling(&args, operator_defaults) {
+        match &result {
+            Ok(()) => println!("Serve support: ready (experimental; set HF2Q_UNSAFE_EXPERIMENTS=1)"),
+            Err(error) if report_rejection => print_early_rejection(&requested_model, &format!("{error:#}")),
+            Err(_) => {}
+        }
+        return result;
+    }
     let inspected = (|| {
         let snapshot = crate::core::split_artifact::resolve_split_bundle(&requested_model)?;
         if let Some(snapshot) = snapshot.as_ref() {
@@ -135,6 +144,45 @@ pub fn cmd_info(
             Err(error)
         }
     }
+}
+
+/// Inkling plans its own memory. `None` for every other model.
+fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> Option<Result<()>> {
+    let file = crate::inference::gguf_storage::open(&args.model).ok()?;
+    if file.metadata_string("general.architecture") != Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        return None;
+    }
+    Some((|| {
+        super::inkling_public::refuse_options(args.kv_graft.is_some(), &args.planning)?;
+        let requested = operator_settings::requested_context(args.planning.ctx, defaults)
+            .map_err(anyhow::Error::msg)?;
+        let context = operator_settings::resolve_context_for_gguf(&file, requested)
+            .map_err(anyhow::Error::msg)?
+            .effective_tokens as usize;
+        let slots = match operator_settings::resolve_scheduler(&args.planning, defaults)
+            .map_err(anyhow::Error::msg)?
+        {
+            EngineMode::SerialFifo => 1,
+            EngineMode::SlotAware { max_slots } => max_slots as usize,
+        };
+        let kv = operator_settings::resolve_kv_cache_budget(args.planning.kv_cache_budget.as_deref(), defaults)
+            .map_err(anyhow::Error::msg)?;
+        println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
+        // As serve does: without --mmproj, one that lies beside the model.
+        let (projector, automatic) = match &args.mmproj {
+            Some(path) => (Some(path.clone()), false),
+            None => match super::managed_artifacts::resolve_local_path_projector(&args.model) {
+                Ok(found) => (found, true),
+                Err(error) => {
+                    println!("Images: off; {error:#}");
+                    (None, true)
+                }
+            },
+        };
+        super::api::inkling::native::info_public(
+            args, &file, projector.as_deref(), automatic, context, requested.is_some(), slots, kv.bytes,
+        )
+    })())
 }
 
 /// Preserve `info`'s final-line/exit-status contract for failures that occur
@@ -220,18 +268,13 @@ fn inspect(
         dspark::inspect_target(&gguf)?;
     }
     // The check that serve makes before it loads anything.
-    let notices = crate::inference::gguf_contract::check(&gguf)?;
+    let mut notices = crate::inference::gguf_contract::check(&gguf)?;
     crate::inference::gguf_contract::check_tokenizer(&gguf, &args.model, None)?;
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let mut context = operator_settings::resolve_context_for_gguf(&gguf, requested)
         .map_err(anyhow::Error::msg)?;
     validate_family_context_floor(&gguf, context).map_err(anyhow::Error::msg)?;
-    let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
-        .map_err(anyhow::Error::msg)?;
-    if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-        engine_mode = super::deepseek41_mode(engine_mode);
-    }
     // ADR-062 D1 — report the effective scheduler/slot values and sampling
     // defaults with the origin of each value. `info` has no behavior flags,
     // so this previews the matching bare serve; its CLI `--default-*`
@@ -249,6 +292,24 @@ fn inspect(
         operator_defaults,
     )
     .map_err(anyhow::Error::msg)?;
+    let mut engine_config = super::multi_model::EngineConfig {
+        engine_mode: operator_settings::resolve_scheduler(&args.planning, operator_defaults)
+            .map_err(anyhow::Error::msg)?,
+        max_slots_from_cli: args.planning.max_slots.is_some(),
+        requested_context: requested,
+        kv_cache_budget_bytes: kv_budget.bytes,
+        kv_persist_dir: args.planning.kv_persist_path.clone(),
+        mmproj_path: args.mmproj.clone(),
+        glp_reference: args.glp.clone(),
+        glp_alpha: args.glp_alpha,
+        kv_graft_path: args.kv_graft.clone(),
+        ..Default::default()
+    };
+    if let Some((fitted, line)) = super::fit_slots(&gguf, &engine_config) {
+        engine_config = fitted;
+        notices.push(line);
+    }
+    let mut engine_mode = engine_config.engine_mode;
     let kv_persist_budget = operator_settings::resolve_kv_persist_budget(
         args.planning.kv_persist_budget.as_deref(),
         operator_defaults,
@@ -333,18 +394,7 @@ fn inspect(
             Ok((prepared, glp))
         })
     });
-    let engine_config = super::multi_model::EngineConfig {
-        engine_mode,
-        requested_context: requested,
-        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
-        kv_cache_budget_bytes: kv_budget.bytes,
-        kv_persist_dir: args.planning.kv_persist_path.clone(),
-        mmproj_path: args.mmproj.clone(),
-        glp_reference,
-        glp_alpha: args.glp_alpha,
-        kv_graft_path: args.kv_graft.clone(),
-        ..Default::default()
-    };
+    engine_config.glp_reference = glp_reference;
     let mut fits: Result<()> = Ok(());
     let mut speed = None;
     let mut v41_vision = None;

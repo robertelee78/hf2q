@@ -467,6 +467,24 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     .map_err(|error| AppError::Input(error.into()))?;
             }
             if let Some(family) = &args.experimental_family {
+                let source = args.hf_dir.as_deref().expect("clap requires hf_dir");
+                let quant = args.quant.as_deref().expect("clap requires quant").to_ascii_uppercase();
+                let output = args.output.as_deref().expect("clap requires output");
+                let bundle = |path| crate::core::split_artifact::is_split_document_path(path);
+                // Reading or writing a .hf2q.json bundle has its own profiles.
+                if family == arch::entries::inkling2_loop::ENTRY.arch
+                    && matches!(quant.as_str(), "Q8_0" | "NVFP4")
+                    && !bundle(source)
+                    && !bundle(output)
+                {
+                    return convert::arch::inkling2_loop::convert_public(
+                        source,
+                        &quant,
+                        output,
+                        args.text_only,
+                        args.dry_run,
+                    ).map_err(AppError::Input);
+                }
                 let convert = if family == arch::entries::inkling2_loop::ENTRY.arch {
                     convert::arch::inkling2_loop::convert
                 } else {

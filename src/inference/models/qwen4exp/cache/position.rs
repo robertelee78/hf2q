@@ -12,12 +12,15 @@ pub struct Token {
     pub rope: [u32; 3],
     pub segment: u32,
     pub valid: bool,
+    /// Part of the digest of the image or video frame behind a placeholder,
+    /// so equal placeholders of different media never count as equal rows.
+    pub media: u32,
 }
 
 impl Token {
-    pub(super) const BYTES: usize = 7 * 4;
+    pub(crate) const BYTES: usize = 8 * 4;
 
-    pub(super) fn append(self, dst: &mut Vec<u8>) {
+    pub(crate) fn append(self, dst: &mut Vec<u8>) {
         let [t, h, w] = self.rope;
         for value in [
             self.id,
@@ -27,6 +30,7 @@ impl Token {
             w,
             self.segment,
             u32::from(self.valid),
+            self.media,
         ] {
             dst.extend_from_slice(&value.to_le_bytes());
         }
@@ -37,11 +41,11 @@ impl Token {
             bytes.len() == Self::BYTES,
             "Qwen4 truncated position record"
         );
-        let mut fields = [0; 7];
+        let mut fields = [0; 8];
         for (field, raw) in fields.iter_mut().zip(bytes.chunks_exact(4)) {
             *field = u32::from_le_bytes(raw.try_into()?);
         }
-        let [id, absolute, t, h, w, segment, valid] = fields;
+        let [id, absolute, t, h, w, segment, valid, media] = fields;
         ensure!(valid <= 1, "invalid Qwen4 padding flag");
         Ok(Self {
             id,
@@ -49,6 +53,7 @@ impl Token {
             rope: [t, h, w],
             segment,
             valid: valid != 0,
+            media,
         })
     }
 }

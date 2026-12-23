@@ -1,5 +1,5 @@
-//! Inspect all headers before rendering; read pixels only after the expanded
-//! prompt and completion budget have been admitted. No filesystem or URL I/O.
+//! Inspect headers before rendering; retain only encoded sources until the
+//! native projection owner validates their pixels. No filesystem or URL I/O.
 use super::{invalid, unsupported, ApiError, Chat};
 use crate::core::inkling_encoding::ImageSize;
 use crate::inference::models::inkling2_loop::{
@@ -8,7 +8,11 @@ use crate::inference::models::inkling2_loop::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{codecs::png::PngDecoder, ColorType, ImageDecoder, Limits};
 use sha2::{Digest, Sha256};
-use std::{io::Cursor, ops::Range};
+use std::{
+    io::Cursor,
+    ops::Range,
+    sync::{Mutex, MutexGuard},
+};
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
@@ -16,6 +20,9 @@ use zune_jpeg::JpegDecoder;
 const MAX_URI_BYTES: usize = 8 << 20;
 const DECODER_BUDGET: u64 = 32 << 20;
 const PARAM: &str = "messages.content.image_url";
+// Blocking preparation is already off the async executor. Only image work
+// acquires this grant; text rendering/tokenization keeps its existing path.
+static PREPARATION: Mutex<()> = Mutex::new(());
 
 pub(crate) struct Media {
     pub start: usize,
@@ -37,13 +44,20 @@ impl Media {
     }
 }
 
-enum Decoder {
-    Png(Box<PngDecoder<Cursor<Vec<u8>>>>),
-    Jpeg(Box<JpegDecoder<ZCursor<Vec<u8>>>>),
+pub(crate) struct EncodedMedia {
+    start: usize,
+    size: ImageSize,
+    source: Source,
+}
+
+enum Decoder<'a> {
+    Png(Box<PngDecoder<Cursor<&'a [u8]>>>),
+    Jpeg(Box<JpegDecoder<ZCursor<&'a [u8]>>>),
 }
 
 struct Source {
-    decoder: Decoder,
+    bytes: Vec<u8>,
+    png: bool,
     channels: u8,
     digest: [u8; 32],
 }
@@ -51,6 +65,9 @@ struct Source {
 pub(super) struct Inspected {
     pub sizes: Vec<ImageSize>,
     sources: Vec<Source>,
+    // Retain through render/bind (or any early error) in the blocking task,
+    // even if its awaiting HTTP future has already been cancelled.
+    _preparation: Option<MutexGuard<'static, ()>>,
 }
 
 fn corrupt<E>(_: E) -> ApiError {
@@ -82,14 +99,30 @@ fn source(url: &str, count: usize) -> Result<(ImageSize, Source), ApiError> {
     if !bytes.ends_with(trailer) {
         return Err(invalid(PARAM, "truncated or mismatched image data"));
     }
+    let (_, size, channels) = decoder(&bytes, png, count)?;
     let mut hash = Sha256::new();
     hash.update(b"inkling2/native-rgb-checkerboard-40/v1\0");
     hash.update(&bytes);
+    hash.update(size.width.to_le_bytes());
+    hash.update(size.height.to_le_bytes());
+    hash.update([channels]);
+    for dimension in size.grid() {
+        hash.update((dimension as u32).to_le_bytes());
+    }
+    let source = Source {
+        bytes,
+        png,
+        channels,
+        digest: hash.finalize().into(),
+    };
+    Ok((size, source))
+}
+
+fn decoder(bytes: &[u8], png: bool, count: usize) -> Result<(Decoder<'_>, ImageSize, u8), ApiError> {
     // A single row/column may consume the entire merged-token allowance.
     let max_dimension = 40 * MAX_IMAGE_TOKENS;
     let (decoder, (width, height), channels) = if png {
-        // Split PNG scratch between retained headers. Output pixels are
-        // separately bounded in aggregate for both codecs.
+        // Header inspection never retains decoder scratch in the queue.
         let mut limits = Limits::default();
         limits.max_image_width = Some(max_dimension as u32);
         limits.max_image_height = limits.max_image_width;
@@ -110,7 +143,7 @@ fn source(url: &str, count: usize) -> Result<(ImageSize, Source), ApiError> {
         )
     } else {
         // image's JPEG wrapper recovers partial pixels on entropy errors.
-        // Retain the strict decoder at the first scan until prompt admission.
+        // Use the strict decoder for both header inspection and pixel reads.
         let options = DecoderOptions::default()
             .set_strict_mode(true)
             .set_max_width(max_dimension)
@@ -131,19 +164,7 @@ fn source(url: &str, count: usize) -> Result<(ImageSize, Source), ApiError> {
             3,
         )
     };
-    let size = ImageSize { width, height };
-    hash.update(width.to_le_bytes());
-    hash.update(height.to_le_bytes());
-    hash.update([channels]);
-    for dimension in size.grid() {
-        hash.update((dimension as u32).to_le_bytes());
-    }
-    let source = Source {
-        decoder,
-        channels,
-        digest: hash.finalize().into(),
-    };
-    Ok((size, source))
+    Ok((decoder, ImageSize { width, height }, channels))
 }
 
 pub(super) fn inspect(chat: &Chat) -> Result<Inspected, ApiError> {
@@ -155,6 +176,13 @@ pub(super) fn inspect(chat: &Chat) -> Result<Inspected, ApiError> {
         return Err(invalid(PARAM, "image payload exceeds 8 MiB"));
     }
     let count = urls.len();
+    let preparation = if count == 0 {
+        None
+    } else {
+        Some(PREPARATION.lock().map_err(|_| {
+            ApiError::engine_failed("Inkling image preparation unavailable; restart the process")
+        })?)
+    };
     let mut sizes = Vec::with_capacity(count);
     let mut sources = Vec::with_capacity(count);
     let mut pixels = MAX_IMAGE_PIXELS as u64;
@@ -170,34 +198,46 @@ pub(super) fn inspect(chat: &Chat) -> Result<Inspected, ApiError> {
         sizes.push(size);
         sources.push(source);
     }
-    Ok(Inspected { sizes, sources })
+    Ok(Inspected {
+        sizes,
+        sources,
+        _preparation: preparation,
+    })
 }
 
 impl Inspected {
-    pub fn decode(self, spans: Vec<Range<usize>>) -> Result<Vec<Media>, ApiError> {
+    pub fn bind(self, spans: Vec<Range<usize>>) -> Vec<EncodedMedia> {
         // S1 binds exactly one span per size and rejects unbound entries.
         self.sources
             .into_iter()
             .zip(self.sizes)
             .zip(spans)
-            .map(|((source, size), span)| {
-                let channels = usize::from(source.channels);
-                let mut pixels = vec![0; size.width as usize * size.height as usize * channels];
-                match source.decoder {
-                    Decoder::Png(decoder) => decoder.read_image(&mut pixels).map_err(corrupt)?,
-                    Decoder::Jpeg(mut decoder) => {
-                        decoder.decode_into(&mut pixels).map_err(corrupt)?
-                    }
-                }
-                Ok(Media {
-                    start: span.start,
-                    digest: source.digest,
-                    size,
-                    channels,
-                    pixels,
-                })
+            .map(|((source, size), span)| EncodedMedia {
+                start: span.start,
+                size,
+                source,
             })
             .collect()
+    }
+}
+
+impl EncodedMedia {
+    pub fn decode(self) -> Result<Media, ApiError> {
+        let channels = usize::from(self.source.channels);
+        let mut pixels = vec![0; self.size.width as usize * self.size.height as usize * channels];
+        // Only the projection front holds a decoder, borrowing the original
+        // encoded buffer; do not copy it or decode pixels during inspection.
+        match decoder(&self.source.bytes, self.source.png, 1)?.0 {
+            Decoder::Png(decoder) => decoder.read_image(&mut pixels).map_err(corrupt)?,
+            Decoder::Jpeg(mut decoder) => decoder.decode_into(&mut pixels).map_err(corrupt)?,
+        }
+        Ok(Media {
+            start: self.start,
+            digest: self.source.digest,
+            size: self.size,
+            channels,
+            pixels,
+        })
     }
 }
 
@@ -248,7 +288,10 @@ mod tests {
             {"role":"tool", "tool_call_id":"a", "content":[part(&changed), part(&bytes)]}
         ]))
         .unwrap()
-        .decode(vec![5..6, 12..14, 30..31, 35..36])
+        .bind(vec![5..6, 12..14, 30..31, 35..36])
+        .into_iter()
+        .map(EncodedMedia::decode)
+        .collect::<Result<Vec<_>, _>>()
         .unwrap();
         assert_eq!(media[0].view().channels, 3);
         let image = media[1].view();
@@ -303,7 +346,7 @@ mod tests {
             {"role":"user","content":[{"type":"image_url", "image_url":{"url":url}}]}
         ]))
         .unwrap();
-        let err = inspected.decode(vec![3..4]).err().unwrap();
+        let err = inspected.bind(vec![3..4]).pop().unwrap().decode().err().unwrap();
         assert_eq!(err.status, 400);
         assert_eq!(err.error.code.as_deref(), Some("invalid_value"));
     }
@@ -318,7 +361,7 @@ mod tests {
         bytes[scan..scan + 2].copy_from_slice(&[0xff, 0x02]);
         let inspected =
             inspect_messages(json!([{"role":"user", "content":[part(&bytes)]}])).unwrap();
-        let err = inspected.decode(vec![3..4]).err().unwrap();
+        let err = inspected.bind(vec![3..4]).pop().unwrap().decode().err().unwrap();
         assert_eq!(err.status, 400);
         assert_eq!(err.error.code.as_deref(), Some("invalid_value"));
     }

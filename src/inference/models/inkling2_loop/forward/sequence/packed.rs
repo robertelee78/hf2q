@@ -101,11 +101,12 @@ pub(in super::super) fn attend(
     let mut registry = registry.borrow_mut();
     let global = branches[0].slot.owner.global;
     let template = &mut branches[0].slot.row;
+    let gated = alloc(d, DType::F32, &[n, template.gated.element_count()])?;
     let mut planes = Vec::with_capacity(if global { 10 } else { 8 });
     let mut project =
         |name: &'static str, src: &MlxBuffer, history: bool, field: Field| -> Result<()> {
             let out = alloc(d, DType::F32, &[n, field(template).element_count()])?;
-            w.project_input(&mut e, &mut registry, d, name, src, &out)?;
+            w.project_input(&mut e, &mut registry, d, name, src, &out, &gated)?;
             planes.push(Plane::new(&out, template, history, field)?);
             Ok(())
         };
@@ -125,8 +126,6 @@ pub(in super::super) fn attend(
     project("attn_gate.weight", q, false, |r| &mut r.gate)?;
 
     drop(registry);
-    let weight = w.attention_output()?;
-    let gated = alloc(d, DType::F32, &[n, template.gated.element_count()])?;
     let output = alloc(d, DType::F32, &[n, WIDTH])?;
     planes.push(Plane::new(&gated, template, false, |r| &mut r.gated)?);
     planes.push(Plane::new(&output, template, true, |r| &mut r.raw[2])?);
@@ -139,7 +138,7 @@ pub(in super::super) fn attend(
             b.slot
                 .encode_attention(d, &mut b.ops.registry.borrow_mut(), &mut e, w, batch)?;
         }
-        weight.dispatch(
+        w.project_output(
             &mut e,
             &mut branches[0].ops.registry.borrow_mut(),
             d,
