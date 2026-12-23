@@ -28,12 +28,19 @@ fn directories(model: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `model` for `model-00001-of-00003`, and any other name unchanged.
+fn set_name(stem: &str) -> &str {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    stem.rsplit_once("-of-")
+        .filter(|(_, count)| number(count))
+        .and_then(|(rest, _)| rest.rsplit_once('-'))
+        .filter(|(_, index)| number(index))
+        .map_or(stem, |(name, _)| name)
+}
+
 /// Readable GGUF files that hold no part of the model itself.
 fn neighbours(dir: &Path, model: &Path) -> Vec<PathBuf> {
-    let set = |path: &Path| {
-        let stem = path.file_stem()?.to_str()?;
-        Some(stem.split_once("-of-").map_or(stem, |(s, _)| &s[..s.len().saturating_sub(6)]).to_owned())
-    };
+    let set = |path: &Path| Some(set_name(path.file_stem()?.to_str()?).to_owned());
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

@@ -40,6 +40,16 @@ fn common_prefix(cache: &Cache, prompt: &[u32], spans: &[Span]) -> Result<usize>
     Ok(limit)
 }
 
+/// The last position up to `prefix` that a slot can return to.
+fn last_cut(cache: &Cache, marks: [&Prompt; 2], prefix: usize) -> Option<usize> {
+    marks
+        .into_iter()
+        .filter_map(|mark| mark.rows(cache))
+        .chain([cache.progress().target.physical])
+        .filter(|&rows| rows <= prefix)
+        .max()
+}
+
 impl Slot {
     pub(super) fn new(
         context: usize,
@@ -59,15 +69,13 @@ impl Slot {
         }
     }
 
-    pub(super) fn begin(
-        &mut self,
-        device: &MlxDevice,
+    fn plan(
         descriptor: &files::Descriptor,
         namespace: [u8; 32],
         projector: [u8; 32],
         req: &super::Request,
-    ) -> Result<usize> {
-        let plan = Plan::new(&Identity {
+    ) -> Result<Plan> {
+        Plan::new(&Identity {
             conversation: namespace,
             generation: 0,
             model_set: descriptor.model_set,
@@ -84,7 +92,38 @@ impl Slot {
             graft: None,
             extensions: Vec::new(),
             packed: false,
-        })?;
+        })
+    }
+
+    /// Rows of a request that this slot could keep. Nothing changes yet.
+    pub(super) fn reusable(
+        &self,
+        descriptor: &files::Descriptor,
+        namespace: [u8; 32],
+        projector: [u8; 32],
+        req: &super::Request,
+    ) -> Result<usize> {
+        let plan = Self::plan(descriptor, namespace, projector, req)?;
+        let Some(current) = self
+            .current
+            .as_ref()
+            .filter(|c| c.plan().fingerprint() == plan.fingerprint() && !req.prompt.is_empty())
+        else {
+            return Ok(0);
+        };
+        let prefix = common_prefix(current, &req.prompt, &req.media.spans)?;
+        Ok(last_cut(current, [&self.prompt, &self.ancestor], prefix).unwrap_or(0))
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        device: &MlxDevice,
+        descriptor: &files::Descriptor,
+        namespace: [u8; 32],
+        projector: [u8; 32],
+        req: &super::Request,
+    ) -> Result<usize> {
+        let plan = Self::plan(descriptor, namespace, projector, req)?;
         self.select(Backend::Metal(device), plan, &req.prompt, &req.media.spans)
     }
 
@@ -147,8 +186,7 @@ impl Slot {
             self.cut = Some(prefix);
         }
         let mark = self.prompt.rows(current);
-        let cuts = [Some(end), mark, self.ancestor.rows(current)];
-        let Some(rows) = cuts.into_iter().flatten().filter(|&n| n <= prefix).max() else {
+        let Some(rows) = last_cut(current, [&self.prompt, &self.ancestor], prefix) else {
             return Ok(None);
         };
         if rows != end {

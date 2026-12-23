@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 
 struct Seat {
     slot: Slot,
-    owner: Option<[u8; 32]>,
+    used: bool,
     last: Option<Instant>,
     turn: Option<Turn>,
     cursor: usize,
@@ -60,13 +60,13 @@ impl Seat {
                 self.cursor = cached;
                 self.features = Features::default();
                 turn.cached = cached;
-                self.owner = Some(namespace);
+                self.used = true;
                 self.turn = Some(turn);
             }
             Err(error) => {
                 tracing::error!(%error, "Qwen4 slot admission refused");
                 self.slot.finish(false)?;
-                self.owner = None;
+                self.used = false;
                 turn.end(None);
             }
         }
@@ -78,7 +78,7 @@ impl Seat {
         let commit = event.is_some() && !turn.cancelled();
         self.slot.finish(commit)?;
         if !commit {
-            self.owner = None;
+            self.used = false;
         }
         self.last = Some(Instant::now());
         if let Some(log) = trace {
@@ -227,13 +227,29 @@ impl Cohort<'_, '_> {
                     let Ok(job) = jobs.try_recv() else { break };
                     job
                 };
-                let seat = self
-                    .seats
-                    .iter_mut()
-                    .filter(|s| s.turn.is_none())
-                    .min_by_key(|s| (s.owner != Some(job.namespace), s.owner.is_some(), s.last))
-                    .context("Qwen4 vacancy disappeared")?;
-                seat.accept(job, device, runtime)?;
+                // Clients often name neither user nor session, so only the text
+                // tells conversations apart: continue the one this request
+                // shares most with, else take an unused slot, else the oldest.
+                let mut best = None;
+                for (i, seat) in self.seats.iter().enumerate() {
+                    if seat.turn.is_some() {
+                        continue;
+                    }
+                    let rows = seat.slot.reusable(
+                        runtime.source.descriptor(),
+                        job.namespace,
+                        runtime.projector,
+                        &job.req,
+                    );
+                    // `accept` reports what is wrong with the request or slot.
+                    let rows = rows.unwrap_or(0);
+                    let rank = (std::cmp::Reverse(rows), seat.used, seat.last, i);
+                    if best.is_none_or(|b| rank < b) {
+                        best = Some(rank);
+                    }
+                }
+                let (.., i) = best.context("Qwen4 vacancy disappeared")?;
+                self.seats[i].accept(job, device, runtime)?;
             }
             self.step()?;
         }
@@ -272,7 +288,7 @@ pub(super) fn run<'d>(
                 runtime.anchor,
                 runtime.archive.as_ref(),
             ),
-            owner: None,
+            used: false,
             last: None,
             turn: None,
             cursor: 0,
