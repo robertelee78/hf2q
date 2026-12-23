@@ -918,9 +918,14 @@ impl ModelLoader<Engine> for DefaultModelLoader {
     }
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
-        let gguf = crate::inference::gguf_storage::open(path).ok()?;
+        let failed = |error: anyhow::Error| {
+            tracing::warn!("memory estimate failed; counting the model file only: {error:#}");
+        };
+        let gguf = crate::inference::gguf_storage::open(path).map_err(failed).ok()?;
         if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?).ok();
+            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?)
+                .map_err(failed)
+                .ok();
         }
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }
@@ -1553,10 +1558,12 @@ impl<E> HotSwapManager<E> {
         let tokenizer = config.and_then(|config| config.tokenizer_path.as_deref());
         crate::inference::gguf_contract::check_tokenizer(&header, gguf_path, tokenizer)
             .map_err(HotSwapError::LoaderFailed)?;
-        Ok(self
+        let bytes = self
             .loader
             .admission_bytes(gguf_path, config)
-            .map_or(body_bytes, |bytes| bytes.max(body_bytes)))
+            .map_or(body_bytes, |bytes| bytes.max(body_bytes));
+        tracing::debug!(bytes, body_bytes, "estimated memory for admission");
+        Ok(bytes)
     }
 
     fn retained_bytes_for(
