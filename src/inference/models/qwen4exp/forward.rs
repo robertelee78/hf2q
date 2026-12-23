@@ -162,7 +162,8 @@ impl Graph<'_> {
         Ok(())
     }
 
-    fn validate(&self, lane: &Lane<'_>) -> Result<()> {
+    /// Whether `step` can run this lane. Nothing has changed if not.
+    pub fn validate(&self, lane: &Lane<'_>) -> Result<()> {
         let progress = lane.slot.progress();
         let mut cursor = progress.target;
         ensure!(
