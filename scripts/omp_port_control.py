@@ -51,6 +51,7 @@ from verify_adr066_reference_lock import require
 
 SCHEMA = 'hf2q.omp-port-control.v2'
 SCRIPTS = Path(__file__).resolve().parent
+THINKING_SCOPE = 'requested OMP CLI level; actual request/template controls retained per observation'
 
 
 class UnmatchedInput(ValueError):
@@ -195,9 +196,10 @@ def inspect_streams(root, client, receipts):
         ids.add(reply['response_id'])
         position = used[number]
         require(position < len(receipt['assistants']), 'unexpected retry/wire request')
-        wire_history(client, previous, body, reply, number - 1, position, receipt, seen)
+        thinking = wire_history(client, previous, body, reply, number - 1, position, receipt, seen)
         used[number] += 1
         rows.append({'index': index, 'phase': 'tool' if reply['calls'] else 'final', 'turn': number - 1,
+                     'thinking_controls': thinking,
                      'prefix': prefix(reply, index == 0), 'body': matched_body(body),
                      'generated': semantic(reply), 'wire': directory.relative_to(root).as_posix(),
                      'measured': metrics(reply)})
@@ -264,6 +266,7 @@ def capture(args):
     report = {'schema': SCHEMA, 'status': 'failed', 'arm': args.arm, 'pair': args.pair, 'plan': plan,
               'plan_sha256': hashlib.sha256(plan_bytes).hexdigest(),
               'sources': sources(), 'omp': PIN, 'sampling': SETTINGS, 'thinking': 'off',
+              'thinking_scope': THINKING_SCOPE,
               'started_utc': datetime.now(timezone.utc).isoformat(), 'capture_started_ns': time.monotonic_ns(),
               'unmeasured': ['generated token IDs', 'server token-prefix ledger', 'peak memory/swap', 'thermal state',
                              'effective runtime metadata (only source/argv-bound settings declared)']}
@@ -332,7 +335,8 @@ def load_bundle(root):
     require(digest(root / 'plan.json') == report['plan_sha256'] and
             loads((root / 'plan.json').read_bytes()) == report['plan'], 'changed immutable plan')
     require(report['sources'] == sources() and report['omp'] == PIN and report['sampling'] == SETTINGS and
-            report['thinking'] == 'off', 'collector/client/settings mismatch')
+            report['thinking'] == 'off' and report['thinking_scope'] == THINKING_SCOPE,
+            'collector/client/settings mismatch')
     actual = evidence_files(root)
     actual.pop('summary.json', None)
     require(actual == report['files'], 'changed/missing raw evidence')
@@ -396,6 +400,8 @@ def compare_reports(before, after):
                     raise UnmatchedInput('mismatched inputs/settings: ' + key)
             require(run['fixture']['verified'], 'failed fixture')
             require(run['task_completed'] and run['observations'], 'missing completed task observations')
+            require(all(row['thinking_controls'] == run['observations'][0]['thinking_controls']
+                        for row in run['observations']), 'changed thinking dialect within task')
             for index, row in enumerate(run['observations']):
                 counts = row['prefix']
                 require(type(counts['cached_tokens']) is int and counts['cached_tokens'] >= 0 and
@@ -405,7 +411,8 @@ def compare_reports(before, after):
             require(instance not in server_instances, 'cache policy requires a fresh dedicated server per task')
             server_instances.add(instance)
         matched = len(base['observations']) == len(candidate['observations']) and all(
-            left['body'] == right['body'] for left, right in zip(base['observations'], candidate['observations']))
+            left['body'] == right['body'] and left['thinking_controls'] == right['thinking_controls']
+            for left, right in zip(base['observations'], candidate['observations']))
         if not matched:
             unmatched.append(number)
         elif any(left['generated'] != right['generated'] for left, right in
@@ -425,6 +432,12 @@ def compare_reports(before, after):
                                   'unmatched_pairs': unmatched, 'changed_output_pairs': changed},
             'timing': {'status': 'pass' if ratio <= 1.01 else 'fail', 'matched_inputs': not unmatched},
             'frozen_oracle': {arm: [r['frozen_oracle'] for r in runs] for arm, runs in (('before', before), ('after', after))},
+            'thinking': {'requested_omp_level': common['thinking'], 'scope': THINKING_SCOPE,
+                         'observed': {arm: [{
+                             'request_controls': run['observations'][0]['thinking_controls'],
+                             'native_reasoning_present': any(row['generated'].get('reasoning')
+                                                             for row in run['observations'])}
+                             for run in runs] for arm, runs in (('before', before), ('after', after))}},
             'cache': {arm: [[row['prefix']['cached_tokens'] for row in r['observations']] for r in runs]
                       for arm, runs in (('before', before), ('after', after))},
             'median_after_before_ratio': ratio, 'limit': 1.01,

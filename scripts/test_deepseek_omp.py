@@ -184,6 +184,9 @@ class PortControlEdges(unittest.TestCase):
                     'task_ms': 100 * (ratio if arm == 'after' else 1),
                     'capture_started_ns': start, 'capture_finished_ns': start + 10,
                     'observations': [{'body': {'messages': ['fixed workspace/sentinel/prompt']},
+                                      'thinking_controls': {'requested_omp_level': 'off',
+                                          'hf2q_enable_thinking': False,
+                                          'chat_template_kwargs': {'thinking': False, 'enable_thinking': False}},
                                       'generated': {'content': 'same'},
                                       'prefix': {'cached_tokens': 0 if not index else 10}}
                                      for index in range(13)]})
@@ -436,6 +439,7 @@ class PortHistoryEdges(unittest.TestCase):
                   'bootstrap_prompt': prompt}
         body = {**SETTINGS, 'model': 'm', 'stream': True, 'stream_options': {'include_usage': True},
                 'hf2q_enable_thinking': False,
+                'chat_template_kwargs': {'thinking': False, 'enable_thinking': False},
                 'tools': [{'type': 'function', 'function': {'name': name}}
                           for name in ('read', 'write', 'bash')],
                 'messages': [*({'role': 'system', 'content': text} for text in systems),
@@ -512,6 +516,7 @@ class PortHistoryEdges(unittest.TestCase):
         client = {'model': 'm', 'thinking': 'off'}
         body = {**SETTINGS, 'model': 'm', 'stream': True, 'stream_options': {'include_usage': True},
                 'hf2q_enable_thinking': False,
+                'chat_template_kwargs': {'thinking': False, 'enable_thinking': False},
                 'tools': [{'type': 'function', 'function': {'name': name, 'parameters': schema}}
                           for name in ('read', 'write', 'bash')],
                 'messages': [{'role': 'system', 'content': 'system'}, {'role': 'user', 'content': 'request'}]}
