@@ -5,6 +5,9 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+// The masks use infinities and the norm reports values that are not finite.
+// The default of a runtime compile lets the compiler assume neither exists.
+#pragma METAL fp math_mode(safe)
 
 struct InkTile {
     uint start, rows, capacity, global_mode;
@@ -14,6 +17,8 @@ constant int ITA_AGES = ITA_Q + ITA_C; // one spare column keeps it even
 #define ITA_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
 inline float ita_b(float x) { return float(bfloat(x)); }
+// On the bits, so that no compile option can remove the test.
+inline bool ita_bad(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u; }
 
 // One head of 32 consecutive queries against 64 keys per step.
 // q, k and v are allocated in whole blocks: a last partial block reads
@@ -283,7 +288,7 @@ kernel void inkling_tile_norm(
         if (p.sources == 2) {
             const float f = forget[at], g = gain[at];
             // tanh would turn an infinite projection into a finite gate.
-            bad |= !isfinite(f) || !isfinite(g);
+            bad |= ita_bad(f) || ita_bad(g);
             x[i] = (1.0f - precise::tanh(f)) * x[i] + precise::tanh(g) * message[at];
         }
         squares += x[i] * x[i];
@@ -291,7 +296,7 @@ kernel void inkling_tile_norm(
     const float scale = ita_scale(squares, t, tid);
     for (uint i = 0; i < 9; ++i) {
         const float y = ita_b((x[i] * scale) * float(gamma[i * 256 + tid]));
-        bad |= !isfinite(y);
+        bad |= ita_bad(y);
         dest[row * ITW + i * 256 + tid] = bfloat(y);
     }
     if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);

@@ -12,10 +12,40 @@ const SHADER: &str = include_str!("wide.metal");
 /// Tensor operands are read in whole blocks of rows.
 pub(super) const BLOCK: usize = 64;
 
+const KERNELS: [&str; 5] = [
+    "inkling_tile_attention",
+    "inkling_tile_mix",
+    "inkling_tile_pair",
+    "inkling_tile_project",
+    "inkling_tile_norm",
+];
+
 /// Whether this host can run the kernels. The probe covers both a compiler
-/// without the tensor headers and a GPU outside the Metal 4 family.
+/// without the tensor headers and a GPU outside the Metal 4 family. The
+/// kernels are then built here, so that a system which cannot build one of
+/// them reads prompts with the narrow tiles instead of failing the first.
 pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
-    Ok(flash_attn_prefill_tensor_available(r, d, 256)?)
+    if !flash_attn_prefill_tensor_available(r, d, 256)? {
+        return Ok(false);
+    }
+    let built = KERNELS.iter().try_for_each(|&name| -> Result<()> {
+        r.try_register_source(name, SHADER)?;
+        let pipeline = r.get_pipeline(name, d.metal_device())?;
+        ensure!(
+            pipeline.thread_execution_width() == 32
+                && pipeline.max_total_threads_per_threadgroup() >= 256
+                && pipeline.static_threadgroup_memory_length()
+                    <= d.metal_device().max_threadgroup_memory_length(),
+            "{name} does not fit this GPU"
+        );
+        Ok(())
+    });
+    if let Err(error) = &built {
+        eprintln!(
+            "Inkling: long prompts are read slowly here, the fast kernels do not build: {error:#}"
+        );
+    }
+    Ok(built.is_ok())
 }
 
 /// A zeroed plane whose storage, but not its shape, is padded to a block.
