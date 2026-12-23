@@ -1289,7 +1289,7 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214, and the startup line says that the model could not be confirmed as
+  Flash-1214 and Gemma 4, and the startup line says that the model could not be confirmed as
   the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
@@ -1298,7 +1298,9 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested file today: Flash-1214.
+embeddings. Tested files today: Flash-1214 and Gemma 4 26B A4B. The Gemma file's
+publisher asks you to accept its terms on Hugging Face and log in before the
+first download; hf2q says so when that is missing.
 
 A file you name is your choice. If it does not say which model it is for, you
 get one warning. hf2q refuses it only when it is damaged, was made for another
