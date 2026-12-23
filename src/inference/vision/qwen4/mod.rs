@@ -9,7 +9,7 @@ mod resize;
 mod tests;
 pub(crate) mod video;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use half::bf16;
 use mlx_native::gguf::GgufFile;
 use mlx_native::ops::dense_mm_f32_f32::{dense_matmul_f32_f32_tensor, DenseMmF32F32Params};
@@ -60,6 +60,8 @@ pub(crate) struct Tower {
     blocks: Vec<Block>,
     post: Pair,
     merger: [Pair; 2],
+    /// For the layers, and for what comes before and after them.
+    scratch: [Scratch; 2],
 }
 
 /// Results in the order a layer asks for them. Every layer asks for the same
@@ -313,14 +315,26 @@ impl Tower {
             blocks,
             post: pair("v.post_ln")?,
             merger: [pair("mm.0")?, pair("mm.2")?],
+            scratch: Default::default(),
             dims,
             registry,
             executor,
         })
     }
 
-    /// Text rows of every frame pair, in the order the prompt names them.
-    pub(crate) fn forward(&mut self, input: &Prepared) -> Result<Vec<f32>> {
+    /// Values in one text row.
+    pub(crate) fn width(&self) -> usize {
+        self.dims.projected
+    }
+
+    /// Text rows of one frame pair; an image is a single one. `stop` is asked
+    /// between layers.
+    pub(crate) fn pair(
+        &mut self,
+        input: &Prepared,
+        index: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>> {
         let grid = input.grid();
         let d = self.dims;
         let heads = d.heads as u32;
@@ -334,57 +348,59 @@ impl Tower {
             slots[i] = y as i32;
             slots[frame + i] = x as i32;
         }
-        let mut features = Vec::with_capacity(grid.rows()? / 4 * d.projected);
-        let (mut ends, mut layer) = (Scratch::default(), Scratch::default());
-        for patches in input.patches().chunks_exact(frame * PATCH_WIDTH) {
-            let mut pixels =
-                device.alloc_buffer(patches.len() * 4, DType::F32, vec![frame, PATCH_WIDTH])?;
-            pixels.as_mut_slice::<f32>()?.copy_from_slice(patches);
-            macro_rules! run {
-                ($scratch:ident, $pass:ident => $body:expr) => {{
-                    let mut session = self.executor.begin()?;
-                    $scratch.next = 0;
-                    let mut $pass = Pass {
-                        encoder: session.encoder_mut(),
-                        registry: &mut self.registry,
-                        device,
-                        scratch: &mut $scratch,
-                    };
-                    let out = $body?;
-                    session.finish()?;
-                    out
-                }};
-            }
-            let mut state = run!(ends, pass => pass.linear(&pixels, &self.stem));
-            add_positions(
-                grid,
-                d.hidden,
-                d.side,
-                &self.positions,
-                state.as_mut_slice()?,
-            );
-            // A layer has finished with its input before it writes its last
-            // buffer, which is the input of the next layer.
-            for block in &self.blocks {
-                state = run!(layer, pass => pass.block(block, &state, &places, heads));
-            }
-            // The patches of one text row are already neighbours.
-            let rows = run!(ends, pass => (|| -> Result<MlxBuffer> {
-                let x = pass.norm(&state, &self.post)?;
-                let x = pass.linear(&x, &self.merger[0])?;
-                let x = vit_gelu_erf_f32_gpu(pass.encoder, pass.registry, device, &x)?;
-                pass.encoder.memory_barrier();
-                pass.linear(&x, &self.merger[1])
-            })());
-            let values = rows.as_slice::<f32>()?;
-            ensure!(
-                values.iter().all(|v| v.is_finite()),
-                "the Qwen4 image encoder produced a value that is not a number"
-            );
-            // The text model takes its input rows in BF16.
-            features.extend(values.iter().map(|&v| bf16::from_f32(v).to_f32()));
+        let [layer, ends] = &mut self.scratch;
+        let patches = input
+            .patches()
+            .chunks_exact(frame * PATCH_WIDTH)
+            .nth(index)
+            .context("no such Qwen4 frame pair")?;
+        let mut pixels =
+            device.alloc_buffer(patches.len() * 4, DType::F32, vec![frame, PATCH_WIDTH])?;
+        pixels.as_mut_slice::<f32>()?.copy_from_slice(patches);
+        macro_rules! run {
+            ($scratch:ident, $pass:ident => $body:expr) => {{
+                let mut session = self.executor.begin()?;
+                $scratch.next = 0;
+                let mut $pass = Pass {
+                    encoder: session.encoder_mut(),
+                    registry: &mut self.registry,
+                    device,
+                    scratch: &mut *$scratch,
+                };
+                let out = $body?;
+                session.finish()?;
+                out
+            }};
         }
-        Ok(features)
+        let mut state = run!(ends, pass => pass.linear(&pixels, &self.stem));
+        add_positions(
+            grid,
+            d.hidden,
+            d.side,
+            &self.positions,
+            state.as_mut_slice()?,
+        );
+        // A layer has finished with its input before it writes its last
+        // buffer, which is the input of the next layer.
+        for block in &self.blocks {
+            ensure!(!stop(), "cancelled Qwen4 image");
+            state = run!(layer, pass => pass.block(block, &state, &places, heads));
+        }
+        // The patches of one text row are already neighbours.
+        let rows = run!(ends, pass => (|| -> Result<MlxBuffer> {
+            let x = pass.norm(&state, &self.post)?;
+            let x = pass.linear(&x, &self.merger[0])?;
+            let x = vit_gelu_erf_f32_gpu(pass.encoder, pass.registry, device, &x)?;
+            pass.encoder.memory_barrier();
+            pass.linear(&x, &self.merger[1])
+        })());
+        let values = rows.as_slice::<f32>()?;
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "the Qwen4 image encoder produced a value that is not a number"
+        );
+        // The text model takes its input rows in BF16.
+        Ok(values.iter().map(|&v| bf16::from_f32(v).to_f32()).collect())
     }
 }
 

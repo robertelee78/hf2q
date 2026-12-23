@@ -9,12 +9,13 @@ use crate::{
         vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan},
     },
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::Duration,
 };
 
 /// Decoded pixels one request may hold while it waits for the encoder.
@@ -60,7 +61,15 @@ pub(crate) struct Source {
     /// Patches one picture may have here.
     most: usize,
     plan: Arc<Plan>,
-    pixels: Mutex<Option<Prepared>>,
+    pixels: Mutex<Pixels>,
+}
+
+#[derive(Clone)]
+enum Pixels {
+    Dropped,
+    Decoding,
+    Ready(Arc<Prepared>),
+    Failed,
 }
 
 impl Source {
@@ -80,7 +89,7 @@ impl Source {
         let id = hash.finalize().into();
         let known = seen().get(&id).cloned();
         let (plan, pixels) = if let Some(plan) = known {
-            (plan, None)
+            (plan, Pixels::Dropped)
         } else {
             let (plan, pixels) = Plan::open(data, part.video, most)
                 .with_context(|| format!("cannot read this {kind} file"))?;
@@ -91,7 +100,12 @@ impl Source {
             }
             seen.insert(id, plan.clone());
             *held += std::mem::size_of_val(pixels.patches());
-            (plan, (*held <= HELD).then_some(pixels))
+            let pixels = if *held <= HELD {
+                Pixels::Ready(Arc::new(pixels))
+            } else {
+                Pixels::Dropped
+            };
+            (plan, pixels)
         };
         Ok(Self {
             id,
@@ -106,12 +120,35 @@ impl Source {
         matches!(*self.plan, Plan::Video(_))
     }
 
-    pub(crate) fn pixels(&self) -> Result<Prepared> {
-        let mut held = self.pixels.lock().unwrap_or_else(PoisonError::into_inner);
-        match held.take() {
-            Some(pixels) => Ok(pixels),
-            None => Ok(Plan::open(&self.data, self.video(), self.most)?.1),
+    /// The decoded patches. `None` while another thread still decodes them,
+    /// so the caller can serve somebody else meanwhile.
+    pub(crate) fn pixels(self: &Arc<Self>) -> Result<Option<Arc<Prepared>>> {
+        let hold = |s: &Self, new| *s.pixels.lock().unwrap_or_else(PoisonError::into_inner) = new;
+        let held = self.pixels.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        match held {
+            Pixels::Ready(pixels) => return Ok(Some(pixels)),
+            Pixels::Failed => bail!("a picture cannot be decoded again"),
+            Pixels::Decoding => std::thread::sleep(Duration::from_millis(1)),
+            Pixels::Dropped => {
+                hold(self, Pixels::Decoding);
+                let source = self.clone();
+                std::thread::Builder::new()
+                    .name("qwen4-media".into())
+                    .spawn(move || {
+                        let read = Plan::open(&source.data, source.video(), source.most);
+                        hold(&source, match read {
+                            Ok((_, pixels)) => Pixels::Ready(Arc::new(pixels)),
+                            Err(_) => Pixels::Failed,
+                        });
+                    })?;
+            }
         }
+        Ok(None)
+    }
+
+    /// The encoder is done with the pixels.
+    pub(crate) fn release(&self) {
+        *self.pixels.lock().unwrap_or_else(PoisonError::into_inner) = Pixels::Dropped;
     }
 
     fn layout(&self) -> Layout<'_> {
@@ -129,7 +166,7 @@ impl Source {
 
 #[derive(Default)]
 pub(crate) struct Media {
-    pub sources: Vec<Source>,
+    pub sources: Vec<Arc<Source>>,
     pub spans: Vec<Span>,
 }
 
@@ -147,6 +184,7 @@ impl Media {
             .iter()
             .map(|part| {
                 Source::new(part, projector, &mut held)
+                    .map(Arc::new)
                     .map_err(|e| invalid(&part.param, format!("{e:#}")))
             })
             .collect::<Result<_, _>>()?;
@@ -157,7 +195,7 @@ impl Media {
     }
 
     pub(super) fn layouts(&self) -> Vec<Layout<'_>> {
-        self.sources.iter().map(Source::layout).collect()
+        self.sources.iter().map(|s| s.layout()).collect()
     }
 
     /// Ledger rows for tokens that start at row `start`. Placeholders carry

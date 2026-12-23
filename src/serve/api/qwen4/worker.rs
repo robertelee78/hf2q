@@ -87,9 +87,15 @@ impl<'d> Lane<'d> {
         }))
     }
 
-    /// Read the next window of the prompt. True when it was the last one and
+    /// Read the next window of the prompt, or encode the next frame pair for
+    /// it. True when it was the last window and
     /// `logits` holds the row for the first output token.
-    pub(super) fn prefill(&mut self, place: &mut Place, req: &Request) -> Result<bool> {
+    pub(super) fn prefill(
+        &mut self,
+        place: &mut Place,
+        req: &Request,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         let slot = self.conversations.slot(place.slot);
         slot.checkpoint(place.cursor)?;
         let count = slot
@@ -97,6 +103,10 @@ impl<'d> Lane<'d> {
             .min(self.table.charge().envelope.tokens);
         let ids = &req.prompt[place.cursor..place.cursor + count];
         let last = place.cursor + count == req.prompt.len();
+        let rows = place.cursor..place.cursor + count;
+        if !self.vision.gather(&req.media, rows, &mut place.features, stop)? {
+            return Ok(false);
+        }
         self.read(place, ids, &req.media, last)?;
         if !last {
             self.conversations.slot(place.slot).grow();
@@ -105,6 +115,8 @@ impl<'d> Lane<'d> {
     }
 
     pub(super) fn decode(&mut self, place: &mut Place, id: u32, req: &Request) -> Result<()> {
+        // Text only: a picture is always in the prompt.
+        place.features = Features::default();
         self.read(place, &[id], &req.media, true)
     }
 
@@ -116,8 +128,6 @@ impl<'d> Lane<'d> {
             "Qwen4 request out of step with its slot"
         );
         media.tokens(start, ids, &mut self.tokens);
-        self.vision
-            .gather(media, start..start + ids.len(), &mut place.features)?;
         self.fatal = true;
         let window = forward::Window {
             tokens: &self.tokens,
@@ -176,7 +186,7 @@ pub(in crate::serve) fn generate(
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
     let want = req.media.ledger(&req.prompt);
     let mut place = lane.place(&req, &want)?.context("no Qwen4 slot")?;
-    while !lane.prefill(&mut place, &req)? {}
+    while !lane.prefill(&mut place, &req, &|| false)? {}
     let mut decoder = Decode::new(req);
     let mut out = std::io::stdout().lock();
     loop {

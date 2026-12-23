@@ -112,7 +112,7 @@ impl Schedule<'_, '_> {
         let result = (|| {
             let req = &turn.decoder.req;
             if place.cursor < req.prompt.len() {
-                if !self.lane.prefill(place, req)? {
+                if !self.lane.prefill(place, req, &|| turn.cancelled())? {
                     return Ok(None);
                 }
             } else {

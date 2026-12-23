@@ -2,10 +2,7 @@
 //! first image, and each image or video is encoded once per turn.
 use super::request::Media;
 use crate::{
-    inference::{
-        models::qwen4exp::forward,
-        vision::qwen4::Tower,
-    },
+    inference::{models::qwen4exp::forward, vision::qwen4::Tower},
     models::vit::qwen4::Projector,
 };
 use anyhow::{Context, Result};
@@ -16,10 +13,17 @@ pub(super) struct Vision<'a> {
     tower: Option<Tower>,
 }
 
+/// The text rows of one image or video, as far as they are encoded.
+#[derive(Default)]
+struct Encoded {
+    rows: Vec<f32>,
+    pairs: usize,
+}
+
 /// Encoded sources of one turn, and the rows its current window needs.
 #[derive(Default)]
 pub(super) struct Features {
-    sources: HashMap<usize, Vec<f32>>,
+    sources: HashMap<usize, Encoded>,
     image: Vec<f32>,
     video: Vec<f32>,
 }
@@ -41,12 +45,15 @@ impl<'a> Vision<'a> {
         }
     }
 
+    /// Collect what `window` needs. False when a picture is not ready yet: one
+    /// call encodes one frame pair at most, so others can go on in between.
     pub(super) fn gather(
         &mut self,
         media: &Media,
         window: Range<usize>,
         features: &mut Features,
-    ) -> Result<()> {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         features.image.clear();
         features.video.clear();
         let ahead = |source: &usize, _: &mut _| {
@@ -60,27 +67,33 @@ impl<'a> Vision<'a> {
                 continue;
             }
             let source = &media.sources[span.source];
-            if !features.sources.contains_key(&span.source) {
-                if self.tower.is_none() {
-                    let projector = self.projector.context("no Qwen4 projector")?;
-                    self.tower = Some(Tower::load(projector)?);
-                }
-                let tower = self.tower.as_mut().context("no Qwen4 image encoder")?;
-                features.sources.insert(span.source, tower.forward(&source.pixels()?)?);
+            if self.tower.is_none() {
+                let projector = self.projector.context("no Qwen4 projector")?;
+                self.tower = Some(Tower::load(projector)?);
             }
-            let encoded = &features.sources[&span.source];
-            let count = media.spans.iter().filter(|s| s.source == span.source);
-            let width = encoded.len() / count.map(|s| s.pads.len()).sum::<usize>();
+            let tower = self.tower.as_mut().context("no Qwen4 image encoder")?;
+            let width = tower.width();
             let first = span.rows.start + pads.start - span.pads.start;
-            let rows = encoded
-                .get(first * width..(first + pads.len()) * width)
-                .context("Qwen4 image features do not match the prompt")?;
+            let rows = first * width..(first + pads.len()) * width;
+            let encoded = features.sources.entry(span.source).or_default();
+            if encoded.rows.len() < rows.end {
+                if let Some(pixels) = source.pixels()? {
+                    let pair = tower.pair(&pixels, encoded.pairs, stop)?;
+                    encoded.rows.extend(pair);
+                    encoded.pairs += 1;
+                    if encoded.pairs == pixels.grid().temporal {
+                        source.release();
+                    }
+                }
+                return Ok(false);
+            }
+            let rows = &encoded.rows[rows];
             if source.video() {
                 features.video.extend_from_slice(rows);
             } else {
                 features.image.extend_from_slice(rows);
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
