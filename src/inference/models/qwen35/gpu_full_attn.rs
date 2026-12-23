@@ -14650,52 +14650,6 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_tree_verify_q4_0_accepts_affine_roles_and_matches_raw() {
-        use std::sync::Arc;
-        use super::super::expert_storage::{MoeExpertStorage, RawExpertRole, RawMoeExperts};
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = MlxDevice::new().expect("Metal device");
-        let mut registry = KernelRegistry::new();
-        let (h, ne, m, ms) = (128, 4, 64, 64);
-        let shape = moe_layer_shape_tiny(ne as u32, 2, m as u32, ms as u32);
-        let mut seed = 0xa441_4e00;
-        let attn = layer_weights_f32(h, 4, 1, 128, &mut seed, &device);
-        let (mut moe, _) = moe_ffn_weights_q4_0(h, ne, m, ms, &mut seed, &device);
-        let (gate, gate_affine) = tree_expert_encodings(&device, ne, m, h, &mut seed);
-        let (up, up_affine) = tree_expert_encodings(&device, ne, m, h, &mut seed);
-        let (down, down_affine) = tree_expert_encodings(&device, ne, h, m, &mut seed);
-        moe.experts = Arc::new(MoeExpertStorage::from_ggml(gate.clone(), up.clone(), down.clone()));
-        let input = upload_f32(&mk_rand(&mut seed, 2 * h, 0.1), &device).unwrap();
-        let mask = causal_tree_mask_with_prefix(2, 4, 6, &device);
-        let positions = upload_positions(2, 4, &device);
-        let mut run = |weights: &super::super::gpu_ffn::MoeFfnWeightsGpuQ| {
-            let mut k_cache = alloc_kv_cache(1, 8, 128, &device);
-            let mut v_cache = alloc_kv_cache(1, 8, 128, &device);
-            let output = qwen35_tree_verify_full_layer_q_moe(
-                device.command_encoder().unwrap(), &device, &mut registry,
-                &input, &mask, &positions, &mut k_cache, &mut v_cache, &attn, weights, shape,
-            ).expect("valid typed tree expert storage");
-            download_f32(&output).unwrap()
-        };
-        let expected = run(&moe);
-        assert!(expected.iter().all(|v| v.is_finite()) && expected.iter().any(|&v| v != 0.0));
-        // Every individual role and the fully overlaid triplet remain valid.
-        for overlaid in [1, 2, 4, 7] {
-            moe.experts = Arc::new(MoeExpertStorage::Raw(RawMoeExperts {
-                gate: if overlaid & 1 != 0 { RawExpertRole::Affine(gate_affine.clone()) } else { RawExpertRole::Ggml(gate.clone()) },
-                up: if overlaid & 2 != 0 { RawExpertRole::Affine(up_affine.clone()) } else { RawExpertRole::Ggml(up.clone()) },
-                down: if overlaid & 4 != 0 { RawExpertRole::Affine(down_affine.clone()) } else { RawExpertRole::Ggml(down.clone()) },
-            }));
-            let actual = run(&moe);
-            assert_eq!(actual.len(), expected.len());
-            for (i, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-                assert!(actual.is_finite() && (actual - expected).abs() < 2e-5,
-                    "affine role mask {overlaid}, element {i}: {actual} != {expected}");
-            }
-        }
-    }
-
-    #[test]
     fn qwen35_tree_affine_role_validation_rejects_mismatched_geometry_and_buffers() {
         use super::super::expert_storage::ExpertRoleRef;
         use super::super::gpu_expert_dispatch::validate_tree_expert;

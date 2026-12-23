@@ -28,6 +28,7 @@ use mlx_native::gguf::GgufFile;
 use mlx_native::GgmlType;
 
 use crate::core::provenance::Provenance;
+use crate::inference::models::qwen35::moe_batched::{parse_qwen_moe_batched, QWEN_MOE_BATCHED_ENV};
 use crate::inference::models::qwen35::Qwen35Config;
 use crate::inference::route_host::{self, HostRoute, HostRoutes};
 use crate::inference::spec_decode::dflash2::config::DFlash2TargetShape;
@@ -2161,10 +2162,28 @@ fn resolve_with(
     // prefill scope or drafter load reads them.
     let host = host_routes();
     let memory_host = HostFacts::read(config.kv_cache_budget_bytes, resident_bytes);
+    // An overlay's experts run on the per-row MoE route only. An invalid value
+    // counts as unset, so this default and the drafter's check agree with it.
+    let moe_batched = route_profile::process_value(QWEN_MOE_BATCHED_ENV)
+        .filter(|raw| match parse_qwen_moe_batched(Some(raw)) {
+            Ok(_) => !raw.trim().is_empty(),
+            Err(error) => {
+                tracing::warn!(error, "ignoring an invalid Qwen MoE batched switch");
+                false
+            }
+        })
+        .or_else(|| facts.dwq_overlay.then(|| "0".to_owned()));
+    let env = |name: &str| {
+        if name == QWEN_MOE_BATCHED_ENV {
+            moe_batched.clone()
+        } else {
+            route_profile::process_value(name)
+        }
+    };
     decide(
         &facts,
         memory_host,
-        &route_profile::process_value,
+        &env,
         store,
         &|name| host_switch_refusal(&host, name),
     )
