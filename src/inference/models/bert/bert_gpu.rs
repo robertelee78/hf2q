@@ -402,6 +402,42 @@ pub fn bert_layer_norm_gpu(
     hidden: u32,
 ) -> Result<MlxBuffer> {
     if batch == 0 || hidden == 0 {
+        return Err(anyhow!("bert_layer_norm_gpu: empty input"));
+    }
+    let total = (batch as usize) * (hidden as usize);
+    let output = device
+        .alloc_buffer(total * 4, DType::F32, vec![batch as usize, hidden as usize])
+        .map_err(|e| anyhow!("alloc bert_layer_norm output: {e}"))?;
+    bert_layer_norm_into(
+        encoder,
+        registry,
+        device,
+        input,
+        gamma,
+        beta,
+        eps,
+        batch,
+        hidden,
+        &output,
+    )?;
+    Ok(output)
+}
+
+/// The same into a buffer of the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn bert_layer_norm_into(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    gamma: &MlxBuffer,
+    beta: &MlxBuffer,
+    eps: f32,
+    batch: u32,
+    hidden: u32,
+    output: &MlxBuffer,
+) -> Result<()> {
+    if batch == 0 || hidden == 0 {
         return Err(anyhow!(
             "bert_layer_norm_gpu: batch ({}) and hidden ({}) must be > 0",
             batch,
@@ -409,10 +445,6 @@ pub fn bert_layer_norm_gpu(
         ));
     }
 
-    let total = (batch as usize) * (hidden as usize);
-    let output = device
-        .alloc_buffer(total * 4, DType::F32, vec![batch as usize, hidden as usize])
-        .map_err(|e| anyhow!("alloc bert_layer_norm output: {e}"))?;
 
     let pipeline = registry
         .get_pipeline("bert_layer_norm_f32", device.metal_device())
@@ -439,14 +471,14 @@ pub fn bert_layer_norm_gpu(
             (0, KernelArg::Buffer(input)),
             (1, KernelArg::Buffer(gamma)),
             (2, KernelArg::Buffer(beta)),
-            (3, KernelArg::Buffer(&output)),
+            (3, KernelArg::Buffer(output)),
             (4, KernelArg::Bytes(bytes)),
         ],
         &[(0, shmem_bytes)],
         threadgroups,
         threadgroup_size,
     );
-    Ok(output)
+    Ok(())
 }
 
 /// Largest power of two ≤ `n`. `n` must be `>= 1`.
@@ -556,16 +588,44 @@ pub fn bert_bias_add_gpu(
     cols: u32,
 ) -> Result<MlxBuffer> {
     if rows == 0 || cols == 0 {
+        return Err(anyhow!("bert_bias_add_gpu: empty input"));
+    }
+    let total = (rows as usize) * (cols as usize);
+    let output = device
+        .alloc_buffer(total * 4, DType::F32, vec![rows as usize, cols as usize])
+        .map_err(|e| anyhow!("alloc bert_bias_add output: {e}"))?;
+    bert_bias_add_into(
+        encoder,
+        registry,
+        device,
+        input,
+        bias,
+        rows,
+        cols,
+        &output,
+    )?;
+    Ok(output)
+}
+
+/// The same into a buffer of the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn bert_bias_add_into(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    bias: &MlxBuffer,
+    rows: u32,
+    cols: u32,
+    output: &MlxBuffer,
+) -> Result<()> {
+    if rows == 0 || cols == 0 {
         return Err(anyhow!(
             "bert_bias_add_gpu: rows ({}) and cols ({}) must be > 0",
             rows,
             cols
         ));
     }
-    let total = (rows as usize) * (cols as usize);
-    let output = device
-        .alloc_buffer(total * 4, DType::F32, vec![rows as usize, cols as usize])
-        .map_err(|e| anyhow!("alloc bert_bias_add output: {e}"))?;
 
     let pipeline = registry
         .get_pipeline("bert_bias_add_f32", device.metal_device())
@@ -581,13 +641,13 @@ pub fn bert_bias_add_gpu(
         &[
             (0, KernelArg::Buffer(input)),
             (1, KernelArg::Buffer(bias)),
-            (2, KernelArg::Buffer(&output)),
+            (2, KernelArg::Buffer(output)),
             (3, KernelArg::Bytes(bytes)),
         ],
         grid,
         tg,
     );
-    Ok(output)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 mod attention;
 mod budget;
 mod dense;
+mod experts;
 mod gdn;
 mod joint;
 mod load;
@@ -15,7 +16,8 @@ mod single;
 
 use super::{
     cache::{Cache, Component, Payload, Token},
-    mtp, ple,
+    files::{Descriptor, Stored},
+    ple,
 };
 use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, VIDEO_ID};
 use anyhow::{ensure, Context, Result};
@@ -32,8 +34,11 @@ pub struct Graph<'d> {
     dense: Dense<'d>,
     registry: KernelRegistry,
     dtype: DType,
-    descriptor: mtp::Descriptor,
+    descriptor: Descriptor,
     banks: Vec<Bank>,
+    /// Token rows in the file's own storage type, widened per lookup.
+    embedding: Stored,
+    table: memmap2::Mmap,
     weight_bytes: usize,
     paired: bool,
 }
@@ -200,27 +205,19 @@ impl Graph<'_> {
     }
 
     fn embeddings(&self, ids: impl Iterator<Item = u32>) -> Result<Vec<f32>> {
-        let table = Weights(&self.banks[self.descriptor.block]).get("token_embd.weight")?;
-        let stride = self.descriptor.hidden * self.dtype.size_of();
-        let data = bytes(table)?;
-        let mut x = Vec::with_capacity(ids.size_hint().0 * self.descriptor.hidden);
+        let (h, stride) = (self.descriptor.hidden, self.embedding.row_bytes);
+        let mut x = Vec::with_capacity(ids.size_hint().0 * h);
         for id in ids {
             let start = id as usize * stride;
-            let row = data.get(start..start + stride).context(Refusal::History)?;
-            if self.dtype == DType::BF16 {
-                x.extend(
-                    bytemuck::try_cast_slice::<u8, u16>(row)
-                        .ok()
-                        .context(Refusal::Artifact)?
-                        .iter()
-                        .map(|&b| bf16::from_bits(b).to_f32()),
-                );
-            } else {
-                x.extend_from_slice(
-                    bytemuck::try_cast_slice(row)
-                        .ok()
-                        .context(Refusal::Artifact)?,
-                );
+            let raw = self
+                .table
+                .get(start..start + stride)
+                .context(Refusal::History)?;
+            let at = x.len();
+            x.resize(at + h, 0.0);
+            self.embedding.decode(raw, &mut x[at..])?;
+            for v in &mut x[at..] {
+                *v = round(self.dtype, *v);
             }
         }
         Ok(x)

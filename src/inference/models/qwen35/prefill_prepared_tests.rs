@@ -486,13 +486,13 @@ fn routed_weights(model: &Qwen35Model) -> Vec<(usize, &'static str, MlxBuffer, G
                 index,
                 "ffn.gate",
                 weights.gate_q.clone(),
-                weights.ggml_type_gate_up,
+                weights.ggml_type_gate,
             ));
             out.push((
                 index,
                 "ffn.up",
                 weights.up_q.clone(),
-                weights.ggml_type_gate_up,
+                weights.ggml_type_up,
             ));
             out.push((
                 index,

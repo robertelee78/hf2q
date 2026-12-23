@@ -1,13 +1,14 @@
 mod media;
-#[cfg(test)]
-mod media_tests;
 mod wire;
+pub(in crate::serve) use media::memory as media_memory;
+pub(super) use media::{Admitted, Caller, Media};
 
 use super::{tools::Tools, Vocabulary};
 use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};
 use crate::serve::api::{
     gcd_policy,
     grammar::{request as constraints, GrammarRuntime},
+    reasoning_controls::{reasoning_controls_from_request, EffortLevel},
     schema::{ApiError, ChatCompletionRequest, OverflowPolicy, ToolChoiceValue},
     state::ServerConfig,
 };
@@ -43,63 +44,53 @@ struct Controls {
 }
 
 impl Controls {
-    fn effort(&mut self, raw: &Value, key: &str) -> Result<(), ApiError> {
-        let value = match raw.as_str() {
-            Some("off") => Effort::Off,
-            Some("low") => Effort::Low,
-            Some("high") => Effort::High,
-            Some("xhigh") => Effort::Xhigh,
-            _ => return Err(invalid(key, "Qwen4 effort must be off, low, high or xhigh")),
-        };
-        merge(&mut self.effort, Some(value), key)
+    /// The fields every family understands, with their usual meaning.
+    fn parse(req: &ChatCompletionRequest) -> Result<Self, ApiError> {
+        let shared = reasoning_controls_from_request(req, None)
+            .map_err(|e| invalid(e.param, e.message))?;
+        Ok(Self {
+            effort: shared.effort.map(Effort::from),
+            enabled: shared.enabled,
+            preserve: None,
+            budget: shared.budget,
+        })
     }
 
-    fn parse(req: &ChatCompletionRequest) -> Result<Self, ApiError> {
-        let mut c = Self {
-            enabled: req.hf2q_enable_thinking,
-            budget: req.thinking_token_budget,
-            ..Self::default()
-        };
-        if let Some(value) = req.reasoning_effort.as_ref() {
-            c.effort(value, "reasoning_effort")?;
-        }
-        if let Some(nested) = req.reasoning.as_ref() {
-            if let Some(value) = nested.effort.as_ref() {
-                c.effort(value, "reasoning.effort")?;
-            }
-            merge(&mut c.enabled, nested.enabled, "reasoning.enabled")?;
-            merge(&mut c.budget, nested.max_tokens, "reasoning.max_tokens")?;
-        }
-        for (key, value, template) in req.extra.iter().map(|(k, v)| (k, v, false)).chain(
-            req.chat_template_kwargs
-                .iter()
-                .flatten()
-                .map(|(k, v)| (k, v, true)),
-        ) {
-            match key.as_str() {
-                "reasoning_effort" => c.effort(value, key)?,
-                "enable_thinking" | "preserve_thinking" => {
-                    let dst = if key == "enable_thinking" {
-                        &mut c.enabled
-                    } else {
-                        &mut c.preserve
-                    };
-                    merge(
-                        dst,
-                        Some(
-                            value
-                                .as_bool()
-                                .ok_or_else(|| invalid(key, "expected boolean"))?,
-                        ),
-                        key,
-                    )?;
+    /// Template settings count only where no request field has spoken: agents
+    /// send them for every engine at once. Unknown ones are for other engines.
+    fn template(&mut self, req: &ChatCompletionRequest) {
+        let decided = self.enabled.is_some() || self.effort.is_some();
+        for (key, value) in req
+            .extra
+            .iter()
+            .chain(req.chat_template_kwargs.iter().flatten())
+        {
+            match (key.as_str(), value.as_bool()) {
+                ("enable_thinking" | "thinking", Some(on)) if !decided => self.enabled = Some(on),
+                ("preserve_thinking", Some(on)) => self.preserve = Some(on),
+                ("reasoning_effort", None) if !decided => {
+                    self.effort = value.as_str().and_then(EffortLevel::parse).map(Effort::from);
                 }
-                "n" if !template && value.as_u64() == Some(1) => (),
-                "user" if !template && value.is_string() => (),
-                _ => return Err(invalid(key, "unsupported Qwen4 request field")),
+                _ => (),
             }
         }
-        Ok(c)
+        // Off is off, however the other setting reads.
+        if !decided && self.enabled == Some(false) {
+            self.effort = None;
+        } else if !decided && self.effort == Some(Effort::Off) {
+            self.enabled = None;
+        }
+    }
+}
+
+impl From<EffortLevel> for Effort {
+    fn from(level: EffortLevel) -> Self {
+        match level {
+            EffortLevel::Off => Self::Off,
+            EffortLevel::Low => Self::Low,
+            EffortLevel::Medium | EffortLevel::High | EffortLevel::Numeric(_) => Self::High,
+            EffortLevel::Max => Self::Xhigh,
+        }
     }
 }
 
@@ -115,45 +106,35 @@ fn validate_history(req: &ChatCompletionRequest) -> Result<(), ApiError> {
     if req.messages.is_empty() {
         return Err(invalid("messages", "expected a nonempty chat"));
     }
+    // Calls whose result may still follow. An interrupted tool has none.
     let mut pending = HashSet::<&str>::new();
     for m in &req.messages {
         if m.role == "tool" {
-            if m.tool_call_id
-                .as_deref()
-                .is_none_or(|id| !pending.remove(id))
-                || m.content.is_none()
+            let known = m.tool_call_id.as_deref().is_some_and(|id| pending.remove(id));
+            if !known || m.content.is_none() {
+                return Err(invalid(
+                    "messages",
+                    "a tool result needs content and the id of a call just before it",
+                ));
+            }
+        } else {
+            pending.clear();
+        }
+        for call in m.tool_calls.iter().flatten() {
+            if m.role != "assistant"
+                || call.call_type != "function"
+                || call.id.is_empty()
+                || !pending.insert(call.id.as_str())
+                || call.function.name.is_empty()
+                || call.function.name.contains(['<', '>', '\r', '\n'])
+                || !safe_arguments(&call.function.arguments)
             {
                 return Err(invalid(
                     "messages",
-                    "unmatched or incomplete Qwen4 tool result",
+                    "invalid or duplicate historical function call",
                 ));
             }
-        } else if !pending.is_empty() || m.tool_call_id.is_some() {
-            return Err(invalid(
-                "messages",
-                "missing or misplaced Qwen4 tool result",
-            ));
         }
-        if let Some(calls) = m.tool_calls.as_ref() {
-            for call in calls {
-                if m.role != "assistant"
-                    || call.call_type != "function"
-                    || call.id.is_empty()
-                    || !pending.insert(call.id.as_str())
-                    || call.function.name.is_empty()
-                    || call.function.name.contains(['<', '>', '\r', '\n'])
-                    || !safe_arguments(&call.function.arguments)
-                {
-                    return Err(invalid(
-                        "messages",
-                        "invalid or duplicate historical function call",
-                    ));
-                }
-            }
-        }
-    }
-    if !pending.is_empty() {
-        return Err(invalid("messages", "each function call requires a result"));
     }
     Ok(())
 }
@@ -179,19 +160,20 @@ fn output_limit(
         return Err(invalid("max_tokens", "output limit must be positive"));
     }
     let available = context.saturating_sub(prompt);
-    let limit = requested.unwrap_or(available.min(2048));
-    if limit == 0 || limit > available {
-        return Err(ApiError::context_length_exceeded(
-            context,
-            prompt.saturating_add(limit.max(1)),
-        ));
+    if available == 0 {
+        return Err(ApiError::context_length_exceeded(context, prompt + 1));
     }
-    Ok(limit)
+    // Clients ask for the most a model can write, whatever the prompt left.
+    Ok(requested.map_or(available, |n| n.min(available)))
 }
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
-    pub media: media::Media,
+    /// Rows where a user message starts.
+    pub turns: Vec<usize>,
+    /// The last message is the user's, not a tool result.
+    pub user: bool,
+    pub media: Media,
     pub stream: bool,
     pub usage: bool,
     pub thinking: bool,
@@ -211,17 +193,8 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
-) -> Result<Request, ApiError> {
-    prepare_inner(body, model, context, config, vocab, None)
-}
-
-fn prepare_inner(
-    body: &[u8],
-    model: &str,
-    context: usize,
-    config: &ServerConfig,
-    vocab: &Vocabulary,
-    admission: Option<&media::Admission<'_>>,
+    projector: Option<media::Projection>,
+    caller: &Caller,
 ) -> Result<Request, ApiError> {
     let wire = wire::scan(body)?;
     let mut req: ChatCompletionRequest =
@@ -242,6 +215,9 @@ fn prepare_inner(
             "Qwen4 requires reject on overflow",
         ));
     }
+    if req.extra.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
+        return Err(invalid("n", "Qwen4 returns one choice per request"));
+    }
     let mut controls = Controls::parse(&req)?;
     gcd_policy::apply_gcd_policy(config, &mut req)?;
     // A trusted injected grammar starts at token zero. A contrary explicit
@@ -251,6 +227,7 @@ fn prepare_inner(
         req.hf2q_enable_thinking,
         "hf2q_enable_thinking",
     )?;
+    controls.template(&req);
     let choice = constraints::validate_tool_request(&req).map_err(grammar_error)?;
     let compiled =
         constraints::compile_bound_output(&req, &choice, vocab).map_err(grammar_error)?;
@@ -299,11 +276,13 @@ fn prepare_inner(
         add_generation_prompt: true,
     };
     let thinking = chat.effort().map_err(|e| invalid("reasoning_effort", e))? != Effort::Off;
-    let plans = media::Plans::inspect(body.len(), &wire.parts, admission)?;
-    let (prompt, spans) = vocab
+    let mut media = Media::open(&wire.parts, projector, caller)?;
+    let rendered = vocab
         .tokenizer
-        .render_media(&chat, &plans.layouts())
+        .render_media(&chat, &media.layouts())
         .map_err(|e| invalid("messages", e))?;
+    let prompt = rendered.ids;
+    media.spans = rendered.spans;
     let max_tokens = output_limit(
         context,
         prompt.len(),
@@ -368,7 +347,9 @@ fn prepare_inner(
     }
     Ok(Request {
         prompt,
-        media: plans.decode(spans)?,
+        turns: rendered.turns,
+        user: req.messages.last().is_some_and(|m| m.role == "user"),
+        media,
         stream: req.stream.unwrap_or(false),
         usage: req
             .stream_options
@@ -384,14 +365,6 @@ fn prepare_inner(
         output,
         tools,
     })
-}
-
-#[test]
-fn omitted_budget_is_bounded_by_remaining_context() {
-    assert_eq!(output_limit(4096, 4095, None).unwrap(), 1);
-    assert!(output_limit(4096, 4095, Some(2)).is_err());
-    assert!(output_limit(4096, 4096, None).is_err());
-    assert!(output_limit(4096, 4095, Some(0)).is_err());
 }
 
 #[test]

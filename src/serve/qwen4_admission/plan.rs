@@ -1,118 +1,66 @@
 //! One prospective owner per allocation. All byte fields include shared Metal
 //! storage once; Metal is a subset, never added to the unified total.
-use super::{cache, mtp, ple, Commitment, VerifiedSet};
+use super::{cache, ple, Commitment, Files, Source};
+use crate::inference::models::qwen4exp::files;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-// L2 admits one serialized graph and reader with a bounded prefill window.
-// Slots can all have outstanding transactions, including at a speculative cut.
-const WINDOW: usize = 128;
-const SERIAL_WINDOW: usize = 256;
+/// Rows the graph reads at once.
+const WINDOW: usize = 256;
 const CUTS: usize = 8;
 
-// Keep one window of editable suffix on multi-window prompts. Count back
-// from the end, not from a grid boundary: prompts can have ragged tails.
-pub(in crate::serve) fn ancestor_cut(prompt: usize) -> Option<usize> {
-    (prompt > SERIAL_WINDOW + 1).then(|| prompt - WINDOW)
-}
-
-pub(super) fn mark_count(context: usize) -> usize {
-    1 + usize::from(ancestor_cut(context).is_some())
-}
+/// Saved rows per conversation from which a changed prompt can continue.
+pub(in crate::serve) const MARKS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Weights {
+    /// Everything the graph holds, including experts mapped from the file.
     pub body: u64,
-    pub shared_embedding_and_head: u64,
-    pub native_mtp: u64,
+    /// The image encoder widened to F32, when a projector is present.
     pub projector: u64,
-    pub prepared_planes: u64,
     pub largest_root: u64,
 }
 
 impl Weights {
-    pub fn from_set(set: &VerifiedSet, source: &mtp::Source, page: usize) -> Result<Self> {
-        let draft = source.placement();
-        let mut largest_root = draft.largest_root as u64;
-        let mut mapped = |file: &mlx_native::GgufFile, exclude: Option<&str>| -> Result<u64> {
-            let mut total = 0_u64;
-            for name in file.tensor_names() {
-                if Some(name) == exclude {
-                    continue;
-                }
-                let root = mtp::mapped_root_bytes(file, name, page)? as u64;
-                largest_root = largest_root.max(root);
-                total = total
-                    .checked_add(root)
-                    .context("Qwen4 mapped size overflow")?;
-            }
-            Ok(total)
-        };
-        // C2 verifies every BF16 layout. D1 owns the appended block and both
-        // untied vocabulary tables; L1 alone owns the table's placement.
-        let body = mapped(set.text(), Some(ple::TABLE))?
-            .checked_sub(draft.total() as u64)
-            .context("Qwen4 MTP roots exceed text ownership")?;
-        let projector = mapped(set.projector().context("missing Qwen4 projector")?, None)?;
+    pub fn new(files: &std::sync::Arc<Files>) -> Result<Self> {
+        let body = Source::new(files.clone())?.weight_bytes()? as u64;
+        let projector = files.projector().map_or(0, |p| {
+            let file = p.file();
+            let elements = |name| file.tensor_info(name).map_or(0, |t| t.shape.iter().product());
+            4 * file.tensor_names().into_iter().map(elements).sum::<usize>() as u64
+        });
         Ok(Self {
             body,
-            shared_embedding_and_head: draft.shared_bytes as u64,
-            native_mtp: draft.draft_bytes as u64,
             projector,
-            prepared_planes: crate::inference::models::qwen4exp::forward::Source::exact_planes(
-                set,
-                page,
-                source.descriptor().block,
-                None,
-            )? as u64,
-            largest_root,
+            // The gate and up projections of one layer's experts in BF16.
+            largest_root: 1 << 30,
         })
     }
 }
 
 /// These are planning identities for an empty, unpacked slot, not a cache key
 /// for any conversation. Never expose the plan to a runtime or anchor store.
-pub(super) fn geometry(draft: &mtp::Descriptor) -> Result<cache::Plan> {
-    capacity_plan(
-        &draft.profile,
-        draft.model_set,
-        draft.token_map,
-        draft.fingerprint()?,
-    )
-}
-
-fn capacity_plan(
-    profile: &str,
-    model_set: [u8; 32],
-    tokenizer: [u8; 32],
-    draft: [u8; 32],
-) -> Result<cache::Plan> {
+pub(super) fn geometry(model: &files::Descriptor) -> Result<cache::Plan> {
     let domain = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
-    let identity = cache::Identity {
+    cache::Plan::new(&cache::Identity {
         conversation: domain("qwen4exp.l2.capacity-only"),
         generation: 0,
-        model_set,
-        profile: domain(profile),
-        tokenizer,
+        model_set: model.model_set,
+        profile: domain("qwen4exp"),
+        tokenizer: model.token_map,
         encoding: domain("qwen4exp.original-bpe"),
         media: None,
         numerics: domain("qwen4exp.bf16.f32-recurrent"),
         precision: cache::Precision::Bf16,
         sampling: domain("qwen4exp.l2.provisional-codecs"),
-        native_mtp: Some(draft),
+        native_mtp: None,
         external_draft: None,
         steering: Vec::new(),
         graft: None,
         extensions: extensions(),
         packed: false,
-    };
-    match profile {
-        "qwen4exp-bf16" => cache::Plan::new(&identity),
-        #[cfg(test)]
-        "qwen4exp-b2-bf16" => cache::tests::tiny(&identity),
-        other => anyhow::bail!("unsupported Qwen4 admission profile: {other}"),
-    }
+    })
 }
 
 /// Provisional fixed-width codec limits. G1 charges these at every cut and in
@@ -159,9 +107,8 @@ impl Slot {
     fn new(plan: &cache::Plan, context: usize, window: ple::Envelope, page: usize) -> Result<Self> {
         let mut slot = Self::default();
         let payload = plan.bytes(context, true)?.total()?;
-        // Separate allocations for the last-logit mark and optional ancestor.
         let mark = plan.prompt_bytes()?.next_multiple_of(page);
-        slot.anchor = (mark * mark_count(context)) as u64;
+        slot.anchor = (mark * MARKS) as u64;
         for &plane in plan.planes() {
             use cache::Component::*;
             let n = plane.capacity(context, false) * plane.row_bytes;
@@ -217,8 +164,7 @@ pub(super) struct Provisional {
     pub media_workspace: u64,
     pub decode_staging: u64,
     pub allocator_driver_and_metadata: u64,
-    pub slot_spill: u64,
-    pub lcp_registry: u64,
+    pub stash: u64,
     pub codecs_per_slot: Vec<cache::Extension>,
 }
 
@@ -245,8 +191,9 @@ pub(super) struct Profile<'a> {
     pub context: usize,
     pub slots: u32,
     pub kv_limit: Option<u64>,
-    pub spill: u64,
-    pub lcp: u64,
+    /// Decoded pictures and the encoder's memory for the largest one.
+    pub media: u64,
+    pub stash: u64,
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -260,7 +207,7 @@ fn sum(terms: &[u64]) -> Result<u64> {
 fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Envelope> {
     super::operator_settings::validate_max_slots(slots).map_err(anyhow::Error::msg)?;
     let tokens = context
-        .min(if slots == 1 { SERIAL_WINDOW } else { WINDOW })
+        .min(WINDOW)
         .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
     Ok(ple::Envelope {
         budget,
@@ -300,17 +247,15 @@ impl Profile<'_> {
         let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            media_workspace: 512 << 20,
+            media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
-            slot_spill: self.spill,
-            lcp_registry: self.lcp,
+            stash: self.stash,
             codecs_per_slot: extensions(),
         };
         let weights = self.weights;
         let model_file_bytes = sum(&[
             weights.body,
-            weights.shared_embedding_and_head,
             weights.projector,
             ple.resident_pages_bytes as u64,
         ])?;
@@ -322,30 +267,22 @@ impl Profile<'_> {
             provisional.media_workspace,
             provisional.decode_staging,
             provisional.allocator_driver_and_metadata,
-            provisional.slot_spill,
-            provisional.lcp_registry,
+            provisional.stash,
         ])?;
         let commitment = Commitment {
             model_file_bytes,
-            drafter_bytes: weights.native_mtp,
-            plane_bytes: weights.prepared_planes,
             kv_budget_bytes: all_slots_committed + extra_kv_promise,
             scratch_bytes,
             ..Default::default()
         };
         let peak = sum(&[
             model_file_bytes,
-            commitment.drafter_bytes,
-            commitment.plane_bytes,
             commitment.kv_budget_bytes,
             scratch_bytes,
         ])?;
         let metal_subset = sum(&[
             weights.body,
-            weights.shared_embedding_and_head,
-            weights.native_mtp,
             weights.projector,
-            weights.prepared_planes,
             ple.metal_bytes as u64,
             per_slot.metal * slots,
             provisional.graph_scratch,
@@ -376,75 +313,4 @@ impl Profile<'_> {
             commitment,
         ))
     }
-}
-
-/// Before a pinned Hub weight transfer the C2 page offsets do not exist yet.
-/// Upper-bound the eventual mapping instead of admitting from a model label.
-/// Every actual mapping still needs a new ordinary L2 reservation.
-pub(super) fn before_transfer(
-    weights: u64,
-    config: &super::EngineConfig,
-    limits: &super::Limits,
-) -> Result<u64> {
-    use crate::input::config_parser::qwen4::{PART_ROWS, TABLE_PARTS};
-    let context =
-        super::operator_settings::resolve_context_length(1_048_576, config.requested_context)
-            .map_err(anyhow::Error::msg)?
-            .effective_tokens as usize;
-    let page = limits.live.page;
-    let slots = super::requested_slots(config);
-    let envelope = envelope(context, slots, limits.live.budget(0))?;
-    let slots = u64::from(slots);
-    let domain = Sha256::digest(b"qwen4exp.hub.capacity-only").into();
-    let plan = capacity_plan("qwen4exp-bf16", domain, domain, domain)?;
-    let slot = Slot::new(&plan, context, envelope, page)?;
-    let committed = slots * slot.committed;
-    ensure!(
-        limits.kv_ceiling.is_none_or(|n| n >= committed),
-        "Qwen4 Hub transfer exceeds KV cache budget"
-    );
-    // BF16 source includes projector, native MTP and PLE. Only the SSD
-    // placement can subtract the table. One read may straddle two pages.
-    let table = (PART_ROWS * TABLE_PARTS * 128 * 2) as u64;
-    let non_table = weights
-        .checked_sub(table)
-        .context("invalid Qwen4 source extent")?;
-    let resident = if config.experimental_qwen4_ple == Some(ple::Placement::SsdPrefetch) {
-        non_table
-    } else {
-        weights
-    };
-    // 2048 roots exceeds the B1 catalog. Allow two unaligned mapping ends
-    // and one rounded tag plane per root. Until C2 identifies the eligible
-    // matrices, bound tags at one byte per 256 bytes of non-table weights.
-    let root_padding = 2048 * page as u64;
-    // The 4 GiB bound includes 2 GiB graph, 512 MiB vision, 1 GiB driver
-    // and three 128-row logits windows. Preserve the remaining reader and
-    // stack allowance when widening the serial window.
-    let extra_rows = envelope.tokens.saturating_sub(WINDOW);
-    let peak = sum(&[
-        resident,
-        2 * root_padding,
-        non_table.div_ceil(256) + root_padding,
-        (envelope.tokens * 16 * 2 * page) as u64,
-        (4 << 30) + 3 * logits_bytes(extra_rows, page),
-        committed.max(limits.kv_ceiling.unwrap_or(0)),
-        slots * slot.anchor,
-        slots * slot.pending_except_ple,
-        slots * slot.pending_ple,
-        config.lcp_resume_budget.bytes(),
-        config
-            .slot_spill_budget_bytes
-            .unwrap_or(super::operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
-    ])?;
-    ensure!(
-        peak <= limits.effective_peak_limit,
-        "Qwen4 Hub transfer refused: projected peak {peak} exceeds {}",
-        limits.effective_peak_limit
-    );
-    ensure!(
-        limits.live.max_buffer_bytes >= slot.largest_buffer.max(4 << 30),
-        "Qwen4 Hub transfer refused: insufficient maxBufferLength"
-    );
-    Ok(peak)
 }

@@ -1,4 +1,4 @@
-//! One BF16 resident, never an alias for a quant supported by the ordinary
+//! One resident, never an alias for a quant supported by the ordinary
 //! engine. Serialize only admission, queue handoff and eviction, not decode.
 use super::{Model, Service};
 use crate::serve::{
@@ -128,9 +128,6 @@ impl Pool {
                     && entry.bytes_resident == victim.bytes_resident,
                 "stale or busy Qwen4 victim"
             );
-            // Verify the proposed bytes before any destructive action. The
-            // incoming worker re-samples live limits after the join.
-            model.verify()?;
             self.stop()?;
         } else {
             ensure!(request.victims.is_empty(), "unexpected Qwen4 victims");
@@ -157,7 +154,7 @@ impl Pool {
         }
         let config = self.config.clone();
         let budget = self.entries.memory_budget_bytes();
-        let expected = model.identity;
+        let files = model.files.clone();
         let path = model.path.clone();
         let shutdown = service.shutdown.clone();
         let (queue, jobs) = mpsc::channel(config.queue_capacity);
@@ -165,7 +162,7 @@ impl Pool {
         let thread = thread::Builder::new()
             .name("qwen4exp".into())
             .spawn(move || {
-                let runtime = qwen4_admission::activate(&path, &config, expected, budget)?;
+                let runtime = qwen4_admission::activate(files, &path, &config, budget)?;
                 worker::run(runtime, jobs, send, shutdown)
             })?;
         let Ok(peak) = recv.recv() else {
@@ -179,7 +176,7 @@ impl Pool {
             );
             ensure!(self.entries.is_empty(), "unexpected Qwen4 resident");
             self.entries
-                .insert(LoadedHandle::new(&model.id, "BF16", peak))?;
+                .insert(LoadedHandle::new(&model.id, &model.quant, peak))?;
             Ok(())
         })();
         if let Err(error) = publish {
