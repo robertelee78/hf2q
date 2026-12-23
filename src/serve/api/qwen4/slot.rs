@@ -275,11 +275,13 @@ impl Conversations {
                 (best, copied) = (m, Some(i));
             }
         }
-        // Reading from disk pays off only for a longer beginning.
+        // Reading from disk pays off only for a much longer beginning, or when
+        // memory holds next to nothing.
         let mut saved = false;
-        if limit > best.rows + SMALL {
+        let least = best.rows + if best.rows < SMALL { 0 } else { SMALL };
+        if limit > least {
             if let Some(journal) = &self.slots[0].journal {
-                match journal.longest(&self.plan, self.context, want, best.rows + SMALL) {
+                match journal.longest(&self.plan, self.context, want, least) {
                     Ok(Some(rows)) => {
                         best.rows = rows;
                         (own, copied, saved) = (None, None, true);
