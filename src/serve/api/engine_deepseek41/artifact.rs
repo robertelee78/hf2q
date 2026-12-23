@@ -301,14 +301,14 @@ pub(super) fn inspect(
         Some(_) => None,
         None => find_drafter(gguf, &first_shard),
     };
-    if bundle.is_none() && beside.is_none() {
-        tracing::warn!("no DSpark drafter found beside this model; replies will be slower");
-    }
     let manifest = bundle.as_ref().map(ResolvedSplitBundle::manifest);
     let drafter = manifest.and_then(|m| m.companions.iter()
         .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
         .map(|c| c.file.sha256.as_str()))
         .or(beside.as_ref().map(|draft| draft.digest.as_str()));
+    if drafter.is_none() {
+        tracing::warn!("no DSpark drafter found for this model; replies will be slower");
+    }
     let routes = Routes::resolve(
         cfg.num_hidden_layers, drafter, serving,
     )?;
