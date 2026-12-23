@@ -60,7 +60,7 @@ fn trained_joint_proposal_pipeline() -> Result<()> {
                         let mut out = [const { None }; 4];
                         for (slot, seed) in seeds.into_iter().enumerate() {
                             if let Some(token) = seed {
-                                out[slot] = Some(draft.predict_at(&mut model, slot, token, None)?);
+                                out[slot] = Some(draft.predict_at(&mut model, slot, token, None, false)?);
                             }
                         }
                         out

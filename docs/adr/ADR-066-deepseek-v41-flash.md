@@ -3522,13 +3522,13 @@ Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
 
-**Measured, 2026-12-22 (open).** M5 Ultra, Unsloth UD-Q4_K_XL and its BF16 drafter, four slots, other builds using the CPU.
+**Measured, 2026-12-22 to 2026-12-23 (provisional: held-out runs pending).** M5 Ultra, Unsloth UD-Q4_K_XL and its BF16 drafter, four slots, other builds using the CPU. The new rule applies only while exactly one agent decodes; with two or more, length and noise follow the previous policy.
 
-- Recording: 24 prompts, 11,906 tokens, temperature 1.0. Choosing length from the drafter's confidence and each guess's lead over its runner-up, with 0.75 of the shared noise and measured round costs, gains 6.4% on thinking and prose on the 12 decision prompts (95% lower bound 5.0%), code +0.7%: full go. No kernel changed. About 40 rule variants were compared on those same prompts, so the live pairs, not this figure, are the evidence.
-- Replay reproduced every live round. Speed was within 1% for the current rule and within 5% for three guesses. Width one missed on one prompt in one of two runs (10%) and width five on one or two prompts in both (up to 15%); their round times rose during those requests. The 5% condition is not met for width five.
-- Six alternating one-agent pairs: median +6.0% on thinking and prose (range 1.5% to 9.2%), code +0.1%. Text was identical with the old rule, the new rule and drafting off. At temperature zero, one pair: thinking +9%, prose +7%, code +4%, same text.
-- Four agents, four pairs: total median +3.0% (range 0.4% to 11.5%), but code requests ran a median 4.4% slower. Not settled.
-- Not run: the real omp task.
+- Rule: length from the drafter's confidence and each guess's lead over its runner-up, 0.75 of the shared noise and measured round costs. No kernel changed.
+- Replay criterion: exact rounds, and speed within 5% for the current rule and widths one, three and five. Rounds matched exactly. Speed was within 1% for the current rule and within 5% at width three. Width one missed on one prompt in one of two runs (10%). **Width five missed in both runs, by up to 15%**, so the speed criterion was not met.
+- The recording (24 prompts, 11,906 tokens) estimated +6.4% on thinking and prose, but about 40 variants were compared on the 12 prompts that decided it, so that figure is flattered.
+- Live, on those same prompts, six alternating one-agent pairs: median +6.0% on thinking and prose (range 1.5% to 9.2%), code +0.1%, same text with drafting on and off.
+- With four agents the rule slowed code by a median 4.4%, because longer drafts lengthen the round everyone shares. That is why it is limited to one agent.
 
 ### R2. Keep several long prompts responsive
 

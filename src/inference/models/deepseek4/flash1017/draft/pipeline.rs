@@ -19,6 +19,7 @@ impl Draft {
         }
         let mut predictions = [const { None }; 4];
         let mut remaining = seeds.iter().flatten().count();
+        let leads = remaining == 1;
         // An encode failure can drop a lane-local buffer before the partial
         // tail drains. Match the target's retained-reference requirement.
         let pipeline = remaining != 0
@@ -31,7 +32,7 @@ impl Draft {
         if !pipeline {
             for (slot, first) in seeds.into_iter().enumerate() {
                 if let Some(token) = first {
-                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot])?);
+                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot], leads)?);
                 }
             }
             return Ok(predictions);
@@ -94,7 +95,7 @@ impl Draft {
                         rings,
                         None,
                         Some(&rotary),
-                        HeadOutput::ProposalScratch,
+                        HeadOutput::ProposalScratch { leads },
                         dice[slot],
                         lead.then(|| free.next().expect("reserved attention lead")),
                     )?

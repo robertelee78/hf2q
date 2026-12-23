@@ -96,7 +96,8 @@ thread_local! {
 
 enum HeadOutput {
     Owned,
-    ProposalScratch,
+    /// `leads` keeps what a lone agent's length rule needs from the scores.
+    ProposalScratch { leads: bool },
 }
 
 enum Gather<'a> {

@@ -233,9 +233,11 @@ pub struct DraftBlock {
     pub confidence: MlxBuffer,
     /// Best score in each part of the vocabulary, when the logits stay raw.
     pub(super) candidates: Option<MlxBuffer>,
+    pub(super) leads: bool,
 }
 
-/// Token IDs, raw confidence, and the lead of each guess over its runner-up.
+/// Token IDs, raw confidence, and the lead of each guess over its runner-up,
+/// which is empty unless one agent decodes.
 pub(crate) type Forecast = (MlxBuffer, MlxBuffer, Vec<f32>);
 
 pub struct Draft {
@@ -476,7 +478,7 @@ impl Draft {
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
     ) -> Result<Forecast> {
-        self.proposal(model, 0, first, HeadOutput::ProposalScratch, dice, true, |block| {
+        self.proposal(model, 0, first, HeadOutput::ProposalScratch { leads: true }, dice, true, |block| {
             block.forecast()
         })?
     }
@@ -488,12 +490,13 @@ impl Draft {
         slot: usize,
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
+        leads: bool,
     ) -> Result<Forecast> {
         self.proposal(
             model,
             slot,
             first,
-            HeadOutput::ProposalScratch,
+            HeadOutput::ProposalScratch { leads },
             dice,
             false,
             DraftBlock::forecast,
