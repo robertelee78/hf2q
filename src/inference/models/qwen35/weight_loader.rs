@@ -55,7 +55,7 @@ use super::{
 
 /// Per-layer MoE FFN weights with expert tensors kept in their native GGML
 /// quantization. Small tensors (router, shared-expert) are f32 vecs, unless
-/// `native_dense` holds them in GGUF storage (`HF2Q_QWEN_MOE_BATCHED=1`).
+/// `native_dense` holds them in GGUF storage (the batched MoE route).
 ///
 /// The loaded model and execution caches share one immutable expert-storage
 /// owner. Router/shared-expert values retain their existing representation.
@@ -1295,7 +1295,7 @@ pub fn load_moe_ffn(gguf: &GgufFile, layer_idx: u32, device: &MlxDevice) -> Resu
 /// causes the OOM on the 35B apex model.
 ///
 /// Small tensors (router, shared-expert) are dequantized to f32 vecs, unless
-/// `HF2Q_QWEN_MOE_BATCHED=1` and their GGUF storage is admitted by the
+/// `HF2Q_QWEN_MOE_BATCHED` is not off and their GGUF storage is admitted by the
 /// batched decode route ([`load_moe_native_dense`]); then they stay in GGUF
 /// storage and the f32 vecs are empty.
 pub fn load_moe_ffn_quantized(
@@ -1397,7 +1397,7 @@ fn load_moe_native_dense(
         || gate_i.ggml_type != up_i.ggml_type
         || !super::moe_batched::native_shared_types_supported(gate_i.ggml_type, down_i.ggml_type)
     {
-        tracing::warn!(
+        tracing::debug!(
             layer = p,
             router = ?router_i.ggml_type,
             shared_gate_logit = ?gate_inp_i.ggml_type,

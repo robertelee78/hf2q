@@ -265,6 +265,13 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
         file.metadata_string("general.architecture") == Some("inkling2_loop"),
         "unsupported model architecture; expected inkling2_loop"
     );
+    // hf2q's own source format has another name for this tensor. The joined
+    // expert banks do not tell the two apart: published files have them too.
+    ensure!(
+        file.tensor_info("blk.0.attn_sconv.weight").is_none()
+            || file.tensor_info("blk.0.attn_post_conv.weight").is_some(),
+        "this file is in hf2q's old source format for Inkling 2 Mini, which cannot be served; convert the original checkpoint again with `hf2q convert SOURCE --quant q4_k_m --output NAME.gguf`"
+    );
     for (key, expected) in [
         ("block_count", 24),
         ("embedding_length", 2304),

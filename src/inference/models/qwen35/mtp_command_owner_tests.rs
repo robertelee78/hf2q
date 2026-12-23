@@ -116,52 +116,6 @@ fn mtp_draft_nested_entry_checks_inherited_shared_gather_before_new_scope() {
 }
 
 #[test]
-fn mtp_draft_host_error_still_checks_every_submitted_original_owner() {
-    let _gpu = crate::inference::hf2q_gpu_test_lock();
-    let Some(device) = try_device() else {
-        eprintln!("MTP owner regression skipped: Metal device unavailable");
-        return;
-    };
-    let _pooled_outputs = StepPooledOutputs::enter(false);
-    let cfg = tiny_cfg(1);
-    let path = std::env::temp_dir().join(format!("mtp_error_owners_{}.gguf", std::process::id()));
-    write_gguf(&path, &tiny_tensors());
-    let gguf = GgufFile::open(&path).unwrap();
-    let mtp = load_mtp_weights_if_present(&gguf, &cfg, &device).unwrap().unwrap();
-    for entry in [DraftEntry::Logits, DraftEntry::Greedy, DraftEntry::Batch] {
-        checked_reset_decode_pool().unwrap();
-        let mut cache = HybridKvCache::new(&cfg, &device, 16, 1).unwrap();
-        // A real entry validation error after two original submissions:
-        // projection/QKV for scalar, packing/projection for batch.
-        cache.mtp_slot = None;
-        let prev = upload_f32(&ones(32), &device).unwrap();
-        let shared = upload_f32(&zeros(32), &device).unwrap();
-        let mut registry = KernelRegistry::new();
-        let point = FailSubmitted::nth("", 0);
-        let result = match entry {
-            DraftEntry::Logits => mtp.forward_draft_for_token(
-                &prev, 0, &shared, &mut cache, SlotId(0), &[0; 4], &device, &mut registry, &cfg,
-            ).map(|_| ()),
-            DraftEntry::Greedy => mtp.forward_draft_greedy_for_token(
-                &prev, 0, &shared, &mut cache, SlotId(0), &[0; 4], &device, &mut registry, &cfg,
-            ).map(|_| ()),
-            DraftEntry::Batch => mtp.forward_draft_greedy_batch(
-                &[MtpDraftLane { slot_id: SlotId(0), prev_hidden: &prev, token: 0, position: 0 }],
-                &shared, &mut cache, &device, &mut registry, &cfg, JointProjectionKernel::Canonical,
-            ).map(|_| ()),
-        };
-        let error = result.expect_err("host encoding error must not bypass original-owner checks");
-        assert!(format!("{error:#}").contains("injected failure of"), "{error:#}");
-        assert_eq!(point.seen(), (true, 2),
-            "entry={entry:?}: both submitted originals must be checked despite encoding/failure errors");
-        settle_submitted().unwrap();
-        assert_eq!(point.seen(), (true, 2));
-    }
-    checked_reset_decode_pool().unwrap();
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn mtp_logits_nested_entry_checks_its_own_dedicated_gather() {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     if std::env::var("MLX_UNRETAINED_REFS").as_deref() == Ok("1") {

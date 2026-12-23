@@ -227,7 +227,7 @@ fn warm_text_request(request: &Request) -> Option<(&[u32], &SamplingParams)> {
         && u32::try_from(params.max_tokens).is_ok()
         && prompt_tokens.len() <= ROW_CAP
         && params.stable_prompt_prefix_tokens.is_none()
-        && params.vision_fingerprint.is_none())
+        && params.pictures.is_empty())
     .then_some((prompt_tokens.as_slice(), params))
 }
 
@@ -238,13 +238,13 @@ fn warm_text_request(request: &Request) -> Option<(&[u32], &SamplingParams)> {
 fn plan_requests(
     requests: &[Request],
     claims: usize,
-    mut prefer: impl FnMut(&[u32], Option<[u8; 32]>, &[bool]) -> Option<Gemma4SlotPreference>,
+    mut prefer: impl FnMut(&[u32], &PromptPictures, &[bool]) -> Option<Gemma4SlotPreference>,
 ) -> usize {
     let mut claimed = vec![false; claims];
     plan_prefix(
         requests.iter().map(|request| {
             let (prompt_tokens, params) = warm_text_request(request)?;
-            let preference = prefer(prompt_tokens, params.vision_fingerprint, &claimed)?;
+            let preference = prefer(prompt_tokens, &params.pictures, &claimed)?;
             let slot = preference.slot.0 as usize;
             *claimed.get_mut(slot)? = true;
             Some(PlannedLane {
@@ -274,17 +274,17 @@ pub(super) fn cohort_prefix_len(
     plan_requests(
         requests,
         n_slots + slot_spills.len(),
-        |prompt_tokens, vision_fingerprint, claimed| {
+        |prompt_tokens, pictures, claimed| {
             let in_slot = preferred_gemma4_slot_for_request_excluding(
                 retained_tokens,
                 prompt_anchors,
                 slots,
                 prompt_tokens,
-                vision_fingerprint,
+                pictures,
                 &claimed[..n_slots],
             );
             let spilled = slot_spills
-                .best_match(prompt_tokens, vision_fingerprint, &claimed[n_slots..])
+                .best_match(prompt_tokens, pictures, &claimed[n_slots..])
                 .map(|(index, preference)| Gemma4SlotPreference {
                     slot: SlotId((n_slots + index) as u32),
                     ..preference
