@@ -24,7 +24,7 @@ use crate::serve::auto_pipeline;
 use crate::serve::multi_model::{
     AdmissionOutcome, EngineConfig, HotSwapError, LoadedSummary, NonEvictingLoad,
 };
-use crate::serve::quant_select::QuantType;
+use crate::serve::quant_select::{quant_type_from_gguf, QuantType};
 
 const HF2Q_RUNTIME_SCHEMA: &str = "hf2q.runtime.v1";
 const HF2Q_ACTIVATION_SCHEMA: &str = "hf2q.model-activation.v2";
@@ -420,14 +420,6 @@ enum ActivationPayload {
     Hosted(crate::input::hf_download::HubGgufArtifact),
 }
 
-const fn diagnostic_gguf_file_type(quant: QuantType) -> u32 {
-    quant.gguf_file_type()
-}
-
-fn diagnostic_quant_from_file_type(file_type: u32) -> Option<QuantType> {
-    QuantType::from_gguf_file_type(file_type)
-}
-
 struct ActivationTarget {
     repo: String,
     quant: QuantType,
@@ -502,23 +494,14 @@ impl ActivationTarget {
         .map_err(|error| ApiError::invalid_request(
             error.to_string(), Some("artifact".into()),
         ).into_response())?;
-        let actual_ftype = actual.metadata_u32("general.file_type");
-        let expected_ftype = diagnostic_gguf_file_type(self.quant);
-        if actual_ftype != Some(expected_ftype) {
-            return Err(ApiError::invalid_request(
-                format!(
-                    "selected GGUF file type {:?} does not match catalog quant {}",
-                    actual_ftype, self.quant
-                ),
-                Some("artifact".into()),
-            )
-            .into_response());
-        }
+        let quant = quant_type_from_gguf(&actual).map_err(|error| {
+            ApiError::invalid_request(error.to_string(), Some("artifact".into())).into_response()
+        })?;
         let bytes = crate::inference::gguf_storage::body_bytes(&actual)
             .map_err(|error| ApiError::invalid_request(
                 format!("cannot plan selected GGUF storage: {error:#}"), Some("artifact".into())
             ).into_response())?;
-        Ok((self.repo, self.quant, path, bytes, self.request_model))
+        Ok((self.repo, quant, path, bytes, self.request_model))
     }
 }
 
@@ -603,10 +586,7 @@ async fn fetch_hub_gguf_cancellable(
 ) -> std::result::Result<std::path::PathBuf, Response> {
     let executable =
         std::env::current_exe().map_err(|_| ApiError::internal_error().into_response())?;
-    let quant = artifact.quant_hint.as_deref().ok_or_else(|| {
-        ApiError::invalid_request("selected artifact has no quant", Some("artifact".into()))
-            .into_response()
-    })?;
+    let quant = artifact.quant_hint.as_deref().unwrap_or(QuantType::OTHER.as_str());
     let mut command = tokio::process::Command::new(executable);
     command.args([
         "__fetch-hub-gguf",
@@ -696,12 +676,10 @@ async fn resolve_activation_target(
                     )
                     .into_response());
                 }
-                let quant = QuantType::from_canonical_str(
-                    artifact.quant_hint.as_deref().unwrap_or_default(),
-                )
-                .map_err(|error| {
-                    ApiError::invalid_request(error, Some("candidate_id".into())).into_response()
-                })?;
+                // The name is only a guess; the header settles it after the transfer.
+                let quant = artifact.quant_hint.as_deref()
+                    .and_then(|hint| QuantType::from_canonical_str(hint).ok())
+                    .unwrap_or(QuantType::OTHER);
                 Ok(ActivationTarget {
                     repo: artifact.request_model(),
                     quant,
@@ -799,19 +777,9 @@ async fn resolve_activation_target(
     }
     crate::serve::qwen4_admission::require_ordinary_arch(header.metadata_string("general.architecture"))
         .map_err(|error| ApiError::invalid_request(error.to_string(), Some("model".into())).into_response())?;
-    let actual_file_type = header.metadata_u32("general.file_type");
-    let quant = match actual_file_type.and_then(diagnostic_quant_from_file_type) {
-        Some(quant) => quant,
-        None => {
-            return Err(ApiError::invalid_request(
-                format!(
-                    "local GGUF file type {actual_file_type:?} is not supported by diagnostic activation"
-                ),
-                Some("model".into()),
-            )
-            .into_response())
-        }
-    };
+    let quant = quant_type_from_gguf(&header).map_err(|error| {
+        ApiError::invalid_request(error.to_string(), Some("model".into())).into_response()
+    })?;
     let bytes = crate::inference::gguf_storage::body_bytes(&header).map_err(|error| {
         ApiError::invalid_request(
             format!("cannot plan local GGUF storage: {error:#}"), Some("model".into())
@@ -819,7 +787,11 @@ async fn resolve_activation_target(
     })?;
     let repo = match bundle {
         Some(bundle) => format!("deepseek41-{}", bundle.manifest().text.identity_sha256),
-        None => crate::serve::pool_key_for_path(&gguf_path),
+        None => state
+            .pool
+            .read()
+            .map_err(|_| ApiError::internal_error().into_response())?
+            .repo_for_file(&crate::serve::pool_key_for_path(&gguf_path), quant, &gguf_path),
     };
     Ok(ActivationTarget {
         request_model: repo.clone(),
@@ -1374,21 +1346,6 @@ mod tests {
             Some("owner/model".to_owned())
         );
         assert!(normalize_hub_repository("https://huggingface.co/owner/model/tree/main").is_err());
-    }
-
-    #[test]
-    fn diagnostic_hosted_quant_to_header_mapping_is_exact() {
-        for (quant, file_type) in [
-            (QuantType::Q3_K_M, 12),
-            (QuantType::Q4_K_M, 15),
-            (QuantType::Q5_K_M, 17),
-            (QuantType::Q6_K, 18),
-            (QuantType::Q8_0, 7),
-        ] {
-            assert_eq!(diagnostic_gguf_file_type(quant), file_type);
-            assert_eq!(diagnostic_quant_from_file_type(file_type), Some(quant));
-        }
-        assert_eq!(diagnostic_quant_from_file_type(0), None);
     }
 
     #[tokio::test]
