@@ -17,6 +17,8 @@ import uuid
 
 from adr070_protocol import CHAT, MODEL, RUNTIME, Recorder, check, user
 
+EMPTY_THOUGHT = [200001, 200008, 200010]
+
 
 def traces(path):
     result = {}
@@ -65,7 +67,7 @@ def compare_client(api, rows):
         check(n == ids[1]['cached'] and ids[0]['recovery']['cached'] == n, 'inconsistent previous hit')
         body = base64.b64decode(original['wire'], validate=True)
         check(hashlib.sha256(body).hexdigest() == original['sha256'], 'changed client input')
-        answer, finish, usage, settings = api.exchange(CHAT, body)
+        answer, finish, usage, settings = api.exchange(CHAT, body, session=uuid.uuid4().hex)
         key, actual = observed(api, 'cold')
         equal = actual == signature(ids) and answer == result['answer'] and finish == result['finish'] and settings == result['settings']
         api.log('client_pair', previous=result['id'], id=key, cached=n, equal=equal, sha256=original['sha256'])
@@ -92,7 +94,7 @@ def image_replay(api, previous, runtime):
     if not previous:
         session = uuid.uuid4().hex
         key, sig, _ = send(original, session, 'cold')
-        check(sig[1][:3] == [200001, 200008, 200010], 'missing empty thought witness')
+        check(sig[1][:3] == EMPTY_THOUGHT, 'missing empty thought witness')
         api.log('image_seed', session=session, activation=api.activation, binding=binding, id=key, signature=sig)
         return
 
@@ -106,7 +108,7 @@ def image_replay(api, previous, runtime):
     check(replaced[0] == resumed[0] and replaced[1] != resumed[1] and
           0 < reused <= resumed[0].index(PATCH), (fork, reused))
     other, cold, _ = send(original, uuid.uuid4().hex, 'cold')
-    direct, fresh, _ = send(changed, None, 'cold')
+    direct, fresh, _ = send(changed, uuid.uuid4().hex, 'cold')
     check(resumed == cold and replaced == fresh, 'image replay or fork differs from cold')
     api.log('image_pair', restored=key, cached=cached, fork=fork, fork_cached=reused,
             cold=other, cold_fork=direct, equal=True)
@@ -128,12 +130,19 @@ def exercise(api, previous, runtime):
         answer, key, initial = send(root, session, '4', 'cold')
         more = root + [answer, user('Repeat the same digit and nothing else.')]
         second, live, sig = send(more, session, '4', None, False)
-        # Empty or omitted thinking frames may disappear on re-render.
-        # Derive the only valid hit from the IDs actually consumed by stop.
-        prior = initial[0] + initial[1]
+        # Empty thoughts are rolled back to the canonical ASSISTANT cue.
+        # Otherwise the terminal decision is sampled but has no cache row.
+        check(initial[1] and initial[1][-1] == initial[3], 'missing unconsumed terminal')
+        consumed = initial[1][:1] if initial[1][:3] == EMPTY_THOUGHT else initial[1][:-1]
+        prior = initial[0] + consumed
         lcp = next((i for i, (a, b) in enumerate(zip(prior, sig[0])) if a != b),
                    min(len(prior), len(sig[0])))
-        expected = ('live', len(prior)) if lcp == len(prior) else ('ancestor', len(initial[0]))
+        if lcp == len(prior):
+            expected = ('live', len(prior))
+        elif lcp + 1 == len(prior):
+            expected = ('predecessor', lcp)
+        else:
+            expected = ('ancestor', len(initial[0]))
         receipt = traces(api.args.trace)[live][0]['recovery']
         check(receipt['live_lcp'] == lcp and (receipt['source'], receipt['cached']) == expected
               and lcp - 1 <= receipt['cached'] <= lcp, (receipt, expected, lcp))
@@ -152,7 +161,7 @@ def exercise(api, previous, runtime):
     answer, loaded, resumed = send(more, seed['session'], '4', 'disk')
     check(answer == seed['continued'] and list(resumed) == seed['signature'], loaded)
     # Exercise the persisted common root before inserting another session;
-    # a four-file archive can legitimately evict it after enough writes.
+    # a bounded archive can legitimately evict it after enough writes.
     fork = more[:2] + [user('Add one to that number and reply with the digit only.')]
     _, first, restored = send(fork, seed['session'], '5', 'disk')
     _, returning, main = send(more, seed['session'], '4', 'disk')
@@ -162,7 +171,7 @@ def exercise(api, previous, runtime):
     answer, other, cold = send(more, uuid.uuid4().hex, '4', 'cold', False)
     check(cold == resumed, 'cold/disk mismatch')
     api.log('disk_pair', restored=loaded, cold=other, equal=True)
-    _, second, direct = send(fork, None, '5', 'cold')
+    _, second, direct = send(fork, uuid.uuid4().hex, '5', 'cold')
     check(direct == restored, 'cold/fork mismatch')
     api.log('fork_pair', restored=first, cold=second, equal=True)
 

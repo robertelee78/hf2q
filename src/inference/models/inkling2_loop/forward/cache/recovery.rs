@@ -31,6 +31,23 @@ use media::{Prefix, Stamp};
 
 type Hash = [u8; 32];
 
+/// A missing public session is a prefix-sharing namespace, not a name that
+/// an explicit client can select. Named archive bytes remain unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Namespace {
+    Anonymous,
+    Named(Hash),
+}
+
+impl Namespace {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Anonymous => b"inkling2/anonymous/v1\0",
+            Self::Named(hash) => hash,
+        }
+    }
+}
+
 /// `start` is the first PATCH. The media owner binds the original bytes,
 /// geometry and preprocessing policy; the target verifies the projector set.
 #[derive(Clone)]
@@ -122,7 +139,7 @@ pub struct Commit {
 }
 
 struct Ledger {
-    session: Hash,
+    session: Namespace,
     lineage: Rc<()>,
     ids: Vec<u32>,
     media: Vec<Stamp>,
@@ -174,6 +191,13 @@ impl Recovery {
         self.archive = Some(archive);
     }
 
+    pub(crate) fn retained_cursor(&self, t: &Target<'_>) -> Option<usize> {
+        self.committed
+            .as_ref()
+            .filter(|ledger| ledger.current(t))
+            .map(|ledger| ledger.ids.len())
+    }
+
     fn payload_quota(&self, t: &Target<'_>, pending: usize) -> usize {
         // Live and pending exact IDs and media stamps may coexist. The
         // projected buffers themselves belong to the admitted media job.
@@ -203,7 +227,7 @@ impl Recovery {
     fn save(
         &self,
         t: &Target<'_>,
-        session: Hash,
+        session: Namespace,
         input: Prefix<'_>,
         snapshot: Snapshot<'_>,
     ) -> Result<Option<archive::Publication>> {
@@ -222,7 +246,7 @@ impl Recovery {
     fn disk(
         &self,
         t: &mut Target<'_>,
-        session: Hash,
+        session: Namespace,
         input: Prefix<'_>,
         minimum: usize,
     ) -> Result<bool> {
@@ -388,7 +412,7 @@ pub struct Turn<'a, 'd> {
     owner: &'a mut Recovery,
     target: &'a mut Target<'d>,
     receipt: Receipt,
-    session: Option<Hash>,
+    session: Option<Namespace>,
     expected: Hash,
     controls: Hash,
     media: Vec<Stamp>,
@@ -509,6 +533,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             "Inkling continuation differs from executed tokens"
         );
         // Validate the entire executed tail before discarding any of it.
+        let restored_cue = pending.cue.is_some();
         if let Some(cue) = pending.cue.take() {
             cue.restore(t, self.expected, generated)?;
         } else {
@@ -543,11 +568,10 @@ impl<'a, 'd> Turn<'a, 'd> {
             // An empty thought leaves the live cursor one ASSISTANT beyond
             // the request. Persist the replayable prompt, not that longer
             // prefix. Only an exact live publication may suppress a later spill.
-            if !self.media.is_empty()
-                && self
-                    .anchor
-                    .as_ref()
-                    .is_none_or(|a| a.layout.position < self.receipt.prompt)
+            if self
+                .anchor
+                .as_ref()
+                .is_none_or(|a| a.layout.position != t.cursor)
             {
                 let live = Prefix {
                     ids: &pending.ids,
@@ -558,7 +582,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                         ids: &pending.ids[..self.receipt.prompt],
                         ..live
                     };
-                    commit.persisted = self
+                    commit.persisted |= self
                         .owner
                         .save(
                             t,
@@ -567,9 +591,9 @@ impl<'a, 'd> Turn<'a, 'd> {
                             Snapshot::BeforeCue(bytemuck::cast_slice(&undo[..])),
                         )?
                         .is_some();
-                } else {
+                } else if !restored_cue {
                     publication = self.owner.save(t, session, live, Snapshot::Live)?;
-                    commit.persisted = publication.is_some();
+                    commit.persisted |= publication.is_some();
                 }
             }
             if self.receipt.preserved {

@@ -7,7 +7,6 @@ use mlx_native::gguf::GgufFile;
 pub(super) fn refuse_options(kv_graft: bool, planning: &cli::ServePlanningArgs) -> Result<()> {
     for (set, name) in [
         (kv_graft, "--kv-graft"),
-        (planning.kv_persist_path.is_some(), "--kv-persist"),
         (planning.slot_spill_budget.is_some(), "--slot-spill-budget"),
     ] {
         anyhow::ensure!(!set, "Inkling public serving does not support {name}");

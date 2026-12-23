@@ -1,6 +1,6 @@
 //! Synchronous conversation images, not layer blocks (the deepseek4_anchor
-//! persistence model). One writer, up to the four reclaimed entries of a
-//! single slot. Count even the old destination and private pending file at
+//! persistence model). One writer, up to sixteen root/latest entries across
+//! eight slots. Count even the old destination and private pending file at
 //! write peak. Neither a request nor the cache directory supplies the MAC key.
 use super::*;
 use crate::core::bounded_file::StableDirectory;
@@ -13,7 +13,10 @@ use std::{
     time::SystemTime,
 };
 
-const FILES: [&str; 4] = ["0.k1", "1.k1", "2.k1", "3.k1"];
+const FILES: [&str; 16] = [
+    "0.k1", "1.k1", "2.k1", "3.k1", "4.k1", "5.k1", "6.k1", "7.k1", "8.k1", "9.k1", "10.k1",
+    "11.k1", "12.k1", "13.k1", "14.k1", "15.k1",
+];
 const PENDING: &str = ".pending";
 const MAGIC: &[u8; 8] = b"INKK1\0\x01\0";
 const TAG: usize = 32;
@@ -210,11 +213,11 @@ impl Directory {
 /// is a bounded candidate length. The tag covers that length, every control,
 /// every original ID, the independently computed chain key, the complete
 /// media binding when present, 48*6 planes and the last-logit journal.
-/// Text-only frames retain their exact G3 format. The consumer determines
+/// Named text-only frames retain their exact G3 format. The consumer determines
 /// whether the extra digest is required; no file chooses a shape or allocation.
 struct Frame<'a> {
     identity: &'a [u8],
-    session: Hash,
+    session: Namespace,
     prefix: Hash,
     binding: Option<Hash>,
     ids: &'a [u32],
@@ -222,7 +225,12 @@ struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    fn new(t: &Target<'_>, identity: &'a [u8], session: Hash, input: Prefix<'a>) -> Result<Self> {
+    fn new(
+        t: &Target<'_>,
+        identity: &'a [u8],
+        session: Namespace,
+        input: Prefix<'a>,
+    ) -> Result<Self> {
         let layout = Layout::at(t, input.ids.len())?;
         Ok(Self {
             identity,
@@ -239,7 +247,7 @@ impl<'a> Frame<'a> {
             MAGIC.len(),
             8,
             self.identity.len(),
-            2 * TAG,
+            self.session.bytes().len() + TAG,
             self.binding.as_ref().map_or(0, size_of_val),
             size_of_val(self.ids),
             self.layout.bytes,
@@ -256,16 +264,14 @@ impl<'a> Frame<'a> {
     fn same_prefix(&self, file: &File) -> bool {
         use std::os::unix::fs::FileExt;
         let mut keys = [0; 3 * TAG];
-        let bytes = if self.binding.is_some() {
-            3 * TAG
-        } else {
-            2 * TAG
-        };
+        let session = self.session.bytes();
+        let end = session.len() + TAG;
+        let bytes = end + self.binding.as_ref().map_or(0, size_of_val);
         file.read_exact_at(&mut keys[..bytes], (16 + self.identity.len()) as u64)
             .is_ok()
-            && keys[..TAG] == self.session
-            && keys[TAG..2 * TAG] == self.prefix
-            && self.binding.is_none_or(|digest| keys[2 * TAG..] == digest)
+            && keys[..session.len()] == *session
+            && keys[session.len()..end] == self.prefix
+            && self.binding.is_none_or(|digest| keys[end..bytes] == digest)
     }
 
     fn emit(&self, key: &Hash, file: &mut File, views: &[&[u16]]) -> Result<()> {
@@ -273,7 +279,7 @@ impl<'a> Frame<'a> {
         mac.write(file, MAGIC)?;
         mac.write(file, &(self.ids.len() as u64).to_le_bytes())?;
         mac.write(file, self.identity)?;
-        mac.write(file, &self.session)?;
+        mac.write(file, self.session.bytes())?;
         mac.write(file, &self.prefix)?;
         if let Some(binding) = &self.binding {
             mac.write(file, binding)?;
@@ -297,7 +303,7 @@ impl<'a> Frame<'a> {
         mac.inner.update(MAGIC);
         mac.inner.update((self.ids.len() as u64).to_le_bytes());
         mac.expect(file, self.identity)?;
-        mac.expect(file, &self.session)?;
+        mac.expect(file, self.session.bytes())?;
         mac.expect(file, &self.prefix)?;
         if let Some(binding) = &self.binding {
             mac.expect(file, binding)?;
@@ -373,6 +379,7 @@ impl Archive {
         let root = dir.try_clone()?;
         root.try_lock().context("Inkling archive already in use")?;
         let disk = Directory { root, budget, key };
+        disk.entries()?;
         disk.clear_pending()?;
         Ok(Self(Rc::new(disk)))
     }
@@ -398,7 +405,7 @@ impl Archive {
         &self,
         t: &Target<'_>,
         identity: &[u8],
-        session: Hash,
+        session: Namespace,
         input: Prefix<'_>,
         snapshot: Snapshot<'_>,
     ) -> Result<Option<Publication>> {
@@ -433,7 +440,7 @@ impl Archive {
         &self,
         t: &mut Target<'_>,
         identity: &[u8],
-        session: Hash,
+        session: Namespace,
         input: Prefix<'_>,
         quota: usize,
         minimum: usize,

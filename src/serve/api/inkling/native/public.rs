@@ -147,6 +147,31 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
     );
 }
 
+struct Persistence<'a> {
+    root: &'a Path,
+    budget: u64,
+    key: [u8; 32],
+}
+
+fn persistence(root: Option<&Path>, budget: Option<u64>) -> Result<Option<Persistence<'_>>> {
+    let Some(root) = root else { return Ok(None) };
+    ensure!(
+        !root.as_os_str().is_empty(),
+        "--kv-persist PATH cannot be empty"
+    );
+    let budget = budget.filter(|&bytes| bytes > 0).unwrap_or(u64::MAX);
+    let key = env::var_os("HF2Q_INKLING_ARCHIVE_KEY_FILE")
+        .context("Inkling --kv-persist requires HF2Q_INKLING_ARCHIVE_KEY_FILE")?;
+    let key = archive_key(root, Path::new(&key))?;
+    let directory = archive_root(root)?.join("inkling2-loop-g3-v1");
+    match directory.symlink_metadata() {
+        Ok(meta) => ensure!(meta.is_dir(), "invalid Inkling spill directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(Persistence { root, budget, key }))
+}
+
 /// `hf2q info`: the checks and the plan of `serve`, without loading weights.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn info_public(
@@ -158,9 +183,11 @@ pub(crate) fn info_public(
     context_explicit: bool,
     slots: usize,
     kv_ceiling: Option<u64>,
+    persist_budget: Option<u64>,
 ) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
+    let _persistence = persistence(args.planning.kv_persist_path.as_deref(), persist_budget)?;
     vocabulary(file, None)?;
     let glp = args
         .glp
@@ -212,6 +239,12 @@ pub(crate) fn serve_public(
 ) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
+    let archive = persistence(
+        app.engine_config_template.kv_persist_dir.as_deref(),
+        Some(app.engine_config_template.kv_persist_budget_bytes),
+    )?
+    .map(|config| Archive::open(config.root, config.budget, config.key))
+    .transpose()?;
     let path = args.model.as_deref().context("missing Inkling model")?;
     let slots = match app.config.engine_mode {
         super::super::super::engine::EngineMode::SerialFifo => 1,
@@ -310,7 +343,7 @@ pub(crate) fn serve_public(
         app,
         context,
         slots,
-        false,
+        archive.is_some(),
         gate,
         Defaults::default(),
         vocab.clone(),
@@ -351,7 +384,7 @@ pub(crate) fn serve_public(
     });
     let result = admission::serve(targets, |targets| {
         schedule::run(
-            targets, tower, None, &mut jobs, &vocab, &stopping, &mut None, &mut None,
+            targets, tower, archive, &mut jobs, &vocab, &stopping, &mut None, &mut None,
         )
     })
     .and_then(|()| {

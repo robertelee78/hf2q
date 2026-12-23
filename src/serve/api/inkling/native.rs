@@ -28,17 +28,45 @@ fn archive(args: &InklingControlArgs) -> Result<Option<Archive>> {
         (Some(root), Some(key), Some(n)) => (root, key, n),
         _ => anyhow::bail!("archive requires a key and a byte quota"),
     };
+    Ok(Some(Archive::open(root, budget, archive_key(root, key)?)?))
+}
+
+// Resolve an absent destination without creating it: `info` validates the
+// same key/root policy as serve while remaining a read-only preview.
+fn archive_root(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => {
+            ensure!(path.is_dir(), "Inkling archive root is not a directory");
+            Ok(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let absolute = std::path::absolute(path)?;
+            let parent = absolute
+                .parent()
+                .context("missing Inkling archive parent")?;
+            Ok(archive_root(parent)?.join(
+                absolute
+                    .file_name()
+                    .context("invalid Inkling archive root")?,
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn archive_key(root: &std::path::Path, key: &std::path::Path) -> Result<[u8; 32]> {
     ensure!(
-        !key.canonicalize()?.starts_with(root.canonicalize()?),
+        !key.canonicalize()?.starts_with(archive_root(root)?),
         "keep Inkling recovery key outside the archive"
     );
     let bytes = crate::core::bounded_file::read_bounded_regular_nofollow(key, 32)?
-        .context("missing Inkling recovery key")?;
-    let key = bytes
+        .context("missing or unstable Inkling recovery key")?;
+    let key: [u8; 32] = bytes
         .as_slice()
         .try_into()
         .context("expected a 32-byte recovery key")?;
-    Ok(Some(Archive::open(root, budget, key)?))
+    ensure!(key != [0; 32], "missing Inkling recovery key");
+    Ok(key)
 }
 
 /// One decision immediately after an assistant marker. Record the raw
@@ -71,6 +99,30 @@ impl TokenRecord<'_> {
             serde_json::to_writer(&mut writer, &self)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            // Ordinary diagnostics deliberately exclude the source control's
+            // optional numerical header evidence. Borrow IDs, never clone them.
+            #[derive(serde::Serialize)]
+            struct Record<'a> {
+                kind: &'static str,
+                id: &'a str,
+                stage: &'static str,
+                ids: &'a [u32],
+                cached: usize,
+                terminal: Option<u32>,
+                recovery: Option<Receipt>,
+            }
+            let record = Record {
+                kind: "tokens",
+                id: self.id,
+                stage: self.stage,
+                ids: self.ids,
+                cached: self.cached,
+                terminal: self.terminal,
+                recovery: self.recovery,
+            };
+            tracing::debug!(inkling_record = %serde_json::to_string(&record)?, "Inkling execution");
         }
         Ok(())
     }
@@ -121,6 +173,7 @@ fn serve_once(
     let mut app = AppState::new(config);
     app.engine_config_template.glp_reference = args.glp.clone();
     app.engine_config_template.glp_alpha = args.glp_alpha;
+    let archive = archive(args)?;
     let load = || -> Result<_> {
         check_gate()?;
         let policy = app.engine_config_for_path(&args.model)?;
@@ -161,7 +214,6 @@ fn serve_once(
     if let Some((_, _, report)) = &mut placed {
         gate.publish(report.take());
     }
-    let archive = archive(args)?;
     let vocab = Arc::new(Vocabulary::new(InklingTokenizer::load(&args.source)?)?);
     let (router, mut jobs) = activate(
         app.clone(),

@@ -82,7 +82,7 @@ impl Active<'_> {
         if self.decode.is_none() {
             execution.retain(&job.req.prompt)?;
             if job.req.budget == 0 && job.req.sampling.max_tokens >= 8 {
-                execution.retain_image_undo()?;
+                execution.retain_prompt_undo()?;
             }
             self.decode = Some(Instant::now());
         }
@@ -450,9 +450,72 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;
         }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            #[derive(serde::Serialize)]
+            struct Record<'a> {
+                kind: &'static str,
+                id: &'a str,
+                round: u64,
+                slot: u32,
+                generation: u64,
+                phase: &'static str,
+                before: usize,
+                after: usize,
+                pending: bool,
+                cancelled: bool,
+                finished: bool,
+                generated: usize,
+                cached: usize,
+                stages: usize,
+                cap: usize,
+                joint: Option<(&'a joint::Width, usize)>,
+            }
+            let record = Record {
+                kind: "service",
+                id: &a.job.id,
+                round: self.round,
+                slot: handle.slot_id.0,
+                generation: handle.generation,
+                phase: if prefill { "prefill" } else { "decode" },
+                before,
+                after: execution.target().position(),
+                pending: a.pending,
+                cancelled,
+                finished,
+                generated: a.decoder.generated.len(),
+                cached: a.cached,
+                stages,
+                cap,
+                joint,
+            };
+            tracing::debug!(inkling_record = %serde_json::to_string(&record)?, "Inkling execution");
+        }
         if finished {
-            lane.idle =
-                Some(execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?);
+            let (target, recovery) =
+                execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?;
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                #[derive(serde::Serialize)]
+                struct Record<'a> {
+                    kind: &'static str,
+                    id: &'a str,
+                    slot: u32,
+                    generation: u64,
+                    published: bool,
+                    cursor: usize,
+                    retained_cursor: Option<usize>,
+                }
+                let record = Record {
+                    kind: "commit",
+                    id: &a.job.id,
+                    slot: handle.slot_id.0,
+                    generation: handle.generation,
+                    published: a.publish,
+                    cursor: target.position(),
+                    retained_cursor: recovery.retained_cursor(target),
+                };
+                tracing::debug!(inkling_record = %serde_json::to_string(&record)?, "Inkling execution");
+            }
+            lane.idle = Some((target, recovery));
             if a.publish {
                 lane.retained = a
                     .job

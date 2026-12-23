@@ -459,12 +459,16 @@ def main():
     compare.add_argument('--before', required=True, type=Path, nargs=5)
     compare.add_argument('--after', required=True, type=Path, nargs=5)
     compare.add_argument('--out', required=True, type=Path)
+    from omp_port_cohort import add_commands, capture_cohort, replay_wave
+    from omp_port_restart import resume_cohort
+    add_commands(commands)
     args = parser.parse_args()
-    if args.action == 'capture':
+    if args.action in ('capture', 'capture-cohort', 'resume-cohort', 'replay-wave'):
         def terminate(signum, frame):
             raise KeyboardInterrupt('terminated')
         signal.signal(signal.SIGTERM, terminate)
-        capture(args)
+        {'capture': capture, 'capture-cohort': capture_cohort, 'resume-cohort': resume_cohort,
+         'replay-wave': replay_wave}[args.action](args)
     else:
         require(not args.out.exists(), 'comparison output already exists')
         result = {'schema': SCHEMA, 'status': 'fail', 'before': [str(p) for p in args.before], 'after': [str(p) for p in args.after]}

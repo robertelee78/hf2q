@@ -33,6 +33,42 @@ impl PanelRequest {
         Ok(Self(req, images))
     }
 
+    pub(crate) fn prepare_named(
+        control: &GreedyControl,
+        wire: &[u8],
+        context: usize,
+        prompt: &[u32],
+        model: &str,
+    ) -> Result<Self> {
+        let mut req = request::prepare_named(
+            wire,
+            context,
+            &Defaults::default(),
+            &control.0,
+            &Default::default(),
+            |name| name == model,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid recorded request: {e:?}"))?;
+        ensure!(
+            req.prompt == prompt,
+            "recorded native prompt differs from request"
+        );
+        ensure!(
+            req.sampling.temperature == 0. || req.sampling.seed.is_some(),
+            "sampled recording requires an explicit seed"
+        );
+        let images = std::mem::take(&mut req.images)
+            .into_iter()
+            .map(request::EncodedMedia::decode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("invalid recorded image: {e:?}"))?;
+        Ok(Self(req, images))
+    }
+
+    pub(crate) fn recovery_limits(&self) -> (usize, usize) {
+        (self.0.budget, self.0.sampling.max_tokens)
+    }
+
     pub(crate) fn images(&self) -> impl ExactSizeIterator<Item = (usize, Image<'_>)> {
         self.1.iter().map(|m| (m.start, m.view()))
     }

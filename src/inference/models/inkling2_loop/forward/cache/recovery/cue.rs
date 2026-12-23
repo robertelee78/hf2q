@@ -28,10 +28,9 @@ impl Turn<'_, '_> {
     }
 
     /// The next committed row replaces the prompt's destructive undo.
-    /// Save just that journal, only when a media archive might need it.
-    pub(crate) fn retain_image_undo(&mut self) -> Result<()> {
-        if self.media.is_empty()
-            || self.owner.archive.is_none()
+    /// Save just that journal when the latest archived prompt might need it.
+    pub(crate) fn retain_prompt_undo(&mut self) -> Result<()> {
+        if self.owner.archive.is_none()
             || self
                 .anchor
                 .as_ref()
@@ -60,12 +59,6 @@ impl Turn<'_, '_> {
     }
 
     pub(crate) fn retain_cue(&mut self, max_tokens: usize) -> Result<()> {
-        // A fresh archived prompt needs the divergent-return path to spill
-        // the live branch and persist the next prompt for reload. If spill
-        // fails, retain() keeps the original parent and we need the cue again.
-        if self.anchor.is_some() && self.owner.archive.is_some() && self.media.is_empty() {
-            return Ok(());
-        }
         let Some(free) = self.cue_quota() else {
             return Ok(());
         };
