@@ -1,7 +1,7 @@
 ---
 schema: "agent-memory/v1"
 project-id: "479fefc0-3903-4e30-b7fd-877c69979b81"
-router-updated: "2026-12-10T21:21:27.038434+00:00"
+router-updated: "2026-12-23T04:43:23.838025+00:00"
 canonical-remote: "repo://github.com/robertelee78/hf2q"
 ---
 # Project memory
@@ -41,6 +41,8 @@ Router time describes this map, not every file's revision.
 | [history/events/4b10d7dd-53f7-46fa-a3bf-54d543e4d001.md](<history/events/4b10d7dd-53f7-46fa-a3bf-54d543e4d001.md>) | Admission history for the Metal tensor availability rule | repository | active | When auditing how the Metal tensor availability rule was recorded |
 | [topics/50028ca7-da1b-4ab7-9000-a9624ba39e84.md](<topics/50028ca7-da1b-4ab7-9000-a9624ba39e84.md>) | Raw-checkpoint numeric rejection versus pinned peer implementation fidelity | repository | active | When diagnosing Qwen DFlash2 AF4 numeric failures or proposing a different oracle |
 | [history/events/35b42891-1170-4efb-9e9b-27632176ce93.md](<history/events/35b42891-1170-4efb-9e9b-27632176ce93.md>) | Evidence and admission history for the scoped peer native numeric control | repository | active | When reviewing the origin, constraints or later correction of this numerical finding |
+| [topics/e99a1547-3885-495b-9082-34415f793fbd.md](<topics/e99a1547-3885-495b-9082-34415f793fbd.md>) | A test stays only if it proves the product the way a user uses it | repository | active | Before writing, keeping, fixing or running tests, and when deciding what proves a change |
+| [topics/07c553a2-9b98-4d30-a6c3-985f9ed6b7ea.md](<topics/07c553a2-9b98-4d30-a6c3-985f9ed6b7ea.md>) | Simplest thing first: no Rube Goldberg machines, no footguns, best user experience | repository | active | Before designing a change, adding a check or option, or reviewing a plan |
 
 ## Omitted contexts
 
