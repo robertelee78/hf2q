@@ -3578,6 +3578,16 @@ Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
 
+**Result, 2026-12-23: kept, for one agent only.** M5 Ultra, Unsloth UD-Q4_K_XL and its BF16 drafter, four slots, other builds using the CPU. The new rule applies only while exactly one agent decodes; with two or more, length and noise follow the previous policy.
+
+- Rule: length from the drafter's confidence and each guess's lead over its runner-up, 0.75 of the shared noise and measured round costs. On the M5 Ultra the lead is an approximation: a runner-up in the winner's own group of 128 tokens is missed. That can lengthen a draft, never change the text. No kernel changed.
+- **Decided on prompts the choice never saw:** 12 new prompts, two alternating pairs, 500 tokens each. Thinking and prose +6.6% and +2.3%, pooled +4.5% (95% interval over prompts +2.3% to +6.8%); code +4.0% and +1.9%. Text was identical.
+- Replay criterion: exact rounds, and speed within 5% for the current rule and widths one, three and five. Rounds matched exactly. Speed was within 1% for the current rule and within 5% at width three. Width one missed on one prompt in one of two runs (10%). **Width five missed in both runs, by up to 15%**, so the speed criterion was not met. The owner's coordinator accepted this because live pairs are better evidence.
+- The recording (24 prompts, 11,906 tokens) estimated +6.4%, but about 40 variants were compared on the 12 prompts that decided it, so that figure is flattered. Six live pairs on those same prompts gave a median of +6.0% (range 1.5% to 9.2%), code +0.1%, with the same text with drafting on and off.
+- With four agents the rule slowed code by a median 4.4%, because longer drafts lengthen the round everyone shares. That is why it is limited to one agent. One four-agent pair after the limit: total +0.9%, code -0.6%, same text.
+- Real six-turn omp coding task on the build merged with R12: completed, files and tests correct, 14.9 s against 14.8 s with the old rule. That task is mostly copied code at full draft length, so it shows no harm rather than a gain.
+- Not measured: one-slot serving, which uses the same rule but was refused for memory at the default context on this host, and other quantizations.
+
 ### R2. Keep several long prompts responsive
 
 Outcome: Several agents that start together, or a short request that arrives during a long prompt, get their first token sooner.
@@ -3625,6 +3635,11 @@ Predecessors: D4, G5.
 Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
+
+**Result, 2026-12-23: measured no; nothing was built.** M5 Ultra, UD-Q4_K_XL, four agents, 12 prompts of 500 tokens per run.
+
+- Fixed depth caps (one run): one guess -8.3%, two -0.4%, three -0.4% in total speed. All are below 2%, so depth pricing is dropped.
+- Group encoding (two runs each, opposite order): putting all lanes in one group of up to 12 or 24 rows made each step 21 to 25 ms slower at equal rows, because the groups no longer overlap, and changed the text. The stop rule needs a saving of at least 4 ms. A kernel that shares only the dense work while keeping the groups was not built; a fit to today's steps puts its ceiling near 7 ms.
 
 ### R4. Give one honest answer about every file
 
