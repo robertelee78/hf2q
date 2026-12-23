@@ -32,7 +32,6 @@ fn reserve(physical: u64) -> u64 {
 /// that a coding agent has no room, and leaving images out saves more.
 const LEAST: usize = 8192;
 const LEAST_WITH_IMAGES: usize = 65_536;
-const KV_CEILING: &str = "all slots exceed the aggregate KV cache budget";
 /// Start of the line that tells why there are no images.
 const IMAGES_OFF: &str = "Images and video: off; ";
 const WITHHELD: &str =
@@ -143,7 +142,7 @@ impl Limits {
             .kv_ceiling
             .is_some_and(|cap| terms.all_slots_committed > cap)
         {
-            Some(KV_CEILING)
+            Some("all slots exceed the aggregate KV cache budget")
         } else if terms.largest_buffer > self.live.max_buffer_bytes {
             Some("individual allocation exceeds Metal maxBufferLength")
         } else if terms.peak > self.host_remaining {
@@ -194,15 +193,17 @@ impl std::error::Error for Refused {}
 impl Refused {
     fn without_images(&self) -> String {
         let (limits, peak) = (&self.decision.limits, self.decision.bytes.peak);
-        let more = |limit: u64| gib(peak.saturating_sub(limit));
-        let need = if peak > limits.working_set_remaining {
-            format!("{} more than macOS lets the GPU use", more(limits.working_set_remaining))
-        } else if peak > limits.host_remaining {
-            format!("{} more free memory", more(limits.host_remaining))
+        let limit = limits.effective_peak_limit;
+        // Rounded up, so that this much is enough.
+        let more = (peak.saturating_sub(limit) as f64 / GIB * 10.0).ceil() / 10.0;
+        let what = if limit == limits.host_remaining {
+            "more free memory"
+        } else if limit == limits.working_set_remaining {
+            "more than macOS lets the GPU use"
         } else {
-            format!("a memory budget that is {} larger", more(limits.pool_remaining))
+            "more than the memory budget for models"
         };
-        format!("the projector does not fit in memory beside this model; images need {need}")
+        format!("the projector does not fit in memory beside this model; images need {more:.1} GiB {what}")
     }
 }
 
@@ -289,10 +290,10 @@ struct Fixed {
 
 /// Contexts and slot counts to try, best first. Coding agents need long
 /// contexts more than parallel ones, so slots are given up before 128K is.
-fn attempts(context: usize, slots: u32, fixed: Fixed) -> Vec<(usize, u32)> {
+fn attempts(context: usize, slots: u32, fixed: Fixed, shortest: usize) -> Vec<(usize, u32)> {
     const AMPLE: usize = 131_072;
     let contexts: Vec<_> = std::iter::successors(Some(context), |&n| {
-        (!fixed.context && n / 2 >= LEAST).then_some(n / 2)
+        (!fixed.context && n > shortest).then_some((n / 2).max(shortest))
     })
     .collect();
     let least = if fixed.slots { slots } else { 1 };
@@ -315,7 +316,7 @@ fn admit(
     config: &EngineConfig,
     fixed: Fixed,
     pool: Option<u64>,
-    least: usize,
+    shortest: usize,
 ) -> Result<(Decision, Reservation)> {
     validate_options(config)?;
     let context = operator_settings::resolve_context_for_gguf(files.text(), config.requested_context)
@@ -335,16 +336,13 @@ fn admit(
         let most = largest_picture(physical);
         super::api::qwen4::media_memory(most, slots) + most as u64 * PATCH_BYTES
     });
-    let mut last: Option<anyhow::Error> = None;
-    let context = context.effective_tokens as usize;
-    let least = least.min(context);
-    for (context, slots) in attempts(context, requested_slots(config), fixed) {
-        // A KV ceiling asks for a small context whatever else is loaded.
-        let ceiling = last.as_ref().and_then(|e| e.downcast_ref::<Refused>())
-            .is_some_and(|refused| refused.reason == KV_CEILING);
-        if context < least && !ceiling {
-            break;
-        }
+    let mut last = None;
+    for (context, slots) in attempts(
+        context.effective_tokens as usize,
+        requested_slots(config),
+        fixed,
+        shortest,
+    ) {
         let candidate = Candidate {
             profile: Profile {
                 weights,
@@ -370,7 +368,7 @@ fn admit(
     Err(last.context("no Qwen4 slot requested")?)
 }
 
-/// A projector that hf2q found by itself, or a draft in a file of its own,
+/// A draft in a file of its own, or a projector that hf2q found by itself,
 /// must not stop a model that fits without it.
 fn fit(
     mut files: Files,
@@ -380,33 +378,41 @@ fn fit(
     images_asked_for: bool,
     notes: &mut Vec<String>,
 ) -> Result<(Arc<Files>, Decision, Reservation)> {
-    if files.projector().is_some() && !images_asked_for {
-        let whole = Arc::new(files);
-        let error = match admit(&whole, path, config, fixed, None, LEAST_WITH_IMAGES) {
-            Ok((decision, reservation)) => return Ok((whole, decision, reservation)),
+    let own = |files: Arc<Files>| Arc::into_inner(files).context("Qwen4 files are in use");
+    let may_drop_images = !images_asked_for && files.projector().is_some();
+    // Whoever limits the KV cache wants a short context, with or without images.
+    let mut shortest = match config.kv_cache_budget_bytes {
+        None | Some(0) if may_drop_images => LEAST_WITH_IMAGES,
+        _ => LEAST,
+    };
+    loop {
+        let shared = Arc::new(files);
+        let mut error = match admit(&shared, path, config, fixed, None, shortest) {
+            Ok((decision, reservation)) => return Ok((shared, decision, reservation)),
             Err(error) => error,
         };
+        files = own(shared)?;
+        if let Some(draft) = files.drop_draft() {
+            let shared = Arc::new(files);
+            match admit(&shared, path, config, fixed, None, shortest) {
+                Ok((decision, reservation)) => {
+                    notes.retain(|note| !note.starts_with("Drafting:"));
+                    notes.push("Drafting: off; the draft (MTP) block does not fit in memory with the model".into());
+                    return Ok((shared, decision, reservation));
+                }
+                Err(refused) => error = refused,
+            }
+            files = own(shared)?.with_draft(draft)?;
+        }
+        if !may_drop_images || files.projector().is_none() {
+            return Err(error);
+        }
         let reason = error.downcast::<Refused>()?.without_images();
-        files = Arc::into_inner(whole).context("Qwen4 files are in use")?.with_projector(None);
         notes.retain(|note| !note.starts_with("Images and video:"));
         notes.insert(0, format!("{IMAGES_OFF}{reason}"));
+        files = files.with_projector(None);
+        shortest = LEAST;
     }
-    let files = Arc::new(files);
-    let error = match admit(&files, path, config, fixed, None, LEAST) {
-        Ok((decision, reservation)) => return Ok((files, decision, reservation)),
-        Err(error) => error,
-    };
-    let Some(mut files) = Arc::into_inner(files) else {
-        return Err(error);
-    };
-    if !files.drop_draft() {
-        return Err(error);
-    }
-    let files = Arc::new(files);
-    let (decision, reservation) = admit(&files, path, config, fixed, None, LEAST)?;
-    notes.retain(|note| !note.starts_with("Drafting:"));
-    notes.push("Drafting: off; the draft (MTP) block does not fit in memory with the model".into());
-    Ok((files, decision, reservation))
 }
 
 fn resolve(

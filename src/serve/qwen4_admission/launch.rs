@@ -109,6 +109,8 @@ pub(in crate::serve) fn serve(
             eprintln!("{note}");
         }
         eprintln!("When a conversation outgrows the context, requests are refused.");
+    } else if let Some(reason) = &images_off {
+        tracing::warn!("{IMAGES_OFF}{reason}");
     }
     decision.pin(&mut config);
     let model = qwen4::Model {
