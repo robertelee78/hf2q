@@ -56,6 +56,7 @@ impl VerifiedSet {
 
 #[derive(serde::Deserialize)]
 struct Directory {
+    producer: String,
     tensors: Vec<StoredTensor>,
 }
 
@@ -72,9 +73,9 @@ fn verify(bundle: &ResolvedSplitBundle, authenticate: bool) -> Result<([GgufFile
     let data = bundle
         .member(INKLING_RECEIPT)?
         .read_binding(&manifest.evidence[0], RECEIPT_BOUND)?;
-    let Directory { tensors } = serde_json::from_slice(&data)?;
+    let Directory { producer, tensors } = serde_json::from_slice(&data)?;
     ensure!(
-        data == receipt(manifest, &tensors)?,
+        data == receipt(manifest, &tensors, &producer)?,
         "Inkling receipt identity mismatch"
     );
     let companion = |role| {

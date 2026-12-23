@@ -69,10 +69,6 @@ pub(super) fn check(
     ensure!(size <= 32 << 20, "oversized Inkling directory");
     let mut header = vec![0; size as usize];
     file.read_exact_at(&mut header, 0)?;
-    ensure!(
-        gguf.metadata_string(KEY_PRODUCER_VERSION) == Some(PRODUCER),
-        "wrong Inkling producer"
-    );
     let mut bind = |key| {
         canonical(
             &mut header,

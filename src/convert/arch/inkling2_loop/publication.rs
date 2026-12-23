@@ -308,7 +308,7 @@ struct Receipt<'a> {
     schema: &'static str,
     generation: &'a str,
     profile: &'static str,
-    producer: &'static str,
+    producer: &'a str,
     compatibility: &'static str,
     source_repo: &'static str,
     source_revision: &'static str,
@@ -318,7 +318,11 @@ struct Receipt<'a> {
     tensors: &'a [StoredTensor],
 }
 
-fn receipt(manifest: &SplitBundleManifest, tensors: &[StoredTensor]) -> Result<Vec<u8>> {
+fn receipt(
+    manifest: &SplitBundleManifest,
+    tensors: &[StoredTensor],
+    producer: &str,
+) -> Result<Vec<u8>> {
     let inputs = [
         MAIN.name,
         MTP.name,
@@ -340,7 +344,7 @@ fn receipt(manifest: &SplitBundleManifest, tensors: &[StoredTensor]) -> Result<V
         schema: "hf2q.inkling2.tensors.v1",
         generation: &manifest.generation,
         profile: INKLING_PROFILE,
-        producer: PRODUCER,
+        producer,
         compatibility: COMPATIBILITY,
         source_repo: REPO,
         source_revision: REVISION,
@@ -457,7 +461,7 @@ pub(crate) fn convert(
         companions,
         evidence: Vec::new(),
     };
-    let data = receipt(&manifest, &tensors)?;
+    let data = receipt(&manifest, &tensors, PRODUCER)?;
     let record = BundleFileRecord {
         name: INKLING_RECEIPT.into(),
         bytes: data.len() as u64,
