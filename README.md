@@ -1236,11 +1236,16 @@ release:
 - *Differ:* the weights are changed, as in an abliterated model, or belong to
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
-  `--glp` still uses the tested file, and the startup line says that the model
-  could not be confirmed as the original release.
+  `--glp` still uses the tested file where that file's entry allows it, as for
+  Flash-1214, and the startup line says that the model could not be confirmed as
+  the original release. Families whose other releases look the same at low bits
+  do not allow it.
+- *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
+  too little of the file.
 
-When the weights differ, or hf2q has no tested file for the model, bare `--glp`
-stops with one line and you name a file instead. The check does not see experts, norms or
+When the weights differ, hf2q cannot tell, or there is no tested file to use,
+bare `--glp` stops with one line that says how to name a file instead. The
+check does not see experts, norms or
 embeddings. Tested file today: Flash-1214.
 
 A file you name is your choice. If it does not say which model it is for, you
