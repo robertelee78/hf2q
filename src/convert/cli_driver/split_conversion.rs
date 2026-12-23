@@ -9,8 +9,8 @@ use crate::core::split_artifact::{
     SPLIT_MANIFEST_FILE,
 };
 
-const PROJECTOR: &str = "mmproj.gguf";
-const STORED_EVIDENCE: &str = "conversion.tensor-receipt.json";
+pub(super) const PROJECTOR: &str = "mmproj.gguf";
+pub(super) const STORED_EVIDENCE: &str = "conversion.tensor-receipt.json";
 const MAX_MEMBER_BYTES: u64 = 50_000_000_000;
 
 fn error(detail: impl std::fmt::Display) -> ConvertError {
@@ -128,13 +128,14 @@ impl SplitContext {
             )));
         }
         ensure_output_parent(&args.output)?;
+        // Clears an earlier unfinished run first, so its space counts as free.
+        let workspace = GenerationWorkspace::create(&args.output).map_err(error)?;
         crate::input::hf_download::check_conversion_output_preflight(
             "DeepSeek-V4.1 split projector",
             &args.output,
             projector_bytes,
         )
         .map_err(ConvertError::HfDownload)?;
-        let workspace = GenerationWorkspace::create(&args.output).map_err(error)?;
         let generation = workspace.transaction_id().to_owned();
         let (projector, projector_peak) = if let (Some(source), Some(plan)) =
             (projector_source, projector_plan)

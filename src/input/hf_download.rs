@@ -608,7 +608,7 @@ pub fn check_disk_preflight(
 fn get_available_space_for_path(path: &std::path::Path) -> Option<u64> {
     // Walk up to an existing ancestor
     let existing = {
-        let mut p = path.to_path_buf();
+        let mut p = std::path::absolute(path).ok()?;
         loop {
             if p.exists() {
                 break p;
@@ -620,7 +620,6 @@ fn get_available_space_for_path(path: &std::path::Path) -> Option<u64> {
         }
     };
 
-    // Mount points are absolute, so a relative output matched none of them.
     let existing = existing.canonicalize().ok()?;
 
     use sysinfo::Disks;
@@ -1244,14 +1243,42 @@ fn resolve_url(
     Ok(url)
 }
 
-/// Whether a resolved cache file lies in the repository's own blob folder or
-/// elsewhere in the cache. Newer `hf` versions keep large files in one `blobs`
+/// Whether a resolved file lies in the Hugging Face cache that holds
+/// `repository_cache`. Newer `hf` versions keep large files in one `blobs`
 /// folder shared by all repositories.
 pub(crate) fn in_hub_cache(repository_cache: &Path, blob: &Path) -> bool {
-    [Some(repository_cache.join("blobs")), repository_cache.parent().map(Path::to_path_buf)]
-        .into_iter()
-        .flatten()
-        .any(|root| root.canonicalize().is_ok_and(|root| blob.starts_with(root)))
+    repository_cache
+        .canonicalize()
+        .is_ok_and(|repository| repository.parent().is_some_and(|cache| blob.starts_with(cache)))
+}
+
+/// Refuse a cache snapshot with a link that leads out of the cache. Any other
+/// directory is the user's own, and may link wherever they like.
+pub(crate) fn check_snapshot_links(directory: &Path) -> std::io::Result<()> {
+    let directory = directory.canonicalize()?;
+    let repository = directory.ancestors().find(|path| {
+        path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("models--"))
+    });
+    let Some(repository) = repository.filter(|path| directory.starts_with(path.join("snapshots")))
+    else {
+        return Ok(());
+    };
+    let mut pending = vec![directory.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if entry.path().canonicalize().is_ok_and(|file| !in_hub_cache(repository, &file)) {
+                return Err(std::io::Error::other(format!(
+                    "{} links to a file outside the Hugging Face cache",
+                    entry.path().display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `blob` is the file this repository's cache holds under `sha256`.

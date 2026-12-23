@@ -462,6 +462,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
         // exit-3 is the documented signal.
         Command::Cache(args) => serve::cmd_cache(args).map_err(AppError::Input),
         Command::Convert(args) => {
+            if let Some(source) = args.hf_dir.as_deref().filter(|dir| dir.is_dir()) {
+                input::hf_download::check_snapshot_links(source)
+                    .map_err(|error| AppError::Input(error.into()))?;
+            }
             if let Some(family) = &args.experimental_family {
                 let convert = if family == arch::entries::inkling2_loop::ENTRY.arch {
                     convert::arch::inkling2_loop::convert
@@ -1022,12 +1026,21 @@ fn cmd_convert(
                     args.mmproj,
                 )
             });
-            crate::input::hf_download::check_native_source_conversion_plan(
+            if let Err(error) = crate::input::hf_download::check_native_source_conversion_plan(
                 &source_plan,
                 &planned_output,
                 planned_output_bytes,
-            )
-            .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
+            ) {
+                if args.dry_run {
+                    eprintln!(
+                        "hf2q convert dry-run: {}@{} selector={quant_name} output={planned_output_bytes} bytes",
+                        source_plan.repository, source_plan.revision
+                    );
+                    eprintln!("hf2q convert dry-run: the real run would stop here: {error}");
+                    return Ok(());
+                }
+                return Err(AppError::Conversion(anyhow::anyhow!("{error}")));
+            }
             let progress = crate::progress::ProgressReporter::new();
             let pinned = crate::input::hf_reference::HfModelReference::parse(
                 &source_plan.repository,
@@ -1037,6 +1050,8 @@ fn cmd_convert(
             let downloaded = crate::input::hf_download::download_model_reference(pinned, &progress)
                 .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
             let (path, resolved, manifest) = downloaded.into_parts();
+            crate::input::hf_download::check_snapshot_links(&path)
+                .map_err(|error| AppError::Conversion(error.into()))?;
             let verified = crate::input::integrity::verify_conversion_manifest(
                 resolved.repo_id(),
                 resolved.revision(),
@@ -1666,7 +1681,7 @@ fn prepare_remote_conversion_lease(
             .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?,
         )
     };
-    if no_clobber && !dry_run && output_kind != ConversionOutputKind::Split {
+    if !dry_run && (no_clobber || output_kind == ConversionOutputKind::Split) {
         crate::convert::recover_conversion_publication(&output)
             .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
     }

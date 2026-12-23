@@ -11,15 +11,15 @@ use crate::convert::receipt::{
 use crate::core::paired_artifact::{PairArtifactError, PairLock};
 use crate::core::split_artifact::filesystem::{Directory, OpenedFile};
 use crate::core::split_artifact::{
-    is_split_document_path, logical_key, resolve_split_bundle, validate_generation, validate_name,
+    is_split_document_path, logical_key, validate_generation, validate_name,
     BundleFileRecord, SplitArtifactError, SplitBundleManifest, SplitBundlePublication,
-    MAX_MANIFEST_BYTES, MAX_PUBLICATION_BYTES, PUBLICATION_KIND, SPLIT_CONVERSION_RECEIPT_FILE, SPLIT_GENERATIONS_DIR,
+    MAX_MANIFEST_BYTES, MAX_PUBLICATION_BYTES, INKLING_TEXT, PUBLICATION_KIND, SPLIT_CONVERSION_RECEIPT_FILE, SPLIT_GENERATIONS_DIR,
     SPLIT_MANIFEST_FILE,
 };
 
 /// Private names inside the output's own generation directory.
-const UNFINISHED: &str = ".staging-";
-const FINISHED: &str = ".publish-";
+const STAGE: &str = ".staging-";
+const DESCRIPTOR: &str = ".descriptor-";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SplitPublicationError {
@@ -118,8 +118,7 @@ pub(crate) struct GenerationWorkspace {
     logical: Directory,
     stage: Directory,
     final_path: PathBuf,
-    /// Every file is written and synced; only the final renames remain.
-    complete: Cell<bool>,
+    published: Cell<bool>,
     _lock: PairLock,
 }
 
@@ -127,9 +126,8 @@ pub(crate) struct GenerationWorkspace {
 /// cleared by the next run for the same output.
 impl Drop for GenerationWorkspace {
     fn drop(&mut self) {
-        if !self.complete.get() {
-            let name = format!("{UNFINISHED}{}", self.transaction_id);
-            if let Err(error) = remove_unfinished(&self.logical, &name) {
+        if !self.published.get() {
+            if let Err(error) = remove_unfinished(&self.parent, &self.output_name, false) {
                 eprintln!(
                     "hf2q convert: could not remove the unfinished files in {}: {error}",
                     self.stage.path.display()
@@ -142,11 +140,11 @@ impl Drop for GenerationWorkspace {
 impl GenerationWorkspace {
     pub(crate) fn create(output: &Path) -> Result<Self> {
         let (parent, output_name, lock) = lock_output(output)?;
-        settle_earlier_run(&parent, &output_name)?;
+        remove_unfinished(&parent, &output_name, true)?;
         let store = parent.ensure_child(SPLIT_GENERATIONS_DIR)?;
         let logical = store.ensure_child(&logical_key(&output_name)?)?;
         let transaction_id = uuid::Uuid::new_v4().to_string();
-        let stage = logical.create_child(&format!("{UNFINISHED}{transaction_id}"))?;
+        let stage = logical.create_child(&format!("{STAGE}{transaction_id}"))?;
         Ok(Self {
             output: parent.path.join(&output_name),
             final_path: logical.path.join(&transaction_id),
@@ -156,7 +154,7 @@ impl GenerationWorkspace {
             store,
             logical,
             stage,
-            complete: Cell::new(false),
+            published: Cell::new(false),
             _lock: lock,
         })
     }
@@ -285,7 +283,7 @@ impl GenerationWorkspace {
         no_clobber: bool,
     ) -> Result<PublishedSplitBundle> {
         self.validate_namespace()?;
-        if no_clobber && existing_descriptor(&self.parent, &self.output_name)?.is_some() {
+        if no_clobber && current_generation(&self.parent, &self.output_name)?.is_some() {
             return Err(SplitPublicationError::Conflict(self.output.clone()));
         }
         prepared.manifest.validate()?;
@@ -358,12 +356,25 @@ impl GenerationWorkspace {
             return Err(invalid("descriptor exceeds 64 KiB"));
         }
         self.validate_namespace()?;
-        self.logical
-            .create_file(&format!("{FINISHED}{}", self.transaction_id), &bytes)?;
+        self.logical.rename(
+            &format!("{STAGE}{}", self.transaction_id),
+            &self.logical,
+            &self.transaction_id,
+            true,
+        )?;
+        let descriptor = format!("{DESCRIPTOR}{}", self.transaction_id);
+        self.logical.create_file(&descriptor, &bytes)?;
         self.logical.sync()?;
-        // From here an interrupted run is completed by the next one.
-        self.complete.set(true);
-        commit(&self.parent, &self.logical, &self.transaction_id, &self.output_name)?;
+        // The only commit. Until this rename the set is unfinished.
+        self.logical
+            .rename(&descriptor, &self.parent, &self.output_name, no_clobber)?;
+        self.published.set(true);
+        self.parent
+            .sync()
+            .map_err(|error| SplitPublicationError::CommittedDurabilityUnknown {
+                descriptor: self.output.clone(),
+                source: Box::new(error.into()),
+            })?;
         Ok(PublishedSplitBundle {
             descriptor: self.output.clone(),
             manifest: self.final_path.join(SPLIT_MANIFEST_FILE),
@@ -404,7 +415,8 @@ impl GenerationWorkspace {
     }
 }
 
-fn existing_descriptor(parent: &Directory, output_name: &str) -> Result<Option<OpenedFile>> {
+/// The generation the current output points to, if there is an output.
+fn current_generation(parent: &Directory, output_name: &str) -> Result<Option<String>> {
     let Some(file) = optional(parent.open_file(output_name))? else {
         return Ok(None);
     };
@@ -412,10 +424,7 @@ fn existing_descriptor(parent: &Directory, output_name: &str) -> Result<Option<O
     let publication: SplitBundlePublication =
         serde_json::from_slice(&bytes).map_err(SplitArtifactError::from)?;
     publication.validate()?;
-    resolve_split_bundle(&parent.path.join(output_name))?
-        .ok_or_else(|| invalid("existing output is not a split publication"))?;
-    file.validate_at(parent)?;
-    Ok(Some(file))
+    Ok(Some(publication.generation))
 }
 
 fn optional<T>(found: Result<T, SplitArtifactError>) -> Result<Option<T>> {
@@ -430,91 +439,79 @@ fn optional<T>(found: Result<T, SplitArtifactError>) -> Result<Option<T>> {
     }
 }
 
-/// The two renames that make a complete set public. Either may already be done.
-fn commit(
-    parent: &Directory,
-    logical: &Directory,
-    generation: &str,
-    output_name: &str,
-) -> Result<()> {
+/// Only these names are ever removed; `.tmp` is a receipt being written.
+fn written_by_hf2q(name: &str) -> bool {
+    let shard = name
+        .strip_prefix("model-")
+        .and_then(|name| name.strip_suffix(".gguf"))
+        .and_then(|name| name.split_once("-of-"))
+        .is_some_and(|(n, of)| (n.to_owned() + of).bytes().all(|byte| byte.is_ascii_digit()));
+    shard
+        || name.starts_with(".tmp")
+        || matches!(
+            name,
+            super::split_conversion::PROJECTOR
+                | super::split_conversion::STORED_EVIDENCE
+                | super::dspark::DRAFTER
+                | super::dspark::LINEAGE
+                | super::dspark::RAW_RECEIPT
+                | INKLING_TEXT
+                | SPLIT_MANIFEST_FILE
+                | SPLIT_CONVERSION_RECEIPT_FILE
+        )
+}
+
+/// Remove every set of this output that its descriptor does not point to. The
+/// caller holds the output's lock, so no live process is writing one.
+fn remove_unfinished(parent: &Directory, output_name: &str, announce: bool) -> Result<()> {
     let output = parent.path.join(output_name);
-    let staged = format!("{UNFINISHED}{generation}");
-    if optional(logical.child(&staged))?.is_some() {
-        logical.rename(&staged, logical, generation, true)?;
-        logical.sync()?;
-    }
-    // Only a finished hf2q output is ever replaced, never another file.
-    let prior = existing_descriptor(parent, output_name).map_err(|error| {
+    let current = current_generation(parent, output_name).map_err(|error| {
         invalid(format!(
-            "{} is not an hf2q output, so it was left alone ({error}). The finished conversion \
-             is kept: move that file away and run the same command again",
+            "{} exists but is not a readable hf2q output ({error}); nothing was removed or \
+             replaced. Move it away or choose another --output",
             output.display()
         ))
     })?;
-    logical.rename(
-        &format!("{FINISHED}{generation}"),
-        parent,
-        output_name,
-        prior.is_none(),
-    )?;
-    parent
-        .sync()
-        .map_err(|error| SplitPublicationError::CommittedDurabilityUnknown {
-            descriptor: output,
-            source: Box::new(error.into()),
-        })
-}
-
-fn remove_unfinished(logical: &Directory, name: &str) -> Result<()> {
-    let stage = logical.child(name)?;
-    std::fs::remove_dir_all(&stage.path)
-        .map_err(|e| crate::core::split_artifact::io(&stage.path, e))?;
-    Ok(logical.sync()?)
-}
-
-/// The caller holds the output's lock, so whatever is here has no live owner.
-fn settle_earlier_run(parent: &Directory, output_name: &str) -> Result<()> {
     let Some(store) = optional(parent.child(SPLIT_GENERATIONS_DIR))? else {
         return Ok(());
     };
     let Some(logical) = optional(store.child(&logical_key(output_name)?))? else {
         return Ok(());
     };
-    let output = parent.path.join(output_name);
     for name in logical.names()? {
-        let Some(generation) = name.strip_prefix(FINISHED) else {
+        if let Some(generation) = name.strip_prefix(DESCRIPTOR) {
+            validate_generation(generation)?;
+            logical.unlink_file(&logical.open_file(&name)?)?;
+            continue;
+        }
+        let generation = name.strip_prefix(STAGE).unwrap_or(&name);
+        if validate_generation(generation).is_err() || current.as_deref() == Some(generation) {
+            continue;
+        }
+        let Ok(set) = logical.child(&name) else {
             continue;
         };
-        validate_generation(generation)?;
-        let record = logical.open_file(&name)?;
-        // A torn record was never synced, so its set is still unfinished.
-        let whole = record
-            .read_bounded(MAX_PUBLICATION_BYTES)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<SplitBundlePublication>(&bytes).ok())
-            .is_some_and(|record| record.generation == generation && record.validate().is_ok());
-        if whole {
-            commit(parent, &logical, generation, output_name)?;
+        if announce {
             eprintln!(
-                "hf2q convert: an earlier run finished converting but stopped before publishing; published {}",
+                "hf2q convert: removing files of an earlier run that {} does not use",
                 output.display()
             );
+        }
+        let mut kept = false;
+        for file in set.names()? {
+            // Links and directories do not open as a file, so they stay too.
+            match set.open_file(&file).ok().filter(|_| written_by_hf2q(&file)) {
+                Some(file) => set.unlink_file(&file)?,
+                None => kept = true,
+            }
+        }
+        if kept {
+            eprintln!("hf2q convert: left files hf2q did not write in {}", set.path.display());
         } else {
-            logical.unlink_file(&record)?;
+            logical.remove_child(&set)?;
         }
     }
-    for name in logical.names()? {
-        let Some(generation) = name.strip_prefix(UNFINISHED) else {
-            continue;
-        };
-        validate_generation(generation)?;
-        eprintln!(
-            "hf2q convert: removing the unfinished files of an earlier run for {}",
-            output.display()
-        );
-        remove_unfinished(&logical, &name)?;
-    }
-    Ok(())
+    Ok(logical.sync()?)
 }
 
 fn open_output_parent(output: &Path) -> Result<(Directory, String)> {
@@ -542,5 +539,5 @@ fn lock_output(output: &Path) -> Result<(Directory, String, PairLock)> {
 
 pub(crate) fn recover_pending(output: &Path) -> Result<()> {
     let (parent, name, _lock) = lock_output(output)?;
-    settle_earlier_run(&parent, &name)
+    remove_unfinished(&parent, &name, true)
 }

@@ -30,9 +30,9 @@ To upload or relocate the complete set, copy the selected generation's contents 
 
 ## Commit and recovery
 
-Conversion writes into a private `.staging-<uuid>` directory of its own output. When every payload, companion and receipt is written, synced and checked, it records that the set is complete, installs the generation and renames the descriptor into place. That last rename is the only public commit, so an interrupted run never exposes a partial model. `--no-clobber` preserves an existing endpoint, and a file that is not an hf2q output is never replaced.
+Conversion writes into a private `.staging-<uuid>` directory of its own output. When every payload, companion and receipt is written, synced and checked, it renames that directory to its final name and then renames the descriptor into place. That last rename is the only commit, so an interrupted run never exposes a partial model. With `--no-clobber` it refuses to replace an existing file.
 
-A conversion that fails removes its unfinished files. After a kill or a power loss, run the same command again: it removes the unfinished files of the earlier run, says so in one line, and starts over. If the earlier run had finished and only the final renames were missing, it publishes that set first. Only `.staging-<uuid>` directories of the same output are ever removed. If another process is converting to the same output, the command stops and says so. Completed older generations remain available to readers that have them open; conversion does not remove them.
+A set that the output's descriptor does not point to is unfinished or replaced. A failed run removes its own files. After a kill or a power loss, run the same command again: it removes such sets of this output, says so in one line, and starts over. It removes only files with names hf2q writes; anything else stays, and one line says where. The set the descriptor points to is never removed. If the output exists but cannot be read as an hf2q descriptor, nothing is removed and the command stops. If another process is converting to the same output, the command stops and says so.
 
 Discovery explicitly excludes `.hf2q-split-generations/` and `.hf2q-split-transactions/` before recursion. A public descriptor or portable manifest is one artifact, not one entry per shard/projector/receipt.
 
