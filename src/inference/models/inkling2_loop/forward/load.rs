@@ -14,7 +14,6 @@ pub(super) struct Weights {
     pub(super) expert: Option<experts::Layer>,
     pub(super) public_expert: Option<experts::public::Layer>,
     pub(super) matrices: HashMap<String, public::Matrix>,
-    pub(super) packed: Vec<packed::Matrix>,
 }
 
 impl Weights {
@@ -34,6 +33,10 @@ impl Weights {
             .as_deref()
             .context("missing Q and gate projections")
     }
+    /// The source bundle's matrices take BF16 rows, others take F32.
+    pub(super) fn narrow(&self) -> bool {
+        self.expert.is_some()
+    }
     pub(super) fn project_output(
         &self,
         e: &mut mlx_native::CommandEncoder,
@@ -45,18 +48,52 @@ impl Weights {
         if let Some(matrix) = self.matrices.get("attn_output.weight") {
             return matrix.dispatch(e, r, d, x, y, x);
         }
-        if let Some(matrix) = self.matrix("attn_output.weight") {
-            return matrix.dense(e, r, d, x, y);
-        }
         self.output
             .as_deref()
             .context("missing output projection")?
             .dispatch(e, r, d, x, y)?;
         Ok(())
     }
-    pub(super) fn matrix(&self, name: &str) -> Option<&packed::Matrix> {
-        self.packed.iter().find(|m| m.spec.suffix() == name)
+    /// Scores, before the cap, of [rows, WIDTH] F32 rows.
+    pub(super) fn project_head(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+    ) -> Result<()> {
+        if let Some(matrix) = self.matrices.get("output.weight") {
+            return matrix.dispatch(e, r, d, x, y, x);
+        }
+        let head = self.classifier.as_deref().context("missing Inkling head")?;
+        Ok(head.dispatch(e, r, d, x, y)?)
     }
+    pub(super) fn head_columns(&self) -> Result<usize> {
+        if let Some(matrix) = self.matrices.get("output.weight") {
+            return Ok(matrix.shape().0);
+        }
+        let head = self.classifier.as_deref().context("missing Inkling head")?;
+        Ok(head.columns())
+    }
+    /// The caller puts a barrier after a group of independent projections.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_row(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        name: &str,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+        widening: &MlxBuffer,
+    ) -> Result<()> {
+        match self.matrices.get(name) {
+            Some(matrix) => matrix.encode(e, r, d, x, y, widening),
+            None => self.project_input(e, r, d, name, x, y, widening),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_input(
         &self,
         e: &mut mlx_native::CommandEncoder,
@@ -69,14 +106,6 @@ impl Weights {
     ) -> Result<()> {
         if let Some(matrix) = self.matrices.get(name) {
             return matrix.dispatch(e, r, d, x, y, widening);
-        }
-        if !self.packed.is_empty() {
-            if let Some(matrix) = self.matrix(name) {
-                return matrix.dense(e, r, d, x, y);
-            }
-            // Gate, sink, relative and dynamic projections retain the source rows.
-            state::dispatch_ordered_projection(e, r, d, x, self.get(name)?, y)?;
-            return Ok(());
         }
         match name {
             "attn_q.weight" => self.attention_inputs()?[0].dispatch(e, r, d, x, y)?,
@@ -98,7 +127,7 @@ impl Weights {
         width: usize,
         expert: Option<experts::Layer>,
     ) -> Result<Self> {
-        Self::read_bank(d, file, physical, width, expert, false, Vec::new())
+        Self::read_bank(d, file, physical, width, expert, false)
     }
 
     fn read_bank(
@@ -108,9 +137,8 @@ impl Weights {
         width: usize,
         expert: Option<experts::Layer>,
         pack_head: bool,
-        packed: Vec<packed::Matrix>,
     ) -> Result<Self> {
-        let source_pack = expert.is_some() && packed.is_empty();
+        let source_pack = expert.is_some();
         let mut classifier = None;
         let (mut query, mut gate) = (None, None);
         let mut output = None;
@@ -125,9 +153,6 @@ impl Weights {
                 None if name.starts_with("blk.") => continue,
                 None => name,
             };
-            if packed.iter().any(|m| m.spec.suffix() == suffix) {
-                continue;
-            }
             // The packed bank owns both routing tensors, not just the expert matrices.
             if expert.is_some()
                 && ["ffn_gate_inp.", "ffn_gate_up_exps.", "ffn_down_exps."]
@@ -235,7 +260,6 @@ impl Weights {
             physical,
             dense,
             output,
-            packed,
             inputs: if source_pack {
                 Some(Box::new([
                     query.context("missing Q projection")?,
@@ -252,24 +276,8 @@ impl Weights {
     }
 }
 
-pub(super) fn physical_weights(
-    d: &MlxDevice,
-    set: &VerifiedSet,
-    bundled: bool,
-) -> Result<(Weights, Vec<Weights>)> {
-    place(d, set, bundled, None)
-}
-
-pub(super) fn place(
-    d: &MlxDevice,
-    set: &VerifiedSet,
-    bundled: bool,
-    overlay: Option<&profile::Overlay>,
-) -> Result<(Weights, Vec<Weights>)> {
-    ensure!(!bundled || overlay.is_none(), "C3 does not include a draft");
-    // The bundled Markov head reads BF16 rows directly during preparation
-    // and prediction. Keep one dense bank there, never both representations.
-    let mut shared = Weights::read_bank(d, &set.text, None, WIDTH, None, !bundled, Vec::new())?;
+pub(super) fn place(d: &MlxDevice, set: &VerifiedSet) -> Result<(Weights, Vec<Weights>)> {
+    let mut shared = Weights::read_bank(d, &set.text, None, WIDTH, None, true)?;
     let q = shared
         .dense
         .remove("loop_queries")
@@ -280,23 +288,8 @@ pub(super) fn place(
         .context("missing KV queries")?;
     let mut layers = Vec::with_capacity(24);
     for p in 0..24 {
-        let packed = if let Some(overlay) = overlay {
-            overlay
-                .profile
-                .plan()
-                .filter(|m| m.physical == p)
-                .map(|m| packed::Matrix::load(d, &overlay.file, m))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-        let bank = if packed.iter().any(|m| m.spec.suffix() == profile::DOWN) {
-            experts::Layer::place(d, &set.text, p, true)?
-        } else {
-            experts::Layer::load(d, &set.text, p, experts::Layer::bytes(p)?)?
-        };
-        let mut layer =
-            Weights::read_bank(d, &set.text, Some(p), WIDTH, Some(bank), false, packed)?;
+        let bank = experts::Layer::load(d, &set.text, p, experts::Layer::bytes(p)?)?;
+        let mut layer = Weights::read_bank(d, &set.text, Some(p), WIDTH, Some(bank), false)?;
         if (6..18).contains(&p) {
             let mut query = alloc(d, DType::F32, &[4, WIDTH])?;
             let dest = query.as_mut_slice::<f32>()?;
@@ -311,8 +304,5 @@ pub(super) fn place(
         layers.push(layer);
     }
     set.validate()?;
-    if let Some(overlay) = overlay {
-        overlay.validate()?;
-    }
     Ok((shared, layers))
 }

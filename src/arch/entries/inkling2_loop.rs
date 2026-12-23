@@ -26,7 +26,7 @@ pub(crate) fn identifies(config: &serde_json::Value) -> bool {
 
 pub(crate) fn refusal(operation: &str) -> String {
     format!(
-        "Inkling 2 Mini (inkling2_loop): {operation} is not admitted on this route; use --experimental-catalog inkling2_loop or convert --experimental-family inkling2_loop --quant inkling2-source-preserved"
+        "Inkling 2 Mini (inkling2_loop): {operation} is not available from this source; make a GGUF first with `hf2q convert SOURCE --quant q8_0`, `q4_k_m` or `nvfp4`"
     )
 }
 

@@ -473,7 +473,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 let bundle = |path| crate::core::split_artifact::is_split_document_path(path);
                 // Reading or writing a .hf2q.json bundle has its own profiles.
                 if family == arch::entries::inkling2_loop::ENTRY.arch
-                    && matches!(quant.as_str(), "Q8_0" | "NVFP4")
+                    && matches!(quant.as_str(), "Q8_0" | "Q4_K_M" | "NVFP4")
                     && !bundle(source)
                     && !bundle(output)
                 {
@@ -483,7 +483,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         output,
                         args.text_only,
                         args.dry_run,
-                    ).map_err(AppError::Input);
+                    ).map(drop).map_err(AppError::Input);
                 }
                 let convert = if family == arch::entries::inkling2_loop::ENTRY.arch {
                     convert::arch::inkling2_loop::convert
@@ -509,18 +509,19 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 })?;
                 return cmd_catalog(arch, source, None);
             }
-            if let Some(source) = args.hf_dir.as_deref().filter(|dir| convert::arch::qwen4exp::is_source(dir)) {
+            if let Some((source, family)) = args.hf_dir.as_deref().and_then(|dir| Some((dir, OwnConverter::of(dir)?))) {
                 if args.revision.is_some() {
                     return Err(AppError::Input(anyhow::anyhow!(
                         "--revision selects a download; to check a local directory use --source-ref REPO@REVISION"
                     )));
                 }
                 let (Some(quant), Some(output)) = (args.quant.as_deref(), args.output.as_deref()) else {
-                    return Err(AppError::Input(anyhow::anyhow!(
-                        "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json"
-                    )));
+                    return Err(AppError::Input(anyhow::anyhow!(match family {
+                        OwnConverter::Qwen4 => "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json",
+                        OwnConverter::Inkling => "Inkling needs --quant q8_0, q4_k_m or nvfp4, and --output NAME.gguf",
+                    })));
                 };
-                check_qwen4_options(&args)?;
+                family.check_options(&args)?;
                 let claimed = match (&args.source_ref, &args.source_repo, &args.source_revision) {
                     (Some(reference), ..) => Some(reference.clone()),
                     (None, Some(repo), Some(revision)) => {
@@ -537,7 +538,14 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 if let Some(claimed) = claimed {
                     prepare_hub_verified_local_source(&claimed, source)?;
                 }
-                return convert::arch::qwen4exp::convert("qwen4exp", source, quant, output, args.text_only, args.dry_run)
+                let output = match family {
+                    OwnConverter::Qwen4 => output.to_owned(),
+                    // The full path has a name even for `.`.
+                    OwnConverter::Inkling => local_conversion_output(
+                        &source.canonicalize().map_err(|error| AppError::Input(error.into()))?, Some(output), quant, ConversionOutputKind::Single, None,
+                    ).map_err(AppError::Input)?,
+                };
+                return family.convert(source, quant, &output, args.text_only, args.dry_run)
                     .map(drop)
                     .map_err(AppError::Input);
             }
@@ -548,34 +556,78 @@ fn run(cli: Cli) -> Result<(), AppError> {
     }
 }
 
-/// Why the options of a Qwen4 conversion do not apply, if they do not.
-fn check_qwen4_options(args: &cli::ConvertCliArgs) -> Result<(), AppError> {
-    if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.imatrix_out.is_some()
-        || args.imatrix_n_ctx.is_some() || args.mmproj || args.mmproj_output.is_some()
-    {
-        return Err(AppError::Input(anyhow::anyhow!(
-            "Qwen4 conversion takes no imatrix and stores its projector as mmproj.gguf inside \
-             the --output set; leave out --imatrix*, --mmproj and --mmproj-output"
-        )));
+/// The families whose checkpoints have a converter of their own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnConverter {
+    Qwen4,
+    Inkling,
+}
+
+impl OwnConverter {
+    /// The family of a checkpoint directory, decided from its config.json.
+    fn of(root: &std::path::Path) -> Option<Self> {
+        let config = crate::core::bounded_file::read_source_config(root).ok()?;
+        let config = serde_json::from_slice::<serde_json::Value>(&config).ok()?;
+        if config["model_type"] == arch::entries::qwen4exp::ENTRY.model_type {
+            Some(Self::Qwen4)
+        } else if arch::entries::inkling2_loop::identifies(&config) {
+            Some(Self::Inkling)
+        } else {
+            None
+        }
     }
-    Ok(())
+
+    /// Why the options of this conversion do not apply, if they do not.
+    fn check_options(self, args: &cli::ConvertCliArgs) -> Result<(), AppError> {
+        if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.imatrix_out.is_some()
+            || args.imatrix_n_ctx.is_some() || args.mmproj || args.mmproj_output.is_some()
+        {
+            return Err(AppError::Input(anyhow::anyhow!(match self {
+                Self::Qwen4 => "Qwen4 conversion takes no imatrix and stores its projector as mmproj.gguf inside \
+                     the --output set; leave out --imatrix*, --mmproj and --mmproj-output",
+                Self::Inkling => "Inkling conversion takes no imatrix and writes its projector beside the model; \
+                     leave out --imatrix*, --mmproj and --mmproj-output",
+            })));
+        }
+        Ok(())
+    }
+
+    /// Returns the size of the planned output in bytes.
+    fn convert(
+        self,
+        root: &std::path::Path,
+        quant: &str,
+        output: &std::path::Path,
+        text_only: bool,
+        dry_run: bool,
+    ) -> anyhow::Result<u64> {
+        match self {
+            Self::Qwen4 => convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, text_only, dry_run),
+            Self::Inkling => convert::arch::inkling2_loop::convert_public(root, quant, output, text_only, dry_run),
+        }
+    }
 }
 
 /// Plan from the published headers, then download and convert. The converter
-/// checks every downloaded file against the pinned release.
-fn convert_qwen4_download(
+/// checks every downloaded file against its published digest.
+fn convert_own_download(
+    family: OwnConverter,
     args: &cli::ConvertCliArgs,
     quant: &str,
     prepared: &crate::input::hf_download::PreparedNativePlanningSource,
 ) -> Result<(), AppError> {
-    check_qwen4_options(args)?;
+    family.check_options(args)?;
+    let kind = match family {
+        OwnConverter::Qwen4 => ConversionOutputKind::Split,
+        OwnConverter::Inkling => ConversionOutputKind::Single,
+    };
     let plan = prepared.source_plan();
     let output = &crate::model_spec::managed_model_root()
         .and_then(|root| crate::model_spec::default_convert_output(&root, &plan.repository, &plan.revision, quant))
-        .and_then(|default| resolve_conversion_output(args.output.as_deref(), default, ConversionOutputKind::Split, None))
+        .and_then(|default| resolve_conversion_output(args.output.as_deref(), default, kind, None))
         .map_err(AppError::Input)?;
     let convert = |root: &std::path::Path, dry_run| {
-        convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, args.text_only, dry_run)
+        family.convert(root, quant, output, args.text_only, dry_run)
             .map_err(AppError::Input)
     };
     let bytes = convert(prepared.path(), true)?;
@@ -590,7 +642,9 @@ fn convert_qwen4_download(
             .map_err(|error| AppError::Conversion(error.into()))?;
     }
     // Clear an earlier unfinished run first, so its space counts as free.
-    convert::recover_conversion_publication(output).map_err(|error| AppError::Conversion(error.into()))?;
+    if family == OwnConverter::Qwen4 {
+        convert::recover_conversion_publication(output).map_err(|error| AppError::Conversion(error.into()))?;
+    }
     let failed = |error: crate::input::hf_download::DownloadError| AppError::Conversion(error.into());
     crate::input::hf_download::check_native_source_conversion_plan(plan, output, bytes).map_err(failed)?;
     let reference = crate::input::hf_reference::HfModelReference::parse(&plan.repository, Some(&plan.revision))
@@ -1048,6 +1102,24 @@ fn cmd_convert(
         .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?;
     let source_ref = args.source_ref.clone();
     require_local_source_ref_positional(source_ref.as_deref().or(source_repo.as_deref()), &input)?;
+    // Only Inkling publishes its own NVFP4 tensors, so it is no general file type.
+    if let ConvertInput::Remote { reference, operand_quant } = &input {
+        let names = [args.quant.as_deref(), operand_quant.as_deref()];
+        let is_nvfp4 = |name: &str| name.eq_ignore_ascii_case("nvfp4");
+        if names.into_iter().flatten().any(is_nvfp4) {
+            if !names.into_iter().flatten().all(is_nvfp4) {
+                return Err(AppError::Input(anyhow::anyhow!(
+                    "the model's quant suffix and --quant name different file types"
+                )));
+            }
+            let prepared = crate::input::hf_download::prepare_native_planning_source(reference.clone())
+                .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
+            return match OwnConverter::of(prepared.path()) {
+                Some(family) => convert_own_download(family, &args, "nvfp4", &prepared),
+                None => Err(AppError::Input(anyhow::anyhow!("--quant nvfp4 is for Inkling 2 Mini only"))),
+            };
+        }
+    }
     let operand_quant = match &input {
         ConvertInput::Local(_) => None,
         ConvertInput::Remote { operand_quant, .. } => operand_quant.as_deref(),
@@ -1078,8 +1150,8 @@ fn cmd_convert(
             let prepared =
                 crate::input::hf_download::prepare_native_planning_source(reference.clone())
                     .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
-            if convert::arch::qwen4exp::is_source(prepared.path()) {
-                return convert_qwen4_download(&args, &quant_name, &prepared);
+            if let Some(family) = OwnConverter::of(prepared.path()) {
+                return convert_own_download(family, &args, &quant_name, &prepared);
             }
             let source_plan = prepared.source_plan();
             let output_kind = conversion_output_kind(prepared.path(), args.mmproj)?;

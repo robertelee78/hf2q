@@ -137,12 +137,11 @@ impl Head {
 
     pub fn predict(
         &self,
-        o: &mut Ops<'_>,
+        o: &Ops<'_>,
         head: &MlxBuffer,
         hidden: &[f32],
         feature: &[f32],
         anchor: u32,
-        trace: &mut Trace,
     ) -> Result<([u32; STEPS], [Vec<f32>; STEPS])> {
         let mut pairs = Vec::with_capacity(STEPS * 2 * WIDTH);
         for row in hidden.chunks_exact(WIDTH) {
@@ -155,10 +154,6 @@ impl Head {
                 *x += b;
             }
         }
-        if trace.enabled() {
-            trace.path = "draft/markov".into();
-            trace.record("context", &context);
-        }
         let mut logits = base_logits(o, head, hidden)?;
         let mut tokens = [0; STEPS];
         let mut previous = anchor as usize;
@@ -170,7 +165,7 @@ impl Head {
             input[..RANK].copy_from_slice(&state);
             let start = previous * RANK;
             weights::widen(&lookup[start..start + RANK], &mut input[RANK..]);
-            let mut raw = o.linear(&self.recurrent, &input, false)?;
+            let mut raw = linear(o, &self.recurrent, &input)?;
             for (v, add) in raw.iter_mut().zip(fixed) {
                 *v += add;
             }
@@ -179,19 +174,9 @@ impl Head {
                 "nonfinite DSpark recurrence"
             );
             recurrence(&raw, &mut state, &mut latent);
-            let mut correction = o.linear(&self.folded, &latent, false)?;
-            if trace.enabled() {
-                trace.path = format!("draft/markov/step{i}");
-                trace.record("base", &logits[i]);
-                trace.record("raw", &raw);
-                trace.record("state", &state);
-                trace.record("latent", &latent);
-            }
+            let mut correction = linear(o, &self.folded, &latent)?;
             tokens[i] = correct(&mut logits[i], &mut correction, self.bias.as_slice()?)?;
             previous = tokens[i] as usize;
-            trace.record("correction", &correction);
-            trace.record("logits", &logits[i]);
-            trace.ints("proposal", &[tokens[i] as i64]);
         }
         Ok((tokens, logits))
     }

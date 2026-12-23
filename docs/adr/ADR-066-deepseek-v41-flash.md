@@ -1550,6 +1550,32 @@ Priority: High.
 
 Delivery boundary: Reviewed robustness receipts and any required fixes merged to main for v0.1.40.
 
+**Result, 2026-12-23: no isolation, lineage or cache fault found.** M5 Ultra
+512 GB, UD-Q4_K_XL, four slots, greedy, drafting on. `--kv-persist` no longer
+turns drafting off.
+
+- The original copy request still scores 3 of 4 with drafting, without it, and
+  cold one at a time; the explicit control scores 4 of 4. All answers are the
+  same as on December 18. The miss, 428550475, is a code in that request's own
+  prompt, so it is model behavior and not another slot's data.
+- One scripted session: 2K, 8K, 20K and 45K conversations at once, the 20K
+  answer cancelled, a fifth 6K conversation on the four slots, each continued
+  twice. Every answer had its own code word and no other conversation's. The
+  last answers after an eviction equal their cold runs, 5 of 5.
+- The same session with `--kv-persist` and a restart: every conversation
+  resumed from disk with 99% of its tokens. Resumed at the same token, disk and
+  memory gave identical text and log-probabilities, 5 of 5 answers of 400 tokens.
+- A resumed answer can still be worded differently from a cold run. The output
+  head rounds scores to bfloat16, in steps of 0.125 from 16 to 32 and 0.25 from
+  32 to 64. The two likeliest tokens were at most 0.5 apart at the first
+  difference between disk and cold. Two cold runs that only read the last 22
+  tokens separately also differ, 5 of 5, with gaps up to 1.25.
+- With `--kv-persist`, each turn ends with a save that blocks all writing.
+  Measured saves took 64 to 73 ms at 45K tokens and 1.23 and 1.27 s near 1M.
+- No device, artifact, modifier or seven/eight-row verifier is newly admitted.
+  The [unretained-reference failure](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7889439087)
+  stays excluded: that variable still turns the pipelined submission off.
+
 ### G7. Match mlx-serve's fast served execution
 
 Outcome: The full-quality model matches the working reference's served numerical and performance contract, not merely its tensor shapes.

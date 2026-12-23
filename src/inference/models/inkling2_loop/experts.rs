@@ -1,7 +1,7 @@
 //! Per-physical-layer packed MoE, candidate arithmetic only. The bundle loader
 //! owns provenance, placement admission and full payload validation. Different
 //! visits may share these immutable banks, never concurrent writable scratch.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use mlx_native::ops::{inkling_activation as aq, inkling_expert as op};
 use mlx_native::{CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -117,7 +117,7 @@ fn load_panels(
     w2: &mlx_native::gguf::GgufTensorSource<'_>,
     first: &mut [u8],
     second: &mut [u8],
-    down: Option<&mut [u8]>,
+    down: &mut [u8],
 ) -> Result<()> {
     let row = format.packed_row(K);
     let strip = match format {
@@ -158,9 +158,6 @@ fn load_panels(
         }
         start += 2 * plane as u64;
     }
-    let Some(down) = down else {
-        return Ok(());
-    };
     let r = format.packed_row(H);
     let mut offset = w2.range().start;
     for dst in down.chunks_mut(staging) {
@@ -204,20 +201,10 @@ pub struct Layer {
     bias: MlxBuffer,
     gate_up: Bank,
     up: MlxBuffer,
-    down: Option<Bank>,
-    #[cfg(test)]
-    hit_ids: Option<[u32; S]>,
+    down: Bank,
 }
 
 impl Layer {
-    fn expert_ids(&self) -> &[u32] {
-        #[cfg(test)]
-        if let Some(ids) = &self.hit_ids {
-            return ids;
-        }
-        &IDS
-    }
-
     pub(super) fn is_nv(&self) -> bool {
         self.format == Format::Nv
     }
@@ -235,20 +222,7 @@ impl Layer {
             Self::bytes(physical)? <= allowance,
             "Inkling expert bank exceeds admission"
         );
-        Self::place(d, file, physical, false)
-    }
-
-    pub(super) fn place(
-        d: &MlxDevice,
-        file: &GgufFile,
-        physical: usize,
-        replace_down: bool,
-    ) -> Result<Self> {
         let format = Format::layer(physical)?;
-        ensure!(
-            !replace_down || format == Format::Mx,
-            "C3 only replaces MX W2"
-        );
         let base = format!("blk.{physical}.ffn_");
         let ty = if format == Format::Nv {
             GgmlType::NVFP4
@@ -304,19 +278,10 @@ impl Layer {
         let matrix = |rows: usize, bytes| alloc(d, DType::U8, &[E, rows / 4, bytes, 4]);
         let mut gate = matrix(H, row)?;
         let mut up = matrix(H, row)?;
-        let mut down = (!replace_down)
-            .then(|| matrix(K, format.packed_row(H)))
-            .transpose()?;
+        let mut down = matrix(K, format.packed_row(H))?;
         let first = gate.as_mut_slice::<u8>()?;
         let second = up.as_mut_slice::<u8>()?;
-        load_panels(
-            format,
-            &w13,
-            &w2,
-            first,
-            second,
-            down.as_mut().map(|x| x.as_mut_slice::<u8>()).transpose()?,
-        )?;
+        load_panels(format, &w13, &w2, first, second, down.as_mut_slice::<u8>()?)?;
         Ok(Self {
             format,
             router,
@@ -326,16 +291,10 @@ impl Layer {
                 factors: s13.map(load_f32).transpose()?,
             },
             up,
-            down: down
-                .map(|weights| -> Result<_> {
-                    Ok(Bank {
-                        weights,
-                        factors: s2.map(load_f32).transpose()?,
-                    })
-                })
-                .transpose()?,
-            #[cfg(test)]
-            hit_ids: None,
+            down: Bank {
+                weights: down,
+                factors: s2.map(load_f32).transpose()?,
+            },
         })
     }
 }
@@ -489,57 +448,6 @@ impl Workspace {
         capture_mid: bool,
     ) -> Result<&MlxBuffer> {
         let b = op::Batch::new(stride, valid)?;
-        let down = layer
-            .down
-            .as_ref()
-            .context("C3 expert requires overlay W2")?;
-        self.encode_steps(
-            e,
-            r,
-            d,
-            layer,
-            stride,
-            valid,
-            input,
-            status,
-            Some(down),
-            capture_mid,
-        )?;
-        self.reduce(e, r, d, b, status)?;
-        Ok(&self.output)
-    }
-
-    pub(super) fn encode_mx_input(
-        &mut self,
-        e: &mut CommandEncoder,
-        r: &mut KernelRegistry,
-        d: &MlxDevice,
-        layer: &Layer,
-        input: &MlxBuffer,
-        status: &MlxBuffer,
-    ) -> Result<()> {
-        ensure!(
-            layer.down.is_none() && !layer.is_nv(),
-            "expected C3 MX expert"
-        );
-        self.encode_steps(e, r, d, layer, 1, &[1], input, status, None, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_steps(
-        &mut self,
-        e: &mut CommandEncoder,
-        r: &mut KernelRegistry,
-        d: &MlxDevice,
-        layer: &Layer,
-        stride: u32,
-        valid: &[u32],
-        input: &MlxBuffer,
-        status: &MlxBuffer,
-        down: Option<&Bank>,
-        capture_mid: bool,
-    ) -> Result<()> {
-        let b = op::Batch::new(stride, valid)?;
         let q = aq::Batch::new(stride, valid)?;
         ensure!(
             self.format == layer.format && self.rows == stride as usize * valid.len(),
@@ -598,7 +506,7 @@ impl Workspace {
                     r,
                     d,
                     projection,
-                    layer.expert_ids(),
+                    &IDS,
                     &self.ids,
                     activation,
                     out,
@@ -614,7 +522,7 @@ impl Workspace {
                     r,
                     d,
                     projection,
-                    layer.expert_ids(),
+                    &IDS,
                     op::Routing::Top8(&self.ids),
                     activation,
                     out,
@@ -640,13 +548,18 @@ impl Workspace {
             b.dispatch_swiglu(e, r, d, &self.w13, &self.mid, status)?;
             q.dispatch(e, r, d, &self.mid, self.second.destination(), status)?;
         }
-        if let Some(down) = down {
-            project(e, r, op::Projection::W2(down.arg()), slotted, &self.down)?;
-        }
-        Ok(())
+        project(
+            e,
+            r,
+            op::Projection::W2(layer.down.arg()),
+            slotted,
+            &self.down,
+        )?;
+        self.reduce(e, r, d, b, status)?;
+        Ok(&self.output)
     }
 
-    pub(super) fn reduce(
+    fn reduce(
         &self,
         e: &mut CommandEncoder,
         r: &mut KernelRegistry,
@@ -668,63 +581,6 @@ impl Workspace {
         Ok(())
     }
 }
-
-// Calibration replays W13 from the already packed first row, with explicit
-// expert IDs. Do not dispatch W2, reduction or a model-state writer here.
-#[cfg(test)]
-impl Workspace {
-    pub(super) fn pilot(
-        &mut self,
-        d: &MlxDevice,
-        r: &mut KernelRegistry,
-        layer: &Layer,
-        status: &MlxBuffer,
-        base: usize,
-    ) -> Result<()> {
-        ensure!(
-            self.format == Format::Mx && layer.format == Format::Mx && self.rows == 1,
-            "C3 pilot requires a single MX row"
-        );
-        for (i, id) in self
-            .ids
-            .as_logical_mut_slice::<u32>()?
-            .iter_mut()
-            .enumerate()
-        {
-            *id = (base + i) as u32;
-        }
-        let mut e = d.command_encoder()?;
-        let batch = op::Batch::new(1, &[1])?;
-        batch.dispatch_ordered_project(
-            &mut e,
-            r,
-            d,
-            op::Projection::W13Split {
-                gate: layer.gate_up.arg(),
-                up: op::Packed::Mxfp8(&layer.up),
-            },
-            layer.expert_ids(),
-            op::Routing::Top8(&self.ids),
-            self.first.source(),
-            &self.w13,
-            status,
-        )?;
-        batch.dispatch_swiglu(&mut e, r, d, &self.w13, &self.mid, status)?;
-        aq::Batch::new(1, &[1])?.dispatch(
-            &mut e,
-            r,
-            d,
-            &self.mid,
-            self.second.destination(),
-            status,
-        )?;
-        e.commit_and_wait()?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-pub(super) mod fixture;
 
 #[cfg(test)]
 mod tests;

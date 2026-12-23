@@ -525,18 +525,10 @@ pub struct ConvertCliArgs {
     )]
     pub experimental_catalog: Option<String>,
 
-    /// Convert a pinned local checkpoint or a verified Inkling bundle.
-    /// Qwen4 (qwen4exp or qwen4exp-b2)
-    /// takes --quant bf16 (every source value), q8_0 or q4_k_m and includes
-    /// vision unless --text-only; a plain `hf2q convert DIR` does the same. Inkling
-    /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
-    /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
-    /// ordinary GGUF. Only a verified .hf2q.json can be the input to
-    /// q8_0/q6_k/q5_k_m/q4_k_m overlays. These write a dependent
-    /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
-    /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration
-    /// file and its independently recorded digest.
+    /// Names the family of a local checkpoint. Not needed: `hf2q convert DIR`
+    /// recognizes Qwen4 and Inkling by themselves.
     #[arg(
+        hide = true,
         long, value_parser = ["qwen4exp", "qwen4exp-b2", "inkling2_loop"],
         requires_all = ["hf_dir", "quant", "output"],
         conflicts_with_all = [
@@ -606,7 +598,7 @@ pub struct ConvertCliArgs {
     ///     `apex-compact`, `apex-i-compact`, `apex-mini`.
     ///   - DeepSeek-V4 agent profile: `deepseek4-agentic-q2` (Q2_K
     ///     expert gate/up, Q3_K expert down, Q8_0 context path).
-    ///   - Inkling bundle only: `inkling2-source-preserved`.
+    ///   - Inkling 2 Mini only: `nvfp4` keeps the source's own 4-bit experts.
     ///
     /// Reserved / out-of-scope names (per ADR §P7 AC#1 + Decision §6).
     /// Each surfaces a typed `QuantSelectorError` variant with an
@@ -638,8 +630,7 @@ pub struct ConvertCliArgs {
     pub quant: Option<String>,
 
     /// Destination file or existing directory. DeepSeek-V4.1 text/default
-    /// and experimental family bundles require .hf2q.json and publish an
-    /// immutable GGUF set. Inkling overlays require a new .c3.gguf file.
+    /// and Qwen4 require .hf2q.json and publish an immutable GGUF set.
     /// --mmproj and other families write one GGUF.
     /// Remote models default to the managed model directory. No implicit overwrites.
     #[arg(short, long)]

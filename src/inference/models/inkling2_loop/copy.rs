@@ -12,8 +12,6 @@ use serde::Serialize;
 use std::time::Instant;
 
 pub mod external;
-#[cfg(test)]
-mod proof;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
