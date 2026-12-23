@@ -14,6 +14,7 @@ use pool::Pool;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    io::Write,
     net::TcpListener,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering::Release},
@@ -241,7 +242,8 @@ async fn stop_now(mut signals: [Signal; 2], saves: bool) {
     let second = asked_to_stop(&mut signals);
     if tokio::time::timeout(Duration::from_secs(1), second).await.is_err() {
         if saves {
-            eprintln!("saving the last conversation, press Ctrl-C again to quit without it");
+            let line = "saving the last conversation, press Ctrl-C again to quit without it";
+            let _ = writeln!(std::io::stderr(), "{line}");
         }
         asked_to_stop(&mut signals).await;
     }
