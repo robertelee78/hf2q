@@ -23,7 +23,7 @@ struct Reader<'d> {
 
 impl Reader<'_> {
     /// Read one chat prompt with thinking off into a cache of its own.
-    fn read(&mut self, text: &str) -> Result<Vec<f32>> {
+    fn read(&mut self, text: &str, scores: bool) -> Result<Vec<f32>> {
         let ids = self.tokenizer.render(&serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": text}],
             "enable_thinking": false, "add_generation_prompt": true,
@@ -46,7 +46,7 @@ impl Reader<'_> {
             tokens: &tokens,
             media: forward::Media::default(),
             pending_limit: self.lane.pending,
-            proposed: Some(0),
+            proposed: scores.then_some(0),
             draft: 0,
         };
         let mut scores = Vec::new();
@@ -63,7 +63,7 @@ impl Reader<'_> {
 impl Layered for Reader<'_> {
     fn states(&mut self, text: &str) -> Result<Vec<Vec<f32>>> {
         self.lane.graph.observe(true);
-        let read = self.read(text);
+        let read = self.read(text, false);
         let states = self.lane.graph.observe(false);
         read?;
         ensure!(states.len() + 1 == self.geometry.layers as usize, "missing Qwen4 layer states");
@@ -75,7 +75,7 @@ impl Layered for Reader<'_> {
             .map(|(bytes, dose)| AdmittedStandard::admit(bytes, Some(dose), &self.geometry))
             .transpose()?;
         self.lane.graph.steer(glp.as_ref())?;
-        self.read(text)
+        self.read(text, true)
     }
 }
 

@@ -82,8 +82,14 @@ fn separation(states: &States, layer: usize, marked: &[bool]) -> f64 {
 fn margins(states: &States, marked: &[bool]) -> Vec<f64> {
     let shuffled: Vec<Vec<bool>> = (0..SHUFFLES)
         .map(|seed| {
+            // Within each fold, so that both classes stay as large as they are.
+            let mut random = StdRng::seed_from_u64(seed);
             let mut labels = marked.to_vec();
-            labels.shuffle(&mut StdRng::seed_from_u64(seed));
+            for fold in 0..FOLDS {
+                let mut part: Vec<_> = marked.iter().copied().skip(fold).step_by(FOLDS).collect();
+                part.shuffle(&mut random);
+                labels.iter_mut().skip(fold).step_by(FOLDS).zip(part).for_each(|(l, p)| *l = p);
+            }
             labels
         })
         .collect();
@@ -177,9 +183,10 @@ pub(crate) fn run(cfg: &CalibrateConfig, model: &mut dyn Layered, target: &Targe
     serde_json::to_writer_pretty(file.as_file_mut(), &facts)?;
     file.persist_noclobber(&report)
         .with_context(|| format!("write {}", report.display()))?;
-    staged
-        .persist_noclobber(&cfg.out)
-        .with_context(|| format!("write {}", cfg.out.display()))?;
+    if let Err(error) = staged.persist_noclobber(&cfg.out) {
+        let _ = std::fs::remove_file(&report);
+        return Err(error).with_context(|| format!("write {}", cfg.out.display()));
+    }
     eprintln!(
         "[calibrate] wrote {}: dose 0 changes nothing, dose {} moves the scores by up to {live}. \
          Whether it steers well is not measured here.",

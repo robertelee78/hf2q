@@ -214,7 +214,7 @@ pub fn family_kind_for_architecture(architecture: &str) -> Result<FamilyKind> {
         "qwen35" | "qwen35moe" => Ok(FamilyKind::Qwen35),
         other => bail!(
             "hf2q calibrate is not supported for `{other}` models; it is \
-             available for qwen35, qwen35moe, qwen4exp, deepseek4 and experimental deepseek41 — the families with \
+             available for qwen35, qwen35moe, deepseek4, qwen4exp and experimental deepseek41 — the families with \
              capture adapters (gemma4 serves --glp since #299 but has no \
              calibrate capture adapter yet; it is refused here only, not at \
              serve time)",
