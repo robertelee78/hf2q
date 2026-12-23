@@ -1585,7 +1585,7 @@ impl<E> HotSwapManager<E> {
 
     /// The pool name for a file requested by path. Two files can share a file
     /// name; each gets its own engine.
-    pub(crate) fn repo_for_file(&self, repo: &str, quant: QuantType, path: &Path) -> String {
+    pub(crate) fn repo_for_file(&self, repo: &str, path: &Path) -> String {
         if repo != crate::serve::pool_key_for_path(path) {
             return repo.to_owned();
         }
@@ -1593,8 +1593,10 @@ impl<E> HotSwapManager<E> {
         if let Some(loaded) = self.engines.values().find(|loaded| loaded.gguf_path == file) {
             return loaded.repo.clone();
         }
-        if self.engines.contains_key(&pool_key(repo, quant)) {
-            return file.display().to_string();
+        if self.engines.values().any(|loaded| loaded.repo == repo) {
+            // Clients see this name, so it tells the files apart without the path.
+            let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(file.as_os_str().as_encoded_bytes()));
+            return format!("{repo}-{}", &digest[..8]);
         }
         repo.to_owned()
     }
@@ -1765,7 +1767,7 @@ impl<E> HotSwapManager<E> {
         gguf_path: &Path,
         config: &EngineConfig,
     ) -> Result<NonEvictingLoad<E>, HotSwapError> {
-        let repo = &self.repo_for_file(repo, quant, gguf_path);
+        let repo = &self.repo_for_file(repo, gguf_path);
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
@@ -1873,7 +1875,7 @@ impl<E> HotSwapManager<E> {
         activation_path: &Path,
         config: &EngineConfig,
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
-        let repo = &self.repo_for_file(repo, quant, gguf_path);
+        let repo = &self.repo_for_file(repo, gguf_path);
         let k = pool_key(repo, quant);
 
         // Fast path: already loaded.  Touch the LRU and clone the Arc.

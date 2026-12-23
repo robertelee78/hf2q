@@ -686,12 +686,16 @@ async fn resolve_activation_target(
                     )
                     .into_response());
                 }
+                let repo = artifact.request_model();
                 // The name is only a guess; the header settles it after the transfer.
-                let quant = artifact.quant_hint.as_deref()
-                    .and_then(|hint| QuantType::from_canonical_str(hint).ok())
+                let loaded = state.pool.read()
+                    .map_err(|_| ApiError::internal_error().into_response())?
+                    .snapshot_engines().into_iter().find(|engine| engine.repo == repo);
+                let quant = loaded.map(|engine| engine.quant)
+                    .or_else(|| QuantType::from_canonical_str(artifact.quant_hint.as_deref()?).ok())
                     .unwrap_or(QuantType::OTHER);
                 Ok(ActivationTarget {
-                    repo: artifact.request_model(),
+                    repo,
                     quant,
                     bytes: artifact.bytes,
                     request_model: artifact.request_model(),
@@ -803,7 +807,7 @@ async fn resolve_activation_target(
             .pool
             .read()
             .map_err(|_| ApiError::internal_error().into_response())?
-            .repo_for_file(&crate::serve::pool_key_for_path(&gguf_path), quant, &gguf_path),
+            .repo_for_file(&crate::serve::pool_key_for_path(&gguf_path), &gguf_path),
     };
     Ok(ActivationTarget {
         request_model: repo.clone(),
@@ -1058,7 +1062,7 @@ pub async fn activate_model(
                     _ => plan,
                 }
             };
-            let (repo, quant, gguf_path, bytes, request_model) = match target
+            let (repo, quant, gguf_path, bytes, _) = match target
                 .materialize(
                     cancellation.0.clone(),
                     state.preparations.clone(),
@@ -1154,17 +1158,17 @@ pub async fn activate_model(
             )
             .await;
             match load {
-                Ok(Ok(NonEvictingLoad::Resident(_))) => (
+                Ok(Ok(NonEvictingLoad::Resident(engine))) => (
                     StatusCode::OK,
                     Json(serde_json::json!({
                         "schema_version": HF2Q_ACTIVATION_SCHEMA,
                         "status": "resident",
                         "pool_revision": plan.revision,
-                        "request_model": request_model,
+                        "request_model": engine.repo,
                     })),
                 )
                     .into_response(),
-                Ok(Ok(NonEvictingLoad::Loaded(_))) => {
+                Ok(Ok(NonEvictingLoad::Loaded(engine))) => {
                     let revision = state
                         .pool
                         .read()
@@ -1176,9 +1180,9 @@ pub async fn activate_model(
                             "schema_version": HF2Q_ACTIVATION_SCHEMA,
                             "status": "loaded",
                             "pool_revision": revision,
-                            "request_model": request_model,
+                            "request_model": engine.repo,
                             "candidate": activation_candidate_json(
-                                &request.model, &repo, quant, bytes
+                                &request.model, &engine.repo, quant, bytes
                             ),
                         })),
                     )
