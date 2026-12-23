@@ -15,16 +15,16 @@ pub(super) struct Cue {
 
 impl Turn<'_, '_> {
     fn cue_quota(&self) -> Option<usize> {
-        let parent = self.anchor.as_ref().or_else(|| {
-            self.owner
-                .committed
-                .as_ref()
-                .and_then(|l| l.anchor.as_ref())
-        })?;
+        let ledger = self.owner.committed.as_ref();
+        let anchor = self.anchor.as_ref();
+        let anchor = anchor.or_else(|| ledger?.anchor.as_ref())?;
+        let mark = self.pending.as_ref().and_then(|p| p.mark.as_ref());
+        let retained =
+            anchor.bytes() + ledger.map_or(0, Ledger::trail_bytes) + mark.map_or(0, Anchor::bytes);
         Some(
             self.owner
                 .payload_quota(self.target, self.media.capacity())
-                .saturating_sub(parent.bytes()),
+                .saturating_sub(retained),
         )
     }
 
@@ -59,9 +59,24 @@ impl Turn<'_, '_> {
         Ok(())
     }
 
+    /// This boundary comes before the optional positions near the end and,
+    /// after those, before the prompt journal that only the disk needs.
     pub(crate) fn retain_cue(&mut self, max_tokens: usize) -> Result<()> {
+        while !self.capture_cue(max_tokens)? {
+            if self.drop_mark() {
+                continue;
+            }
+            let pending = self.pending.as_mut().context("missing Inkling prompt")?;
+            if pending.prompt_undo.take().is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_cue(&mut self, max_tokens: usize) -> Result<bool> {
         let Some(free) = self.cue_quota() else {
-            return Ok(());
+            return Ok(true);
         };
         let pending = self.pending.as_mut().context("missing Inkling prompt")?;
         let t = &*self.target;
@@ -71,17 +86,11 @@ impl Turn<'_, '_> {
             "wrong Inkling assistant cue"
         );
         let until = self.receipt.prompt + max_tokens;
-        if let Some(data) = &pending.prompt_undo {
-            let remaining = free.saturating_sub(image::charge(t, data.len())?);
-            pending.cue = Cue::capture(t, until, remaining)?;
-            if pending.cue.is_some() {
-                return Ok(());
-            }
-            // The established live continuation takes precedence over disk.
-            pending.prompt_undo = None;
-        }
+        let journal = pending.prompt_undo.as_ref().map(|data| data.len());
+        let journal = journal.map_or(Ok(0), |n| image::charge(t, n))?;
+        let free = free.saturating_sub(journal);
         pending.cue = Cue::capture(t, until, free)?;
-        Ok(())
+        Ok(pending.cue.is_some())
     }
 }
 
